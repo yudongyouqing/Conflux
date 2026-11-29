@@ -1,12 +1,15 @@
 /// <reference types="vite/client" />
 
 interface ConfluxDesktopApi {
-  readonly isElectron: true;
+  readonly isElectron?: boolean;
+  readonly isTauri?: boolean;
   readonly platform: string;
   readonly showWindow: () => void;
   /** Native directory picker (desktop only); resolves null when canceled. */
   readonly pickDirectory?: () => Promise<string | null>;
-  /** Sync Electron nativeTheme ("dark" | "light") with the active palette. */
+  /** Alias for project directory picker in Conflux v2. */
+  readonly pickProjectDirectory?: () => Promise<string | null>;
+  /** Sync native window theme ("dark" | "light") with the active palette. */
   readonly setNativeTheme?: (mode: string) => void;
 }
 

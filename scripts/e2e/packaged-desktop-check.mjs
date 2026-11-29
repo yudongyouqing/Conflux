@@ -164,7 +164,10 @@ try {
 
   // data isolation: files exist ONLY under the fresh homes
   const homeFiles = readdirSync(home);
-  assert.ok(homeFiles.includes("data.db"), `isolated home missing data.db: ${homeFiles}`);
+  assert.ok(
+    homeFiles.includes("conflux-v2.db"),
+    `isolated home missing conflux-v2.db: ${homeFiles}`,
+  );
   assert.ok(
     existsSync(join(userDataDir, "GPUCache")) || readdirSync(userDataDir).length > 0,
     "isolated --user-data-dir was not used — Electron fell back to the real profile",
@@ -175,16 +178,25 @@ try {
   const ctx = browser.contexts()[0];
   const page = ctx.pages()[0] ?? (await ctx.newPage());
 
-  await page.getByRole("button", { name: "创建聊天室" }).waitFor({ timeout: 30_000 });
-  console.log("✓ packaged app opens the chat workspace by default");
+  // v2 workbench contract: the workspace tree API answers from the app origin,
+  // the sidebar mounts, and the new-workspace entry is reachable.
+  await waitFor(
+    async () =>
+      (await page.evaluate(async () => (await fetch("/workspace/tree").catch(() => null))?.ok)) ===
+      true,
+    { timeoutMs: 15_000, label: "workspace tree api from the renderer" },
+  );
+  await page.getByTestId("workspace-sidebar").waitFor({ timeout: 15_000 });
+  await page.getByTestId("sidebar-new-workspace-btn").waitFor({ timeout: 10_000 });
+  console.log("✓ packaged app opens the v2 workspace by default");
 
-  await page.getByRole("button", { name: "图谱", exact: true }).click();
-  await page.locator(".react-flow__node").first().waitFor({ timeout: 20_000 });
-  console.log("✓ graph view reachable");
+  await page.getByTestId("rail-graph-btn").click();
+  await page.getByTestId("live-mesh-graph").waitFor({ timeout: 20_000 });
+  console.log("✓ mesh graph view reachable");
 
-  await page.getByRole("button", { name: "助手", exact: true }).click();
-  await page.getByRole("button", { name: "创建编码助手" }).waitFor({ timeout: 20_000 });
-  console.log("✓ unified assistants page reachable");
+  await page.getByTestId("rail-settings-btn").click();
+  await page.getByTestId("settings-view").waitFor({ timeout: 20_000 });
+  console.log("✓ settings view reachable");
 
   const fileVersion = ps(`(Get-Item '${psQuote(exe)}').VersionInfo.ProductVersion`).trim();
   console.log("running exe ProductVersion:", fileVersion);
