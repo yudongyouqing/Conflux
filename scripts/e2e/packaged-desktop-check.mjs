@@ -25,10 +25,9 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 
 const appDir = process.argv[2];
@@ -73,10 +72,9 @@ async function waitFor(fn, { timeoutMs = 30_000, label = "condition" }) {
 function snapshotUserData() {
   if (!existsSync(REAL_USER_DATA)) return "absent";
   const out = ps(
-    `(Get-ChildItem -Recurse -Force -ErrorAction SilentlyContinue '${REAL_USER_DATA}' |` +
-      ` Measure-Object -Property Length -Sum).Count.ToString() + ':' +` +
-      ` [int64](Get-ChildItem -Recurse -Force -ErrorAction SilentlyContinue '${REAL_USER_DATA}' |` +
-      ` Measure-Object -Property Length -Sum).Sum`,
+    `$items = Get-ChildItem -LiteralPath '${REAL_USER_DATA.replaceAll("'", "''")}' -Recurse -Force -ErrorAction SilentlyContinue; ` +
+      `$summary = $items | Measure-Object -Property Length -Sum; ` +
+      `$summary.Count.ToString() + ':' + [int64]$summary.Sum`,
   ).trim();
   return out;
 }
@@ -92,16 +90,13 @@ function listenerPid(port) {
 
 /** True when `childPid`'s ancestor chain reaches `rootPid`. */
 function pidDescendsFrom(childPid, rootPid) {
-  let current = childPid;
-  for (let hop = 0; hop < 12 && Number.isFinite(current) && current > 0; hop++) {
-    if (current === rootPid) return true;
-    const parent = Number(
-      ps(`(Get-CimInstance Win32_Process -Filter "ProcessId=${current}").ParentProcessId`).trim(),
-    );
-    if (!Number.isFinite(parent) || parent <= 0) return false;
-    current = parent;
-  }
-  return false;
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  assert.ok(Number.isInteger(rootPid) && rootPid > 0);
+  return ps(
+    `$current = ${childPid}; for ($hop = 0; $hop -lt 12 -and $current -gt 0; $hop++) { ` +
+      `if ($current -eq ${rootPid}) { 'true'; return }; ` +
+      `$current = (Get-CimInstance Win32_Process -Filter "ProcessId=$current").ParentProcessId }; 'false'`,
+  ).trim() === "true";
 }
 
 function pidAlive(pid) {
@@ -134,10 +129,11 @@ console.log("real userData count:size (before):", userDataBefore);
 // the session environment. CONFLUX_QUIT_ON_LAST_WINDOW_CLOSED is the E2E
 // exit affordance: CDP Browser.close then reaches the real before-quit
 // teardown instead of dying in the tray. --version would LAUNCH the app.
+const psQuote = (value) => value.replaceAll("'", "''");
 const launched = ps(
-  `$env:CONFLUX_HOME='${home}'; $env:CONFLUX_QUIT_ON_LAST_WINDOW_CLOSED='1'; ` +
-    `$p = Start-Process -FilePath '${exe}' ` +
-    `-ArgumentList '--remote-debugging-port=${DEBUG_PORT}','--user-data-dir=${userDataDir}' ` +
+  `$env:CONFLUX_HOME='${psQuote(home)}'; $env:CONFLUX_QUIT_ON_LAST_WINDOW_CLOSED='1'; ` +
+    `$p = Start-Process -FilePath '${psQuote(exe)}' ` +
+    `-ArgumentList '--remote-debugging-port=${DEBUG_PORT}','--user-data-dir=${psQuote(userDataDir)}' ` +
     `-PassThru; $p.Id`,
 ).trim();
 const appPid = Number(launched.split(/\s+/).pop());
@@ -168,7 +164,10 @@ try {
 
   // data isolation: files exist ONLY under the fresh homes
   const homeFiles = readdirSync(home);
-  assert.ok(homeFiles.includes("data.db"), `isolated home missing data.db: ${homeFiles}`);
+  assert.ok(
+    homeFiles.includes("conflux-v2.db"),
+    `isolated home missing conflux-v2.db: ${homeFiles}`,
+  );
   assert.ok(
     existsSync(join(userDataDir, "GPUCache")) || readdirSync(userDataDir).length > 0,
     "isolated --user-data-dir was not used — Electron fell back to the real profile",
@@ -179,20 +178,30 @@ try {
   const ctx = browser.contexts()[0];
   const page = ctx.pages()[0] ?? (await ctx.newPage());
 
-  await page.getByRole("button", { name: "创建聊天室" }).waitFor({ timeout: 30_000 });
-  console.log("✓ packaged app opens the chat workspace by default");
+  // v2 workbench contract: the workspace tree API answers from the app origin,
+  // the sidebar mounts, and the new-workspace entry is reachable.
+  await waitFor(
+    async () =>
+      (await page.evaluate(async () => (await fetch("/workspace/tree").catch(() => null))?.ok)) ===
+      true,
+    { timeoutMs: 15_000, label: "workspace tree api from the renderer" },
+  );
+  await page.getByTestId("workspace-sidebar").waitFor({ timeout: 15_000 });
+  await page.getByTestId("sidebar-new-workspace-btn").waitFor({ timeout: 10_000 });
+  console.log("✓ packaged app opens the v2 workspace by default");
 
-  await page.getByRole("button", { name: "图谱", exact: true }).click();
-  await page.locator(".react-flow__node").first().waitFor({ timeout: 20_000 });
-  console.log("✓ graph view reachable");
+  await page.getByTestId("rail-graph-btn").click();
+  await page.getByTestId("live-mesh-graph").waitFor({ timeout: 20_000 });
+  console.log("✓ mesh graph view reachable");
 
-  await page.getByRole("button", { name: "助手", exact: true }).click();
-  await page.getByRole("button", { name: "创建编码助手" }).waitFor({ timeout: 20_000 });
-  console.log("✓ unified assistants page reachable");
+  await page.getByTestId("rail-settings-btn").click();
+  await page.getByTestId("settings-view").waitFor({ timeout: 20_000 });
+  console.log("✓ settings view reachable");
 
-  const fileVersion = ps(`(Get-Item '${exe}').VersionInfo.ProductVersion`).trim();
+  const fileVersion = ps(`(Get-Item '${psQuote(exe)}').VersionInfo.ProductVersion`).trim();
   console.log("running exe ProductVersion:", fileVersion);
-  assert.match(fileVersion, /^0\.3\.1(\.0)?$/, "running version matches the package");
+  const expectedVersion = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
+  assert.ok(fileVersion === expectedVersion || fileVersion === expectedVersion + ".0", "running version matches the package");
 
   // ---- explicit quit path, then wait -------------------------------------
   // Closing every PAGE target (Target.closeTarget) closes the real
@@ -244,6 +253,6 @@ console.log("✓ real userData count/size unchanged (coarse signal; isolation re
 console.log(`exit: ${exitPath} (${exitCheckPassed ? "graceful, verified" : "FAILED, forced"})`);
 console.log("ALL PACKAGED CHECKS " + (exitCheckPassed ? "PASSED" : "FAILED (exit)"));
 
-rmSync(home, { recursive: true, force: true });
-rmSync(userDataDir, { recursive: true, force: true });
+rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 if (!exitCheckPassed) process.exitCode = 1;

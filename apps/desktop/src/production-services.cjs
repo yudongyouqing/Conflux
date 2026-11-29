@@ -127,13 +127,14 @@ async function startProductionService(paths, options = {}) {
     env: spec.env,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
 
   try {
     await waitForProductionService(spec, child, { timeoutMs, intervalMs, signal });
     return { spec, child };
   } catch (error) {
-    stopChild(child);
+    await stopChild(child);
     throw error;
   }
 }

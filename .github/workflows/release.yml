@@ -10,8 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   desktop:
@@ -28,7 +27,7 @@ jobs:
           - os: macos-latest
             platform: macOS
             flag: mac
-            target: dmg
+            target: dmg zip
           - os: ubuntu-latest
             platform: Linux
             flag: linux
@@ -62,20 +61,26 @@ jobs:
       - name: Scan source for credentials
         run: npm run check:secrets
 
-      - name: Build shared package
-        run: npm run build -w packages/shared
+      - name: Build application resources
+        run: npm run build
 
       - name: Run server tests
         run: npm test -w apps/server
 
-      - name: Build application resources
-        run: npm run build
+      - name: Run web tests
+        run: npm test -w apps/web
+
+      - name: Run process E2E tests
+        run: npm run test:process-e2e -w apps/server
+
+      - name: Check lint and design tokens
+        run: npm run lint && npm run check:tokens
 
       - name: Run desktop module tests
         run: npm run test:desktop
 
-      - name: Test packaged-module smoke lifecycle
-        run: node --test scripts/packaged-module-smoke.test.cjs
+      - name: Test release config and packaged-module smoke lifecycle
+        run: node --test scripts/release-config.test.cjs scripts/packaged-module-smoke.test.cjs
 
       - name: Build Windows release
         if: matrix.platform == 'Windows'

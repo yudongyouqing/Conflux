@@ -12,9 +12,11 @@ export default {
           muted: "rgb(var(--tk-ink) / 0.76)",
           faint: "rgb(var(--tk-ink) / 0.66)",
         },
-        /** 画布底 / 卡片面的层级对 */
+        /** 四层炭黑/浅灰表面：rail → paper → surface → elev */
+        rail: "rgb(var(--tk-rail) / <alpha-value>)",
         paper: "rgb(var(--tk-paper) / <alpha-value>)",
         surface: "rgb(var(--tk-surface) / <alpha-value>)",
+        elev: "rgb(var(--tk-elev) / <alpha-value>)",
         line: {
           DEFAULT: "rgb(var(--tk-line) / <alpha-value>)",
           strong: "rgb(var(--tk-line-strong) / <alpha-value>)",
@@ -61,7 +63,7 @@ export default {
         "motion-slow": "300ms",
       },
       transitionTimingFunction: {
-        DEFAULT: "cubic-bezier(0.22, 1, 0.36, 1)",
+        DEFAULT: "cubic-bezier(0.16, 1, 0.3, 1)",
         "in-expo": "cubic-bezier(0.64, 0, 0.78, 0)",
       },
       /** 半步字阶：11px 微标签地板，12px 起用于列表正文。 */
@@ -74,6 +76,8 @@ export default {
         sans: [
           '"IBM Plex Sans"',
           '"PingFang SC"',
+          '"HarmonyOS Sans SC"',
+          '"Segoe UI"',
           '"Microsoft YaHei UI"',
           '"Microsoft YaHei"',
           "system-ui",
@@ -84,9 +88,9 @@ export default {
       },
       /** 阴影只给浮起物：卡片静态无影或极浅，浮层/拖拽/选中才升级 */
       boxShadow: {
-        card: "0 1px 2px rgba(24, 34, 52, 0.05)",
-        raised: "0 4px 16px rgba(24, 34, 52, 0.10), 0 1px 3px rgba(24, 34, 52, 0.06)",
-        overlay: "0 12px 32px rgba(24, 34, 52, 0.18)",
+        card: "0 1px 2px rgba(17, 24, 39, 0.04)",
+        raised: "0 6px 20px rgba(17, 24, 39, 0.08), 0 1px 3px rgba(17, 24, 39, 0.05)",
+        overlay: "0 16px 40px rgba(17, 24, 39, 0.18), 0 2px 6px rgba(17, 24, 39, 0.08)",
       },
     },
   },

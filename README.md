@@ -28,7 +28,7 @@ AI 编程助手通常以彼此隔离的进程运行，于是这些简单的问�
 
 **Conflux 把这些会话连成一张图**：发布知识、跨会话提问、异步收回复、离线自动唤醒——不依赖任何外部数据库、消息代理或托管控制平面，数据默认就在本机 SQLite 里。
 
-公开项目名、CLI 入口和 npm package 名称均为 `Conflux`（`conflux` / `@conflux/shared`）。下一版本移除旧 CLI 入口 `muiltchat` 和 `MUILTCHAT_*` 环境变量；默认数据目录仍保留，见 [迁移指南](docs/MIGRATION.md)。
+公开项目名、CLI 入口和 npm package 名称均为 `Conflux`（`conflux` / `@conflux/shared`）。v0.3.0 起已移除旧 CLI 入口 `muiltchat` 和 `MUILTCHAT_*` 环境变量；默认数据目录仍保留，见 [迁移指南](docs/MIGRATION.md)。
 
 ## 界面预览
 
@@ -71,7 +71,7 @@ CLI  ─┘        │
 
 ## 🚀 快速开始
 
-**环境要求**：Node.js 22 LTS（server 包仍声明 ≥18 兼容）· npm ≥ 9 · 需要 MCP 会话集成时装 Claude Code · 需要内置智能体时准备 Anthropic/OpenAI API key。
+**环境要求**：Node.js 22 LTS · npm ≥ 9 · 需要 MCP 会话集成时装 Claude Code · 需要内置智能体时准备 Anthropic/OpenAI API key。
 
 ```bash
 git clone https://github.com/yudongyouqing/Conflux.git
@@ -90,7 +90,7 @@ npm run dev:desktop
 | API 服务器   | <http://127.0.0.1:9527>      |
 | OpenAPI 文档 | <http://127.0.0.1:9527/docs> |
 
-> ⚠️ 不要同时运行 `npm run dev:all` 和 `npm run dev:desktop`——两者使用相同端口与 SQLite 数据目录。只想用浏览器开发时，跑 `npm run dev:web-stack`。
+> ⚠️ 不要同时运行 `npm run dev:web-stack` 和 `npm run dev:desktop`——两者使用相同端口与 SQLite 数据目录。只想用浏览器开发时，跑 `npm run dev:web-stack`。
 
 生产模式（构建后由本地服务器托管前端）：
 
@@ -251,7 +251,7 @@ npx tsx apps/server/src/index.ts data clear --sessions --messages --context
 - CLI 支持 `--scope global` 与 `--scope project`（自动探测 `CLAUDE_PROJECT_DIR`）。
 - 精确查看生效路径：`npx tsx apps/server/src/index.ts --data-dir /path/to/data path`
 - Windows 数据目录为 `%USERPROFILE%\.muiltchat`；卸载 Conflux 不会删除用户数据。
-- 下一版本仅使用 `CONFLUX_HOME` / `CONFLUX_HOST` / `CONFLUX_PORT`，旧 `MUILTCHAT_*` 变量不再读取。
+- v0.3.0 起仅使用 `CONFLUX_HOME` / `CONFLUX_HOST` / `CONFLUX_PORT`，旧 `MUILTCHAT_*` 变量不再读取。
 - 升级前将 CLI 改为 `conflux`，并将所有 `MUILTCHAT_*` 配置改为同后缀的 `CONFLUX_*`。已发布的 v0.2.0 不受影响。
 
 </details>
@@ -273,7 +273,7 @@ npm run package:desktop       # Windows NSIS 安装包
 - ✅ React + Vite + React Flow 工作空间、Fastify API、MCP + Hooks
 - ✅ Claude Code / Codex 存活探测、恢复继承、异步协作消息、自动唤醒
 - ✅ 版本化数据导入导出、旧目录迁移、稳定错误码与敏感信息扫描
-- ✅ 内部标识更名 Conflux，下一版本移除旧 CLI / env 名称；现有数据目录保留
+- ✅ 内部标识更名 Conflux，v0.3.0 起已移除旧 CLI / env 名称；现有数据目录保留
 - ✅ 主题系统（设计令牌 + 自定义主题导入）、数据管理（分类清除 + 自动备份）
 - ✅ 会话优先级 P0/P1/P2、能力检索 `search_sessions`、channel watch CLI、hooks 存量会话补录
 - ✅ GitHub Releases 自动更新链路；签名由发布环境 Secrets 按平台启用
@@ -295,7 +295,7 @@ npm test -w apps/server  # server 回归测试
 npm run ci:test          # CI 等价测试 + 发布配置检查
 npm run ci:build         # CI 等价构建
 npm run check:secrets    # 敏感信息扫描
-node --test apps/desktop/test/dev-services.test.cjs apps/desktop/test/runtime-config.test.cjs
+npm run test:desktop     # 桌面端测试
 ```
 
 ## 📡 HTTP API
@@ -309,6 +309,15 @@ node --test apps/desktop/test/dev-services.test.cjs apps/desktop/test/runtime-co
 ## 🤝 贡献
 
 欢迎 Issue、改进建议和 PR。提交前请阅读[贡献指南](CONTRIBUTING.md)，并保持：改动聚焦、说明用户可见行为变化、`npm run build`、`npm test -w apps/server` 通过、桌面相关改动跑 `npm run test:desktop`、`npm run check:secrets` 与 `git diff --check` 干净。
+
+## 🙏 致谢与灵感来源
+
+Conflux 的多智能体并行工作区、行内 Diff 批注审阅、设计规范治理与原目录唤醒理念，受到以下优秀开源项目与社区实践的启发（独立设计实现，与各项目无隶属关系，未复用其源码）：
+
+- [Orca](https://github.com/stablyai/orca) — 并行 Worktree 工作区、Diff 行内批注与克制式对话交互理念
+- [Ghostty](https://github.com/ghostty-org/ghostty) — 原生性能与克制桌面体验的设计哲学
+- [StyleSeed](https://github.com/bitjaru/styleseed) — 规则锁与真实渲染验收的设计治理方式
+- [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) — 跨进程与跨主机智能体工具互通标准
 
 ## 📚 文档
 

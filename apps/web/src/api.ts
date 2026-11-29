@@ -1,404 +1,408 @@
-import type {
-  Agent,
-  ChatRoom,
-  ConfluxDataBundle,
-  ContextEntry,
-  Conversation,
-  Graph,
-  ManagedEventPayload,
-  ManagedStatusResponse,
-  Message,
-  MessageStatus,
-  ModelConfig,
-  RuntimeAgent,
-  RuntimeInstance,
-  SessionSummary,
-  TerminalOption,
-  TerminalSettings,
-  Turn,
+import {
+  WEB_CONSOLE_ID,
+  type AgentTemplate,
+  type AgentThread,
+  type ApprovalDecision,
+  type ApprovalMode,
+  type CliProbeEntry,
+  type ContextEntry,
+  type ContextKind,
+  type ForkHandoffResult,
+  type GitCommitResult,
+  type GitCreatePrResult,
+  type GitDiffResponse,
+  type GitMergeResult,
+  type GitPushResult,
+  type GitStatusResponse,
+  type Graph,
+  type HandoffResult,
+  type IncomingCallMode,
+  type ManagedDeliveryMode,
+  type Message,
+  type MicaBadgeState,
+  type MicaPaneInfo,
+  type MicaReadResult,
+  type MicaStatusResponse,
+  type PrDetailResponse,
+  type PrMergeResult,
+  type Project,
+  type ProjectFileMatch,
+  type Room,
+  type RoomTask,
+  type RuntimeId,
+  type RuntimeSettings,
+  type SystemNetworkInfo,
+  type ThreadApproval,
+  type ThreadDetailResponse,
+  type ThreadEvent,
+  type ThreadRun,
+  type WorkflowDefinition,
+  type WorkflowRun,
+  type WorkflowStepDefinition,
+  type WorkspaceCreateMode,
+  type WorkspaceFileContent,
+  type WorkspaceFileEntry,
+  type WorkspaceTerminalRunResult,
+  type WorkspaceTreeResponse,
 } from "@conflux/shared";
-import { WEB_CONSOLE_ID } from "@conflux/shared";
 
-async function get<T>(
-  path: string,
-  headers?: Record<string, string>,
-  signal?: AbortSignal,
-): Promise<T> {
-  const init: RequestInit = {};
-  if (headers) init.headers = headers;
-  if (signal) init.signal = signal;
-  const res = await fetch(path, headers || signal ? init : undefined);
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
-  }
-  return res.json() as Promise<T>;
+const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_API_BASE || "";
+
+export function apiUrl(path: string): string {
+  return `${BASE}${path}`;
 }
 
-async function post<T>(path: string, body: unknown, headers?: Record<string, string>): Promise<T> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...headers },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    "X-Session-Id": WEB_CONSOLE_ID,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (init.body !== undefined && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
   }
-  return res.json() as Promise<T>;
-}
-
-async function del<T>(path: string): Promise<T> {
-  const res = await fetch(path, { method: "DELETE" });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+  const res = await fetch(apiUrl(path), { ...init, headers });
+  const text = await res.text();
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = text;
+    }
   }
-  return res.json() as Promise<T>;
-}
-
-async function put<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    const msg =
+      (payload && typeof payload === "object" && "message" in payload
+        ? String((payload as { message?: unknown }).message)
+        : null) ||
+      (payload && typeof payload === "object" && "error" in payload
+        ? String((payload as { error?: unknown }).error)
+        : null) ||
+      `HTTP ${res.status}`;
+    throw new Error(msg);
   }
-  return res.json() as Promise<T>;
+  return payload as T;
 }
 
 export const api = {
-  health: () => get<{ ok: boolean }>("/healthz"),
+  // Workspace tree, network & system
+  getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
+  getGraph: () => request<Graph>("/graph"),
+  getNetworkInfo: () => request<SystemNetworkInfo>("/system/network"),
+  probeRuntimes: (refresh = false) =>
+    request<{ runtimes: CliProbeEntry[] }>(`/runtimes/probe${refresh ? "?refresh=1" : ""}`),
+  getSettings: () => request<{ settings: RuntimeSettings }>("/settings"),
+  saveSettings: (patch: Partial<RuntimeSettings>) =>
+    request<{ settings: RuntimeSettings }>("/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
 
-  getGraph: (status = "all", signal?: AbortSignal) =>
-    get<Graph>(`/graph?status=${encodeURIComponent(status)}`, undefined, signal),
-
-  getMessages: (
-    params?: {
-      from?: string;
-      to?: string;
-      status?: MessageStatus | "all";
-      since?: string;
-      limit?: number;
-    },
-    signal?: AbortSignal,
-  ) => {
-    const qs = new URLSearchParams();
-    if (params?.from) qs.set("from", params.from);
-    if (params?.to) qs.set("to", params.to);
-    if (params?.status) qs.set("status", params.status);
-    if (params?.since) qs.set("since", params.since);
-    if (params?.limit) qs.set("limit", String(params.limit));
-    return get<{ messages: Message[] }>(`/messages?${qs.toString()}`, undefined, signal);
-  },
-
-  checkInbox: (signal?: AbortSignal) =>
-    get<{ messages: Message[] }>("/messages/inbox", { "X-Session-Id": WEB_CONSOLE_ID }, signal),
-
-  retryMessage: (id: number) =>
-    post<{ message: Message; wake: { woke: boolean; reason?: string } }>(
-      `/messages/${id}/retry`,
-      {},
-      { "X-Session-Id": WEB_CONSOLE_ID },
-    ),
-
-  getSessions: (status = "all", signal?: AbortSignal) =>
-    get<{ sessions: SessionSummary[] }>(
-      `/sessions?status=${encodeURIComponent(status)}`,
-      undefined,
-      signal,
-    ),
-
-  getPeerMessages: (peer: string, signal?: AbortSignal) =>
-    get<{ messages: Message[] }>(
-      `/web/peer-messages?peer=${encodeURIComponent(peer)}`,
-      undefined,
-      signal,
-    ),
-
-  getEdgeMessages: (edgeId: number, signal?: AbortSignal) =>
-    get<{
-      edge: { id: number; from: string; to: string };
-      messages: Message[];
-    }>(`/edges/${edgeId}/messages`, undefined, signal),
-
-  edgeAsk: (edgeId: number, question: string) =>
-    post<{ message: Message }>(`/edges/${edgeId}/ask`, { question }),
-
-  getRuntimes: (signal?: AbortSignal) =>
-    get<{
-      runtimes: Record<string, { label: string; executable: string; executableEnv: string }>;
-      agents: RuntimeAgent[];
-    }>("/runtimes", undefined, signal),
-
-  createRuntimeAgent: (body: {
-    name: string;
-    /** Any registry runtime id (server validates against RUNTIME_REGISTRY) */
-    runtime: string;
-    workdir?: string;
-    model?: string;
-    base_url?: string;
-    api_key?: string;
-    extra_env?: string;
-    instructions?: string;
-    interval_min?: number;
-    /** codex-only: run as a Conflux-held app-server instead of a terminal */
-    execution_mode?: "terminal" | "managed";
-  }) => post<{ agent: RuntimeAgent }>("/runtimes", body),
-
-  deleteRuntimeAgent: (id: number) => del<{ ok: boolean }>(`/runtimes/${id}`),
-
-  startRuntimeAgent: (id: number) =>
-    post<{ started: boolean; instance: RuntimeInstance }>(`/runtimes/${id}/start`, {}),
-
-  getRuntimeInstances: (signal?: AbortSignal) =>
-    get<{ instances: RuntimeInstance[] }>("/runtime-instances", undefined, signal),
-
-  stopRuntimeInstance: (id: string) =>
-    post<{ instance: RuntimeInstance }>(`/runtime-instances/${encodeURIComponent(id)}/stop`, {}),
-
-  resumeRuntimeInstance: (id: string) =>
-    post<{ started: boolean; instance: RuntimeInstance }>(
-      `/runtime-instances/${encodeURIComponent(id)}/resume`,
-      {},
-    ),
-
-  // ---- managed Codex executor ----
-
-  getManagedStatus: (instanceId: string, signal?: AbortSignal) =>
-    get<ManagedStatusResponse>(
-      `/runtime-instances/${encodeURIComponent(instanceId)}/managed`,
-      undefined,
-      signal,
-    ),
-
-  getManagedEvents: (instanceId: string, after = 0, signal?: AbortSignal) =>
-    get<{ events: ManagedEventPayload[] }>(
-      `/runtime-instances/${encodeURIComponent(instanceId)}/managed/events?after=${after}`,
-      undefined,
-      signal,
-    ),
-
-  interruptManagedTurn: (instanceId: string, expectedTurnId?: string | null) =>
-    post<{ accepted: boolean; reason?: string }>(
-      `/runtime-instances/${encodeURIComponent(instanceId)}/managed/interrupt`,
-      { expected_turn_id: expectedTurnId ?? undefined },
-    ),
-
-  resolveManagedApproval: (
-    instanceId: string,
-    approvalId: number,
-    decision: "accept" | "decline" | "cancel",
-  ) =>
-    post<{ ok: boolean }>(
-      `/runtime-instances/${encodeURIComponent(instanceId)}/managed/approvals/${approvalId}`,
-      { decision },
-      { "X-Session-Id": WEB_CONSOLE_ID },
-    ),
-
-  openSessionTerminal: (sessionId: string) =>
-    post<{ opener: string }>(`/sessions/${encodeURIComponent(sessionId)}/open-terminal`, {}),
-
-  getTerminalSettings: () =>
-    get<{
-      terminal: TerminalSettings;
-      options: TerminalOption[];
-      auto_wake: boolean;
-      wake_max_concurrent: number;
-      wake_active_count: number;
-    }>("/settings/terminal"),
-
-  saveTerminalSettings: (
-    body: Partial<TerminalSettings> & {
-      auto_wake?: boolean;
-      wake_max_concurrent?: number;
-    },
-  ) =>
-    put<{
-      terminal: TerminalSettings;
-      auto_wake: boolean;
-      wake_max_concurrent: number;
-    }>("/settings/terminal", body),
-
-  webAsk: (body: { to_session: string; question: string; from_session?: string }) =>
-    post<{ message: Message }>("/web/ask", body),
-
-  getContext: (params?: { query?: string; session_id?: string; limit?: number }) => {
-    const qs = new URLSearchParams();
-    if (params?.query) qs.set("query", params.query);
-    if (params?.session_id) qs.set("session_id", params.session_id);
-    if (params?.limit) qs.set("limit", String(params.limit));
-    return get<{ entries: ContextEntry[] }>(`/context/query?${qs.toString()}`);
-  },
-
-  getAgents: (signal?: AbortSignal) => get<{ agents: Agent[] }>("/agents", undefined, signal),
-
-  createAgent: (body: {
-    name: string;
-    system_prompt: string;
-    model_config: ModelConfig;
-    description?: string;
-  }) => post<{ agent: Agent }>("/agents", body),
-
-  deleteAgent: (id: number) => del<{ deleted: boolean }>(`/agents/${id}`),
-
-  getConversations: (agentId: number) =>
-    get<{ conversations: Conversation[] }>(`/agents/${agentId}/conversations`),
-
-  getTurns: (conversationId: number) =>
-    get<{ turns: Turn[] }>(`/conversations/${conversationId}/turns`),
-
-  deleteConversation: (id: number) => del<{ deleted: boolean }>(`/conversations/${id}`),
-
-  getSettings: () => get<{ providers: Record<string, { configured: boolean }> }>("/settings"),
-
-  exportData: (scope: "global" | "project" = "global") =>
-    get<ConfluxDataBundle>(`/data/export?scope=${encodeURIComponent(scope)}`),
-
-  importData: (bundle: ConfluxDataBundle, conflict: "skip" | "overwrite" | "copy" = "skip") =>
-    post<{
-      conflict: "skip" | "overwrite" | "copy";
-      imported: number;
-      skipped: number;
-      overwritten: number;
-      copied: number;
-    }>("/data/import", { bundle, conflict }),
-
-  dataCounts: () =>
-    get<{ sessions: number; messages: number; contextEntries: number }>("/data/counts"),
-
-  dataClear: (categories: { sessions?: boolean; messages?: boolean; context?: boolean }) =>
-    post<{
-      backupPath: string | null;
-      cleared: { sessions: number; messages: number; contextEntries: number };
-    }>("/data/clear", { categories }),
-
-  streamChat: async (
-    agentId: number,
-    message: string,
-    conversationId: number | null,
-    onToken: (text: string) => void,
-    onDone: (data: { conversation_id: number; turn_id: number }) => void,
-    onError: (msg: string) => void,
-    onToolUse?: (name: string, input: unknown) => void,
-    onToolResult?: (name: string, result: unknown) => void,
-  ) => {
-    const res = await fetch(`/agents/${agentId}/chat`, {
+  // MCP Mesh Calls & Per-node Incoming Policy
+  listMeshCalls: (status: "active" | "history" | "all" = "all", limit = 100) =>
+    request<{ calls: Message[] }>(`/mesh/calls?status=${status}&limit=${limit}`),
+  createMeshCall: (body: {
+    from_thread?: string;
+    to_thread: string;
+    question: string;
+    context?: string | null;
+  }) =>
+    request<{ message: Message; delivered: boolean; delivery_method: string }>("/mesh/calls", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message, conversation_id: conversationId ?? undefined }),
-    });
+      body: JSON.stringify(body),
+    }),
+  approveMeshCall: (id: number) =>
+    request<{ message: Message; delivered: boolean; delivery_method: string }>(
+      `/mesh/calls/${id}/approve`,
+      { method: "POST" },
+    ),
+  hangupMeshCall: (id: number, reason?: string) =>
+    request<{ message: Message }>(`/mesh/calls/${id}/hangup`, {
+      method: "POST",
+      body: JSON.stringify({ ...(reason ? { reason } : {}) }),
+    }),
+  setIncomingCallMode: (threadId: string, incoming_call_mode: IncomingCallMode) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/call-mode`, {
+      method: "POST",
+      body: JSON.stringify({ incoming_call_mode }),
+    }),
 
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ error: res.statusText }));
-      onError(body.error ?? `HTTP ${res.status}`);
-      return;
-    }
+  // Projects
+  listProjects: () => request<{ projects: Project[] }>("/projects"),
+  createProject: (body: { root_path: string; name?: string }) =>
+    request<{ project: Project }>("/projects", { method: "POST", body: JSON.stringify(body) }),
+  deleteProject: (id: number) => request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
+  searchProjectFiles: (projectId: number, q: string) =>
+    request<{ files: ProjectFileMatch[] }>(
+      `/projects/${projectId}/files?q=${encodeURIComponent(q)}&limit=25`,
+    ),
 
-    const reader = res.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
+  // Templates (legacy compatibility)
+  listTemplates: () => request<{ templates: AgentTemplate[] }>("/templates"),
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+  // Agent Threads (Workspaces)
+  createThread: (body: {
+    project_id?: number | null;
+    workdir?: string;
+    name?: string;
+    runtime: RuntimeId;
+    model?: string | null;
+    instructions?: string | null;
+    approval_mode?: ApprovalMode;
+    use_worktree?: boolean;
+    workspace_mode?: WorkspaceCreateMode;
+    branch_name?: string | null;
+    pr_number?: number | string | null;
+    initial_prompt?: string | null;
+  }) =>
+    request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
+  getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
+  deleteThread: (id: string, removeWorktree = false) =>
+    request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
+      method: "DELETE",
+    }),
+  listThreadEvents: (id: string, after = 0) =>
+    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
+  sendPrompt: (
+    id: string,
+    body: { prompt: string; delivery_mode?: ManagedDeliveryMode; room_id?: number | null },
+  ) =>
+    request<{ run: ThreadRun | null; steered?: boolean }>(`/threads/${id}/prompt`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  steerThread: (id: string, text: string) =>
+    request<{ accepted: boolean; reason?: string }>(`/threads/${id}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  interruptThread: (id: string) =>
+    request<{ accepted: boolean; reason?: string }>(`/threads/${id}/interrupt`, { method: "POST" }),
+  stopThread: (id: string) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/stop`, { method: "POST" }),
+  resumeThread: (id: string) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/resume`, { method: "POST" }),
+  switchThreadModel: (id: string, model: string) =>
+    request<{ thread: AgentThread; hotSwitched: boolean }>(`/threads/${id}/model`, {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    }),
+  setApprovalMode: (id: string, approval_mode: ApprovalMode) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/approval-mode`, {
+      method: "POST",
+      body: JSON.stringify({ approval_mode }),
+    }),
+  forkAndHandoff: (
+    id: string,
+    body: {
+      target_runtime: RuntimeId;
+      model?: string | null;
+      name?: string;
+      prompt?: string;
+      approval_mode?: ApprovalMode;
+    },
+  ) =>
+    request<ForkHandoffResult>(`/threads/${id}/fork-handoff`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resolveApproval: (
+    threadId: string,
+    approvalId: number,
+    body: { decision: ApprovalDecision; option_id?: string; answers?: Record<string, string | string[]> },
+  ) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/approvals/${approvalId}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listPendingApprovals: (roomId?: number) =>
+    request<{ approvals: ThreadApproval[] }>(
+      `/approvals/pending${roomId !== undefined ? `?room_id=${roomId}` : ""}`,
+    ),
+  rollbackCheckpoint: (threadId: string, checkpointId: number) =>
+    request<{ ok: boolean; checkpoint_id: number }>(
+      `/threads/${threadId}/checkpoints/${checkpointId}/rollback`,
+      { method: "POST" },
+    ),
+  searchThreadFiles: (threadId: string, q: string) =>
+    request<{ files: ProjectFileMatch[] }>(
+      `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
+    ),
 
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() ?? "";
+  // Workspace Git & PR
+  getGitStatus: (threadId: string) => request<GitStatusResponse>(`/threads/${threadId}/git/status`),
+  getGitDiff: (threadId: string, path?: string | null) =>
+    request<GitDiffResponse>(
+      `/threads/${threadId}/git/diff${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+    ),
+  stageGitFiles: (threadId: string, body: { paths?: string[]; staged: boolean }) =>
+    request<GitStatusResponse>(`/threads/${threadId}/git/stage`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  commitGitChanges: (threadId: string, message: string) =>
+    request<GitCommitResult>(`/threads/${threadId}/git/commit`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
+    }),
+  pushGitBranch: (threadId: string) =>
+    request<GitPushResult>(`/threads/${threadId}/git/push`, { method: "POST" }),
+  getPrDetail: (threadId: string) =>
+    request<PrDetailResponse>(`/threads/${threadId}/git/pr-detail`),
+  createWorktreePr: (
+    threadId: string,
+    body: { title?: string; body?: string; draft?: boolean } = {},
+  ) =>
+    request<GitCreatePrResult>(`/threads/${threadId}/git/pr`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  mergeGitPr: (
+    threadId: string,
+    body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean } = {},
+  ) =>
+    request<PrMergeResult>(`/threads/${threadId}/git/pr/merge`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  mergeWorktree: (threadId: string) =>
+    request<GitMergeResult>(`/threads/${threadId}/git/merge`, { method: "POST" }),
+  cleanupWorktree: (threadId: string) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, { method: "POST" }),
 
-      for (const part of parts) {
-        const dataLine = part.split("\n").find((l) => l.startsWith("data: "));
-        if (!dataLine) continue;
-        try {
-          const data = JSON.parse(dataLine.slice(6));
-          switch (data.type) {
-            case "token":
-              onToken(data.content);
-              break;
-            case "done":
-              onDone(data);
-              break;
-            case "error":
-              onError(data.message);
-              break;
-            case "tool_use":
-              onToolUse?.(data.name, data.input);
-              break;
-            case "tool_result":
-              onToolResult?.(data.name, data.result);
-              break;
-          }
-        } catch {
-          /* skip malformed */
-        }
-      }
-    }
+  // Workspace Tools: Embedded Terminal, File Explorer, Live Preview
+  execTerminalCommand: (threadId: string, command: string) =>
+    request<WorkspaceTerminalRunResult>(`/threads/${threadId}/terminal/exec`, {
+      method: "POST",
+      body: JSON.stringify({ command }),
+    }),
+  listWorkspaceFiles: (threadId: string, path = "") =>
+    request<{ entries: WorkspaceFileEntry[] }>(
+      `/threads/${threadId}/fs/tree${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+    ),
+  readWorkspaceFile: (threadId: string, path: string) =>
+    request<WorkspaceFileContent>(
+      `/threads/${threadId}/fs/read?path=${encodeURIComponent(path)}`,
+    ),
+  savePreviewUrl: (threadId: string, preview_url: string | null) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/preview`, {
+      method: "PUT",
+      body: JSON.stringify({ preview_url }),
+    }),
+  detectPreviewUrls: (threadId: string) =>
+    request<{ detected: Array<{ port: number; url: string }>; saved_url: string | null }>(
+      `/threads/${threadId}/preview/detect`,
+    ),
+
+  // Mica external terminal bridge
+  getMicaStatus: () => request<MicaStatusResponse>("/mica/status"),
+  listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
+  openInMica: (
+    threadId: string,
+    body: { mode?: "tab" | "window"; command?: string; force_new?: boolean } = {},
+  ) =>
+    request<{ pane: MicaPaneInfo; thread: AgentThread; reused: boolean }>(
+      `/threads/${threadId}/mica/open`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  attachMicaPane: (threadId: string, pane_id: number) =>
+    request<{ pane: MicaPaneInfo; thread: AgentThread }>(`/threads/${threadId}/mica/attach`, {
+      method: "POST",
+      body: JSON.stringify({ pane_id }),
+    }),
+  unbindMica: (threadId: string) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/mica`, { method: "DELETE" }),
+  focusMica: (threadId: string) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, { method: "POST" }),
+  sendMicaText: (threadId: string, body: { text: string; submit?: boolean; literal?: boolean }) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/mica/send`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  readMicaSnapshot: (threadId: string, opts: { scrollback?: boolean; lines?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.scrollback) qs.set("scrollback", "1");
+    if (opts.lines) qs.set("lines", String(opts.lines));
+    return request<MicaReadResult>(
+      `/threads/${threadId}/mica/read${qs.toString() ? `?${qs.toString()}` : ""}`,
+    );
   },
+  setMicaBadge: (
+    threadId: string,
+    body: { state: MicaBadgeState; text?: string; sticky?: boolean },
+  ) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/mica/badge`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
-  // ---- Chat Rooms (#137) ----
-  chatRooms: {
-    list: (signal?: AbortSignal) => get<{ rooms: ChatRoom[] }>("/chat-rooms", undefined, signal),
-    create: (body: { name: string; description?: string; members: string[] }) =>
-      post<{ room: ChatRoom }>("/chat-rooms", body),
-    delete: (id: number) => del<{ ok: boolean }>(`/chat-rooms/${id}`),
-    join: (roomId: number, sessionId: string) =>
-      post<{ ok: boolean }>(`/chat-rooms/${roomId}/join`, { session_id: sessionId }),
-    leave: (sessionId: string) =>
-      post<{ ok: boolean }>("/chat-rooms/leave", { session_id: sessionId }),
-    orchestrate: (roomId: number, signal?: AbortSignal) =>
-      get<RoomOrchestration>(`/chat-rooms/${roomId}/orchestrate`, undefined, signal),
-    summon: (roomId: number, executorSessionId: string, prompt: string, senderIdentity?: string) =>
-      post<{ task_id: number; injected: boolean; method: string }>(`/chat-rooms/${roomId}/summon`, {
-        executor_session_id: executorSessionId,
-        prompt,
-        sender_session_id: senderIdentity ?? "web-console",
-      }),
-    broadcast: (roomId: number, prompt: string, senderIdentity?: string) =>
-      post<{ room_id: number; members: string[]; message_ids: number[] }>(
-        `/chat-rooms/${roomId}/broadcast`,
-        { prompt, sender_session_id: senderIdentity ?? "web-console" },
-      ),
-    messages: (roomId: number, signal?: AbortSignal) =>
-      get<{ messages: RoomThreadMessage[] }>(
-        `/chat-rooms/${roomId}/messages`,
-        undefined,
-        signal,
-      ),
+  // Legacy room/context/workflow endpoints kept typed for non-breaking migration
+  createRoom: (body: { name: string; description?: string; project_id?: number | null; members?: string[] }) =>
+    request<{ room: Room }>("/rooms", { method: "POST", body: JSON.stringify(body) }),
+  getRoomDetail: (roomId: number) =>
+    request<{ room: Room; tasks: RoomTask[]; messages: Message[]; pending_approvals: ThreadApproval[] }>(
+      `/rooms/${roomId}`,
+    ),
+  deleteRoom: (roomId: number) => request<{ ok: boolean }>(`/rooms/${roomId}`, { method: "DELETE" }),
+  joinRoom: (roomId: number, thread_id: string) =>
+    request<{ room: Room }>(`/rooms/${roomId}/join`, { method: "POST", body: JSON.stringify({ thread_id }) }),
+  summonRoom: (roomId: number, body: { executor_thread_id: string; prompt: string; delivery_mode?: ManagedDeliveryMode }) =>
+    request<{ task: RoomTask; message_id: number; delivered: boolean; delivery_method: string }>(
+      `/rooms/${roomId}/summon`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  broadcastRoom: (roomId: number, prompt: string) =>
+    request<{ room_id: number; dispatched: Array<{ thread_id: string; task_id: number }> }>(
+      `/rooms/${roomId}/broadcast`,
+      { method: "POST", body: JSON.stringify({ prompt }) },
+    ),
+  queryContext: (opts: { project_id?: number; room_id?: number; query?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
+    if (opts.room_id !== undefined) qs.set("room_id", String(opts.room_id));
+    if (opts.query) qs.set("query", opts.query);
+    return request<{ entries: ContextEntry[] }>(`/context${qs.toString() ? `?${qs}` : ""}`);
   },
+  publishContext: (body: {
+    title: string;
+    content: string;
+    project_id?: number | null;
+    room_id?: number | null;
+    kind?: ContextKind;
+    pinned?: boolean;
+    tags?: string[];
+  }) => request<{ entry: ContextEntry }>("/context", { method: "POST", body: JSON.stringify(body) }),
+  updateContext: (
+    id: number,
+    body: { title?: string; content?: string; pinned?: boolean; kind?: ContextKind; expected_version?: number },
+  ) => request<{ entry: ContextEntry }>(`/context/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteContext: (id: number) => request<{ ok: boolean }>(`/context/${id}`, { method: "DELETE" }),
+  createWorkflow: (body: {
+    name: string;
+    description?: string | null;
+    project_id?: number | null;
+    room_id?: number | null;
+    steps: WorkflowStepDefinition[];
+  }) => request<{ workflow: WorkflowDefinition }>("/workflows", { method: "POST", body: JSON.stringify(body) }),
+  deleteWorkflow: (id: number) => request<{ ok: boolean }>(`/workflows/${id}`, { method: "DELETE" }),
+  listWorkflowRuns: (opts: { project_id?: number; workflow_id?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
+    if (opts.workflow_id !== undefined) qs.set("workflow_id", String(opts.workflow_id));
+    return request<{ runs: WorkflowRun[] }>(`/workflow-runs${qs.toString() ? `?${qs}` : ""}`);
+  },
+  startWorkflowRun: (workflowId: number, body: { input?: string; project_id?: number | null; room_id?: number | null }) =>
+    request<{ run: WorkflowRun }>(`/workflows/${workflowId}/runs`, { method: "POST", body: JSON.stringify(body) }),
+  approveWorkflowStep: (stepId: number, body: { approved: boolean; comment?: string }) =>
+    request<{ run: WorkflowRun }>(`/workflow-steps/${stepId}/approve`, { method: "POST", body: JSON.stringify(body) }),
+  handoffContext: (body: {
+    from_thread: string;
+    to_thread: string;
+    project_id?: number | null;
+    room_id?: number | null;
+    title?: string;
+    note?: string;
+    prompt?: string;
+    delivery_mode?: ManagedDeliveryMode;
+  }) => request<HandoffResult>("/handoff", { method: "POST", body: JSON.stringify(body) }),
 };
-
-/** A room orchestration task: one prompt → one result, polled as a whole. */
-export interface RoomTask {
-  id: number;
-  room_id: number;
-  initiator_session_id: string;
-  executor_session_id: string;
-  prompt: string;
-  status: "pending" | "running" | "done" | "failed";
-  result: string | null;
-  created_at: string;
-  completed_at: string | null;
-}
-
-export interface RoomOrchestration {
-  tasks: RoomTask[];
-  status: Array<{ executor_session_id: string; status: string; n: number }>;
-}
-
-/** One exchange on a room's shared broadcast thread. */
-export interface RoomThreadMessage {
-  id: number;
-  room_id: number;
-  from_session: string;
-  to_session: string;
-  from_name: string;
-  to_name: string;
-  question: string;
-  reply: string | null;
-  status: string;
-  created_at: string;
-}

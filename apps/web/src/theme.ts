@@ -8,11 +8,10 @@ function syncNativeChrome(mode: "dark" | "light"): void {
   bridge?.setNativeTheme?.(mode);
 }
 
-/** 启动即按激活色板落令牌（bootstrap 随后会再走一次 refresh，幂等）。
- *  旧 system/light/dark 偏好与媒体查询监听随三段钮一起移除（#95）。 */
+/** 启动即按激活色板落令牌（幂等）。 */
 export function installTheme(win: Window = window): () => void { refreshTokenApplication(win.localStorage, win.document.documentElement); return () => {}; }
 
-// ---- 自定义主题（#71）：令牌色板可导入/可切换 ------------------------------
+// ---- 自定义主题：令牌色板可导入/可切换 -------------------------------------
 
 export interface ThemeColors {
   ink: string;
@@ -100,15 +99,15 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
   else root.style.removeProperty("--tk-on-accent");
 }
 
-// 内置预设：浅色系转译自 theme-factory 主题规格（Ocean Depths / Forest Canopy / Desert Rose / Tech Innovation），
-// 终端深色 = 暗色令牌组的色板化（选中即全站深色）
+// 内置预设：默认采用炭黑深色与浅色黑白单色主操作体系
 export const BUILTIN_THEMES: CustomTheme[] = [
-  { name: "汇流蓝（默认）", colors: { ink: "#182234", paper: "#f6f7f9", surface: "#ffffff", line: "#e4e8ef", lineStrong: "#cbd3e0", accent: "#2563eb", accentDeep: "#1e4fc4", accentSoft: "#ebf1fe" } },
+  { name: "暗黑（默认）", colors: { ink: "#f4f4f5", paper: "#0d0d10", surface: "#111115", line: "#202027", lineStrong: "#2d2d37", accent: "#f4f4f5", accentDeep: "#ffffff", accentSoft: "#27272f" } },
+  { name: "浅色", colors: { ink: "#09090b", paper: "#f4f5f7", surface: "#ffffff", line: "#e4e5ea", lineStrong: "#cfd2dc", accent: "#18181b", accentDeep: "#09090b", accentSoft: "#e4e5ea" } },
+  { name: "汇流蓝", colors: { ink: "#111827", paper: "#f7f8fa", surface: "#ffffff", line: "#e6e8ee", lineStrong: "#cdd2df", accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff" } },
   { name: "海洋深处", colors: { ink: "#0f2440", paper: "#eef4f8", surface: "#ffffff", line: "#d8e3ec", lineStrong: "#b9cbdc", accent: "#0e7490", accentDeep: "#0b5a6e", accentSoft: "#e0f2f7" } },
   { name: "森林树冠", colors: { ink: "#1d2a20", paper: "#f1f6f1", surface: "#ffffff", line: "#dce7dc", lineStrong: "#b9cdb9", accent: "#2f6b4f", accentDeep: "#24523c", accentSoft: "#e3f0e6" } },
-  { name: "沙漠玫瑰", colors: { ink: "#33272b", paper: "#faf4f1", surface: "#ffffff", line: "#ecdfda", lineStrong: "#d6bfb8", accent: "#9e4f63", accentDeep: "#843e51", accentSoft: "#f7e8e6" } },
-  { name: "科技创新", colors: { ink: "#1e1e1e", paper: "#f5f7fa", surface: "#ffffff", line: "#e2e8f0", lineStrong: "#c4cfda", accent: "#0066ff", accentDeep: "#0052cc", accentSoft: "#e5eeff" } },
-  { name: "终端深色", colors: { ink: "#e6eaf2", paper: "#0d121c", surface: "#172030", line: "#2c384a", lineStrong: "#3e4c62", accent: "#60a5fa", accentDeep: "#3b82f6", accentSoft: "#1e3a5f" } },
+  { name: "指挥台深色", colors: { ink: "#f1f5f9", paper: "#0e1015", surface: "#171a23", line: "#232836", lineStrong: "#323a4e", accent: "#10b981", accentDeep: "#059669", accentSoft: "#10362c" } },
+  { name: "终端蓝黑", colors: { ink: "#eceff5", paper: "#0b0d12", surface: "#12151e", line: "#1f2432", lineStrong: "#2f374a", accent: "#7e8cff", accentDeep: "#6978ff", accentSoft: "#1b203a" } },
 ];
 
 /** 纸面色亮度判定：paper 偏暗即视为深色主题（决定 data-theme 联动） */
@@ -140,15 +139,27 @@ export function listCustomThemes(storage: Storage = window.localStorage): Custom
 
 export function saveCustomTheme(theme: CustomTheme, storage: Storage = window.localStorage): void {
   const rest = listCustomThemes(storage).filter((t) => t.name !== theme.name);
-  storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify([...rest, theme]));
+  try {
+    storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify([...rest, theme]));
+  } catch {
+    /* quota exceeded or private mode */
+  }
 }
 
 export function deleteCustomTheme(name: string, storage: Storage = window.localStorage): void {
-  storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify(listCustomThemes(storage).filter((t) => t.name !== name)));
+  try {
+    storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify(listCustomThemes(storage).filter((t) => t.name !== name)));
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 export function getActiveCustomThemeName(storage: Storage = window.localStorage): string | null {
-  return storage.getItem(ACTIVE_CUSTOM_THEME_KEY);
+  try {
+    return storage.getItem(ACTIVE_CUSTOM_THEME_KEY);
+  } catch {
+    return null;
+  }
 }
 
 /** 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
@@ -157,14 +168,22 @@ export function setActiveCustomTheme(name: string | null, storage: Storage = win
   if (name !== null) {
     const theme = listCustomThemes(storage).find((t) => t.name === name) ?? BUILTIN_THEMES.find((t) => t.name === name);
     if (!theme) return;
-    storage.setItem(ACTIVE_CUSTOM_THEME_KEY, name);
+    try {
+      storage.setItem(ACTIVE_CUSTOM_THEME_KEY, name);
+    } catch {
+      /* still apply in-memory for this session */
+    }
     const mode = isDarkPaper(theme.colors) ? "dark" : "light";
     root.dataset.theme = mode;
     syncNativeChrome(mode);
     applyThemeColors(root, theme.colors);
     return;
   }
-  storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+  try {
+    storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+  } catch {
+    /* ignore */
+  }
   refreshTokenApplication(storage, root);
 }
 
@@ -174,7 +193,7 @@ export function applySavedCustomTheme(storage: Storage = window.localStorage, ro
 }
 
 /**
- * 令牌应用的唯一入口：色板是明暗的唯一真相源（issue #95 起）。
+ * 令牌应用的唯一入口：色板是明暗的唯一真相源。
  * - 激活深色色板 → 内联令牌 + data-theme=dark（原生控件跟随）
  * - 激活浅色色板 → 内联令牌 + data-theme=light
  * - 无激活色板 → 清内联走默认浅色；旧 conflux.theme 偏好不再读取
@@ -191,7 +210,7 @@ export function refreshTokenApplication(storage: Storage = window.localStorage, 
     applyThemeColors(root, theme.colors);
     return;
   }
-  root.dataset.theme = "light";
-  syncNativeChrome("light");
+  root.dataset.theme = "dark";
+  syncNativeChrome("dark");
   applyThemeColors(root, null);
 }

@@ -22,6 +22,9 @@ test-results/
 .claude/skills/
 .claude/settings.local.json
 
-# local acceptance-screenshot output (scripts/acceptance/*-screenshots.mjs)
+# local acceptance-screenshot output (scripts/acceptance/managed-codex-screenshots.mjs)
 managed-panel-shots/
-sidebar-shots/
+
+# Tauri v2 Rust build artifacts
+apps/desktop-tauri/src-tauri/target/
+apps/desktop-tauri/src-tauri/gen/

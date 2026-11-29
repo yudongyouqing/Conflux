@@ -1,4 +1,4 @@
-import type { ManagedCodexEvent } from "./types.js";
+import type { ManagedEventType } from "../managed/adapter.js";
 
 /**
  * Normalize official app-server notifications into Conflux's replayable
@@ -11,7 +11,7 @@ import type { ManagedCodexEvent } from "./types.js";
  * would duplicate it).
  */
 
-type EventBody = Pick<ManagedCodexEvent, "type" | "payload">;
+type EventBody = { type: ManagedEventType; payload: Record<string, unknown> };
 
 /** Return the normalized event for a notification, or null to ignore. */
 export function normalizeNotification(method: string, params: unknown): EventBody | null {
@@ -119,17 +119,6 @@ function itemOf(params: unknown): ItemShape | null {
     server: typeof item.server === "string" ? item.server : undefined,
     tool: typeof item.tool === "string" ? item.tool : undefined,
   };
-}
-
-/** Is this notification a terminal turn completion (drives run finality)? */
-export function isTerminalNotification(method: string): boolean {
-  return method === "turn/completed";
-}
-
-/** Extract the agent-visible final message from a completed agentMessage item. */
-export function finalTextFromItem(item: unknown): string | null {
-  const shape = itemOf({ item });
-  return shape?.type === "agentMessage" && typeof shape.text === "string" ? shape.text : null;
 }
 
 /**

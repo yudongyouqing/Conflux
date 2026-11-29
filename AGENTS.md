@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltchat`). The server and CLI live in `apps/server/src`; HTTP routes, core SQLite logic, MCP integration, and CLI commands are separated by directory. The React Flow web UI is in `apps/web/src`, with web tests in `apps/web/test`. Shared TypeScript contracts are in `packages/shared/src`. Electron packaging and desktop tests are in `apps/desktop`. Repository automation lives in `scripts` and `.github`; design specifications and implementation plans belong under `docs/superpowers`.
+This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltchat`). The server and CLI live in `apps/server/src`; HTTP routes, core SQLite logic, MCP integration, and CLI commands are separated by directory. The Mica external-terminal bridge is isolated in `apps/server/src/core/mica` (CLI control channel via shell-free execFile/spawn plus a single-watch process-level singleton that mirrors thread state onto tab badges and auto-clears stale pane bindings; panes auto-bind through the injected `MICA_PANE_ID` env for hooks and stdio MCP or the `X-Conflux-Mica-Pane-Id` header for streamable HTTP MCP — remote hosts never inherit local env — while `list_peers` exposes each peer's `mica_pane_id`, the read-only `read_mica_snapshot` tool lets agents pull side-effect-free terminal snapshots, and the UI flags non-zero pane exits with a one-click send-snapshot-to-agent loop). The React Flow web UI is in `apps/web/src`, with web tests in `apps/web/test`. Shared TypeScript contracts are in `packages/shared/src`. Electron packaging and desktop tests are in `apps/desktop`. Repository automation lives in `scripts` and `.github`; design specifications and implementation plans belong under `docs/superpowers`.
 
 ## Build, Test, and Development Commands
 
@@ -13,6 +13,7 @@ This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltch
 - `npm test -w apps/web` runs web unit tests.
 - `npm run test:desktop` runs Electron/desktop tests.
 - `npm run lint` checks server, web, and shared TypeScript with ESLint.
+- `npm run check:tokens` validates design-token rules on web source files.
 - `npm run format` formats supported TypeScript, TSX, and CSS files.
 - `npm run dev:server` and `npm run dev:web` start local development services.
 - `npm run check:secrets` scans the repository for accidentally committed secrets.
@@ -23,7 +24,7 @@ Use TypeScript with two-space indentation, semicolons, and double quotes, matchi
 
 ## Testing Guidelines
 
-Tests use Node's built-in test runner with `tsx`; name files `*.test.ts` (desktop tests use `*.test.cjs`). Place tests beside the owning workspace's test directory and describe behavior in test names. Add focused regression coverage for changed contracts, then run the affected workspace suite and `npm run build`. UI changes should also be checked at desktop and narrow viewport sizes when layout is involved, and every component must use the design tokens defined in `docs/DESIGN-TOKENS.md` (no raw gray scales, IBM Plex type, three-tier shadows, 10px floor).
+Tests use Node's built-in test runner with `tsx`; name files `*.test.ts` (desktop tests use `*.test.cjs`). Place tests beside the owning workspace's test directory and describe behavior in test names. Add focused regression coverage for changed contracts, then run the affected workspace suite and `npm run build`. UI changes should also be checked at desktop and narrow viewport sizes when layout is involved, and every component must use the design tokens defined in `docs/DESIGN-TOKENS.md` (no raw gray scales, IBM Plex type, three-tier shadows, 11px floor).
 
 ## Commit & Pull Request Guidelines
 
