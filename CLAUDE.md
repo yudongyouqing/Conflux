@@ -40,12 +40,9 @@ npm run format             # prettier
 
 - `apps/server/src/core/` 是**唯一业务规则源**；HTTP/MCP/CLI 都是薄适配层，不写业务逻辑。
 - HTTP 路由按资源拆在 `src/http/routes/*.ts`，共享 `ServerContext`（DB + 错误映射 + 审计助手），`server.ts` 只做引导。
-- 唤醒系统独立在 `core/wake/`：`index.ts` 三分诊（忙/空闲/离线）→ `claude.ts`/`codex.ts` 策略 → `launcher.ts` 统一 spawn。提示词一律经 **stdin** 投递（cmd 引号/换行会截断命令行参数——血泪教训）。
-- Codex 的 rollout 读取在 `core/codex-rollout.ts`（纯 IO），标题/busy 派生策略在 `core/codex-titles.ts`。
-- 四条 ask 路径统一走 `core/ask.ts` 的 `askAndMaybeWake`。
-- 受管执行端分层：`core/managed/executor.ts` 是 runtime 无关的调度/状态机（队列、one-turn、exactly-once 终态回写、恢复对账、status/SSE 面）；`core/managed-codex/` 是 Codex 适配器（协议字段、版本闸门、帧归一化），`manager.ts` 只剩组合与进程单例。新运行时接入 = 实现 `core/managed/adapter.ts` 的 RuntimeAdapter。
-- Mica 外部终端桥接独立在 `core/mica/`：`client.ts` 封装 CLI 控制通道（一律 execFile/spawn + `shell:false`，`bad_target` 结构化错误码），`watcher.ts` 单例维护唯一 `mica watch` 订阅（断连退避重连）+ 线程状态→标签徽标同步；pane 消失时自动清 `agent_threads.mica_pane_id` 绑定，CLI 缺失/未运行时全部优雅降级。
-- 进程识别令牌表在 `core/runtime-identity.ts`（live.ts 祖先回溯脚本内嵌了一份副本，改动时需同步）。
+- 原目录集成在 `core/hooks.ts`：本机网络自识别（Tailscale/RFC1918 优先）、Tier-1 原生 CLI hook 安装（claude/codex/agy）、Tier-2 原目录空闲唤醒（严格校验 session_id 与 cwd 存在后无头唤起原目录 CLI；入口 `conflux hook check` / `conflux wake <sessionId>`）。
+- 受管执行端分层：`core/threads/executor.ts`（ThreadManager）是 runtime 无关的调度/状态机（队列、one-turn、exactly-once 终态回写、恢复对账、status/SSE 面）并组合各运行时适配器；`core/managed/adapter.ts` 只保留 RuntimeAdapter 接口；`core/managed-codex|managed-claude|managed-acp/` 是各运行时适配器（协议字段、版本闸门、帧归一化）。新运行时接入 = 实现 RuntimeAdapter。
+- Mica 外部终端桥接独立在 `core/mica/`：`client.ts` 封装 CLI 控制通道（一律 execFile/spawn + `shell:false`，`bad_target` 结构化错误码），`pane-id.ts` 归一 env/请求头里的 pane id，`watcher.ts` 单例维护唯一 `mica watch` 订阅（断连退避重连）+ 线程状态→标签徽标同步；pane 消失时自动清 `agent_threads.mica_pane_id` 绑定，CLI 缺失/未运行时全部优雅降级。绑定入口三通道：Claude hook 与 stdio MCP 读注入的 `MICA_PANE_ID`（`mica new-tab --env` 自动注入），Streamable HTTP MCP 只认 `X-Conflux-Mica-Pane-Id` 头、不读本机 env——远程主机不能继承本机 pane，防跨机冒用。`list_peers` 返回每 peer 的 `mica_pane_id`；`read_mica_snapshot` 只读工具供 Agent 无副作用拉终端快照；UI 侧 pane 非零退出有提示条，可一键把快照发给当前 Agent 排查。
 
 ## 关键约定
 
@@ -53,7 +50,7 @@ npm run format             # prettier
 - **注释不写 GitHub 编号**：issue/PR 号只出现在 commit message 和 PR 描述里；代码注释解释"为什么"，让读者不跳转工单也能看懂。
 - Claude hooks 跑的是 `apps/server/dist/` 编译产物——改 hook 相关逻辑后必须 `npm run build` 才生效。
 - 平台陷阱：仓库源码行尾 LF（`.gitattributes` 归一），但工作副本常为 CRLF；写脚本改文件时锚点匹配要容忍 `\r`。
-- Codex 硬约束：TUI 打开时线程写锁生效，任何进程无法 resume 该会话（"already has an active writer"）；且 codex 给 MCP 子进程净化环境——身份冒用走 pid 钉扎（`wake/launcher.ts`），不走 env。
+- Codex 硬约束：TUI 打开时线程写锁生效，任何进程无法 resume 该会话（"already has an active writer"）；且 codex 给 MCP 子进程净化环境，本机身份只能靠注入的会话 env（如 `MICA_PANE_ID`）与请求头显式传递，不能指望继承。
 - 测试先行：涉及会话生命周期的缺陷先写可复现测试再修；完成声明须附实际跑过的命令与结果。
 
 ## 验证清单（提交前）
