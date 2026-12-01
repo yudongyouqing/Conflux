@@ -99,6 +99,10 @@ jobs:
 
       - name: Build Tauri ${{ matrix.platform }} release
         working-directory: apps/desktop-tauri
+        env:
+          # linuxdeploy's bundled strip fails on Ubuntu 24.04 DT_RELR libraries
+          # and non-ELF prebuild assets during AppImage bundling.
+          NO_STRIP: "true"
         run: npx --yes @tauri-apps/cli@^2 build --config src-tauri/tauri.bundle.conf.json
 
       - name: Upload ${{ matrix.platform }} artifacts
@@ -112,6 +116,7 @@ jobs:
             apps/desktop-tauri/src-tauri/target/release/bundle/macos/*.tar.gz
             apps/desktop-tauri/src-tauri/target/release/bundle/appimage/*.AppImage
             apps/desktop-tauri/src-tauri/target/release/bundle/deb/*.deb
+            apps/desktop-tauri/src-tauri/target/release/bundle/rpm/*.rpm
           if-no-files-found: error
 
   publish:
