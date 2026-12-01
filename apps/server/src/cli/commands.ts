@@ -58,6 +58,7 @@ export function buildCli(_argv?: string[]): Command {
         overrideDataDir: g.dataDir,
         // Real CLI homes are only scanned by the user-facing serve entry.
         discoveryOptions: { enabled: true },
+        federationOptions: { enabled: true, useTailscaleDetector: true },
       });
       const shutdown = async () => {
         await app.close();

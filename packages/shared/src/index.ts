@@ -430,6 +430,48 @@ export interface SystemNetworkInfo {
   port: number;
   mcp_http_url: string;
   hub_url: string;
+  /** Real Tailscale state when the CLI / LocalAPI could be probed. */
+  tailscale?: TailscaleStatusSnapshot;
+}
+
+export interface TailscalePeerInfo {
+  id: string;
+  hostname: string;
+  dns_name: string | null;
+  tailscale_ip: string;
+  online: boolean;
+  os: string | null;
+  conflux_detected: boolean;
+  conflux_url: string | null;
+  conflux_version?: string | null;
+}
+
+export interface TailscaleStatusSnapshot {
+  installed: boolean;
+  running: boolean;
+  backend_state: string | null;
+  binary_path: string | null;
+  self_ip: string | null;
+  magic_dns: string | null;
+  https_url: string | null;
+  peers: TailscalePeerInfo[];
+}
+
+export interface FederationNodeInfo {
+  node_id: string;
+  hostname: string;
+  platform: string;
+  version: string;
+  port: number;
+  active_threads: number;
+  locked_threads: number;
+}
+
+export interface FederationSettings {
+  manual_peers: string[];
+  auto_discovery: boolean;
+  /** True when a shared secret is configured; the secret itself never echoes. */
+  has_secret: boolean;
 }
 
 export interface CliProbeEntry {

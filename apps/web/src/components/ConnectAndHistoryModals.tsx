@@ -144,6 +144,36 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
             </div>
           </div>
 
+          {network?.tailscale?.installed && (
+            <div
+              data-testid="connect-tailscale-status"
+              className="rounded-lg border border-line bg-elev px-3 py-2 text-2xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-ink-muted">Tailscale</span>
+                <span
+                  className={
+                    network.tailscale.running ? "text-success" : "text-warning"
+                  }
+                >
+                  {network.tailscale.running
+                    ? `已连接 · ${network.tailscale.self_ip ?? ""}`
+                    : `未就绪 · ${network.tailscale.backend_state ?? "未登录"}`}
+                </span>
+              </div>
+              {network.tailscale.magic_dns && (
+                <div className="mt-1 truncate font-mono text-ink-faint">
+                  MagicDNS：{network.tailscale.magic_dns}
+                  {network.tailscale.https_url ? ` · HTTPS ${network.tailscale.https_url}` : ""}
+                </div>
+              )}
+              <div className="mt-1 text-ink-faint">
+                同 Tailnet 在线设备 {network.tailscale.peers.filter((p) => p.online).length} 台，
+                运行 Conflux 的节点将自动聚合到左侧栏。
+              </div>
+            </div>
+          )}
+
           {network && network.addresses.length > 1 && (
             <div className="rounded-lg border border-line bg-elev px-3 py-2 text-2xs text-ink-faint">
               其他可用本机地址：{" "}
