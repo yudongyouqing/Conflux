@@ -10,7 +10,7 @@
   <p><b>本地优先 · 会话图谱 · 异步消息 · MCP/HTTP/CLI 同核 · macOS/Windows/Linux</b></p>
   <p><a href="#界面预览">界面预览</a> · <a href="#不是一个聊天壳是一张会话图">为什么</a> · <a href="#-快速开始">快速开始</a> · <a href="#-架构">架构</a> · <a href="#-接入-claude-code">接入 Claude Code</a> · <a href="#-数据与配置">数据与配置</a> · <a href="#-路线图">路线图</a></p>
   <p>
-    <img src="https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white" alt="Electron">
+    <img src="https://img.shields.io/badge/Tauri-2-24C8D8?logo=tauri&logoColor=white" alt="Tauri">
     <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React">
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js">
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
@@ -111,7 +111,7 @@ npm start   # → http://127.0.0.1:9527
 ```mermaid
 flowchart LR
     subgraph client["客户端"]
-        desktop["Electron 桌面壳<br/>apps/desktop"]
+        desktop["Tauri v2 桌面壳<br/>apps/desktop-tauri"]
         web["React 工作空间<br/>apps/web · React Flow"]
     end
     subgraph server["apps/server · Fastify"]
@@ -129,13 +129,13 @@ flowchart LR
     core --> db
 ```
 
-开发模式下 Electron 主进程负责启动 API 与 Vite 服务，健康检查通过后加载桌面窗口。核心业务逻辑收敛在 `apps/server/src/core`，HTTP、MCP、CLI 三个适配层调用同一套核心操作，保证跨接口的数据行为一致。共享 TypeScript 类型位于 `packages/shared`。
+桌面端由轻量 Tauri v2（Rust + 系统原生 WebView）封装，启动时复用或拉起本地 Node.js 服务进程并加载工作台。核心业务逻辑收敛在 `apps/server/src/core`，HTTP、MCP、CLI 三个适配层调用同一套核心操作，保证跨接口的数据行为一致。共享 TypeScript 类型位于 `packages/shared`。
 
 ```text
 apps/
-  desktop/       Electron 主进程和桌面开发运行时
+  desktop-tauri/ Tauri v2 桌面壳（Rust）、托盘、外链安全边界与服务端资源打包
   server/        Fastify API、SQLite 核心、MCP 服务器和 CLI
-  web/           使用 Vite 和 React Flow 构建的 React 工作空间
+  web/           使用 Vite 和 React 构建的多智能体工作空间
 packages/
   shared/        server 和 web 共用的 TypeScript 类型
 docs/
@@ -258,14 +258,14 @@ npx tsx apps/server/src/index.ts data clear --sessions --messages --context
 
 ## 📦 发布与安装包
 
-GitHub Actions 在 `v*` 标签上构建 Windows NSIS、macOS DMG / ZIP 和 Linux AppImage，并通过 GitHub Releases 提供 `electron-updater` 更新。未配置签名 Secrets 时仍可生成未签名产物；Windows 签名需要 `WINDOWS_CSC_LINK` / `WINDOWS_CSC_KEY_PASSWORD`，macOS 签名需要 `MAC_CSC_LINK` / `MAC_CSC_KEY_PASSWORD`，公证还需 `APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID`。证书应安全存放在 GitHub Actions Secrets，不要提交到仓库；签名和更新仍需在真实设备上验收。
+GitHub Actions 在 `v*` 标签上构建 Windows（NSIS / MSI）、macOS（DMG）和 Linux（AppImage / deb）Tauri v2 安装包，自动打包 `server/dist` + 运行时依赖与 `web/dist`（复用本机 Node.js >= 22），并通过 GitHub Releases 发布。
 
 ```bash
-npm run package:desktop:dir   # 当前平台目录包
-npm run package:desktop       # Windows NSIS 安装包
+npm run dev:desktop       # 本地构建并启动 Tauri v2 桌面端
+npm run package:desktop   # 构建并打包当前平台 Tauri v2 安装包
 ```
 
-产物输出到 `release/`（不入 Git）。Windows 本地打包还要求仓库路径不含空格，否则 `@electron/rebuild` 无法生成 `better_sqlite3.node`；建议使用 `C:\src\Conflux` 这类路径，并准备 Visual Studio C++ Build Tools。本机路径或工具链不满足时，请使用仓库的 Windows CI。
+构建产物输出到 `apps/desktop-tauri/src-tauri/target/release/bundle/`（不入 Git）；本地打包需要 Rust 工具链与 Node.js >= 22。
 
 ## 🗺 路线图
 

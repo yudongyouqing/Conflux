@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Conflux（兼容别名 muiltchat）：本地优先的 AI 编程会话协作工作空间。Electron 桌面壳 + React 工作空间 + Fastify/SQLite 内核，MCP/HTTP/CLI 三接口共用同一 core。
+Conflux（兼容别名 muiltchat）：本地优先的 AI 编程会话协作工作空间。Tauri v2 桌面壳 + React 工作空间 + Fastify/SQLite 内核，MCP/HTTP/CLI 三接口共用同一 core。
 
 ## 分支流向
 
@@ -21,12 +21,12 @@ Agent 协作规矩：
 ## 常用命令
 
 ```bash
-npm run dev:desktop        # Electron 开发模式（唯一推荐入口，自动起 server+vite）
+npm run dev:desktop        # Tauri v2 桌面开发模式（自动构建并复用/拉起本地 server）
 npm run dev:all            # 同 dev:desktop（别名）；纯浏览器栈用 dev:web-stack
 npm test -w apps/server    # server 回归测试（core 层）
 npm run test:process-e2e -w apps/server  # 运行实例真实子进程 E2E（串行执行，勿与并行套件同时跑）
 npm test -w apps/web       # web 单元测试
-npm run test:desktop       # Electron/桌面端测试
+npm run test:desktop       # Tauri v2 桌面端测试（打包脚本单测 + Rust cargo test）
 npm run build              # shared → server → web 全量构建
 npm run lint               # eslint（server/web/shared 源码）
 npm run check:tokens       # 设计令牌静态校验

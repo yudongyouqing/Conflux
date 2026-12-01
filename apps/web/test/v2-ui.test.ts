@@ -47,6 +47,7 @@ const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { RightInspector } = await import("../src/components/RightInspector.tsx");
 const { RoomView } = await import("../src/components/RoomView.tsx");
 const { WorkflowView } = await import("../src/components/WorkflowView.tsx");
+const { isMacDesktopShell, MacOsTitlebar } = await import("../src/components/MacOsTitlebar.tsx");
 const { BUILTIN_THEMES, setActiveCustomTheme } = await import("../src/theme.ts");
 
 function withQueryClient(node: React.ReactElement) {
@@ -695,5 +696,20 @@ describe("Conflux v2 Web UI components", () => {
     assert.equal(nativeCalls.at(-1), "dark");
 
     delete (globalThis as { confluxDesktop?: unknown }).confluxDesktop;
+  });
+
+  it("MacOsTitlebar detects macOS desktop shells only and renders a draggable traffic-light safe bar", () => {
+    assert.equal(isMacDesktopShell({}), false);
+    assert.equal(isMacDesktopShell({ confluxDesktop: { isTauri: true, platform: "win32" } }), false);
+    assert.equal(isMacDesktopShell({ confluxDesktop: { isTauri: true, platform: "linux" } }), false);
+    assert.equal(isMacDesktopShell({ confluxDesktop: { isTauri: true, platform: "darwin" } }), true);
+    assert.equal(isMacDesktopShell({ confluxDesktop: { isElectron: true, platform: "darwin" } }), true);
+
+    const view = render(React.createElement(MacOsTitlebar, { activeTitle: "Mica Agent" }));
+    const bar = view.getByTestId("macos-titlebar");
+    assert.equal(bar.hasAttribute("data-tauri-drag-region"), true);
+    assert.ok(bar.className.includes("cfx-titlebar-drag"));
+    assert.ok(bar.className.includes("pl-20"));
+    assert.match(bar.textContent ?? "", /Conflux — Mica Agent/);
   });
 });
