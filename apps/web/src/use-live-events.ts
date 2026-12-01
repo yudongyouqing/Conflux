@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { LiveEventEnvelope } from "@conflux/shared";
+import type { LiveEventEnvelope, ThreadTranscriptResponse, TranscriptItem } from "@conflux/shared";
 import { apiUrl } from "./api";
 
 /**
@@ -77,6 +77,38 @@ export function useLiveEvents(enabled = true): void {
                 void qc.invalidateQueries({ queryKey: ["thread-detail", parsed.thread_id] });
                 void qc.invalidateQueries({ queryKey: ["mica-snapshot", parsed.thread_id] });
               }
+              break;
+            case "session.lock_changed":
+              void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+              void qc.invalidateQueries({ queryKey: ["graph"] });
+              if (parsed.thread_id) {
+                void qc.invalidateQueries({ queryKey: ["thread-detail", parsed.thread_id] });
+              }
+              break;
+            case "transcript.delta": {
+              if (!parsed.thread_id) break;
+              const key = ["thread-transcript", parsed.thread_id] as const;
+              const current = qc.getQueryData<ThreadTranscriptResponse>(key);
+              const nextCursor = typeof parsed.payload.next_cursor === "number" ? parsed.payload.next_cursor : null;
+              const deltaItems = Array.isArray(parsed.payload.items)
+                ? (parsed.payload.items as TranscriptItem[])
+                : [];
+              if (current && nextCursor !== null && nextCursor > current.next_cursor) {
+                // Merge the incremental batch straight into the cache.
+                qc.setQueryData(key, {
+                  ...current,
+                  items: [...current.items, ...deltaItems],
+                  next_cursor: nextCursor,
+                });
+              } else if (!current) {
+                // No initial load yet: let the query fetch the tail once.
+                void qc.invalidateQueries({ queryKey: key });
+              }
+              break;
+            }
+            case "federation.updated":
+              void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+              void qc.invalidateQueries({ queryKey: ["graph"] });
               break;
           }
         } catch {

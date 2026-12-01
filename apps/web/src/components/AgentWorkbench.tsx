@@ -7,9 +7,11 @@ import type {
   Message,
   ProjectFileMatch,
   RuntimeId,
+  TakeoverMode,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadEvent,
+  TranscriptItem,
 } from "@conflux/shared";
 import {
   AlertTriangle,
@@ -20,7 +22,9 @@ import {
   ChevronRight,
   Cpu,
   FileCode2,
+  GitBranch,
   History,
+  Lock,
   PhoneOff,
   RotateCcw,
   Send,
@@ -32,7 +36,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useThreadDetail, useThreadEvents } from "../hooks";
+import { useTakeoverSettings, useThreadDetail, useThreadEvents, useThreadTranscript } from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { MarkdownText } from "./MarkdownText";
 import { RuntimeGlyph } from "./brand-icons";
@@ -311,6 +315,103 @@ function ThinkingRow({ text }: { text: string }) {
   );
 }
 
+const LOCK_SOURCE_LABELS: Record<string, string> = {
+  local_scanner: "本机探测",
+  managed_executor: "受管执行",
+  hook: "Hook 上报",
+  remote_federation: "远程节点",
+};
+
+function TranscriptToolRow({ item }: { item: TranscriptItem }) {
+  const [expanded, setExpanded] = useState(false);
+  const isResult = item.kind === "tool_result";
+  return (
+    <div className="border-l-2 border-line pl-3">
+      <button
+        type="button"
+        data-testid="transcript-tool-row"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+        <span className="truncate font-mono text-2xs font-medium text-ink">
+          {isResult ? `${item.tool_name ?? "工具"} · 结果` : (item.tool_name ?? "工具调用")}
+        </span>
+      </button>
+      {expanded && (
+        <div className="mt-1 space-y-1.5 pb-1">
+          {item.tool_input && (
+            <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap">
+              {item.tool_input}
+            </pre>
+          )}
+          {item.text && (
+            <pre className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap">
+              {item.text}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Read-only stream of an externally observed session's on-disk transcript. */
+function TranscriptView({ items, runtime }: { items: TranscriptItem[]; runtime: RuntimeId }) {
+  if (items.length === 0) {
+    return (
+      <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
+        该会话暂无可展示的对话记录（transcript 为空或尚未写入），运行中的输出会实时追加到这里。
+      </div>
+    );
+  }
+  return (
+    <div data-testid="thread-transcript-view" className="space-y-4">
+      {items.map((item) => {
+        if (item.kind === "thinking") {
+          return <ThinkingRow key={item.id} text={item.text} />;
+        }
+        if (item.kind === "tool_use" || item.kind === "tool_result") {
+          return <TranscriptToolRow key={item.id} item={item} />;
+        }
+        if (item.kind === "summary") {
+          return (
+            <div key={item.id} className="font-mono text-2xs text-ink-faint">
+              {item.text}
+            </div>
+          );
+        }
+        if (item.role === "user") {
+          return (
+            <div
+              key={item.id}
+              className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink"
+            >
+              <MarkdownText>{item.text}</MarkdownText>
+            </div>
+          );
+        }
+        return (
+          <div key={item.id} className="space-y-1.5">
+            <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
+              <RuntimeGlyph runtime={runtime} size={12} />
+              <span className="font-medium text-ink-muted">外部会话</span>
+            </div>
+            <div className="text-[13.5px] leading-relaxed text-ink">
+              <MarkdownText>{item.text}</MarkdownText>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function PeerCallCard({
   call,
   selfThreadId,
@@ -468,6 +569,7 @@ export function AgentWorkbench({
   const qc = useQueryClient();
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
+  const takeoverSettings = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -495,6 +597,13 @@ export function AgentWorkbench({
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
 
+  const showTranscript = Boolean(
+    thread && thread.kind === "external" && thread.transcript_available,
+  );
+  const transcriptQuery = useThreadTranscript(threadId, showTranscript);
+  const transcriptItems = transcriptQuery.data?.items ?? [];
+  const sessionLocked = thread?.lock?.locked === true;
+
   const timeline = useMemo(() => buildTimeline(events), [events]);
 
   const checkpointByRun = useMemo(() => {
@@ -507,7 +616,7 @@ export function AgentWorkbench({
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, pendingApprovals.length]);
+  }, [timeline.length, pendingApprovals.length, transcriptItems.length]);
 
   const acpProbe = cliProbes.find((p) => p.runtime === "acp");
   const forkChoices: RuntimeId[] = acpProbe?.available
@@ -585,8 +694,21 @@ export function AgentWorkbench({
     setActionError(null);
     try {
       if (thread?.kind === "external") {
-        await api.createMeshCall({ to_thread: threadId, question: trimmed });
-        setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
+        if (thread.origin === "observed") {
+          // Locally discovered sessions are driven through the takeover path
+          // (unified lock + original-cwd resume / worktree fork).
+          const defaultMode: TakeoverMode = takeoverSettings.data?.takeover_mode ?? "resume_wait";
+          const res = await api.takeoverThread(threadId, { prompt: trimmed, mode: defaultMode });
+          setActionNotice(
+            res.mode === "worktree_fork"
+              ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
+              : "已在原目录恢复原会话执行，执行期间保持锁定",
+          );
+          if (res.mode === "worktree_fork") onSelectThread(res.thread.id);
+        } else {
+          await api.createMeshCall({ to_thread: threadId, question: trimmed });
+          setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
+        }
       } else if (deliveryMode === "steer") {
         await api.steerThread(threadId, trimmed);
       } else {
@@ -599,6 +721,23 @@ export function AgentWorkbench({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleWorktreeFork = async () => {
+    if (!thread) return;
+    setActionError(null);
+    try {
+      const res = await api.takeoverThread(threadId, {
+        prompt: prompt.trim(),
+        mode: "worktree_fork",
+      });
+      setPrompt("");
+      setActionNotice(`已在独立 Worktree 创建新会话「${res.thread.name}」（原会话不受干扰）`);
+      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      onSelectThread(res.thread.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -740,6 +879,16 @@ export function AgentWorkbench({
       {/* Spacious 100%-wide execution stream */}
       <div data-testid="workbench-timeline" className="flex-1 overflow-y-auto px-5 py-6 lg:px-8">
         <div className="mx-auto max-w-[840px] space-y-5">
+          {showTranscript && (
+            <>
+              <div className="flex items-center gap-2 text-2xs text-ink-faint">
+                <FileCode2 className="h-3 w-3" />
+                <span>外部会话只读同步（本地 transcript 实时追加）</span>
+                {transcriptQuery.data?.has_more_before && <span>· 更早历史未加载</span>}
+              </div>
+              <TranscriptView items={transcriptItems} runtime={thread.runtime} />
+            </>
+          )}
           {relatedPeerCalls.length > 0 && (
             <div data-testid="workbench-peer-calls" className="space-y-2">
               {relatedPeerCalls.map((call) => (
@@ -759,7 +908,10 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {timeline.length === 0 && pendingApprovals.length === 0 && relatedPeerCalls.length === 0 && (
+          {timeline.length === 0 &&
+            pendingApprovals.length === 0 &&
+            relatedPeerCalls.length === 0 &&
+            !showTranscript && (
             <div className="py-16 text-center">
               <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-paper text-ink-muted">
                 <RuntimeGlyph runtime={thread.runtime} size={18} />
@@ -895,6 +1047,36 @@ export function AgentWorkbench({
         </div>
       </div>
 
+      {/* Unified execution lock: local or remote, input freezes while running */}
+      {sessionLocked && thread && (
+        <div
+          data-testid="session-lock-banner"
+          className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning-soft/30 px-5 py-2 lg:px-8"
+        >
+          <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
+          <span className="min-w-0 flex-1 truncate text-xs text-warning">
+            该会话正在 {thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁
+            {thread.lock?.source && (
+              <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
+                {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
+              </span>
+            )}
+          </span>
+          {thread.lock?.reason !== "remote_disconnected" && (
+            <button
+              type="button"
+              data-testid="lock-worktree-fork-btn"
+              disabled={sending}
+              onClick={() => void handleWorktreeFork()}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-warning/40 px-2 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-50"
+            >
+              <GitBranch className="h-3 w-3" />
+              改用 Worktree 新开分支会话
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Conductor Bottom Composer */}
       <div className="shrink-0 border-t border-line bg-surface px-5 py-3.5 lg:px-8">
         <div className="mx-auto max-w-[840px]">
@@ -928,6 +1110,7 @@ export function AgentWorkbench({
               data-testid="workbench-composer-input"
               rows={2}
               value={prompt}
+              disabled={sessionLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onKeyDown={(e) => {
                 if (atQuery !== null && atMatches.length > 0) {
@@ -957,11 +1140,15 @@ export function AgentWorkbench({
                 }
               }}
               placeholder={
-                thread.kind === "external"
-                  ? "发送消息到外部终端 MCP 收件箱..."
-                  : isBusy
-                    ? "输入 Steer 纠偏指令或排队消息..."
-                    : "输入编码指令... (@ 检索文件，Enter 发送)"
+                sessionLocked
+                  ? "会话运行中已锁定，等待本轮结束..."
+                  : thread.kind === "external"
+                    ? thread.origin === "observed"
+                      ? "解锁后按接管模式发送（Resume 原会话 / Worktree 新开）..."
+                      : "发送消息到外部终端 MCP 收件箱..."
+                    : isBusy
+                      ? "输入 Steer 纠偏指令或排队消息..."
+                      : "输入编码指令... (@ 检索文件，Enter 发送)"
               }
               className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-ink placeholder:text-ink-faint focus:outline-none"
             />
@@ -1055,13 +1242,13 @@ export function AgentWorkbench({
                 )}
                 <button
                   type="button"
-                  disabled={sending || !prompt.trim()}
+                  disabled={sessionLocked || sending || !prompt.trim()}
                   data-testid="composer-send-btn"
                   onClick={() => void handleSend("queue")}
                   className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
                 >
                   <Send className="h-3 w-3" />
-                  {isBusy ? "排队" : "发送"}
+                  {sessionLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                 </button>
               </div>
             </div>

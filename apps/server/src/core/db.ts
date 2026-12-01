@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 23;
+export const SCHEMA_VERSION = 24;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -156,6 +156,9 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   pr_url                 TEXT,
   preview_url            TEXT,
   external_session_id    TEXT,
+  origin                 TEXT NOT NULL DEFAULT 'managed',
+  transcript_path        TEXT,
+  source_variant         TEXT,
   model                  TEXT,
   instructions           TEXT,
   extra_env              TEXT,
@@ -173,6 +176,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
 CREATE INDEX IF NOT EXISTS idx_threads_project ON agent_threads(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_threads_workdir ON agent_threads(workdir, state);
 CREATE INDEX IF NOT EXISTS idx_threads_kind_state ON agent_threads(kind, state);
+CREATE INDEX IF NOT EXISTS idx_threads_runtime_ext ON agent_threads(runtime, external_session_id);
 
 CREATE TABLE IF NOT EXISTS agent_templates (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,6 +417,15 @@ export function openDb(config: Config): DB {
     }
     if (!threadCols.has("mica_pane_id")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN mica_pane_id INTEGER`);
+    }
+    if (!threadCols.has("origin")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN origin TEXT NOT NULL DEFAULT 'managed'`);
+    }
+    if (!threadCols.has("transcript_path")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN transcript_path TEXT`);
+    }
+    if (!threadCols.has("source_variant")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN source_variant TEXT`);
     }
     const msgCols = new Set(
       (db.pragma("table_info(messages)") as Array<{ name: string }>).map((c) => c.name),

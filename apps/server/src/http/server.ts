@@ -28,6 +28,11 @@ import {
   setThreadManager,
   type ThreadManagerOptions,
 } from "../core/threads/executor.js";
+import {
+  DiscoveryCoordinator,
+  type DiscoveryOptions,
+} from "../core/discovery/coordinator.js";
+import { setDiscoveryCoordinator } from "../core/discovery/registry.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -36,6 +41,11 @@ export interface HttpServerOptions {
   overrideDataDir?: string;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
+  /**
+   * Local multi-runtime session discovery. Disabled by default so tests never
+   * touch the developer's real CLI homes; the `conflux serve` entry opts in.
+   */
+  discoveryOptions?: Partial<DiscoveryOptions>;
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
@@ -66,10 +76,21 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   installWorkflowHooks();
   startMicaBridge(db, opts.micaBridgeOptions ?? {});
 
+  const discovery = new DiscoveryCoordinator(db, opts.discoveryOptions ?? {});
+  if (discovery.opts.enabled) {
+    setDiscoveryCoordinator(db, discovery);
+    discovery.start();
+  }
+  // Exposed for integration tests that need to drive scans deterministically.
+  (app as FastifyInstance & { confluxDiscovery?: DiscoveryCoordinator }).confluxDiscovery =
+    discovery;
+
   let resourcesClosed = false;
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
+    discovery.stop();
+    setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
     await stopMicaBridge();
     await threadManager.shutdown();

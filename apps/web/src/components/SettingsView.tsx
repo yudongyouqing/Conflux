@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import type { CliProbeEntry, RuntimeSettings } from "@conflux/shared";
-import { RefreshCw, Save } from "lucide-react";
+import type { CliProbeEntry, RuntimeSettings, TakeoverMode } from "@conflux/shared";
+import { GitBranch, RefreshCw, Save, Timer } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useMicaStatus, useSettings } from "../hooks";
+import { useMicaStatus, useSettings, useTakeoverSettings } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
 import { RuntimeGlyph } from "./brand-icons";
 
@@ -16,6 +16,32 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
   const qc = useQueryClient();
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
+  const takeoverQuery = useTakeoverSettings();
+  const [takeoverMode, setTakeoverMode] = useState<TakeoverMode | null>(null);
+  const [takeoverSaving, setTakeoverSaving] = useState(false);
+
+  const effectiveTakeoverMode: TakeoverMode = takeoverMode ?? takeoverQuery.data?.takeover_mode ?? "resume_wait";
+
+  useEffect(() => {
+    if (takeoverQuery.data?.takeover_mode && takeoverMode === null) {
+      setTakeoverMode(takeoverQuery.data.takeover_mode);
+    }
+  }, [takeoverQuery.data, takeoverMode]);
+
+  const handleTakeoverModeChange = async (mode: TakeoverMode) => {
+    setTakeoverMode(mode);
+    setTakeoverSaving(true);
+    setNotice(null);
+    try {
+      await api.saveTakeoverSettings(mode);
+      void qc.invalidateQueries({ queryKey: ["takeover-settings"] });
+      setNotice(mode === "resume_wait" ? "接管策略：Resume 原会话" : "接管策略：Worktree 新开会话");
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTakeoverSaving(false);
+    }
+  };
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [saving, setSaving] = useState(false);
@@ -76,6 +102,58 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
             </span>
           )}
         </div>
+
+        {/* External session takeover policy */}
+        <section className="space-y-3 border-b border-line pb-6">
+          <div className="text-xs font-medium text-ink">外部会话接管策略</div>
+          <p className="text-2xs text-ink-faint">
+            对本机探测到的 Claude / Codex / AGY 会话发送消息时的默认方式；运行中被统一锁保护的会话会在解锁后自动放行。
+          </p>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              data-testid="takeover-mode-resume-wait"
+              disabled={takeoverSaving}
+              onClick={() => void handleTakeoverModeChange("resume_wait")}
+              className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                effectiveTakeoverMode === "resume_wait"
+                  ? "border-accent bg-accent-soft"
+                  : "border-line bg-elev hover:bg-tile-hover"
+              }`}
+            >
+              <Timer className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${effectiveTakeoverMode === "resume_wait" ? "text-accent" : "text-ink-faint"}`} />
+              <div>
+                <div className={`text-xs font-medium ${effectiveTakeoverMode === "resume_wait" ? "text-accent" : "text-ink"}`}>
+                  Resume 原会话（运行中上锁等待结束）
+                </div>
+                <div className="mt-0.5 text-2xs text-ink-faint">
+                  按原目录 + 会话 ID 续聊；目标运行中时拒绝抢占并保持锁定。
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              data-testid="takeover-mode-worktree-fork"
+              disabled={takeoverSaving}
+              onClick={() => void handleTakeoverModeChange("worktree_fork")}
+              className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                effectiveTakeoverMode === "worktree_fork"
+                  ? "border-accent bg-accent-soft"
+                  : "border-line bg-elev hover:bg-tile-hover"
+              }`}
+            >
+              <GitBranch className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${effectiveTakeoverMode === "worktree_fork" ? "text-accent" : "text-ink-faint"}`} />
+              <div>
+                <div className={`text-xs font-medium ${effectiveTakeoverMode === "worktree_fork" ? "text-accent" : "text-ink"}`}>
+                  Worktree 新开会话
+                </div>
+                <div className="mt-0.5 text-2xs text-ink-faint">
+                  在隔离 Git Worktree 分叉独立会话，不干扰运行中的原会话。
+                </div>
+              </div>
+            </button>
+          </div>
+        </section>
 
         {/* Appearance */}
         <section className="space-y-3 border-b border-line pb-6">

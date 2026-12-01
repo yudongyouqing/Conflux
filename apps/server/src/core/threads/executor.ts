@@ -34,6 +34,7 @@ import {
   rollbackToCheckpoint,
 } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
+import { getDiscoveryCoordinator } from "../discovery/registry.js";
 import {
   appendThreadEvent,
   assertDirectoryWritable,
@@ -174,10 +175,17 @@ export class ThreadManager {
 
   decorateThread(thread: AgentThread): AgentThread {
     const adapter = this.adapters[thread.runtime];
+    const coordinator = getDiscoveryCoordinator(this.db);
     return {
       ...thread,
       live: thread.kind === "managed" ? this.live.has(thread.id) : thread.state !== "stopped",
       supports_steer: thread.kind === "managed" && typeof adapter?.steerTurn === "function",
+      ...(coordinator
+        ? {
+            lock: coordinator.computeEffectiveLock(thread),
+            transcript_available: coordinator.isTranscriptAvailable(thread),
+          }
+        : {}),
     };
   }
 

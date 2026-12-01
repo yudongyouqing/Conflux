@@ -91,15 +91,15 @@ export function createProject(
 }
 
 /**
- * Find or automatically create a Project for an external MCP session's project_dir.
- * Returns null when the directory does not exist on disk.
+ * Find an already-registered Project matching this directory (exact path or a
+ * subdir of a project root) WITHOUT creating one. Used by passive discovery:
+ * observed external sessions must never mint junk project rows.
  */
-export function ensureProjectForDir(db: DB, dir: string | null | undefined): Project | null {
+export function findExistingProjectForDir(db: DB, dir: string | null | undefined): Project | null {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
   const existing = findProjectByPath(db, abs);
   if (existing) return existing;
-  // Also match when the dir is inside an existing project root (e.g. a worktree or subdir).
   const norm = normalizePathKey(abs);
   for (const proj of listProjects(db)) {
     const rootKey = normalizePathKey(proj.root_path);
@@ -107,6 +107,18 @@ export function ensureProjectForDir(db: DB, dir: string | null | undefined): Pro
       return proj;
     }
   }
+  return null;
+}
+
+/**
+ * Find or automatically create a Project for an external MCP session's project_dir.
+ * Returns null when the directory does not exist on disk.
+ */
+export function ensureProjectForDir(db: DB, dir: string | null | undefined): Project | null {
+  if (!dir?.trim()) return null;
+  const abs = resolve(dir.trim());
+  const existing = findExistingProjectForDir(db, abs);
+  if (existing) return existing;
   if (!existsSync(abs) || !statSync(abs).isDirectory()) return null;
   return createProject(db, { root_path: abs });
 }
