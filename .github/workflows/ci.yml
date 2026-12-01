@@ -55,6 +55,8 @@ jobs:
         with:
           workspaces: apps/desktop-tauri/src-tauri
       - run: npm ci
+      # apps/desktop-tauri pretest builds @conflux/shared and conflux-web so
+      # tauri::generate_context!() finds frontendDist on a fresh checkout.
       - run: npm run test:desktop
 
   web-tests:
