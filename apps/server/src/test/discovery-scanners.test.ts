@@ -211,6 +211,140 @@ test("agy scanner locks via presence lock + active transcript and unlocks when p
   }
 });
 
+test("agy dead-pid presence lock releases immediately and opaque stale locks expire by silence", () => {
+  const root = tempDir("cfx-agy-root2-");
+  const dead = spawnSync(process.execPath, ["-e", ""]);
+  try {
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+
+    // Dead pid inside the lock file: unlock immediately, no 5-minute wait.
+    const convDead = "conv-dead-1";
+    const t1 = join(root, "brain", convDead, ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(t1, `${JSON.stringify({ type: "user", content: "进行中", timestamp: new Date().toISOString() })}\n`);
+    ensureFile(join(root, "presence", `${convDead}.lock`), JSON.stringify({ pid: dead.pid }));
+    touch(t1);
+    assert.equal(
+      scanner.scan().find((s) => s.external_session_id === convDead)!.lock.locked,
+      false,
+      "dead presence pid unlocks at once",
+    );
+
+    // Opaque lock (no pid): a crash-left .lock expires once the transcript has
+    // been silent beyond the stale window instead of locking forever.
+    const convOpaque = "conv-opaque-2";
+    const t2 = join(root, "brain", convOpaque, ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(t2, `${JSON.stringify({ type: "user", content: "卡住的会话", timestamp: new Date().toISOString() })}\n`);
+    ensureFile(join(root, "presence", `${convOpaque}.lock`), "{}");
+    touch(t2, Date.now() - 6 * 60 * 1000);
+    assert.equal(
+      scanner.scan().find((s) => s.external_session_id === convOpaque)!.lock.locked,
+      false,
+      "opaque lock past the stale window unlocks",
+    );
+
+    // The same opaque lock with a recent transcript stays locked.
+    touch(t2, Date.now());
+    assert.equal(
+      scanner.scan().find((s) => s.external_session_id === convOpaque)!.lock.locked,
+      true,
+      "fresh opaque lock with unclosed tail still locks",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("codex long rollout keeps its real cwd via head-parsed session_meta beyond the tail window", () => {
+  const home = tempDir("cfx-codex-long-");
+  const repo = tempDir("cfx-codex-longrepo-");
+  const now = new Date();
+  const dayDir = join(
+    home,
+    "sessions",
+    String(now.getFullYear()),
+    String(now.getMonth() + 1).padStart(2, "0"),
+    String(now.getDate()).padStart(2, "0"),
+  );
+  const sessionId = "aaaabbbb-cccc-4ddd-8eee-ffff00001111";
+  try {
+    const lines: string[] = [
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "session_meta",
+        payload: { id: sessionId, cwd: repo },
+      }),
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "event_msg",
+        payload: { type: "user_message", message: "长会话的第一条消息" },
+      }),
+    ];
+    // 130 filler events push session_meta far beyond any tail window.
+    for (let i = 0; i < 130; i++) {
+      lines.push(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "event_msg",
+          payload: { type: "agent_message", message: `filler ${i}` },
+        }),
+      );
+    }
+    // Open turn at the very end keeps the session live.
+    lines.push(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: "event_msg",
+        payload: { type: "user_message", message: "还没结束的一轮" },
+      }),
+    );
+    const rollout = join(dayDir, `rollout-2026-12-01T12-00-00-${sessionId}.jsonl`);
+    ensureFile(rollout, `${lines.join("\n")}\n`);
+    touch(rollout);
+
+    const scanner = createCodexScanner({ codexHome: home });
+    const session = scanner.scan().find((s) => s.external_session_id === sessionId);
+    assert.ok(session, "long rollout must be discovered");
+    assert.equal(session.cwd, repo, "cwd must come from the head session_meta, not the tail");
+    // Titles derive from the most recent tail-visible user message.
+    assert.equal(session.title, "还没结束的一轮");
+    assert.equal(session.lock.locked, true, "open trailing user_message within freshness locks");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("claude session without sessions/*.json still resolves the real cwd from transcript records", () => {
+  const home = tempDir("cfx-claude-noreg-");
+  const repo = tempDir("cfx-claude-noregrepo-");
+  const sessionId = "sess-noreg-8888";
+  try {
+    const transcript = join(home, "projects", "C--encoded-legacy", `${sessionId}.jsonl`);
+    // No sessions/<id>.json registry entry at all — records carry the truth.
+    ensureFile(
+      transcript,
+      [
+        JSON.stringify({
+          type: "user",
+          message: { content: "历史会话" },
+          cwd: repo,
+          timestamp: new Date().toISOString(),
+        }),
+      ].join("\n") + "\n",
+    );
+    touch(transcript);
+
+    const scanner = createClaudeScanner({ claudeHome: home });
+    const session = scanner.scan().find((s) => s.external_session_id === sessionId);
+    assert.ok(session, "session without a registry entry must still be discovered");
+    assert.equal(session.cwd, repo, "cwd falls back to the transcript record's real cwd");
+    assert.equal(session.pid, null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("coordinator layers 24h sessions into agent_threads, archives older ones, and dedupes hook threads", async () => {
   const { db, cleanup } = makeDb();
   const home = tempDir("cfx-coord-home-");

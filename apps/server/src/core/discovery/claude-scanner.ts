@@ -23,6 +23,7 @@ interface ProbeCacheEntry {
   pidAlive: boolean;
   lock: SessionLockState;
   title: string | null;
+  cwd: string | null;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -86,6 +87,14 @@ function lastRecordHasPendingWork(records: Record<string, unknown>[]): boolean {
   // Anything after the last assistant reply (fresh user prompt, tool_result,
   // system notice) means the turn is still open.
   return true;
+}
+
+function cwdFromRecords(records: Record<string, unknown>[]): string | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const cwd = records[i]?.cwd;
+    if (typeof cwd === "string" && cwd.trim()) return cwd.trim();
+  }
+  return null;
 }
 
 function titleFromTranscript(path: string): string | null {
@@ -170,15 +179,23 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
   function probe(file: TranscriptFile, meta: ActiveSessionMeta | undefined): ProbeCacheEntry {
     const pidAlive = isPidAlive(meta?.pid);
     const cached = probeCache.get(file.path);
-    if (cached && cached.mtimeMs === file.mtimeMs && cached.pidAlive === pidAlive) {
+    // Locked entries always re-probe: the lock verdict can decay with wall
+    // clock even when neither mtime nor pid state changed.
+    if (
+      cached &&
+      cached.mtimeMs === file.mtimeMs &&
+      cached.pidAlive === pidAlive &&
+      !cached.lock.locked
+    ) {
       return cached;
     }
+    const records = readLastRecords(file.path);
     const entry: ProbeCacheEntry = {
       mtimeMs: file.mtimeMs,
       pidAlive,
       lock: resolveScanLock({
         pidAlive,
-        unclosedTurn: lastRecordHasPendingWork(readLastRecords(file.path)),
+        unclosedTurn: lastRecordHasPendingWork(records),
         mtimeMs: file.mtimeMs,
         host: HOST,
         // Claude emits an explicit end_turn record, so a closed reply unlocks
@@ -186,6 +203,9 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
         requireUnclosed: true,
       }),
       title: cached?.title ?? titleFromTranscript(file.path),
+      // Every Claude transcript record repeats its absolute `cwd`; that is the
+      // authoritative fallback when no live session registry entry exists.
+      cwd: cwdFromRecords(records),
     };
     probeCache.set(file.path, entry);
     return entry;
@@ -194,9 +214,9 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
   function buildSession(file: TranscriptFile, active: Map<string, ActiveSessionMeta>): DiscoveredSession {
     const meta = active.get(file.sessionId);
     const probed = probe(file, meta);
-    // Real cwd comes from the live session registry; the encoded directory
-    // name is only a display-level fallback when the registry is absent.
-    const cwd = meta?.cwd?.trim() || file.encodedCwd;
+    // Priority: live session registry -> transcript records -> encoded dir
+    // name (display-only last resort).
+    const cwd = meta?.cwd?.trim() || probed.cwd || file.encodedCwd;
     return {
       runtime: "claude",
       external_session_id: file.sessionId,

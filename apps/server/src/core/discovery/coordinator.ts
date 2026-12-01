@@ -170,11 +170,10 @@ export class DiscoveryCoordinator {
         if (!session.lock.locked && !recent) continue;
         this.promoteSession(session);
       }
-      // Drop records whose runtime scan no longer reports them.
+      // Drop records the scan no longer reports — including locked ones: a
+      // vanished transcript must never hold a stale lock forever.
       for (const key of [...this.sessionsByKey.keys()]) {
-        if (!seenKeys.has(key) && !this.sessionsByKey.get(key)!.lock.locked) {
-          this.sessionsByKey.delete(key);
-        }
+        if (!seenKeys.has(key)) this.sessionsByKey.delete(key);
       }
       this.syncLockStates();
       this.tailActiveTranscripts();

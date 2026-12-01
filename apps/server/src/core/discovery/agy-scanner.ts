@@ -20,6 +20,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 interface ProbeCacheEntry {
   lockSeen: boolean;
+  pidAlive: boolean | null;
   mtimeMs: number;
   lock: SessionLockState;
   title: string | null;
@@ -133,18 +134,31 @@ export function createAgyScanner(
     presencePid: number | null | undefined,
   ): ProbeCacheEntry {
     const lockSeen = presencePid !== undefined;
+    // null = opaque lock file without a pid; true/false = checked liveness.
+    const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
     const cached = probeCache.get(file.path);
-    if (cached && cached.lockSeen === lockSeen && cached.mtimeMs === file.mtimeMs && !cached.lock.locked) {
+    if (
+      cached &&
+      cached.lockSeen === lockSeen &&
+      cached.pidAlive === pidAlive &&
+      cached.mtimeMs === file.mtimeMs &&
+      !cached.lock.locked
+    ) {
       return cached;
     }
     const records = readLastRecords(file.path);
     const now = Date.now();
-    const pidAlive = presencePid === null || presencePid === undefined ? lockSeen : isPidAlive(presencePid);
     const activeWrite = now - file.mtimeMs < 15_000;
-    const stale = now - file.mtimeMs > 5 * 60_000 && !pidAlive;
-    const locked = lockSeen && !stale && (activeWrite || lastRecordUnclosed(records));
+    let locked = false;
+    if (lockSeen && pidAlive !== false) {
+      // An opaque lock has no pid to vouch for it, so silence past the stale
+      // window must expire it; a live pid keeps the session trusted.
+      const stale = pidAlive === null && now - file.mtimeMs > 5 * 60_000;
+      locked = !stale && (activeWrite || lastRecordUnclosed(records));
+    }
     const entry: ProbeCacheEntry = {
       lockSeen,
+      pidAlive,
       mtimeMs: file.mtimeMs,
       lock: makeLock({ locked, reason: "external_busy", host: HOST }),
       title: cached?.title ?? titleFromRecords(records),

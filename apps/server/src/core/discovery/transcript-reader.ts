@@ -15,6 +15,8 @@ const MAX_READ_CHUNK = 2 * 1024 * 1024;
 export interface TailLine {
   text: string;
   offset: number;
+  /** Byte offset just past this line's terminating newline (covers any \r). */
+  nextOffset: number;
 }
 
 export interface TailResult {
@@ -73,6 +75,9 @@ export function readLinesFrom(path: string, cursor = 0): TailResult {
         lines.push({
           text: buf.toString("utf8", lineStart, i).replace(/\r$/, ""),
           offset: start + lineStart,
+          // Byte-precise end (i + 1 covers the \n; any \r lives inside the
+          // line range), so multi-byte UTF-8 never skews the next cursor.
+          nextOffset: start + i + 1,
         });
       }
       lineStart = i + 1;
@@ -119,9 +124,12 @@ function item(
     timestamp: string;
   },
   offset: number,
+  subIdx?: number,
 ): TranscriptItem {
   return {
-    id: `o${offset}`,
+    // One line can yield several blocks (thinking + tool_use + text); the
+    // sub-index keeps ids unique for list-keyed rendering.
+    id: `o${offset}${subIdx === undefined ? "" : `-${subIdx}`}`,
     raw_offset: offset,
     role: partial.role,
     kind: partial.kind,
@@ -152,7 +160,7 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
     const blocks = asContentBlocks(message.content);
     const toolResults = blocks.filter((b) => b.type === "tool_result");
     if (toolResults.length > 0 && blocks.length === toolResults.length) {
-      return toolResults.map((b) =>
+      return toolResults.map((b, idx) =>
         item(
           {
             role: "tool",
@@ -162,6 +170,7 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
             timestamp: ts(obj.timestamp),
           },
           offset,
+          idx,
         ),
       );
     }
@@ -181,13 +190,21 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
         const think = typeof b.thinking === "string" ? b.thinking : "";
         if (think) {
           out.push(
-            item({ role: "assistant", kind: "thinking", text: think, timestamp: ts(obj.timestamp) }, offset),
+            item(
+              { role: "assistant", kind: "thinking", text: think, timestamp: ts(obj.timestamp) },
+              offset,
+              out.length,
+            ),
           );
         }
       } else if (b.type === "tool_use") {
         if (textBuf.trim()) {
           out.push(
-            item({ role: "assistant", kind: "text", text: textBuf.trim(), timestamp: ts(obj.timestamp) }, offset),
+            item(
+              { role: "assistant", kind: "text", text: textBuf.trim(), timestamp: ts(obj.timestamp) },
+              offset,
+              out.length,
+            ),
           );
           textBuf = "";
         }
@@ -207,13 +224,18 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
               timestamp: ts(obj.timestamp),
             },
             offset,
+            out.length,
           ),
         );
       }
     }
     if (textBuf.trim()) {
       out.push(
-        item({ role: "assistant", kind: "text", text: textBuf.trim(), timestamp: ts(obj.timestamp) }, offset),
+        item(
+          { role: "assistant", kind: "text", text: textBuf.trim(), timestamp: ts(obj.timestamp) },
+          offset,
+          out.length,
+        ),
       );
     }
     return out;
@@ -436,12 +458,16 @@ export function readTranscript(
   let nextCursor = tail.endOffset;
   for (const line of tail.lines) {
     const mapped = parser(line.text, line.offset);
-    if (mapped.length === 0) continue;
+    if (mapped.length === 0) {
+      // Even unparsed lines advance the cursor: their bytes are consumed.
+      nextCursor = line.nextOffset;
+      continue;
+    }
     for (const it of mapped) {
       if (items.length >= limit) return { ...base, available: true, items, next_cursor: nextCursor, has_more_before: tail.hasMoreBefore };
       items.push(it);
     }
-    nextCursor = line.offset + line.text.length + 1;
+    nextCursor = line.nextOffset;
   }
   return { ...base, available: true, items, next_cursor: nextCursor, has_more_before: tail.hasMoreBefore };
 }

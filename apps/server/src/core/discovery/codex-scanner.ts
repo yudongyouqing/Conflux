@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import type { SessionLockState } from "@conflux/shared";
@@ -118,6 +118,51 @@ function readTailRecords(path: string): Record<string, unknown>[] {
 }
 
 /**
+ * `session_meta` (the only record carrying the real cwd + session id) lives on
+ * line 1 of a rollout file; long sessions push it far outside any tail window,
+ * so it must be read from the head explicitly.
+ */
+function readHeadSessionMeta(path: string): { cwd: string; sessionId: string } | null {
+  const head = readHeadLines(path, 16 * 1024);
+  for (const line of head) {
+    try {
+      const parsed = JSON.parse(line);
+      if (!isRecord(parsed) || parsed.type !== "session_meta") continue;
+      const payload = isRecord(parsed.payload) ? parsed.payload : {};
+      const cwd = typeof payload.cwd === "string" ? payload.cwd : "";
+      const id = typeof payload.id === "string" ? payload.id : "";
+      if (cwd && id) return { cwd, sessionId: id };
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function readHeadLines(path: string, maxBytes: number): string[] {
+  let fd: number | -1;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return [];
+  }
+  try {
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, 0);
+    const raw = buf.toString("utf8");
+    // The head may end mid-line; only whole lines are parseable.
+    return raw.split("\n").filter((l, i, arr) => l.trim() && i < arr.length - (raw.endsWith("\n") ? 0 : 1));
+  } catch {
+    return [];
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * A Codex turn is open when the tail contains `turn_context` / `user_message` /
  * `function_call` records after the last `task_complete` / `turn_aborted` /
  * final `agent_message`. The freshness window doubles as the stale guard, so a
@@ -136,36 +181,20 @@ function turnOpenInTail(records: Record<string, unknown>[]): boolean {
   return open;
 }
 
-function sessionMetaFromRecords(records: Record<string, unknown>[]): {
-  cwd: string;
-  sessionId: string;
-} | null {
-  for (const rec of records) {
-    if (rec.type !== "session_meta") continue;
-    const payload = isRecord(rec.payload) ? rec.payload : {};
-    const cwd = typeof payload.cwd === "string" ? payload.cwd : "";
-    const id = typeof payload.id === "string" ? payload.id : "";
-    if (cwd && id) return { cwd, sessionId: id };
-  }
-  return null;
-}
-
-function titleFromRecords(records: Record<string, unknown>[], threadNames: Map<string, string>): {
-  title: string | null;
-  sessionId: string | null;
-} {
-  const metaId = records.find((r) => r.type === "session_meta");
-  const payload = metaId && isRecord(metaId.payload) ? metaId.payload : {};
-  const id = typeof payload.id === "string" ? payload.id : null;
-  if (id && threadNames.has(id)) return { title: threadNames.get(id)!, sessionId: id };
+function titleFromRecords(
+  records: Record<string, unknown>[],
+  threadNames: Map<string, string>,
+  sessionId: string | null,
+): string | null {
+  if (sessionId && threadNames.has(sessionId)) return threadNames.get(sessionId)!;
   for (const rec of records) {
     if (rec.type !== "event_msg") continue;
     const p = isRecord(rec.payload) ? rec.payload : {};
     if (p.type === "user_message" && typeof p.message === "string" && p.message.trim()) {
-      return { title: p.message.trim().replace(/\s+/g, " ").slice(0, 80), sessionId: id };
+      return p.message.trim().replace(/\s+/g, " ").slice(0, 80);
     }
   }
-  return { title: null, sessionId: id };
+  return null;
 }
 
 export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSessionScanner {
@@ -211,11 +240,14 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
       reason: "external_busy",
       host: HOST,
     });
+    // Head-parsed session_meta only changes when the file itself changed.
+    const meta =
+      cached && cached.mtimeMs === file.mtimeMs ? cached.meta : readHeadSessionMeta(file.path);
     const entry: ProbeCacheEntry = {
       mtimeMs: file.mtimeMs,
       lock,
-      meta: sessionMetaFromRecords(records),
-      title: cached?.title ?? titleFromRecords(records, threadNames).title,
+      meta,
+      title: cached?.title ?? titleFromRecords(records, threadNames, meta?.sessionId ?? null),
     };
     probeCache.set(file.path, entry);
     return entry;

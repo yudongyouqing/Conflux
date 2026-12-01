@@ -160,6 +160,111 @@ test("readLinesFrom reads incrementally by byte offset and tolerates a trailing 
   }
 });
 
+test("incremental readTranscript survives CJK / emoji / CRLF across multiple cursor rounds without drift", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfx-reader-cjk-"));
+  try {
+    const file = join(dir, "cjk.jsonl");
+    const rounds: string[][] = [
+      [
+        JSON.stringify({
+          type: "user",
+          message: { content: "帮我重构登录模块 🎯（含中文与 Emoji）" },
+          timestamp: "2026-12-01T10:00:00Z",
+          cwd: "C:\\项目\\my-app",
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "收到 ✅，先看目录结构。" }], stop_reason: "end_turn" },
+          timestamp: "2026-12-01T10:00:05Z",
+        }),
+      ],
+      [
+        JSON.stringify({
+          type: "user",
+          message: { content: "继续，注意 emoji 🚀🚀 与 CRLF 行尾" },
+          timestamp: "2026-12-01T10:01:00Z",
+        }),
+      ],
+      [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "第二轮回复 🧩 结束。" }], stop_reason: "end_turn" },
+          timestamp: "2026-12-01T10:01:30Z",
+        }),
+        JSON.stringify({
+          type: "user",
+          message: { content: "第三轮：再检查一遍 🔍" },
+          timestamp: "2026-12-01T10:02:00Z",
+        }),
+      ],
+    ];
+    const toCrLf = (lines: string[]) => lines.map((l) => `${l}\r\n`).join("");
+
+    // Round 1: initial load from the tail.
+    writeFileSync(file, toCrLf(rounds[0]), "utf8");
+    const r1 = readTranscript({ thread_id: "t", runtime: "claude", transcript_path: file });
+    assert.equal(r1.available, true);
+    assert.equal(r1.items.length, 2);
+    assert.equal(r1.next_cursor, Buffer.byteLength(toCrLf(rounds[0])));
+
+    // Round 2 + 3: append and continue from the previous cursor each time.
+    let cursor = r1.next_cursor;
+    let total = r1.items;
+    for (const round of [rounds[1], rounds[2]]) {
+      writeFileSync(file, toCrLf(round), { flag: "a" });
+      const res = readTranscript(
+        { thread_id: "t", runtime: "claude", transcript_path: file },
+        { cursor },
+      );
+      assert.ok(res.items.length > 0, "appended records must be readable from the cursor");
+      assert.ok(
+        res.items.every((it) => !it.text.includes("\r")),
+        "CRLF terminators must not leak into item text",
+      );
+      total = [...total, ...res.items];
+      cursor = res.next_cursor;
+    }
+    assert.equal(cursor, Buffer.byteLength(toCrLf(rounds.flat())));
+    assert.deepEqual(
+      total.map((it) => it.text),
+      [
+        "帮我重构登录模块 🎯（含中文与 Emoji）",
+        "收到 ✅，先看目录结构。",
+        "继续，注意 emoji 🚀🚀 与 CRLF 行尾",
+        "第二轮回复 🧩 结束。",
+        "第三轮：再检查一遍 🔍",
+      ],
+      "multi-byte + CRLF content must survive cursor chaining with zero drift",
+    );
+
+    // One assistant line splitting into several blocks yields unique ids.
+    const multi = readTranscript({
+      thread_id: "t",
+      runtime: "claude",
+      transcript_path: join(dir, "none.jsonl"),
+    });
+    assert.equal(multi.available, false);
+    const blocks = parseClaudeLine(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "thinking", thinking: "想一想" },
+            { type: "tool_use", name: "Bash", input: { command: "ls" } },
+            { type: "text", text: "跑完了" },
+          ],
+        },
+        timestamp: "2026-12-01T10:03:00Z",
+      }),
+      42,
+    );
+    assert.equal(blocks.length, 3);
+    assert.equal(new Set(blocks.map((b) => b.id)).size, 3, "single-line multi-block ids must be unique");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("HTTP transcript sync + takeover: 409 while locked, worktree fork during lock, resume after unlock", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "cfx-takeover-data-"));
   const repoDir = mkdtempSync(join(tmpdir(), "cfx-takeover-repo-"));
