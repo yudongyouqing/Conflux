@@ -33,6 +33,22 @@
 
 MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查桌面/服务日志、本地服务健康端点和 MCP 宿主连接。
 
+### Tailscale 联邦连不上排查清单
+
+按顺序排查：
+
+1. **监听地址**：默认只绑 `127.0.0.1`，Tailnet 对端连不进来。需要跨机时以 `CONFLUX_HOST=0.0.0.0 conflux serve`（或 `conflux serve -H 0.0.0.0`）启动，端口默认 9527，并确认系统防火墙放行。
+2. **探测与密钥**：设置页「Tailscale 与多机联邦」的节点行点「测试」——`37ms · 版本` 即通；`密钥不符` 表示两端 `federation_secret` 不一致（密钥仅可打印 ASCII，两端留空表示不校验）；`失败` 表示网络不可达或目标不是本机/内网/Tailscale 地址（公网目标会被直接拒绝，防 SSRF）。
+3. **macOS App Store 版 Tailscale**：CLI 不在 PATH。检测按候选路径依次尝试 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH；`tailscale serve` 同样走这套候选，无需手工指定路径。
+4. **浏览器跨机访问**：经 `<machine>.<tailnet>.ts.net` 访问 Web 时，多级 MagicDNS 域名已在 CORS 信任列表；仍被拒时确认访问的域名确实以 `.ts.net` 结尾且带正确的端口。
+5. **远程会话的「异常」表现多为预期**：对端断线期间其线程显示「远程节点连接中断/重连中，屏幕已保护性锁定」，恢复后自动同步；远程线程的右侧 Git/文件/终端/预览面板只显示跨机说明卡片与 SSH 命令（这些操作都在来源机器上执行），不是本机故障。
+
+### Mica 桥接排查
+
+- Conflux 对 Mica 全程优雅降级：CLI 缺失或未运行时，工作台内嵌 Shell 不受影响；`mica` 不在 PATH 时在设置中配置 `mica_path` 后重试。
+- pane 绑定：`MICA_PANE_ID` 只经 hook / stdio MCP 注入，或 Streamable HTTP MCP 的 `X-Conflux-Mica-Pane-Id` 请求头生效（远程主机不继承本机 env，防跨机冒用）；pane 关闭时绑定自动清理；未装 Hook 的会话由 `pane-matcher.ts` 按标题/cwd/空闲度匹配归属，匹配不到是正常降级。
+- 快照只读：`read_mica_snapshot` 无副作用；命令非零退出时提示条可一键把快照发给当前 Agent 排查。
+
 ### 端口已被占用
 
 启动失败时如果看到 `PORT_IN_USE`，先查看占用者：
@@ -157,6 +173,22 @@ The desktop app now runs on Tauri v2 (the old Electron shell is retired, and wit
 This lifecycle describes only the desktop shell. It is not written to the session database and does not change Agent session state. Local service health is measured against `http://127.0.0.1:9527/healthz`; on failure the desktop instance surfaces a startup error but never reclaims MCP sessions.
 
 An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the desktop/service logs, the local service health endpoints, and the MCP host connection separately.
+
+### Tailscale federation connectivity checklist
+
+Work through these in order:
+
+1. **Bind address**: the server binds `127.0.0.1` by default, so Tailnet peers cannot reach it. For cross-machine use start with `CONFLUX_HOST=0.0.0.0 conflux serve` (or `conflux serve -H 0.0.0.0`); the default port is 9527 and the local firewall must allow it.
+2. **Probe & secret**: in Settings → "Tailscale 与多机联邦", press 测试 on a node row — `37ms · version` means healthy; `密钥不符` means the two ends disagree on `federation_secret` (printable ASCII only; blank on both ends disables checking); `失败` means unreachable, or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
+3. **macOS App Store Tailscale**: the CLI is not on PATH. Detection tries `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH in order; `tailscale serve` uses the same candidate chain, no manual path needed.
+4. **Browser cross-machine access**: multi-level `<machine>.<tailnet>.ts.net` MagicDNS origins are on the CORS allow-list; if still blocked, confirm the hostname really ends with `.ts.net` and carries the right port.
+5. **"Broken" remote views are usually by design**: while a peer is offline its threads show the protective "远程节点连接中断/重连中" lock and resync on reconnect; the right-hand Git/Files/Terminal/Preview panes for federated threads show a cross-machine card with an SSH command (those operations run on the origin machine) — not a local fault.
+
+### Mica bridge troubleshooting
+
+- Mica degrades gracefully end to end: a missing or non-running CLI never affects the embedded shell; configure `mica_path` in Settings when `mica` is not on PATH.
+- Pane binding: `MICA_PANE_ID` only takes effect via hooks / stdio MCP injection or the `X-Conflux-Mica-Pane-Id` header on Streamable HTTP MCP (remote hosts never inherit local env); bindings clear automatically when the pane closes; hook-free sessions are matched by `pane-matcher.ts` using title/cwd/idle heuristics — no match is a normal degradation, not an error.
+- Snapshots are read-only: `read_mica_snapshot` has no side effects; the non-zero-exit alert can send the snapshot to the current agent in one click.
 
 ### A port is already in use
 

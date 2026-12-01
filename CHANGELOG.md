@@ -2,14 +2,23 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
-## [Unreleased]
+## [0.4.0] - 未发布 / Unreleased
 
-### Tauri v2 桌面迁移与多机联邦（随 v0.4.0 发布）
+### Tauri v2 桌面迁移（取代 Electron）
 
 - 桌面端全面迁移 Tauri v2：原 Electron 壳退役（含 `electron-updater` 自动更新链路）；`dev:desktop` / `test:desktop` / 打包脚本切换到 `apps/desktop-tauri`，发布流水线产出 Windows NSIS/MSI、macOS DMG、Linux AppImage/deb/rpm 安装包（未签名）。
 - 多运行时本地实时发现：无需安装 Hook 即可探测本机 Claude / Codex / Antigravity 会话（活 PID + 未闭合轮次锁判定、死锁兜底），24 小时活跃分层与历史归档按需搜索导入；`.jsonl` transcript 字节偏移增量只读同步。
 - 统一运行锁：本机与远程会话运行期间工作台输入区自动上锁、结束即解锁；外部会话接管支持 `resume_wait`（原目录续聊，上锁拒绝抢占）与 `worktree_fork`（隔离 worktree 分叉）两种模式。
 - 真实 Tailscale 检测与 Peer-to-Peer 联邦：跨平台 CLI/LocalAPI 探测、多级 `.ts.net` MagicDNS CORS 修复、可选 `tailscale serve` HTTPS；同 Tailnet Conflux 节点自动发现与聚合（远程线程、transcript、takeover 与 mesh 呼叫透明代理，断线保护性锁定）。
+
+### Mica 终端桥 L2
+
+- hook-free 会话的 pane 归属匹配（`pane-matcher.ts`，按标题/cwd/空闲度）；线程停止时锁徽标即时清除；Mica 打开新增 `mode: "split"` 右侧分屏；远程联邦会话防护——只有本机线程可绑定本机 pane。
+
+### 体验打磨（Phase 5）
+
+- 只读 Transcript：tool_use/tool_result 配对折叠卡片（错误高亮、分区复制）、尾部截断提示条、智能粘底滚动与「跳到最新」悬浮按钮、关键字过滤与全部展开/折叠。
+- 远程线程右侧面板统一跨机降级（来源主机/工作目录卡片 + 一键复制 `ssh` 续聊命令），本地查询不再对 `remote::` id 发起无效请求；侧边栏新增「已锁」筛选、节点筛选胶囊与断线主机标注；联邦节点连通性诊断（RTT / 远端版本 / Secret 校验）。
 
 ### 聊天优先工作界面与助手整合
 
