@@ -95,7 +95,10 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   installWorkflowHooks();
   startMicaBridge(db, opts.micaBridgeOptions ?? {});
 
-  const discovery = new DiscoveryCoordinator(db, opts.discoveryOptions ?? {});
+  const discovery = new DiscoveryCoordinator(db, {
+    ...(opts.discoveryOptions ?? {}),
+    threadManager,
+  });
   if (discovery.opts.enabled) {
     setDiscoveryCoordinator(db, discovery);
     discovery.start();

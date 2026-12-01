@@ -15,7 +15,7 @@ import { getSetting, resolveRuntimeExecutable, setSetting } from "../runtime-env
 import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
-import { getThreadManager } from "../threads/executor.js";
+import { getThreadManager, type ThreadManager } from "../threads/executor.js";
 import { getThread, listThreads, upsertObservedThread, updateThread } from "../threads/store.js";
 import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
@@ -45,6 +45,8 @@ export interface DiscoveryOptions {
   archiveWindowMs: number;
   /** Test hook: pin the resume executable per runtime instead of resolving settings. */
   execOverrides?: Partial<Record<RuntimeId, string>>;
+  /** Owning ThreadManager for this server instance (avoids global singleton clobbering). */
+  threadManager?: ThreadManager | null;
 }
 
 export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): DiscoveryOptions {
@@ -199,7 +201,7 @@ export class DiscoveryCoordinator {
       const prevThreadId = this.threadIdBySessionKey.get(key);
       this.threadIdBySessionKey.set(key, thread.id);
       if (prevThreadId !== thread.id) {
-        const manager = getThreadManager();
+        const manager = this.resolveManager();
         publishLiveEvent({
           type: "thread.updated",
           project_id: thread.project_id,
@@ -213,6 +215,10 @@ export class DiscoveryCoordinator {
     } catch (err) {
       logger.warn({ err, session: session.external_session_id }, "promote discovered session failed");
     }
+  }
+
+  private resolveManager(): ThreadManager | null {
+    return this.opts.threadManager ?? getThreadManager();
   }
 
   getSessionForThread(thread: AgentThread): DiscoveredSession | null {
@@ -278,7 +284,7 @@ export class DiscoveryCoordinator {
     } catch {
       return;
     }
-    const manager = getThreadManager();
+    const manager = this.resolveManager();
     for (const thread of threads) {
       const lock = this.computeEffectiveLock(thread);
       const prev = this.lockByThreadId.get(thread.id);
@@ -488,7 +494,7 @@ export class DiscoveryCoordinator {
           reason: `目录 ${thread.workdir} 不是 Git 仓库，无法创建 Worktree 分叉会话；可改用 Resume 模式。`,
         };
       }
-      const manager = getThreadManager();
+      const manager = this.resolveManager();
       if (!manager) return { ok: false, status: 503, reason: "thread executor unavailable" };
       let contextSummary = "";
       if (thread.transcript_path && existsSync(thread.transcript_path)) {
