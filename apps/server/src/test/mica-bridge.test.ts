@@ -960,11 +960,98 @@ test("session.lock_changed run-lock state mirrors onto the bound pane badge", as
       () => lastBadge()?.state === "attention" && lastBadge()?.text === "等待审批",
       { label: "attention badge outranks lock", detail: () => JSON.stringify(lastBadge()) },
     );
+
+    // Stopping a thread after a lock release must clear the badge to "none"
+    // rather than staying pinned to "idle" by the previous lock hint.
+    updateThread(db, thread.id, { state: "stopped" });
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "test" },
+    });
+    await pollUntil(() => lastBadge()?.state === "none", {
+      label: "stopped thread clears badge even after lock release",
+      detail: () => JSON.stringify(lastBadge()),
+    });
   } finally {
     await app.close();
     stopWalCheckpoint(db);
     if (db.open) db.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("mica open mode=split recovers when the bound pane disappeared", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-stale-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-stale-repo-"));
+  const statePath = join(dataDir, "state.json");
+  saveStateAtomic(statePath, { panes: [{ pane_id: 1, cwd: dataDir }], watchers: [] });
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "split 过期绑定自愈",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  // Point the thread at a pane that no longer exists in Mica.
+  updateThread(db, thread.id, { mica_pane_id: 999 });
+  try {
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, {
+      mode: "split",
+      direction: "right",
+    });
+    assert.equal(res.status, 200);
+    const opened = (await res.json()) as { pane: MicaPaneInfo; reused: boolean };
+    assert.ok(opened.pane.pane_id > 0 && opened.pane.pane_id !== 999);
+    assert.equal(opened.reused, false);
+    assert.equal(getThread(db, thread.id)?.mica_pane_id, opened.pane.pane_id);
+    const lastOpen = readShimLog<ShimOpenRecord & { target?: number | null }>(
+      statePath,
+      "opens",
+    ).at(-1)!;
+    assert.equal(lastOpen.mode, "split");
+    assert.equal(lastOpen.target, null, "retries split against focused pane after stale target");
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("remote federated thread IDs return 400 on every local Mica route", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-remote-"));
+  const statePath = join(dataDir, "state.json");
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const remoteId = encodeURIComponent("remote::node-mac::thread-42");
+  try {
+    const postChecks: Array<[string, Record<string, unknown>]> = [
+      [`/threads/${remoteId}/mica/open`, { mode: "tab" }],
+      [`/threads/${remoteId}/mica/attach`, { pane_id: 1 }],
+      [`/threads/${remoteId}/mica/focus`, {}],
+      [`/threads/${remoteId}/mica/send`, { text: "ls" }],
+      [`/threads/${remoteId}/mica/badge`, { state: "idle" }],
+    ];
+    for (const [path, body] of postChecks) {
+      const res = await jsonPost(baseUrl, path, body);
+      assert.equal(res.status, 400, `${path} should reject remote thread with 400`);
+    }
+    const readRes = await fetch(`${baseUrl}/threads/${remoteId}/mica/read`);
+    assert.equal(readRes.status, 400);
+    const delRes = await fetch(`${baseUrl}/threads/${remoteId}/mica`, { method: "DELETE" });
+    assert.equal(delRes.status, 400);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

@@ -42,6 +42,15 @@ export interface PaneMatcherDeps {
 }
 
 /**
+ * Remote federated threads live in memory under `remote::<node>::<id>` rather
+ * than the local SQLite table, so route handlers check the ID prefix before
+ * looking up local rows.
+ */
+export function isRemoteThreadId(threadId: string): boolean {
+  return threadId.startsWith("remote::");
+}
+
+/**
  * Threads federated from a remote node carry federation markers once the
  * federation layer attaches them; read them defensively so this module keeps
  * compiling before that layer lands.
@@ -50,7 +59,7 @@ export function isRemoteThread(
   thread: AgentThread,
 ): boolean {
   const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
-  return extra.remote_node_id != null || extra.origin === "remote";
+  return extra.remote_node_id != null || extra.origin === "remote" || isRemoteThreadId(thread.id);
 }
 
 /** Case-insensitive on Windows; separators, duplicates and tails unified. */

@@ -168,7 +168,11 @@ function formatAnnotationPrompt(notes: InlineDiffNote[]): string {
  */
 function isRemoteFederatedThread(thread: AgentThread): boolean {
   const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
-  return extra.remote_node_id != null || extra.origin === "remote";
+  return (
+    extra.remote_node_id != null ||
+    extra.origin === "remote" ||
+    thread.id.startsWith("remote::")
+  );
 }
 
 function formatMicaSnapshotPrompt(
@@ -227,12 +231,13 @@ export function WorkspaceToolPane({
   const [termLogs, setTermLogs] = useState<WorkspaceTerminalRunResult[]>([]);
 
   // ---- Mica External Terminal State ----
+  const remoteFederated = isRemoteFederatedThread(thread);
   const [micaView, setMicaView] = useState<"embedded" | "mica">("embedded");
   const [micaInput, setMicaInput] = useState("");
   const [micaBusy, setMicaBusy] = useState(false);
   const [micaNotice, setMicaNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const micaStatus = useMicaStatus(tool === "term");
-  const boundPaneId = thread.mica_pane_id ?? null;
+  const micaStatus = useMicaStatus(tool === "term" && !remoteFederated);
+  const boundPaneId = remoteFederated ? null : (thread.mica_pane_id ?? null);
   const boundPane = micaStatus.data?.panes?.find((pane) => pane.pane_id === boundPaneId) ?? null;
   const exitCode = boundPane?.last_exit_code ?? null;
   const exitAlertKey = boundPane && exitCode !== null && exitCode !== 0
@@ -245,7 +250,7 @@ export function WorkspaceToolPane({
   }, [exitAlertKey]);
   const micaSnapshot = useMicaSnapshot(
     thread.id,
-    tool === "term" && micaView === "mica" && thread.mica_pane_id != null,
+    tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
   );
 
   // ---- File Explorer State ----
@@ -1170,9 +1175,13 @@ export function WorkspaceToolPane({
           </div>
         </div>
 
-        {/* Mica bridge strip: primary actions when bound, quiet hint when absent */}
+        {/* Mica bridge strip: remote sessions first, then primary actions when bound, quiet hint when absent */}
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
-          {boundPaneId != null ? (
+          {remoteFederated ? (
+            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
+              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
+            </span>
+          ) : boundPaneId != null ? (
             <>
               <span
                 data-testid="mica-pane-capsule"
@@ -1263,10 +1272,6 @@ export function WorkspaceToolPane({
                 </button>
               </div>
             </>
-          ) : isRemoteFederatedThread(thread) ? (
-            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
-              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
-            </span>
           ) : micaAvailable ? (
             <>
               <button

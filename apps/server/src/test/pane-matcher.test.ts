@@ -1,13 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
-import { insertThread, getThread, updateThread } from "../core/threads/store.js";
+import { DiscoveryCoordinator } from "../core/discovery/coordinator.js";
+import { insertThread, getThread, listThreads, updateThread } from "../core/threads/store.js";
 import type { AgentThread } from "@conflux/shared";
 import {
   isRemoteThread,
+  isRemoteThreadId,
   matchPaneForObservedThread,
   normalizeCwd,
   type PaneCandidate,
@@ -188,8 +190,64 @@ test("isRemoteThread reads federation markers defensively", () => {
     true,
   );
   assert.equal(isRemoteThread({ ...base, origin: "remote" } as AgentThread), true);
+  assert.equal(isRemoteThread({ ...base, id: "remote::node-a::t1" } as AgentThread), true);
+  assert.equal(isRemoteThreadId("remote::node-a::t1"), true);
+  assert.equal(isRemoteThreadId("local-thread"), false);
   assert.equal(isRemoteThread({ ...base, origin: "local" } as AgentThread), false);
   assert.equal(isRemoteThread({ ...base, remote_node_id: null } as AgentThread), false);
+});
+
+test("DiscoveryCoordinator auto-binds promoted sessions via paneMatcherDeps without repeated spam", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "conflux-disc-pane-"));
+  const claudeHome = join(dir, "claude");
+  const projDir = join(claudeHome, "projects", "demo-proj");
+  const repoDir = join(dir, "repo");
+  mkdirSync(projDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(
+    join(projDir, "sess-auto-1.jsonl"),
+    JSON.stringify({
+      type: "user",
+      cwd: repoDir,
+      timestamp: new Date().toISOString(),
+      message: { role: "user", content: "hello mica" },
+    }) + "\n",
+  );
+  const db = makeDb(dir);
+  let listCalls = 0;
+  const coordinator = new DiscoveryCoordinator(db, {
+    enabled: true,
+    claudeHome,
+    codexHome: join(dir, "codex-empty"),
+    agyHomes: [],
+    paneMatcherDeps: {
+      async listPanes() {
+        listCalls += 1;
+        return [{ pane_id: 23, pid: null, cwd: repoDir }];
+      },
+      async ancestorPids() {
+        return [];
+      },
+    },
+  });
+  try {
+    await coordinator.scanOnce();
+    await coordinator.flushPaneMatches();
+    const threads = listThreads(db);
+    assert.equal(threads.length, 1);
+    assert.equal(threads[0].mica_pane_id, 23);
+    assert.equal(listCalls, 1);
+
+    // Subsequent scan sees the thread is already bound and skips pane matching.
+    await coordinator.scanOnce();
+    await coordinator.flushPaneMatches();
+    assert.equal(listCalls, 1);
+  } finally {
+    coordinator.stop();
+    stopWalCheckpoint(db);
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
 });
 
 test("normalizeCwd unifies separators, case and trailing slashes per platform", () => {

@@ -551,4 +551,43 @@ describe("Mica split open and remote-session guard", () => {
       "no local mica open call may fire for remote threads",
     );
   });
+
+  it("remote federated threads ignore any carried mica_pane_id and skip local Mica queries", async () => {
+    const thread = makeThread({
+      id: "remote::node-mac::thread-9",
+      mica_pane_id: 7,
+    }) as AgentThread & { remote_node_id?: string | null };
+    thread.remote_node_id = "node-mac";
+    const calls: CapturedCall[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-remote-hint")));
+    assert.ok(view.queryByTestId("mica-pane-capsule") === null);
+    assert.ok(view.queryByTestId("mica-focus-btn") === null);
+    assert.ok(view.queryByTestId("mica-unbind-btn") === null);
+    assert.ok(
+      !calls.some((c) => c.url.includes("/mica/")),
+      "remote threads must not query local Mica status or snapshots",
+    );
+  });
 });

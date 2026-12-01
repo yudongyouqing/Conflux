@@ -70,9 +70,12 @@ function computeBadgeForThread(
   if (thread.state === "error") {
     return { state: "attention", text: "执行出错" };
   }
+  if (thread.state === "stopped") {
+    return { state: "none" };
+  }
   // Run-lock wins over the coarse thread state: a locked session is actively
   // running even before the state machine catches up, and a released lock
-  // falls back to idle unless something above says otherwise.
+  // falls back to idle unless the thread has already stopped or needs attention.
   if (lockEngaged === true) {
     return { state: "running", text: thread.name.slice(0, BADGE_TEXT_LIMIT) };
   }
@@ -84,8 +87,6 @@ function computeBadgeForThread(
       return { state: "running", text: thread.name.slice(0, BADGE_TEXT_LIMIT) };
     case "idle":
       return { state: "idle" };
-    case "stopped":
-      return { state: "none" };
   }
 }
 
@@ -262,6 +263,7 @@ export class MicaBridgeService {
     if (threads.length === 0) return;
 
     if (ev.type === "pane_closed") {
+      this.badgeLockHints.delete(ev.pane_id);
       unbindMicaPane(this.db, ev.pane_id, "pane_closed");
       if (listMicaBoundThreads(this.db).length === 0) {
         this.watchHandle?.kill();
@@ -302,7 +304,10 @@ export class MicaBridgeService {
     this.badgeInFlight.add(paneId);
     try {
       const threads = listThreadsByMicaPane(this.db, paneId);
-      if (threads.length === 0) return;
+      if (threads.length === 0) {
+        this.badgeLockHints.delete(paneId);
+        return;
+      }
       const thread = threads[0];
       const pending = listPendingThreadApprovals(this.db, { threadId: thread.id }).length;
       await this.client().setBadge(paneId, computeBadgeForThread(thread, pending, this.badgeLockHints.get(paneId)));
@@ -322,6 +327,7 @@ export class MicaBridgeService {
   }
 
   async clearStaleBinding(paneId: number, reason: string): Promise<void> {
+    this.badgeLockHints.delete(paneId);
     unbindMicaPane(this.db, paneId, reason);
   }
 
