@@ -60,6 +60,8 @@ export interface HttpServerOptions {
     enabled?: boolean;
     probeIntervalMs?: number;
     manualPeers?: string[];
+    /** Shared federation secret persisted into settings on startup. */
+    secret?: string;
     useTailscaleDetector?: boolean;
     fetchImpl?: typeof fetch;
   };
@@ -112,14 +114,24 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     // opts in; tests inject explicit peer URLs instead.
     ...(opts.federationOptions?.useTailscaleDetector ? { detector: getSharedTailscaleDetector() } : {}),
   });
+  if (opts.federationOptions?.enabled || opts.federationOptions?.secret !== undefined) {
+    saveFederationSettings(db, {
+      ...(opts.federationOptions?.manualPeers?.length
+        ? {
+            manual_peers: [
+              ...new Set([
+                ...getFederationSettings(db).manual_peers,
+                ...opts.federationOptions.manualPeers,
+              ]),
+            ],
+          }
+        : {}),
+      ...(opts.federationOptions?.secret !== undefined
+        ? { federation_secret: opts.federationOptions.secret }
+        : {}),
+    });
+  }
   if (opts.federationOptions?.enabled) {
-    if (opts.federationOptions.manualPeers?.length) {
-      saveFederationSettings(db, {
-        manual_peers: [
-          ...new Set([...getFederationSettings(db).manual_peers, ...opts.federationOptions.manualPeers]),
-        ],
-      });
-    }
     setFederationAggregator(db, federation);
     federation.start();
   }

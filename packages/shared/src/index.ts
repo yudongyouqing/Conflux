@@ -469,8 +469,9 @@ export interface FederationNodeInfo {
 
 export interface FederationSettings {
   manual_peers: string[];
-  federation_secret: string;
   auto_discovery: boolean;
+  /** True when a shared secret is configured; the secret itself never echoes. */
+  has_secret: boolean;
 }
 
 export interface CliProbeEntry {

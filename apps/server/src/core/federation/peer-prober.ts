@@ -18,7 +18,11 @@ export interface PeerProberOptions {
   manualPeers: () => string[];
   /** Tailscale detector supplying same-tailnet online peers (optional). */
   detector?: TailscaleDetector | null;
+  /** Whether Tailnet auto-discovery is enabled (dynamic per settings). */
+  autoDiscovery?: () => boolean;
   intervalMs?: number;
+  /** Auth headers (e.g. federation secret) attached to every probe request. */
+  authHeaders?: () => Record<string, string>;
   onNodeFound: (node: DiscoveredFederationNode) => void;
   onNodeLost: (nodeId: string) => void;
   /** Injectable fetch for tests. */
@@ -78,7 +82,9 @@ export class PeerProber {
       const trimmed = peer.trim().replace(/\/+$/, "");
       if (trimmed) urls.add(trimmed);
     }
-    if (this.opts.detector) {
+    // Tailnet auto-discovery is re-read from settings each round so toggling
+    // it takes effect without a restart.
+    if (this.opts.detector && this.opts.autoDiscovery?.() !== false) {
       try {
         const snapshot = await this.opts.detector.status();
         for (const peer of snapshot.peers) {
@@ -97,7 +103,7 @@ export class PeerProber {
     try {
       const res = await this.fetchImpl(`${baseUrl}/api/federation/info`, {
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json", ...this.opts.authHeaders?.() },
       });
       if (!res.ok) return null;
       const info = (await res.json()) as FederationNodeInfo;

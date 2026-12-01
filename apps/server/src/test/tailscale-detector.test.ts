@@ -7,6 +7,11 @@ import {
   parseStatusJson,
   type TailscaleExec,
 } from "../core/tailscale/detector.js";
+import {
+  enableTailscaleServe,
+  getTailscaleServeStatus,
+  resolveTailscaleBinary,
+} from "../core/tailscale/serve.js";
 
 const RUNNING_STATUS = JSON.stringify({
   BackendState: "Running",
@@ -111,4 +116,44 @@ test("detector reports NeedsLogin as installed-but-not-running and falls back cl
   assert.equal(absent.running, false);
   assert.equal(absent.backend_state, null);
   assert.deepEqual(absent.peers, []);
+});
+
+test("serve commands run the resolved binary (injected candidate path), never a hardcoded name", async () => {
+  const invoked: Array<{ bin: string; args: string[] }> = [];
+  const recordingExec: TailscaleExec = async (bin, args, opts) => {
+    invoked.push({ bin, args });
+    assert.ok(opts.timeout > 0, "serve commands keep an explicit timeout");
+    if (args[0] === "serve" && args[1] === "status" && args[2] === "--json") {
+      return { stdout: JSON.stringify({ "443": { TCP: { target: "http://127.0.0.1:9527" } } }) };
+    }
+    return { stdout: "" };
+  };
+
+  // Explicit candidates are trusted as-is (test/managed environments).
+  assert.equal(resolveTailscaleBinary(["/opt/custom/ts", "tailscale"]), "/opt/custom/ts");
+  // Default resolution prefers an installed concrete path over the bare name.
+  const resolved = resolveTailscaleBinary();
+  assert.ok(
+    resolved === "tailscale" || resolved === "tailscale.exe" || resolved.includes("tailscale"),
+    `unexpected default binary: ${resolved}`,
+  );
+
+  const status = await getTailscaleServeStatus(9527, {
+    exec: recordingExec,
+    candidates: ["/Applications/Tailscale.app/Contents/MacOS/Tailscale"],
+  });
+  assert.equal(invoked[0].bin, "/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+  assert.equal(status.enabled, true);
+  assert.equal(status.https_url, null);
+
+  const enabled = await enableTailscaleServe(9527, {
+    exec: recordingExec,
+    candidates: ["/opt/custom/ts"],
+  });
+  assert.equal(enabled.ok, true);
+  assert.deepEqual(
+    invoked[invoked.length - 1],
+    { bin: "/opt/custom/ts", args: ["serve", "--bg", "9527"] },
+    "enable must invoke the resolved binary, not the hardcoded name",
+  );
 });

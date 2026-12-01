@@ -1,12 +1,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentThread } from "@conflux/shared";
 import { startHttpServer } from "../http/server.js";
 import { resetLiveEventBusForTest } from "../core/event-bus.js";
+import { isLoopbackAddress } from "../core/federation/types.js";
+import { resolveGitBinary } from "../core/git-worktree.js";
+
+const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.meta.url));
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -190,6 +196,192 @@ test("federation: auto discovery, remote aggregation, transcript proxy, lock syn
       const t = ts.find((x) => x.id === remote!.id);
       return Boolean(t && t.lock?.locked && t.lock.reason === "remote_disconnected");
     });
+  } finally {
+    try {
+      await appA.close();
+    } catch {
+      // already closed
+    }
+    try {
+      await appB.close();
+    } catch {
+      // already closed
+    }
+    for (const dir of [dataA, dataB, claudeHome, repoDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+  }
+});
+
+test("federation with shared secret: authed discovery, no secret leak, loopback-only admin routes, remote:: takeover ids", async () => {
+  resetLiveEventBusForTest();
+  // HTTP header values must stay ASCII; the shared secret is no exception.
+  const SECRET = "fed-secret-e2e-9f3a";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-sec-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "cfx-sec-b-"));
+  const claudeHome = mkdtempSync(join(tmpdir(), "cfx-sec-claude-"));
+  mkdirSync(join(claudeHome, "projects", "C--repo"), { recursive: true });
+  mkdirSync(join(claudeHome, "sessions"), { recursive: true });
+
+  // B's observed session lives in a real git repo so worktree_fork works.
+  const repoDir = mkdtempSync(join(tmpdir(), "cfx-sec-repo-"));
+  const gitBin = resolveGitBinary();
+  const git = (args: string[]) =>
+    execFileSync(gitBin, args, { cwd: repoDir, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "test@local"]);
+  writeFileSync(join(repoDir, "README.md"), "# sec\n", "utf8");
+  git(["add", "-A"]);
+  git(["commit", "-m", "init"]);
+
+  const sessionId = "sess-sec-1";
+  const transcriptPath = join(claudeHome, "projects", "C--repo", `${sessionId}.jsonl`);
+  writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({
+      type: "user",
+      message: { content: "密钥保护的双机会话" },
+      cwd: repoDir,
+      timestamp: new Date().toISOString(),
+    })}\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(claudeHome, "sessions", `${sessionId}.json`),
+    JSON.stringify({ pid: process.pid, sessionId, cwd: repoDir }),
+    "utf8",
+  );
+  utimesSync(transcriptPath, new Date(), new Date());
+
+  const portA = await getFreePort();
+  const portB = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const baseB = `http://127.0.0.1:${portB}`;
+
+  // Node B: discovery on, protected by the shared secret, shim runtime.
+  const appB = await startHttpServer({
+    host: "127.0.0.1",
+    port: portB,
+    overrideDataDir: dataB,
+    threadManagerOptions: {
+      resolveLaunch: (runtime, spec) => ({
+        executable: runtime === "claude" ? CLAUDE_SHIM : process.execPath,
+        args: [],
+        cwd: spec.workdir,
+        env: { ...process.env },
+      }),
+    },
+    discoveryOptions: {
+      enabled: true,
+      claudeHome,
+      codexHome: join(claudeHome, "codex-empty"),
+      agyHomes: [],
+    },
+    federationOptions: { secret: SECRET },
+  });
+  const discoveryB = (
+    appB as unknown as { confluxDiscovery: { scanOnce(): Promise<void> } }
+  ).confluxDiscovery;
+  await discoveryB.scanOnce();
+
+  // Wrong/missing secret must be rejected by B's admission middleware.
+  const noSecret = await fetch(`${baseB}/api/federation/info`);
+  assert.equal(noSecret.status, 403);
+  const wrongSecret = await fetch(`${baseB}/api/federation/info`, {
+    headers: { "X-Conflux-Federation-Secret": "not-the-secret" },
+  });
+  assert.equal(wrongSecret.status, 403);
+
+  // Node A: aggregator enabled with the matching secret.
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 300,
+      manualPeers: [baseB],
+      secret: SECRET,
+      useTailscaleDetector: false,
+    },
+  });
+
+  const listThreadsOn = async (base: string): Promise<AgentThread[]> =>
+    ((await (await fetch(`${base}/threads`)).json()) as { threads: AgentThread[] }).threads;
+
+  try {
+    let remote: AgentThread | undefined;
+    await until("secret-protected discovery still aggregates", async () => {
+      const ts = await listThreadsOn(baseA);
+      remote = ts.find((t) => t.id.startsWith("remote::"));
+      return Boolean(remote);
+    });
+    assert.ok(remote);
+    assert.equal(remote!.external_session_id, sessionId);
+
+    // The nodes endpoint reports the secret's existence but never its value.
+    const nodesBody = await (await fetch(`${baseA}/federation/nodes`)).text();
+    assert.ok(!nodesBody.includes(SECRET), "plaintext secret must never echo");
+    const nodes = JSON.parse(nodesBody) as {
+      nodes: Array<{ connected: boolean }>;
+      settings: { has_secret: boolean; federation_secret?: string };
+    };
+    assert.equal(nodes.settings.has_secret, true);
+    assert.equal(nodes.settings.federation_secret, undefined);
+    assert.equal(nodes.nodes[0]?.connected, true);
+
+    // Loopback callers may mutate local admin state; the guard itself rejects
+    // every non-loopback address family used by LAN/Tailnet peers.
+    assert.equal(isLoopbackAddress("127.0.0.1"), true);
+    assert.equal(isLoopbackAddress("::1"), true);
+    assert.equal(isLoopbackAddress("::ffff:127.0.0.1"), true);
+    assert.equal(isLoopbackAddress("192.168.1.5"), false);
+    assert.equal(isLoopbackAddress("100.101.102.103"), false);
+    const putSettings = await fetch(`${baseA}/federation/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manual_peers: [baseB] }),
+    });
+    assert.equal(putSettings.status, 200);
+
+    // Invalid peer URLs are rejected before touching settings.
+    const badPeers = await fetch(`${baseA}/federation/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manual_peers: ["file:///etc/passwd"] }),
+    });
+    assert.equal(badPeers.status, 400);
+
+    // The local serve toggle stays reachable for loopback callers (the CLI
+    // itself is absent here, so it reports a clean failure instead of running).
+    const serveRes = await fetch(`${baseA}/system/tailscale/serve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(serveRes.status, 200);
+    assert.equal(((await serveRes.json()) as { ok: boolean }).ok, false);
+
+    // Remote worktree_fork returns the new thread under the remote:: namespace
+    // so the frontend can route to it instead of hitting a local 404.
+    const fork = await fetch(`${baseA}/threads/${remote!.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "远程分叉", mode: "worktree_fork" }),
+    });
+    assert.equal(fork.status, 200);
+    const forkBody = (await fork.json()) as { mode: string; thread: AgentThread };
+    assert.equal(forkBody.mode, "worktree_fork");
+    assert.ok(
+      forkBody.thread.id.startsWith(`remote::${remote!.remote_node_id}::`),
+      "forked remote thread id must stay in the remote:: namespace",
+    );
+    assert.ok(forkBody.thread.worktree_path, "remote fork creates a real worktree on B");
   } finally {
     try {
       await appA.close();

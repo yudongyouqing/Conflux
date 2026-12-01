@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import type { TailscaleDetector, TailscaleExec } from "./detector.js";
+import { candidateBinaryPaths } from "./detector.js";
 import { getSharedTailscaleDetector } from "./detector.js";
 
 const execFileAsync = promisify(execFile);
@@ -14,6 +16,19 @@ const defaultServeExec: TailscaleExec = (bin, args, opts) =>
     maxBuffer: 256 * 1024,
   }).then((r) => ({ stdout: r.stdout }));
 
+/**
+ * Resolve the Tailscale CLI for `serve` commands the same way the detector
+ * does: prefer concrete installed paths (macOS App Store binary first) over
+ * the bare `tailscale` name, which fails with ENOENT on the App Store variant.
+ */
+export function resolveTailscaleBinary(candidates?: string[]): string {
+  if (candidates?.length) return candidates[0];
+  for (const bin of candidateBinaryPaths()) {
+    if (bin !== "tailscale" && bin !== "tailscale.exe" && existsSync(bin)) return bin;
+  }
+  return process.platform === "win32" ? "tailscale.exe" : "tailscale";
+}
+
 export interface TailscaleServeResult {
   ok: boolean;
   enabled: boolean;
@@ -23,6 +38,8 @@ export interface TailscaleServeResult {
 
 export interface TailscaleServeOptions {
   exec?: TailscaleExec;
+  /** Binary override / candidate list (tests inject non-standard paths). */
+  candidates?: string[];
 }
 
 /**
@@ -35,7 +52,7 @@ export async function getTailscaleServeStatus(
 ): Promise<{ enabled: boolean; https_url: string | null }> {
   const exec = opts.exec ?? defaultServeExec;
   try {
-    const { stdout } = await exec("tailscale", ["serve", "status", "--json"], {
+    const { stdout } = await exec(resolveTailscaleBinary(opts.candidates), ["serve", "status", "--json"], {
       timeout: PROBE_TIMEOUT_MS,
     });
     const parsed = JSON.parse(stdout) as unknown;
@@ -58,7 +75,9 @@ export async function enableTailscaleServe(
 ): Promise<TailscaleServeResult> {
   const exec = opts.exec ?? defaultServeExec;
   try {
-    await exec("tailscale", ["serve", "--bg", String(port)], { timeout: PROBE_TIMEOUT_MS });
+    await exec(resolveTailscaleBinary(opts.candidates), ["serve", "--bg", String(port)], {
+      timeout: PROBE_TIMEOUT_MS,
+    });
     const detector: TailscaleDetector = getSharedTailscaleDetector();
     const snapshot = await detector.status(true);
     const httpsUrl = snapshot.magic_dns ? `https://${snapshot.magic_dns}` : null;
@@ -84,7 +103,9 @@ export async function disableTailscaleServe(
 ): Promise<TailscaleServeResult> {
   const exec = opts.exec ?? defaultServeExec;
   try {
-    await exec("tailscale", ["serve", "--https=443", "off"], { timeout: PROBE_TIMEOUT_MS });
+    await exec(resolveTailscaleBinary(opts.candidates), ["serve", "--https=443", "off"], {
+      timeout: PROBE_TIMEOUT_MS,
+    });
     return { ok: true, enabled: false, https_url: null, message: "已关闭 tailscale serve" };
   } catch (err) {
     return {

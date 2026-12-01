@@ -20,6 +20,7 @@ import {
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
+import { isLoopbackAddress } from "../../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
 import {
   disableTailscaleServe,
@@ -47,6 +48,11 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   });
 
   app.post<{ Body: { enabled?: boolean } }>("/system/tailscale/serve", async (req, reply) => {
+    // Mutating the machine's Tailscale serve config is a local-console-only
+    // action; remote LAN/Tailnet callers get refused.
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return sendHttpError(reply, 403, "tailscale serve 开关仅允许本机操作");
+    }
     if (typeof req.body?.enabled !== "boolean") {
       return sendHttpError(reply, 400, "enabled (boolean) is required");
     }

@@ -25,6 +25,8 @@ interface NodeSession {
   nodeId: string;
   baseUrl: string;
   hostname: string;
+  /** Manual peers can be un-configured; auto-discovered ones cannot. */
+  origin: "manual" | "tailscale";
   secret: string;
   threads: Map<string, AgentThread>;
   connected: boolean;
@@ -59,10 +61,13 @@ export class FederationAggregator {
 
   start(): void {
     if (this.prober || this.stopped) return;
-    const settings = getFederationSettings(this.db);
     this.prober = new PeerProber({
       manualPeers: () => getFederationSettings(this.db).manual_peers,
-      detector: settings.auto_discovery ? (this.opts.detector ?? null) : null,
+      detector: this.opts.detector ?? null,
+      // Both flags are re-read from settings every round so config changes
+      // apply without restarting the aggregator.
+      autoDiscovery: () => getFederationSettings(this.db).auto_discovery,
+      authHeaders: () => this.authHeaders(),
       intervalMs: this.opts.probeIntervalMs,
       selfNodeId: () => getOrCreateFederationNodeId(this.db),
       ownPort: () => this.opts.port,
@@ -84,7 +89,19 @@ export class FederationAggregator {
   }
 
   refreshDiscovery(): void {
+    this.pruneRemovedPeers();
     this.prober?.refreshNow();
+  }
+
+  /** Drop manual-peer sessions whose base URL was removed from settings. */
+  private pruneRemovedPeers(): void {
+    const keep = new Set(getFederationSettings(this.db).manual_peers.map((p) => p.trim().replace(/\/+$/, "")));
+    for (const [nodeId, session] of [...this.sessions.entries()]) {
+      if (session.origin !== "manual" || keep.has(session.baseUrl)) continue;
+      this.teardownSession(session);
+      this.sessions.delete(nodeId);
+      publishLiveEvent({ type: "federation.updated", payload: { action: "node_removed", node_id: nodeId } });
+    }
   }
 
   listDiscoveredNodes(): Array<{ node_id: string; base_url: string; connected: boolean; thread_count: number }> {
@@ -115,6 +132,11 @@ export class FederationAggregator {
       nodeId: node.info.node_id,
       baseUrl: node.base_url,
       hostname: node.info.hostname || node.base_url,
+      origin: getFederationSettings(this.db).manual_peers.some(
+        (p) => p.trim().replace(/\/+$/, "") === node.base_url,
+      )
+        ? "manual"
+        : "tailscale",
       secret: this.secret(),
       threads: new Map(),
       connected: false,
@@ -414,10 +436,21 @@ export class FederationAggregator {
           ...(body.lock ? { lock: body.lock } : {}),
         };
       }
+      // The remote returns its LOCAL thread shape; rewrap it into the
+      // remote:: namespace so the frontend can route/jump to it correctly.
+      const rawThread = body.thread ?? resolved.thread;
+      const localId =
+        body.thread?.id ?? parseRemoteThreadId(id)?.thread_id ?? rawThread.id;
+      const remoteThread = this.toRemoteThread(resolved.session, { ...rawThread, id: localId });
+      if (body.thread?.id) {
+        // A worktree_fork created a brand-new remote thread: cache it under
+        // its own id so it shows up in the aggregated list immediately.
+        resolved.session.threads.set(body.thread.id, remoteThread);
+      }
       return {
         ok: true,
         mode: body.mode ?? input.mode ?? "resume_wait",
-        thread: body.thread ?? resolved.thread,
+        thread: remoteThread,
         ...(body.pid !== undefined ? { pid: body.pid } : {}),
       };
     } catch (err) {

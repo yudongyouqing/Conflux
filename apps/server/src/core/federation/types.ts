@@ -8,11 +8,27 @@ import { APP_VERSION } from "../../version.js";
 const NODE_ID_KEY = "federation_node_id";
 const SETTINGS_KEY = "federation_settings";
 
-export const DEFAULT_FEDERATION_SETTINGS: FederationSettings = {
+/** Persisted form (keeps the secret); the wire form never echoes it. */
+export interface StoredFederationSettings {
+  manual_peers: string[];
+  federation_secret: string;
+  auto_discovery: boolean;
+}
+
+export const DEFAULT_FEDERATION_SETTINGS: StoredFederationSettings = {
   manual_peers: [],
   federation_secret: "",
   auto_discovery: true,
 };
+
+/** Strip the secret for API responses; callers only learn whether one exists. */
+export function toWireFederationSettings(stored: StoredFederationSettings): FederationSettings {
+  return {
+    manual_peers: stored.manual_peers,
+    auto_discovery: stored.auto_discovery,
+    has_secret: stored.federation_secret.length > 0,
+  };
+}
 
 export interface RemoteNodeConnection {
   node_id: string;
@@ -29,11 +45,11 @@ export function getOrCreateFederationNodeId(db: DB): string {
   return id;
 }
 
-export function getFederationSettings(db: DB): FederationSettings {
+export function getFederationSettings(db: DB): StoredFederationSettings {
   const raw = getSetting(db, SETTINGS_KEY);
   if (!raw) return { ...DEFAULT_FEDERATION_SETTINGS };
   try {
-    const parsed = JSON.parse(raw) as Partial<FederationSettings>;
+    const parsed = JSON.parse(raw) as Partial<StoredFederationSettings>;
     return {
       manual_peers: Array.isArray(parsed.manual_peers)
         ? parsed.manual_peers.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
@@ -49,13 +65,13 @@ export function getFederationSettings(db: DB): FederationSettings {
 
 export function saveFederationSettings(
   db: DB,
-  patch: Partial<FederationSettings>,
-): FederationSettings {
+  patch: Partial<StoredFederationSettings>,
+): StoredFederationSettings {
   const cur = getFederationSettings(db);
-  const next: FederationSettings = {
+  const next: StoredFederationSettings = {
     manual_peers: Array.isArray(patch.manual_peers)
       ? patch.manual_peers
-          .filter((p) => typeof p === "string" && p.trim().length > 0)
+          .filter((p) => typeof p === "string" && isValidPeerUrl(p))
           .map((p) => p.trim())
       : cur.manual_peers,
     federation_secret:
@@ -92,4 +108,20 @@ export function parseRemoteThreadId(
 ): { node_id: string; thread_id: string } | null {
   const match = /^remote::([^:]+)::(.+)$/.exec(id);
   return match ? { node_id: match[1], thread_id: match[2] } : null;
+}
+
+/** Loopback check for machine-local admin routes (settings / serve toggles). */
+export function isLoopbackAddress(ip: string): boolean {
+  const normalized = ip.replace(/^::ffff:/, "");
+  return normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost";
+}
+
+/** Peer entries must be plain http(s) URLs — anything else is rejected. */
+export function isValidPeerUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }

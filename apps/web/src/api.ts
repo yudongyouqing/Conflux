@@ -106,7 +106,12 @@ export const api = {
       nodes: Array<{ node_id: string; base_url: string; connected: boolean; thread_count: number }>;
       settings: FederationSettings;
     }>("/federation/nodes"),
-  saveFederationSettings: (patch: Partial<FederationSettings>) =>
+  saveFederationSettings: (
+    patch: Partial<Omit<FederationSettings, "has_secret">> & {
+      /** Only sent when the user typed/cleared a value; empty string clears. */
+      federation_secret?: string;
+    },
+  ) =>
     request<{ settings: FederationSettings }>("/federation/settings", {
       method: "PUT",
       body: JSON.stringify(patch),

@@ -10,7 +10,10 @@ import type { ThreadManager } from "../../core/threads/executor.js";
 import {
   buildLocalNodeInfo,
   getFederationSettings,
+  isLoopbackAddress,
+  isValidPeerUrl,
   saveFederationSettings,
+  toWireFederationSettings,
 } from "../../core/federation/types.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { logger } from "../../log.js";
@@ -206,31 +209,62 @@ export function registerFederationRoutes(
   });
 
   // ---- Local-side federation settings & discovery controls ----
+  // These mutate machine-local config / drive the local aggregator, so they
+  // are restricted to loopback callers (the desktop UI on this machine).
 
   app.get("/federation/nodes", async (_req, reply) => {
     const aggregator = getFederationAggregator(db);
     return reply.send({
       nodes: aggregator ? aggregator.listDiscoveredNodes() : [],
-      settings: getFederationSettings(db),
+      settings: toWireFederationSettings(getFederationSettings(db)),
     });
   });
 
   app.put<{
     Body: { manual_peers?: string[]; federation_secret?: string; auto_discovery?: boolean };
   }>("/federation/settings", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "联邦设置仅允许本机修改" });
+    }
+    if (
+      req.body?.manual_peers !== undefined &&
+      !req.body.manual_peers.every((p) => typeof p === "string" && isValidPeerUrl(p))
+    ) {
+      return reply.code(400).send({
+        code: "BAD_REQUEST",
+        message: "manual_peers 仅允许合法的 http:// 或 https:// 地址",
+      });
+    }
+    // Header values are ASCII-only; a non-ASCII secret would fail every probe
+    // with a cryptic transport error, so reject it up front.
+    if (
+      req.body?.federation_secret !== undefined &&
+      !/^[\x21-\x7e]{0,128}$/.test(req.body.federation_secret)
+    ) {
+      return reply.code(400).send({
+        code: "BAD_REQUEST",
+        message: "联邦密钥仅支持 0-128 位可打印 ASCII 字符",
+      });
+    }
     const settings = saveFederationSettings(db, {
       ...(req.body?.manual_peers !== undefined ? { manual_peers: req.body.manual_peers } : {}),
+      // undefined keeps the stored secret; "" clears it.
       ...(req.body?.federation_secret !== undefined
         ? { federation_secret: req.body.federation_secret }
         : {}),
       ...(req.body?.auto_discovery !== undefined ? { auto_discovery: req.body.auto_discovery } : {}),
     });
-    return reply.send({ settings });
+    // Peer list changes take effect immediately: re-probe and drop removed
+    // manual peers instead of waiting for the next polling round.
+    getFederationAggregator(db)?.refreshDiscovery();
+    return reply.send({ settings: toWireFederationSettings(settings) });
   });
 
-  app.post("/federation/refresh", async (_req, reply) => {
-    const aggregator = getFederationAggregator(db);
-    aggregator?.refreshDiscovery();
+  app.post("/federation/refresh", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机触发联邦扫描" });
+    }
+    getFederationAggregator(db)?.refreshDiscovery();
     return reply.send({ ok: true });
   });
 }

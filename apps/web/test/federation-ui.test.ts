@@ -99,7 +99,7 @@ describe("Tailscale & federation settings UI", () => {
       if (url.includes("/federation/nodes")) {
         return jsonRes({
           nodes: [{ node_id: "node-b", base_url: "http://100.101.102.104:9527", connected: true, thread_count: 3 }],
-          settings: { manual_peers: [], federation_secret: "", auto_discovery: true },
+          settings: { manual_peers: [], has_secret: false, auto_discovery: true },
         });
       }
       if (url.includes("/mica/status")) {
@@ -156,7 +156,7 @@ describe("Tailscale & federation settings UI", () => {
         });
       }
       if (url.includes("/federation/nodes")) {
-        return jsonRes({ nodes: [], settings: { manual_peers: [], federation_secret: "", auto_discovery: true } });
+        return jsonRes({ nodes: [], settings: { manual_peers: [], has_secret: true, auto_discovery: true } });
       }
       if (url.includes("/mica/status")) {
         return jsonRes({ available: false, running: false, executable: "mica", panes: [] });

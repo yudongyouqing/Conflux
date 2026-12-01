@@ -1055,7 +1055,9 @@ export function AgentWorkbench({
         >
           <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
           <span className="min-w-0 flex-1 truncate text-xs text-warning">
-            该会话正在 {thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁
+            {thread.lock?.reason === "remote_disconnected"
+              ? "远程节点连接中断/重连中，屏幕已保护性锁定，恢复后自动同步"
+              : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
             {thread.lock?.source && (
               <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
                 {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}

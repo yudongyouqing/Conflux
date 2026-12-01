@@ -304,19 +304,37 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
               <label className="mb-1 block text-2xs text-ink-muted">
                 联邦共享密钥（可选，多人共用 Tailnet 时启用）
               </label>
-              <input
-                type="password"
-                data-testid="federation-secret-input"
-                value={federationSecret ?? federationQuery.data?.settings?.federation_secret ?? ""}
-                onChange={(e) => setFederationSecret(e.target.value)}
-                onBlur={() => {
-                  if (federationSecret !== null) {
-                    void handleSaveFederation({ federation_secret: federationSecret });
+              <div className="flex gap-1.5">
+                <input
+                  type="password"
+                  data-testid="federation-secret-input"
+                  value={federationSecret ?? ""}
+                  onChange={(e) => setFederationSecret(e.target.value)}
+                  onBlur={() => {
+                    // Leaving the field empty never wipes a stored secret.
+                    if (federationSecret && federationSecret.trim()) {
+                      void handleSaveFederation({ federation_secret: federationSecret.trim() });
+                      setFederationSecret("");
+                    }
+                  }}
+                  placeholder={
+                    federationQuery.data?.settings?.has_secret
+                      ? "已配置密钥（输入新值更换，留空保持不变）"
+                      : "留空表示不校验（仅限本机 / 内网 / Tailnet 网段）"
                   }
-                }}
-                placeholder="留空表示不校验（仅限本机 / 内网 / Tailnet 网段）"
-                className="w-full rounded-md border border-line bg-elev px-2.5 py-1.5 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
-              />
+                  className="w-full rounded-md border border-line bg-elev px-2.5 py-1.5 font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
+                />
+                {federationQuery.data?.settings?.has_secret && (
+                  <button
+                    type="button"
+                    data-testid="federation-secret-clear-btn"
+                    onClick={() => void handleSaveFederation({ federation_secret: "" })}
+                    className="shrink-0 rounded-md border border-line px-2.5 text-2xs text-ink-muted hover:text-danger"
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </section>
