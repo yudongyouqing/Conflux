@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltchat`). The server and CLI live in `apps/server/src`; HTTP routes, core SQLite logic, MCP integration, and CLI commands are separated by directory. The Mica external-terminal bridge is isolated in `apps/server/src/core/mica` (CLI control channel via shell-free execFile/spawn plus a single-watch process-level singleton that mirrors thread state onto tab badges and auto-clears stale pane bindings; panes auto-bind through the injected `MICA_PANE_ID` env for hooks and stdio MCP or the `X-Conflux-Mica-Pane-Id` header for streamable HTTP MCP — remote hosts never inherit local env — while `list_peers` exposes each peer's `mica_pane_id`, the read-only `read_mica_snapshot` tool lets agents pull side-effect-free terminal snapshots, and the UI flags non-zero pane exits with a one-click send-snapshot-to-agent loop). The React Flow web UI is in `apps/web/src`, with web tests in `apps/web/test`. Shared TypeScript contracts are in `packages/shared/src`. Electron packaging and desktop tests are in `apps/desktop`. Repository automation lives in `scripts` and `.github`; design specifications and implementation plans belong under `docs/superpowers`.
+This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltchat`). The server and CLI live in `apps/server/src`; HTTP routes, core SQLite logic, MCP integration, and CLI commands are separated by directory. The Mica external-terminal bridge is isolated in `apps/server/src/core/mica` (CLI control channel via shell-free execFile/spawn plus a single-watch process-level singleton that mirrors thread state onto tab badges and auto-clears stale pane bindings; panes auto-bind through the injected `MICA_PANE_ID` env for hooks and stdio MCP or the `X-Conflux-Mica-Pane-Id` header for streamable HTTP MCP — remote hosts never inherit local env — while `list_peers` exposes each peer's `mica_pane_id`, the read-only `read_mica_snapshot` tool lets agents pull side-effect-free terminal snapshots, and the UI flags non-zero pane exits with a one-click send-snapshot-to-agent loop). The React Flow web UI is in `apps/web/src`, with web tests in `apps/web/test`. Shared TypeScript contracts are in `packages/shared/src`. Tauri v2 desktop packaging, Rust shell, and desktop tests are in `apps/desktop-tauri`. Repository automation lives in `scripts` and `.github`; design specifications and implementation plans belong under `docs/superpowers`.
 
 ## Build, Test, and Development Commands
 
@@ -11,7 +11,7 @@ This repository is an npm workspaces monorepo for Conflux (legacy alias `muiltch
 - `npm test -w apps/server` runs the server and CLI Node test suite.
 - `npm run test:process-e2e -w apps/server` runs the runtime-instance subprocess E2E serially (the production process-inspection timeout is exceeded under the parallel suite's load).
 - `npm test -w apps/web` runs web unit tests.
-- `npm run test:desktop` runs Electron/desktop tests.
+- `npm run test:desktop` runs Tauri v2 desktop tests (bundle staging tests + Rust `cargo test`).
 - `npm run lint` checks server, web, and shared TypeScript with ESLint.
 - `npm run check:tokens` validates design-token rules on web source files.
 - `npm run format` formats supported TypeScript, TSX, and CSS files.

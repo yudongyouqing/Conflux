@@ -12,10 +12,9 @@
   "scripts": {
     "setup": "npm install",
     "build": "npm run build -w packages/shared && npm run build -w apps/server && npm run build -w apps/web",
-    "build:desktop": "npm run build && npm run build -w apps/desktop",
-    "package:desktop": "npm run build && node scripts/package-desktop.cjs",
-    "package:desktop:dir": "npm run build && node scripts/package-desktop.cjs --dir",
-    "test:desktop": "node --test apps/desktop/test/*.test.cjs",
+    "build:desktop": "npm run build && npm run build -w apps/desktop-tauri",
+    "package:desktop": "npm run build && npm run stage:server -w apps/desktop-tauri && npx --yes @tauri-apps/cli@^2 build --config apps/desktop-tauri/src-tauri/tauri.bundle.conf.json",
+    "test:desktop": "npm run test -w apps/desktop-tauri",
     "test:e2e:web": "npm run build -w packages/shared && node scripts/e2e/web-smoke.mjs",
     "test:e2e:chat-first": "npm run build -w packages/shared && node scripts/e2e/chat-first-smoke.mjs",
     "perf:web": "npm run build && node scripts/e2e/browser-performance.mjs",
@@ -23,13 +22,12 @@
     "perf:contention": "npm run build -w packages/shared && npm run build -w apps/server && node scripts/performance/contention.cjs",
     "perf:soak": "npm run build -w packages/shared && npm run build -w apps/server && node scripts/performance/soak.cjs",
     "test:perf:server": "npm run build -w packages/shared && npm run build -w apps/server && node --test scripts/performance/*.test.cjs",
-    "ci:test": "npm test -w apps/server && npm test -w apps/web && npm run test:desktop && node --test scripts/release-config.test.cjs scripts/package-desktop.test.cjs scripts/packaged-module-smoke.test.cjs scripts/check-secrets.test.cjs scripts/e2e/chat-first-smoke.test.mjs && npm run lint && npm run check:tokens && npm run test:process-e2e -w apps/server",
+    "ci:test": "npm test -w apps/server && npm test -w apps/web && npm run test:desktop && node --test scripts/release-config.test.cjs scripts/check-secrets.test.cjs scripts/e2e/chat-first-smoke.test.mjs && npm run lint && npm run check:tokens && npm run test:process-e2e -w apps/server",
     "ci:build": "npm run build",
-    "verify:desktop-package": "node apps/desktop/test/package-smoke.cjs",
     "check:secrets": "node scripts/check-secrets.cjs",
     "dev:server": "npm run dev -w apps/server",
     "dev:web": "npm run dev -w apps/web",
-    "dev:desktop": "npm run dev -w apps/desktop",
+    "dev:desktop": "npm run build && npm run dev -w apps/desktop-tauri",
     "dev:tauri": "npm run build && npm run dev -w apps/desktop-tauri",
     "build:tauri": "npm run build && npm run build -w apps/desktop-tauri",
     "test:tauri": "npm run test -w apps/desktop-tauri",
@@ -45,8 +43,7 @@
     "capture:screens": "node scripts/capture/capture.mjs"
   },
   "dependencies": {
-    "conflux": "file:apps/server",
-    "conflux-desktop": "file:apps/desktop"
+    "conflux": "file:apps/server"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
