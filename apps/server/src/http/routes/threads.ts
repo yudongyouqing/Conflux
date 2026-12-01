@@ -8,6 +8,8 @@ import type {
 } from "@conflux/shared";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
+import { parseRemoteThreadId } from "../../core/federation/types.js";
 import { getSetting, setSetting } from "../../core/runtime-env.js";
 import { getProject, searchProjectFiles } from "../../core/projects.js";
 import {
@@ -59,7 +61,9 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
         ...(req.query.kind ? { kind: req.query.kind } : {}),
       };
       const threads = manager ? manager.listDecoratedThreads(opts) : listThreads(db, opts);
-      return reply.send({ threads });
+      const aggregator = getFederationAggregator(db);
+      const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+      return reply.send({ threads: [...threads, ...remoteThreads] });
     },
   );
 
@@ -85,6 +89,17 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   });
 
   app.get<{ Params: { id: string } }>("/threads/:id", async (req, reply) => {
+    const aggregator = getFederationAggregator(db);
+    const remote = aggregator?.resolveRemoteThread(req.params.id);
+    if (remote) {
+      return reply.send({
+        thread: remote.thread,
+        runs: [],
+        pending_approvals: [],
+        checkpoints: [],
+        queued_run_ids: [],
+      });
+    }
     const detail = requireManager().getThreadDetail(req.params.id);
     if (!detail) return sendHttpError(reply, 404, "thread not found");
     return reply.send(detail);
@@ -427,12 +442,22 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
     "/threads/:id/transcript",
     async (req, reply) => {
+      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
+      const limit = req.query.limit ? Number(req.query.limit) : 400;
+      const aggregator = getFederationAggregator(db);
+      if (parseRemoteThreadId(req.params.id) && aggregator) {
+        const remoteRes = await aggregator.fetchRemoteTranscript(
+          req.params.id,
+          Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+          Number.isFinite(limit) ? limit : 400,
+        );
+        if (!remoteRes) return sendHttpError(reply, 502, "远程节点 transcript 拉取失败");
+        return reply.send(remoteRes);
+      }
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const coordinator = getDiscoveryCoordinator(db);
       coordinator?.markThreadActive(thread.id);
-      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
-      const limit = req.query.limit ? Number(req.query.limit) : 400;
       const res = readTranscript(
         {
           thread_id: thread.id,
@@ -516,6 +541,24 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   app.post<{ Params: { id: string }; Body: { prompt?: string; mode?: TakeoverMode } }>(
     "/threads/:id/takeover",
     async (req, reply) => {
+      const aggregator = getFederationAggregator(db);
+      if (parseRemoteThreadId(req.params.id) && aggregator) {
+        const remoteRes = await aggregator.remoteTakeover(req.params.id, {
+          prompt: req.body?.prompt ?? "",
+          mode: req.body?.mode,
+        });
+        if (!remoteRes.ok) {
+          if (remoteRes.status === 409) {
+            return reply.code(409).send({
+              code: "SESSION_LOCKED",
+              message: remoteRes.reason,
+              lock: remoteRes.lock ?? null,
+            });
+          }
+          return sendHttpError(reply, remoteRes.status, remoteRes.reason);
+        }
+        return reply.send(remoteRes);
+      }
       const coordinator = getDiscoveryCoordinator(db);
       if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
       const res = await coordinator.takeover(req.params.id, {

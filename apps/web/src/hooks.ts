@@ -189,6 +189,15 @@ export function useArchiveSearch(q: string, enabled: boolean) {
   });
 }
 
+export function useFederationNodes(enabled = true) {
+  return useQuery({
+    queryKey: ["federation-nodes"],
+    queryFn: api.getFederationNodes,
+    enabled,
+    refetchInterval: 8_000,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {

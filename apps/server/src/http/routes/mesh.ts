@@ -19,14 +19,43 @@ import {
 } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
+import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
+import {
+  disableTailscaleServe,
+  enableTailscaleServe,
+  getTailscaleServeStatus,
+} from "../../core/tailscale/serve.js";
 import { resourceId, type ServerContext } from "../context.js";
 
 export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write, port } = ctx;
 
-  app.get("/system/network", async (_req, reply) =>
-    reply.send(detectLocalNetworkInfo(port)),
-  );
+  app.get<{ Querystring: { refresh?: string } }>("/system/network", async (req, reply) => {
+    const base = detectLocalNetworkInfo(port);
+    const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+    // LAN-scan fallback stays intact; the real Tailscale snapshot rides along.
+    const snapshot = await getSharedTailscaleDetector().status(refresh);
+    const serveState = snapshot.installed ? await getTailscaleServeStatus(port) : null;
+    return reply.send({
+      ...base,
+      tailscale: {
+        ...snapshot,
+        https_url: serveState?.enabled ? (serveState.https_url ?? snapshot.https_url) : null,
+      },
+    });
+  });
+
+  app.post<{ Body: { enabled?: boolean } }>("/system/tailscale/serve", async (req, reply) => {
+    if (typeof req.body?.enabled !== "boolean") {
+      return sendHttpError(reply, 400, "enabled (boolean) is required");
+    }
+    // Explicit user action only: we never mutate Tailscale config on startup.
+    const result = req.body.enabled
+      ? await enableTailscaleServe(port)
+      : await disableTailscaleServe(port);
+    return reply.send(result);
+  });
 
   app.get<{ Querystring: { status?: "active" | "history" | "all"; limit?: string } }>(
     "/mesh/calls",
@@ -53,9 +82,25 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
     };
   }>("/mesh/calls", async (req, reply) => {
     const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
+    const toThread = req.body?.to_thread ?? "";
+    // Remote-federation targets are forwarded to the owning node instead of
+    // being resolved against the local thread registry.
+    if (toThread.startsWith("remote::")) {
+      const aggregator = getFederationAggregator(db);
+      if (!aggregator) return sendHttpError(reply, 503, "federation unavailable");
+      const forwarded = await aggregator.forwardMeshCall(toThread, {
+        from_thread: from,
+        question: req.body?.question ?? "",
+        context: req.body?.context ?? null,
+      });
+      if (!forwarded.ok) {
+        return sendHttpError(reply, forwarded.status, forwarded.reason ?? "远程呼叫转发失败");
+      }
+      return reply.code(201).send(forwarded.message);
+    }
     const result = await askThread(db, {
       from_thread: from,
-      to_thread: req.body?.to_thread ?? "",
+      to_thread: toThread,
       question: req.body?.question ?? "",
       context: req.body?.context ?? null,
     });

@@ -8,6 +8,7 @@ import {
   type CliProbeEntry,
   type ContextEntry,
   type ContextKind,
+  type FederationSettings,
   type ForkHandoffResult,
   type GitCommitResult,
   type GitCreatePrResult,
@@ -95,6 +96,22 @@ export const api = {
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
   getGraph: () => request<Graph>("/graph"),
   getNetworkInfo: () => request<SystemNetworkInfo>("/system/network"),
+  setTailscaleServe: (enabled: boolean) =>
+    request<{ ok: boolean; enabled: boolean; https_url: string | null; message: string }>(
+      "/system/tailscale/serve",
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  getFederationNodes: () =>
+    request<{
+      nodes: Array<{ node_id: string; base_url: string; connected: boolean; thread_count: number }>;
+      settings: FederationSettings;
+    }>("/federation/nodes"),
+  saveFederationSettings: (patch: Partial<FederationSettings>) =>
+    request<{ settings: FederationSettings }>("/federation/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  refreshFederationDiscovery: () => request<{ ok: boolean }>("/federation/refresh", { method: "POST" }),
   probeRuntimes: (refresh = false) =>
     request<{ runtimes: CliProbeEntry[] }>(`/runtimes/probe${refresh ? "?refresh=1" : ""}`),
   getSettings: () => request<{ settings: RuntimeSettings }>("/settings"),

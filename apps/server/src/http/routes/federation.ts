@@ -1,0 +1,236 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { timingSafeEqual } from "node:crypto";
+import type { AgentThread, TakeoverMode } from "@conflux/shared";
+import { subscribeLiveEvents } from "../../core/event-bus.js";
+import { askThread } from "../../core/messages.js";
+import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
+import { readTranscript } from "../../core/discovery/transcript-reader.js";
+import { getThread, listThreads } from "../../core/threads/store.js";
+import type { ThreadManager } from "../../core/threads/executor.js";
+import {
+  buildLocalNodeInfo,
+  getFederationSettings,
+  saveFederationSettings,
+} from "../../core/federation/types.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
+import { logger } from "../../log.js";
+import type { ServerContext } from "../context.js";
+
+const FEDERATION_EVENT_TYPES = new Set(["thread.updated", "session.lock_changed", "transcript.delta"]);
+
+function isLoopback(ip: string): boolean {
+  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+}
+
+function isPrivateLan(ip: string): boolean {
+  const parts = ip.replace("::ffff:", "").split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) return false;
+  if (parts[0] === 10) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  return false;
+}
+
+function secretsMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Federation admission: only loopback, RFC1918 LAN and Tailscale CGNAT callers
+ * may reach these endpoints; an optional shared secret (multi-user tailnets)
+ * is compared with a constant-time check.
+ */
+function federationAdmission(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  secret: string,
+): FastifyReply | null {
+  const ip = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+  if (!isLoopback(ip) && !isPrivateLan(ip)) {
+    return reply.code(403).send({
+      code: "FORBIDDEN",
+      message: "联邦接口仅允许来自本机 / 局域网 / Tailscale 网段的请求",
+    });
+  }
+  if (secret) {
+    const header = req.headers["x-conflux-federation-secret"];
+    const provided = Array.isArray(header) ? header[0] : header;
+    if (typeof provided !== "string" || !secretsMatch(provided, secret)) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "联邦密钥校验失败" });
+    }
+  }
+  return null;
+}
+
+/** Local threads only — remote aggregates are never re-broadcast (no loops). */
+function localFederationThreads(ctx: ServerContext, manager: ThreadManager | null): AgentThread[] {
+  return listThreads(ctx.db)
+    .filter((t) => !t.id.startsWith("remote::"))
+    .map((t) => (manager ? manager.decorateThread(t) : t));
+}
+
+export function registerFederationRoutes(
+  app: FastifyInstance,
+  ctx: ServerContext,
+  opts: { threadManager?: ThreadManager | null } = {},
+): void {
+  const { db } = ctx;
+  const manager = opts.threadManager ?? null;
+
+  app.addHook("preHandler", async (req, reply) => {
+    if (!req.url.startsWith("/api/federation")) return;
+    const rejected = federationAdmission(req, reply, getFederationSettings(db).federation_secret);
+    if (rejected) return rejected;
+  });
+
+  app.get("/api/federation/info", async (_req, reply) => {
+    return reply.send(buildLocalNodeInfo(db, ctx.port, localFederationThreads(ctx, manager)));
+  });
+
+  app.get("/api/federation/threads", async (_req, reply) => {
+    return reply.send({ threads: localFederationThreads(ctx, manager) });
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
+    "/api/federation/threads/:id/transcript",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return reply.code(404).send({ code: "NOT_FOUND", message: "thread not found" });
+      getDiscoveryCoordinator(db)?.markThreadActive(thread.id);
+      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
+      const limit = req.query.limit ? Number(req.query.limit) : 400;
+      const res = readTranscript(
+        { thread_id: thread.id, runtime: thread.runtime, transcript_path: thread.transcript_path ?? null },
+        { cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0, limit: Number.isFinite(limit) ? limit : 400 },
+      );
+      return reply.send(res);
+    },
+  );
+
+  app.get("/api/federation/events", {}, async (_req, reply) => {
+    for (const [k, v] of Object.entries(reply.getHeaders())) {
+      if (v !== undefined) reply.raw.setHeader(k, v);
+    }
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    reply.raw.flushHeaders?.();
+    reply.raw.write(": connected\n\n");
+
+    let closed = false;
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: NodeJS.Timeout | undefined;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      unsubscribe?.();
+    };
+    const writeEvent = (ev: { id: number; type: string; thread_id?: string | null }) => {
+      if (closed || reply.raw.writableEnded) return;
+      // Only local-thread events leave this node; aggregated remote threads
+      // would otherwise bounce between peers forever.
+      if (!FEDERATION_EVENT_TYPES.has(ev.type)) return;
+      if (ev.thread_id && ev.thread_id.startsWith("remote::")) return;
+      try {
+        reply.raw.write(`id: ${ev.id}\ndata: ${JSON.stringify(ev)}\n\n`);
+      } catch {
+        cleanup();
+      }
+    };
+    unsubscribe = subscribeLiveEvents(writeEvent);
+    heartbeat = setInterval(() => {
+      try {
+        reply.raw.write(": ping\n\n");
+      } catch {
+        cleanup();
+      }
+    }, 15_000);
+    heartbeat.unref?.();
+    reply.raw.on("close", cleanup);
+    await Promise.resolve();
+  });
+
+  app.post<{ Params: { id: string }; Body: { prompt?: string; mode?: TakeoverMode } }>(
+    "/api/federation/threads/:id/takeover",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) {
+        return reply.code(503).send({ code: "SERVICE_UNAVAILABLE", message: "discovery unavailable" });
+      }
+      const res = await coordinator.takeover(req.params.id, {
+        prompt: req.body?.prompt ?? "",
+        mode: req.body?.mode,
+      });
+      if (!res.ok) {
+        if (res.status === 409) {
+          return reply.code(409).send({
+            code: "SESSION_LOCKED",
+            message: res.reason,
+            lock: res.lock ?? null,
+          });
+        }
+        return reply.code(res.status).send({ code: "BAD_REQUEST", message: res.reason });
+      }
+      return reply.send(res);
+    },
+  );
+
+  app.post<{
+    Body: { from_thread?: string; to_thread: string; question: string; context?: string | null };
+  }>("/api/federation/mesh/calls", async (req, reply) => {
+    if (!req.body?.to_thread?.trim() || !req.body?.question?.trim()) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "to_thread and question are required" });
+    }
+    try {
+      const result = await askThread(db, {
+        from_thread: req.body.from_thread?.trim() || "federation-peer",
+        to_thread: req.body.to_thread.trim(),
+        question: req.body.question,
+        context: req.body.context ?? null,
+      });
+      return reply.code(201).send(result);
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode ?? 500;
+      logger.warn({ err }, "federation mesh call rejected");
+      return reply.code(status).send({ code: "BAD_REQUEST", message: (err as Error).message });
+    }
+  });
+
+  // ---- Local-side federation settings & discovery controls ----
+
+  app.get("/federation/nodes", async (_req, reply) => {
+    const aggregator = getFederationAggregator(db);
+    return reply.send({
+      nodes: aggregator ? aggregator.listDiscoveredNodes() : [],
+      settings: getFederationSettings(db),
+    });
+  });
+
+  app.put<{
+    Body: { manual_peers?: string[]; federation_secret?: string; auto_discovery?: boolean };
+  }>("/federation/settings", async (req, reply) => {
+    const settings = saveFederationSettings(db, {
+      ...(req.body?.manual_peers !== undefined ? { manual_peers: req.body.manual_peers } : {}),
+      ...(req.body?.federation_secret !== undefined
+        ? { federation_secret: req.body.federation_secret }
+        : {}),
+      ...(req.body?.auto_discovery !== undefined ? { auto_discovery: req.body.auto_discovery } : {}),
+    });
+    return reply.send({ settings });
+  });
+
+  app.post("/federation/refresh", async (_req, reply) => {
+    const aggregator = getFederationAggregator(db);
+    aggregator?.refreshDiscovery();
+    return reply.send({ ok: true });
+  });
+}
