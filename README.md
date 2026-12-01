@@ -78,7 +78,7 @@ git clone https://github.com/yudongyouqing/Conflux.git
 cd Conflux
 npm ci
 
-# 启动桌面客户端（自动拉起 API 服务器 + Vite，就绪后打开 Electron 窗口）
+# 启动桌面客户端（自动构建并复用/拉起本地 server，就绪后打开 Tauri v2 桌面窗口）
 npm run dev:desktop
 ```
 
@@ -269,7 +269,7 @@ npm run package:desktop   # 构建并打包当前平台 Tauri v2 安装包
 
 ## 🗺 路线图
 
-- ✅ Electron 桌面壳、服务生命周期、端口诊断与窗口安全边界
+- ✅ Tauri v2 桌面壳（Electron 壳已退役）、服务生命周期、端口诊断与窗口安全边界
 - ✅ React + Vite + React Flow 工作空间、Fastify API、MCP + Hooks
 - ✅ Claude Code / Codex 存活探测、恢复继承、异步协作消息、自动唤醒
 - ✅ 版本化数据导入导出、旧目录迁移、稳定错误码与敏感信息扫描
@@ -285,7 +285,7 @@ npm run package:desktop   # 构建并打包当前平台 Tauri v2 安装包
 
 ```bash
 npm run build            # 构建 shared → server → web 全量
-npm run dev:desktop      # Electron 桌面开发模式（唯一推荐入口）
+npm run dev:desktop      # Tauri v2 桌面开发模式（唯一推荐入口）
 npm run dev:all          # 同 dev:desktop（别名）
 npm run dev:web-stack    # 纯浏览器开发栈（server + Vite 并行）
 npm run dev:server       # 只起 server

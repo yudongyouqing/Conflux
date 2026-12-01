@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Tauri v2 桌面迁移与多机联邦（随 v0.4.0 发布）
+
+- 桌面端全面迁移 Tauri v2：原 Electron 壳退役（含 `electron-updater` 自动更新链路）；`dev:desktop` / `test:desktop` / 打包脚本切换到 `apps/desktop-tauri`，发布流水线产出 Windows NSIS/MSI、macOS DMG、Linux AppImage/deb/rpm 安装包（未签名）。
+- 多运行时本地实时发现：无需安装 Hook 即可探测本机 Claude / Codex / Antigravity 会话（活 PID + 未闭合轮次锁判定、死锁兜底），24 小时活跃分层与历史归档按需搜索导入；`.jsonl` transcript 字节偏移增量只读同步。
+- 统一运行锁：本机与远程会话运行期间工作台输入区自动上锁、结束即解锁；外部会话接管支持 `resume_wait`（原目录续聊，上锁拒绝抢占）与 `worktree_fork`（隔离 worktree 分叉）两种模式。
+- 真实 Tailscale 检测与 Peer-to-Peer 联邦：跨平台 CLI/LocalAPI 探测、多级 `.ts.net` MagicDNS CORS 修复、可选 `tailscale serve` HTTPS；同 Tailnet Conflux 节点自动发现与聚合（远程线程、transcript、takeover 与 mesh 呼叫透明代理，断线保护性锁定）。
+
 ### 聊天优先工作界面与助手整合
 
 - 打开应用默认进入聊天工作界面：左侧为聊天室与最近会话，主区为当前目标的对话；上次房间按 id + 创建时间恢复，失败回退最近更新房间（加载失败显示重试，不再误报空态）。

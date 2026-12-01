@@ -10,7 +10,7 @@
 
 | 启动方式 | 工作空间 | API 健康检查 |
 | --- | --- | --- |
-| `npm run dev:desktop` | Electron 窗口 | `http://127.0.0.1:9527/healthz` |
+| `npm run dev:desktop` | Tauri v2 桌面窗口 | `http://127.0.0.1:9527/healthz` |
 | `npm run dev:web-stack` | `http://127.0.0.1:5173/` | `http://127.0.0.1:9527/healthz` |
 | `npm start` | `http://127.0.0.1:9527/` | `http://127.0.0.1:9527/healthz` |
 
@@ -25,19 +25,13 @@
 
 不要同时运行 `npm run dev:desktop` 和 `npm run dev:web-stack`，它们会竞争 `5173`、`9527` 和同一个 SQLite 数据目录。停止当前开发命令后再切换入口。
 
-### Electron 桌面壳状态与 MCP 会话在线
+### 桌面壳状态与 MCP 会话在线
 
-Electron 桌面壳使用 Main 与 Renderer 之间的私有 ping/pong 检查 UI 是否响应：
+桌面端已迁移到 Tauri v2（原 Electron 壳已退役，随之移除 Main/Renderer 私有 ping/pong 的 UI 响应检测）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
 
-| 状态 | 含义 |
-| --- | --- |
-| `responsive` | 最近一次 ping 在超时窗口内收到合法 pong，Renderer 正常响应。 |
-| `unknown` | 暂时没有收到 pong，或 Electron 报告 Renderer 无响应；不等同于崩溃。 |
-| `crashed` | Electron 明确报告 Renderer 进程已退出，桌面实例会提示并退出。 |
+这套生命周期只描述桌面壳，不写入会话数据库，也不改变 Agent 会话状态。本地服务健康检查以 `http://127.0.0.1:9527/healthz` 为准；健康检查失败时桌面实例会给出启动错误提示，但不会回收 MCP 会话。
 
-这组状态只描述 Electron 桌面壳，不写入会话数据库，也不改变 Agent 会话状态。桌面实例启动的 server/web 服务还会独立进行 HTTP 健康检查；连续两次失败会结束桌面实例，但不会回收 MCP 会话。
-
-MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查 Electron 日志、本地服务健康端点和 MCP 宿主连接。
+MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查桌面/服务日志、本地服务健康端点和 MCP 宿主连接。
 
 ### 端口已被占用
 
@@ -49,7 +43,7 @@ Get-NetTCPConnection -LocalPort 5173,9527 -State Listen -ErrorAction SilentlyCon
 Get-Process -Id <PID>
 ```
 
-如果占用者是本次启动遗留的 Conflux/Electron 进程，关闭它后重试。不要在没有确认进程归属时结束进程，也不要连接一个未知服务；Conflux 会拒绝接管非本应用的监听端口。
+如果占用者是本次启动遗留的 Conflux 桌面（Tauri 壳或其 server 子进程），关闭它后重试。不要在没有确认进程归属时结束进程，也不要连接一个未知服务；Conflux 会拒绝接管非本应用的监听端口。
 
 ### 数据库被锁定
 
@@ -148,7 +142,7 @@ Use the endpoint that matches the command you started:
 
 | Mode | Workspace | API health check |
 | --- | --- | --- |
-| `npm run dev:desktop` | Electron window | `http://127.0.0.1:9527/healthz` |
+| `npm run dev:desktop` | Tauri v2 desktop window | `http://127.0.0.1:9527/healthz` |
 | `npm run dev:web-stack` | `http://127.0.0.1:5173/` | `http://127.0.0.1:9527/healthz` |
 | `npm start` | `http://127.0.0.1:9527/` | `http://127.0.0.1:9527/healthz` |
 
@@ -156,23 +150,17 @@ In browser development mode, `5173` serves Vite and `9527` serves the API. `VITE
 
 Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time. They share ports and the SQLite data directory.
 
-### Electron shell health and MCP session liveness
+### Desktop shell health and MCP session liveness
 
-The Electron shell uses a private Main-to-Renderer ping/pong check to determine whether the UI responds:
+The desktop app now runs on Tauri v2 (the old Electron shell is retired, and with it the private Main-to-Renderer ping/pong UI responsiveness check). The Tauri desktop instance is responsible for discovering or launching the local server child process, loading the window once the health checks pass, and reclaiming only the children it spawned on exit.
 
-| State | Meaning |
-| --- | --- |
-| `responsive` | A valid pong arrived within the timeout window; the Renderer responds normally. |
-| `unknown` | No pong arrived temporarily, or Electron reported an unresponsive Renderer; this is not a crash. |
-| `crashed` | Electron explicitly reported that the Renderer process exited; the desktop instance shows an error and quits. |
+This lifecycle describes only the desktop shell. It is not written to the session database and does not change Agent session state. Local service health is measured against `http://127.0.0.1:9527/healthz`; on failure the desktop instance surfaces a startup error but never reclaims MCP sessions.
 
-These states describe only the Electron shell. They are not written to the session database and do not change Agent session state. The server/web processes owned by the desktop instance also have independent HTTP health checks; two consecutive failures end the desktop instance without reclaiming an MCP session.
-
-An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the Electron log, the local service health endpoints, and the MCP host connection separately.
+An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the desktop/service logs, the local service health endpoints, and the MCP host connection separately.
 
 ### A port is already in use
 
-For `PORT_IN_USE`, inspect the listener with the PowerShell commands above. Stop the process only after confirming that it belongs to the current Conflux/Electron run. Conflux does not attach to an unknown service on `5173` or `9527`.
+For `PORT_IN_USE`, inspect the listener with the PowerShell commands above. Stop the process only after confirming that it belongs to the current Conflux desktop run (the Tauri shell or its server child). Conflux does not attach to an unknown service on `5173` or `9527`.
 
 ### The database is locked or corrupt
 
