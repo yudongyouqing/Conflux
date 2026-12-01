@@ -11,10 +11,19 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 const DEFAULT_PORT: u16 = 9527;
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NavigationDecision {
+    AllowLocal,
+    OpenExternal(String),
+    Deny,
+}
 
 struct ManagedServer {
     child: Mutex<Option<Child>>,
@@ -61,6 +70,57 @@ pub fn check_port_listening(port: u16, timeout_ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
 }
 
+/// Classify WebView navigation targets: only the local Conflux origin stays inside
+/// the WebView; safe external http(s)/mailto links hand off to the OS handler, and
+/// dangerous or credential-bearing URLs are denied.
+pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecision {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return NavigationDecision::Deny;
+    }
+
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return NavigationDecision::Deny;
+    };
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return NavigationDecision::Deny;
+    }
+
+    match parsed.scheme() {
+        "http" => {
+            let is_local_host = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+            if is_local_host && parsed.port_or_known_default() == Some(allowed_port) {
+                NavigationDecision::AllowLocal
+            } else {
+                NavigationDecision::OpenExternal(parsed.to_string())
+            }
+        }
+        "https" | "mailto" => NavigationDecision::OpenExternal(parsed.to_string()),
+        _ => NavigationDecision::Deny,
+    }
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 pub fn resolve_server_entry_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     let candidates = [
         "apps/server/dist/index.js",
@@ -78,14 +138,24 @@ pub fn resolve_server_entry_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn discover_server_entry(app: &AppHandle) -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("CONFLUX_SERVER_ENTRY") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
+pub fn resolve_web_dist_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let candidates = [
+        "apps/web/dist",
+        "web/dist",
+        "resources/web/dist",
+    ];
+    for root in roots {
+        for rel in &candidates {
+            let candidate = root.join(rel);
+            if candidate.join("index.html").is_file() {
+                return Some(candidate);
+            }
         }
     }
+    None
+}
 
+fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(res_dir) = app.path().resource_dir() {
         roots.push(res_dir);
@@ -106,21 +176,135 @@ fn discover_server_entry(app: &AppHandle) -> Option<PathBuf> {
     }
     // Compile-time monorepo root fallback for local cargo run / dev builds
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()).and_then(|p| p.parent())
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
     {
         roots.push(repo_root.to_path_buf());
     }
-
-    resolve_server_entry_from_roots(&roots)
+    roots
 }
 
-fn spawn_local_node_server(entry: &Path, bind_host: &str, port: u16) -> Result<Child, String> {
-    let node_bin = env::var("CONFLUX_NODE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "node".to_string());
+fn discover_server_entry(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("CONFLUX_SERVER_ENTRY") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    resolve_server_entry_from_roots(&candidate_roots(app))
+}
 
-    let mut cmd = Command::new(&node_bin);
+fn discover_web_dist(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("CONFLUX_WEB_DIST") {
+        let p = PathBuf::from(explicit.trim());
+        if p.join("index.html").is_file() {
+            return Some(p);
+        }
+    }
+    resolve_web_dist_from_roots(&candidate_roots(app))
+}
+
+/// Locate a usable Node.js binary: checks explicit override, PATH entries, and
+/// OS-standard install paths so GUI launches (such as macOS Finder `.app` launches
+/// with minimal PATH) still find Homebrew/nvm/fnm/Volta/Node installations.
+pub fn resolve_node_executable_from_candidates(
+    explicit: Option<&str>,
+    path_env: Option<&str>,
+    extra_candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "node.exe"
+    } else {
+        "node"
+    };
+
+    if let Some(raw_path) = path_env {
+        for dir in env::split_paths(raw_path) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    for candidate in extra_candidates {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+
+    None
+}
+
+fn default_node_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        out.push(PathBuf::from("/opt/homebrew/bin/node"));
+        out.push(PathBuf::from("/usr/local/bin/node"));
+        if let Ok(home) = env::var("HOME") {
+            let home_path = PathBuf::from(home);
+            out.push(home_path.join(".volta/bin/node"));
+            out.push(home_path.join(".fnm/current/bin/node"));
+            if let Ok(entries) = std::fs::read_dir(home_path.join(".nvm/versions/node")) {
+                let mut versions: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path().join("bin/node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                out.extend(versions);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        out.push(PathBuf::from(r"C:\Program Files\nodejs\node.exe"));
+        out.push(PathBuf::from(r"C:\nvm4w\nodejs\node.exe"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        out.push(PathBuf::from("/usr/local/bin/node"));
+        out.push(PathBuf::from("/usr/bin/node"));
+    }
+    out
+}
+
+fn resolve_node_executable() -> Option<PathBuf> {
+    let explicit = env::var("CONFLUX_NODE_BIN").ok();
+    let path_env = env::var("PATH").ok();
+    let extras = default_node_candidates();
+    resolve_node_executable_from_candidates(explicit.as_deref(), path_env.as_deref(), &extras)
+}
+
+fn show_startup_error_dialog(message: &str) {
+    eprintln!("[conflux-tauri] {message}");
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Conflux 启动失败")
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+fn spawn_local_node_server(
+    node_bin: &Path,
+    entry: &Path,
+    web_dist: Option<&Path>,
+    bind_host: &str,
+    port: u16,
+) -> Result<Child, String> {
+    let mut cmd = Command::new(node_bin);
     cmd.arg(entry)
         .arg("serve")
         .arg("--host")
@@ -130,6 +314,10 @@ fn spawn_local_node_server(entry: &Path, bind_host: &str, port: u16) -> Result<C
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+
+    if let Some(dist) = web_dist {
+        cmd.env("CONFLUX_WEB_DIST", dist);
+    }
 
     if let Some(parent) = entry.parent().and_then(|p| p.parent()) {
         cmd.current_dir(parent);
@@ -143,7 +331,7 @@ fn spawn_local_node_server(entry: &Path, bind_host: &str, port: u16) -> Result<C
     }
 
     cmd.spawn()
-        .map_err(|e| format!("failed to launch Node server ({node_bin}): {e}"))
+        .map_err(|e| format!("无法启动 Node.js 服务（{}）：{e}", node_bin.display()))
 }
 
 fn wait_until_port_ready(port: u16, timeout: Duration) -> bool {
@@ -243,20 +431,37 @@ pub fn run() {
             // otherwise launch and own the local Node server process cleanly.
             let owned_child = if check_port_listening(port, 150) {
                 None
-            } else if let Some(entry) = discover_server_entry(handle) {
-                match spawn_local_node_server(&entry, &bind_host, port) {
+            } else {
+                let Some(entry) = discover_server_entry(handle) else {
+                    show_startup_error_dialog(
+                        "未找到 Conflux 后端入口文件（server/dist/index.js）。\n\n开发环境下请先运行 npm run build，打包版本请重新安装完整安装包。",
+                    );
+                    app.handle().exit(1);
+                    return Ok(());
+                };
+                let Some(node_bin) = resolve_node_executable() else {
+                    show_startup_error_dialog(
+                        "未检测到可用的 Node.js 运行时（要求 Node.js >= 22）。\n\n请先从 https://nodejs.org 安装 Node.js（或通过 CONFLUX_NODE_BIN 指定可执行路径）后重新启动 Conflux。",
+                    );
+                    app.handle().exit(1);
+                    return Ok(());
+                };
+                let web_dist = discover_web_dist(handle);
+                match spawn_local_node_server(&node_bin, &entry, web_dist.as_deref(), &bind_host, port) {
                     Ok(child) => {
-                        let _ = wait_until_port_ready(port, Duration::from_secs(8));
+                        if !wait_until_port_ready(port, Duration::from_secs(10)) {
+                            show_startup_error_dialog(&format!(
+                                "Conflux 本地后端未在预期时间内就绪（127.0.0.1:{port}）。请检查端口是否被占用或 Node.js 版本是否 >= 22。"
+                            ));
+                        }
                         Some(child)
                     }
                     Err(err) => {
-                        eprintln!("[conflux-tauri] {err}");
-                        None
+                        show_startup_error_dialog(&err);
+                        app.handle().exit(1);
+                        return Ok(());
                     }
                 }
-            } else {
-                eprintln!("[conflux-tauri] server entry not found; run npm run build first");
-                None
             };
 
             app.manage(ManagedServer::new(owned_child));
@@ -300,13 +505,32 @@ pub fn run() {
                 .parse()
                 .expect("valid local Conflux server URL");
 
-            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            #[allow(unused_mut)]
+            let mut win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("Conflux")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(960.0, 640.0)
                 .theme(Some(Theme::Dark))
                 .initialization_script(&build_desktop_bridge_script())
-                .build()?;
+                .on_navigation(move |nav_url| match classify_navigation(nav_url.as_str(), port) {
+                    NavigationDecision::AllowLocal => true,
+                    NavigationDecision::OpenExternal(target) => {
+                        open_external_url(&target);
+                        false
+                    }
+                    NavigationDecision::Deny => false,
+                });
+
+            // macOS uses an overlay titlebar paired with the web UI's 36px draggable
+            // header strip so traffic lights sit cleanly clear of workspace controls.
+            #[cfg(target_os = "macos")]
+            {
+                win_builder = win_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+            }
+
+            let win = win_builder.build()?;
 
             let app_handle = handle.clone();
             win.on_window_event(move |event| {
@@ -364,6 +588,49 @@ mod tests {
     }
 
     #[test]
+    fn classifies_local_external_and_dangerous_navigation_targets() {
+        assert_eq!(
+            classify_navigation("http://127.0.0.1:9527/workspace", 9527),
+            NavigationDecision::AllowLocal
+        );
+        assert_eq!(
+            classify_navigation("http://localhost:9527/", 9527),
+            NavigationDecision::AllowLocal
+        );
+        assert_eq!(
+            classify_navigation("https://github.com/yudongyouqing/Conflux/pull/1", 9527),
+            NavigationDecision::OpenExternal(
+                "https://github.com/yudongyouqing/Conflux/pull/1".to_string()
+            )
+        );
+        assert_eq!(
+            classify_navigation("http://127.0.0.1:3000/preview", 9527),
+            NavigationDecision::OpenExternal("http://127.0.0.1:3000/preview".to_string())
+        );
+        assert_eq!(
+            classify_navigation("mailto:team@example.com", 9527),
+            NavigationDecision::OpenExternal("mailto:team@example.com".to_string())
+        );
+        assert_eq!(
+            classify_navigation("file:///etc/passwd", 9527),
+            NavigationDecision::Deny
+        );
+        assert_eq!(
+            classify_navigation("javascript:alert(1)", 9527),
+            NavigationDecision::Deny
+        );
+        assert_eq!(
+            classify_navigation("https://user:pass@example.com/", 9527),
+            NavigationDecision::Deny
+        );
+        assert_eq!(
+            classify_navigation("https://example.com/\r\nmalicious", 9527),
+            NavigationDecision::Deny
+        );
+        assert_eq!(classify_navigation("not a url", 9527), NavigationDecision::Deny);
+    }
+
+    #[test]
     fn detects_listening_and_closed_local_ports() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
@@ -373,14 +640,56 @@ mod tests {
     }
 
     #[test]
-    fn finds_server_entry_in_candidate_roots() {
+    fn finds_server_entry_and_web_dist_in_candidate_roots() {
         let base = env::temp_dir().join(format!("conflux-tauri-test-{}", std::process::id()));
         let entry = base.join("apps").join("server").join("dist").join("index.js");
+        let web_index = base.join("web").join("dist").join("index.html");
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::create_dir_all(web_index.parent().unwrap()).unwrap();
         fs::write(&entry, "// entry").unwrap();
+        fs::write(&web_index, "<!doctype html>").unwrap();
 
-        let found = resolve_server_entry_from_roots(&[base.clone()]);
-        assert_eq!(found.as_deref(), Some(entry.as_path()));
+        assert_eq!(
+            resolve_server_entry_from_roots(&[base.clone()]).as_deref(),
+            Some(entry.as_path())
+        );
+        assert_eq!(
+            resolve_web_dist_from_roots(&[base.clone()]).as_deref(),
+            Some(web_index.parent().unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_node_executable_from_explicit_path_and_fallback_candidates() {
+        let base = env::temp_dir().join(format!("conflux-tauri-node-{}", std::process::id()));
+        let explicit_node = base.join("custom-node");
+        let fallback_node = base.join("homebrew-node");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&explicit_node, "stub").unwrap();
+        fs::write(&fallback_node, "stub").unwrap();
+
+        assert_eq!(
+            resolve_node_executable_from_candidates(
+                explicit_node.to_str(),
+                None,
+                std::slice::from_ref(&fallback_node)
+            ),
+            Some(explicit_node.clone())
+        );
+        assert_eq!(
+            resolve_node_executable_from_candidates(
+                Some("/nonexistent/node"),
+                Some(""),
+                std::slice::from_ref(&fallback_node)
+            ),
+            Some(fallback_node.clone())
+        );
+        assert_eq!(
+            resolve_node_executable_from_candidates(None, Some(""), &[]),
+            None
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

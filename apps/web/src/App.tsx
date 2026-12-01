@@ -39,6 +39,7 @@ import {
 } from "./components/ConnectAndHistoryModals";
 import { CommandPalette } from "./components/CommandPalette";
 import { SettingsView } from "./components/SettingsView";
+import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
 const DEFAULT_DARK_THEME = BUILTIN_THEMES[0].name;
 const DEFAULT_LIGHT_THEME = BUILTIN_THEMES[1].name;
@@ -341,8 +342,14 @@ export default function App() {
     return { number: pr.number, passed, total: pr.checks.length };
   }, [prDetail.data]);
 
+  const isMacDesktop = isMacDesktopShell();
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink">
+    <div
+      data-mac-titlebar={isMacDesktop ? "true" : undefined}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
+    >
+      {isMacDesktop && <MacOsTitlebar activeTitle={activeThread?.name} />}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail

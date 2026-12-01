@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import services from "../../apps/desktop/src/dev-services.cjs";
+import services from "./dev-services.cjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 

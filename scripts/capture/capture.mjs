@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
-import services from "../../apps/desktop/src/dev-services.cjs";
+import services from "../e2e/dev-services.cjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PORT = "19527";
