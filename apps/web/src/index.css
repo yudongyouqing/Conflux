@@ -300,18 +300,28 @@ button:active:not(:disabled) {
   }
 }
 
+/* Draggable overlay titlebar for macOS desktop shells (Tauri / Electron) */
+.cfx-titlebar-drag {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+[data-mac-titlebar="true"] {
+  --cfx-titlebar-h: 36px;
+}
+
 /* Responsive mobile sidebar slide-over */
 @media (max-width: 767px) {
   .cfx-sidebar {
     position: fixed;
-    inset: 0 auto 0 48px;
+    inset: var(--cfx-titlebar-h, 0px) auto 0 48px;
     z-index: 45;
     width: min(78vw, 276px);
     box-shadow: 12px 0 30px rgb(0 0 0 / 0.35);
   }
   .cfx-split-right[data-open="true"] {
     position: fixed;
-    inset: 40px 0 24px 48px;
+    inset: calc(40px + var(--cfx-titlebar-h, 0px)) 0 24px 48px;
     width: auto;
     z-index: 35;
   }

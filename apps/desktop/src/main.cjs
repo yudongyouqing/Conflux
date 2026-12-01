@@ -179,6 +179,7 @@ function createWindow(webUrl) {
     ...(process.platform === "darwin"
       ? {
           titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 14, y: 12 },
           vibrancy: "sidebar",
           visualEffectState: "followWindow",
           transparent: true,

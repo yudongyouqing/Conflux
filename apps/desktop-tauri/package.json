@@ -5,8 +5,9 @@
   "description": "Lightweight Tauri v2 desktop shell for Conflux (reuses local Node server + system WebView)",
   "scripts": {
     "check": "node scripts/run-cargo.mjs check",
-    "test": "node scripts/run-cargo.mjs test",
-    "build": "node scripts/run-cargo.mjs build --release",
+    "test": "node --test scripts/*.test.mjs && node scripts/run-cargo.mjs test",
+    "stage:server": "node scripts/stage-server-bundle.mjs",
+    "build": "node scripts/stage-server-bundle.mjs && node scripts/run-cargo.mjs build --release",
     "dev": "node scripts/run-cargo.mjs run"
   }
 }

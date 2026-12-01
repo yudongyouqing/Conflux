@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/server": "server",
+      "resources/web": "web"
+    }
+  }
+}
