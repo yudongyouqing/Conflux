@@ -204,6 +204,8 @@ export interface TranscriptItem {
   text: string;
   tool_name?: string | null;
   tool_input?: string | null;
+  /** True when the runtime flagged this tool result as an error. */
+  is_error?: boolean;
   timestamp: string;
   raw_offset: number;
 }

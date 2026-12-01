@@ -20,6 +20,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   FileCode2,
   GitBranch,
@@ -361,8 +362,177 @@ function TranscriptToolRow({ item }: { item: TranscriptItem }) {
   );
 }
 
+/** A tool_use and its trailing tool_result collapse into one paired card. */
+function TranscriptToolPairCard({
+  use,
+  result,
+  defaultOpen,
+  onCopy,
+}: {
+  use: TranscriptItem;
+  result: TranscriptItem | null;
+  defaultOpen: boolean;
+  onCopy: (text: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(defaultOpen);
+  const errored = result?.is_error === true;
+  return (
+    <div
+      className={`border-l-2 pl-3 ${errored ? "border-danger/60" : "border-line"}`}
+      data-testid="transcript-tool-pair-card"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Wrench className={`h-3 w-3 shrink-0 ${errored ? "text-danger" : "text-ink-faint"}`} />
+        <span className="truncate font-mono text-2xs font-medium text-ink">
+          {use.tool_name ?? "工具调用"}
+        </span>
+        <span
+          className={`shrink-0 rounded px-1 font-mono text-2xs ${
+            errored
+              ? "bg-danger-soft text-danger"
+              : result
+                ? "bg-success-soft text-success"
+                : "bg-tile text-ink-faint"
+          }`}
+        >
+          {errored ? "出错" : result ? "已返回" : "执行中"}
+        </span>
+      </button>
+      {expanded && (
+        <div className="mt-1 space-y-1.5 pb-1">
+          {use.tool_input && (
+            <div className="group/copy relative">
+              <div className="mb-0.5 font-mono text-2xs text-ink-faint">输入</div>
+              <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap">
+                {use.tool_input}
+              </pre>
+              <button
+                type="button"
+                title="复制输入"
+                onClick={() => onCopy(use.tool_input ?? "")}
+                className="absolute right-1 top-5 rounded bg-elev p-0.5 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+          {result?.text && (
+            <div className="group/copy relative">
+              <div
+                className={`mb-0.5 font-mono text-2xs ${errored ? "text-danger" : "text-ink-faint"}`}
+              >
+                输出
+              </div>
+              <pre
+                className={`max-h-48 overflow-auto rounded-md px-2.5 py-1.5 font-mono text-2xs whitespace-pre-wrap ${
+                  errored ? "bg-danger-soft/60 text-danger" : "bg-tile text-ink-muted"
+                }`}
+              >
+                {result.text}
+              </pre>
+              <button
+                type="button"
+                title="复制输出"
+                onClick={() => onCopy(result.text)}
+                className="absolute right-1 top-5 rounded bg-elev p-0.5 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type TranscriptBlock =
+  | { type: "item"; item: TranscriptItem }
+  | { type: "tool_pair"; use: TranscriptItem; result: TranscriptItem | null };
+
+/** Merge each tool_use with the tool_result that directly follows it. */
+function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
+  const blocks: TranscriptBlock[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "tool_use") {
+      const next = items[i + 1];
+      blocks.push({
+        type: "tool_pair",
+        use: item,
+        result: next && next.kind === "tool_result" ? next : null,
+      });
+      if (next && next.kind === "tool_result") i += 1;
+      continue;
+    }
+    if (item.kind === "tool_result") {
+      // Orphan result (its use scrolled out of the loaded window).
+      blocks.push({ type: "item", item });
+      continue;
+    }
+    blocks.push({ type: "item", item });
+  }
+  return blocks;
+}
+
+function CopyableTextRow({
+  text,
+  children,
+  onCopy,
+}: {
+  text: string;
+  children: React.ReactNode;
+  onCopy: (text: string) => void;
+}) {
+  return (
+    <div className="group/copy relative">
+      {children}
+      <button
+        type="button"
+        data-testid="transcript-item-copy-btn"
+        title="复制本条"
+        onClick={() => onCopy(text)}
+        className="absolute right-0 top-0 rounded bg-elev p-1 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+      >
+        <Copy className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}
+
 /** Read-only stream of an externally observed session's on-disk transcript. */
-function TranscriptView({ items, runtime }: { items: TranscriptItem[]; runtime: RuntimeId }) {
+function TranscriptView({
+  items,
+  runtime,
+  filterText,
+  toolsOpen,
+  expandNonce,
+  onCopyItem,
+}: {
+  items: TranscriptItem[];
+  runtime: RuntimeId;
+  filterText: string;
+  toolsOpen: boolean;
+  expandNonce: number;
+  onCopyItem: (text: string) => void;
+}) {
+  const needle = filterText.trim().toLowerCase();
+  const visible = needle
+    ? items.filter(
+        (it) =>
+          it.text.toLowerCase().includes(needle) ||
+          (it.tool_name ?? "").toLowerCase().includes(needle),
+      )
+    : items;
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
@@ -370,9 +540,28 @@ function TranscriptView({ items, runtime }: { items: TranscriptItem[]; runtime: 
       </div>
     );
   }
+  if (visible.length === 0) {
+    return (
+      <div data-testid="transcript-filter-empty" className="py-10 text-center text-xs text-ink-faint">
+        没有匹配「{filterText.trim()}」的记录。
+      </div>
+    );
+  }
   return (
     <div data-testid="thread-transcript-view" className="space-y-4">
-      {items.map((item) => {
+      {groupTranscriptBlocks(visible).map((block) => {
+        if (block.type === "tool_pair") {
+          return (
+            <TranscriptToolPairCard
+              key={`${block.use.id}-${expandNonce}`}
+              use={block.use}
+              result={block.result}
+              defaultOpen={toolsOpen}
+              onCopy={onCopyItem}
+            />
+          );
+        }
+        const item = block.item;
         if (item.kind === "thinking") {
           return <ThinkingRow key={item.id} text={item.text} />;
         }
@@ -388,24 +577,25 @@ function TranscriptView({ items, runtime }: { items: TranscriptItem[]; runtime: 
         }
         if (item.role === "user") {
           return (
-            <div
-              key={item.id}
-              className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink"
-            >
-              <MarkdownText>{item.text}</MarkdownText>
-            </div>
+            <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
+              <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
+                <MarkdownText>{item.text}</MarkdownText>
+              </div>
+            </CopyableTextRow>
           );
         }
         return (
-          <div key={item.id} className="space-y-1.5">
-            <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-              <RuntimeGlyph runtime={runtime} size={12} />
-              <span className="font-medium text-ink-muted">外部会话</span>
+          <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
+                <RuntimeGlyph runtime={runtime} size={12} />
+                <span className="font-medium text-ink-muted">外部会话</span>
+              </div>
+              <div className="text-[13.5px] leading-relaxed text-ink">
+                <MarkdownText>{item.text}</MarkdownText>
+              </div>
             </div>
-            <div className="text-[13.5px] leading-relaxed text-ink">
-              <MarkdownText>{item.text}</MarkdownText>
-            </div>
-          </div>
+          </CopyableTextRow>
         );
       })}
     </div>
@@ -588,8 +778,25 @@ export function AgentWorkbench({
   const [forkPrompt, setForkPrompt] = useState("");
   const [forkBusy, setForkBusy] = useState(false);
 
+  // Transcript keyword filter + scroll-follow state
+  const [transcriptFilter, setTranscriptFilter] = useState("");
+  const [autoScroll, setAutoScroll] = useState(true);
+  // Tool-card bulk expansion; the nonce remounts cards so the new default
+  // applies to already-rendered ones too.
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [expandNonce, setExpandNonce] = useState(0);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+
+  const copyTranscriptText = (text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedNotice(true);
+      setTimeout(() => setCopiedNotice(false), 1400);
+    });
+  };
+
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
 
   const thread = detailQuery.data?.thread;
   const runs = detailQuery.data?.runs ?? [];
@@ -614,9 +821,23 @@ export function AgentWorkbench({
     return map;
   }, [checkpoints]);
 
+  // Follow the stream only while the reader is at the bottom; scrolling up
+  // pauses auto-follow so history stays readable, with a jump-back affordance.
   useEffect(() => {
+    if (!autoScroll) return;
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, pendingApprovals.length, transcriptItems.length]);
+  }, [timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
+
+  const handleTimelineScroll = () => {
+    const el = timelineRef.current;
+    if (!el) return;
+    setAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 140);
+  };
+
+  const jumpToLatest = () => {
+    setAutoScroll(true);
+    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  };
 
   const acpProbe = cliProbes.find((p) => p.runtime === "acp");
   const forkChoices: RuntimeId[] = acpProbe?.available
@@ -877,16 +1098,56 @@ export function AgentWorkbench({
       )}
 
       {/* Spacious 100%-wide execution stream */}
-      <div data-testid="workbench-timeline" className="flex-1 overflow-y-auto px-5 py-6 lg:px-8">
+      <div
+        ref={timelineRef}
+        onScroll={handleTimelineScroll}
+        data-testid="workbench-timeline"
+        className="relative flex-1 overflow-y-auto px-5 py-6 lg:px-8"
+      >
         <div className="mx-auto max-w-[840px] space-y-5">
           {showTranscript && (
             <>
-              <div className="flex items-center gap-2 text-2xs text-ink-faint">
+              {transcriptQuery.data?.has_more_before && (
+                <div
+                  data-testid="transcript-truncated-banner"
+                  className="flex items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/25 px-3 py-1.5 text-2xs text-warning"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span>该会话记录过长，仅展示最近一段（更早内容仍在原工具的本地文件中）。</span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
                 <FileCode2 className="h-3 w-3" />
                 <span>外部会话只读同步（本地 transcript 实时追加）</span>
-                {transcriptQuery.data?.has_more_before && <span>· 更早历史未加载</span>}
+                <button
+                  type="button"
+                  data-testid="transcript-toggle-tools-btn"
+                  onClick={() => {
+                    setToolsOpen((v) => !v);
+                    setExpandNonce((n) => n + 1);
+                  }}
+                  className="rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink"
+                >
+                  {toolsOpen ? "全部折叠工具调用" : "全部展开工具调用"}
+                </button>
+                {copiedNotice && <span className="text-success">已复制</span>}
+                <input
+                  type="text"
+                  data-testid="transcript-filter-input"
+                  value={transcriptFilter}
+                  onChange={(e) => setTranscriptFilter(e.target.value)}
+                  placeholder="过滤关键字…"
+                  className="ml-auto w-36 rounded border border-line bg-elev px-1.5 py-0.5 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                />
               </div>
-              <TranscriptView items={transcriptItems} runtime={thread.runtime} />
+              <TranscriptView
+                items={transcriptItems}
+                runtime={thread.runtime}
+                filterText={transcriptFilter}
+                toolsOpen={toolsOpen}
+                expandNonce={expandNonce}
+                onCopyItem={copyTranscriptText}
+              />
             </>
           )}
           {relatedPeerCalls.length > 0 && (
@@ -1045,6 +1306,21 @@ export function AgentWorkbench({
 
           <div ref={scrollEndRef} />
         </div>
+
+        {/* Floating affordance while the reader scrolled away from the live tail */}
+        {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
+          <div className="pointer-events-none sticky bottom-3 z-10 flex justify-end pr-1">
+            <button
+              type="button"
+              data-testid="timeline-jump-latest-btn"
+              onClick={jumpToLatest}
+              className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-elev px-3 text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+            >
+              <ChevronDown className="h-3 w-3" />
+              跳到最新
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Unified execution lock: local or remote, input freezes while running */}

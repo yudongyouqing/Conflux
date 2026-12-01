@@ -125,3 +125,32 @@ export function isValidPeerUrl(raw: string): boolean {
     return false;
   }
 }
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) return false;
+  if (parts[0] === 10 || parts[0] === 127) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  // Tailscale CGNAT range.
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  return false;
+}
+
+/**
+ * SSRF guard for probe targets: only loopback, RFC1918 LAN, Tailscale CGNAT
+ * addresses and MagicDNS hostnames may be fetched — never arbitrary public
+ * URLs supplied by a request body.
+ */
+export function assertPrivatePeerUrl(raw: string): boolean {
+  if (!isValidPeerUrl(raw)) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host === "::1" || host === "[::1]") return true;
+    if (host.endsWith(".ts.net") || host.endsWith(".ts.net.")) return true;
+    return isPrivateIpv4(host);
+  } catch {
+    return false;
+  }
+}

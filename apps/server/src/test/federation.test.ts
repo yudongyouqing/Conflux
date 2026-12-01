@@ -357,6 +357,76 @@ test("federation with shared secret: authed discovery, no secret leak, loopback-
     });
     assert.equal(badPeers.status, 400);
 
+    // Connectivity diagnostics: authenticated RTT against the live peer.
+    const probeOk = await fetch(`${baseA}/federation/nodes/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: baseB }),
+    });
+    assert.equal(probeOk.status, 200);
+    const probeBody = (await probeOk.json()) as {
+      ok: boolean;
+      secret_valid: boolean;
+      rtt_ms: number;
+      version: string | null;
+      active_threads: number | null;
+      node_id: string | null;
+    };
+    assert.equal(probeBody.ok, true);
+    assert.equal(probeBody.secret_valid, true);
+    assert.ok(probeBody.rtt_ms >= 0);
+    assert.equal(probeBody.node_id, remote!.remote_node_id);
+    assert.ok(probeBody.version);
+    assert.ok((probeBody.active_threads ?? 0) >= 1);
+
+    // SSRF guard: probing public targets is refused outright.
+    for (const evil of ["https://evil.com", "http://8.8.8.8:9527", "file:///etc/passwd"]) {
+      const probeEvil = await fetch(`${baseA}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: evil }),
+      });
+      assert.equal(probeEvil.status, 400, `public target must be rejected: ${evil}`);
+    }
+
+    // A node configured with the WRONG secret reports the mismatch verdict.
+    const dataC = mkdtempSync(join(tmpdir(), "cfx-sec-c-"));
+    const portC = await getFreePort();
+    const appC = await startHttpServer({
+      host: "127.0.0.1",
+      port: portC,
+      overrideDataDir: dataC,
+      federationOptions: { secret: "definitely-not-the-secret" },
+    });
+    try {
+      const probeWrong = await fetch(`http://127.0.0.1:${portC}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: baseB }),
+      });
+      const wrongBody = (await probeWrong.json()) as {
+        ok: boolean;
+        secret_valid: boolean;
+        status: number;
+        error: string;
+      };
+      assert.equal(wrongBody.ok, false);
+      assert.equal(wrongBody.secret_valid, false, "403 from the peer means secret mismatch");
+      assert.equal(wrongBody.status, 403);
+      assert.match(wrongBody.error, /密钥/);
+    } finally {
+      try {
+        await appC.close();
+      } catch {
+        // already closed
+      }
+      try {
+        rmSync(dataC, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+
     // The local serve toggle stays reachable for loopback callers (the CLI
     // itself is absent here, so it reports a clean failure instead of running).
     const serveRes = await fetch(`${baseA}/system/tailscale/serve`, {
