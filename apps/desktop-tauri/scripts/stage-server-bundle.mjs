@@ -72,6 +72,26 @@ function copyTreeSync(srcDir, destDir, { skipDirs = null, activeRealPaths = new 
 }
 
 /**
+ * Remove foreign-platform native `.node` prebuilds from staged packages so
+ * Linux AppImage bundlers (`linuxdeploy`) do not inspect musl or cross-OS ELF
+ * binaries and installers stay lean.
+ */
+function pruneForeignPrebuilds(
+  targetDir,
+  { platform = process.platform, arch = process.arch } = {},
+) {
+  const prebuildsDir = join(targetDir, "prebuilds");
+  if (!existsSync(prebuildsDir)) return;
+  const keepFile = `${platform}-${arch}.node`;
+  for (const entry of readdirSync(prebuildsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".node")) continue;
+    if (entry.name !== keepFile) {
+      rmSync(join(prebuildsDir, entry.name), { force: true });
+    }
+  }
+}
+
+/**
  * Stage the compiled Conflux v2 server, its transitive runtime node_modules,
  * and the built Web UI into a self-contained directory that Tauri bundles into
  * `resource_dir()`. Uses real file copies (no workspace symlinks) so installers
@@ -80,6 +100,8 @@ function copyTreeSync(srcDir, destDir, { skipDirs = null, activeRealPaths = new 
 export function stageServerBundle({
   repoRoot = DEFAULT_REPO_ROOT,
   outDir = DEFAULT_OUT_DIR,
+  platform = process.platform,
+  arch = process.arch,
 } = {}) {
   const serverDir = join(repoRoot, "apps", "server");
   const serverDist = join(serverDir, "dist");
@@ -150,6 +172,7 @@ export function stageServerBundle({
     const targetDir = join(outNodeModules, ...item.name.split("/"));
     mkdirSync(dirname(targetDir), { recursive: true });
     copyTreeSync(pkgSrc, targetDir, { skipDirs: SKIP_DIR_NAMES });
+    pruneForeignPrebuilds(targetDir, { platform, arch });
     copiedPackages.push(item.name);
 
     const pkgJson = readJson(join(pkgSrc, "package.json"));
