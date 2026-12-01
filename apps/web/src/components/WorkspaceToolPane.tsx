@@ -4,6 +4,7 @@ import {
   AppWindow,
   Check,
   ChevronLeft,
+  Columns2,
   ExternalLink,
   FileCode2,
   Folder,
@@ -158,6 +159,16 @@ function formatAnnotationPrompt(notes: InlineDiffNote[]): string {
         `\n${i + 1}. ${n.filePath}${n.line !== null ? `:${n.line}` : ""}\n   Code: ${n.code}\n   Comment: ${n.body}`,
     ),
   ].join("\n");
+}
+
+/**
+ * Threads federated from a remote node carry federation markers once the
+ * federation layer attaches them; read defensively so this component keeps
+ * compiling before that layer lands. Remote sessions have no local Mica.
+ */
+function isRemoteFederatedThread(thread: AgentThread): boolean {
+  const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
+  return extra.remote_node_id != null || extra.origin === "remote";
 }
 
 function formatMicaSnapshotPrompt(
@@ -1030,16 +1041,21 @@ export function WorkspaceToolPane({
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
     };
 
-    const handleMicaOpen = async () => {
+    const handleMicaOpen = async (mode: "tab" | "split" = "tab") => {
       setMicaBusy(true);
       setMicaNotice(null);
       try {
-        const res = await api.openInMica(thread.id, { mode: "tab" });
+        const res = await api.openInMica(
+          thread.id,
+          mode === "split" ? { mode: "split", direction: "right" } : { mode: "tab" },
+        );
         setMicaNotice({
           ok: true,
           text: res.reused
             ? `已聚焦已绑定的 Mica #${res.pane.pane_id}`
-            : `已在 Mica 打开 pane #${res.pane.pane_id}`,
+            : mode === "split"
+              ? `已在右侧分屏打开 pane #${res.pane.pane_id}`
+              : `已在 Mica 打开 pane #${res.pane.pane_id}`,
         });
         invalidateMica();
       } catch (err) {
@@ -1247,17 +1263,31 @@ export function WorkspaceToolPane({
                 </button>
               </div>
             </>
+          ) : isRemoteFederatedThread(thread) ? (
+            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
+              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
+            </span>
           ) : micaAvailable ? (
             <>
               <button
                 type="button"
                 disabled={micaBusy}
                 data-testid="mica-open-btn"
-                onClick={() => void handleMicaOpen()}
+                onClick={() => void handleMicaOpen("tab")}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
               >
                 <AppWindow className="h-3 w-3" />
                 <span>在 Mica 中打开</span>
+              </button>
+              <button
+                type="button"
+                disabled={micaBusy}
+                data-testid="mica-split-btn"
+                onClick={() => void handleMicaOpen("split")}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40"
+              >
+                <Columns2 className="h-3 w-3" />
+                <span>右侧分屏</span>
               </button>
               {attachablePanes.length > 0 && (
                 <div className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev pl-2 pr-0.5 text-2xs text-ink-muted">
