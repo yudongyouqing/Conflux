@@ -4,6 +4,7 @@ import {
   type AgentThread,
   type ApprovalDecision,
   type ApprovalMode,
+  type ArchivedSessionSummary,
   type CliProbeEntry,
   type ContextEntry,
   type ContextKind,
@@ -32,10 +33,12 @@ import {
   type RuntimeId,
   type RuntimeSettings,
   type SystemNetworkInfo,
+  type TakeoverMode,
   type ThreadApproval,
   type ThreadDetailResponse,
   type ThreadEvent,
   type ThreadRun,
+  type ThreadTranscriptResponse,
   type WorkflowDefinition,
   type WorkflowRun,
   type WorkflowStepDefinition,
@@ -79,7 +82,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
         ? String((payload as { error?: unknown }).error)
         : null) ||
       `HTTP ${res.status}`;
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number; payload?: unknown };
+    err.status = res.status;
+    err.payload = payload;
+    throw err;
   }
   return payload as T;
 }
@@ -227,6 +233,35 @@ export const api = {
   searchThreadFiles: (threadId: string, q: string) =>
     request<{ files: ProjectFileMatch[] }>(
       `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
+    ),
+
+  // Local session discovery: transcript sync, archive & unified-lock takeover
+  getThreadTranscript: (threadId: string, cursor = 0, limit = 400) =>
+    request<ThreadTranscriptResponse>(
+      `/threads/${threadId}/transcript?cursor=${cursor}&limit=${limit}`,
+    ),
+  searchArchiveSessions: (q: string, runtime?: string, limit = 50) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set("q", q);
+    if (runtime) qs.set("runtime", runtime);
+    qs.set("limit", String(limit));
+    return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
+  },
+  importArchiveSession: (body: { runtime: RuntimeId; external_session_id: string }) =>
+    request<{ thread: AgentThread }>("/threads/archive/import", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getTakeoverSettings: () => request<{ takeover_mode: TakeoverMode }>("/settings/takeover"),
+  saveTakeoverSettings: (takeover_mode: TakeoverMode) =>
+    request<{ takeover_mode: TakeoverMode }>("/settings/takeover", {
+      method: "PUT",
+      body: JSON.stringify({ takeover_mode }),
+    }),
+  takeoverThread: (threadId: string, body: { prompt: string; mode?: TakeoverMode }) =>
+    request<{ ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }>(
+      `/threads/${threadId}/takeover`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
 
   // Workspace Git & PR

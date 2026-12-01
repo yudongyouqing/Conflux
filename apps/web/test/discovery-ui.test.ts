@@ -1,0 +1,425 @@
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type {
+  AgentThread,
+  ArchivedSessionSummary,
+  CliProbeEntry,
+  Project,
+  ThreadTranscriptResponse,
+} from "@conflux/shared";
+
+// Bootstrap JSDOM before importing @testing-library/react
+const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+  url: "http://localhost:3120/",
+});
+const g = globalThis as Record<string, unknown>;
+g.window = dom.window;
+g.document = dom.window.document;
+Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
+g.HTMLElement = dom.window.HTMLElement;
+g.Element = dom.window.Element;
+g.Node = dom.window.Node;
+g.Event = dom.window.Event;
+g.CustomEvent = dom.window.CustomEvent;
+g.MouseEvent = dom.window.MouseEvent;
+g.KeyboardEvent = dom.window.KeyboardEvent;
+g.localStorage = dom.window.localStorage;
+g.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+g.IS_REACT_ACT_ENVIRONMENT = true;
+if (!dom.window.HTMLElement.prototype.scrollIntoView) {
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+}
+
+const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
+const { SettingsView } = await import("../src/components/SettingsView.tsx");
+const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
+
+const originalFetch = globalThis.fetch;
+
+function withQueryClient(node: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 0 } },
+  });
+  return React.createElement(QueryClientProvider, { client: qc }, node);
+}
+
+function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
+  return {
+    id: "obs-claude-1",
+    project_id: 1,
+    name: "Claude · 外部会话",
+    kind: "external",
+    origin: "observed",
+    runtime: "claude",
+    state: "running",
+    approval_mode: "ask",
+    incoming_call_mode: "auto",
+    host: "yuqi-desktop",
+    workdir: "C:\\Projects\\my-app",
+    worktree_path: null,
+    worktree_branch: null,
+    base_branch: "main",
+    pr_url: null,
+    preview_url: null,
+    external_session_id: "sess-ext-1",
+    transcript_path: "C:\\Users\\.claude\\projects\\x\\sess-ext-1.jsonl",
+    transcript_available: true,
+    model: null,
+    instructions: null,
+    extra_env: null,
+    provider_thread_id: null,
+    active_turn_id: null,
+    pid: 4242,
+    parent_thread_id: null,
+    last_synced_context_id: 0,
+    last_seen_at: "2026-12-01T00:00:00Z",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    live: true,
+    pending_approvals: 0,
+    ...overrides,
+  } as AgentThread;
+}
+
+const PROBES: CliProbeEntry[] = [
+  {
+    runtime: "claude",
+    label: "Claude Code",
+    executable: "claude",
+    available: true,
+    resolved_path: "/bin/claude",
+    version: "2.1.278",
+    models: [],
+    supports_steer: true,
+  },
+];
+
+const TRANSCRIPT: ThreadTranscriptResponse = {
+  thread_id: "obs-claude-1",
+  runtime: "claude",
+  available: true,
+  items: [
+    {
+      id: "o10",
+      role: "user",
+      kind: "text",
+      text: "帮我修一下登录 bug",
+      timestamp: "2026-12-01T10:00:00Z",
+      raw_offset: 10,
+    },
+    {
+      id: "o120",
+      role: "assistant",
+      kind: "text",
+      text: "已修复，改动 auth.ts。",
+      timestamp: "2026-12-01T10:01:00Z",
+      raw_offset: 120,
+    },
+  ],
+  next_cursor: 200,
+  has_more_before: false,
+};
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+beforeEach(() => {
+  dom.window.localStorage.clear();
+  dom.window.document.documentElement.dataset.theme = "dark";
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+});
+
+describe("Unified execution lock & transcript workbench UI", () => {
+  it("locks the composer while running, streams the read-only transcript, and offers worktree fork", async () => {
+    const thread = makeThread({
+      lock: {
+        locked: true,
+        reason: "external_busy",
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-01T10:00:00Z",
+      },
+    });
+    let takeoverBody: Record<string, unknown> | null = null;
+    let selectedId = "";
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/threads/obs-claude-1/transcript")) return jsonRes(TRANSCRIPT);
+      if (url.includes("/settings/takeover") && !init?.method) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      if (url.includes("/threads/obs-claude-1/takeover")) {
+        takeoverBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonRes({ ok: true, mode: "worktree_fork", thread: makeThread({ id: "fork-wt-9", kind: "managed" }) });
+      }
+      if (url.includes("/threads/obs-claude-1")) {
+        return jsonRes({
+          thread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "obs-claude-1",
+          cliProbes: PROBES,
+          allThreads: [thread],
+          onResolveApproval: () => {},
+          onSelectThread: (id: string) => {
+            selectedId = id;
+          },
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("session-lock-banner"));
+    });
+    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /yuqi-desktop/);
+    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /已锁定/);
+    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
+    assert.equal(view.getByTestId("composer-send-btn").getAttribute("disabled"), "");
+
+    // Read-only transcript renders historical items instead of a blank panel.
+    await waitFor(() => {
+      assert.ok(view.getByTestId("thread-transcript-view"));
+    });
+    assert.match(view.container.textContent ?? "", /帮我修一下登录 bug/);
+    assert.match(view.container.textContent ?? "", /已修复，改动 auth\.ts/);
+
+    // The lock bar offers a worktree fork that jumps to the new session.
+    fireEvent.click(view.getByTestId("lock-worktree-fork-btn"));
+    await waitFor(() => {
+      assert.equal(selectedId, "fork-wt-9");
+    });
+    assert.equal((takeoverBody as { mode?: string } | null)?.mode, "worktree_fork");
+  });
+
+  it("unlocks the composer as soon as the lock clears", async () => {
+    const locked = makeThread({
+      lock: {
+        locked: true,
+        reason: "external_busy",
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-01T10:00:00Z",
+      },
+    });
+    let current = locked;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/threads/obs-claude-1/transcript")) return jsonRes(TRANSCRIPT);
+      if (url.includes("/settings/takeover")) return jsonRes({ takeover_mode: "resume_wait" });
+      if (url.includes("/threads/obs-claude-1")) {
+        return jsonRes({
+          thread: current,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "obs-claude-1",
+          cliProbes: PROBES,
+          allThreads: [current],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => {
+      assert.ok(view.getByTestId("session-lock-banner"));
+    });
+
+    current = makeThread({
+      state: "idle",
+      lock: {
+        locked: false,
+        reason: null,
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-01T10:05:00Z",
+      },
+    });
+    // React Query refetch on window focus is unavailable in jsdom; force a
+    // remount instead which exercises the same unlocked render path.
+    cleanup();
+    const view2 = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "obs-claude-1",
+          cliProbes: PROBES,
+          allThreads: [current],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => {
+      assert.ok(view2.getByTestId("workbench-composer-input"));
+    });
+    await waitFor(() => {
+      assert.equal(
+        (view2.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled,
+        false,
+      );
+    });
+    assert.equal(view2.queryByTestId("session-lock-banner"), null);
+  });
+});
+
+describe("Takeover policy settings & archive search UI", () => {
+  it("SettingsView persists the takeover mode via PUT /settings/takeover", async () => {
+    let putBody: Record<string, unknown> | null = null;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/settings/takeover")) {
+        if (init?.method === "PUT") {
+          putBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonRes(putBody);
+        }
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      if (url.includes("/mica/status")) {
+        return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
+      }
+      return jsonRes({ settings: {} });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} })),
+    );
+    await waitFor(() => {
+      assert.ok(view.getByTestId("takeover-mode-resume-wait"));
+    });
+    fireEvent.click(view.getByTestId("takeover-mode-worktree-fork"));
+    await waitFor(() => {
+      assert.equal((putBody as { takeover_mode?: string } | null)?.takeover_mode, "worktree_fork");
+    });
+  });
+
+  it("WorkspaceSidebar pins running sessions first with a lock badge and imports archived sessions", async () => {
+    const projects: Project[] = [
+      {
+        id: 1,
+        name: "my-app",
+        root_path: "C:\\Projects\\my-app",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-11-26T00:00:00Z",
+        updated_at: "2026-11-26T00:00:00Z",
+      },
+    ];
+    const idleThread = makeThread({
+      id: "idle-1",
+      name: "空闲会话",
+      state: "idle",
+      external_session_id: "sess-idle",
+      lock: {
+        locked: false,
+        reason: null,
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    });
+    const runningThread = makeThread({
+      id: "running-1",
+      name: "运行中会话",
+      state: "running",
+      external_session_id: "sess-running",
+      lock: {
+        locked: true,
+        reason: "external_busy",
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-01T00:01:00Z",
+      },
+    });
+
+    const archived: ArchivedSessionSummary[] = [
+      {
+        runtime: "claude",
+        external_session_id: "sess-old-99",
+        cwd: "C:\\Projects\\my-app",
+        title: "两周前的重构",
+        transcript_path: null,
+        last_activity_at: "2026-11-15T00:00:00Z",
+      },
+    ];
+    let importedBody: Record<string, unknown> | null = null;
+    let selectedId = "";
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/threads/archive/import")) {
+        importedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonRes({ thread: makeThread({ id: "imported-1" }) }, 201);
+      }
+      if (url.includes("/threads/archive")) return jsonRes({ sessions: archived });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [idleThread, runningThread],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "yuqi-desktop",
+          onSelectThread: (id: string) => {
+            selectedId = id;
+          },
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+
+    const rows = view.container.querySelectorAll('[data-testid^="sidebar-thread-"]');
+    assert.equal(
+      rows[0].getAttribute("data-testid"),
+      "sidebar-thread-running-1",
+      "running/locked sessions pin to the top",
+    );
+    assert.ok(view.getByTestId("sidebar-lock-badge-running-1"));
+
+    fireEvent.click(view.getByTestId("archive-toggle-btn"));
+    fireEvent.change(view.getByTestId("archive-search-input"), { target: { value: "重构" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("archive-result-row"));
+    });
+    fireEvent.click(view.getByTestId("archive-import-btn"));
+    await waitFor(() => {
+      assert.equal(selectedId, "imported-1");
+    });
+    assert.equal((importedBody as { external_session_id?: string } | null)?.external_session_id, "sess-old-99");
+  });
+});

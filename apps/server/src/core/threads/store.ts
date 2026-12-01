@@ -14,19 +14,26 @@ import type {
   ThreadEvent,
   ThreadEventType,
   ThreadKind,
+  ThreadOrigin,
   ThreadRun,
   ThreadRunState,
   ThreadState,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
 import { normalizePathKey } from "../git-worktree.js";
+import { findExistingProjectForDir } from "../projects.js";
 import type { ApprovalResponseExtra } from "../managed-codex/approvals.js";
 
 const VALID_RUNTIMES = new Set<RuntimeId>(["claude", "codex", "antigravity", "acp"]);
+const VALID_ORIGINS = new Set<ThreadOrigin>(["managed", "observed", "hook_mcp", "remote"]);
 const LOCAL_HOST = hostname() || "localhost";
 
 export function isValidIncomingCallMode(v: unknown): v is IncomingCallMode {
   return v === "auto" || v === "ask" || v === "dnd";
+}
+
+function toThreadOrigin(v: string | null | undefined): ThreadOrigin {
+  return v && VALID_ORIGINS.has(v as ThreadOrigin) ? (v as ThreadOrigin) : "managed";
 }
 
 interface ThreadRow {
@@ -46,6 +53,9 @@ interface ThreadRow {
   pr_url: string | null;
   preview_url: string | null;
   external_session_id: string | null;
+  origin: string | null;
+  transcript_path: string | null;
+  source_variant: string | null;
   model: string | null;
   instructions: string | null;
   extra_env: string | null;
@@ -159,6 +169,9 @@ function toThread(db: DB, row: ThreadRow): AgentThread {
     pr_url: row.pr_url ?? null,
     preview_url: row.preview_url ?? null,
     external_session_id: row.external_session_id ?? null,
+    origin: toThreadOrigin(row.origin),
+    transcript_path: row.transcript_path ?? null,
+    source_variant: row.source_variant ?? null,
     model: row.model,
     instructions: row.instructions,
     extra_env: row.extra_env,
@@ -302,6 +315,9 @@ export function insertThread(
     pr_url?: string | null;
     preview_url?: string | null;
     external_session_id?: string | null;
+    origin?: ThreadOrigin;
+    transcript_path?: string | null;
+    source_variant?: string | null;
     model?: string | null;
     instructions?: string | null;
     extra_env?: string | null;
@@ -311,6 +327,7 @@ export function insertThread(
     mica_pane_id?: number | null;
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
+    last_seen_at?: string;
   },
 ): AgentThread {
   const id = input.id ?? randomUUID();
@@ -326,10 +343,11 @@ export function insertThread(
     `INSERT INTO agent_threads (
        id, project_id, name, kind, runtime, state, approval_mode, incoming_call_mode, host, workdir,
        worktree_path, worktree_branch, base_branch, pr_url, preview_url, external_session_id,
+       origin, transcript_path, source_variant,
        model, instructions, extra_env,
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id, parent_thread_id,
        last_synced_context_id, last_seen_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -347,6 +365,9 @@ export function insertThread(
     input.pr_url ?? null,
     input.preview_url ?? null,
     input.external_session_id ?? null,
+    toThreadOrigin(input.origin ?? (input.kind === "external" ? "hook_mcp" : "managed")),
+    input.transcript_path ?? null,
+    input.source_variant ?? null,
     input.model?.trim() || null,
     input.instructions?.trim() || null,
     input.extra_env?.trim() || null,
@@ -356,7 +377,7 @@ export function insertThread(
     input.mica_pane_id ?? null,
     input.parent_thread_id ?? null,
     input.last_synced_context_id ?? 0,
-    now,
+    input.last_seen_at ?? now,
     now,
     now,
   );
@@ -380,6 +401,9 @@ export function updateThread(
     pr_url: string | null;
     preview_url: string | null;
     external_session_id: string | null;
+    origin: ThreadOrigin;
+    transcript_path: string | null;
+    source_variant: string | null;
     model: string | null;
     instructions: string | null;
     provider_thread_id: string | null;
@@ -412,6 +436,101 @@ export function heartbeatThread(db: DB, id: string): void {
     now,
     id,
   );
+}
+
+/**
+ * Locate a thread by (runtime, external_session_id). Falls back to matching on
+ * `id === external_session_id` because hook/MCP threads historically reuse the
+ * CLI session id as the thread primary key.
+ */
+export function findByRuntimeExternalSession(
+  db: DB,
+  runtime: RuntimeId,
+  externalSessionId: string,
+): AgentThread | null {
+  const row = db
+    .prepare(
+      `SELECT t.*, p.name AS project_name
+       FROM agent_threads t
+       LEFT JOIN projects p ON p.id = t.project_id
+       WHERE t.runtime = ? AND t.external_session_id = ?
+       LIMIT 1`,
+    )
+    .get(runtime, externalSessionId) as ThreadRow | undefined;
+  if (row) return toThread(db, row);
+  const byId = getThread(db, externalSessionId);
+  if (byId && byId.runtime === runtime) return byId;
+  return null;
+}
+
+/**
+ * Merge a locally discovered external session into `agent_threads` keyed by
+ * (runtime, external_session_id). Existing hook/MCP/managed threads are
+ * enriched in place (transcript path, liveness, pid, variant) — a `managed`
+ * origin is never demoted to `observed`, so ownership stays authoritative.
+ */
+export function upsertObservedThread(
+  db: DB,
+  input: {
+    runtime: RuntimeId;
+    external_session_id: string;
+    workdir: string;
+    title?: string | null;
+    transcript_path?: string | null;
+    source_variant?: string | null;
+    pid?: number | null;
+    state?: ThreadState;
+    last_seen_at?: string;
+  },
+): AgentThread {
+  const existing = findByRuntimeExternalSession(db, input.runtime, input.external_session_id);
+  if (existing) {
+    const patch: Parameters<typeof updateThread>[2] = {
+      ...(input.transcript_path && existing.transcript_path !== input.transcript_path
+        ? { transcript_path: input.transcript_path }
+        : {}),
+      ...(input.source_variant && existing.source_variant !== input.source_variant
+        ? { source_variant: input.source_variant }
+        : {}),
+      ...(input.pid !== undefined && existing.pid !== input.pid ? { pid: input.pid } : {}),
+      ...(input.state && existing.state !== input.state ? { state: input.state } : {}),
+      ...(input.title?.trim() &&
+      existing.kind === "external" &&
+      existing.name !== input.title.trim()
+        ? { name: input.title.trim() }
+        : {}),
+      ...(input.workdir && existing.workdir !== input.workdir ? { workdir: input.workdir } : {}),
+      last_seen_at: input.last_seen_at ?? nowIso(),
+    };
+    if (!existing.project_id && input.workdir) {
+      // Passive discovery only links to already-registered projects.
+      const project = findExistingProjectForDir(db, input.workdir);
+      if (project?.id) patch.project_id = project.id;
+    }
+    const updated = updateThread(db, existing.id, patch);
+    return updated ?? existing;
+  }
+
+  const resolvedDir = resolve(input.workdir.trim());
+  // Reuse an already-registered project when the cwd maps to one; never invent
+  // junk project rows for directories the user never registered.
+  const project = findExistingProjectForDir(db, resolvedDir);
+  const created = insertThread(db, {
+    project_id: project?.id ?? null,
+    name: input.title?.trim() || `${input.runtime}-${resolvedDir.split(/[\\/]/).filter(Boolean).pop() || "session"}`,
+    kind: "external",
+    origin: "observed",
+    runtime: input.runtime,
+    state: input.state ?? "idle",
+    host: LOCAL_HOST,
+    workdir: resolvedDir,
+    external_session_id: input.external_session_id,
+    transcript_path: input.transcript_path ?? null,
+    source_variant: input.source_variant ?? null,
+    pid: input.pid ?? null,
+    last_seen_at: input.last_seen_at ?? nowIso(),
+  });
+  return created;
 }
 
 export function listThreadsByMicaPane(db: DB, paneId: number): AgentThread[] {

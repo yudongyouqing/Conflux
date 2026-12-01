@@ -3,8 +3,12 @@ import type {
   ApprovalMode,
   ManagedDeliveryMode,
   RuntimeId,
+  TakeoverMode,
   WorkspaceCreateMode,
 } from "@conflux/shared";
+import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
+import { readTranscript } from "../../core/discovery/transcript-reader.js";
+import { getSetting, setSetting } from "../../core/runtime-env.js";
 import { getProject, searchProjectFiles } from "../../core/projects.js";
 import {
   commitGitChanges,
@@ -417,4 +421,118 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
     const detected = await detectLocalPreviewUrls();
     return reply.send({ detected, saved_url: thread.preview_url ?? null });
   });
+
+  // ---- Local discovery: transcript sync, archive & unified-lock takeover ----
+
+  app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
+    "/threads/:id/transcript",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const coordinator = getDiscoveryCoordinator(db);
+      coordinator?.markThreadActive(thread.id);
+      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
+      const limit = req.query.limit ? Number(req.query.limit) : 400;
+      const res = readTranscript(
+        {
+          thread_id: thread.id,
+          runtime: thread.runtime,
+          transcript_path: thread.transcript_path ?? null,
+        },
+        {
+          cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+          limit: Number.isFinite(limit) ? limit : 400,
+        },
+      );
+      return reply.send(res);
+    },
+  );
+
+  app.get<{ Querystring: { q?: string; runtime?: string; limit?: string } }>(
+    "/threads/archive",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return reply.send({ sessions: [] });
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const sessions = coordinator.searchArchivedSessions(
+        req.query.q ?? "",
+        req.query.runtime,
+        Number.isFinite(limit) ? limit : 50,
+      );
+      return reply.send({ sessions });
+    },
+  );
+
+  app.post<{ Body: { runtime: RuntimeId; external_session_id: string } }>(
+    "/threads/archive/import",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
+      if (!req.body?.external_session_id?.trim()) {
+        return sendHttpError(reply, 400, "external_session_id is required");
+      }
+      const thread = coordinator.importArchivedSession({
+        runtime: req.body.runtime,
+        external_session_id: req.body.external_session_id.trim(),
+      });
+      if (!thread) return sendHttpError(reply, 404, "archived session not found");
+      const manager = getThreadManager();
+      const decorated = manager ? manager.decorateThread(thread) : thread;
+      publishLiveEvent({
+        type: "thread.updated",
+        project_id: decorated.project_id,
+        thread_id: decorated.id,
+        payload: { action: "archive_imported", thread: decorated },
+      });
+      return reply.code(201).send({ thread: decorated });
+    },
+  );
+
+  app.get("/settings/takeover", async (_req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    // The setting is plain app_settings storage; readable without discovery.
+    const mode = coordinator
+      ? coordinator.getTakeoverMode()
+      : getSetting(db, "takeover_mode") === "worktree_fork"
+        ? "worktree_fork"
+        : "resume_wait";
+    return reply.send({ takeover_mode: mode });
+  });
+
+  app.put<{ Body: { takeover_mode?: TakeoverMode } }>("/settings/takeover", async (req, reply) => {
+    const mode = req.body?.takeover_mode;
+    if (mode !== "resume_wait" && mode !== "worktree_fork") {
+      return sendHttpError(reply, 400, "takeover_mode must be resume_wait | worktree_fork");
+    }
+    const coordinator = getDiscoveryCoordinator(db);
+    if (coordinator) {
+      coordinator.setTakeoverMode(mode);
+    } else {
+      setSetting(db, "takeover_mode", mode);
+    }
+    return reply.send({ takeover_mode: mode });
+  });
+
+  app.post<{ Params: { id: string }; Body: { prompt?: string; mode?: TakeoverMode } }>(
+    "/threads/:id/takeover",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
+      const res = await coordinator.takeover(req.params.id, {
+        prompt: req.body?.prompt ?? "",
+        mode: req.body?.mode,
+      });
+      if (!res.ok) {
+        if (res.status === 409) {
+          return reply.code(409).send({
+            code: "SESSION_LOCKED",
+            message: res.reason,
+            lock: res.lock ?? null,
+          });
+        }
+        return sendHttpError(reply, res.status, res.reason);
+      }
+      return reply.send(res);
+    },
+  );
 }

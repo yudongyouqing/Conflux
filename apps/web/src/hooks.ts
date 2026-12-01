@@ -162,6 +162,33 @@ export function useSettings() {
   });
 }
 
+export function useThreadTranscript(threadId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["thread-transcript", threadId],
+    queryFn: () => api.getThreadTranscript(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    // Deltas arrive over SSE and are merged into the cache; no blind polling.
+    refetchInterval: false,
+    staleTime: Infinity,
+  });
+}
+
+export function useTakeoverSettings() {
+  return useQuery({
+    queryKey: ["takeover-settings"],
+    queryFn: api.getTakeoverSettings,
+    staleTime: 30_000,
+  });
+}
+
+export function useArchiveSearch(q: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["archive-sessions", q],
+    queryFn: () => api.searchArchiveSessions(q),
+    enabled,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {
