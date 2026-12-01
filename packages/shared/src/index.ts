@@ -89,7 +89,10 @@ export type LiveEventType =
   | "workflow.updated"
   | "context.updated"
   | "git.dirty"
-  | "mica.updated";
+  | "mica.updated"
+  | "session.lock_changed"
+  | "transcript.delta"
+  | "federation.updated";
 
 export interface Project {
   id: number;
@@ -136,12 +139,93 @@ export interface AgentThread {
   updated_at: string;
   /** Bound external Mica terminal pane, if any. */
   mica_pane_id?: number | null;
+  /** How this thread became known to Conflux. */
+  origin?: ThreadOrigin;
+  /** Absolute path of the on-disk transcript for observed external sessions. */
+  transcript_path?: string | null;
+  /** Distinguishes variants of one runtime (e.g. antigravity-cli vs antigravity-ide). */
+  source_variant?: string | null;
+  /** True when a readable transcript file backs this thread. */
+  transcript_available?: boolean;
+  /** Unified execution lock: input must stay read-only while locked. */
+  lock?: SessionLockState;
+  /** Populated for threads aggregated from a remote federation node. */
+  remote_node_id?: string | null;
+  remote_thread_id?: string | null;
   /** Derived runtime metadata populated by list/detail queries. */
   live?: boolean;
   supports_steer?: boolean;
   pending_approvals?: number;
   project_name?: string | null;
   room_ids?: number[];
+}
+
+// ---- Local session discovery, transcript sync & unified execution lock ----
+
+export type TakeoverMode = "resume_wait" | "worktree_fork";
+
+export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote";
+
+export type SessionLockReason =
+  | "running_turn"
+  | "managed_executing"
+  | "external_busy"
+  | "remote_running"
+  | "remote_disconnected";
+
+export type SessionLockSource =
+  | "local_scanner"
+  | "managed_executor"
+  | "hook"
+  | "remote_federation";
+
+export interface SessionLockState {
+  locked: boolean;
+  reason: SessionLockReason | null;
+  source: SessionLockSource;
+  host: string;
+  updated_at: string;
+}
+
+export type TranscriptRole = "user" | "assistant" | "tool" | "system";
+
+export type TranscriptItemKind =
+  | "text"
+  | "thinking"
+  | "tool_use"
+  | "tool_result"
+  | "summary"
+  | "error";
+
+export interface TranscriptItem {
+  id: string;
+  role: TranscriptRole;
+  kind: TranscriptItemKind;
+  text: string;
+  tool_name?: string | null;
+  tool_input?: string | null;
+  timestamp: string;
+  raw_offset: number;
+}
+
+export interface ThreadTranscriptResponse {
+  thread_id: string;
+  runtime: RuntimeId;
+  available: boolean;
+  items: TranscriptItem[];
+  /** Byte offset for incremental polling / SSE sync. */
+  next_cursor: number;
+  has_more_before: boolean;
+}
+
+export interface ArchivedSessionSummary {
+  runtime: RuntimeId;
+  external_session_id: string;
+  cwd: string;
+  title: string;
+  transcript_path: string | null;
+  last_activity_at: string;
+  source_variant?: string | null;
 }
 
 export interface AgentTemplate {
@@ -346,6 +430,48 @@ export interface SystemNetworkInfo {
   port: number;
   mcp_http_url: string;
   hub_url: string;
+  /** Real Tailscale state when the CLI / LocalAPI could be probed. */
+  tailscale?: TailscaleStatusSnapshot;
+}
+
+export interface TailscalePeerInfo {
+  id: string;
+  hostname: string;
+  dns_name: string | null;
+  tailscale_ip: string;
+  online: boolean;
+  os: string | null;
+  conflux_detected: boolean;
+  conflux_url: string | null;
+  conflux_version?: string | null;
+}
+
+export interface TailscaleStatusSnapshot {
+  installed: boolean;
+  running: boolean;
+  backend_state: string | null;
+  binary_path: string | null;
+  self_ip: string | null;
+  magic_dns: string | null;
+  https_url: string | null;
+  peers: TailscalePeerInfo[];
+}
+
+export interface FederationNodeInfo {
+  node_id: string;
+  hostname: string;
+  platform: string;
+  version: string;
+  port: number;
+  active_threads: number;
+  locked_threads: number;
+}
+
+export interface FederationSettings {
+  manual_peers: string[];
+  auto_discovery: boolean;
+  /** True when a shared secret is configured; the secret itself never echoes. */
+  has_secret: boolean;
 }
 
 export interface CliProbeEntry {

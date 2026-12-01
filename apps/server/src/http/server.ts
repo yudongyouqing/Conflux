@@ -28,6 +28,16 @@ import {
   setThreadManager,
   type ThreadManagerOptions,
 } from "../core/threads/executor.js";
+import {
+  DiscoveryCoordinator,
+  type DiscoveryOptions,
+} from "../core/discovery/coordinator.js";
+import { setDiscoveryCoordinator } from "../core/discovery/registry.js";
+import { FederationAggregator } from "../core/federation/aggregator.js";
+import { setFederationAggregator } from "../core/federation/registry.js";
+import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
+import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
+import { registerFederationRoutes } from "./routes/federation.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -36,10 +46,29 @@ export interface HttpServerOptions {
   overrideDataDir?: string;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
+  /**
+   * Local multi-runtime session discovery. Disabled by default so tests never
+   * touch the developer's real CLI homes; the `conflux serve` entry opts in.
+   */
+  discoveryOptions?: Partial<DiscoveryOptions>;
+  /**
+   * Peer-to-peer federation aggregation over LAN / Tailscale. Disabled by
+   * default; tests inject explicit peer URLs, `conflux serve` enables real
+   * Tailscale-based auto-discovery.
+   */
+  federationOptions?: {
+    enabled?: boolean;
+    probeIntervalMs?: number;
+    manualPeers?: string[];
+    /** Shared federation secret persisted into settings on startup. */
+    secret?: string;
+    useTailscaleDetector?: boolean;
+    fetchImpl?: typeof fetch;
+  };
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
-  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|[a-z0-9-]+\.ts\.net)(?::\d+)?$/i;
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|(?:[a-z0-9-]+\.)+ts\.net)(?::\d+)?$/i;
 
 export function isAllowedCorsOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
@@ -66,10 +95,60 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   installWorkflowHooks();
   startMicaBridge(db, opts.micaBridgeOptions ?? {});
 
+  const discovery = new DiscoveryCoordinator(db, {
+    ...(opts.discoveryOptions ?? {}),
+    threadManager,
+  });
+  if (discovery.opts.enabled) {
+    setDiscoveryCoordinator(db, discovery);
+    discovery.start();
+  }
+  // Exposed for integration tests that need to drive scans deterministically.
+  (app as FastifyInstance & { confluxDiscovery?: DiscoveryCoordinator }).confluxDiscovery =
+    discovery;
+
+  const federation = new FederationAggregator(db, {
+    port,
+    ...(opts.federationOptions?.probeIntervalMs !== undefined
+      ? { probeIntervalMs: opts.federationOptions.probeIntervalMs }
+      : {}),
+    ...(opts.federationOptions?.fetchImpl ? { fetchImpl: opts.federationOptions.fetchImpl } : {}),
+    // Tailscale probing spawns a real CLI: only the user-facing serve entry
+    // opts in; tests inject explicit peer URLs instead.
+    ...(opts.federationOptions?.useTailscaleDetector ? { detector: getSharedTailscaleDetector() } : {}),
+  });
+  if (opts.federationOptions?.enabled || opts.federationOptions?.secret !== undefined) {
+    saveFederationSettings(db, {
+      ...(opts.federationOptions?.manualPeers?.length
+        ? {
+            manual_peers: [
+              ...new Set([
+                ...getFederationSettings(db).manual_peers,
+                ...opts.federationOptions.manualPeers,
+              ]),
+            ],
+          }
+        : {}),
+      ...(opts.federationOptions?.secret !== undefined
+        ? { federation_secret: opts.federationOptions.secret }
+        : {}),
+    });
+  }
+  if (opts.federationOptions?.enabled) {
+    setFederationAggregator(db, federation);
+    federation.start();
+  }
+  (app as FastifyInstance & { confluxFederation?: FederationAggregator }).confluxFederation =
+    federation;
+
   let resourcesClosed = false;
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
+    federation.stop();
+    setFederationAggregator(db, null);
+    discovery.stop();
+    setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
     await stopMicaBridge();
     await threadManager.shutdown();
@@ -120,6 +199,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerMcpHttpRoutes(app, ctx);
   registerMeshRoutes(app, ctx);
   registerMicaTerminalRoutes(app, ctx);
+  // The owning manager is passed explicitly: the module-global manager slot
+  // cannot disambiguate two servers living in one process (tests, tooling).
+  registerFederationRoutes(app, ctx, { threadManager });
 
   try {
     await app.listen({ host, port });

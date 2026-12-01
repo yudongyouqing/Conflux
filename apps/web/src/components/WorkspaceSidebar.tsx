@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
-import type { AgentThread, Message, Project } from "@conflux/shared";
-import { ChevronDown, Plus } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
+import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
+import { api } from "../api";
 
 type SidebarFilter = "all" | "calling" | "approval";
 
@@ -49,6 +50,145 @@ function extractPreviewPort(url: string | null | undefined): string | null {
     const m = url.match(/:(\d{2,5})/);
     return m ? `:${m[1]}` : null;
   }
+}
+
+/** Running / locked threads pin to the top; the rest follow recency. */
+function threadTier(thread: AgentThread): number {
+  if (thread.lock?.locked || thread.state === "running" || thread.state === "waiting_approval") {
+    return 0;
+  }
+  return 1;
+}
+
+function sortThreadRows(threads: AgentThread[]): AgentThread[] {
+  return [...threads].sort(
+    (a, b) =>
+      threadTier(a) - threadTier(b) ||
+      (Date.parse(b.last_seen_at ?? "") || 0) - (Date.parse(a.last_seen_at ?? "") || 0),
+  );
+}
+
+const ARCHIVE_RUNTIME_LABELS: Partial<Record<RuntimeId, string>> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "AGY",
+};
+
+/** On-demand search & import of sessions older than the 24h live window. */
+function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [results, setResults] = useState<ArchivedSessionSummary[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [importingKey, setImportingKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setSearching(true);
+    const timer = setTimeout(() => {
+      void api
+        .searchArchiveSessions(q)
+        .then((res) => {
+          if (!cancelled) {
+            setResults(res.sessions);
+            setError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [open, q]);
+
+  const importSession = async (session: ArchivedSessionSummary) => {
+    const key = `${session.runtime}::${session.external_session_id}`;
+    setImportingKey(key);
+    setError(null);
+    try {
+      const res = await api.importArchiveSession({
+        runtime: session.runtime,
+        external_session_id: session.external_session_id,
+      });
+      onSelectThread(res.thread.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingKey(null);
+    }
+  };
+
+  return (
+    <div data-testid="archive-search-panel" className="shrink-0 border-t border-line">
+      <button
+        type="button"
+        data-testid="archive-toggle-btn"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+      >
+        <Archive className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+        <span className="flex-1 font-medium">历史归档（24h 前）</span>
+        <ChevronDown className={`h-3 w-3 shrink-0 text-ink-faint transition-transform ${open ? "rotate-180" : ""}`} />
+      </button>
+      {open && (
+        <div className="space-y-1.5 px-2 pb-2">
+          <div className="flex items-center gap-1.5 rounded-md border border-line bg-elev px-2 py-1">
+            <Search className="h-3 w-3 shrink-0 text-ink-faint" />
+            <input
+              type="text"
+              data-testid="archive-search-input"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜索标题 / 目录 / 会话 ID"
+              className="w-full bg-transparent text-2xs text-ink placeholder:text-ink-faint focus:outline-none"
+            />
+          </div>
+          {error && <div className="px-1 text-2xs text-danger">{error}</div>}
+          {searching && <div className="px-1 text-2xs text-ink-faint">搜索中...</div>}
+          {!searching && results.length === 0 && (
+            <div className="px-1 py-2 text-2xs text-ink-faint">没有匹配的历史会话</div>
+          )}
+          <div className="max-h-56 space-y-0.5 overflow-y-auto">
+            {results.map((session) => {
+              const key = `${session.runtime}::${session.external_session_id}`;
+              return (
+                <div
+                  key={key}
+                  data-testid="archive-result-row"
+                  className="flex items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-tile-hover"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-2xs font-medium text-ink">{session.title}</div>
+                    <div className="truncate font-mono text-2xs text-ink-faint">
+                      {ARCHIVE_RUNTIME_LABELS[session.runtime] ?? session.runtime} ·{" "}
+                      {new Date(session.last_activity_at).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="archive-import-btn"
+                    disabled={importingKey === key}
+                    onClick={() => void importSession(session)}
+                    className="inline-flex h-5 shrink-0 items-center rounded bg-accent px-1.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+                  >
+                    {importingKey === key ? "导入中" : "导入"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function WorkspaceSidebar({
@@ -180,7 +320,15 @@ export function WorkspaceSidebar({
       dirEntry.threads.push(thread);
     }
 
-    return Array.from(hosts.values()).sort((a, b) => Number(a.isRemote) - Number(b.isRemote));
+    const ordered = Array.from(hosts.values()).sort(
+      (a, b) => Number(a.isRemote) - Number(b.isRemote),
+    );
+    for (const host of ordered) {
+      for (const dir of host.dirs.values()) {
+        dir.threads = sortThreadRows(dir.threads);
+      }
+    }
+    return ordered;
   }, [visibleThreads, projects, projectsById, localHostname, filter]);
 
   const toggleGroup = (key: string) => {
@@ -346,6 +494,10 @@ export function WorkspaceSidebar({
                                       (thread.pending_approvals ?? 0) + (hasPendingCall ? 1 : 0);
                                     const prNum = extractPrNumber(thread.pr_url);
                                     const previewPort = extractPreviewPort(thread.preview_url);
+                                    const isLocked =
+                                      thread.lock?.locked === true ||
+                                      thread.state === "running" ||
+                                      thread.state === "waiting_approval";
                                     const dotCls =
                                       pendingTotal > 0 || thread.state === "waiting_approval"
                                         ? "bg-warning animate-pulse"
@@ -387,6 +539,15 @@ export function WorkspaceSidebar({
                                               className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
                                             >
                                               待批 {pendingTotal}
+                                            </span>
+                                          ) : isLocked ? (
+                                            <span
+                                              data-testid={`sidebar-lock-badge-${thread.id}`}
+                                              title="会话运行中，输入区已锁定"
+                                              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
+                                            >
+                                              <Lock className="h-2.5 w-2.5 animate-pulse" />
+                                              运行
                                             </span>
                                           ) : hostGroup.isRemote ? (
                                             <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
@@ -444,6 +605,9 @@ export function WorkspaceSidebar({
             );
           })}
         </div>
+
+        {/* 24h+ history archive: search & import on demand */}
+        <ArchiveSearchPanel onSelectThread={onSelectThread} />
       </div>
     </aside>
   );
