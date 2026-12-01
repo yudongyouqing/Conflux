@@ -48,7 +48,7 @@ test("release workflow stages server resources, builds Tauri bundles, and publis
   assert.match(release, /tags:\s*[\r\n]+\s+- ['"]?v\*/);
   assert.match(release, /windows-latest/);
   assert.match(release, /macos-latest/);
-  assert.match(release, /ubuntu-latest/);
+  assert.match(release, /ubuntu-22\.04/);
   assert.match(release, /npm run stage:server -w apps\/desktop-tauri/);
   assert.match(release, /@tauri-apps\/cli/);
   assert.match(release, /tauri\.bundle\.conf\.json/);
