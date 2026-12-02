@@ -122,6 +122,7 @@ export class MicaBridgeService {
 
   private watchHandle: MicaProcessHandle | null = null;
   private startingWatch = false;
+  private startWatchPromise: Promise<void> | null = null;
   private unsubscribeBus: (() => void) | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private probeTimer: NodeJS.Timeout | null = null;
@@ -130,6 +131,7 @@ export class MicaBridgeService {
   private readonly badgeTimers = new Map<number, NodeJS.Timeout>();
   private readonly badgeInFlight = new Set<number>();
   private readonly badgeDirty = new Set<number>();
+  private readonly badgePromises = new Set<Promise<void>>();
   /** Latest known run-lock engagement per bound pane (level state, not edge). */
   private readonly badgeLockHints = new Map<number, boolean>();
   /**
@@ -210,7 +212,15 @@ export class MicaBridgeService {
 
   ensureWatching(): void {
     if (this.stopped || this.watchHandle || this.reconnectTimer || this.startingWatch) return;
-    void this.startWatch();
+    this.launchWatch();
+  }
+
+  private launchWatch(): void {
+    if (this.stopped || this.watchHandle || this.startWatchPromise) return;
+    const task = this.startWatch().finally(() => {
+      if (this.startWatchPromise === task) this.startWatchPromise = null;
+    });
+    this.startWatchPromise = task;
   }
 
   private async startWatch(): Promise<void> {
@@ -267,7 +277,7 @@ export class MicaBridgeService {
     this.reconnectAttempts += 1;
     const timer = setTimeout(() => {
       this.reconnectTimer = null;
-      void this.startWatch();
+      this.launchWatch();
     }, delay);
     timer.unref?.();
     this.reconnectTimer = timer;
@@ -277,7 +287,7 @@ export class MicaBridgeService {
     if (this.stopped || this.probeTimer) return;
     const timer = setTimeout(() => {
       this.probeTimer = null;
-      void this.startWatch();
+      this.launchWatch();
     }, this.notRunningRetryMs);
     timer.unref?.();
     this.probeTimer = timer;
@@ -319,10 +329,18 @@ export class MicaBridgeService {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.badgeTimers.delete(paneId);
-      void this.syncBadge(paneId);
+      this.launchBadgeSync(paneId);
     }, this.badgeDebounceMs);
     timer.unref?.();
     this.badgeTimers.set(paneId, timer);
+  }
+
+  private launchBadgeSync(paneId: number): void {
+    if (this.stopped) return;
+    const task = this.syncBadge(paneId).finally(() => {
+      this.badgePromises.delete(task);
+    });
+    this.badgePromises.add(task);
   }
 
   private async syncBadge(paneId: number): Promise<void> {
@@ -354,8 +372,8 @@ export class MicaBridgeService {
       }
     } finally {
       this.badgeInFlight.delete(paneId);
-      if (this.badgeDirty.delete(paneId)) {
-        void this.syncBadge(paneId);
+      if (!this.stopped && this.badgeDirty.delete(paneId)) {
+        this.launchBadgeSync(paneId);
       }
     }
   }
@@ -377,12 +395,18 @@ export class MicaBridgeService {
     this.badgeTimers.clear();
     this.badgeDirty.clear();
     this.badgeLockHints.clear();
+    this.manualBadgeHold.clear();
     this.reconnectTimer = null;
     this.probeTimer = null;
     const handle = this.watchHandle;
     this.watchHandle = null;
     handle?.kill();
-    await handle?.exited;
+    // Wait for both the watch stream and any in-flight CLI children (list /
+    // setBadge) to exit so teardown never races with files still being written.
+    const pending: Array<Promise<unknown>> = [...this.badgePromises];
+    if (this.startWatchPromise) pending.push(this.startWatchPromise);
+    if (handle) pending.push(handle.exited);
+    await Promise.allSettled(pending);
     logger.info("mica bridge stopped");
   }
 }

@@ -21,6 +21,7 @@ import {
   type MicaRunResult,
   type MicaRunner,
 } from "../core/mica/client.js";
+import { MicaBridgeService } from "../core/mica/watcher.js";
 
 // The shim doubles as the module owning the cross-process lock + atomic
 // replace discipline; the test mutates state through the same helpers so it
@@ -1137,5 +1138,103 @@ test("binding syncs the thread name onto the Mica tab; unbind and thread delete 
     if (db.open) db.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("MicaBridgeService.stop awaits in-flight list and badge children before resolving", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-stop-drain-"));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "停机排空线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: dataDir,
+  });
+  updateThread(db, thread.id, { mica_pane_id: 7 });
+
+  let listStarted = false;
+  let listFinished = false;
+  let badgeStarted = false;
+  let badgeFinished = false;
+  let badgeCalls = 0;
+  let releaseList!: () => void;
+  let releaseBadge!: () => void;
+  const listGate = new Promise<void>((r) => {
+    releaseList = r;
+  });
+  const badgeGate = new Promise<void>((r) => {
+    releaseBadge = r;
+  });
+
+  const runner: MicaRunner = {
+    async exec(args): Promise<MicaRunResult> {
+      if (args[0] === "list") {
+        listStarted = true;
+        await listGate;
+        listFinished = true;
+        return { exitCode: 0, stdout: "[]\n", stderr: "" };
+      }
+      if (args[0] === "badge") {
+        badgeStarted = true;
+        badgeCalls += 1;
+        await badgeGate;
+        badgeFinished = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    spawn() {
+      throw new Error("watch must not spawn once stop() is in progress");
+    },
+  };
+
+  const bridge = new MicaBridgeService(db, {
+    createRunner: () => runner,
+    badgeDebounceMs: 5,
+  });
+  try {
+    // Trigger both startWatch (list) and syncBadge (badge) in flight.
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "test" },
+    });
+    await pollUntil(() => listStarted && badgeStarted, { label: "list and badge in flight" });
+
+    // Queue a second update while the first badge is still running to ensure
+    // stop() drops pending dirty reruns.
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "dirty-while-stopping" },
+    });
+
+    let stopResolved = false;
+    const stopPromise = bridge.stop().then(() => {
+      stopResolved = true;
+    });
+    await sleep(30);
+    assert.equal(stopResolved, false, "stop() must wait for in-flight list and badge calls");
+
+    releaseList();
+    await sleep(20);
+    assert.equal(stopResolved, false, "stop() must still wait for in-flight badge call");
+
+    releaseBadge();
+    await stopPromise;
+    assert.equal(listFinished, true);
+    assert.equal(badgeFinished, true);
+    assert.equal(badgeCalls, 1, "dirty badge rerun must not fire after stop()");
+  } finally {
+    await bridge.stop();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
