@@ -10,7 +10,7 @@
 
 | 启动方式 | 工作空间 | API 健康检查 |
 | --- | --- | --- |
-| `npm run dev:desktop` | Electron 窗口 | `http://127.0.0.1:9527/healthz` |
+| `npm run dev:desktop` | Tauri v2 桌面窗口 | `http://127.0.0.1:9527/healthz` |
 | `npm run dev:web-stack` | `http://127.0.0.1:5173/` | `http://127.0.0.1:9527/healthz` |
 | `npm start` | `http://127.0.0.1:9527/` | `http://127.0.0.1:9527/healthz` |
 
@@ -25,19 +25,29 @@
 
 不要同时运行 `npm run dev:desktop` 和 `npm run dev:web-stack`，它们会竞争 `5173`、`9527` 和同一个 SQLite 数据目录。停止当前开发命令后再切换入口。
 
-### Electron 桌面壳状态与 MCP 会话在线
+### 桌面壳状态与 MCP 会话在线
 
-Electron 桌面壳使用 Main 与 Renderer 之间的私有 ping/pong 检查 UI 是否响应：
+桌面端已迁移到 Tauri v2（原 Electron 壳已退役，随之移除 Main/Renderer 私有 ping/pong 的 UI 响应检测）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
 
-| 状态 | 含义 |
-| --- | --- |
-| `responsive` | 最近一次 ping 在超时窗口内收到合法 pong，Renderer 正常响应。 |
-| `unknown` | 暂时没有收到 pong，或 Electron 报告 Renderer 无响应；不等同于崩溃。 |
-| `crashed` | Electron 明确报告 Renderer 进程已退出，桌面实例会提示并退出。 |
+这套生命周期只描述桌面壳，不写入会话数据库，也不改变 Agent 会话状态。本地服务健康检查以 `http://127.0.0.1:9527/healthz` 为准；健康检查失败时桌面实例会给出启动错误提示，但不会回收 MCP 会话。
 
-这组状态只描述 Electron 桌面壳，不写入会话数据库，也不改变 Agent 会话状态。桌面实例启动的 server/web 服务还会独立进行 HTTP 健康检查；连续两次失败会结束桌面实例，但不会回收 MCP 会话。
+MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查桌面/服务日志、本地服务健康端点和 MCP 宿主连接。
 
-MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查 Electron 日志、本地服务健康端点和 MCP 宿主连接。
+### Tailscale 联邦连不上排查清单
+
+按顺序排查：
+
+1. **监听地址**：默认只绑 `127.0.0.1`，Tailnet 对端连不进来。需要跨机时以 `CONFLUX_HOST=0.0.0.0 conflux serve`（或 `conflux serve -H 0.0.0.0`）启动，端口默认 9527，并确认系统防火墙放行。
+2. **探测与密钥**：设置页「Tailscale 与多机联邦」的节点行点「测试」——`37ms · 版本` 即通；`密钥不符` 表示两端 `federation_secret` 不一致（密钥仅可打印 ASCII，两端留空表示不校验）；`失败` 表示网络不可达或目标不是本机/内网/Tailscale 地址（公网目标会被直接拒绝，防 SSRF）。
+3. **macOS App Store 版 Tailscale**：CLI 不在 PATH。检测按候选路径依次尝试 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH；`tailscale serve` 同样走这套候选，无需手工指定路径。
+4. **浏览器跨机访问**：经 `<machine>.<tailnet>.ts.net` 访问 Web 时，多级 MagicDNS 域名已在 CORS 信任列表；仍被拒时确认访问的域名确实以 `.ts.net` 结尾且带正确的端口。
+5. **远程会话的「异常」表现多为预期**：对端断线期间其线程显示「远程节点连接中断/重连中，屏幕已保护性锁定」，恢复后自动同步；远程线程的右侧 Git/文件/终端/预览面板只显示跨机说明卡片与 SSH 命令（这些操作都在来源机器上执行），不是本机故障。
+
+### Mica 桥接排查
+
+- Conflux 对 Mica 全程优雅降级：CLI 缺失或未运行时，工作台内嵌 Shell 不受影响；`mica` 不在 PATH 时在设置中配置 `mica_path` 后重试。
+- pane 绑定：`MICA_PANE_ID` 只经 hook / stdio MCP 注入，或 Streamable HTTP MCP 的 `X-Conflux-Mica-Pane-Id` 请求头生效（远程主机不继承本机 env，防跨机冒用）；pane 关闭时绑定自动清理；未装 Hook 的会话由 `pane-matcher.ts` 按标题/cwd/空闲度匹配归属，匹配不到是正常降级。
+- 快照只读：`read_mica_snapshot` 无副作用；命令非零退出时提示条可一键把快照发给当前 Agent 排查。
 
 ### 端口已被占用
 
@@ -49,7 +59,7 @@ Get-NetTCPConnection -LocalPort 5173,9527 -State Listen -ErrorAction SilentlyCon
 Get-Process -Id <PID>
 ```
 
-如果占用者是本次启动遗留的 Conflux/Electron 进程，关闭它后重试。不要在没有确认进程归属时结束进程，也不要连接一个未知服务；Conflux 会拒绝接管非本应用的监听端口。
+如果占用者是本次启动遗留的 Conflux 桌面（Tauri 壳或其 server 子进程），关闭它后重试。不要在没有确认进程归属时结束进程，也不要连接一个未知服务；Conflux 会拒绝接管非本应用的监听端口。
 
 ### 数据库被锁定
 
@@ -148,7 +158,7 @@ Use the endpoint that matches the command you started:
 
 | Mode | Workspace | API health check |
 | --- | --- | --- |
-| `npm run dev:desktop` | Electron window | `http://127.0.0.1:9527/healthz` |
+| `npm run dev:desktop` | Tauri v2 desktop window | `http://127.0.0.1:9527/healthz` |
 | `npm run dev:web-stack` | `http://127.0.0.1:5173/` | `http://127.0.0.1:9527/healthz` |
 | `npm start` | `http://127.0.0.1:9527/` | `http://127.0.0.1:9527/healthz` |
 
@@ -156,23 +166,33 @@ In browser development mode, `5173` serves Vite and `9527` serves the API. `VITE
 
 Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time. They share ports and the SQLite data directory.
 
-### Electron shell health and MCP session liveness
+### Desktop shell health and MCP session liveness
 
-The Electron shell uses a private Main-to-Renderer ping/pong check to determine whether the UI responds:
+The desktop app now runs on Tauri v2 (the old Electron shell is retired, and with it the private Main-to-Renderer ping/pong UI responsiveness check). The Tauri desktop instance is responsible for discovering or launching the local server child process, loading the window once the health checks pass, and reclaiming only the children it spawned on exit.
 
-| State | Meaning |
-| --- | --- |
-| `responsive` | A valid pong arrived within the timeout window; the Renderer responds normally. |
-| `unknown` | No pong arrived temporarily, or Electron reported an unresponsive Renderer; this is not a crash. |
-| `crashed` | Electron explicitly reported that the Renderer process exited; the desktop instance shows an error and quits. |
+This lifecycle describes only the desktop shell. It is not written to the session database and does not change Agent session state. Local service health is measured against `http://127.0.0.1:9527/healthz`; on failure the desktop instance surfaces a startup error but never reclaims MCP sessions.
 
-These states describe only the Electron shell. They are not written to the session database and do not change Agent session state. The server/web processes owned by the desktop instance also have independent HTTP health checks; two consecutive failures end the desktop instance without reclaiming an MCP session.
+An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the desktop/service logs, the local service health endpoints, and the MCP host connection separately.
 
-An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the Electron log, the local service health endpoints, and the MCP host connection separately.
+### Tailscale federation connectivity checklist
+
+Work through these in order:
+
+1. **Bind address**: the server binds `127.0.0.1` by default, so Tailnet peers cannot reach it. For cross-machine use start with `CONFLUX_HOST=0.0.0.0 conflux serve` (or `conflux serve -H 0.0.0.0`); the default port is 9527 and the local firewall must allow it.
+2. **Probe & secret**: in Settings → "Tailscale 与多机联邦", press 测试 on a node row — `37ms · version` means healthy; `密钥不符` means the two ends disagree on `federation_secret` (printable ASCII only; blank on both ends disables checking); `失败` means unreachable, or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
+3. **macOS App Store Tailscale**: the CLI is not on PATH. Detection tries `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH in order; `tailscale serve` uses the same candidate chain, no manual path needed.
+4. **Browser cross-machine access**: multi-level `<machine>.<tailnet>.ts.net` MagicDNS origins are on the CORS allow-list; if still blocked, confirm the hostname really ends with `.ts.net` and carries the right port.
+5. **"Broken" remote views are usually by design**: while a peer is offline its threads show the protective "远程节点连接中断/重连中" lock and resync on reconnect; the right-hand Git/Files/Terminal/Preview panes for federated threads show a cross-machine card with an SSH command (those operations run on the origin machine) — not a local fault.
+
+### Mica bridge troubleshooting
+
+- Mica degrades gracefully end to end: a missing or non-running CLI never affects the embedded shell; configure `mica_path` in Settings when `mica` is not on PATH.
+- Pane binding: `MICA_PANE_ID` only takes effect via hooks / stdio MCP injection or the `X-Conflux-Mica-Pane-Id` header on Streamable HTTP MCP (remote hosts never inherit local env); bindings clear automatically when the pane closes; hook-free sessions are matched by `pane-matcher.ts` using title/cwd/idle heuristics — no match is a normal degradation, not an error.
+- Snapshots are read-only: `read_mica_snapshot` has no side effects; the non-zero-exit alert can send the snapshot to the current agent in one click.
 
 ### A port is already in use
 
-For `PORT_IN_USE`, inspect the listener with the PowerShell commands above. Stop the process only after confirming that it belongs to the current Conflux/Electron run. Conflux does not attach to an unknown service on `5173` or `9527`.
+For `PORT_IN_USE`, inspect the listener with the PowerShell commands above. Stop the process only after confirming that it belongs to the current Conflux desktop run (the Tauri shell or its server child). Conflux does not attach to an unknown service on `5173` or `9527`.
 
 ### The database is locked or corrupt
 
