@@ -538,10 +538,11 @@ describe("Mica split open and remote-session guard", () => {
       ),
     );
 
-    await waitFor(() => assert.ok(view.getByTestId("mica-remote-hint")));
+    // The whole pane degrades into the cross-machine card; no Mica UI exists.
+    await waitFor(() => assert.ok(view.getByTestId("remote-federated-tool-pane")));
     assert.match(
-      view.getByTestId("mica-remote-hint").textContent ?? "",
-      /远程联邦/,
+      view.getByTestId("remote-federated-tool-pane").textContent ?? "",
+      /远程节点/,
     );
     assert.ok(view.queryByTestId("mica-open-btn") === null);
     assert.ok(view.queryByTestId("mica-split-btn") === null);
@@ -581,7 +582,7 @@ describe("Mica split open and remote-session guard", () => {
       ),
     );
 
-    await waitFor(() => assert.ok(view.getByTestId("mica-remote-hint")));
+    await waitFor(() => assert.ok(view.getByTestId("remote-federated-tool-pane")));
     assert.ok(view.queryByTestId("mica-pane-capsule") === null);
     assert.ok(view.queryByTestId("mica-focus-btn") === null);
     assert.ok(view.queryByTestId("mica-unbind-btn") === null);

@@ -105,7 +105,13 @@ export const api = {
     ),
   getFederationNodes: () =>
     request<{
-      nodes: Array<{ node_id: string; base_url: string; connected: boolean; thread_count: number }>;
+      nodes: Array<{
+        node_id: string;
+        base_url: string;
+        hostname: string;
+        connected: boolean;
+        thread_count: number;
+      }>;
       settings: FederationSettings;
     }>("/federation/nodes"),
   saveFederationSettings: (
@@ -119,6 +125,21 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   refreshFederationDiscovery: () => request<{ ok: boolean }>("/federation/refresh", { method: "POST" }),
+  testFederationNode: (baseUrl: string) =>
+    request<{
+      ok: boolean;
+      secret_valid: boolean | null;
+      rtt_ms: number;
+      status: number | null;
+      error?: string;
+      node_id?: string | null;
+      hostname?: string | null;
+      version?: string | null;
+      active_threads?: number | null;
+    }>("/federation/nodes/test", {
+      method: "POST",
+      body: JSON.stringify({ base_url: baseUrl }),
+    }),
   probeRuntimes: (refresh = false) =>
     request<{ runtimes: CliProbeEntry[] }>(`/runtimes/probe${refresh ? "?refresh=1" : ""}`),
   getSettings: () => request<{ settings: RuntimeSettings }>("/settings"),

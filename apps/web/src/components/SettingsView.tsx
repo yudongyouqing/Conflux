@@ -138,6 +138,53 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
     }
   };
 
+  // Per-node connectivity probe: authenticated RTT against the peer's info
+  // endpoint (a 403 means the shared secret mismatched).
+  const [nodeTestState, setNodeTestState] = useState<
+    Record<
+      string,
+      | "testing"
+      | {
+          ok: boolean;
+          rtt_ms: number;
+          secret_valid: boolean | null;
+          version: string | null;
+          active_threads: number | null;
+          error?: string;
+        }
+    >
+  >({});
+
+  const handleTestNode = async (nodeId: string, baseUrl: string) => {
+    setNodeTestState((prev) => ({ ...prev, [nodeId]: "testing" }));
+    try {
+      const res = await api.testFederationNode(baseUrl);
+      setNodeTestState((prev) => ({
+        ...prev,
+        [nodeId]: {
+          ok: res.ok,
+          rtt_ms: res.rtt_ms,
+          secret_valid: res.secret_valid,
+          version: res.version ?? null,
+          active_threads: res.active_threads ?? null,
+          ...(res.error ? { error: res.error } : {}),
+        },
+      }));
+    } catch (err) {
+      setNodeTestState((prev) => ({
+        ...prev,
+        [nodeId]: {
+          ok: false,
+          rtt_ms: -1,
+          secret_valid: null,
+          version: null,
+          active_threads: null,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    }
+  };
+
   return (
     <div data-testid="settings-view" className="flex-1 overflow-y-auto bg-surface px-6 py-6">
       <div className="mx-auto max-w-2xl space-y-8">
@@ -227,21 +274,64 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
                 {(federationQuery.data?.nodes ?? []).length} 台
               </span>
             </div>
-            {(federationQuery.data?.nodes ?? []).map((node) => (
-              <div
-                key={node.node_id}
-                data-testid="federation-node-row"
-                className="flex items-center justify-between gap-2 px-3 py-1.5 text-2xs"
-              >
-                <span className="min-w-0 flex-1 truncate font-mono text-ink">{node.base_url}</span>
-                <span className="shrink-0 text-ink-faint">{node.thread_count} 会话</span>
-                <span
-                  className={`shrink-0 font-medium ${node.connected ? "text-success" : "text-danger"}`}
+            {(federationQuery.data?.nodes ?? []).map((node) => {
+              const testState = nodeTestState[node.node_id];
+              return (
+                <div
+                  key={node.node_id}
+                  data-testid="federation-node-row"
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 text-2xs"
                 >
-                  {node.connected ? "在线" : "断开"}
-                </span>
-              </div>
-            ))}
+                  <span className="min-w-0 flex-1 truncate font-mono text-ink">{node.base_url}</span>
+                  <span className="shrink-0 text-ink-faint">{node.thread_count} 会话</span>
+                  <span
+                    className={`shrink-0 font-medium ${node.connected ? "text-success" : "text-danger"}`}
+                  >
+                    {node.connected ? "在线" : "断开"}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="federation-test-btn"
+                    disabled={testState === "testing"}
+                    onClick={() => void handleTestNode(node.node_id, node.base_url)}
+                    className="shrink-0 rounded border border-line px-1.5 py-0.5 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                  >
+                    {testState === "testing" ? "测试中…" : "测试"}
+                  </button>
+                  {testState && testState !== "testing" && (
+                    <span
+                      data-testid="federation-test-result"
+                      className={`shrink-0 font-mono ${
+                        testState.ok
+                          ? "text-success"
+                          : testState.secret_valid === false
+                            ? "text-warning"
+                            : "text-danger"
+                      }`}
+                      title={
+                        testState.error ??
+                        (testState.ok
+                          ? [
+                              testState.version ? `版本 ${testState.version}` : null,
+                              testState.active_threads !== null
+                                ? `${testState.active_threads} 可见会话`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : undefined)
+                      }
+                    >
+                      {testState.ok
+                        ? `${testState.rtt_ms}ms${testState.version ? ` · v${testState.version.replace(/^v/, "")}` : ""}`
+                        : testState.secret_valid === false
+                          ? "密钥不符"
+                          : "失败"}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
             {(federationQuery.data?.nodes ?? []).length === 0 && (
               <div className="px-3 py-2 text-2xs text-ink-faint">
                 暂未发现远程 Conflux 节点；在另一台设备启动 Conflux 后会自动聚合。

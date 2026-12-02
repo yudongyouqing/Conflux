@@ -121,6 +121,7 @@ function item(
     text: string;
     tool_name?: string | null;
     tool_input?: string | null;
+    is_error?: boolean;
     timestamp: string;
   },
   offset: number,
@@ -136,6 +137,7 @@ function item(
     text: partial.text,
     ...(partial.tool_name !== undefined ? { tool_name: partial.tool_name } : {}),
     ...(partial.tool_input !== undefined ? { tool_input: partial.tool_input } : {}),
+    ...(partial.is_error !== undefined ? { is_error: partial.is_error } : {}),
     timestamp: partial.timestamp,
   };
 }
@@ -167,6 +169,7 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
             kind: "tool_result",
             text: blockText(b).slice(0, 8000),
             tool_name: typeof b.name === "string" ? b.name : null,
+            is_error: b.is_error === true,
             timestamp: ts(obj.timestamp),
           },
           offset,

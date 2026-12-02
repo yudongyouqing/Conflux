@@ -8,6 +8,7 @@ import { readTranscript } from "../../core/discovery/transcript-reader.js";
 import { getThread, listThreads } from "../../core/threads/store.js";
 import type { ThreadManager } from "../../core/threads/executor.js";
 import {
+  assertPrivatePeerUrl,
   buildLocalNodeInfo,
   getFederationSettings,
   isLoopbackAddress,
@@ -266,5 +267,71 @@ export function registerFederationRoutes(
     }
     getFederationAggregator(db)?.refreshDiscovery();
     return reply.send({ ok: true });
+  });
+
+  app.post<{ Body: { base_url?: string } }>("/federation/nodes/test", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机测试联邦连通性" });
+    }
+    const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "");
+    // SSRF guard: probe targets are restricted to loopback / LAN / Tailnet
+    // addresses so a crafted body can never make us fetch public URLs.
+    if (!baseUrl || !assertPrivatePeerUrl(baseUrl)) {
+      return reply.code(400).send({
+        code: "BAD_REQUEST",
+        message: "base_url 仅允许本机 / 内网 / Tailscale 网段的 http(s) 地址",
+      });
+    }
+    // Measure an authenticated round-trip against the peer's info endpoint; a
+    // 403 here means the shared secret mismatched, anything else is transport.
+    const startedAt = performance.now();
+    try {
+      const secret = getFederationSettings(db).federation_secret;
+      const res = await fetch(`${baseUrl}/api/federation/info`, {
+        signal: AbortSignal.timeout(3000),
+        redirect: "error",
+        headers: {
+          Accept: "application/json",
+          ...(secret ? { "X-Conflux-Federation-Secret": secret } : {}),
+        },
+      });
+      const rttMs = Math.round(performance.now() - startedAt);
+      if (!res.ok) {
+        const secretMismatch = res.status === 403;
+        return reply.send({
+          ok: false,
+          secret_valid: !secretMismatch,
+          rtt_ms: rttMs,
+          status: res.status,
+          error: secretMismatch
+            ? "节点可达，但联邦密钥校验失败（403）"
+            : `节点返回 HTTP ${res.status}`,
+        });
+      }
+      const info = (await res.json()) as {
+        node_id?: string;
+        hostname?: string;
+        version?: string;
+        active_threads?: number;
+      };
+      return reply.send({
+        ok: true,
+        secret_valid: true,
+        rtt_ms: rttMs,
+        status: res.status,
+        node_id: typeof info.node_id === "string" ? info.node_id : null,
+        hostname: typeof info.hostname === "string" ? info.hostname : null,
+        version: typeof info.version === "string" ? info.version : null,
+        active_threads: typeof info.active_threads === "number" ? info.active_threads : null,
+      });
+    } catch (err) {
+      return reply.send({
+        ok: false,
+        secret_valid: null,
+        rtt_ms: Math.round(performance.now() - startedAt),
+        status: null,
+        error: `连接失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
   });
 }

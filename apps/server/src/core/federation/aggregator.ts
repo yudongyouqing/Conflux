@@ -104,10 +104,17 @@ export class FederationAggregator {
     }
   }
 
-  listDiscoveredNodes(): Array<{ node_id: string; base_url: string; connected: boolean; thread_count: number }> {
+  listDiscoveredNodes(): Array<{
+    node_id: string;
+    base_url: string;
+    hostname: string;
+    connected: boolean;
+    thread_count: number;
+  }> {
     return [...this.sessions.values()].map((s) => ({
       node_id: s.nodeId,
       base_url: s.baseUrl,
+      hostname: s.hostname,
       connected: s.connected,
       thread_count: s.threads.size,
     }));
@@ -418,7 +425,7 @@ export class FederationAggregator {
         )}/takeover`,
         {
           method: "POST",
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(15_000),
           headers: { ...this.authHeaders(), "Content-Type": "application/json" },
           body: JSON.stringify(input),
         },

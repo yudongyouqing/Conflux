@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   Columns2,
+  Copy,
   ExternalLink,
   FileCode2,
   Folder,
@@ -15,6 +16,7 @@ import {
   Link2,
   LocateFixed,
   MessageSquarePlus,
+  MonitorSmartphone,
   RefreshCw,
   Send,
   Sparkles,
@@ -161,20 +163,6 @@ function formatAnnotationPrompt(notes: InlineDiffNote[]): string {
   ].join("\n");
 }
 
-/**
- * Threads federated from a remote node carry federation markers once the
- * federation layer attaches them; read defensively so this component keeps
- * compiling before that layer lands. Remote sessions have no local Mica.
- */
-function isRemoteFederatedThread(thread: AgentThread): boolean {
-  const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
-  return (
-    extra.remote_node_id != null ||
-    extra.origin === "remote" ||
-    thread.id.startsWith("remote::")
-  );
-}
-
 function formatMicaSnapshotPrompt(
   thread: AgentThread,
   snap: MicaReadResult,
@@ -191,6 +179,45 @@ function formatMicaSnapshotPrompt(
   ].join("\n");
 }
 
+/** Newlines and control characters never belong in a shell one-liner. */
+function stripShellUnsafe(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+/** POSIX single-quote escaping (a lone quote stays literal via the quote-backslash-quote dance). */
+function posixQuoted(raw: string): string {
+  const escaped = stripShellUnsafe(raw).replace(/'/g, "'\\''");
+  return `'${escaped}'`;
+}
+
+/**
+ * One-liner to jump onto the machine that actually owns a federated thread:
+ * ssh in, cd into its workdir, and resume the exact external session there.
+ * Paths with spaces / quotes / dollar signs stay literal, and control
+ * characters are stripped so nothing can escape the intended command.
+ */
+export function buildRemoteSshCommand(thread: AgentThread): string {
+  const sessionId = thread.external_session_id ?? thread.remote_thread_id ?? thread.id;
+  const resume =
+    thread.runtime === "codex"
+      ? `codex exec resume ${posixQuoted(sessionId)}`
+      : thread.runtime === "claude"
+        ? `claude --resume ${posixQuoted(sessionId)}`
+        : `agy chat --resume ${posixQuoted(sessionId)}`;
+  return `ssh ${stripShellUnsafe(thread.host)} "cd ${posixQuoted(thread.workdir)} && ${resume}"`;
+}
+
+/** Threads federated from a remote node carry federation markers. */
+export function isRemoteFederatedThread(thread: AgentThread): boolean {
+  const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
+  return (
+    extra.remote_node_id != null ||
+    extra.origin === "remote" ||
+    thread.id.startsWith("remote::")
+  );
+}
+
 export function WorkspaceToolPane({
   thread,
   tool,
@@ -198,6 +225,23 @@ export function WorkspaceToolPane({
   onSendPromptToAgent,
 }: WorkspaceToolPaneProps) {
   const qc = useQueryClient();
+
+  // Federated threads live on another machine: local Mica binding, the local
+  // embedded shell and every workspace query are meaningless for them — the
+  // pane degrades into a cross-machine summary card with an SSH one-liner.
+  const remoteFederated = isRemoteFederatedThread(thread);
+  const remoteSshCommand = useMemo(() => buildRemoteSshCommand(thread), [thread]);
+  const [sshCopied, setSshCopied] = useState(false);
+  const copyRemoteSsh = async () => {
+    try {
+      await navigator.clipboard?.writeText(remoteSshCommand);
+      setSshCopied(true);
+      setTimeout(() => setSshCopied(false), 1600);
+    } catch {
+      // Clipboard unavailable (permissions/embedded webview): the title attr
+      // still exposes the full command for manual copy.
+    }
+  };
 
   // ---- Git & PR State ----
   const [selectedGitFile, setSelectedGitFile] = useState<string | null>(null);
@@ -213,9 +257,10 @@ export function WorkspaceToolPane({
   const [noteDraft, setNoteDraft] = useState("");
   const [queuedNotes, setQueuedNotes] = useState<InlineDiffNote[]>([]);
 
-  const gitStatus = useThreadGitStatus(tool === "git" ? thread.id : null);
-  const gitDiff = useThreadGitDiff(tool === "git" ? thread.id : null, selectedGitFile);
-  const prDetail = useThreadPrDetail(tool === "git" ? thread.id : null);
+  const queryableThreadId = remoteFederated ? null : thread.id;
+  const gitStatus = useThreadGitStatus(tool === "git" ? queryableThreadId : null);
+  const gitDiff = useThreadGitDiff(tool === "git" ? queryableThreadId : null, selectedGitFile);
+  const prDetail = useThreadPrDetail(tool === "git" ? queryableThreadId : null);
 
   const parsedDiffRows = useMemo(
     () =>
@@ -231,7 +276,6 @@ export function WorkspaceToolPane({
   const [termLogs, setTermLogs] = useState<WorkspaceTerminalRunResult[]>([]);
 
   // ---- Mica External Terminal State ----
-  const remoteFederated = isRemoteFederatedThread(thread);
   const [micaView, setMicaView] = useState<"embedded" | "mica">("embedded");
   const [micaInput, setMicaInput] = useState("");
   const [micaBusy, setMicaBusy] = useState(false);
@@ -249,18 +293,18 @@ export function WorkspaceToolPane({
     setDismissedExitAlert((dismissed) => (dismissed === exitAlertKey ? dismissed : null));
   }, [exitAlertKey]);
   const micaSnapshot = useMicaSnapshot(
-    thread.id,
+    remoteFederated ? null : thread.id,
     tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
   );
 
   // ---- File Explorer State ----
   const [currentDir, setCurrentDir] = useState("");
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
-  const filesTree = useWorkspaceFiles(tool === "files" ? thread.id : null, currentDir);
-  const fileContent = useWorkspaceFileContent(tool === "files" ? thread.id : null, selectedFilePath);
+  const filesTree = useWorkspaceFiles(tool === "files" ? queryableThreadId : null, currentDir);
+  const fileContent = useWorkspaceFileContent(tool === "files" ? queryableThreadId : null, selectedFilePath);
 
   // ---- Live Preview State ----
-  const previewDetect = useDetectPreview(tool === "preview" ? thread.id : null);
+  const previewDetect = useDetectPreview(tool === "preview" ? queryableThreadId : null);
   const [previewInput, setPreviewInput] = useState(thread.preview_url || "");
   const [previewUrl, setPreviewUrl] = useState(thread.preview_url || "");
   const [previewNonce, setPreviewNonce] = useState(0);
@@ -298,6 +342,58 @@ export function WorkspaceToolPane({
     void qc.invalidateQueries({ queryKey: ["thread-pr-detail", thread.id] });
     void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
   };
+
+  // ---- Remote federation degradation ----
+  // Git / Files / Terminal / Preview all execute against THIS machine; for a
+  // federated thread they would only produce local 404s, so the whole pane
+  // collapses into one cross-machine card instead.
+  if (remoteFederated) {
+    return (
+      <div
+        data-testid="remote-federated-tool-pane"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-rail px-6 py-8 text-center font-sans"
+      >
+        <div className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-paper text-ink-muted">
+          <MonitorSmartphone className="h-5 w-5" />
+        </div>
+        <div className="space-y-1">
+          <div className="text-sm font-semibold text-ink">该会话位于远程节点</div>
+          <div className="text-xs text-ink-muted">
+            Git / 文件 / 终端 / 预览都在来源机器上执行，本机面板已停用，避免对本地后端发起无效请求。
+          </div>
+        </div>
+        <div className="w-full max-w-md space-y-1.5 rounded-lg border border-line bg-paper px-3 py-2.5 text-left text-2xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-ink-faint">来源主机</span>
+            <span className="truncate font-mono text-ink">{thread.host}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="shrink-0 text-ink-faint">工作目录</span>
+            <span className="truncate font-mono text-ink" title={thread.workdir}>
+              {thread.workdir}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-ink-faint">会话</span>
+            <span className="truncate font-mono text-ink">
+              {thread.runtime} · {thread.external_session_id ?? thread.remote_thread_id ?? thread.id}
+            </span>
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="remote-ssh-copy-btn"
+          onClick={() => void copyRemoteSsh()}
+          title={remoteSshCommand}
+          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+        >
+          {sshCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          <span>{sshCopied ? "已复制 SSH 命令" : "复制 SSH 命令"}</span>
+        </button>
+        <div className="max-w-md break-all font-mono text-2xs text-ink-faint">{remoteSshCommand}</div>
+      </div>
+    );
+  }
 
   // ==================== 1. WORKSPACE GIT & PR + INLINE DIFF NOTES ====================
   if (tool === "git") {
