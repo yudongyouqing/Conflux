@@ -58,6 +58,12 @@ test("release workflow stages server resources, builds Tauri bundles, and publis
   );
   assert.match(release, /upload-artifact/);
   assert.match(release, /gh release create/);
+  assert.match(release, /find release -type f/);
+  assert.doesNotMatch(
+    release,
+    /gh release create[^\r\n]*release\/\*/,
+    "publish must pass recursive files rather than top-level artifact subdirectories",
+  );
   assert.match(
     release,
     /publish:[\s\S]*?uses: actions\/checkout@v\d+[\s\S]*?gh release create/,
