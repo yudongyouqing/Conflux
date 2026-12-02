@@ -115,28 +115,28 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
       // away. Best-effort and bridge-only (a missing bridge or a vanished
       // pane never blocks deletion).
       const closeMica = req.query.close_mica === "1" || req.query.close_mica === "true";
-      let paneClosed = false;
-      if (closeMica) {
-        const thread = getThread(db, req.params.id);
-        const paneId = thread?.mica_pane_id ?? null;
-        if (paneId != null) {
-          const mica = getMicaBridge()?.client();
-          if (mica) {
-            try {
-              await mica.closePane(paneId);
-              paneClosed = true;
-            } catch (err) {
-              if (!(err instanceof MicaCliError && err.code === "bad_target")) {
-                logger.warn({ err, paneId }, "mica close on thread delete failed");
-              }
-            }
-          }
-        }
-      }
+      // Capture the binding before deletion; the pane only closes once the
+      // thread row is confirmed gone, so a failed/404 delete never kills a
+      // pane that still belongs to a live thread.
+      const paneId = closeMica ? (getThread(db, req.params.id)?.mica_pane_id ?? null) : null;
       const ok = await requireManager().deleteThread(req.params.id, {
         removeWorktree: req.query.remove_worktree === "1" || req.query.remove_worktree === "true",
       });
       if (!ok) return sendHttpError(reply, 404, "thread not found");
+      let paneClosed = false;
+      if (paneId != null) {
+        const mica = getMicaBridge()?.client();
+        if (mica) {
+          try {
+            await mica.closePane(paneId);
+            paneClosed = true;
+          } catch (err) {
+            if (!(err instanceof MicaCliError && err.code === "bad_target")) {
+              logger.warn({ err, paneId }, "mica close on thread delete failed");
+            }
+          }
+        }
+      }
       return reply.send({ ok: true, ...(paneClosed ? { pane_closed: true } : {}) });
     },
   );

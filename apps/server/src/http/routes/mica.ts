@@ -204,7 +204,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
       const decorated = decorate(updated);
       publishThreadUpdated(decorated, "mica_bound", { pane_id: pane.pane_id });
       getMicaBridge()?.notifyBindingChanged();
-      void syncMicaTabTitle(decorated);
+      await syncMicaTabTitle(decorated);
       return reply.send({ pane, thread: decorated, reused: false });
     } catch (err) {
       if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
@@ -234,7 +234,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         const decorated = decorate(updated);
         publishThreadUpdated(decorated, "mica_bound", { pane_id: paneId });
         getMicaBridge()?.notifyBindingChanged();
-        void syncMicaTabTitle(decorated);
+        await syncMicaTabTitle(decorated);
         return reply.send({ pane, thread: decorated });
       } catch (err) {
         if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
