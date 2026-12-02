@@ -432,3 +432,162 @@ it("live Mica exit failures can be dismissed or sent with a fresh snapshot", asy
     else g.EventSource = originalEventSource;
   }
 });
+
+describe("Mica split open and remote-session guard", () => {
+  it("split open sends mode=split direction=right beside the plain tab open", async () => {
+    const thread = makeThread({ mica_pane_id: null });
+    const calls: CapturedCall[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/status")) {
+        return Response.json({
+          available: true,
+          running: true,
+          executable: "mica",
+          panes: [makePane(7)],
+        });
+      }
+      if (url.endsWith(`/threads/${thread.id}/mica/open`) && init?.method === "POST") {
+        return Response.json({
+          pane: makePane(9),
+          thread: makeThread({ mica_pane_id: 9 }),
+          reused: false,
+        });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-split-btn")));
+    // The plain open keeps its exact legacy body.
+    fireEvent.click(view.getByTestId("mica-open-btn"));
+    await waitFor(() => {
+      const openCall = calls.find(
+        (c) => c.url.endsWith(`/threads/${thread.id}/mica/open`) && c.method === "POST",
+      );
+      assert.ok(openCall);
+      assert.deepEqual(openCall?.body, { mode: "tab" });
+    });
+    await waitFor(() =>
+      assert.match(view.getByTestId("mica-notice-banner").textContent ?? "", /#9/),
+    );
+
+    // Split open asks for a right-side split pane.
+    fireEvent.click(view.getByTestId("mica-split-btn"));
+    await waitFor(() => {
+      const splitCall = calls.filter(
+        (c) => c.url.endsWith(`/threads/${thread.id}/mica/open`) && c.method === "POST",
+      ).at(-1);
+      assert.ok(splitCall);
+      assert.deepEqual(splitCall?.body, { mode: "split", direction: "right" });
+    });
+    await waitFor(() =>
+      assert.match(view.getByTestId("mica-notice-banner").textContent ?? "", /右侧分屏/),
+    );
+  });
+
+  it("remote federated threads hide local Mica actions behind an explanatory hint", async () => {
+    const thread = makeThread({ mica_pane_id: null }) as AgentThread & {
+      remote_node_id?: string | null;
+    };
+    thread.remote_node_id = "node-mac";
+    const calls: CapturedCall[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/status")) {
+        return Response.json({
+          available: true,
+          running: true,
+          executable: "mica",
+          panes: [makePane(7)],
+        });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-remote-hint")));
+    assert.match(
+      view.getByTestId("mica-remote-hint").textContent ?? "",
+      /远程联邦/,
+    );
+    assert.ok(view.queryByTestId("mica-open-btn") === null);
+    assert.ok(view.queryByTestId("mica-split-btn") === null);
+    assert.ok(view.queryByTestId("mica-attach-select") === null);
+    assert.ok(
+      !calls.some((c) => c.url.includes("/mica/open")),
+      "no local mica open call may fire for remote threads",
+    );
+  });
+
+  it("remote federated threads ignore any carried mica_pane_id and skip local Mica queries", async () => {
+    const thread = makeThread({
+      id: "remote::node-mac::thread-9",
+      mica_pane_id: 7,
+    }) as AgentThread & { remote_node_id?: string | null };
+    thread.remote_node_id = "node-mac";
+    const calls: CapturedCall[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-remote-hint")));
+    assert.ok(view.queryByTestId("mica-pane-capsule") === null);
+    assert.ok(view.queryByTestId("mica-focus-btn") === null);
+    assert.ok(view.queryByTestId("mica-unbind-btn") === null);
+    assert.ok(
+      !calls.some((c) => c.url.includes("/mica/")),
+      "remote threads must not query local Mica status or snapshots",
+    );
+  });
+});

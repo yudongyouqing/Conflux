@@ -44,19 +44,49 @@ const DEFAULT_WATCH_EVENTS = ["lifecycle", "exit", "cwd", "prompt", "badge"];
 /** Mica caps badge text at 32 Unicode chars; thread names are trimmed to fit. */
 const BADGE_TEXT_LIMIT = 32;
 
-function computeBadgeForThread(thread: AgentThread, pendingApprovals: number): MicaBadgeOptions {
+/**
+ * Read the run-lock engagement carried by `session.lock_changed` live events.
+ * The event type is produced by the local discovery coordinator; matched as a
+ * plain string so this bridge keeps compiling before that module lands and
+ * starts working the moment it publishes.
+ */
+function readLockEngaged(payload: Record<string, unknown> | undefined): boolean | undefined {
+  const lock = (payload as { lock?: { locked?: unknown } } | undefined)?.lock;
+  return typeof lock?.locked === "boolean" ? lock.locked : undefined;
+}
+
+function isLockChangedEvent(ev: { type: string }): boolean {
+  return ev.type === "session.lock_changed";
+}
+
+function computeBadgeForThread(
+  thread: AgentThread,
+  pendingApprovals: number,
+  lockEngaged?: boolean,
+): MicaBadgeOptions {
   if (pendingApprovals > 0 || thread.state === "waiting_approval") {
     return { state: "attention", text: "等待审批" };
+  }
+  if (thread.state === "error") {
+    return { state: "attention", text: "执行出错" };
+  }
+  if (thread.state === "stopped") {
+    return { state: "none" };
+  }
+  // Run-lock wins over the coarse thread state: a locked session is actively
+  // running even before the state machine catches up, and a released lock
+  // falls back to idle unless the thread has already stopped or needs attention.
+  if (lockEngaged === true) {
+    return { state: "running", text: thread.name.slice(0, BADGE_TEXT_LIMIT) };
+  }
+  if (lockEngaged === false) {
+    return { state: "idle" };
   }
   switch (thread.state) {
     case "running":
       return { state: "running", text: thread.name.slice(0, BADGE_TEXT_LIMIT) };
     case "idle":
       return { state: "idle" };
-    case "error":
-      return { state: "attention", text: "执行出错" };
-    case "stopped":
-      return { state: "none" };
   }
 }
 
@@ -97,6 +127,8 @@ export class MicaBridgeService {
   private readonly badgeTimers = new Map<number, NodeJS.Timeout>();
   private readonly badgeInFlight = new Set<number>();
   private readonly badgeDirty = new Set<number>();
+  /** Latest known run-lock engagement per bound pane (level state, not edge). */
+  private readonly badgeLockHints = new Map<number, boolean>();
 
   constructor(db: DB, opts: MicaBridgeOptions = {}) {
     this.db = db;
@@ -109,12 +141,13 @@ export class MicaBridgeService {
     this.badgeDebounceMs = opts.badgeDebounceMs ?? 300;
 
     this.unsubscribeBus = subscribeLiveEvents((ev) => {
-      if (ev.type !== "thread.updated" && ev.type !== "approval.updated") return;
+      const lockEvent = isLockChangedEvent(ev);
+      if (ev.type !== "thread.updated" && ev.type !== "approval.updated" && !lockEvent) return;
       if (!ev.thread_id) return;
       const thread = this.readThread(ev.thread_id);
       if (thread?.mica_pane_id != null) {
         this.ensureWatching();
-        this.scheduleBadgeSync(thread.mica_pane_id);
+        this.scheduleBadgeSync(thread.mica_pane_id, lockEvent ? readLockEngaged(ev.payload) : undefined);
       }
     });
   }
@@ -230,6 +263,7 @@ export class MicaBridgeService {
     if (threads.length === 0) return;
 
     if (ev.type === "pane_closed") {
+      this.badgeLockHints.delete(ev.pane_id);
       unbindMicaPane(this.db, ev.pane_id, "pane_closed");
       if (listMicaBoundThreads(this.db).length === 0) {
         this.watchHandle?.kill();
@@ -246,7 +280,8 @@ export class MicaBridgeService {
     }
   }
 
-  private scheduleBadgeSync(paneId: number): void {
+  private scheduleBadgeSync(paneId: number, lockEngaged?: boolean): void {
+    if (lockEngaged !== undefined) this.badgeLockHints.set(paneId, lockEngaged);
     const existing = this.badgeTimers.get(paneId);
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
@@ -269,10 +304,13 @@ export class MicaBridgeService {
     this.badgeInFlight.add(paneId);
     try {
       const threads = listThreadsByMicaPane(this.db, paneId);
-      if (threads.length === 0) return;
+      if (threads.length === 0) {
+        this.badgeLockHints.delete(paneId);
+        return;
+      }
       const thread = threads[0];
       const pending = listPendingThreadApprovals(this.db, { threadId: thread.id }).length;
-      await this.client().setBadge(paneId, computeBadgeForThread(thread, pending));
+      await this.client().setBadge(paneId, computeBadgeForThread(thread, pending, this.badgeLockHints.get(paneId)));
     } catch (err) {
       if (this.stopped) return;
       if (err instanceof MicaCliError && err.code === "bad_target") {
@@ -289,6 +327,7 @@ export class MicaBridgeService {
   }
 
   async clearStaleBinding(paneId: number, reason: string): Promise<void> {
+    this.badgeLockHints.delete(paneId);
     unbindMicaPane(this.db, paneId, reason);
   }
 
@@ -302,6 +341,7 @@ export class MicaBridgeService {
     for (const timer of this.badgeTimers.values()) clearTimeout(timer);
     this.badgeTimers.clear();
     this.badgeDirty.clear();
+    this.badgeLockHints.clear();
     this.reconnectTimer = null;
     this.probeTimer = null;
     const handle = this.watchHandle;

@@ -4,6 +4,7 @@ import {
   AppWindow,
   Check,
   ChevronLeft,
+  Columns2,
   ExternalLink,
   FileCode2,
   Folder,
@@ -160,6 +161,20 @@ function formatAnnotationPrompt(notes: InlineDiffNote[]): string {
   ].join("\n");
 }
 
+/**
+ * Threads federated from a remote node carry federation markers once the
+ * federation layer attaches them; read defensively so this component keeps
+ * compiling before that layer lands. Remote sessions have no local Mica.
+ */
+function isRemoteFederatedThread(thread: AgentThread): boolean {
+  const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
+  return (
+    extra.remote_node_id != null ||
+    extra.origin === "remote" ||
+    thread.id.startsWith("remote::")
+  );
+}
+
 function formatMicaSnapshotPrompt(
   thread: AgentThread,
   snap: MicaReadResult,
@@ -216,12 +231,13 @@ export function WorkspaceToolPane({
   const [termLogs, setTermLogs] = useState<WorkspaceTerminalRunResult[]>([]);
 
   // ---- Mica External Terminal State ----
+  const remoteFederated = isRemoteFederatedThread(thread);
   const [micaView, setMicaView] = useState<"embedded" | "mica">("embedded");
   const [micaInput, setMicaInput] = useState("");
   const [micaBusy, setMicaBusy] = useState(false);
   const [micaNotice, setMicaNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const micaStatus = useMicaStatus(tool === "term");
-  const boundPaneId = thread.mica_pane_id ?? null;
+  const micaStatus = useMicaStatus(tool === "term" && !remoteFederated);
+  const boundPaneId = remoteFederated ? null : (thread.mica_pane_id ?? null);
   const boundPane = micaStatus.data?.panes?.find((pane) => pane.pane_id === boundPaneId) ?? null;
   const exitCode = boundPane?.last_exit_code ?? null;
   const exitAlertKey = boundPane && exitCode !== null && exitCode !== 0
@@ -234,7 +250,7 @@ export function WorkspaceToolPane({
   }, [exitAlertKey]);
   const micaSnapshot = useMicaSnapshot(
     thread.id,
-    tool === "term" && micaView === "mica" && thread.mica_pane_id != null,
+    tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
   );
 
   // ---- File Explorer State ----
@@ -1030,16 +1046,21 @@ export function WorkspaceToolPane({
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
     };
 
-    const handleMicaOpen = async () => {
+    const handleMicaOpen = async (mode: "tab" | "split" = "tab") => {
       setMicaBusy(true);
       setMicaNotice(null);
       try {
-        const res = await api.openInMica(thread.id, { mode: "tab" });
+        const res = await api.openInMica(
+          thread.id,
+          mode === "split" ? { mode: "split", direction: "right" } : { mode: "tab" },
+        );
         setMicaNotice({
           ok: true,
           text: res.reused
             ? `已聚焦已绑定的 Mica #${res.pane.pane_id}`
-            : `已在 Mica 打开 pane #${res.pane.pane_id}`,
+            : mode === "split"
+              ? `已在右侧分屏打开 pane #${res.pane.pane_id}`
+              : `已在 Mica 打开 pane #${res.pane.pane_id}`,
         });
         invalidateMica();
       } catch (err) {
@@ -1154,9 +1175,13 @@ export function WorkspaceToolPane({
           </div>
         </div>
 
-        {/* Mica bridge strip: primary actions when bound, quiet hint when absent */}
+        {/* Mica bridge strip: remote sessions first, then primary actions when bound, quiet hint when absent */}
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
-          {boundPaneId != null ? (
+          {remoteFederated ? (
+            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
+              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
+            </span>
+          ) : boundPaneId != null ? (
             <>
               <span
                 data-testid="mica-pane-capsule"
@@ -1253,11 +1278,21 @@ export function WorkspaceToolPane({
                 type="button"
                 disabled={micaBusy}
                 data-testid="mica-open-btn"
-                onClick={() => void handleMicaOpen()}
+                onClick={() => void handleMicaOpen("tab")}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
               >
                 <AppWindow className="h-3 w-3" />
                 <span>在 Mica 中打开</span>
+              </button>
+              <button
+                type="button"
+                disabled={micaBusy}
+                data-testid="mica-split-btn"
+                onClick={() => void handleMicaOpen("split")}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40"
+              >
+                <Columns2 className="h-3 w-3" />
+                <span>右侧分屏</span>
               </button>
               {attachablePanes.length > 0 && (
                 <div className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev pl-2 pr-0.5 text-2xs text-ink-muted">

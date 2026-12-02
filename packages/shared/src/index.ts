@@ -684,6 +684,12 @@ export interface WorkspaceTreeResponse {
 
 export type MicaBadgeState = "none" | "idle" | "running" | "attention";
 
+/** How `POST /threads/:id/mica/open` materializes the terminal surface. */
+export type MicaOpenMode = "tab" | "window" | "split";
+
+/** Split anchor direction; Mica also accepts vertical/horizontal aliases. */
+export type MicaSplitDirection = "right" | "down";
+
 export type MicaPromptState = "unknown" | "idle" | "running";
 
 export interface MicaPaneBadge {

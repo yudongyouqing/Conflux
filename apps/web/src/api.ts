@@ -22,8 +22,10 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type MicaOpenMode,
   type MicaPaneInfo,
   type MicaReadResult,
+  type MicaSplitDirection,
   type MicaStatusResponse,
   type PrDetailResponse,
   type PrMergeResult,
@@ -356,7 +358,7 @@ export const api = {
   listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
   openInMica: (
     threadId: string,
-    body: { mode?: "tab" | "window"; command?: string; force_new?: boolean } = {},
+    body: { mode?: MicaOpenMode; direction?: MicaSplitDirection; command?: string; force_new?: boolean } = {},
   ) =>
     request<{ pane: MicaPaneInfo; thread: AgentThread; reused: boolean }>(
       `/threads/${threadId}/mica/open`,
