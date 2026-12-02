@@ -376,6 +376,11 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         ...(req.body?.text ? { text: req.body.text.slice(0, 32) } : {}),
         sticky: Boolean(req.body?.sticky),
       });
+      // Explicit writes win over the thread-state mirror: sticky badges hold
+      // until cleared/unbound, others get a grace window. A manual "none"
+      // releases the hold immediately so auto-syncing resumes.
+      if (state === "none") getMicaBridge()?.clearManualBadge(thread.mica_pane_id);
+      else getMicaBridge()?.markManualBadge(thread.mica_pane_id, Boolean(req.body?.sticky));
       return reply.send({ ok: true });
     } catch (err) {
       if (isMicaCliError(err) && err.code === "bad_target") return handleBadTarget(reply, thread);
