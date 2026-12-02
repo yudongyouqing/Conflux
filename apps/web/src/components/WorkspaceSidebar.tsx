@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
 import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
 import { api } from "../api";
+import { useFederationNodes } from "../hooks";
 
-type SidebarFilter = "all" | "calling" | "approval";
+type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
 interface WorkspaceSidebarProps {
   collapsed: boolean;
@@ -203,6 +204,10 @@ export function WorkspaceSidebar({
 }: WorkspaceSidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>("all");
   const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
+  // Node scoping: all machines, this machine only, or one federation node.
+  const [nodeFilter, setNodeFilter] = useState<string>("all");
+  const federationQuery = useFederationNodes();
+  const federationNodes = federationQuery.data?.nodes ?? [];
 
   const projectsById = useMemo(() => {
     const m = new Map<number, Project>();
@@ -242,16 +247,27 @@ export function WorkspaceSidebar({
   // Only keep online/live workspaces plus active selected thread so closed sessions never clutter
   const visibleThreads = useMemo(() => {
     const online = threads.filter((t) => t.live !== false || t.id === activeThreadId || t.kind === "managed");
+    const scoped =
+      nodeFilter === "all"
+        ? online
+        : nodeFilter === "local"
+          ? online.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id)
+          : online.filter((t) => t.remote_node_id === nodeFilter);
+    if (filter === "locked") {
+      return scoped.filter(
+        (t) => t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval",
+      );
+    }
     if (filter === "calling") {
-      return online.filter((t) => callPartnerByThread.has(t.id));
+      return scoped.filter((t) => callPartnerByThread.has(t.id));
     }
     if (filter === "approval") {
-      return online.filter(
+      return scoped.filter(
         (t) => (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id),
       );
     }
-    return online;
-  }, [threads, activeThreadId, filter, callPartnerByThread, pendingCallThreadIds]);
+    return scoped;
+  }, [threads, activeThreadId, filter, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
 
   const totalOnlineCount = useMemo(
     () => threads.filter((t) => t.live !== false || t.kind === "managed").length,
@@ -260,6 +276,13 @@ export function WorkspaceSidebar({
   const totalCallingCount = useMemo(
     () => threads.filter((t) => callPartnerByThread.has(t.id)).length,
     [threads, callPartnerByThread],
+  );
+  const totalLockedCount = useMemo(
+    () =>
+      threads.filter(
+        (t) => t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval",
+      ).length,
+    [threads],
   );
   const totalApprovalCount = useMemo(
     () =>
@@ -357,11 +380,12 @@ export function WorkspaceSidebar({
           </button>
         </div>
 
-        {/* 3-Way Compact Filter */}
-        <div className="grid grid-cols-3 gap-1 border-b border-line px-2 py-1.5">
+        {/* 4-Way Compact Filter */}
+        <div className="grid grid-cols-4 gap-1 border-b border-line px-2 py-1.5">
           {(
             [
               { id: "all", label: `在线 ${totalOnlineCount}`, accent: false },
+              { id: "locked", label: `已锁 ${totalLockedCount}`, accent: totalLockedCount > 0 },
               { id: "calling", label: `通话 ${totalCallingCount}`, accent: false },
               { id: "approval", label: `待批 ${totalApprovalCount}`, accent: totalApprovalCount > 0 },
             ] as const
@@ -386,6 +410,51 @@ export function WorkspaceSidebar({
             );
           })}
         </div>
+
+        {/* Node scoping pills: only once federation peers exist */}
+        {federationNodes.length > 0 && (
+          <div
+            data-testid="node-filter-pills"
+            className="flex items-center gap-1 overflow-x-auto border-b border-line px-2 py-1.5"
+          >
+            {(
+              [
+                { id: "all", label: "全部节点" },
+                { id: "local", label: "本机" },
+                ...federationNodes.map((node) => ({
+                  id: node.node_id,
+                  label: node.hostname || node.base_url.replace(/^https?:\/\//, ""),
+                  connected: node.connected,
+                })),
+              ] as const
+            ).map((pill) => {
+              const active = nodeFilter === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  data-testid={`node-filter-${pill.id === "all" || pill.id === "local" ? pill.id : "node"}`}
+                  onClick={() => setNodeFilter(pill.id)}
+                  title={pill.id === "local" || pill.id === "all" ? undefined : pill.label}
+                  className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-2xs transition-colors ${
+                    active
+                      ? "border-line-strong bg-elev font-semibold text-ink"
+                      : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  {"connected" in pill && (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        pill.connected ? "bg-success animate-pulse" : "bg-danger"
+                      }`}
+                    />
+                  )}
+                  <span className="max-w-[130px] truncate font-mono">{pill.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Host -> Directory -> Session Tree */}
         <div className="flex-1 space-y-1.5 overflow-y-auto px-1.5 py-2">
@@ -429,6 +498,14 @@ export function WorkspaceSidebar({
                       <span className="truncate">
                         {hostGroup.host} · {hostGroup.isRemote ? "远程" : "本机"}
                       </span>
+                      {hostGroup.isRemote &&
+                        federationNodes.some(
+                          (n) => !n.connected && n.hostname === hostGroup.host,
+                        ) && (
+                          <span className="shrink-0 rounded bg-danger-soft px-1 py-0.5 text-2xs font-medium text-danger">
+                            已断线 · 只读锁定
+                          </span>
+                        )}
                     </span>
                     <span className="font-mono text-2xs text-ink-faint tabular-nums">
                       {hostCount}
