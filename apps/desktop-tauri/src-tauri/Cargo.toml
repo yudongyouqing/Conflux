@@ -1,6 +1,6 @@
 [package]
 name = "conflux-tauri"
-version = "0.3.1"
+version = "0.4.0"
 description = "Lightweight Tauri v2 desktop shell for Conflux Personal Agent Mesh"
 authors = ["Conflux contributors"]
 edition = "2021"
