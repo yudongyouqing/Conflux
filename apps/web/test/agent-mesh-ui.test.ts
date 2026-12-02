@@ -193,19 +193,22 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     };
 
     let entered = "";
+    // The sidebar now consumes federation-node queries, so it needs a client.
     const view = render(
-      React.createElement(WorkspaceSidebar, {
-        collapsed: false,
-        projects,
-        threads: [localThread, remoteThread],
-        activeCalls: [activeCall],
-        activeThreadId: localThread.id,
-        localHostname: "yuqi",
-        onSelectThread: (id) => {
-          entered = id;
-        },
-        onOpenNewWorkspace: () => {},
-      }),
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [localThread, remoteThread],
+          activeCalls: [activeCall],
+          activeThreadId: localThread.id,
+          localHostname: "yuqi",
+          onSelectThread: (id) => {
+            entered = id;
+          },
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
     );
 
     assert.ok(view.getByTestId("sidebar-host-yuqi"));

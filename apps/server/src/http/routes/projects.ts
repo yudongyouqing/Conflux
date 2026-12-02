@@ -15,6 +15,7 @@ import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
 import { listPendingThreadApprovals, listThreads } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
 import { resourceId, type ServerContext } from "../context.js";
 
@@ -28,9 +29,11 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   app.get("/workspace/tree", async (_req, reply) => {
     const manager = getThreadManager();
     const threads = manager ? manager.listDecoratedThreads() : listThreads(db);
+    const aggregator = getFederationAggregator(db);
+    const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
     const tree: WorkspaceTreeResponse = {
       projects: listProjects(db),
-      threads,
+      threads: [...threads, ...remoteThreads],
       rooms: listRooms(db),
       workflows: listWorkflows(db),
       pending_approvals: listPendingThreadApprovals(db),
@@ -39,7 +42,34 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     return reply.send(tree);
   });
 
-  app.get("/graph", async (_req, reply) => reply.send(buildGraph(db)));
+  app.get("/graph", async (_req, reply) => {
+    const graph = buildGraph(db);
+    const aggregator = getFederationAggregator(db);
+    if (aggregator) {
+      // Remote federation nodes join the topology as first-class vertices.
+      for (const thread of aggregator.getRemoteThreads()) {
+        graph.nodes.push({
+          id: thread.id,
+          name: thread.name,
+          kind: thread.kind,
+          runtime: thread.runtime,
+          state: thread.state,
+          host: thread.host,
+          incoming_call_mode: thread.incoming_call_mode,
+          external_session_id: thread.external_session_id ?? null,
+          project_id: null,
+          project_name: null,
+          workdir: thread.workdir,
+          worktree_branch: thread.worktree_branch,
+          pending_approvals: 0,
+          context_count: 0,
+          room_ids: [],
+          live: true,
+        });
+      }
+    }
+    return reply.send(graph);
+  });
 
   app.get<{ Querystring: { refresh?: string } }>("/runtimes/probe", async (req, reply) => {
     const force = req.query.refresh === "1" || req.query.refresh === "true";

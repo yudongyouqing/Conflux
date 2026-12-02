@@ -1,0 +1,473 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:net";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { LiveEventEnvelope } from "@conflux/shared";
+import { startHttpServer } from "../http/server.js";
+import { resolveGitBinary } from "../core/git-worktree.js";
+import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
+import {
+  parseAgyLine,
+  parseClaudeLine,
+  parseCodexLine,
+  readLinesFrom,
+  readTranscript,
+} from "../core/discovery/transcript-reader.js";
+
+const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.meta.url));
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on("error", reject);
+  });
+}
+
+function touch(path: string, atMs = Date.now()): void {
+  const t = new Date(atMs);
+  utimesSync(path, t, t);
+}
+
+test("claude/codex/agy line mappers normalize the three transcript formats", () => {
+  const claudeItems = parseClaudeLine(
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        content: [
+          { type: "thinking", thinking: "先想一下" },
+          { type: "tool_use", name: "Bash", input: { command: "npm test" } },
+          { type: "text", text: "跑完了" },
+        ],
+        stop_reason: "end_turn",
+      },
+      timestamp: "2026-12-01T10:00:00Z",
+    }),
+    10,
+  );
+  assert.equal(claudeItems.length, 3);
+  assert.equal(claudeItems[0].kind, "thinking");
+  assert.equal(claudeItems[1].kind, "tool_use");
+  assert.equal(claudeItems[1].tool_name, "Bash");
+  assert.ok(claudeItems[1].tool_input?.includes("npm test"));
+  assert.equal(claudeItems[2].kind, "text");
+  assert.equal(claudeItems[2].role, "assistant");
+
+  const claudeToolResult = parseClaudeLine(
+    JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", content: "exit 0" }] },
+      timestamp: "2026-12-01T10:00:01Z",
+    }),
+    20,
+  );
+  assert.equal(claudeToolResult.length, 1);
+  assert.equal(claudeToolResult[0].kind, "tool_result");
+  assert.equal(claudeToolResult[0].role, "tool");
+
+  const codexItems = parseCodexLine(
+    JSON.stringify({
+      timestamp: "2026-12-01T10:00:00Z",
+      type: "response_item",
+      payload: { type: "function_call", name: "shell", arguments: "{\"command\":[\"ls\"]}" },
+    }),
+    30,
+  );
+  assert.equal(codexItems[0].kind, "tool_use");
+  assert.equal(codexItems[0].tool_name, "shell");
+
+  const codexReasoning = parseCodexLine(
+    JSON.stringify({
+      timestamp: "2026-12-01T10:00:02Z",
+      type: "event_msg",
+      payload: { type: "agent_reasoning", text: "分析中" },
+    }),
+    40,
+  );
+  assert.equal(codexReasoning[0].kind, "thinking");
+
+  const agyUser = parseAgyLine(
+    JSON.stringify({ type: "user", content: "检查构建", timestamp: "2026-12-01T09:00:00Z" }),
+    50,
+  );
+  assert.equal(agyUser[0].role, "user");
+  assert.equal(agyUser[0].text, "检查构建");
+
+  const agyTool = parseAgyLine(
+    JSON.stringify({ kind: "function_call", name: "read_file", input: { path: "a.ts" } }),
+    60,
+  );
+  assert.equal(agyTool[0].kind, "tool_use");
+
+  const agyTruncated = parseAgyLine(
+    JSON.stringify({
+      type: "assistant",
+      content: "很长",
+      truncated_fields: { content: 120000 },
+    }),
+    70,
+  );
+  assert.ok(agyTruncated[0].text.includes("已截断"), "truncated fields keep a readable note");
+
+  // Malformed lines parse to nothing instead of throwing.
+  assert.deepEqual(parseClaudeLine("{broken", 1), []);
+  assert.deepEqual(parseCodexLine("not json", 1), []);
+  assert.deepEqual(parseAgyLine("", 1), []);
+});
+
+test("readLinesFrom reads incrementally by byte offset and tolerates a trailing partial line", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfx-reader-"));
+  try {
+    const file = join(dir, "t.jsonl");
+    const lineA = JSON.stringify({ n: 1 }) + "\n";
+    const lineB = JSON.stringify({ n: 2 }) + "\n";
+    writeFileSync(file, lineA + lineB, "utf8");
+
+    const first = readLinesFrom(file, 0);
+    assert.equal(first.lines.length, 2);
+    assert.equal(first.endOffset, Buffer.byteLength(lineA + lineB));
+
+    // Writer mid-append: a trailing fragment without \n must NOT be consumed.
+    const partial = JSON.stringify({ n: 3 }).slice(0, 10);
+    writeFileSync(file, lineA + lineB + partial, "utf8");
+    const second = readLinesFrom(file, first.endOffset);
+    assert.equal(second.lines.length, 0, "partial line is held back");
+    assert.equal(second.endOffset, first.endOffset, "cursor must not advance past the fragment");
+
+    // Once the line completes, the next incremental read picks it up.
+    const lineC = JSON.stringify({ n: 3 }) + "\n";
+    writeFileSync(file, lineA + lineB + lineC, "utf8");
+    const third = readLinesFrom(file, first.endOffset);
+    assert.equal(third.lines.length, 1);
+    assert.equal(JSON.parse(third.lines[0].text).n, 3);
+    assert.equal(third.endOffset, first.endOffset + Buffer.byteLength(lineC));
+
+    assert.equal(readTranscript({ thread_id: "t", runtime: "claude", transcript_path: null }).available, false);
+    assert.equal(
+      readTranscript({ thread_id: "t", runtime: "claude", transcript_path: join(dir, "missing.jsonl") }).available,
+      false,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("incremental readTranscript survives CJK / emoji / CRLF across multiple cursor rounds without drift", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfx-reader-cjk-"));
+  try {
+    const file = join(dir, "cjk.jsonl");
+    const rounds: string[][] = [
+      [
+        JSON.stringify({
+          type: "user",
+          message: { content: "帮我重构登录模块 🎯（含中文与 Emoji）" },
+          timestamp: "2026-12-01T10:00:00Z",
+          cwd: "C:\\项目\\my-app",
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "收到 ✅，先看目录结构。" }], stop_reason: "end_turn" },
+          timestamp: "2026-12-01T10:00:05Z",
+        }),
+      ],
+      [
+        JSON.stringify({
+          type: "user",
+          message: { content: "继续，注意 emoji 🚀🚀 与 CRLF 行尾" },
+          timestamp: "2026-12-01T10:01:00Z",
+        }),
+      ],
+      [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "第二轮回复 🧩 结束。" }], stop_reason: "end_turn" },
+          timestamp: "2026-12-01T10:01:30Z",
+        }),
+        JSON.stringify({
+          type: "user",
+          message: { content: "第三轮：再检查一遍 🔍" },
+          timestamp: "2026-12-01T10:02:00Z",
+        }),
+      ],
+    ];
+    const toCrLf = (lines: string[]) => lines.map((l) => `${l}\r\n`).join("");
+
+    // Round 1: initial load from the tail.
+    writeFileSync(file, toCrLf(rounds[0]), "utf8");
+    const r1 = readTranscript({ thread_id: "t", runtime: "claude", transcript_path: file });
+    assert.equal(r1.available, true);
+    assert.equal(r1.items.length, 2);
+    assert.equal(r1.next_cursor, Buffer.byteLength(toCrLf(rounds[0])));
+
+    // Round 2 + 3: append and continue from the previous cursor each time.
+    let cursor = r1.next_cursor;
+    let total = r1.items;
+    for (const round of [rounds[1], rounds[2]]) {
+      writeFileSync(file, toCrLf(round), { flag: "a" });
+      const res = readTranscript(
+        { thread_id: "t", runtime: "claude", transcript_path: file },
+        { cursor },
+      );
+      assert.ok(res.items.length > 0, "appended records must be readable from the cursor");
+      assert.ok(
+        res.items.every((it) => !it.text.includes("\r")),
+        "CRLF terminators must not leak into item text",
+      );
+      total = [...total, ...res.items];
+      cursor = res.next_cursor;
+    }
+    assert.equal(cursor, Buffer.byteLength(toCrLf(rounds.flat())));
+    assert.deepEqual(
+      total.map((it) => it.text),
+      [
+        "帮我重构登录模块 🎯（含中文与 Emoji）",
+        "收到 ✅，先看目录结构。",
+        "继续，注意 emoji 🚀🚀 与 CRLF 行尾",
+        "第二轮回复 🧩 结束。",
+        "第三轮：再检查一遍 🔍",
+      ],
+      "multi-byte + CRLF content must survive cursor chaining with zero drift",
+    );
+
+    // One assistant line splitting into several blocks yields unique ids.
+    const multi = readTranscript({
+      thread_id: "t",
+      runtime: "claude",
+      transcript_path: join(dir, "none.jsonl"),
+    });
+    assert.equal(multi.available, false);
+    const blocks = parseClaudeLine(
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          content: [
+            { type: "thinking", thinking: "想一想" },
+            { type: "tool_use", name: "Bash", input: { command: "ls" } },
+            { type: "text", text: "跑完了" },
+          ],
+        },
+        timestamp: "2026-12-01T10:03:00Z",
+      }),
+      42,
+    );
+    assert.equal(blocks.length, 3);
+    assert.equal(new Set(blocks.map((b) => b.id)).size, 3, "single-line multi-block ids must be unique");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP transcript sync + takeover: 409 while locked, worktree fork during lock, resume after unlock", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cfx-takeover-data-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "cfx-takeover-repo-"));
+  const claudeHome = mkdtempSync(join(tmpdir(), "cfx-takeover-claude-"));
+  const gitBin = resolveGitBinary();
+  const git = (args: string[]) =>
+    execFileSync(gitBin, args, { cwd: repoDir, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "test@local"]);
+  writeFileSync(join(repoDir, "README.md"), "# demo\n", "utf8");
+  git(["add", "-A"]);
+  git(["commit", "-m", "init"]);
+
+  const sessionId = "sess-http-5555";
+  const transcriptPath = join(claudeHome, "projects", "C--repo", `${sessionId}.jsonl`);
+  mkdirSync(join(claudeHome, "projects", "C--repo"), { recursive: true });
+  mkdirSync(join(claudeHome, "sessions"), { recursive: true });
+  const userLine = `${JSON.stringify({
+    type: "user",
+    message: { content: "帮我修一下登录 bug" },
+    timestamp: new Date().toISOString(),
+  })}\n`;
+  const closedLine = `${JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "已修复。" }], stop_reason: "end_turn" },
+    timestamp: new Date().toISOString(),
+  })}\n`;
+  writeFileSync(transcriptPath, closedLine + userLine, "utf8");
+  writeFileSync(
+    join(claudeHome, "sessions", `${sessionId}.json`),
+    JSON.stringify({ pid: process.pid, sessionId, cwd: repoDir }),
+    "utf8",
+  );
+  touch(transcriptPath);
+
+  resetLiveEventBusForTest();
+  const lockEvents: LiveEventEnvelope[] = [];
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    if (ev.type === "session.lock_changed") lockEvents.push(ev);
+  });
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: {
+      resolveLaunch: (runtime, spec) => ({
+        executable: runtime === "claude" ? CLAUDE_SHIM : process.execPath,
+        args: [],
+        cwd: spec.workdir,
+        env: { ...process.env },
+      }),
+    },
+    discoveryOptions: {
+      enabled: true,
+      claudeHome,
+      codexHome: join(claudeHome, "codex-empty"),
+      agyHomes: [],
+      execOverrides: { claude: process.execPath },
+    },
+  });
+  const discovery = (app as unknown as { confluxDiscovery: { scanOnce(): Promise<void> } }).confluxDiscovery;
+  await discovery.scanOnce();
+
+  try {
+    // 1. Observed thread shows up decorated with lock + transcript availability.
+    const listRes = await fetch(`${baseUrl}/threads?kind=external`);
+    const { threads } = (await listRes.json()) as {
+      threads: Array<{
+        id: string;
+        external_session_id: string | null;
+        lock?: { locked: boolean };
+        transcript_available?: boolean;
+      }>;
+    };
+    const observed = threads.find((t) => t.external_session_id === sessionId);
+    assert.ok(observed, "discovered session must appear in the thread list");
+    assert.equal(observed.lock?.locked, true, "open user turn + live pid locks the workbench");
+    assert.equal(observed.transcript_available, true);
+
+    // 2. Transcript endpoint serves parsed history + incremental cursor reads.
+    const tr1 = (await (await fetch(`${baseUrl}/threads/${observed.id}/transcript`)).json()) as {
+      available: boolean;
+      items: Array<{ role: string; text: string; raw_offset: number }>;
+      next_cursor: number;
+    };
+    assert.equal(tr1.available, true);
+    assert.ok(tr1.items.some((it) => it.role === "user" && it.text.includes("登录 bug")));
+    const grow = `${JSON.stringify({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "增量补充" }] },
+      timestamp: new Date().toISOString(),
+    })}\n`;
+    writeFileSync(transcriptPath, userLine + grow, { flag: "a" });
+    touch(transcriptPath, Date.now() + 1000);
+    const tr2 = (await (
+      await fetch(`${baseUrl}/threads/${observed.id}/transcript?cursor=${tr1.next_cursor}`)
+    ).json()) as { items: Array<{ text: string }> };
+    assert.ok(tr2.items.some((it) => it.text.includes("增量补充")), "incremental read returns only new lines");
+    // Restore a locked tail for the takeover checks below.
+    writeFileSync(transcriptPath, userLine, { flag: "a" });
+    touch(transcriptPath, Date.now() + 2000);
+    await discovery.scanOnce();
+
+    // 3. resume_wait takeover on a locked session must refuse with 409.
+    const conflict = await fetch(`${baseUrl}/threads/${observed.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "继续修", mode: "resume_wait" }),
+    });
+    assert.equal(conflict.status, 409);
+    const conflictBody = (await conflict.json()) as { code: string; lock?: { locked: boolean } };
+    assert.equal(conflictBody.code, "SESSION_LOCKED");
+    assert.equal(conflictBody.lock?.locked, true);
+
+    // 4. worktree_fork works even while the original session is locked.
+    const fork = await fetch(`${baseUrl}/threads/${observed.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "在分支上继续", mode: "worktree_fork" }),
+    });
+    assert.equal(fork.status, 200);
+    const forkBody = (await fork.json()) as {
+      mode: string;
+      thread: { id: string; kind: string; worktree_path: string | null; runtime: string };
+    };
+    assert.equal(forkBody.mode, "worktree_fork");
+    assert.equal(forkBody.thread.kind, "managed");
+    assert.equal(forkBody.thread.runtime, "claude");
+    assert.ok(forkBody.thread.worktree_path, "fork must create an isolated worktree");
+
+    // 5. Non-git workdir rejects worktree_fork with a clear 400.
+    const bareDir = mkdtempSync(join(tmpdir(), "cfx-takeover-bare-"));
+    writeFileSync(
+      join(claudeHome, "sessions", "sess-bare.json"),
+      JSON.stringify({ pid: process.pid, sessionId: "sess-bare", cwd: bareDir }),
+      "utf8",
+    );
+    const bareTranscript = join(claudeHome, "projects", "C--repo", "sess-bare.jsonl");
+    writeFileSync(bareTranscript, closedLine + userLine, "utf8");
+    touch(bareTranscript, Date.now() + 1000);
+    await discovery.scanOnce();
+    const bareList = (await (await fetch(`${baseUrl}/threads?kind=external`)).json()) as {
+      threads: Array<{ id: string; external_session_id: string | null }>;
+    };
+    const bare = bareList.threads.find((t) => t.external_session_id === "sess-bare");
+    assert.ok(bare);
+    const bareRes = await fetch(`${baseUrl}/threads/${bare.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "x", mode: "worktree_fork" }),
+    });
+    assert.equal(bareRes.status, 400);
+    rmSync(bareDir, { recursive: true, force: true });
+
+    // 6. After the turn closes, resume_wait executes and drives the lock
+    //    through engaged -> released, both broadcast as lock_changed events.
+    writeFileSync(transcriptPath, closedLine, { flag: "a" });
+    touch(transcriptPath, Date.now() + 3000);
+    await discovery.scanOnce();
+    lockEvents.length = 0;
+    const resume = await fetch(`${baseUrl}/threads/${observed.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "继续修", mode: "resume_wait" }),
+    });
+    assert.equal(resume.status, 200);
+    const resumeBody = (await resume.json()) as { mode: string; pid: number | null };
+    assert.equal(resumeBody.mode, "resume_wait");
+    assert.ok(resumeBody.pid, "resume spawns the native CLI process");
+
+    const deadline = Date.now() + 10_000;
+    while (lockEvents.filter((e) => e.thread_id === observed.id).length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const seq = lockEvents.filter((e) => e.thread_id === observed.id);
+    assert.equal(seq.length >= 2, true, "takeover must broadcast lock engage + release");
+    assert.equal((seq[0].payload as { lock?: { locked?: boolean } }).lock?.locked, true);
+    assert.equal((seq[seq.length - 1].payload as { lock?: { locked?: boolean } }).lock?.locked, false);
+
+    // 7. Takeover settings round-trip through app_settings.
+    const putSetting = await fetch(`${baseUrl}/settings/takeover`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ takeover_mode: "worktree_fork" }),
+    });
+    assert.equal(putSetting.status, 200);
+    const gotSetting = (await (await fetch(`${baseUrl}/settings/takeover`)).json()) as {
+      takeover_mode: string;
+    };
+    assert.equal(gotSetting.takeover_mode, "worktree_fork");
+  } finally {
+    unsubscribe();
+    await app.close();
+    for (const dir of [dataDir, repoDir, claudeHome]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows may briefly hold WAL/worktree handles; temp dirs are disposable.
+      }
+    }
+  }
+});

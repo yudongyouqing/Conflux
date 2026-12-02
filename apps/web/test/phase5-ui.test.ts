@@ -1,0 +1,466 @@
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type {
+  AgentThread,
+  CliProbeEntry,
+  Project,
+  ThreadTranscriptResponse,
+} from "@conflux/shared";
+
+// Bootstrap JSDOM before importing @testing-library/react
+const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+  url: "http://localhost:3120/",
+});
+const g = globalThis as Record<string, unknown>;
+g.window = dom.window;
+g.document = dom.window.document;
+Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
+g.HTMLElement = dom.window.HTMLElement;
+g.Element = dom.window.Element;
+g.Node = dom.window.Node;
+g.Event = dom.window.Event;
+g.CustomEvent = dom.window.CustomEvent;
+g.MouseEvent = dom.window.MouseEvent;
+g.KeyboardEvent = dom.window.KeyboardEvent;
+g.localStorage = dom.window.localStorage;
+g.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+g.IS_REACT_ACT_ENVIRONMENT = true;
+if (!dom.window.HTMLElement.prototype.scrollIntoView) {
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+}
+
+const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
+const { SettingsView } = await import("../src/components/SettingsView.tsx");
+const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
+const { WorkspaceToolPane, buildRemoteSshCommand } = await import(
+  "../src/components/WorkspaceToolPane.tsx"
+);
+
+const originalFetch = globalThis.fetch;
+
+function withQueryClient(node: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 0 } },
+  });
+  return React.createElement(QueryClientProvider, { client: qc }, node);
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+const PROBES: CliProbeEntry[] = [];
+
+function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
+  return {
+    id: "remote::node-b::thr-remote-1",
+    project_id: null,
+    name: "远程会话",
+    kind: "external",
+    origin: "remote",
+    runtime: "claude",
+    state: "idle",
+    approval_mode: "ask",
+    incoming_call_mode: "auto",
+    host: "mac-node",
+    workdir: "/Users/yuqi/dev/app",
+    worktree_path: null,
+    worktree_branch: null,
+    base_branch: null,
+    pr_url: null,
+    preview_url: null,
+    external_session_id: "sess-remote-9",
+    transcript_available: false,
+    model: null,
+    instructions: null,
+    extra_env: null,
+    provider_thread_id: null,
+    active_turn_id: null,
+    pid: null,
+    parent_thread_id: null,
+    last_synced_context_id: 0,
+    last_seen_at: "2026-12-01T00:00:00Z",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    live: true,
+    pending_approvals: 0,
+    remote_node_id: "node-b",
+    remote_thread_id: "thr-remote-1",
+    ...overrides,
+  } as AgentThread;
+}
+
+beforeEach(() => {
+  dom.window.localStorage.clear();
+  dom.window.document.documentElement.dataset.theme = "dark";
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+});
+
+describe("Phase 5: remote tool pane degradation", () => {
+  it("buildRemoteSshCommand resumes the exact session on the owning machine", () => {
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ runtime: "claude" })),
+      `ssh mac-node "cd '/Users/yuqi/dev/app' && claude --resume 'sess-remote-9'"`,
+    );
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ runtime: "codex" })),
+      `ssh mac-node "cd '/Users/yuqi/dev/app' && codex exec resume 'sess-remote-9'"`,
+    );
+  });
+
+  it("buildRemoteSshCommand keeps tricky paths literal and strips control characters", () => {
+    // Spaces survive because the path is single-quoted.
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ workdir: "C:\\Project folder\\项目 x" })),
+      `ssh mac-node "cd 'C:\\Project folder\\项目 x' && claude --resume 'sess-remote-9'"`,
+    );
+    // Quotes and dollars stay literal via the POSIX quote dance.
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ workdir: "/tmp/a'b$c" })),
+      `ssh mac-node "cd '/tmp/a'\\''b$c' && claude --resume 'sess-remote-9'"`,
+    );
+    // Control characters (newlines) are stripped from every interpolated slot.
+    assert.equal(
+      buildRemoteSshCommand(
+        makeThread({ host: "mac-node\n", workdir: "/Users/x\r", external_session_id: "sess\n-9" }),
+      ),
+      `ssh mac-node "cd '/Users/x' && claude --resume 'sess-9'"`,
+    );
+  });
+
+
+  it("shows the cross-machine card instead of firing local 404 queries", async () => {
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      fetchedUrls.push(String(input));
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const thread = makeThread();
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "git",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => {
+      assert.ok(view.getByTestId("remote-federated-tool-pane"));
+    });
+    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /mac-node/);
+    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /Git \/ 文件 \/ 终端 \/ 预览/);
+    const copyBtn = view.getByTestId("remote-ssh-copy-btn");
+    assert.match(copyBtn.textContent ?? "", /复制 SSH 命令/);
+    assert.equal(
+      fetchedUrls.filter((u) => u.includes("remote::")).length,
+      0,
+      "remote ids must never reach the local backend",
+    );
+  });
+});
+
+describe("Phase 5: transcript pair cards, filter, truncation & smart scroll", () => {
+  const TRANSCRIPT: ThreadTranscriptResponse = {
+    thread_id: "thr-local-1",
+    runtime: "claude",
+    available: true,
+    items: [
+      { id: "o10", role: "user", kind: "text", text: "跑一下构建", timestamp: "2026-12-01T10:00:00Z", raw_offset: 10 },
+      {
+        id: "o40",
+        role: "assistant",
+        kind: "tool_use",
+        text: "",
+        tool_name: "Bash",
+        tool_input: "npm test",
+        timestamp: "2026-12-01T10:00:10Z",
+        raw_offset: 40,
+      },
+      {
+        id: "o80",
+        role: "tool",
+        kind: "tool_result",
+        text: "exit 1 失败",
+        is_error: true,
+        timestamp: "2026-12-01T10:00:20Z",
+        raw_offset: 80,
+      },
+      { id: "o120", role: "assistant", kind: "text", text: "构建失败了，我来修", timestamp: "2026-12-01T10:01:00Z", raw_offset: 120 },
+    ],
+    next_cursor: 200,
+    has_more_before: true,
+  };
+
+  const localThread = makeThread({
+    id: "thr-local-1",
+    kind: "external",
+    origin: "observed",
+    host: "local-pc",
+    remote_node_id: undefined,
+    remote_thread_id: undefined,
+    transcript_available: true,
+    transcript_path: "/home/.claude/x.jsonl",
+    lock: {
+      locked: false,
+      reason: null,
+      source: "local_scanner",
+      host: "local-pc",
+      updated_at: "2026-12-01T10:00:00Z",
+    },
+  });
+
+  function renderWorkbench() {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/threads/thr-local-1/transcript")) return jsonRes(TRANSCRIPT);
+      if (url.includes("/settings/takeover") && !url.includes("x")) return jsonRes({ takeover_mode: "resume_wait" });
+      if (url.includes("/threads/thr-local-1")) {
+        return jsonRes({
+          thread: localThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+    return render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "thr-local-1",
+          cliProbes: PROBES,
+          allThreads: [localThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+  }
+
+  it("pairs tool_use + tool_result into one card with error highlight, filters and truncates", async () => {
+    const view = renderWorkbench();
+    await waitFor(() => {
+      assert.ok(view.getByTestId("thread-transcript-view"));
+    });
+
+    // Truncation banner for has_more_before.
+    assert.ok(view.getByTestId("transcript-truncated-banner"), "tail-window truncation must be surfaced");
+
+    // One paired card (not two separate tool rows) with the error badge.
+    const pairCards = view.getAllByTestId("transcript-tool-pair-card");
+    assert.equal(pairCards.length, 1);
+    assert.match(pairCards[0].textContent ?? "", /Bash/);
+    assert.match(pairCards[0].textContent ?? "", /出错/, "errored tool results highlight");
+
+    // Expand-all reveals the input/output bodies.
+    fireEvent.click(view.getByTestId("transcript-toggle-tools-btn"));
+    await waitFor(() => {
+      assert.match(view.container.textContent ?? "", /npm test/);
+      assert.match(view.container.textContent ?? "", /exit 1 失败/);
+    });
+
+    // Searching by tool INPUT keeps the pair card and its status badge whole.
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "npm test" } });
+    await waitFor(() => {
+      const cards = view.getAllByTestId("transcript-tool-pair-card");
+      assert.equal(cards.length, 1, "tool_input matches keep the paired card");
+      assert.match(cards[0].textContent ?? "", /出错/, "status badge survives the filter");
+    });
+    assert.equal(view.queryByTestId("transcript-filter-empty"), null);
+
+    // Keyword filter narrows the stream.
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "不存在的词" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("transcript-filter-empty"));
+    });
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "构建" } });
+    await waitFor(() => {
+      assert.match(view.container.textContent ?? "", /跑一下构建/);
+    });
+  });
+
+  it("pops the jump-to-latest affordance when the reader scrolls away from the tail", async () => {
+    const view = renderWorkbench();
+    await waitFor(() => {
+      assert.ok(view.getByTestId("thread-transcript-view"));
+    });
+    assert.equal(view.queryByTestId("timeline-jump-latest-btn"), null);
+
+    const scroller = view.getByTestId("workbench-timeline");
+    // Simulate reading history: far from the bottom.
+    Object.defineProperty(scroller, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    await waitFor(() => {
+      assert.ok(view.getByTestId("timeline-jump-latest-btn"), "scrolling up shows the jump button");
+    });
+
+    // Jumping returns to the tail and dismisses the button.
+    fireEvent.click(view.getByTestId("timeline-jump-latest-btn"));
+    scroller.scrollTop = 1400;
+    fireEvent.scroll(scroller);
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("timeline-jump-latest-btn"), null);
+    });
+  });
+});
+
+describe("Phase 5: sidebar locked filter, node pills & disconnected host label", () => {
+  const projects: Project[] = [];
+  const localIdle = makeThread({
+    id: "thr-side-local",
+    name: "本地空闲",
+    host: "local-pc",
+    kind: "external",
+    origin: "observed",
+    remote_node_id: undefined,
+    remote_thread_id: undefined,
+    state: "idle",
+    lock: { locked: false, reason: null, source: "local_scanner", host: "local-pc", updated_at: "2026-12-01T00:00:00Z" },
+  });
+  const remoteRunning = makeThread({
+    id: "remote::node-b::thr-r1",
+    name: "远程运行中",
+    state: "running",
+    lock: { locked: true, reason: "remote_running", source: "remote_federation", host: "mac-node", updated_at: "2026-12-01T00:00:00Z" },
+  });
+
+  function renderSidebar() {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({
+          nodes: [
+            {
+              node_id: "node-b",
+              base_url: "http://100.101.102.104:9527",
+              hostname: "mac-node",
+              connected: false,
+              thread_count: 1,
+            },
+          ],
+          settings: { manual_peers: [], has_secret: false, auto_discovery: true },
+        });
+      }
+      if (url.includes("/threads/archive")) return jsonRes({ sessions: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+    return render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [localIdle, remoteRunning],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "local-pc",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+  }
+
+  it("offers a locked filter, node pills and marks the disconnected host", async () => {
+    const view = renderSidebar();
+    await waitFor(() => {
+      assert.ok(view.getByTestId("node-filter-pills"));
+    });
+
+    // Locked filter keeps only the running session.
+    fireEvent.click(view.getByTestId("sidebar-filter-locked"));
+    assert.equal(
+      view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
+      1,
+      "locked filter keeps only running/locked sessions",
+    );
+    assert.ok(view.getByTestId("sidebar-thread-remote::node-b::thr-r1"));
+
+    // Back to all: node pills scope to the local machine only.
+    fireEvent.click(view.getByTestId("sidebar-filter-all"));
+    fireEvent.click(view.getByTestId("node-filter-local"));
+    assert.equal(
+      view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
+      1,
+      "local pill hides remote threads",
+    );
+    assert.ok(view.getByTestId("sidebar-thread-thr-side-local"));
+
+    // Disconnected remote host is flagged on its group header.
+    fireEvent.click(view.getByTestId("node-filter-all"));
+    await waitFor(() => {
+      assert.match(
+        view.getByTestId("sidebar-host-mac-node").textContent ?? "",
+        /已断线 · 只读锁定/,
+      );
+    });
+  });
+});
+
+describe("Phase 5: settings node connectivity probe", () => {
+  it("shows RTT, version and secret verdict from POST /federation/nodes/test", async () => {
+    let testedUrl = "";
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/federation/nodes/test")) {
+        testedUrl = url;
+        assert.equal((JSON.parse(String(init?.body)) as { base_url: string }).base_url, "http://100.101.102.104:9527");
+        return jsonRes({
+          ok: true,
+          secret_valid: true,
+          rtt_ms: 37,
+          status: 200,
+          node_id: "node-b",
+          hostname: "mac-node",
+          version: "0.4.0",
+          active_threads: 3,
+        });
+      }
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({
+          nodes: [
+            {
+              node_id: "node-b",
+              base_url: "http://100.101.102.104:9527",
+              hostname: "mac-node",
+              connected: true,
+              thread_count: 3,
+            },
+          ],
+          settings: { manual_peers: [], has_secret: true, auto_discovery: true },
+        });
+      }
+      if (url.includes("/system/network")) return jsonRes({ addresses: [] });
+      if (url.includes("/mica/status")) return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
+      return jsonRes({ settings: {} });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} })),
+    );
+    await waitFor(() => {
+      fireEvent.click(view.getByTestId("federation-test-btn"));
+    });
+    await waitFor(() => {
+      const result = view.getByTestId("federation-test-result");
+      assert.match(result.textContent ?? "", /37ms/);
+      assert.match(result.textContent ?? "", /0\.4\.0/);
+    });
+    assert.ok(testedUrl.includes("/federation/nodes/test"));
+  });
+});

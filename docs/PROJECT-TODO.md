@@ -1,13 +1,14 @@
 # 项目状态与待办
 
-截至 2026-11-01。此文档是当前待办入口；`superpowers/plans/` 是历史实施记录，其中的复选框不自动反映当前状态。标记完成指功能或交付物存在，不代表所有旧计划中的手工验收步骤均已核验。
+截至 2026-12-01。此文档是当前待办入口；`superpowers/plans/` 是历史实施记录，其中的复选框不自动反映当前状态。标记完成指功能或交付物存在，不代表所有旧计划中的手工验收步骤均已核验。
 
-## 交付分层（2026-11-01 用 gh 与远端提交核对）
+## 交付分层（2026-12-01 用 gh 与远端提交核对）
 
-- **已发布安装包**：v0.2.0（tag `b4fd521`，2026-10-28 发布，三平台、未签名）。不含其后任何改动，仍带旧 `muiltchat` CLI 和 `MUILTCHAT_*` 变量。
-- **已合入 main、尚未发布**：main `85fcc28e` 领先 v0.2.0 tag 40 个提交，含旧 CLI/环境变量移除（破坏性，见 CHANGELOG Unreleased）、发布工作流修复、图谱长路径性能与 CI 强化（经 PR #240、#247、#256）。
+- **已发布安装包**：v0.2.0（tag `b4fd521`，2026-10-28 发布，三平台、未签名，Electron 壳时代产物）。不含其后任何改动，仍带旧 `muiltchat` CLI 和 `MUILTCHAT_*` 变量。
+- **已合入 main、尚未发布**：main 在 v0.3.0 tag 之后继续吸收 dev 批次（#363 起含聊天优先工作界面、桌面依赖修复候选 v0.3.1、Tauri v2 桌面迁移与三平台发布流水线 #365/#367/#368）。安装包流水线已切换为 Tauri v2（Windows NSIS/MSI、macOS DMG、Linux AppImage/deb/rpm，未签名；Electron 壳与 `electron-updater` 自动更新链路已退役）。
 - **聊天优先工作界面（P1–P4，2026-11）**：默认聊天首页、房间/单聊/草稿、房间图谱与活动记录、统一助手页与打包验收（PR #304/#308/#310 与 P4 收尾）；使用说明与验收矩阵见 [CHAT-FIRST-WORKSPACE.md](CHAT-FIRST-WORKSPACE.md)。模型助手加入聊天室为后续独立设计（P5）。
-- **当前 dev**：包含服务器/SQLite 性能基线（#259）、MCP 会话目录与 Conflux 技能（#261）、消息重试/受管实例/语义主题（#265）、聊天优先工作界面（P1–P4）以及代码清理与安全加固。待发布合并至 main 后打新版本。
+- **当前 dev（v0.4.0 待发布内容）**：在上述基础上新增——多运行时本地实时发现（Claude/Codex/AGY 本机会话探测、增量 transcript 只读同步、统一运行锁与 resume_wait / worktree_fork 接管，#369）；真实 Tailscale 检测、多级 MagicDNS CORS 修复与同 Tailnet Peer-to-Peer 联邦聚合（跨机锁同步、远程 transcript / takeover / mesh 透传，#370）。待发布时合并 dev → main 并打 v0.4.0 tag。
+- **进行中**：Mica 外部终端桥 L2 强化（pane 匹配、锁徽标、分屏与远程防护，PR #371 开放中）。
 
 ## 已交付
 
@@ -21,8 +22,9 @@
 
 ## 待办
 
-- [ ] 在 Windows、macOS Apple Silicon、Linux 实机验证 v0.2.0 安装、启动和退出清理；记录环境及结果，见 [发布验收](https://github.com/yudongyouqing/Conflux/issues/267)。
-- [ ] 可选后续：配置 Windows 签名和 macOS 签名及公证。用户已选择继续使用未签名版本；此项不阻塞当前发布，自动更新仍需实机验收。
+- [ ] v0.4.0 发版：合并 dev → main（发起前经用户确认）、更新 CHANGELOG、打 `v0.4.0` tag 触发 Tauri 三平台安装包流水线。
+- [ ] 在 Windows、macOS Apple Silicon、Linux 实机验证 Tauri v2 安装包的安装、启动和退出清理；记录环境及结果（接续 [发布验收](https://github.com/yudongyouqing/Conflux/issues/267) 的范围，v0.2.0/Electron 时代的验收项不再重复）。
+- [ ] 可选后续：为 Tauri 安装包配置 Windows/macOS 签名及公证。用户已选择继续使用未签名版本；此项不阻塞当前发布（Electron 时代的 `electron-updater` 自动更新已随旧壳退役，新版本目前通过下载安装包升级）。
 - [x] 发布工作流修复及本批改动已通过 PR #240 合入 main。
 - [ ] 在下次发布时验证完整自动化链路及安装/自动更新实机验收。发布准备 [#222](https://github.com/yudongyouqing/Conflux/issues/222) 已随 v0.2.0 完成并于 2026-10-30 关闭；剩余验收由 [#267](https://github.com/yudongyouqing/Conflux/issues/267) 跟踪，不再指向旧 issue。
 - [x] 下一版本移除旧 `muiltchat` CLI 和 `MUILTCHAT_*` 变量，更新内部调用及迁移通知；现有数据目录保留。

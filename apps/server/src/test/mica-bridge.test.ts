@@ -4,10 +4,11 @@ import { execFile, spawn } from "node:child_process";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { createServer } from "node:net";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
-import type { MicaPaneInfo, MicaReadResult, ThreadState } from "@conflux/shared";
+import type { LiveEventType, MicaPaneInfo, MicaReadResult, ThreadState } from "@conflux/shared";
 import { ensureMcpThread } from "../mcp/server.js";
 import { startHttpServer } from "../http/server.js";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
@@ -20,6 +21,17 @@ import {
   type MicaRunResult,
   type MicaRunner,
 } from "../core/mica/client.js";
+import { MicaBridgeService } from "../core/mica/watcher.js";
+
+// The shim doubles as the module owning the cross-process lock + atomic
+// replace discipline; the test mutates state through the same helpers so it
+// can never tear or clobber a concurrently running shim process.
+const nodeRequire = createRequire(import.meta.url);
+const { withStateLock, saveStateAtomic, loadStateRetrying } = nodeRequire("./mica-shim.cjs") as {
+  withStateLock<T>(statePath: string, run: () => T): T;
+  saveStateAtomic(statePath: string, state: ShimState): void;
+  loadStateRetrying(statePath: string): ShimState | null;
+};
 
 const SHIM = fileURLToPath(new URL("./mica-shim.cjs", import.meta.url));
 
@@ -160,14 +172,21 @@ async function startServer(
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function readShimState(statePath: string): ShimState {
-  return JSON.parse(readFileSync(statePath, "utf8")) as ShimState;
+  const state = loadStateRetrying(statePath);
+  assert.ok(state, `shim state file missing or unreadable: ${statePath}`);
+  return state;
 }
 
 function readShimLog<T>(statePath: string, name: ShimLogName): T[] {
-  return readFileSync(`${statePath}.${name}.ndjson`, "utf8")
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as T);
+  try {
+    return readFileSync(`${statePath}.${name}.ndjson`, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as T);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
 }
 
 function appendShimEvent(statePath: string, ev: Record<string, unknown>): void {
@@ -183,21 +202,27 @@ function readWatcherBeat(statePath: string): { pid: number; at: number } | null 
 }
 
 function mutateShimState(statePath: string, mutate: (s: ShimState) => void): void {
-  const s = readShimState(statePath);
-  mutate(s);
-  writeFileSync(statePath, JSON.stringify(s, null, 2));
+  // Same lock + atomic replace the shim uses: a plain write here races every
+  // concurrent shim process and used to clobber panes/watchers mid-test.
+  withStateLock(statePath, () => {
+    const s = loadStateRetrying(statePath);
+    assert.ok(s, `shim state file missing or unreadable: ${statePath}`);
+    mutate(s);
+    saveStateAtomic(statePath, s);
+  });
 }
 
 async function pollUntil(
   cond: () => boolean,
-  opts: { timeoutMs?: number; label?: string } = {},
+  opts: { timeoutMs?: number; label?: string; detail?: () => string } = {},
 ): Promise<void> {
   const timeoutMs = opts.timeoutMs ?? 8_000;
   const started = Date.now();
   for (;;) {
     if (cond()) return;
     if (Date.now() - started > timeoutMs) {
-      throw new Error(`pollUntil timeout: ${opts.label ?? "condition"}`);
+      const detail = opts.detail ? `; ${opts.detail()}` : "";
+      throw new Error(`pollUntil timeout: ${opts.label ?? "condition"}${detail}`);
     }
     await sleep(60);
   }
@@ -475,7 +500,7 @@ test("mica open binds thread with cwd+env, reuse focuses, attach/unbind/send/rea
     await pollUntil(
       () =>
         lastBadgeFor(paneD)?.state === "attention" && lastBadgeFor(paneD)?.text === "等待审批",
-      { label: "attention badge on waiting_approval" },
+      { label: "attention badge on waiting_approval", detail: () => JSON.stringify(lastBadgeFor(paneD)) },
     );
 
     badgeSyncTick("running");
@@ -483,12 +508,13 @@ test("mica open binds thread with cwd+env, reuse focuses, attach/unbind/send/rea
       () =>
         lastBadgeFor(paneD)?.state === "running" &&
         lastBadgeFor(paneD)?.text === thread.name.slice(0, 32),
-      { label: "running badge" },
+      { label: "running badge", detail: () => JSON.stringify(lastBadgeFor(paneD)) },
     );
 
     badgeSyncTick("stopped");
     await pollUntil(() => lastBadgeFor(paneD)?.state === "none", {
       label: "cleared badge on stopped",
+      detail: () => JSON.stringify(lastBadgeFor(paneD)),
     });
   } finally {
     sseAbort.abort();
@@ -757,6 +783,458 @@ test("Hook heartbeat and Streamable HTTP bind local Mica panes with one watch", 
     await app.close();
     stopWalCheckpoint(db);
     db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("mica open mode=split anchors beside the binding with direction, env and cwd", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-data-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-repo-"));
+  const statePath = join(dataDir, "state.json");
+  // Split anchors to a live instance; seed one running pane like a real
+  // "Mica already open" machine.
+  saveStateAtomic(statePath, { panes: [{ pane_id: 1, cwd: dataDir }], watchers: [] });
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "split 测试线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  try {
+    // Unbound: split anchors to the focused pane (no --target) and binds.
+    let res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, {
+      mode: "split",
+      direction: "down",
+    });
+    assert.equal(res.status, 200);
+    const paneA = ((await res.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const first = readShimLog<ShimOpenRecord & { direction?: string; target?: number | null }>(
+      statePath,
+      "opens",
+    ).at(-1)!;
+    assert.equal(first.mode, "split");
+    assert.equal(first.direction, "down");
+    assert.equal(first.target, null);
+    assert.equal(first.cwd, repoDir);
+    assert.equal(first.env.CONFLUX_SESSION_ID, thread.id);
+    assert.equal(getThread(db, thread.id)?.mica_pane_id, paneA);
+
+    // Bound: split re-anchors beside the current binding and rebinds to the
+    // freshly created pane.
+    res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "split" });
+    assert.equal(res.status, 200);
+    const opened = (await res.json()) as { pane: MicaPaneInfo; reused: boolean };
+    const paneB = opened.pane.pane_id;
+    assert.notEqual(paneB, paneA);
+    assert.equal(opened.reused, false);
+    const second = readShimLog<ShimOpenRecord & { direction?: string; target?: number | null }>(
+      statePath,
+      "opens",
+    ).at(-1)!;
+    assert.equal(second.direction, "right", "omitted direction defaults to right");
+    assert.equal(second.target, paneA);
+    assert.equal(getThread(db, thread.id)?.mica_pane_id, paneB);
+
+    // The pane_created stream event flows for split panes too.
+    await pollUntil(
+      () =>
+        readShimLog<{ type: string; pane_id: number }>(statePath, "events").some(
+          (ev) => ev.type === "pane_created" && ev.pane_id === paneB,
+        ),
+      { label: "split pane_created logged" },
+    );
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("mica open mode=split degrades to a plain tab when no instance runs yet", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-cold-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-cold-repo-"));
+  const statePath = join(dataDir, "state.json");
+  // No state file: no running Mica instance.
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "split 冷启动线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  try {
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, {
+      mode: "split",
+      direction: "down",
+    });
+    assert.equal(res.status, 200);
+    const pane = (await res.json()) as { pane: MicaPaneInfo; reused: boolean };
+    assert.ok(pane.pane.pane_id > 0);
+    assert.equal(pane.reused, false);
+    assert.equal(getThread(db, thread.id)?.mica_pane_id, pane.pane.pane_id);
+    const opens = readShimLog<ShimOpenRecord>(statePath, "opens");
+    assert.equal(opens.at(-1)?.mode, "new-tab", "cold split falls back to a tab open");
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("session.lock_changed run-lock state mirrors onto the bound pane badge", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-lock-data-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-lock-repo-"));
+  const statePath = join(dataDir, "state.json");
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "lock 徽标线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  const lockTick = (locked: boolean) => {
+    // Published by the local discovery coordinator when the unified run-lock
+    // engages/releases; matched as a plain string by the bridge.
+    publishLiveEvent({
+      type: "session.lock_changed" as LiveEventType,
+      thread_id: thread.id,
+      payload: { lock: { locked, reason: locked ? "test" : "" } },
+    });
+  };
+  try {
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "tab" });
+    assert.equal(res.status, 200);
+    const paneId = ((await res.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const lastBadge = () =>
+      readShimLog<ShimBadgeRecord>(statePath, "badges")
+        .filter((b) => b.pane_id === paneId)
+        .at(-1);
+
+    // Locked while the thread state stays idle: the lock is the truth.
+    lockTick(true);
+    await pollUntil(
+      () => lastBadge()?.state === "running" && lastBadge()?.text === thread.name.slice(0, 32),
+      { label: "running badge on lock engaged", detail: () => JSON.stringify(lastBadge()) },
+    );
+
+    // Released: falls back to idle even though the thread state never moved.
+    lockTick(false);
+    await pollUntil(() => lastBadge()?.state === "idle", {
+      label: "idle badge on lock released",
+      detail: () => JSON.stringify(lastBadge()),
+    });
+
+    // Pending approval outranks the lock.
+    updateThread(db, thread.id, { state: "waiting_approval" });
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "test" },
+    });
+    await pollUntil(
+      () => lastBadge()?.state === "attention" && lastBadge()?.text === "等待审批",
+      { label: "attention badge outranks lock", detail: () => JSON.stringify(lastBadge()) },
+    );
+
+    // Stopping a thread after a lock release must clear the badge to "none"
+    // rather than staying pinned to "idle" by the previous lock hint.
+    updateThread(db, thread.id, { state: "stopped" });
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "test" },
+    });
+    await pollUntil(() => lastBadge()?.state === "none", {
+      label: "stopped thread clears badge even after lock release",
+      detail: () => JSON.stringify(lastBadge()),
+    });
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("mica open mode=split recovers when the bound pane disappeared", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-stale-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-split-stale-repo-"));
+  const statePath = join(dataDir, "state.json");
+  saveStateAtomic(statePath, { panes: [{ pane_id: 1, cwd: dataDir }], watchers: [] });
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "split 过期绑定自愈",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  // Point the thread at a pane that no longer exists in Mica.
+  updateThread(db, thread.id, { mica_pane_id: 999 });
+  try {
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, {
+      mode: "split",
+      direction: "right",
+    });
+    assert.equal(res.status, 200);
+    const opened = (await res.json()) as { pane: MicaPaneInfo; reused: boolean };
+    assert.ok(opened.pane.pane_id > 0 && opened.pane.pane_id !== 999);
+    assert.equal(opened.reused, false);
+    assert.equal(getThread(db, thread.id)?.mica_pane_id, opened.pane.pane_id);
+    const lastOpen = readShimLog<ShimOpenRecord & { target?: number | null }>(
+      statePath,
+      "opens",
+    ).at(-1)!;
+    assert.equal(lastOpen.mode, "split");
+    assert.equal(lastOpen.target, null, "retries split against focused pane after stale target");
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("remote federated thread IDs return 400 on every local Mica route", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-remote-"));
+  const statePath = join(dataDir, "state.json");
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const remoteId = encodeURIComponent("remote::node-mac::thread-42");
+  try {
+    const postChecks: Array<[string, Record<string, unknown>]> = [
+      [`/threads/${remoteId}/mica/open`, { mode: "tab" }],
+      [`/threads/${remoteId}/mica/attach`, { pane_id: 1 }],
+      [`/threads/${remoteId}/mica/focus`, {}],
+      [`/threads/${remoteId}/mica/send`, { text: "ls" }],
+      [`/threads/${remoteId}/mica/badge`, { state: "idle" }],
+    ];
+    for (const [path, body] of postChecks) {
+      const res = await jsonPost(baseUrl, path, body);
+      assert.equal(res.status, 400, `${path} should reject remote thread with 400`);
+    }
+    const readRes = await fetch(`${baseUrl}/threads/${remoteId}/mica/read`);
+    assert.equal(readRes.status, 400);
+    const delRes = await fetch(`${baseUrl}/threads/${remoteId}/mica`, { method: "DELETE" });
+    assert.equal(delRes.status, 400);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("binding syncs the thread name onto the Mica tab; unbind and thread delete can close the pane", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-close-data-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-close-repo-"));
+  const statePath = join(dataDir, "state.json");
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "关闭联动线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  try {
+    // ---- bind: the thread name lands on the Mica tab (not just badge.text)
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "tab" });
+    assert.equal(res.status, 200);
+    const pane = ((await res.json()) as { pane: MicaPaneInfo }).pane;
+    await pollUntil(
+      () =>
+        readShimLog<{ pane_id: number; clear: boolean; title: string }>(statePath, "titles").some(
+          (t) => t.pane_id === pane.pane_id && !t.clear && t.title === thread.name,
+        ),
+      { label: "bind-time title sync" },
+    );
+
+    // ---- unbind with close_pane: the terminal pane closes too
+    const closed = await fetch(`${baseUrl}/threads/${thread.id}/mica?close_pane=1`, {
+      method: "DELETE",
+    });
+    assert.equal(closed.status, 200);
+    const body = (await closed.json()) as { thread: { mica_pane_id: number | null }; pane_closed?: boolean };
+    assert.equal(body.thread.mica_pane_id, null);
+    assert.equal(body.pane_closed, true);
+    assert.equal(readShimState(statePath).panes.find((p) => p.pane_id === pane.pane_id), undefined);
+    assert.ok(
+      readShimLog<{ pane_id: number | null; closed: number[] }>(statePath, "closes").some(
+        (c) => c.closed.includes(pane.pane_id),
+      ),
+    );
+
+    // ---- rebind, then thread deletion with close_mica closes the pane
+    const reopen = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "tab" });
+    assert.equal(reopen.status, 200);
+    const pane2 = ((await reopen.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const removed = await fetch(`${baseUrl}/threads/${thread.id}?close_mica=1`, {
+      method: "DELETE",
+    });
+    assert.equal(removed.status, 200);
+    assert.equal(((await removed.json()) as { pane_closed?: boolean }).pane_closed, true);
+    assert.equal(getThread(db, thread.id), null, "thread deleted");
+    assert.equal(readShimState(statePath).panes.find((p) => p.pane_id === pane2), undefined);
+
+    // ---- plain unbind keeps the pane alive (default unchanged)
+    const keeper = insertThread(db, {
+      project_id: null,
+      name: "保留终端线程",
+      kind: "external",
+      runtime: "claude",
+      workdir: repoDir,
+    });
+    const open3 = await jsonPost(baseUrl, `/threads/${keeper.id}/mica/open`, { mode: "tab" });
+    const pane3 = ((await open3.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const plain = await fetch(`${baseUrl}/threads/${keeper.id}/mica`, { method: "DELETE" });
+    assert.equal(plain.status, 200);
+    assert.equal(
+      readShimState(statePath).panes.find((p) => p.pane_id === pane3) != null,
+      true,
+      "默认解绑不动终端",
+    );
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("MicaBridgeService.stop awaits in-flight list and badge children before resolving", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-stop-drain-"));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "停机排空线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: dataDir,
+  });
+  updateThread(db, thread.id, { mica_pane_id: 7 });
+
+  let listStarted = false;
+  let listFinished = false;
+  let badgeStarted = false;
+  let badgeFinished = false;
+  let badgeCalls = 0;
+  let releaseList!: () => void;
+  let releaseBadge!: () => void;
+  const listGate = new Promise<void>((r) => {
+    releaseList = r;
+  });
+  const badgeGate = new Promise<void>((r) => {
+    releaseBadge = r;
+  });
+
+  const runner: MicaRunner = {
+    async exec(args): Promise<MicaRunResult> {
+      if (args[0] === "list") {
+        listStarted = true;
+        await listGate;
+        listFinished = true;
+        return { exitCode: 0, stdout: "[]\n", stderr: "" };
+      }
+      if (args[0] === "badge") {
+        badgeStarted = true;
+        badgeCalls += 1;
+        await badgeGate;
+        badgeFinished = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    spawn() {
+      throw new Error("watch must not spawn once stop() is in progress");
+    },
+  };
+
+  const bridge = new MicaBridgeService(db, {
+    createRunner: () => runner,
+    badgeDebounceMs: 5,
+  });
+  try {
+    // Trigger both startWatch (list) and syncBadge (badge) in flight.
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "test" },
+    });
+    await pollUntil(() => listStarted && badgeStarted, { label: "list and badge in flight" });
+
+    // Queue a second update while the first badge is still running to ensure
+    // stop() drops pending dirty reruns.
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: thread.id,
+      payload: { action: "dirty-while-stopping" },
+    });
+
+    let stopResolved = false;
+    const stopPromise = bridge.stop().then(() => {
+      stopResolved = true;
+    });
+    await sleep(30);
+    assert.equal(stopResolved, false, "stop() must wait for in-flight list and badge calls");
+
+    releaseList();
+    await sleep(20);
+    assert.equal(stopResolved, false, "stop() must still wait for in-flight badge call");
+
+    releaseBadge();
+    await stopPromise;
+    assert.equal(listFinished, true);
+    assert.equal(badgeFinished, true);
+    assert.equal(badgeCalls, 1, "dirty badge rerun must not fire after stop()");
+  } finally {
+    await bridge.stop();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

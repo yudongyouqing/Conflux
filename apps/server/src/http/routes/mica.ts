@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import type { AgentThread, MicaBadgeState, MicaPaneInfo } from "@conflux/shared";
+import type { AgentThread, MicaBadgeState, MicaOpenMode, MicaPaneInfo, MicaSplitDirection } from "@conflux/shared";
 import { publishLiveEvent } from "../../core/event-bus.js";
+import { logger } from "../../log.js";
 import { resolveMicaExecutable } from "../../core/runtime-env.js";
 import { getThread, updateThread } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
@@ -10,10 +11,13 @@ import {
   MicaCliError,
   type MicaClient,
 } from "../../core/mica/client.js";
+import { isRemoteThread, isRemoteThreadId } from "../../core/mica/pane-matcher.js";
 import { getMicaBridge, unbindMicaPane } from "../../core/mica/watcher.js";
 import type { ServerContext } from "../context.js";
 
 const VALID_BADGE_STATES = new Set<MicaBadgeState>(["none", "idle", "running", "attention"]);
+const VALID_OPEN_MODES = new Set<MicaOpenMode>(["tab", "window", "split"]);
+const VALID_SPLIT_DIRECTIONS = new Set<MicaSplitDirection>(["right", "down"]);
 
 function micaHttpError(err: MicaCliError): { statusCode: number; message: string } {
   switch (err.code) {
@@ -52,11 +56,47 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     });
   };
 
+  // Bind-time tab title sync: the Conflux thread name IS the terminal's
+  // identity for the user — mirror it onto the Mica tab so it stops competing
+  // with the 32-char badge text. Best-effort: a vanished pane just means the
+  // binding is already stale.
+  const syncMicaTabTitle = async (thread: AgentThread): Promise<void> => {
+    if (thread.mica_pane_id == null || isRemoteThread(thread)) return;
+    const name = thread.name.trim().slice(0, 64);
+    if (!name) return;
+    try {
+      await client().setTitle(thread.mica_pane_id, { set: name });
+    } catch (err) {
+      if (!isMicaCliError(err) || err.code !== "bad_target") {
+        logger.warn({ err, paneId: thread.mica_pane_id }, "mica title sync failed");
+      }
+    }
+  };
+
   // A pane disappeared underneath us: drop the binding, tell the client why.
   const handleBadTarget = (reply: Parameters<ServerContext["sendHttpError"]>[0], thread: AgentThread): void => {
     unbindMicaPane(db, thread.mica_pane_id!, "bad_target");
     getMicaBridge()?.notifyBindingChanged();
     sendHttpError(reply, 404, "绑定的 Mica pane 已关闭，已自动解除绑定，请重新打开或绑定其他 Pane");
+  };
+
+  // Local Mica panes only make sense for locally running sessions; a thread
+  // federated from a remote node must never bind, focus, or type into this
+  // machine's terminals. Check the `remote::` prefix before local DB lookup
+  // because remote threads live in federation memory, not local SQLite.
+  const rejectRemoteThreadId = (
+    reply: Parameters<ServerContext["sendHttpError"]>[0],
+    threadId: string,
+  ): boolean => {
+    if (!isRemoteThreadId(threadId)) return false;
+    sendHttpError(reply, 400, "远程节点会话不支持绑定本机 Mica 终端");
+    return true;
+  };
+
+  const rejectRemoteThread = (reply: Parameters<ServerContext["sendHttpError"]>[0], thread: AgentThread): boolean => {
+    if (!isRemoteThread(thread)) return false;
+    sendHttpError(reply, 400, "远程节点会话不支持绑定本机 Mica 终端");
+    return true;
   };
 
   app.get("/mica/status", async (_req, reply) => {
@@ -88,15 +128,21 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
 
   app.post<{
     Params: { id: string };
-    Body: { mode?: "tab" | "window"; command?: string; force_new?: boolean };
+    Body: { mode?: MicaOpenMode; direction?: MicaSplitDirection; command?: string; force_new?: boolean };
   }>("/threads/:id/mica/open", async (req, reply) => {
+    if (rejectRemoteThreadId(reply, req.params.id)) return;
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const mode = req.body?.mode === "window" ? "window" : "tab";
+    if (rejectRemoteThread(reply, thread)) return;
+    const mode = VALID_OPEN_MODES.has(req.body?.mode as MicaOpenMode) ? (req.body!.mode as MicaOpenMode) : "tab";
+    const direction =
+      mode === "split" && VALID_SPLIT_DIRECTIONS.has(req.body?.direction as MicaSplitDirection)
+        ? (req.body!.direction as MicaSplitDirection)
+        : "right";
     const forceNew = Boolean(req.body?.force_new);
 
     try {
-      if (!forceNew && thread.mica_pane_id != null) {
+      if (mode !== "split" && !forceNew && thread.mica_pane_id != null) {
         const { running, panes } = await client().list();
         const existing = panes.find((p) => p.pane_id === thread.mica_pane_id);
         if (running && existing) {
@@ -106,20 +152,59 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         // Stale binding: fall through and replace it with a fresh pane.
       }
 
-      const pane = await client().openPane({
-        mode,
-        cwd: thread.workdir,
-        ...(req.body?.command?.trim() ? { command: req.body.command.trim() } : {}),
-        env: {
+      // Split anchors next to the current binding (or the focused pane when
+      // unbound) and always materializes a new pane, so reuse is meaningless.
+      const command = req.body?.command?.trim();
+      const spawnPane = async (): Promise<MicaPaneInfo> => {
+        const env = {
           CONFLUX_SESSION_ID: thread.id,
           CONFLUX_THREAD_NAME: thread.name,
-        },
-      });
+        };
+        const openTabFallback = () =>
+          client().openPane({ mode: "tab", cwd: thread.workdir, ...(command ? { command } : {}), env });
+        if (mode !== "split") {
+          return client().openPane({
+            mode,
+            cwd: thread.workdir,
+            ...(command ? { command } : {}),
+            env,
+          });
+        }
+        const runSplit = (targetPaneId?: number) =>
+          client().splitPane({
+            ...(targetPaneId != null ? { targetPaneId } : {}),
+            direction,
+            cwd: thread.workdir,
+            ...(command ? { command } : {}),
+            env,
+          });
+        const isNoInstance = (err: unknown) =>
+          isMicaCliError(err) && err.code === "cli_error" && err.stderr.includes("no_instance");
+        try {
+          return await runSplit(thread.mica_pane_id ?? undefined);
+        } catch (err) {
+          if (isMicaCliError(err) && err.code === "bad_target" && thread.mica_pane_id != null) {
+            // Stale bound pane: retry splitting from the active focused pane.
+            try {
+              return await runSplit(undefined);
+            } catch (retryErr) {
+              if (isNoInstance(retryErr)) return openTabFallback();
+              throw retryErr;
+            }
+          }
+          // Split anchors to a live instance; when Mica is not running yet a
+          // plain tab open is the closest degrade path.
+          if (isNoInstance(err)) return openTabFallback();
+          throw err;
+        }
+      };
+      const pane = await spawnPane();
       const updated = await write(() => updateThread(db, thread.id, { mica_pane_id: pane.pane_id }));
       if (!updated) return sendHttpError(reply, 404, "thread not found");
       const decorated = decorate(updated);
       publishThreadUpdated(decorated, "mica_bound", { pane_id: pane.pane_id });
       getMicaBridge()?.notifyBindingChanged();
+      await syncMicaTabTitle(decorated);
       return reply.send({ pane, thread: decorated, reused: false });
     } catch (err) {
       if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
@@ -130,8 +215,10 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
   app.post<{ Params: { id: string }; Body: { pane_id?: number } }>(
     "/threads/:id/mica/attach",
     async (req, reply) => {
+      if (rejectRemoteThreadId(reply, req.params.id)) return;
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
+      if (rejectRemoteThread(reply, thread)) return;
       const paneId = Number(req.body?.pane_id);
       if (!Number.isSafeInteger(paneId) || paneId <= 0) {
         return sendHttpError(reply, 400, "pane_id must be a positive integer");
@@ -147,6 +234,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         const decorated = decorate(updated);
         publishThreadUpdated(decorated, "mica_bound", { pane_id: paneId });
         getMicaBridge()?.notifyBindingChanged();
+        await syncMicaTabTitle(decorated);
         return reply.send({ pane, thread: decorated });
       } catch (err) {
         if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
@@ -155,20 +243,45 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     },
   );
 
-  app.delete<{ Params: { id: string } }>("/threads/:id/mica", async (req, reply) => {
-    const thread = getThread(db, req.params.id);
-    if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const updated = await write(() => updateThread(db, thread.id, { mica_pane_id: null }));
-    if (!updated) return sendHttpError(reply, 404, "thread not found");
-    const decorated = decorate(updated);
-    publishThreadUpdated(decorated, "mica_unbound", { reason: "user" });
-    getMicaBridge()?.notifyBindingChanged();
-    return reply.send({ thread: decorated });
-  });
+  app.delete<{ Params: { id: string }; Querystring: { close_pane?: string } }>(
+    "/threads/:id/mica",
+    async (req, reply) => {
+      if (rejectRemoteThreadId(reply, req.params.id)) return;
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      if (rejectRemoteThread(reply, thread)) return;
+      // Optional linkage: also close the terminal pane itself. The pane id is
+      // captured before the binding drops; a bad_target race just means the
+      // pane already closed on its own.
+      const closePane =
+        (req.query.close_pane === "1" || req.query.close_pane === "true") &&
+        thread.mica_pane_id != null;
+      const paneToClose = closePane ? thread.mica_pane_id : null;
+      const updated = await write(() => updateThread(db, thread.id, { mica_pane_id: null }));
+      if (!updated) return sendHttpError(reply, 404, "thread not found");
+      let paneClosed = false;
+      if (paneToClose != null) {
+        try {
+          await client().closePane(paneToClose);
+          paneClosed = true;
+        } catch (err) {
+          if (!isMicaCliError(err) || err.code !== "bad_target") {
+            logger.warn({ err, paneId: paneToClose }, "mica close on unbind failed");
+          }
+        }
+      }
+      const decorated = decorate(updated);
+      publishThreadUpdated(decorated, "mica_unbound", { reason: closePane ? "user_closed_pane" : "user" });
+      getMicaBridge()?.notifyBindingChanged();
+      return reply.send({ thread: decorated, ...(paneClosed ? { pane_closed: true } : {}) });
+    },
+  );
 
   app.post<{ Params: { id: string } }>("/threads/:id/mica/focus", async (req, reply) => {
+    if (rejectRemoteThreadId(reply, req.params.id)) return;
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
+    if (rejectRemoteThread(reply, thread)) return;
     if (thread.mica_pane_id == null) {
       return sendHttpError(reply, 400, "该线程未绑定 Mica pane，请先「在 Mica 中打开」或绑定已有 Pane");
     }
@@ -186,8 +299,10 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     Params: { id: string };
     Body: { text?: string; submit?: boolean; literal?: boolean };
   }>("/threads/:id/mica/send", async (req, reply) => {
+    if (rejectRemoteThreadId(reply, req.params.id)) return;
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
+    if (rejectRemoteThread(reply, thread)) return;
     if (thread.mica_pane_id == null) {
       return sendHttpError(reply, 400, "该线程未绑定 Mica pane，请先「在 Mica 中打开」或绑定已有 Pane");
     }
@@ -217,8 +332,10 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
   app.get<{ Params: { id: string }; Querystring: { scrollback?: string; lines?: string } }>(
     "/threads/:id/mica/read",
     async (req, reply) => {
+      if (rejectRemoteThreadId(reply, req.params.id)) return;
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
+      if (rejectRemoteThread(reply, thread)) return;
       if (thread.mica_pane_id == null) {
         return sendHttpError(reply, 400, "该线程未绑定 Mica pane，请先「在 Mica 中打开」或绑定已有 Pane");
       }
@@ -242,8 +359,10 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     Params: { id: string };
     Body: { state?: MicaBadgeState; text?: string; sticky?: boolean };
   }>("/threads/:id/mica/badge", async (req, reply) => {
+    if (rejectRemoteThreadId(reply, req.params.id)) return;
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
+    if (rejectRemoteThread(reply, thread)) return;
     if (thread.mica_pane_id == null) {
       return sendHttpError(reply, 400, "该线程未绑定 Mica pane，请先「在 Mica 中打开」或绑定已有 Pane");
     }
@@ -257,6 +376,11 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         ...(req.body?.text ? { text: req.body.text.slice(0, 32) } : {}),
         sticky: Boolean(req.body?.sticky),
       });
+      // Explicit writes win over the thread-state mirror: sticky badges hold
+      // until cleared/unbound, others get a grace window. A manual "none"
+      // releases the hold immediately so auto-syncing resumes.
+      if (state === "none") getMicaBridge()?.clearManualBadge(thread.mica_pane_id);
+      else getMicaBridge()?.markManualBadge(thread.mica_pane_id, Boolean(req.body?.sticky));
       return reply.send({ ok: true });
     } catch (err) {
       if (isMicaCliError(err) && err.code === "bad_target") return handleBadTarget(reply, thread);

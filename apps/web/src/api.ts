@@ -4,9 +4,11 @@ import {
   type AgentThread,
   type ApprovalDecision,
   type ApprovalMode,
+  type ArchivedSessionSummary,
   type CliProbeEntry,
   type ContextEntry,
   type ContextKind,
+  type FederationSettings,
   type ForkHandoffResult,
   type GitCommitResult,
   type GitCreatePrResult,
@@ -20,8 +22,10 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type MicaOpenMode,
   type MicaPaneInfo,
   type MicaReadResult,
+  type MicaSplitDirection,
   type MicaStatusResponse,
   type PrDetailResponse,
   type PrMergeResult,
@@ -32,10 +36,12 @@ import {
   type RuntimeId,
   type RuntimeSettings,
   type SystemNetworkInfo,
+  type TakeoverMode,
   type ThreadApproval,
   type ThreadDetailResponse,
   type ThreadEvent,
   type ThreadRun,
+  type ThreadTranscriptResponse,
   type WorkflowDefinition,
   type WorkflowRun,
   type WorkflowStepDefinition,
@@ -79,7 +85,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
         ? String((payload as { error?: unknown }).error)
         : null) ||
       `HTTP ${res.status}`;
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number; payload?: unknown };
+    err.status = res.status;
+    err.payload = payload;
+    throw err;
   }
   return payload as T;
 }
@@ -89,6 +98,48 @@ export const api = {
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
   getGraph: () => request<Graph>("/graph"),
   getNetworkInfo: () => request<SystemNetworkInfo>("/system/network"),
+  setTailscaleServe: (enabled: boolean) =>
+    request<{ ok: boolean; enabled: boolean; https_url: string | null; message: string }>(
+      "/system/tailscale/serve",
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  getFederationNodes: () =>
+    request<{
+      nodes: Array<{
+        node_id: string;
+        base_url: string;
+        hostname: string;
+        connected: boolean;
+        thread_count: number;
+      }>;
+      settings: FederationSettings;
+    }>("/federation/nodes"),
+  saveFederationSettings: (
+    patch: Partial<Omit<FederationSettings, "has_secret">> & {
+      /** Only sent when the user typed/cleared a value; empty string clears. */
+      federation_secret?: string;
+    },
+  ) =>
+    request<{ settings: FederationSettings }>("/federation/settings", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  refreshFederationDiscovery: () => request<{ ok: boolean }>("/federation/refresh", { method: "POST" }),
+  testFederationNode: (baseUrl: string) =>
+    request<{
+      ok: boolean;
+      secret_valid: boolean | null;
+      rtt_ms: number;
+      status: number | null;
+      error?: string;
+      node_id?: string | null;
+      hostname?: string | null;
+      version?: string | null;
+      active_threads?: number | null;
+    }>("/federation/nodes/test", {
+      method: "POST",
+      body: JSON.stringify({ base_url: baseUrl }),
+    }),
   probeRuntimes: (refresh = false) =>
     request<{ runtimes: CliProbeEntry[] }>(`/runtimes/probe${refresh ? "?refresh=1" : ""}`),
   getSettings: () => request<{ settings: RuntimeSettings }>("/settings"),
@@ -229,6 +280,35 @@ export const api = {
       `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
     ),
 
+  // Local session discovery: transcript sync, archive & unified-lock takeover
+  getThreadTranscript: (threadId: string, cursor = 0, limit = 400) =>
+    request<ThreadTranscriptResponse>(
+      `/threads/${threadId}/transcript?cursor=${cursor}&limit=${limit}`,
+    ),
+  searchArchiveSessions: (q: string, runtime?: string, limit = 50) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set("q", q);
+    if (runtime) qs.set("runtime", runtime);
+    qs.set("limit", String(limit));
+    return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
+  },
+  importArchiveSession: (body: { runtime: RuntimeId; external_session_id: string }) =>
+    request<{ thread: AgentThread }>("/threads/archive/import", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getTakeoverSettings: () => request<{ takeover_mode: TakeoverMode }>("/settings/takeover"),
+  saveTakeoverSettings: (takeover_mode: TakeoverMode) =>
+    request<{ takeover_mode: TakeoverMode }>("/settings/takeover", {
+      method: "PUT",
+      body: JSON.stringify({ takeover_mode }),
+    }),
+  takeoverThread: (threadId: string, body: { prompt: string; mode?: TakeoverMode }) =>
+    request<{ ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }>(
+      `/threads/${threadId}/takeover`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
   // Workspace Git & PR
   getGitStatus: (threadId: string) => request<GitStatusResponse>(`/threads/${threadId}/git/status`),
   getGitDiff: (threadId: string, path?: string | null) =>
@@ -299,7 +379,7 @@ export const api = {
   listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
   openInMica: (
     threadId: string,
-    body: { mode?: "tab" | "window"; command?: string; force_new?: boolean } = {},
+    body: { mode?: MicaOpenMode; direction?: MicaSplitDirection; command?: string; force_new?: boolean } = {},
   ) =>
     request<{ pane: MicaPaneInfo; thread: AgentThread; reused: boolean }>(
       `/threads/${threadId}/mica/open`,
@@ -310,8 +390,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pane_id }),
     }),
-  unbindMica: (threadId: string) =>
-    request<{ thread: AgentThread }>(`/threads/${threadId}/mica`, { method: "DELETE" }),
+  unbindMica: (threadId: string, opts: { close_pane?: boolean } = {}) =>
+    request<{ thread: AgentThread; pane_closed?: boolean }>(
+      `/threads/${threadId}/mica${opts.close_pane ? "?close_pane=1" : ""}`,
+      { method: "DELETE" },
+    ),
   focusMica: (threadId: string) =>
     request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, { method: "POST" }),
   sendMicaText: (threadId: string, body: { text: string; submit?: boolean; literal?: boolean }) =>

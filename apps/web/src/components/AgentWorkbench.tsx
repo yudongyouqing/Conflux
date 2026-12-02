@@ -7,9 +7,11 @@ import type {
   Message,
   ProjectFileMatch,
   RuntimeId,
+  TakeoverMode,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadEvent,
+  TranscriptItem,
 } from "@conflux/shared";
 import {
   AlertTriangle,
@@ -18,9 +20,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
   FileCode2,
+  GitBranch,
   History,
+  Lock,
   PhoneOff,
   RotateCcw,
   Send,
@@ -32,7 +37,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useThreadDetail, useThreadEvents } from "../hooks";
+import { useTakeoverSettings, useThreadDetail, useThreadEvents, useThreadTranscript } from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { MarkdownText } from "./MarkdownText";
 import { RuntimeGlyph } from "./brand-icons";
@@ -311,6 +316,301 @@ function ThinkingRow({ text }: { text: string }) {
   );
 }
 
+const LOCK_SOURCE_LABELS: Record<string, string> = {
+  local_scanner: "本机探测",
+  managed_executor: "受管执行",
+  hook: "Hook 上报",
+  remote_federation: "远程节点",
+};
+
+function TranscriptToolRow({ item }: { item: TranscriptItem }) {
+  const [expanded, setExpanded] = useState(false);
+  const isResult = item.kind === "tool_result";
+  return (
+    <div className="border-l-2 border-line pl-3">
+      <button
+        type="button"
+        data-testid="transcript-tool-row"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+        <span className="truncate font-mono text-2xs font-medium text-ink">
+          {isResult ? `${item.tool_name ?? "工具"} · 结果` : (item.tool_name ?? "工具调用")}
+        </span>
+      </button>
+      {expanded && (
+        <div className="mt-1 space-y-1.5 pb-1">
+          {item.tool_input && (
+            <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap">
+              {item.tool_input}
+            </pre>
+          )}
+          {item.text && (
+            <pre className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap">
+              {item.text}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A tool_use and its trailing tool_result collapse into one paired card. */
+function TranscriptToolPairCard({
+  use,
+  result,
+  defaultOpen,
+  onCopy,
+}: {
+  use: TranscriptItem;
+  result: TranscriptItem | null;
+  defaultOpen: boolean;
+  onCopy: (text: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(defaultOpen);
+  const errored = result?.is_error === true;
+  return (
+    <div
+      className={`border-l-2 pl-3 ${errored ? "border-danger/60" : "border-line"}`}
+      data-testid="transcript-tool-pair-card"
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Wrench className={`h-3 w-3 shrink-0 ${errored ? "text-danger" : "text-ink-faint"}`} />
+        <span className="truncate font-mono text-2xs font-medium text-ink">
+          {use.tool_name ?? "工具调用"}
+        </span>
+        <span
+          className={`shrink-0 rounded px-1 font-mono text-2xs ${
+            errored
+              ? "bg-danger-soft text-danger"
+              : result
+                ? "bg-success-soft text-success"
+                : "bg-tile text-ink-faint"
+          }`}
+        >
+          {errored ? "出错" : result ? "已返回" : "执行中"}
+        </span>
+      </button>
+      {expanded && (
+        <div className="mt-1 space-y-1.5 pb-1">
+          {use.tool_input && (
+            <div className="group/copy relative">
+              <div className="mb-0.5 font-mono text-2xs text-ink-faint">输入</div>
+              <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap">
+                {use.tool_input}
+              </pre>
+              <button
+                type="button"
+                title="复制输入"
+                onClick={() => onCopy(use.tool_input ?? "")}
+                className="absolute right-1 top-5 rounded bg-elev p-0.5 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+          {result?.text && (
+            <div className="group/copy relative">
+              <div
+                className={`mb-0.5 font-mono text-2xs ${errored ? "text-danger" : "text-ink-faint"}`}
+              >
+                输出
+              </div>
+              <pre
+                className={`max-h-48 overflow-auto rounded-md px-2.5 py-1.5 font-mono text-2xs whitespace-pre-wrap ${
+                  errored ? "bg-danger-soft/60 text-danger" : "bg-tile text-ink-muted"
+                }`}
+              >
+                {result.text}
+              </pre>
+              <button
+                type="button"
+                title="复制输出"
+                onClick={() => onCopy(result.text)}
+                className="absolute right-1 top-5 rounded bg-elev p-0.5 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type TranscriptBlock =
+  | { type: "item"; item: TranscriptItem }
+  | { type: "tool_pair"; use: TranscriptItem; result: TranscriptItem | null };
+
+/** Merge each tool_use with the tool_result that directly follows it. */
+function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
+  const blocks: TranscriptBlock[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === "tool_use") {
+      const next = items[i + 1];
+      blocks.push({
+        type: "tool_pair",
+        use: item,
+        result: next && next.kind === "tool_result" ? next : null,
+      });
+      if (next && next.kind === "tool_result") i += 1;
+      continue;
+    }
+    if (item.kind === "tool_result") {
+      // Orphan result (its use scrolled out of the loaded window).
+      blocks.push({ type: "item", item });
+      continue;
+    }
+    blocks.push({ type: "item", item });
+  }
+  return blocks;
+}
+
+function CopyableTextRow({
+  text,
+  children,
+  onCopy,
+}: {
+  text: string;
+  children: React.ReactNode;
+  onCopy: (text: string) => void;
+}) {
+  return (
+    <div className="group/copy relative">
+      {children}
+      <button
+        type="button"
+        data-testid="transcript-item-copy-btn"
+        title="复制本条"
+        onClick={() => onCopy(text)}
+        className="absolute right-0 top-0 rounded bg-elev p-1 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
+      >
+        <Copy className="h-3 w-3" />
+      </button>
+    </div>
+  );
+}
+
+/** Read-only stream of an externally observed session's on-disk transcript. */
+function TranscriptView({
+  items,
+  runtime,
+  filterText,
+  toolsOpen,
+  expandNonce,
+  onCopyItem,
+}: {
+  items: TranscriptItem[];
+  runtime: RuntimeId;
+  filterText: string;
+  toolsOpen: boolean;
+  expandNonce: number;
+  onCopyItem: (text: string) => void;
+}) {
+  // Group first, then filter the grouped blocks: a hit on either side of a
+  // tool pair keeps the whole card (with its status badge) intact.
+  const needle = filterText.trim().toLowerCase();
+  const blockMatches = (block: TranscriptBlock): boolean => {
+    if (!needle) return true;
+    if (block.type === "tool_pair") {
+      return [block.use.text, block.use.tool_name ?? "", block.use.tool_input ?? "", block.result?.text ?? ""].some(
+        (hay) => hay.toLowerCase().includes(needle),
+      );
+    }
+    return (
+      block.item.text.toLowerCase().includes(needle) ||
+      (block.item.tool_name ?? "").toLowerCase().includes(needle) ||
+      (block.item.tool_input ?? "").toLowerCase().includes(needle)
+    );
+  };
+  const visibleBlocks = groupTranscriptBlocks(items).filter(blockMatches);
+  if (items.length === 0) {
+    return (
+      <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
+        该会话暂无可展示的对话记录（transcript 为空或尚未写入），运行中的输出会实时追加到这里。
+      </div>
+    );
+  }
+  if (visibleBlocks.length === 0) {
+    return (
+      <div data-testid="transcript-filter-empty" className="py-10 text-center text-xs text-ink-faint">
+        没有匹配「{filterText.trim()}」的记录。
+      </div>
+    );
+  }
+  return (
+    <div data-testid="thread-transcript-view" className="space-y-4">
+      {visibleBlocks.map((block) => {
+        if (block.type === "tool_pair") {
+          return (
+            <TranscriptToolPairCard
+              key={`${block.use.id}-${expandNonce}`}
+              use={block.use}
+              result={block.result}
+              defaultOpen={toolsOpen}
+              onCopy={onCopyItem}
+            />
+          );
+        }
+        const item = block.item;
+        if (item.kind === "thinking") {
+          return <ThinkingRow key={item.id} text={item.text} />;
+        }
+        if (item.kind === "tool_use" || item.kind === "tool_result") {
+          return <TranscriptToolRow key={item.id} item={item} />;
+        }
+        if (item.kind === "summary") {
+          return (
+            <div key={item.id} className="font-mono text-2xs text-ink-faint">
+              {item.text}
+            </div>
+          );
+        }
+        if (item.role === "user") {
+          return (
+            <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
+              <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
+                <MarkdownText>{item.text}</MarkdownText>
+              </div>
+            </CopyableTextRow>
+          );
+        }
+        return (
+          <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
+                <RuntimeGlyph runtime={runtime} size={12} />
+                <span className="font-medium text-ink-muted">外部会话</span>
+              </div>
+              <div className="text-[13.5px] leading-relaxed text-ink">
+                <MarkdownText>{item.text}</MarkdownText>
+              </div>
+            </div>
+          </CopyableTextRow>
+        );
+      })}
+    </div>
+  );
+}
+
 function PeerCallCard({
   call,
   selfThreadId,
@@ -468,6 +768,7 @@ export function AgentWorkbench({
   const qc = useQueryClient();
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
+  const takeoverSettings = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -486,14 +787,38 @@ export function AgentWorkbench({
   const [forkPrompt, setForkPrompt] = useState("");
   const [forkBusy, setForkBusy] = useState(false);
 
+  // Transcript keyword filter + scroll-follow state
+  const [transcriptFilter, setTranscriptFilter] = useState("");
+  const [autoScroll, setAutoScroll] = useState(true);
+  // Tool-card bulk expansion; the nonce remounts cards so the new default
+  // applies to already-rendered ones too.
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [expandNonce, setExpandNonce] = useState(0);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+
+  const copyTranscriptText = (text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedNotice(true);
+      setTimeout(() => setCopiedNotice(false), 1400);
+    });
+  };
+
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
 
   const thread = detailQuery.data?.thread;
   const runs = detailQuery.data?.runs ?? [];
   const pendingApprovals: ThreadApproval[] = detailQuery.data?.pending_approvals ?? [];
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
+
+  const showTranscript = Boolean(
+    thread && thread.kind === "external" && thread.transcript_available,
+  );
+  const transcriptQuery = useThreadTranscript(threadId, showTranscript);
+  const transcriptItems = transcriptQuery.data?.items ?? [];
+  const sessionLocked = thread?.lock?.locked === true;
 
   const timeline = useMemo(() => buildTimeline(events), [events]);
 
@@ -505,9 +830,30 @@ export function AgentWorkbench({
     return map;
   }, [checkpoints]);
 
+  // Switching threads must not inherit the previous thread's filter or
+  // scroll-follow decision.
   useEffect(() => {
+    setTranscriptFilter("");
+    setAutoScroll(true);
+  }, [threadId]);
+
+  // Follow the stream only while the reader is at the bottom; scrolling up
+  // pauses auto-follow so history stays readable, with a jump-back affordance.
+  useEffect(() => {
+    if (!autoScroll) return;
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, pendingApprovals.length]);
+  }, [timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
+
+  const handleTimelineScroll = () => {
+    const el = timelineRef.current;
+    if (!el) return;
+    setAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 140);
+  };
+
+  const jumpToLatest = () => {
+    setAutoScroll(true);
+    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  };
 
   const acpProbe = cliProbes.find((p) => p.runtime === "acp");
   const forkChoices: RuntimeId[] = acpProbe?.available
@@ -585,8 +931,21 @@ export function AgentWorkbench({
     setActionError(null);
     try {
       if (thread?.kind === "external") {
-        await api.createMeshCall({ to_thread: threadId, question: trimmed });
-        setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
+        if (thread.origin === "observed") {
+          // Locally discovered sessions are driven through the takeover path
+          // (unified lock + original-cwd resume / worktree fork).
+          const defaultMode: TakeoverMode = takeoverSettings.data?.takeover_mode ?? "resume_wait";
+          const res = await api.takeoverThread(threadId, { prompt: trimmed, mode: defaultMode });
+          setActionNotice(
+            res.mode === "worktree_fork"
+              ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
+              : "已在原目录恢复原会话执行，执行期间保持锁定",
+          );
+          if (res.mode === "worktree_fork") onSelectThread(res.thread.id);
+        } else {
+          await api.createMeshCall({ to_thread: threadId, question: trimmed });
+          setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
+        }
       } else if (deliveryMode === "steer") {
         await api.steerThread(threadId, trimmed);
       } else {
@@ -599,6 +958,23 @@ export function AgentWorkbench({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleWorktreeFork = async () => {
+    if (!thread) return;
+    setActionError(null);
+    try {
+      const res = await api.takeoverThread(threadId, {
+        prompt: prompt.trim(),
+        mode: "worktree_fork",
+      });
+      setPrompt("");
+      setActionNotice(`已在独立 Worktree 创建新会话「${res.thread.name}」（原会话不受干扰）`);
+      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      onSelectThread(res.thread.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -738,8 +1114,58 @@ export function AgentWorkbench({
       )}
 
       {/* Spacious 100%-wide execution stream */}
-      <div data-testid="workbench-timeline" className="flex-1 overflow-y-auto px-5 py-6 lg:px-8">
+      <div
+        ref={timelineRef}
+        onScroll={handleTimelineScroll}
+        data-testid="workbench-timeline"
+        className="relative flex-1 overflow-y-auto px-5 py-6 lg:px-8"
+      >
         <div className="mx-auto max-w-[840px] space-y-5">
+          {showTranscript && (
+            <>
+              {transcriptQuery.data?.has_more_before && (
+                <div
+                  data-testid="transcript-truncated-banner"
+                  className="flex items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/25 px-3 py-1.5 text-2xs text-warning"
+                >
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span>该会话记录过长，仅展示最近一段（更早内容仍在原工具的本地文件中）。</span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
+                <FileCode2 className="h-3 w-3" />
+                <span>外部会话只读同步（本地 transcript 实时追加）</span>
+                <button
+                  type="button"
+                  data-testid="transcript-toggle-tools-btn"
+                  onClick={() => {
+                    setToolsOpen((v) => !v);
+                    setExpandNonce((n) => n + 1);
+                  }}
+                  className="rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink"
+                >
+                  {toolsOpen ? "全部折叠工具调用" : "全部展开工具调用"}
+                </button>
+                {copiedNotice && <span className="text-success">已复制</span>}
+                <input
+                  type="text"
+                  data-testid="transcript-filter-input"
+                  value={transcriptFilter}
+                  onChange={(e) => setTranscriptFilter(e.target.value)}
+                  placeholder="过滤关键字…"
+                  className="ml-auto w-36 rounded border border-line bg-elev px-1.5 py-0.5 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                />
+              </div>
+              <TranscriptView
+                items={transcriptItems}
+                runtime={thread.runtime}
+                filterText={transcriptFilter}
+                toolsOpen={toolsOpen}
+                expandNonce={expandNonce}
+                onCopyItem={copyTranscriptText}
+              />
+            </>
+          )}
           {relatedPeerCalls.length > 0 && (
             <div data-testid="workbench-peer-calls" className="space-y-2">
               {relatedPeerCalls.map((call) => (
@@ -759,7 +1185,10 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {timeline.length === 0 && pendingApprovals.length === 0 && relatedPeerCalls.length === 0 && (
+          {timeline.length === 0 &&
+            pendingApprovals.length === 0 &&
+            relatedPeerCalls.length === 0 &&
+            !showTranscript && (
             <div className="py-16 text-center">
               <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-paper text-ink-muted">
                 <RuntimeGlyph runtime={thread.runtime} size={18} />
@@ -893,7 +1322,54 @@ export function AgentWorkbench({
 
           <div ref={scrollEndRef} />
         </div>
+
+        {/* Floating affordance while the reader scrolled away from the live tail */}
+        {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
+          <div className="pointer-events-none sticky bottom-3 z-10 flex justify-end pr-1">
+            <button
+              type="button"
+              data-testid="timeline-jump-latest-btn"
+              onClick={jumpToLatest}
+              className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-elev px-3 text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+            >
+              <ChevronDown className="h-3 w-3" />
+              跳到最新
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Unified execution lock: local or remote, input freezes while running */}
+      {sessionLocked && thread && (
+        <div
+          data-testid="session-lock-banner"
+          className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning-soft/30 px-5 py-2 lg:px-8"
+        >
+          <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
+          <span className="min-w-0 flex-1 truncate text-xs text-warning">
+            {thread.lock?.reason === "remote_disconnected"
+              ? "远程节点连接中断/重连中，屏幕已保护性锁定，恢复后自动同步"
+              : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
+            {thread.lock?.source && (
+              <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
+                {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
+              </span>
+            )}
+          </span>
+          {thread.lock?.reason !== "remote_disconnected" && (
+            <button
+              type="button"
+              data-testid="lock-worktree-fork-btn"
+              disabled={sending}
+              onClick={() => void handleWorktreeFork()}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-warning/40 px-2 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-50"
+            >
+              <GitBranch className="h-3 w-3" />
+              改用 Worktree 新开分支会话
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Conductor Bottom Composer */}
       <div className="shrink-0 border-t border-line bg-surface px-5 py-3.5 lg:px-8">
@@ -928,6 +1404,7 @@ export function AgentWorkbench({
               data-testid="workbench-composer-input"
               rows={2}
               value={prompt}
+              disabled={sessionLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onKeyDown={(e) => {
                 if (atQuery !== null && atMatches.length > 0) {
@@ -957,11 +1434,15 @@ export function AgentWorkbench({
                 }
               }}
               placeholder={
-                thread.kind === "external"
-                  ? "发送消息到外部终端 MCP 收件箱..."
-                  : isBusy
-                    ? "输入 Steer 纠偏指令或排队消息..."
-                    : "输入编码指令... (@ 检索文件，Enter 发送)"
+                sessionLocked
+                  ? "会话运行中已锁定，等待本轮结束..."
+                  : thread.kind === "external"
+                    ? thread.origin === "observed"
+                      ? "解锁后按接管模式发送（Resume 原会话 / Worktree 新开）..."
+                      : "发送消息到外部终端 MCP 收件箱..."
+                    : isBusy
+                      ? "输入 Steer 纠偏指令或排队消息..."
+                      : "输入编码指令... (@ 检索文件，Enter 发送)"
               }
               className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-ink placeholder:text-ink-faint focus:outline-none"
             />
@@ -1055,13 +1536,13 @@ export function AgentWorkbench({
                 )}
                 <button
                   type="button"
-                  disabled={sending || !prompt.trim()}
+                  disabled={sessionLocked || sending || !prompt.trim()}
                   data-testid="composer-send-btn"
                   onClick={() => void handleSend("queue")}
                   className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
                 >
                   <Send className="h-3 w-3" />
-                  {isBusy ? "排队" : "发送"}
+                  {sessionLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                 </button>
               </div>
             </div>

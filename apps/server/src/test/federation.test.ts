@@ -1,0 +1,498 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer as createNetServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { AgentThread } from "@conflux/shared";
+import { startHttpServer } from "../http/server.js";
+import { resetLiveEventBusForTest } from "../core/event-bus.js";
+import { isLoopbackAddress } from "../core/federation/types.js";
+import { resolveGitBinary } from "../core/git-worktree.js";
+
+const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.meta.url));
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    srv.on("error", reject);
+  });
+}
+
+function touch(path: string, atMs = Date.now()): void {
+  const t = new Date(atMs);
+  utimesSync(path, t, t);
+}
+
+async function until(desc: string, fn: () => Promise<boolean> | boolean, timeoutMs = 12_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await fn()) return;
+    if (Date.now() > deadline) throw new Error(`timeout waiting for: ${desc}`);
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+/**
+ * Two isolated Conflux instances in one process simulate a two-machine
+ * federation: node B exposes a locally discovered (locked) Claude session,
+ * node A aggregates it over the federation protocol.
+ *
+ * A keeps its own discovery OFF so the shared in-process event bus only ever
+ * carries B-side local events — mirroring the production one-process-per-node
+ * boundary and proving no second-hand re-broadcast loops.
+ */
+test("federation: auto discovery, remote aggregation, transcript proxy, lock sync, protective disconnect, 409 takeover", async () => {
+  resetLiveEventBusForTest();
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "cfx-fed-b-"));
+  const claudeHome = mkdtempSync(join(tmpdir(), "cfx-fed-claude-"));
+  mkdirSync(join(claudeHome, "projects", "C--repo"), { recursive: true });
+  mkdirSync(join(claudeHome, "sessions"), { recursive: true });
+
+  const sessionId = "sess-fed-7777";
+  const repoDir = mkdtempSync(join(tmpdir(), "cfx-fed-repo-"));
+  const transcriptPath = join(claudeHome, "projects", "C--repo", `${sessionId}.jsonl`);
+  const userLine = `${JSON.stringify({
+    type: "user",
+    message: { content: "远程节点上的任务" },
+    timestamp: new Date().toISOString(),
+  })}\n`;
+  const closedLine = `${JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "远程任务完成。" }], stop_reason: "end_turn" },
+    timestamp: new Date().toISOString(),
+  })}\n`;
+  writeFileSync(transcriptPath, closedLine + userLine, "utf8");
+  writeFileSync(
+    join(claudeHome, "sessions", `${sessionId}.json`),
+    JSON.stringify({ pid: process.pid, sessionId, cwd: repoDir }),
+    "utf8",
+  );
+  touch(transcriptPath);
+
+  const portA = await getFreePort();
+  const portB = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const baseB = `http://127.0.0.1:${portB}`;
+
+  // Node B: discovery on (fixture homes), federation serving (no aggregator).
+  const appB = await startHttpServer({
+    host: "127.0.0.1",
+    port: portB,
+    overrideDataDir: dataB,
+    discoveryOptions: {
+      enabled: true,
+      claudeHome,
+      codexHome: join(claudeHome, "codex-empty"),
+      agyHomes: [],
+    },
+  });
+  const discoveryB = (
+    appB as unknown as { confluxDiscovery: { scanOnce(): Promise<void> } }
+  ).confluxDiscovery;
+  await discoveryB.scanOnce();
+
+  // Node A: aggregation on, pointed at B via an injected manual peer.
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 300,
+      manualPeers: [baseB],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const listThreadsOn = async (base: string): Promise<AgentThread[]> =>
+    ((await (await fetch(`${base}/threads`)).json()) as { threads: AgentThread[] }).threads;
+
+  try {
+    // 1. B's own federation identity is stable and local-only.
+    const info = (await (await fetch(`${baseB}/api/federation/info`)).json()) as {
+      node_id: string;
+      active_threads: number;
+    };
+    assert.ok(info.node_id);
+
+    // 2. A auto-discovers B and aggregates the remote session under a
+    //    conflict-free remote:: id, carrying the live lock.
+    let remote: AgentThread | undefined;
+    await until("remote thread aggregated on A", async () => {
+      const ts = await listThreadsOn(baseA);
+      remote = ts.find((t) => t.id.startsWith("remote::"));
+      return Boolean(remote);
+    });
+    assert.ok(remote);
+    assert.equal(remote!.runtime, "claude");
+    assert.equal(remote!.external_session_id, sessionId);
+    assert.equal(remote!.remote_node_id, info.node_id);
+    assert.equal(remote!.lock?.locked, true, "remote running session locks A's workbench");
+    assert.equal(remote!.transcript_available, true);
+
+    // 3. No re-broadcast loop: B's federation list stays local-only even while
+    //    A is aggregating it.
+    const fedThreadsB = (
+      (await (await fetch(`${baseB}/api/federation/threads`)).json()) as { threads: AgentThread[] }
+    ).threads;
+    assert.equal(
+      fedThreadsB.filter((t) => t.id.startsWith("remote::")).length,
+      0,
+      "aggregated remote threads must never be re-broadcast",
+    );
+
+    // 4. Transcript proxying through A reaches B's fixture content.
+    const transcript = (await (
+      await fetch(`${baseA}/threads/${remote!.id}/transcript`)
+    ).json()) as {
+      available: boolean;
+      items: Array<{ role: string; text: string }>;
+      next_cursor: number;
+    };
+    assert.equal(transcript.available, true);
+    assert.ok(transcript.items.some((it) => it.text.includes("远程节点上的任务")));
+
+    // 5. Remote takeover refuses with 409 while the remote lock is held.
+    const conflict = await fetch(`${baseA}/threads/${remote!.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "远程继续", mode: "resume_wait" }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(((await conflict.json()) as { code: string }).code, "SESSION_LOCKED");
+
+    // 6. Lock release on B propagates to A in near-real-time via federation SSE.
+    writeFileSync(transcriptPath, closedLine, { flag: "a" });
+    touch(transcriptPath, Date.now() + 1000);
+    await discoveryB.scanOnce();
+    await until("remote lock release propagates", async () => {
+      const ts = await listThreadsOn(baseA);
+      const t = ts.find((x) => x.id === remote!.id);
+      return Boolean(t && t.lock && t.lock.locked === false);
+    });
+
+    // 7. Federation admin endpoints reflect the live node.
+    const nodes = ((await (await fetch(`${baseA}/federation/nodes`)).json()) as {
+      nodes: Array<{ node_id: string; connected: boolean; thread_count: number }>;
+    }).nodes;
+    assert.equal(nodes.length, 1);
+    assert.equal(nodes[0].node_id, info.node_id);
+    assert.equal(nodes[0].connected, true);
+
+    // 8. Remote node going down flips its threads into the protective
+    //    remote_disconnected lock instead of silently unlocking.
+    await appB.close();
+    await until("protective remote_disconnected lock", async () => {
+      const ts = await listThreadsOn(baseA);
+      const t = ts.find((x) => x.id === remote!.id);
+      return Boolean(t && t.lock?.locked && t.lock.reason === "remote_disconnected");
+    });
+  } finally {
+    try {
+      await appA.close();
+    } catch {
+      // already closed
+    }
+    try {
+      await appB.close();
+    } catch {
+      // already closed
+    }
+    for (const dir of [dataA, dataB, claudeHome, repoDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+  }
+});
+
+test("federation with shared secret: authed discovery, no secret leak, loopback-only admin routes, remote:: takeover ids", async () => {
+  resetLiveEventBusForTest();
+  // HTTP header values must stay ASCII; the shared secret is no exception.
+  const SECRET = "fed-secret-e2e-9f3a";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-sec-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "cfx-sec-b-"));
+  const claudeHome = mkdtempSync(join(tmpdir(), "cfx-sec-claude-"));
+  mkdirSync(join(claudeHome, "projects", "C--repo"), { recursive: true });
+  mkdirSync(join(claudeHome, "sessions"), { recursive: true });
+
+  // B's observed session lives in a real git repo so worktree_fork works.
+  const repoDir = mkdtempSync(join(tmpdir(), "cfx-sec-repo-"));
+  const gitBin = resolveGitBinary();
+  const git = (args: string[]) =>
+    execFileSync(gitBin, args, { cwd: repoDir, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "test@local"]);
+  writeFileSync(join(repoDir, "README.md"), "# sec\n", "utf8");
+  git(["add", "-A"]);
+  git(["commit", "-m", "init"]);
+
+  const sessionId = "sess-sec-1";
+  const transcriptPath = join(claudeHome, "projects", "C--repo", `${sessionId}.jsonl`);
+  writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({
+      type: "user",
+      message: { content: "密钥保护的双机会话" },
+      cwd: repoDir,
+      timestamp: new Date().toISOString(),
+    })}\n`,
+    "utf8",
+  );
+  writeFileSync(
+    join(claudeHome, "sessions", `${sessionId}.json`),
+    JSON.stringify({ pid: process.pid, sessionId, cwd: repoDir }),
+    "utf8",
+  );
+  utimesSync(transcriptPath, new Date(), new Date());
+
+  const portA = await getFreePort();
+  const portB = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const baseB = `http://127.0.0.1:${portB}`;
+
+  // Node B: discovery on, protected by the shared secret, shim runtime.
+  const appB = await startHttpServer({
+    host: "127.0.0.1",
+    port: portB,
+    overrideDataDir: dataB,
+    threadManagerOptions: {
+      resolveLaunch: (runtime, spec) => ({
+        executable: runtime === "claude" ? CLAUDE_SHIM : process.execPath,
+        args: [],
+        cwd: spec.workdir,
+        env: { ...process.env },
+      }),
+    },
+    discoveryOptions: {
+      enabled: true,
+      claudeHome,
+      codexHome: join(claudeHome, "codex-empty"),
+      agyHomes: [],
+    },
+    federationOptions: { secret: SECRET },
+  });
+  const discoveryB = (
+    appB as unknown as { confluxDiscovery: { scanOnce(): Promise<void> } }
+  ).confluxDiscovery;
+  await discoveryB.scanOnce();
+
+  // Wrong/missing secret must be rejected by B's admission middleware.
+  const noSecret = await fetch(`${baseB}/api/federation/info`);
+  assert.equal(noSecret.status, 403);
+  const wrongSecret = await fetch(`${baseB}/api/federation/info`, {
+    headers: { "X-Conflux-Federation-Secret": "not-the-secret" },
+  });
+  assert.equal(wrongSecret.status, 403);
+
+  // Node A: aggregator enabled with the matching secret.
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 300,
+      manualPeers: [baseB],
+      secret: SECRET,
+      useTailscaleDetector: false,
+    },
+  });
+
+  const listThreadsOn = async (base: string): Promise<AgentThread[]> =>
+    ((await (await fetch(`${base}/threads`)).json()) as { threads: AgentThread[] }).threads;
+
+  try {
+    let remote: AgentThread | undefined;
+    await until("secret-protected discovery still aggregates", async () => {
+      const ts = await listThreadsOn(baseA);
+      remote = ts.find((t) => t.id.startsWith("remote::"));
+      return Boolean(remote);
+    });
+    assert.ok(remote);
+    assert.equal(remote!.external_session_id, sessionId);
+
+    // The nodes endpoint reports the secret's existence but never its value.
+    const nodesBody = await (await fetch(`${baseA}/federation/nodes`)).text();
+    assert.ok(!nodesBody.includes(SECRET), "plaintext secret must never echo");
+    const nodes = JSON.parse(nodesBody) as {
+      nodes: Array<{ connected: boolean }>;
+      settings: { has_secret: boolean; federation_secret?: string };
+    };
+    assert.equal(nodes.settings.has_secret, true);
+    assert.equal(nodes.settings.federation_secret, undefined);
+    assert.equal(nodes.nodes[0]?.connected, true);
+
+    // Loopback callers may mutate local admin state; the guard itself rejects
+    // every non-loopback address family used by LAN/Tailnet peers.
+    assert.equal(isLoopbackAddress("127.0.0.1"), true);
+    assert.equal(isLoopbackAddress("::1"), true);
+    assert.equal(isLoopbackAddress("::ffff:127.0.0.1"), true);
+    assert.equal(isLoopbackAddress("192.168.1.5"), false);
+    assert.equal(isLoopbackAddress("100.101.102.103"), false);
+    const putSettings = await fetch(`${baseA}/federation/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manual_peers: [baseB] }),
+    });
+    assert.equal(putSettings.status, 200);
+
+    // Invalid peer URLs are rejected before touching settings.
+    const badPeers = await fetch(`${baseA}/federation/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manual_peers: ["file:///etc/passwd"] }),
+    });
+    assert.equal(badPeers.status, 400);
+
+    // Connectivity diagnostics: authenticated RTT against the live peer.
+    const probeOk = await fetch(`${baseA}/federation/nodes/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: baseB }),
+    });
+    assert.equal(probeOk.status, 200);
+    const probeBody = (await probeOk.json()) as {
+      ok: boolean;
+      secret_valid: boolean;
+      rtt_ms: number;
+      version: string | null;
+      active_threads: number | null;
+      node_id: string | null;
+    };
+    assert.equal(probeBody.ok, true);
+    assert.equal(probeBody.secret_valid, true);
+    assert.ok(probeBody.rtt_ms >= 0);
+    assert.equal(probeBody.node_id, remote!.remote_node_id);
+    assert.ok(probeBody.version);
+    assert.ok((probeBody.active_threads ?? 0) >= 1);
+
+    // SSRF guard: probing public targets is refused outright.
+    for (const evil of ["https://evil.com", "http://8.8.8.8:9527", "file:///etc/passwd"]) {
+      const probeEvil = await fetch(`${baseA}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: evil }),
+      });
+      assert.equal(probeEvil.status, 400, `public target must be rejected: ${evil}`);
+    }
+
+    // Redirects are refused: a private target 302-ing to a public address
+    // must not turn the probe into an SSRF hop.
+    const redirectSrv = createHttpServer((req, res) => {
+      res.writeHead(302, { Location: "http://example.com/" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirectSrv.listen(0, "127.0.0.1", resolve));
+    const redirectAddr = redirectSrv.address();
+    const redirectPort = typeof redirectAddr === "object" && redirectAddr ? redirectAddr.port : 0;
+    try {
+      const probeRedirect = await fetch(`${baseA}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: `http://127.0.0.1:${redirectPort}` }),
+      });
+      const redirectBody = (await probeRedirect.json()) as { ok: boolean; error: string };
+      assert.equal(probeRedirect.status, 200);
+      assert.equal(redirectBody.ok, false, "a redirecting target must not count as reachable");
+      assert.match(redirectBody.error, /连接失败/);
+    } finally {
+      redirectSrv.close();
+    }
+
+    // A node configured with the WRONG secret reports the mismatch verdict.
+    const dataC = mkdtempSync(join(tmpdir(), "cfx-sec-c-"));
+    const portC = await getFreePort();
+    const appC = await startHttpServer({
+      host: "127.0.0.1",
+      port: portC,
+      overrideDataDir: dataC,
+      federationOptions: { secret: "definitely-not-the-secret" },
+    });
+    try {
+      const probeWrong = await fetch(`http://127.0.0.1:${portC}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: baseB }),
+      });
+      const wrongBody = (await probeWrong.json()) as {
+        ok: boolean;
+        secret_valid: boolean;
+        status: number;
+        error: string;
+      };
+      assert.equal(wrongBody.ok, false);
+      assert.equal(wrongBody.secret_valid, false, "403 from the peer means secret mismatch");
+      assert.equal(wrongBody.status, 403);
+      assert.match(wrongBody.error, /密钥/);
+    } finally {
+      try {
+        await appC.close();
+      } catch {
+        // already closed
+      }
+      try {
+        rmSync(dataC, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+
+    // The local serve toggle stays reachable for loopback callers (the CLI
+    // itself is absent here, so it reports a clean failure instead of running).
+    const serveRes = await fetch(`${baseA}/system/tailscale/serve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(serveRes.status, 200);
+    assert.equal(((await serveRes.json()) as { ok: boolean }).ok, false);
+
+    // Remote worktree_fork returns the new thread under the remote:: namespace
+    // so the frontend can route to it instead of hitting a local 404.
+    const fork = await fetch(`${baseA}/threads/${remote!.id}/takeover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "远程分叉", mode: "worktree_fork" }),
+    });
+    assert.equal(fork.status, 200);
+    const forkBody = (await fork.json()) as { mode: string; thread: AgentThread };
+    assert.equal(forkBody.mode, "worktree_fork");
+    assert.ok(
+      forkBody.thread.id.startsWith(`remote::${remote!.remote_node_id}::`),
+      "forked remote thread id must stay in the remote:: namespace",
+    );
+    assert.ok(forkBody.thread.worktree_path, "remote fork creates a real worktree on B");
+  } finally {
+    try {
+      await appA.close();
+    } catch {
+      // already closed
+    }
+    try {
+      await appB.close();
+    } catch {
+      // already closed
+    }
+    for (const dir of [dataA, dataB, claudeHome, repoDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+  }
+});

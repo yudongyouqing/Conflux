@@ -3,8 +3,17 @@ import type {
   ApprovalMode,
   ManagedDeliveryMode,
   RuntimeId,
+  TakeoverMode,
   WorkspaceCreateMode,
 } from "@conflux/shared";
+import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
+import { logger } from "../../log.js";
+import { MicaCliError } from "../../core/mica/client.js";
+import { getMicaBridge } from "../../core/mica/watcher.js";
+import { readTranscript } from "../../core/discovery/transcript-reader.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
+import { parseRemoteThreadId } from "../../core/federation/types.js";
+import { getSetting, setSetting } from "../../core/runtime-env.js";
 import { getProject, searchProjectFiles } from "../../core/projects.js";
 import {
   commitGitChanges,
@@ -55,7 +64,9 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
         ...(req.query.kind ? { kind: req.query.kind } : {}),
       };
       const threads = manager ? manager.listDecoratedThreads(opts) : listThreads(db, opts);
-      return reply.send({ threads });
+      const aggregator = getFederationAggregator(db);
+      const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+      return reply.send({ threads: [...threads, ...remoteThreads] });
     },
   );
 
@@ -81,19 +92,52 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   });
 
   app.get<{ Params: { id: string } }>("/threads/:id", async (req, reply) => {
+    const aggregator = getFederationAggregator(db);
+    const remote = aggregator?.resolveRemoteThread(req.params.id);
+    if (remote) {
+      return reply.send({
+        thread: remote.thread,
+        runs: [],
+        pending_approvals: [],
+        checkpoints: [],
+        queued_run_ids: [],
+      });
+    }
     const detail = requireManager().getThreadDetail(req.params.id);
     if (!detail) return sendHttpError(reply, 404, "thread not found");
     return reply.send(detail);
   });
 
-  app.delete<{ Params: { id: string }; Querystring: { remove_worktree?: string } }>(
+  app.delete<{ Params: { id: string }; Querystring: { remove_worktree?: string; close_mica?: string } }>(
     "/threads/:id",
     async (req, reply) => {
+      // Optional linkage: also close the bound Mica pane when the thread goes
+      // away. Best-effort and bridge-only (a missing bridge or a vanished
+      // pane never blocks deletion).
+      const closeMica = req.query.close_mica === "1" || req.query.close_mica === "true";
+      // Capture the binding before deletion; the pane only closes once the
+      // thread row is confirmed gone, so a failed/404 delete never kills a
+      // pane that still belongs to a live thread.
+      const paneId = closeMica ? (getThread(db, req.params.id)?.mica_pane_id ?? null) : null;
       const ok = await requireManager().deleteThread(req.params.id, {
         removeWorktree: req.query.remove_worktree === "1" || req.query.remove_worktree === "true",
       });
       if (!ok) return sendHttpError(reply, 404, "thread not found");
-      return reply.send({ ok: true });
+      let paneClosed = false;
+      if (paneId != null) {
+        const mica = getMicaBridge()?.client();
+        if (mica) {
+          try {
+            await mica.closePane(paneId);
+            paneClosed = true;
+          } catch (err) {
+            if (!(err instanceof MicaCliError && err.code === "bad_target")) {
+              logger.warn({ err, paneId }, "mica close on thread delete failed");
+            }
+          }
+        }
+      }
+      return reply.send({ ok: true, ...(paneClosed ? { pane_closed: true } : {}) });
     },
   );
 
@@ -417,4 +461,146 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
     const detected = await detectLocalPreviewUrls();
     return reply.send({ detected, saved_url: thread.preview_url ?? null });
   });
+
+  // ---- Local discovery: transcript sync, archive & unified-lock takeover ----
+
+  app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
+    "/threads/:id/transcript",
+    async (req, reply) => {
+      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
+      const limit = req.query.limit ? Number(req.query.limit) : 400;
+      const aggregator = getFederationAggregator(db);
+      if (parseRemoteThreadId(req.params.id) && aggregator) {
+        const remoteRes = await aggregator.fetchRemoteTranscript(
+          req.params.id,
+          Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+          Number.isFinite(limit) ? limit : 400,
+        );
+        if (!remoteRes) return sendHttpError(reply, 502, "远程节点 transcript 拉取失败");
+        return reply.send(remoteRes);
+      }
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const coordinator = getDiscoveryCoordinator(db);
+      coordinator?.markThreadActive(thread.id);
+      const res = readTranscript(
+        {
+          thread_id: thread.id,
+          runtime: thread.runtime,
+          transcript_path: thread.transcript_path ?? null,
+        },
+        {
+          cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+          limit: Number.isFinite(limit) ? limit : 400,
+        },
+      );
+      return reply.send(res);
+    },
+  );
+
+  app.get<{ Querystring: { q?: string; runtime?: string; limit?: string } }>(
+    "/threads/archive",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return reply.send({ sessions: [] });
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const sessions = coordinator.searchArchivedSessions(
+        req.query.q ?? "",
+        req.query.runtime,
+        Number.isFinite(limit) ? limit : 50,
+      );
+      return reply.send({ sessions });
+    },
+  );
+
+  app.post<{ Body: { runtime: RuntimeId; external_session_id: string } }>(
+    "/threads/archive/import",
+    async (req, reply) => {
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
+      if (!req.body?.external_session_id?.trim()) {
+        return sendHttpError(reply, 400, "external_session_id is required");
+      }
+      const thread = coordinator.importArchivedSession({
+        runtime: req.body.runtime,
+        external_session_id: req.body.external_session_id.trim(),
+      });
+      if (!thread) return sendHttpError(reply, 404, "archived session not found");
+      const manager = getThreadManager();
+      const decorated = manager ? manager.decorateThread(thread) : thread;
+      publishLiveEvent({
+        type: "thread.updated",
+        project_id: decorated.project_id,
+        thread_id: decorated.id,
+        payload: { action: "archive_imported", thread: decorated },
+      });
+      return reply.code(201).send({ thread: decorated });
+    },
+  );
+
+  app.get("/settings/takeover", async (_req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    // The setting is plain app_settings storage; readable without discovery.
+    const mode = coordinator
+      ? coordinator.getTakeoverMode()
+      : getSetting(db, "takeover_mode") === "worktree_fork"
+        ? "worktree_fork"
+        : "resume_wait";
+    return reply.send({ takeover_mode: mode });
+  });
+
+  app.put<{ Body: { takeover_mode?: TakeoverMode } }>("/settings/takeover", async (req, reply) => {
+    const mode = req.body?.takeover_mode;
+    if (mode !== "resume_wait" && mode !== "worktree_fork") {
+      return sendHttpError(reply, 400, "takeover_mode must be resume_wait | worktree_fork");
+    }
+    const coordinator = getDiscoveryCoordinator(db);
+    if (coordinator) {
+      coordinator.setTakeoverMode(mode);
+    } else {
+      setSetting(db, "takeover_mode", mode);
+    }
+    return reply.send({ takeover_mode: mode });
+  });
+
+  app.post<{ Params: { id: string }; Body: { prompt?: string; mode?: TakeoverMode } }>(
+    "/threads/:id/takeover",
+    async (req, reply) => {
+      const aggregator = getFederationAggregator(db);
+      if (parseRemoteThreadId(req.params.id) && aggregator) {
+        const remoteRes = await aggregator.remoteTakeover(req.params.id, {
+          prompt: req.body?.prompt ?? "",
+          mode: req.body?.mode,
+        });
+        if (!remoteRes.ok) {
+          if (remoteRes.status === 409) {
+            return reply.code(409).send({
+              code: "SESSION_LOCKED",
+              message: remoteRes.reason,
+              lock: remoteRes.lock ?? null,
+            });
+          }
+          return sendHttpError(reply, remoteRes.status, remoteRes.reason);
+        }
+        return reply.send(remoteRes);
+      }
+      const coordinator = getDiscoveryCoordinator(db);
+      if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
+      const res = await coordinator.takeover(req.params.id, {
+        prompt: req.body?.prompt ?? "",
+        mode: req.body?.mode,
+      });
+      if (!res.ok) {
+        if (res.status === 409) {
+          return reply.code(409).send({
+            code: "SESSION_LOCKED",
+            message: res.reason,
+            lock: res.lock ?? null,
+          });
+        }
+        return sendHttpError(reply, res.status, res.reason);
+      }
+      return reply.send(res);
+    },
+  );
 }

@@ -10,7 +10,7 @@
   <p><b>Local-first · Session graph · Async messaging · MCP/HTTP/CLI, one core · macOS/Windows/Linux</b></p>
   <p><a href="#screenshots">Screenshots</a> · <a href="#not-a-chat-shell--a-graph-of-sessions">Why</a> · <a href="#-quick-start">Quick start</a> · <a href="#-architecture">Architecture</a> · <a href="#-claude-code-integration">Claude Code</a> · <a href="#-data-and-configuration">Data</a> · <a href="#-roadmap">Roadmap</a></p>
   <p>
-    <img src="https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white" alt="Electron">
+    <img src="https://img.shields.io/badge/Tauri-v2-FFC131?logo=tauri&logoColor=white" alt="Tauri v2">
     <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React">
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js">
     <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
@@ -78,7 +78,7 @@ git clone https://github.com/yudongyouqing/Conflux.git
 cd Conflux
 npm ci
 
-# Start the desktop client (launches the API server + Vite, opens Electron when ready)
+# Start the desktop client (builds, reuses/launches the local server, opens the Tauri v2 window when ready)
 npm run dev:desktop
 ```
 
@@ -111,7 +111,7 @@ Messages expose wake attempts and manual retry. The runtime page manages instanc
 ```mermaid
 flowchart LR
     subgraph client["Clients"]
-        desktop["Electron shell<br/>apps/desktop"]
+        desktop["Tauri v2 shell<br/>apps/desktop-tauri"]
         web["React workspace<br/>apps/web · React Flow"]
     end
     subgraph server["apps/server · Fastify"]
@@ -129,11 +129,11 @@ flowchart LR
     core --> db
 ```
 
-In development mode the Electron main process starts the API and Vite services and loads the desktop window once health checks pass. Core business logic lives in `apps/server/src/core`; the HTTP, MCP, and CLI adapters call the same core operations, keeping data behavior consistent across interfaces. Shared TypeScript types live in `packages/shared`.
+In development mode the Tauri shell builds and reuses or launches the local API server (plus Vite for `dev:web-stack`) and loads the desktop window once the health checks pass. Core business logic lives in `apps/server/src/core`; the HTTP, MCP, and CLI adapters call the same core operations, keeping data behavior consistent across interfaces. Shared TypeScript types live in `packages/shared`.
 
 ```text
 apps/
-  desktop/       Electron main process and desktop development runtime
+  desktop-tauri/ Tauri v2 desktop shell (Rust) and desktop development runtime
   server/        Fastify API, SQLite core, MCP server, and CLI
   web/           React workspace built with Vite and React Flow
 packages/
@@ -258,18 +258,18 @@ npx tsx apps/server/src/index.ts data clear --sessions --messages --context
 
 ## 📦 Releases and Installers
 
-GitHub Actions builds Windows NSIS, macOS DMG / ZIP, and Linux AppImage releases from `v*` tags and publishes them to GitHub Releases for `electron-updater`. Without signing Secrets the workflow still produces unsigned artifacts. Windows signing uses `WINDOWS_CSC_LINK` / `WINDOWS_CSC_KEY_PASSWORD`; macOS signing uses `MAC_CSC_LINK` / `MAC_CSC_KEY_PASSWORD`, and notarization also requires `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, and `APPLE_TEAM_ID`. Store certificates securely in GitHub Actions Secrets, not in the repository; signing and updates still require testing on real devices.
+GitHub Actions builds Tauri v2 installers from `v*` tags and publishes them to GitHub Releases: Windows NSIS / MSI, macOS DMG, and Linux AppImage / deb / rpm. Artifacts are currently unsigned (no signing secrets are wired into the workflow), and the Electron-era `electron-updater` auto-update chain was retired together with the old shell — installing a new version means downloading the latest installer. Store any future signing certificates in GitHub Actions Secrets, never in the repository; signing and updates still require testing on real devices.
 
 ```bash
-npm run package:desktop:dir   # unpacked directory for the current platform
-npm run package:desktop       # Windows NSIS installer
+npm run build:desktop        # build the full desktop bundle
+npm run package:desktop       # package Tauri v2 installers for the current platform
 ```
 
-Artifacts are written to `release/` (ignored by Git). Windows local packaging also requires a checkout path without spaces; `@electron/rebuild` cannot produce `better_sqlite3.node` from a path such as `C:\Project folder\Conflux`. Use a path such as `C:\src\Conflux` and install Visual Studio C++ Build Tools, or use the repository Windows CI when the local path or toolchain is unsuitable.
+Installers land under `apps/desktop-tauri/src-tauri/target/release/bundle/` (ignored by Git); CI additionally copies them to per-run `release/` artifacts. Local packaging needs the Rust toolchain and Node.js >= 22. If native-module builds misbehave on your machine (for example a Windows checkout path with spaces), prefer the repository CI, which stages the server bundle and prunes foreign-platform prebuilds before bundling.
 
 ## 🗺 Roadmap
 
-- ✅ Electron desktop shell, service lifecycle, port diagnostics, secure window boundary
+- ✅ Tauri v2 desktop shell (the Electron shell is retired), service lifecycle, port diagnostics, secure window boundary
 - ✅ React + Vite + React Flow workspace, Fastify API, MCP + hooks
 - ✅ Claude Code / Codex liveness, resume lineage, async collaboration messages, auto-wake
 - ✅ Versioned data transfer, legacy directory migration, stable error codes, secret scanning
@@ -285,7 +285,7 @@ See [project follow-ups](PROJECT-TODO.md) and the [performance baseline](PERFORM
 
 ```bash
 npm run build            # Build shared → server → web
-npm run dev:desktop      # Electron desktop dev mode (recommended entry)
+npm run dev:desktop      # Tauri v2 desktop dev mode (recommended entry)
 npm run dev:all          # Alias of dev:desktop
 npm run dev:web-stack    # Browser-only dev stack (server + Vite in parallel)
 npm run dev:server       # Server only

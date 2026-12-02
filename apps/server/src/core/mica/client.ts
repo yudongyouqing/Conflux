@@ -1,5 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import type { MicaBadgeState, MicaPaneInfo, MicaReadResult } from "@conflux/shared";
+import type {
+  MicaBadgeState,
+  MicaPaneInfo,
+  MicaReadResult,
+  MicaSplitDirection,
+} from "@conflux/shared";
 
 /**
  * Thin typed wrapper around the Mica CLI control channel.
@@ -60,6 +65,8 @@ export const MICA_TIMEOUTS = {
   send: 5_000,
   read: 8_000,
   spawnPane: 15_000,
+  closePane: 8_000,
+  title: 5_000,
 } as const;
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
@@ -154,6 +161,27 @@ export interface MicaOpenPaneOptions {
   env?: Record<string, string>;
 }
 
+export interface MicaSplitPaneOptions {
+  /** Anchor pane; omitted targets the focused pane of the active tab. */
+  targetPaneId?: number;
+  direction?: MicaSplitDirection;
+  cwd: string;
+  command?: string;
+  env?: Record<string, string>;
+}
+
+export interface MicaTitleOptions {
+  /** Custom tab title text; mutually exclusive with clear. */
+  set?: string;
+  /** Drop the custom title and fall back to the shell/OSC title. */
+  clear?: boolean;
+}
+
+export interface MicaTitleResult {
+  title: string;
+  tab_index: number;
+}
+
 export interface MicaBadgeOptions {
   state: MicaBadgeState;
   text?: string | null;
@@ -189,10 +217,22 @@ function throwForExit(label: string, res: MicaRunResult): void {
 export interface MicaClient {
   list(): Promise<MicaListResult>;
   openPane(opts: MicaOpenPaneOptions): Promise<MicaPaneInfo>;
+  splitPane(opts: MicaSplitPaneOptions): Promise<MicaPaneInfo>;
+  closePane(paneId: number): Promise<void>;
+  setTitle(paneId: number, opts: MicaTitleOptions): Promise<MicaTitleResult>;
   focus(paneId: number): Promise<void>;
   send(paneId: number, text: string, opts?: { literal?: boolean }): Promise<void>;
   read(paneId: number, opts?: { scrollback?: boolean; lines?: number }): Promise<MicaReadResult>;
   setBadge(paneId: number, badge: MicaBadgeOptions): Promise<void>;
+}
+
+/** Mica injects MICA_PANE_ID itself and rejects external overrides; Windows
+ * env vars are case-insensitive, so match either casing. */
+function pushEnvArgs(args: string[], env?: Record<string, string>): void {
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (key.toUpperCase() === "MICA_PANE_ID") continue;
+    args.push("--env", `${key}=${value}`);
+  }
 }
 
 export function createMicaClient(runner: MicaRunner): MicaClient {
@@ -213,12 +253,7 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
     async openPane(opts) {
       const args = [opts.mode === "window" ? "new-window" : "new-tab", "--cwd", opts.cwd];
       if (opts.command) args.push("--command", opts.command);
-      for (const [key, value] of Object.entries(opts.env ?? {})) {
-        // Mica injects MICA_PANE_ID itself and rejects external overrides;
-        // Windows env vars are case-insensitive, so match either casing.
-        if (key.toUpperCase() === "MICA_PANE_ID") continue;
-        args.push("--env", `${key}=${value}`);
-      }
+      pushEnvArgs(args, opts.env);
       args.push("--json");
       const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.spawnPane });
       throwForExit(args[0], res);
@@ -227,6 +262,41 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
         throw new MicaCliError("invalid_output", `mica ${args[0]} 返回的 pane 信息不完整`, res.stdout);
       }
       return pane;
+    },
+
+    async splitPane(opts) {
+      const args = ["split"];
+      if (typeof opts.targetPaneId === "number") args.push("--target", String(opts.targetPaneId));
+      args.push("--direction", opts.direction ?? "right", "--cwd", opts.cwd);
+      if (opts.command) args.push("--command", opts.command);
+      pushEnvArgs(args, opts.env);
+      args.push("--json");
+      const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.spawnPane });
+      throwForExit("split", res);
+      const pane = parseJsonOutput<MicaPaneInfo>("split", res.stdout);
+      if (typeof pane?.pane_id !== "number") {
+        throw new MicaCliError("invalid_output", "mica split 返回的 pane 信息不完整", res.stdout);
+      }
+      return pane;
+    },
+
+    async closePane(paneId) {
+      // Closing the last pane of the last tab exits the Mica process — the
+      // caller decides whether that is wanted; bad_target just means the pane
+      // is already gone.
+      const res = await runner.exec(["close", `--pane=${paneId}`], { timeoutMs: MICA_TIMEOUTS.closePane });
+      throwForExit("close", res);
+    },
+
+    async setTitle(paneId, opts) {
+      const args = ["title", `--pane=${paneId}`];
+      if (opts.clear) args.push("--clear");
+      else if (opts.set != null) args.push("--set", opts.set);
+      else throw new MicaCliError("cli_error", "title requires set or clear");
+      args.push("--json");
+      const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.title });
+      throwForExit("title", res);
+      return parseJsonOutput<MicaTitleResult>("title", res.stdout);
     },
 
     async focus(paneId) {

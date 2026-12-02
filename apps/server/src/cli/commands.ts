@@ -56,6 +56,9 @@ export function buildCli(_argv?: string[]): Command {
         port: resolveHttpPort(port),
         scope: g.scope,
         overrideDataDir: g.dataDir,
+        // Real CLI homes are only scanned by the user-facing serve entry.
+        discoveryOptions: { enabled: true, enableMicaAutoMatch: true },
+        federationOptions: { enabled: true, useTailscaleDetector: true },
       });
       const shutdown = async () => {
         await app.close();

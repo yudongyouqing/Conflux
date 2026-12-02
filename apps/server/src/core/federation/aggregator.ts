@@ -1,0 +1,502 @@
+import type { AgentThread, TakeoverMode } from "@conflux/shared";
+import type { DB } from "../db.js";
+import { logger } from "../../log.js";
+import { publishLiveEvent } from "../event-bus.js";
+import type { ThreadTranscriptResponse } from "@conflux/shared";
+import {
+  getFederationSettings,
+  getOrCreateFederationNodeId,
+  parseRemoteThreadId,
+  remoteThreadId,
+} from "./types.js";
+import { PeerProber, type DiscoveredFederationNode } from "./peer-prober.js";
+import type { TailscaleDetector } from "../tailscale/detector.js";
+
+const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15_000];
+
+export interface FederationAggregatorOptions {
+  port: number;
+  detector?: TailscaleDetector | null;
+  probeIntervalMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+interface NodeSession {
+  nodeId: string;
+  baseUrl: string;
+  hostname: string;
+  /** Manual peers can be un-configured; auto-discovered ones cannot. */
+  origin: "manual" | "tailscale";
+  secret: string;
+  threads: Map<string, AgentThread>;
+  connected: boolean;
+  abort: AbortController | null;
+  reconnectTimer: NodeJS.Timeout | null;
+  backoffIdx: number;
+}
+
+/**
+ * Aggregates remote Conflux nodes discovered on the Tailnet / LAN:
+ * - one SSE subscription per node (`/api/federation/events`) with exponential
+ *   backoff reconnect;
+ * - remote threads exposed under conflict-free `remote::<node>::<thread>` ids
+ *   while keeping `remote_node_id` / `remote_thread_id` for transparent proxying;
+ * - end-to-end lock sync: remote `session.lock_changed` flips the local UI lock
+ *   immediately; a dropped SSE stream puts every thread of that node into a
+ *   protective `remote_disconnected` lock until the snapshot recovers.
+ */
+export class FederationAggregator {
+  readonly db: DB;
+  private readonly opts: FederationAggregatorOptions;
+  private readonly fetchImpl: typeof fetch;
+  private readonly sessions = new Map<string, NodeSession>();
+  private prober: PeerProber | null = null;
+  private stopped = false;
+
+  constructor(db: DB, opts: FederationAggregatorOptions) {
+    this.db = db;
+    this.opts = opts;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  start(): void {
+    if (this.prober || this.stopped) return;
+    this.prober = new PeerProber({
+      manualPeers: () => getFederationSettings(this.db).manual_peers,
+      detector: this.opts.detector ?? null,
+      // Both flags are re-read from settings every round so config changes
+      // apply without restarting the aggregator.
+      autoDiscovery: () => getFederationSettings(this.db).auto_discovery,
+      authHeaders: () => this.authHeaders(),
+      intervalMs: this.opts.probeIntervalMs,
+      selfNodeId: () => getOrCreateFederationNodeId(this.db),
+      ownPort: () => this.opts.port,
+      fetchImpl: this.fetchImpl,
+      onNodeFound: (node) => this.connectNode(node),
+      onNodeLost: (nodeId) => this.markNodeDisconnected(nodeId, "probe lost"),
+    });
+    this.prober.start();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.prober?.stop();
+    this.prober = null;
+    for (const session of this.sessions.values()) {
+      this.teardownSession(session);
+    }
+    this.sessions.clear();
+  }
+
+  refreshDiscovery(): void {
+    this.pruneRemovedPeers();
+    this.prober?.refreshNow();
+  }
+
+  /** Drop manual-peer sessions whose base URL was removed from settings. */
+  private pruneRemovedPeers(): void {
+    const keep = new Set(getFederationSettings(this.db).manual_peers.map((p) => p.trim().replace(/\/+$/, "")));
+    for (const [nodeId, session] of [...this.sessions.entries()]) {
+      if (session.origin !== "manual" || keep.has(session.baseUrl)) continue;
+      this.teardownSession(session);
+      this.sessions.delete(nodeId);
+      publishLiveEvent({ type: "federation.updated", payload: { action: "node_removed", node_id: nodeId } });
+    }
+  }
+
+  listDiscoveredNodes(): Array<{
+    node_id: string;
+    base_url: string;
+    hostname: string;
+    connected: boolean;
+    thread_count: number;
+  }> {
+    return [...this.sessions.values()].map((s) => ({
+      node_id: s.nodeId,
+      base_url: s.baseUrl,
+      hostname: s.hostname,
+      connected: s.connected,
+      thread_count: s.threads.size,
+    }));
+  }
+
+  private secret(): string {
+    return getFederationSettings(this.db).federation_secret;
+  }
+
+  private authHeaders(): Record<string, string> {
+    const secret = this.secret();
+    return secret ? { "X-Conflux-Federation-Secret": secret } : {};
+  }
+
+  private connectNode(node: DiscoveredFederationNode): void {
+    const existing = this.sessions.get(node.info.node_id);
+    if (existing) {
+      if (existing.baseUrl !== node.base_url) existing.baseUrl = node.base_url;
+      return;
+    }
+    const session: NodeSession = {
+      nodeId: node.info.node_id,
+      baseUrl: node.base_url,
+      hostname: node.info.hostname || node.base_url,
+      origin: getFederationSettings(this.db).manual_peers.some(
+        (p) => p.trim().replace(/\/+$/, "") === node.base_url,
+      )
+        ? "manual"
+        : "tailscale",
+      secret: this.secret(),
+      threads: new Map(),
+      connected: false,
+      abort: null,
+      reconnectTimer: null,
+      backoffIdx: 0,
+    };
+    this.sessions.set(session.nodeId, session);
+    void this.syncThreadSnapshot(session);
+    void this.consumeEvents(session);
+  }
+
+  private teardownSession(session: NodeSession): void {
+    session.abort?.abort();
+    session.abort = null;
+    if (session.reconnectTimer) {
+      clearTimeout(session.reconnectTimer);
+      session.reconnectTimer = null;
+    }
+  }
+
+  private markNodeDisconnected(nodeId: string, reason: string): void {
+    const session = this.sessions.get(nodeId);
+    if (!session) return;
+    if (!session.connected && session.threads.size === 0) return;
+    logger.info({ nodeId, reason }, "federation node disconnected");
+    session.connected = false;
+    this.teardownSession(session);
+    // Protective lock: while the remote node is unreachable we cannot know its
+    // real state, so writes must stay blocked instead of racing a ghost.
+    const now = new Date().toISOString();
+    for (const thread of session.threads.values()) {
+      thread.lock = {
+        locked: true,
+        reason: "remote_disconnected",
+        source: "remote_federation",
+        host: thread.host,
+        updated_at: now,
+      };
+      publishLiveEvent({
+        type: "session.lock_changed",
+        thread_id: thread.id,
+        payload: { lock: thread.lock },
+      });
+    }
+    publishLiveEvent({ type: "federation.updated", payload: { action: "node_disconnected", node_id: nodeId } });
+    this.scheduleReconnect(session);
+  }
+
+  private scheduleReconnect(session: NodeSession): void {
+    if (this.stopped || session.reconnectTimer) return;
+    const delay = RECONNECT_BACKOFF_MS[Math.min(session.backoffIdx, RECONNECT_BACKOFF_MS.length - 1)];
+    session.backoffIdx += 1;
+    session.reconnectTimer = setTimeout(() => {
+      session.reconnectTimer = null;
+      void this.syncThreadSnapshot(session).then((ok) => {
+        if (ok) {
+          session.backoffIdx = 0;
+          void this.consumeEvents(session);
+        } else {
+          this.scheduleReconnect(session);
+        }
+      });
+    }, delay);
+    session.reconnectTimer.unref?.();
+  }
+
+  private toRemoteThread(session: NodeSession, thread: AgentThread): AgentThread {
+    const lock = thread.lock
+      ? { ...thread.lock, ...(thread.lock.locked ? { source: "remote_federation" as const } : {}) }
+      : undefined;
+    return {
+      ...thread,
+      id: remoteThreadId(session.nodeId, thread.id),
+      host: session.hostname,
+      ...(lock ? { lock } : {}),
+      remote_node_id: session.nodeId,
+      remote_thread_id: thread.id,
+      // Remote Mica pane IDs belong to the origin machine and must never
+      // collide with or control panes on this host.
+      mica_pane_id: null,
+      project_id: null,
+      project_name: null,
+      room_ids: [],
+    };
+  }
+
+  private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
+        signal: AbortSignal.timeout(1500),
+        headers: { ...this.authHeaders(), Accept: "application/json" },
+      });
+      if (!res.ok) return false;
+      const body = (await res.json()) as { threads: AgentThread[] };
+      const nextThreads = new Map<string, AgentThread>();
+      for (const thread of body.threads ?? []) {
+        nextThreads.set(thread.id, this.toRemoteThread(session, thread));
+      }
+      session.threads = nextThreads;
+      session.connected = true;
+      publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
+      for (const thread of nextThreads.values()) {
+        publishLiveEvent({
+          type: "thread.updated",
+          thread_id: thread.id,
+          payload: { action: "remote_synced", thread },
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async consumeEvents(session: NodeSession): Promise<void> {
+    if (this.stopped) return;
+    session.abort?.abort();
+    const abort = new AbortController();
+    session.abort = abort;
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/events`, {
+        signal: abort.signal,
+        headers: { ...this.authHeaders(), Accept: "text/event-stream" },
+      });
+      if (!res.ok || !res.body) {
+        this.scheduleReconnect(session);
+        return;
+      }
+      session.connected = true;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sep = buffer.indexOf("\n\n");
+        while (sep >= 0) {
+          const frame = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+          this.handleRemoteFrame(session, frame);
+          sep = buffer.indexOf("\n\n");
+        }
+      }
+      // Clean EOF: treat as a disconnect and retry.
+      this.markNodeDisconnected(session.nodeId, "sse eof");
+    } catch (err) {
+      if (abort.signal.aborted || this.stopped) return;
+      logger.debug({ err, nodeId: session.nodeId }, "federation sse dropped");
+      this.markNodeDisconnected(session.nodeId, "sse error");
+    }
+  }
+
+  private handleRemoteFrame(session: NodeSession, frame: string): void {
+    let envelope: { type?: string; thread_id?: string | null; payload?: Record<string, unknown> } | null =
+      null;
+    for (const line of frame.split("\n")) {
+      if (!line.startsWith("data:")) continue;
+      try {
+        envelope = JSON.parse(line.slice(5).trim());
+      } catch {
+        return;
+      }
+    }
+    if (!envelope?.type) return;
+    const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
+    switch (envelope.type) {
+      case "thread.updated": {
+        const thread = envelope.payload?.thread as AgentThread | undefined;
+        if (!thread?.id) return;
+        // Ignore threads that already carry a remote namespace: a node must
+        // never re-broadcast another node's threads (loop prevention).
+        if (thread.id.startsWith("remote::")) return;
+        const prev = session.threads.get(thread.id);
+        const next = this.toRemoteThread(session, thread);
+        // Event ordering vs lock_changed is not guaranteed; never let a
+        // lock-less update snapshot erase a fresher lock verdict.
+        if (!next.lock && prev?.lock) next.lock = prev.lock;
+        session.threads.set(thread.id, next);
+        publishLiveEvent({
+          type: "thread.updated",
+          thread_id: remoteThreadId(session.nodeId, thread.id),
+          payload: { action: "remote_updated", thread: next },
+        });
+        return;
+      }
+      case "session.lock_changed": {
+        if (!rawThreadId) return;
+        if (rawThreadId.startsWith("remote::")) return;
+        const remote = session.threads.get(rawThreadId);
+        const lock = (envelope.payload?.lock ?? undefined) as
+          | AgentThread["lock"]
+          | undefined;
+        if (!remote) return;
+        remote.lock = lock
+          ? { ...lock, ...(lock.locked ? { source: "remote_federation" as const } : {}) }
+          : undefined;
+        remote.state = remote.lock?.locked ? "running" : remote.state === "running" ? "idle" : remote.state;
+        publishLiveEvent({
+          type: "session.lock_changed",
+          thread_id: remote.id,
+          payload: { lock: remote.lock },
+        });
+        return;
+      }
+      case "transcript.delta": {
+        if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+        const remote = session.threads.get(rawThreadId);
+        if (!remote) return;
+        publishLiveEvent({
+          type: "transcript.delta",
+          thread_id: remote.id,
+          payload: envelope.payload ?? {},
+        });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  getRemoteThreads(): AgentThread[] {
+    const out: AgentThread[] = [];
+    for (const session of this.sessions.values()) {
+      out.push(...session.threads.values());
+    }
+    return out;
+  }
+
+  resolveRemoteThread(id: string): { session: NodeSession; thread: AgentThread } | null {
+    const parsed = parseRemoteThreadId(id);
+    if (!parsed) return null;
+    const session = this.sessions.get(parsed.node_id);
+    if (!session) return null;
+    const thread = session.threads.get(parsed.thread_id);
+    if (!thread) return null;
+    return { session, thread };
+  }
+
+  async fetchRemoteTranscript(
+    id: string,
+    cursor: number,
+    limit: number,
+  ): Promise<ThreadTranscriptResponse | null> {
+    const resolved = this.resolveRemoteThread(id);
+    if (!resolved) return null;
+    try {
+      const res = await this.fetchImpl(
+        `${resolved.session.baseUrl}/api/federation/threads/${encodeURIComponent(
+          resolved.thread.remote_thread_id ?? id,
+        )}/transcript?cursor=${cursor}&limit=${limit}`,
+        {
+          signal: AbortSignal.timeout(3000),
+          headers: { ...this.authHeaders(), Accept: "application/json" },
+        },
+      );
+      if (!res.ok) return null;
+      const body = (await res.json()) as ThreadTranscriptResponse;
+      return { ...body, thread_id: id };
+    } catch {
+      return null;
+    }
+  }
+
+  async remoteTakeover(
+    id: string,
+    input: { prompt: string; mode?: TakeoverMode },
+  ): Promise<
+    | { ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }
+    | { ok: false; status: number; reason: string; lock?: AgentThread["lock"] }
+  > {
+    const resolved = this.resolveRemoteThread(id);
+    if (!resolved) return { ok: false, status: 404, reason: "remote thread not found" };
+    try {
+      const res = await this.fetchImpl(
+        `${resolved.session.baseUrl}/api/federation/threads/${encodeURIComponent(
+          resolved.thread.remote_thread_id ?? id,
+        )}/takeover`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(15_000),
+          headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify(input),
+        },
+      );
+      const body = (await res.json()) as {
+        ok?: boolean;
+        mode?: TakeoverMode;
+        thread?: AgentThread;
+        pid?: number | null;
+        reason?: string;
+        lock?: AgentThread["lock"];
+      };
+      if (!res.ok || !body.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          reason: body.reason ?? `remote takeover failed (${res.status})`,
+          ...(body.lock ? { lock: body.lock } : {}),
+        };
+      }
+      // The remote returns its LOCAL thread shape; rewrap it into the
+      // remote:: namespace so the frontend can route/jump to it correctly.
+      const rawThread = body.thread ?? resolved.thread;
+      const localId =
+        body.thread?.id ?? parseRemoteThreadId(id)?.thread_id ?? rawThread.id;
+      const remoteThread = this.toRemoteThread(resolved.session, { ...rawThread, id: localId });
+      if (body.thread?.id) {
+        // A worktree_fork created a brand-new remote thread: cache it under
+        // its own id so it shows up in the aggregated list immediately.
+        resolved.session.threads.set(body.thread.id, remoteThread);
+      }
+      return {
+        ok: true,
+        mode: body.mode ?? input.mode ?? "resume_wait",
+        thread: remoteThread,
+        ...(body.pid !== undefined ? { pid: body.pid } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        reason: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async forwardMeshCall(
+    id: string,
+    input: { from_thread: string; question: string; context?: string | null },
+  ): Promise<{ ok: boolean; status: number; message: unknown; reason?: string }> {
+    const parsed = parseRemoteThreadId(id);
+    const session = parsed ? this.sessions.get(parsed.node_id) : null;
+    if (!session || !parsed) {
+      return { ok: false, status: 404, message: null, reason: "remote node not found" };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/mesh/calls`, {
+        method: "POST",
+        signal: AbortSignal.timeout(5000),
+        headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ ...input, to_thread: parsed.thread_id }),
+      });
+      const body = (await res.json()) as Record<string, unknown>;
+      return { ok: res.ok, status: res.status, message: body };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: null,
+        reason: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+}
