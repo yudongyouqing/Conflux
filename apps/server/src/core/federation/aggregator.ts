@@ -222,6 +222,9 @@ export class FederationAggregator {
       ...(lock ? { lock } : {}),
       remote_node_id: session.nodeId,
       remote_thread_id: thread.id,
+      // Remote Mica pane IDs belong to the origin machine and must never
+      // collide with or control panes on this host.
+      mica_pane_id: null,
       project_id: null,
       project_name: null,
       room_ids: [],
@@ -422,7 +425,7 @@ export class FederationAggregator {
         )}/takeover`,
         {
           method: "POST",
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(15_000),
           headers: { ...this.authHeaders(), "Content-Type": "application/json" },
           body: JSON.stringify(input),
         },

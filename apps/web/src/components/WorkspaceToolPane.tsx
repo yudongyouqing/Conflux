@@ -4,6 +4,7 @@ import {
   AppWindow,
   Check,
   ChevronLeft,
+  Columns2,
   Copy,
   ExternalLink,
   FileCode2,
@@ -178,26 +179,41 @@ function formatMicaSnapshotPrompt(
   ].join("\n");
 }
 
+/** Newlines and control characters never belong in a shell one-liner. */
+function stripShellUnsafe(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+/** POSIX single-quote escaping (a lone quote stays literal via the quote-backslash-quote dance). */
+function posixQuoted(raw: string): string {
+  const escaped = stripShellUnsafe(raw).replace(/'/g, "'\\''");
+  return `'${escaped}'`;
+}
+
 /**
  * One-liner to jump onto the machine that actually owns a federated thread:
  * ssh in, cd into its workdir, and resume the exact external session there.
+ * Paths with spaces / quotes / dollar signs stay literal, and control
+ * characters are stripped so nothing can escape the intended command.
  */
 export function buildRemoteSshCommand(thread: AgentThread): string {
   const sessionId = thread.external_session_id ?? thread.remote_thread_id ?? thread.id;
   const resume =
     thread.runtime === "codex"
-      ? `codex exec resume ${sessionId}`
+      ? `codex exec resume ${posixQuoted(sessionId)}`
       : thread.runtime === "claude"
-        ? `claude --resume ${sessionId}`
-        : `agy chat --resume ${sessionId}`;
-  return `ssh ${thread.host} "cd ${thread.workdir} && ${resume}"`;
+        ? `claude --resume ${posixQuoted(sessionId)}`
+        : `agy chat --resume ${posixQuoted(sessionId)}`;
+  return `ssh ${stripShellUnsafe(thread.host)} "cd ${posixQuoted(thread.workdir)} && ${resume}"`;
 }
 
 /** Threads federated from a remote node carry federation markers. */
 export function isRemoteFederatedThread(thread: AgentThread): boolean {
-  const extra = thread as AgentThread & { remote_node_id?: string | null };
+  const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
   return (
     extra.remote_node_id != null ||
+    extra.origin === "remote" ||
     thread.id.startsWith("remote::")
   );
 }
@@ -278,7 +294,7 @@ export function WorkspaceToolPane({
   }, [exitAlertKey]);
   const micaSnapshot = useMicaSnapshot(
     remoteFederated ? null : thread.id,
-    tool === "term" && !remoteFederated && micaView === "mica" && thread.mica_pane_id != null,
+    tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
   );
 
   // ---- File Explorer State ----
@@ -1126,16 +1142,21 @@ export function WorkspaceToolPane({
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
     };
 
-    const handleMicaOpen = async () => {
+    const handleMicaOpen = async (mode: "tab" | "split" = "tab") => {
       setMicaBusy(true);
       setMicaNotice(null);
       try {
-        const res = await api.openInMica(thread.id, { mode: "tab" });
+        const res = await api.openInMica(
+          thread.id,
+          mode === "split" ? { mode: "split", direction: "right" } : { mode: "tab" },
+        );
         setMicaNotice({
           ok: true,
           text: res.reused
             ? `已聚焦已绑定的 Mica #${res.pane.pane_id}`
-            : `已在 Mica 打开 pane #${res.pane.pane_id}`,
+            : mode === "split"
+              ? `已在右侧分屏打开 pane #${res.pane.pane_id}`
+              : `已在 Mica 打开 pane #${res.pane.pane_id}`,
         });
         invalidateMica();
       } catch (err) {
@@ -1250,9 +1271,13 @@ export function WorkspaceToolPane({
           </div>
         </div>
 
-        {/* Mica bridge strip: primary actions when bound, quiet hint when absent */}
+        {/* Mica bridge strip: remote sessions first, then primary actions when bound, quiet hint when absent */}
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
-          {boundPaneId != null ? (
+          {remoteFederated ? (
+            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
+              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
+            </span>
+          ) : boundPaneId != null ? (
             <>
               <span
                 data-testid="mica-pane-capsule"
@@ -1349,11 +1374,21 @@ export function WorkspaceToolPane({
                 type="button"
                 disabled={micaBusy}
                 data-testid="mica-open-btn"
-                onClick={() => void handleMicaOpen()}
+                onClick={() => void handleMicaOpen("tab")}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
               >
                 <AppWindow className="h-3 w-3" />
                 <span>在 Mica 中打开</span>
+              </button>
+              <button
+                type="button"
+                disabled={micaBusy}
+                data-testid="mica-split-btn"
+                onClick={() => void handleMicaOpen("split")}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40"
+              >
+                <Columns2 className="h-3 w-3" />
+                <span>右侧分屏</span>
               </button>
               {attachablePanes.length > 0 && (
                 <div className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev pl-2 pr-0.5 text-2xs text-ink-muted">

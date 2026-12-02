@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
+import { createServer as createNetServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.me
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
-    const srv = createServer();
+    const srv = createNetServer();
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
       const port = typeof addr === "object" && addr ? addr.port : 0;
@@ -387,6 +388,29 @@ test("federation with shared secret: authed discovery, no secret leak, loopback-
         body: JSON.stringify({ base_url: evil }),
       });
       assert.equal(probeEvil.status, 400, `public target must be rejected: ${evil}`);
+    }
+
+    // Redirects are refused: a private target 302-ing to a public address
+    // must not turn the probe into an SSRF hop.
+    const redirectSrv = createHttpServer((req, res) => {
+      res.writeHead(302, { Location: "http://example.com/" });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirectSrv.listen(0, "127.0.0.1", resolve));
+    const redirectAddr = redirectSrv.address();
+    const redirectPort = typeof redirectAddr === "object" && redirectAddr ? redirectAddr.port : 0;
+    try {
+      const probeRedirect = await fetch(`${baseA}/federation/nodes/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ base_url: `http://127.0.0.1:${redirectPort}` }),
+      });
+      const redirectBody = (await probeRedirect.json()) as { ok: boolean; error: string };
+      assert.equal(probeRedirect.status, 200);
+      assert.equal(redirectBody.ok, false, "a redirecting target must not count as reachable");
+      assert.match(redirectBody.error, /连接失败/);
+    } finally {
+      redirectSrv.close();
     }
 
     // A node configured with the WRONG secret reports the mismatch verdict.

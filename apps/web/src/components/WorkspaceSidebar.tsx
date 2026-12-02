@@ -423,7 +423,7 @@ export function WorkspaceSidebar({
                 { id: "local", label: "本机" },
                 ...federationNodes.map((node) => ({
                   id: node.node_id,
-                  label: node.base_url.replace(/^https?:\/\//, ""),
+                  label: node.hostname || node.base_url.replace(/^https?:\/\//, ""),
                   connected: node.connected,
                 })),
               ] as const

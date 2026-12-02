@@ -30,7 +30,7 @@ npx tsx apps/server/src/index.ts path
 
 ### 显式迁移
 
-先停止 Electron、server 和 MCP 宿主，再执行：
+先停止桌面端（Tauri 壳及其 server 子进程）、server 和 MCP 宿主，再执行：
 
 ```powershell
 npx tsx apps/server/src/index.ts migrate `

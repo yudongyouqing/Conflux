@@ -289,6 +289,7 @@ export function registerFederationRoutes(
       const secret = getFederationSettings(db).federation_secret;
       const res = await fetch(`${baseUrl}/api/federation/info`, {
         signal: AbortSignal.timeout(3000),
+        redirect: "error",
         headers: {
           Accept: "application/json",
           ...(secret ? { "X-Conflux-Federation-Secret": secret } : {}),

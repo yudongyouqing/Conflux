@@ -525,14 +525,23 @@ function TranscriptView({
   expandNonce: number;
   onCopyItem: (text: string) => void;
 }) {
+  // Group first, then filter the grouped blocks: a hit on either side of a
+  // tool pair keeps the whole card (with its status badge) intact.
   const needle = filterText.trim().toLowerCase();
-  const visible = needle
-    ? items.filter(
-        (it) =>
-          it.text.toLowerCase().includes(needle) ||
-          (it.tool_name ?? "").toLowerCase().includes(needle),
-      )
-    : items;
+  const blockMatches = (block: TranscriptBlock): boolean => {
+    if (!needle) return true;
+    if (block.type === "tool_pair") {
+      return [block.use.text, block.use.tool_name ?? "", block.use.tool_input ?? "", block.result?.text ?? ""].some(
+        (hay) => hay.toLowerCase().includes(needle),
+      );
+    }
+    return (
+      block.item.text.toLowerCase().includes(needle) ||
+      (block.item.tool_name ?? "").toLowerCase().includes(needle) ||
+      (block.item.tool_input ?? "").toLowerCase().includes(needle)
+    );
+  };
+  const visibleBlocks = groupTranscriptBlocks(items).filter(blockMatches);
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
@@ -540,7 +549,7 @@ function TranscriptView({
       </div>
     );
   }
-  if (visible.length === 0) {
+  if (visibleBlocks.length === 0) {
     return (
       <div data-testid="transcript-filter-empty" className="py-10 text-center text-xs text-ink-faint">
         没有匹配「{filterText.trim()}」的记录。
@@ -549,7 +558,7 @@ function TranscriptView({
   }
   return (
     <div data-testid="thread-transcript-view" className="space-y-4">
-      {groupTranscriptBlocks(visible).map((block) => {
+      {visibleBlocks.map((block) => {
         if (block.type === "tool_pair") {
           return (
             <TranscriptToolPairCard
@@ -820,6 +829,13 @@ export function AgentWorkbench({
     }
     return map;
   }, [checkpoints]);
+
+  // Switching threads must not inherit the previous thread's filter or
+  // scroll-follow decision.
+  useEffect(() => {
+    setTranscriptFilter("");
+    setAutoScroll(true);
+  }, [threadId]);
 
   // Follow the stream only while the reader is at the bottom; scrolling up
   // pauses auto-follow so history stays readable, with a jump-back affordance.

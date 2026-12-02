@@ -17,6 +17,11 @@ import { isGitRepo } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
 import { getThread, listThreads, upsertObservedThread, updateThread } from "../threads/store.js";
+import {
+  createDefaultPaneMatcherDeps,
+  matchPaneForObservedThread,
+  type PaneMatcherDeps,
+} from "../mica/pane-matcher.js";
 import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
 import { createAgyScanner } from "./agy-scanner.js";
@@ -29,6 +34,8 @@ const WATCH_DEBOUNCE_MS = 400;
 const ARCHIVE_WINDOW_MS = 24 * 3600 * 1000;
 /** How long a thread stays "subscribed" for transcript tailing after last access. */
 const ACTIVE_THREAD_TTL_MS = 5 * 60 * 1000;
+/** Per-thread cooldown so unbound sessions running outside Mica do not spin OS queries. */
+const PANE_MATCH_COOLDOWN_MS = 60_000;
 const TAKEOVER_SETTING_KEY = "takeover_mode";
 
 export interface DiscoveryOptions {
@@ -47,6 +54,14 @@ export interface DiscoveryOptions {
   execOverrides?: Partial<Record<RuntimeId, string>>;
   /** Owning ThreadManager for this server instance (avoids global singleton clobbering). */
   threadManager?: ThreadManager | null;
+  /**
+   * Opt-in hook-free Mica pane auto-matching for discovered local sessions.
+   * Disabled by default so unit tests never shell out to the host Mica binary
+   * or OS process table unless `paneMatcherDeps` is injected explicitly.
+   */
+  enableMicaAutoMatch?: boolean;
+  /** Injectable deps for hook-free Mica pane auto-matching (used by tests). */
+  paneMatcherDeps?: PaneMatcherDeps | null;
 }
 
 export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): DiscoveryOptions {
@@ -61,6 +76,7 @@ export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): 
       { root: join(gemini, "antigravity"), variant: "antigravity-ide" },
     ],
     archiveWindowMs: ARCHIVE_WINDOW_MS,
+    enableMicaAutoMatch: false,
     ...patch,
   };
 }
@@ -73,6 +89,7 @@ export class DiscoveryCoordinator {
   readonly db: DB;
   readonly opts: DiscoveryOptions;
   private readonly scanners: RuntimeSessionScanner[];
+  private readonly paneMatcherDeps: PaneMatcherDeps | null;
   private watchers: FSWatcher[] = [];
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
@@ -86,10 +103,16 @@ export class DiscoveryCoordinator {
   private readonly transcriptCursors = new Map<string, number>();
   private readonly activeThreadIds = new Map<string, number>();
   private readonly takeovers = new Map<string, { pid: number | null; startedAt: string }>();
+  private readonly paneMatchInFlight = new Set<string>();
+  private readonly paneMatchAttempted = new Map<string, { at: number; pid: number | null }>();
+  private readonly paneMatchPromises = new Set<Promise<void>>();
 
   constructor(db: DB, opts: Partial<DiscoveryOptions> = {}) {
     this.db = db;
     this.opts = defaultDiscoveryOptions(opts);
+    this.paneMatcherDeps =
+      this.opts.paneMatcherDeps ??
+      (this.opts.enableMicaAutoMatch ? createDefaultPaneMatcherDeps(this.db) : null);
     this.scanners = [
       createClaudeScanner({ claudeHome: this.opts.claudeHome }),
       createCodexScanner({ codexHome: this.opts.codexHome }),
@@ -139,6 +162,9 @@ export class DiscoveryCoordinator {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.paneMatchInFlight.clear();
+    this.paneMatchAttempted.clear();
+    this.paneMatchPromises.clear();
   }
 
   private scheduleScan(): void {
@@ -212,9 +238,46 @@ export class DiscoveryCoordinator {
           },
         });
       }
+      if (thread.mica_pane_id == null && this.paneMatcherDeps) {
+        this.schedulePaneMatch(thread.id, session.pid, session.cwd);
+      }
     } catch (err) {
       logger.warn({ err, session: session.external_session_id }, "promote discovered session failed");
     }
+  }
+
+  private schedulePaneMatch(threadId: string, pid: number | null | undefined, cwd: string | null | undefined): void {
+    const deps = this.paneMatcherDeps;
+    if (this.stopped || !this.db.open || !deps) return;
+    if (this.paneMatchInFlight.has(threadId)) return;
+    const normalizedPid = pid ?? null;
+    const now = Date.now();
+    const prev = this.paneMatchAttempted.get(threadId);
+    if (prev && now - prev.at < PANE_MATCH_COOLDOWN_MS && prev.pid === normalizedPid) {
+      return;
+    }
+    this.paneMatchAttempted.set(threadId, { at: now, pid: normalizedPid });
+    this.paneMatchInFlight.add(threadId);
+    const task = matchPaneForObservedThread(
+      this.db,
+      { threadId, pid: normalizedPid, cwd: cwd ?? null },
+      deps,
+    )
+      .then(() => undefined)
+      .catch((err) => {
+        logger.debug({ err, threadId }, "mica auto-match for observed session failed");
+      })
+      .finally(() => {
+        this.paneMatchInFlight.delete(threadId);
+        this.paneMatchPromises.delete(task);
+      });
+    this.paneMatchPromises.add(task);
+  }
+
+  /** Wait for any in-flight Mica auto-match tasks (used by tests). */
+  async flushPaneMatches(): Promise<void> {
+    if (this.paneMatchPromises.size === 0) return;
+    await Promise.allSettled([...this.paneMatchPromises]);
   }
 
   private resolveManager(): ThreadManager | null {

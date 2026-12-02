@@ -108,13 +108,34 @@ describe("Phase 5: remote tool pane degradation", () => {
   it("buildRemoteSshCommand resumes the exact session on the owning machine", () => {
     assert.equal(
       buildRemoteSshCommand(makeThread({ runtime: "claude" })),
-      `ssh mac-node "cd /Users/yuqi/dev/app && claude --resume sess-remote-9"`,
+      `ssh mac-node "cd '/Users/yuqi/dev/app' && claude --resume 'sess-remote-9'"`,
     );
     assert.equal(
       buildRemoteSshCommand(makeThread({ runtime: "codex" })),
-      `ssh mac-node "cd /Users/yuqi/dev/app && codex exec resume sess-remote-9"`,
+      `ssh mac-node "cd '/Users/yuqi/dev/app' && codex exec resume 'sess-remote-9'"`,
     );
   });
+
+  it("buildRemoteSshCommand keeps tricky paths literal and strips control characters", () => {
+    // Spaces survive because the path is single-quoted.
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ workdir: "C:\\Project folder\\项目 x" })),
+      `ssh mac-node "cd 'C:\\Project folder\\项目 x' && claude --resume 'sess-remote-9'"`,
+    );
+    // Quotes and dollars stay literal via the POSIX quote dance.
+    assert.equal(
+      buildRemoteSshCommand(makeThread({ workdir: "/tmp/a'b$c" })),
+      `ssh mac-node "cd '/tmp/a'\\''b$c' && claude --resume 'sess-remote-9'"`,
+    );
+    // Control characters (newlines) are stripped from every interpolated slot.
+    assert.equal(
+      buildRemoteSshCommand(
+        makeThread({ host: "mac-node\n", workdir: "/Users/x\r", external_session_id: "sess\n-9" }),
+      ),
+      `ssh mac-node "cd '/Users/x' && claude --resume 'sess-9'"`,
+    );
+  });
+
 
   it("shows the cross-machine card instead of firing local 404 queries", async () => {
     const fetchedUrls: string[] = [];
@@ -251,6 +272,15 @@ describe("Phase 5: transcript pair cards, filter, truncation & smart scroll", ()
       assert.match(view.container.textContent ?? "", /npm test/);
       assert.match(view.container.textContent ?? "", /exit 1 失败/);
     });
+
+    // Searching by tool INPUT keeps the pair card and its status badge whole.
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "npm test" } });
+    await waitFor(() => {
+      const cards = view.getAllByTestId("transcript-tool-pair-card");
+      assert.equal(cards.length, 1, "tool_input matches keep the paired card");
+      assert.match(cards[0].textContent ?? "", /出错/, "status badge survives the filter");
+    });
+    assert.equal(view.queryByTestId("transcript-filter-empty"), null);
 
     // Keyword filter narrows the stream.
     fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "不存在的词" } });
