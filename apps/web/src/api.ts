@@ -390,8 +390,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pane_id }),
     }),
-  unbindMica: (threadId: string) =>
-    request<{ thread: AgentThread }>(`/threads/${threadId}/mica`, { method: "DELETE" }),
+  unbindMica: (threadId: string, opts: { close_pane?: boolean } = {}) =>
+    request<{ thread: AgentThread; pane_closed?: boolean }>(
+      `/threads/${threadId}/mica${opts.close_pane ? "?close_pane=1" : ""}`,
+      { method: "DELETE" },
+    ),
   focusMica: (threadId: string) =>
     request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, { method: "POST" }),
   sendMicaText: (threadId: string, body: { text: string; submit?: boolean; literal?: boolean }) =>

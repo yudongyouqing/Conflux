@@ -39,6 +39,9 @@ export interface MicaBridgeOptions {
   badgeDebounceMs?: number;
 }
 
+/** How long a non-sticky explicit badge survives before the mirror resumes. */
+const MANUAL_BADGE_HOLD_MS = 5_000;
+
 const DEFAULT_WATCH_EVENTS = ["lifecycle", "exit", "cwd", "prompt", "badge"];
 
 /** Mica caps badge text at 32 Unicode chars; thread names are trimmed to fit. */
@@ -129,6 +132,12 @@ export class MicaBridgeService {
   private readonly badgeDirty = new Set<number>();
   /** Latest known run-lock engagement per bound pane (level state, not edge). */
   private readonly badgeLockHints = new Map<number, boolean>();
+  /**
+   * Explicit (user/agent) badge writes outrank the state mirror: non-sticky
+   * ones hold for a grace window, sticky ones until cleared or unbound.
+   * Value: epoch-ms deadline, or Infinity for sticky holds.
+   */
+  private readonly manualBadgeHold = new Map<number, number>();
 
   constructor(db: DB, opts: MicaBridgeOptions = {}) {
     this.db = db;
@@ -166,6 +175,29 @@ export class MicaBridgeService {
   }
 
   /** Called by routes whenever a binding is created or removed. */
+  /** Record an explicit badge write so the auto mirror stops overriding it. */
+  markManualBadge(paneId: number, sticky: boolean): void {
+    this.manualBadgeHold.set(
+      paneId,
+      sticky ? Number.POSITIVE_INFINITY : Date.now() + MANUAL_BADGE_HOLD_MS,
+    );
+  }
+
+  /** A manual "none" clear releases the hold so the mirror resumes. */
+  clearManualBadge(paneId: number): void {
+    this.manualBadgeHold.delete(paneId);
+  }
+
+  private autoBadgeSuppressed(paneId: number): boolean {
+    const until = this.manualBadgeHold.get(paneId);
+    if (until === undefined) return false;
+    if (until !== Number.POSITIVE_INFINITY && Date.now() > until) {
+      this.manualBadgeHold.delete(paneId);
+      return false;
+    }
+    return true;
+  }
+
   notifyBindingChanged(): void {
     if (this.stopped) return;
     if (listMicaBoundThreads(this.db).length === 0) {
@@ -264,6 +296,7 @@ export class MicaBridgeService {
 
     if (ev.type === "pane_closed") {
       this.badgeLockHints.delete(ev.pane_id);
+      this.manualBadgeHold.delete(ev.pane_id);
       unbindMicaPane(this.db, ev.pane_id, "pane_closed");
       if (listMicaBoundThreads(this.db).length === 0) {
         this.watchHandle?.kill();
@@ -294,6 +327,7 @@ export class MicaBridgeService {
 
   private async syncBadge(paneId: number): Promise<void> {
     if (this.stopped) return;
+    if (this.autoBadgeSuppressed(paneId)) return;
     if (this.badgeInFlight.has(paneId)) {
       // A fresher state arrived while the previous setBadge was mid-flight;
       // remember it so the finally block reruns with the latest DB state
@@ -328,6 +362,7 @@ export class MicaBridgeService {
 
   async clearStaleBinding(paneId: number, reason: string): Promise<void> {
     this.badgeLockHints.delete(paneId);
+    this.manualBadgeHold.delete(paneId);
     unbindMicaPane(this.db, paneId, reason);
   }
 

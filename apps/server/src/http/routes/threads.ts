@@ -7,6 +7,9 @@ import type {
   WorkspaceCreateMode,
 } from "@conflux/shared";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
+import { logger } from "../../log.js";
+import { MicaCliError } from "../../core/mica/client.js";
+import { getMicaBridge } from "../../core/mica/watcher.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { parseRemoteThreadId } from "../../core/federation/types.js";
@@ -105,14 +108,36 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
     return reply.send(detail);
   });
 
-  app.delete<{ Params: { id: string }; Querystring: { remove_worktree?: string } }>(
+  app.delete<{ Params: { id: string }; Querystring: { remove_worktree?: string; close_mica?: string } }>(
     "/threads/:id",
     async (req, reply) => {
+      // Optional linkage: also close the bound Mica pane when the thread goes
+      // away. Best-effort and bridge-only (a missing bridge or a vanished
+      // pane never blocks deletion).
+      const closeMica = req.query.close_mica === "1" || req.query.close_mica === "true";
+      // Capture the binding before deletion; the pane only closes once the
+      // thread row is confirmed gone, so a failed/404 delete never kills a
+      // pane that still belongs to a live thread.
+      const paneId = closeMica ? (getThread(db, req.params.id)?.mica_pane_id ?? null) : null;
       const ok = await requireManager().deleteThread(req.params.id, {
         removeWorktree: req.query.remove_worktree === "1" || req.query.remove_worktree === "true",
       });
       if (!ok) return sendHttpError(reply, 404, "thread not found");
-      return reply.send({ ok: true });
+      let paneClosed = false;
+      if (paneId != null) {
+        const mica = getMicaBridge()?.client();
+        if (mica) {
+          try {
+            await mica.closePane(paneId);
+            paneClosed = true;
+          } catch (err) {
+            if (!(err instanceof MicaCliError && err.code === "bad_target")) {
+              logger.warn({ err, paneId }, "mica close on thread delete failed");
+            }
+          }
+        }
+      }
+      return reply.send({ ok: true, ...(paneClosed ? { pane_closed: true } : {}) });
     },
   );
 

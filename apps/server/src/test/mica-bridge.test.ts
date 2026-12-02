@@ -1055,3 +1055,87 @@ test("remote federated thread IDs return 400 on every local Mica route", async (
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test("binding syncs the thread name onto the Mica tab; unbind and thread delete can close the pane", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-close-data-"));
+  const repoDir = mkdtempSync(join(tmpdir(), "conflux-mica-close-repo-"));
+  const statePath = join(dataDir, "state.json");
+  const { app, baseUrl } = await startServer(dataDir, createShimRunner(statePath));
+  const db: DB = openDb({
+    dataDir,
+    dbPath: join(dataDir, "conflux-v2.db"),
+    scope: "global",
+  });
+  const thread = insertThread(db, {
+    project_id: null,
+    name: "关闭联动线程",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoDir,
+  });
+  try {
+    // ---- bind: the thread name lands on the Mica tab (not just badge.text)
+    const res = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "tab" });
+    assert.equal(res.status, 200);
+    const pane = ((await res.json()) as { pane: MicaPaneInfo }).pane;
+    await pollUntil(
+      () =>
+        readShimLog<{ pane_id: number; clear: boolean; title: string }>(statePath, "titles").some(
+          (t) => t.pane_id === pane.pane_id && !t.clear && t.title === thread.name,
+        ),
+      { label: "bind-time title sync" },
+    );
+
+    // ---- unbind with close_pane: the terminal pane closes too
+    const closed = await fetch(`${baseUrl}/threads/${thread.id}/mica?close_pane=1`, {
+      method: "DELETE",
+    });
+    assert.equal(closed.status, 200);
+    const body = (await closed.json()) as { thread: { mica_pane_id: number | null }; pane_closed?: boolean };
+    assert.equal(body.thread.mica_pane_id, null);
+    assert.equal(body.pane_closed, true);
+    assert.equal(readShimState(statePath).panes.find((p) => p.pane_id === pane.pane_id), undefined);
+    assert.ok(
+      readShimLog<{ pane_id: number | null; closed: number[] }>(statePath, "closes").some(
+        (c) => c.closed.includes(pane.pane_id),
+      ),
+    );
+
+    // ---- rebind, then thread deletion with close_mica closes the pane
+    const reopen = await jsonPost(baseUrl, `/threads/${thread.id}/mica/open`, { mode: "tab" });
+    assert.equal(reopen.status, 200);
+    const pane2 = ((await reopen.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const removed = await fetch(`${baseUrl}/threads/${thread.id}?close_mica=1`, {
+      method: "DELETE",
+    });
+    assert.equal(removed.status, 200);
+    assert.equal(((await removed.json()) as { pane_closed?: boolean }).pane_closed, true);
+    assert.equal(getThread(db, thread.id), null, "thread deleted");
+    assert.equal(readShimState(statePath).panes.find((p) => p.pane_id === pane2), undefined);
+
+    // ---- plain unbind keeps the pane alive (default unchanged)
+    const keeper = insertThread(db, {
+      project_id: null,
+      name: "保留终端线程",
+      kind: "external",
+      runtime: "claude",
+      workdir: repoDir,
+    });
+    const open3 = await jsonPost(baseUrl, `/threads/${keeper.id}/mica/open`, { mode: "tab" });
+    const pane3 = ((await open3.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    const plain = await fetch(`${baseUrl}/threads/${keeper.id}/mica`, { method: "DELETE" });
+    assert.equal(plain.status, 200);
+    assert.equal(
+      readShimState(statePath).panes.find((p) => p.pane_id === pane3) != null,
+      true,
+      "默认解绑不动终端",
+    );
+  } finally {
+    await app.close();
+    stopWalCheckpoint(db);
+    if (db.open) db.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

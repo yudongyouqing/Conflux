@@ -278,6 +278,46 @@ function runCommand(command) {
       break;
     }
 
+    case "close": {
+      const paneId = argValue("pane") != null ? Number(argValue("pane")) : null;
+      const tabIndex = argValue("tab") != null ? Number(argValue("tab")) : null;
+      if (paneId == null && !Number.isFinite(tabIndex)) fail("close requires --pane or --tab");
+      // Read-modify-write under the shared lock; panes of one tab share
+      // tab_index, so --tab closes them all (mirrors the real close_tab).
+      const removedIds = withStateLock(STATE_PATH, () => {
+        const state = loadStateRetrying(STATE_PATH);
+        if (!state) return [];
+        const kept = state.panes.filter((p) =>
+          paneId != null ? p.pane_id !== paneId : p.tab_index !== tabIndex,
+        );
+        const gone = state.panes.filter((p) => !kept.includes(p)).map((p) => p.pane_id);
+        if (gone.length > 0) {
+          state.panes = kept;
+          saveState(state);
+        }
+        return gone;
+      });
+      appendLog("closes", { pane_id: paneId, tab: tabIndex, closed: removedIds });
+      for (const id of removedIds) {
+        appendLog("events", { type: "pane_closed", pane_id: id });
+      }
+      break;
+    }
+
+    case "title": {
+      const state = loadState();
+      const paneId = Number(argValue("pane"));
+      const pane = state?.panes.find((p) => p.pane_id === paneId);
+      if (!pane) fail("bad_target: pane not found");
+      const set = argValue("set");
+      const clear = hasFlag("clear");
+      if (set == null && !clear) fail("title requires --set or --clear");
+      const title = clear ? pane.title : set;
+      appendLog("titles", { pane_id: paneId, clear, title });
+      process.stdout.write(JSON.stringify({ title, tab_index: pane.tab_index }) + String.fromCharCode(10));
+      break;
+    }
+
     case "focus": {
       const state = loadState();
       const paneId = Number(argValue("pane"));

@@ -65,6 +65,8 @@ export const MICA_TIMEOUTS = {
   send: 5_000,
   read: 8_000,
   spawnPane: 15_000,
+  closePane: 8_000,
+  title: 5_000,
 } as const;
 
 function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
@@ -168,6 +170,18 @@ export interface MicaSplitPaneOptions {
   env?: Record<string, string>;
 }
 
+export interface MicaTitleOptions {
+  /** Custom tab title text; mutually exclusive with clear. */
+  set?: string;
+  /** Drop the custom title and fall back to the shell/OSC title. */
+  clear?: boolean;
+}
+
+export interface MicaTitleResult {
+  title: string;
+  tab_index: number;
+}
+
 export interface MicaBadgeOptions {
   state: MicaBadgeState;
   text?: string | null;
@@ -204,6 +218,8 @@ export interface MicaClient {
   list(): Promise<MicaListResult>;
   openPane(opts: MicaOpenPaneOptions): Promise<MicaPaneInfo>;
   splitPane(opts: MicaSplitPaneOptions): Promise<MicaPaneInfo>;
+  closePane(paneId: number): Promise<void>;
+  setTitle(paneId: number, opts: MicaTitleOptions): Promise<MicaTitleResult>;
   focus(paneId: number): Promise<void>;
   send(paneId: number, text: string, opts?: { literal?: boolean }): Promise<void>;
   read(paneId: number, opts?: { scrollback?: boolean; lines?: number }): Promise<MicaReadResult>;
@@ -262,6 +278,25 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
         throw new MicaCliError("invalid_output", "mica split 返回的 pane 信息不完整", res.stdout);
       }
       return pane;
+    },
+
+    async closePane(paneId) {
+      // Closing the last pane of the last tab exits the Mica process — the
+      // caller decides whether that is wanted; bad_target just means the pane
+      // is already gone.
+      const res = await runner.exec(["close", `--pane=${paneId}`], { timeoutMs: MICA_TIMEOUTS.closePane });
+      throwForExit("close", res);
+    },
+
+    async setTitle(paneId, opts) {
+      const args = ["title", `--pane=${paneId}`];
+      if (opts.clear) args.push("--clear");
+      else if (opts.set != null) args.push("--set", opts.set);
+      else throw new MicaCliError("cli_error", "title requires set or clear");
+      args.push("--json");
+      const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.title });
+      throwForExit("title", res);
+      return parseJsonOutput<MicaTitleResult>("title", res.stdout);
     },
 
     async focus(paneId) {
