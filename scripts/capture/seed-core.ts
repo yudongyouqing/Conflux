@@ -5,7 +5,7 @@ import { WEB_CONSOLE_ID, type RuntimeId } from "@conflux/shared";
 import { openDb, stopWalCheckpoint } from "../../apps/server/src/core/db.js";
 import { resolveConfig } from "../../apps/server/src/config.js";
 import { ensureProjectForDir } from "../../apps/server/src/core/projects.js";
-import { insertThread } from "../../apps/server/src/core/threads/store.js";
+import { heartbeatThread, insertThread } from "../../apps/server/src/core/threads/store.js";
 import { askThread, replyMessage } from "../../apps/server/src/core/messages.js";
 import { publishContext } from "../../apps/server/src/core/context.js";
 
@@ -14,7 +14,7 @@ async function seed(home: string) {
   const addThread = (id: string, name: string, dir: string, runtime: RuntimeId) => {
     const workdir = join(home, "projects", dir);
     mkdirSync(workdir, { recursive: true });
-    return insertThread(db, {
+    const thread = insertThread(db, {
       id,
       name,
       project_id: ensureProjectForDir(db, workdir)!.id,
@@ -22,6 +22,10 @@ async function seed(home: string) {
       kind: "external",
       runtime,
     });
+    // Seeded sessions simulate live agents: only a heartbeat puts them in the
+    // online set (graph/sidebar default views).
+    heartbeatThread(db, thread.id);
+    return thread;
   };
   try {
     const conflux = addThread("cap-claude-conflux", "Conflux", "Conflux", "claude");

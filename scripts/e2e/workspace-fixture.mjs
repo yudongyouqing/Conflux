@@ -55,6 +55,11 @@ export async function withWorkspaceFixture(run, { serverPort = 19527, webPort = 
       CONFLUX_PORT: String(serverPort),
       CONFLUX_PEER_TTL_MS: "600000",
       CONFLUX_LOG_FILE: join(home, "server.log"),
+      // `serve` turns discovery on, and scanners resolve CLI homes from
+      // os.homedir(). Redirect it into the fixture so the seeded thread
+      // counts stay deterministic on developer machines too.
+      HOME: home,
+      USERPROFILE: home,
     });
     const vite = launch(
       "web",
