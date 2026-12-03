@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   parent_thread_id       TEXT REFERENCES agent_threads(id) ON DELETE SET NULL,
   last_synced_context_id INTEGER NOT NULL DEFAULT 0,
   last_seen_at           TEXT NOT NULL,
+  heartbeat_at           TEXT,
   created_at             TEXT NOT NULL,
   updated_at             TEXT NOT NULL
 );
@@ -426,6 +427,11 @@ export function openDb(config: Config): DB {
     }
     if (!threadCols.has("source_variant")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN source_variant TEXT`);
+    }
+    // Separates "a trusted component vouched this session is alive" from any
+    // observed activity signal (transcript mtime), which may lag or regress.
+    if (!threadCols.has("heartbeat_at")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN heartbeat_at TEXT`);
     }
     const msgCols = new Set(
       (db.pragma("table_info(messages)") as Array<{ name: string }>).map((c) => c.name),

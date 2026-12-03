@@ -156,11 +156,15 @@ export function ensureMcpThread(
     mica_pane_id: paneId,
   });
   if (created.mica_pane_id != null) getMicaBridge()?.notifyBindingChanged();
+  // A client just registered: that connection itself vouches liveness, so the
+  // session enters the online set immediately instead of waiting for its
+  // first tool call.
+  heartbeatThread(db, created.id);
   publishLiveEvent({
     type: "thread.updated",
     project_id: created.project_id,
     thread_id: created.id,
-    payload: { action: "registered", thread: created },
+    payload: { action: "registered", thread: getThread(db, id) ?? created },
   });
   return id;
 }
@@ -192,6 +196,8 @@ export function createMcpServer(
     runtime?: RuntimeId;
     name?: string;
     allowMicaEnv?: boolean;
+    /** Notified on every heartbeat this server writes for its own thread. */
+    onHeartbeat?: () => void;
   } = {},
 ): McpServer {
   let currentThreadId =
@@ -209,6 +215,13 @@ export function createMcpServer(
     version: APP_VERSION,
   });
 
+  // Every liveness voucher this server writes goes through here so the owning
+  // connection can tell "my heartbeat" from "a newer registration's".
+  const touchHeartbeat = () => {
+    heartbeatThread(db, currentThreadId);
+    peerMeta.onHeartbeat?.();
+  };
+
   // ---- 4 Golden Inter-Agent Mesh Tools ----
 
   server.tool(
@@ -220,7 +233,7 @@ export function createMcpServer(
     },
     async (args) => {
       try {
-        heartbeatThread(db, currentThreadId);
+        touchHeartbeat();
         const nowMs = Date.now();
         let peers = listThreads(db).map((t) => ({
           id: t.id,
@@ -387,7 +400,7 @@ export function createMcpServer(
     },
     async (args) => {
       try {
-        heartbeatThread(db, currentThreadId);
+        touchHeartbeat();
         let paneId: number;
         let resolvedThreadId: string | null = null;
         if (args.pane_id != null) {
@@ -438,23 +451,40 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db = openDb(config);
   const threadId = ensureMcpThread(db);
-  const server = createMcpServer(db, threadId);
+  // Stamp after registration so the registration beat itself always counts
+  // as "ours"; any heartbeat strictly newer than this belongs to a successor
+  // connection (reconnect race).
+  const conn = { lastBeatMs: Date.now() };
+  const server = createMcpServer(db, threadId, { onHeartbeat: () => (conn.lastBeatMs = Date.now()) });
   const transport = new StdioServerTransport();
 
   const beat = setInterval(() => {
     try {
-      if (db.open) heartbeatThread(db, threadId);
+      if (db.open) {
+        heartbeatThread(db, threadId);
+        conn.lastBeatMs = Date.now();
+      }
     } catch {
       // ignore transient lock
     }
   }, 30_000);
   beat.unref();
 
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     clearInterval(beat);
     try {
       if (db.open) {
-        updateThread(db, threadId, { state: "stopped" });
+        // A reconnect may have re-registered the same session after our last
+        // beat; only the writer of the newest heartbeat may stop the thread,
+        // so a late close of the old transport cannot kill the new one.
+        const thread = getThread(db, threadId);
+        const hbMs = thread?.heartbeat_at ? Date.parse(thread.heartbeat_at) : NaN;
+        if (!Number.isFinite(hbMs) || hbMs <= conn.lastBeatMs) {
+          updateThread(db, threadId, { state: "stopped" });
+        }
       }
     } catch {
       // ignore on exit
@@ -464,6 +494,9 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   };
   process.once("SIGINT", cleanup);
   process.once("SIGTERM", cleanup);
+  // Graceful stdio close (parent CLI exited without a signal) must also take
+  // the session offline in time instead of waiting for TTL convergence.
+  transport.onclose = cleanup;
 
   logger.info({ threadId, dbPath: config.dbPath }, "conflux mcp mesh server starting on stdio");
   await server.connect(transport);

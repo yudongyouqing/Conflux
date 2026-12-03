@@ -35,6 +35,7 @@ import {
 } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
+import { computeThreadLive } from "./live.js";
 import {
   appendThreadEvent,
   assertDirectoryWritable,
@@ -178,7 +179,7 @@ export class ThreadManager {
     const coordinator = getDiscoveryCoordinator(this.db);
     return {
       ...thread,
-      live: thread.kind === "managed" ? this.live.has(thread.id) : thread.state !== "stopped",
+      live: computeThreadLive(thread, { manager: this }),
       supports_steer: thread.kind === "managed" && typeof adapter?.steerTurn === "function",
       ...(coordinator
         ? {

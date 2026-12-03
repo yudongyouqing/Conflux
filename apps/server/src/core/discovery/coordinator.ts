@@ -16,7 +16,13 @@ import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
-import { getThread, listThreads, upsertObservedThread, updateThread } from "../threads/store.js";
+import {
+  getThread,
+  heartbeatThread,
+  listThreads,
+  upsertObservedThread,
+  updateThread,
+} from "../threads/store.js";
 import {
   createDefaultPaneMatcherDeps,
   matchPaneForObservedThread,
@@ -26,7 +32,7 @@ import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
-import type { DiscoveredSession, RuntimeSessionScanner } from "./types.js";
+import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
 
 const HOST = hostname() || "localhost";
 const DEFAULT_POLL_INTERVAL_MS = 3000;
@@ -223,6 +229,13 @@ export class DiscoveryCoordinator {
         state: session.lock.locked ? "running" : undefined,
         last_seen_at: session.last_activity_at,
       });
+      // Scanner-verified process evidence vouches liveness: a locked session
+      // implies a live owning PID, and a bare live PID keeps even long-idle
+      // sessions online. The PID is read from the session's own file in THIS
+      // scan cycle — a value persisted in an earlier cycle is never trusted.
+      if (session.lock.locked || isPidAlive(session.pid)) {
+        heartbeatThread(this.db, thread.id);
+      }
       const key = sessionKey(session.runtime, session.external_session_id);
       const prevThreadId = this.threadIdBySessionKey.get(key);
       this.threadIdBySessionKey.set(key, thread.id);
@@ -355,7 +368,7 @@ export class DiscoveryCoordinator {
       this.lockByThreadId.set(thread.id, lock);
       if (!changed) continue;
       const nextState: ThreadState | undefined =
-        lock.locked && thread.state !== "running"
+        lock.locked && thread.state !== "running" && thread.state !== "stopped"
           ? "running"
           : !lock.locked && thread.state === "running"
             ? "idle"

@@ -12,7 +12,8 @@ import { createClaudeScanner } from "../core/discovery/claude-scanner.js";
 import { createCodexScanner } from "../core/discovery/codex-scanner.js";
 import { createAgyScanner } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
-import { findByRuntimeExternalSession, listThreads } from "../core/threads/store.js";
+import { isThreadCurrentlyLive } from "../core/graph.js";
+import { findByRuntimeExternalSession, listThreads, updateThread } from "../core/threads/store.js";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -439,5 +440,70 @@ test("coordinator layers 24h sessions into agent_threads, archives older ones, a
     cleanup();
     rmSync(home, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("presence: scanner process evidence vouches liveness; dead pids and stopped threads never do", async () => {
+  const home = tempDir("cfx-claude-home-");
+  const repo = tempDir("cfx-claude-repo-");
+  const encoded = "C--repo";
+  // A child that exits immediately gives us a PID that is verifiably gone.
+  const gonePid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+  try {
+    const liveId = "sess-live-presence";
+    const deadId = "sess-dead-presence";
+    const liveTranscript = join(home, "projects", encoded, `${liveId}.jsonl`);
+    const deadTranscript = join(home, "projects", encoded, `${deadId}.jsonl`);
+    ensureFile(liveTranscript, claudeAssistantClosedLine("活着"));
+    ensureFile(deadTranscript, claudeAssistantClosedLine("已退出"));
+    ensureFile(
+      join(home, "sessions", `${liveId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: liveId, cwd: repo }),
+    );
+    ensureFile(
+      join(home, "sessions", `${deadId}.json`),
+      JSON.stringify({ pid: gonePid, sessionId: deadId, cwd: repo }),
+    );
+    touch(liveTranscript);
+    touch(deadTranscript);
+
+    const { db, cleanup } = makeDb();
+    try {
+      const coordinator = new DiscoveryCoordinator(db, {
+        enabled: true,
+        claudeHome: home,
+        codexHome: join(home, "codex-empty"),
+        agyHomes: [],
+      });
+      await coordinator.scanOnce();
+
+      const live = findByRuntimeExternalSession(db, "claude", liveId);
+      assert.ok(live, "live-pid session must be promoted");
+      assert.ok(
+        live.heartbeat_at,
+        "a live owning pid verified by the current scan must vouch liveness",
+      );
+      assert.ok(isThreadCurrentlyLive(live));
+
+      const dead = findByRuntimeExternalSession(db, "claude", deadId);
+      assert.ok(dead, "dead-pid session is still promoted as browsable history");
+      assert.equal(dead.heartbeat_at ?? null, null, "a dead pid must never vouch liveness");
+      assert.equal(isThreadCurrentlyLive(dead), false);
+
+      // An explicitly stopped session stays stopped even when a delayed scan
+      // reports it locked with a live owning pid.
+      updateThread(db, live.id, { state: "stopped" });
+      writeFileSync(liveTranscript, claudeUserLine("再跑一轮"), { flag: "a" });
+      touch(liveTranscript, Date.now() + 5000);
+      await coordinator.scanOnce();
+      const stopped = findByRuntimeExternalSession(db, "claude", liveId)!;
+      assert.equal(stopped.state, "stopped", "delayed scan must not resurrect a stopped session");
+      assert.equal(isThreadCurrentlyLive(stopped), false);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
