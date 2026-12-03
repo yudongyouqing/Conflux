@@ -94,7 +94,9 @@ export function buildLocalNodeInfo(
     version: APP_VERSION,
     port,
     active_threads: threads.length,
-    locked_threads: threads.filter((t) => t.lock?.locked === true || t.state === "running").length,
+    // Only actual execution locks count; a persisted `running` state alone is
+    // not proof that anything holds the session right now.
+    locked_threads: threads.filter((t) => t.lock?.locked === true).length,
   };
 }
 

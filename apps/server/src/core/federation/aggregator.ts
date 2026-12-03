@@ -33,6 +33,8 @@ interface NodeSession {
   abort: AbortController | null;
   reconnectTimer: NodeJS.Timeout | null;
   backoffIdx: number;
+  /** Wall clock of the last authoritative snapshot replace (0 = none yet). */
+  lastSnapshotAt: number;
 }
 
 /**
@@ -146,6 +148,7 @@ export class FederationAggregator {
         : "tailscale",
       secret: this.secret(),
       threads: new Map(),
+      lastSnapshotAt: 0,
       connected: false,
       abort: null,
       reconnectTimer: null,
@@ -243,7 +246,10 @@ export class FederationAggregator {
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
       }
+      // Authoritative replace: entries the peer no longer exports are gone,
+      // and the stamp lets late events be rejected against this snapshot.
       session.threads = nextThreads;
+      session.lastSnapshotAt = Date.now();
       session.connected = true;
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
@@ -313,12 +319,35 @@ export class FederationAggregator {
     const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
     switch (envelope.type) {
       case "thread.updated": {
+        // Removal actions (explicit close, deletion, TTL sweep) carry only the
+        // thread id; dropping an already-absent entry is a harmless no-op, so
+        // duplicates and late deliveries stay idempotent.
+        const action = envelope.payload?.action;
+        if (action === "deleted" || action === "presence_offline" || action === "offline") {
+          if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+          const removed = session.threads.get(rawThreadId);
+          if (!removed) return;
+          session.threads.delete(rawThreadId);
+          publishLiveEvent({
+            type: "thread.updated",
+            thread_id: removed.id,
+            payload: { action: "remote_removed", thread_id: removed.id, node_id: session.nodeId },
+          });
+          return;
+        }
         const thread = envelope.payload?.thread as AgentThread | undefined;
         if (!thread?.id) return;
         // Ignore threads that already carry a remote namespace: a node must
         // never re-broadcast another node's threads (loop prevention).
         if (thread.id.startsWith("remote::")) return;
         const prev = session.threads.get(thread.id);
+        if (!prev && session.lastSnapshotAt) {
+          // A thread missing from the last authoritative snapshot may only
+          // re-enter via evidence fresher than that snapshot; otherwise a
+          // delayed event would resurrect an entry the peer already removed.
+          const hb = Date.parse(thread.heartbeat_at ?? "");
+          if (Number.isFinite(hb) && hb < session.lastSnapshotAt) return;
+        }
         const next = this.toRemoteThread(session, thread);
         // Event ordering vs lock_changed is not guaranteed; never let a
         // lock-less update snapshot erase a fresher lock verdict.

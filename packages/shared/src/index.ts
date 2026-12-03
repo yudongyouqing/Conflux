@@ -654,6 +654,12 @@ export interface GraphNode {
   context_count: number;
   room_ids: number[];
   live?: boolean;
+  /**
+   * Origin federation node for remote-aggregated threads — the stable device
+   * identity (same-name hosts on different nodes stay distinct). Absent on
+   * local threads and on payloads from older versions.
+   */
+  remote_node_id?: string | null;
 }
 
 export interface GraphEdge {

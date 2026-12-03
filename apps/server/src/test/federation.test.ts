@@ -496,3 +496,323 @@ test("federation with shared secret: authed discovery, no secret leak, loopback-
     }
   }
 });
+
+test("federation presence: online-only counts, SSE lifecycle 0->1->0, TTL sweep convergence", async () => {
+  resetLiveEventBusForTest();
+  const prevTtl = process.env.CONFLUX_PEER_TTL_MS;
+  const prevSweep = process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
+  process.env.CONFLUX_PEER_TTL_MS = "600";
+  process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = "150";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-presence-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "cfx-fed-presence-b-"));
+
+  const portA = await getFreePort();
+  const portB = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const baseB = `http://127.0.0.1:${portB}`;
+
+  const appB = await startHttpServer({ host: "127.0.0.1", port: portB, overrideDataDir: dataB });
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [baseB],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const listThreadsOn = async (base: string, qs = ""): Promise<AgentThread[]> => {
+    const res = (await fetch(`${base}/api/federation/threads${qs}`)).json() as Promise<{
+      threads: AgentThread[];
+    }>;
+    return (await res).threads;
+  };
+  const infoOn = async (base: string) =>
+    ((await (await fetch(`${base}/api/federation/info`)).json()) as {
+      active_threads: number;
+      locked_threads: number;
+    });
+  const remoteOnA = async () => {
+    // A's workbench listing merges aggregated remote:: threads; the federation
+    // export endpoint intentionally excludes them (anti-loop).
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.filter((t) => t.id.startsWith("remote::"));
+  };
+  const registerPeer = async () => {
+    const res = await fetch(`${baseB}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "X-Conflux-Session-Id": "fed-presence-peer",
+        "X-Conflux-Host": "yuqi",
+        "X-Conflux-Cwd": dataB,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "presence-test", version: "1.0.0" },
+        },
+      }),
+    });
+    return res.headers.get("mcp-session-id");
+  };
+
+  try {
+    // 1. Empty node: zero online, zero history.
+    assert.equal((await infoOn(baseB)).active_threads, 0);
+    assert.equal((await listThreadsOn(baseB)).length, 0);
+
+    // 2. Registration vouches liveness: A aggregates exactly the online peer.
+    const sid1 = await registerPeer();
+    assert.ok(sid1);
+    await until("remote peer aggregated", async () => (await remoteOnA()).length === 1);
+    assert.equal(
+      (await infoOn(baseB)).active_threads,
+      1,
+      "only heartbeated sessions count as active",
+    );
+    assert.equal((await listThreadsOn(baseB, "?include_offline=true")).length, 1);
+
+    // 3. No further beats: the session crosses the TTL and the presence sweep
+    //    must converge both B's counts and A's aggregated view back to zero,
+    //    while history stays queryable on B.
+    await until("ttl expiry drops remote peer on A", async () => (await remoteOnA()).length === 0);
+    assert.equal((await infoOn(baseB)).active_threads, 0, "sweep converges active_threads");
+    assert.equal((await listThreadsOn(baseB)).length, 0, "default export is online-only");
+    assert.equal(
+      (await listThreadsOn(baseB, "?include_offline=true")).length,
+      1,
+      "offline history stays queryable",
+    );
+    const graphRes = (await fetch(`${baseA}/graph`)).json() as Promise<{
+      nodes: Array<{ id: string }>;
+    }>;
+    assert.equal(
+      (await graphRes).nodes.filter((n) => n.id.startsWith("remote::")).length,
+      0,
+      "graph drops offline remote nodes",
+    );
+
+    // 4. Re-register -> online again; an explicit close (DELETE /mcp) must
+    //    remove it promptly instead of waiting for the TTL.
+    const sid2 = await registerPeer();
+    assert.ok(sid2);
+    await until("re-registered peer aggregated", async () => (await remoteOnA()).length === 1);
+    const del = await fetch(`${baseB}/mcp`, {
+      method: "DELETE",
+      headers: { "mcp-session-id": sid2! },
+    });
+    assert.ok(del.status === 200 || del.status === 204);
+    await until("explicit close removes remote peer", async () => (await remoteOnA()).length === 0);
+
+    // 5. Deletion propagates: the row disappears entirely, history included.
+    const sid3 = await registerPeer();
+    assert.ok(sid3);
+    await until("third registration aggregated", async () => (await remoteOnA()).length === 1);
+    const delThread = await fetch(`${baseB}/threads/fed-presence-peer`, { method: "DELETE" });
+    assert.ok(delThread.status === 200 || delThread.status === 204);
+    await until("deletion removes remote peer", async () => (await remoteOnA()).length === 0);
+    assert.equal(
+      (await listThreadsOn(baseB, "?include_offline=true")).length,
+      0,
+      "deleted rows leave history too",
+    );
+  } finally {
+    if (prevTtl === undefined) delete process.env.CONFLUX_PEER_TTL_MS;
+    else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
+    if (prevSweep === undefined) delete process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
+    else process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = prevSweep;
+    await appA.close();
+    await appB.close();
+    for (const dir of [dataA, dataB]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Windows handle lag; temp dirs are disposable.
+      }
+    }
+  }
+});
+
+test("federation presence: authoritative snapshot beats delayed events; legacy stopped objects stay offline", async () => {
+  resetLiveEventBusForTest();
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-scripted-a-"));
+
+  const mkThread = (id: string, over: Partial<AgentThread>): AgentThread =>
+    ({
+      id,
+      project_id: null,
+      name: `scripted-${id}`,
+      kind: "external",
+      runtime: "claude",
+      state: "idle",
+      approval_mode: "ask",
+      incoming_call_mode: "auto",
+      host: "scripted-node",
+      workdir: "/tmp/scripted",
+      worktree_path: null,
+      worktree_branch: null,
+      base_branch: null,
+      model: null,
+      instructions: null,
+      extra_env: null,
+      provider_thread_id: null,
+      active_turn_id: null,
+      pid: null,
+      parent_thread_id: null,
+      last_synced_context_id: 0,
+      last_seen_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      ...over,
+    }) as AgentThread;
+
+  // A fully scripted peer node: we control both the snapshot and the SSE
+  // frames it emits, including deliberately stale ones.
+  let snapshot: AgentThread[] = [];
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const emit = (ev: Record<string, unknown>) => {
+    try {
+      sseRes?.write(`data: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // response already gone
+    }
+  };
+  const scripted = createHttpServer((req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          node_id: "scripted-node-id",
+          hostname: "scripted-node",
+          platform: "linux",
+          version: "0.4.0",
+          port: scriptedPort,
+          active_threads: snapshot.length,
+          locked_threads: 0,
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ threads: snapshot }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  const scriptedPort = (scripted.address() as { port: number }).port;
+  const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads
+      .filter((t) => t.id.startsWith("remote::"))
+      .map((t) => t.remote_thread_id ?? t.id);
+  };
+  const graphRemoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/graph`)).json() as Promise<{ nodes: Array<{ id: string }> }>;
+    return (await res).nodes.filter((n) => n.id.startsWith("remote::")).map((n) => n.id);
+  };
+
+  try {
+    // 1. Snapshot carries S1; a live SSE upsert adds S2.
+    snapshot = [mkThread("s1", { heartbeat_at: new Date().toISOString() })];
+    await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"));
+    emit({
+      id: 101,
+      type: "thread.updated",
+      thread_id: "s2",
+      payload: {
+        action: "heartbeat",
+        thread: mkThread("s2", { heartbeat_at: new Date().toISOString() }),
+      },
+    });
+    await until("s2 aggregated via sse upsert", async () => (await remoteIdsOnA()).includes("s2"));
+
+    // 2. Reconnect fetches an authoritative snapshot without S2: the delayed
+    //    entry must be dropped, not merged.
+    snapshot = snapshot.filter((t) => t.id === "s1");
+    sseRes?.destroy();
+    sseRes = null;
+    await until("s2 dropped by authoritative snapshot", async () => !(await remoteIdsOnA()).includes("s2"));
+    assert.ok((await remoteIdsOnA()).includes("s1"), "snapshot content survives");
+
+    // 3. A delayed event carrying a heartbeat older than the snapshot must
+    //    not resurrect the removed entry.
+    emit({
+      id: 102,
+      type: "thread.updated",
+      thread_id: "s2",
+      payload: {
+        action: "heartbeat",
+        thread: mkThread("s2", {
+          heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
+          last_seen_at: new Date(Date.now() - 120_000).toISOString(),
+        }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    assert.ok(!(await remoteIdsOnA()).includes("s2"), "stale event must not resurrect removed entry");
+
+    // 4. Legacy shape: an old-version node sends a full stopped object. It
+    //    stays browsable history but never joins the online topology.
+    emit({
+      id: 103,
+      type: "thread.updated",
+      thread_id: "s3",
+      payload: {
+        action: "heartbeat",
+        thread: mkThread("s3", {
+          state: "stopped",
+          heartbeat_at: new Date().toISOString(),
+        }),
+      },
+    });
+    await until("legacy stopped object cached", async () => (await remoteIdsOnA()).includes("s3"));
+    const graphIds = await graphRemoteIdsOnA();
+    assert.ok(
+      !graphIds.some((id) => id.endsWith("::s3")),
+      "stopped remote threads never join the online topology",
+    );
+    assert.ok(graphIds.some((id) => id.endsWith("::s1")), "online remote stays in topology");
+  } finally {
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});

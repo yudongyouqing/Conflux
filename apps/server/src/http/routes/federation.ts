@@ -7,6 +7,8 @@ import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
 import { getThread, listThreads } from "../../core/threads/store.js";
 import type { ThreadManager } from "../../core/threads/executor.js";
+import { computeThreadLive } from "../../core/threads/live.js";
+import { startPresenceSweep } from "../../core/federation/presence.js";
 import {
   assertPrivatePeerUrl,
   buildLocalNodeInfo,
@@ -70,11 +72,20 @@ function federationAdmission(
   return null;
 }
 
-/** Local threads only — remote aggregates are never re-broadcast (no loops). */
-function localFederationThreads(ctx: ServerContext, manager: ThreadManager | null): AgentThread[] {
+/**
+ * Local threads only — remote aggregates are never re-broadcast (no loops).
+ * Default export is the ONLINE set (the same verdict every other surface
+ * uses); `include_offline` returns full history for browsing endpoints.
+ */
+function localFederationThreads(
+  ctx: ServerContext,
+  manager: ThreadManager | null,
+  opts: { includeOffline?: boolean } = {},
+): AgentThread[] {
   return listThreads(ctx.db)
     .filter((t) => !t.id.startsWith("remote::"))
-    .map((t) => (manager ? manager.decorateThread(t) : t));
+    .map((t) => (manager ? manager.decorateThread(t) : t))
+    .filter((t) => opts.includeOffline || computeThreadLive(t, { manager }));
 }
 
 export function registerFederationRoutes(
@@ -91,13 +102,26 @@ export function registerFederationRoutes(
     if (rejected) return rejected;
   });
 
+  // Derived liveness means "went offline" is only observable after the TTL:
+  // this sweep publishes online/offline transitions on the serving side so
+  // connected peers converge without waiting for their own reconnect.
+  const stopPresenceSweep = startPresenceSweep(db, manager);
+  app.addHook("onClose", async () => stopPresenceSweep());
+
   app.get("/api/federation/info", async (_req, reply) => {
     return reply.send(buildLocalNodeInfo(db, ctx.port, localFederationThreads(ctx, manager)));
   });
 
-  app.get("/api/federation/threads", async (_req, reply) => {
-    return reply.send({ threads: localFederationThreads(ctx, manager) });
-  });
+  app.get<{ Querystring: { include_offline?: string } }>(
+    "/api/federation/threads",
+    async (req, reply) => {
+      return reply.send({
+        threads: localFederationThreads(ctx, manager, {
+          includeOffline: req.query.include_offline === "true",
+        }),
+      });
+    },
+  );
 
   app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
     "/api/federation/threads/:id/transcript",
