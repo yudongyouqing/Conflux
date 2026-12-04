@@ -33,8 +33,12 @@ interface NodeSession {
   abort: AbortController | null;
   reconnectTimer: NodeJS.Timeout | null;
   backoffIdx: number;
-  /** Wall clock of the last authoritative snapshot replace (0 = none yet). */
-  lastSnapshotAt: number;
+  /**
+   * Sender event-bus seq covered by the last authoritative snapshot (0 = no
+   * seq yet, e.g. an older sender). Ordering is anchored to the sender's own
+   * sequence, so cross-machine clock skew cannot reorder anything.
+   */
+  appliedSeq: number;
 }
 
 /**
@@ -148,7 +152,7 @@ export class FederationAggregator {
         : "tailscale",
       secret: this.secret(),
       threads: new Map(),
-      lastSnapshotAt: 0,
+      appliedSeq: 0,
       connected: false,
       abort: null,
       reconnectTimer: null,
@@ -175,10 +179,12 @@ export class FederationAggregator {
     logger.info({ nodeId, reason }, "federation node disconnected");
     session.connected = false;
     this.teardownSession(session);
-    // Protective lock: while the remote node is unreachable we cannot know its
-    // real state, so writes must stay blocked instead of racing a ghost.
+    // The sender owns the online verdict; once its connection drops, its
+    // threads leave the online set immediately — details stay browsable and
+    // a protective lock keeps writes blocked instead of racing a ghost.
     const now = new Date().toISOString();
     for (const thread of session.threads.values()) {
+      thread.live = false;
       thread.lock = {
         locked: true,
         reason: "remote_disconnected",
@@ -186,6 +192,11 @@ export class FederationAggregator {
         host: thread.host,
         updated_at: now,
       };
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: thread.id,
+        payload: { action: "remote_disconnected", thread },
+      });
       publishLiveEvent({
         type: "session.lock_changed",
         thread_id: thread.id,
@@ -241,15 +252,19 @@ export class FederationAggregator {
         headers: { ...this.authHeaders(), Accept: "application/json" },
       });
       if (!res.ok) return false;
-      const body = (await res.json()) as { threads: AgentThread[] };
+      const body = (await res.json()) as { threads?: AgentThread[]; seq?: unknown };
       const nextThreads = new Map<string, AgentThread>();
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
       }
       // Authoritative replace: entries the peer no longer exports are gone,
-      // and the stamp lets late events be rejected against this snapshot.
+      // and the sender's event seq becomes the ordering anchor — a delayed
+      // event carrying a seq at or below this is rejected regardless of any
+      // clock skew between the two machines.
       session.threads = nextThreads;
-      session.lastSnapshotAt = Date.now();
+      if (typeof body.seq === "number" && body.seq > 0) {
+        session.appliedSeq = body.seq;
+      }
       session.connected = true;
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
@@ -305,8 +320,12 @@ export class FederationAggregator {
   }
 
   private handleRemoteFrame(session: NodeSession, frame: string): void {
-    let envelope: { type?: string; thread_id?: string | null; payload?: Record<string, unknown> } | null =
-      null;
+    let envelope: {
+      id?: unknown;
+      type?: string;
+      thread_id?: string | null;
+      payload?: Record<string, unknown>;
+    } | null = null;
     for (const line of frame.split("\n")) {
       if (!line.startsWith("data:")) continue;
       try {
@@ -341,12 +360,17 @@ export class FederationAggregator {
         // never re-broadcast another node's threads (loop prevention).
         if (thread.id.startsWith("remote::")) return;
         const prev = session.threads.get(thread.id);
-        if (!prev && session.lastSnapshotAt) {
+        if (
+          !prev &&
+          typeof envelope?.id === "number" &&
+          session.appliedSeq > 0 &&
+          envelope.id <= session.appliedSeq
+        ) {
           // A thread missing from the last authoritative snapshot may only
-          // re-enter via evidence fresher than that snapshot; otherwise a
-          // delayed event would resurrect an entry the peer already removed.
-          const hb = Date.parse(thread.heartbeat_at ?? "");
-          if (Number.isFinite(hb) && hb < session.lastSnapshotAt) return;
+          // re-enter via an event newer than that snapshot's seq; anything
+          // older is a delayed delivery that would resurrect an entry the
+          // peer already removed.
+          return;
         }
         const next = this.toRemoteThread(session, thread);
         // Event ordering vs lock_changed is not guaranteed; never let a

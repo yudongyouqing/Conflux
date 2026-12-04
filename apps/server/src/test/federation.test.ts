@@ -601,11 +601,37 @@ test("federation presence: online-only counts, SSE lifecycle 0->1->0, TTL sweep 
       "graph drops offline remote nodes",
     );
 
-    // 4. Re-register -> online again; an explicit close (DELETE /mcp) must
-    //    remove it promptly instead of waiting for the TTL.
+    // 4. Re-register -> online again; sustained tool-call heartbeats keep it
+    //    online across several TTL windows without ever dropping.
     const sid2 = await registerPeer();
     assert.ok(sid2);
     await until("re-registered peer aggregated", async () => (await remoteOnA()).length === 1);
+    for (let i = 0; i < 7; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const beat = await fetch(`${baseB}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "mcp-session-id": sid2!,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: { name: "list_peers", arguments: {} },
+        }),
+      });
+      assert.equal(beat.status, 200, "heartbeat tool call must succeed");
+      assert.equal(
+        (await remoteOnA()).length,
+        1,
+        `sustained heartbeats keep the peer online across TTL windows (round ${i})`,
+      );
+    }
+
+    // 5. An explicit close (DELETE /mcp) must remove it promptly instead of
+    //    waiting for the TTL.
     const del = await fetch(`${baseB}/mcp`, {
       method: "DELETE",
       headers: { "mcp-session-id": sid2! },
@@ -613,7 +639,7 @@ test("federation presence: online-only counts, SSE lifecycle 0->1->0, TTL sweep 
     assert.ok(del.status === 200 || del.status === 204);
     await until("explicit close removes remote peer", async () => (await remoteOnA()).length === 0);
 
-    // 5. Deletion propagates: the row disappears entirely, history included.
+    // 6. Deletion propagates: the row disappears entirely, history included.
     const sid3 = await registerPeer();
     assert.ok(sid3);
     await until("third registration aggregated", async () => (await remoteOnA()).length === 1);
@@ -625,13 +651,39 @@ test("federation presence: online-only counts, SSE lifecycle 0->1->0, TTL sweep 
       0,
       "deleted rows leave history too",
     );
+
+    // 7. Node disconnect: the sender's threads leave A's online set the
+    //    moment the connection drops, while details stay browsable and a
+    //    protective lock blocks writes.
+    const sid4 = await registerPeer();
+    assert.ok(sid4);
+    await until("fourth registration aggregated", async () => (await remoteOnA()).length === 1);
+    await appB.close();
+    await until("disconnect drops remote peer from online views", async () => {
+      const graphRes = (await fetch(`${baseA}/graph`)).json() as Promise<{
+        nodes: Array<{ id: string }>;
+      }>;
+      return (await graphRes).nodes.filter((n) => n.id.startsWith("remote::")).length === 0;
+    });
+    const afterDrop = (await (
+      await fetch(`${baseA}/threads`)
+    ).json()) as { threads: AgentThread[] };
+    const dropped = afterDrop.threads.find((t) => t.id.startsWith("remote::"));
+    assert.ok(dropped, "disconnected remote thread stays browsable");
+    assert.equal(dropped!.live, false, "disconnected remote leaves the online set immediately");
+    assert.equal(dropped!.lock?.locked, true, "protective lock engages on disconnect");
+    assert.equal(dropped!.lock?.reason, "remote_disconnected");
   } finally {
     if (prevTtl === undefined) delete process.env.CONFLUX_PEER_TTL_MS;
     else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
     if (prevSweep === undefined) delete process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
     else process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = prevSweep;
     await appA.close();
-    await appB.close();
+    try {
+      await appB.close();
+    } catch {
+      // already closed by the disconnect scenario
+    }
     for (const dir of [dataA, dataB]) {
       try {
         rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -675,9 +727,11 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
       ...over,
     }) as AgentThread;
 
-  // A fully scripted peer node: we control both the snapshot and the SSE
-  // frames it emits, including deliberately stale ones.
+  // A fully scripted peer node: we control the snapshot, its event seq and
+  // the SSE frames it emits, including deliberately stale and clock-skewed
+  // ones.
   let snapshot: AgentThread[] = [];
+  let snapshotSeq = 0;
   let sseRes: import("node:http").ServerResponse | null = null;
   const emit = (ev: Record<string, unknown>) => {
     try {
@@ -704,7 +758,7 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     }
     if (req.url?.startsWith("/api/federation/threads")) {
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ threads: snapshot }));
+      res.end(JSON.stringify({ seq: snapshotSeq, threads: snapshot }));
       return;
     }
     if (req.url?.startsWith("/api/federation/events")) {
@@ -748,47 +802,70 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
   try {
     // 1. Snapshot carries S1; a live SSE upsert adds S2.
     snapshot = [mkThread("s1", { heartbeat_at: new Date().toISOString() })];
+    snapshotSeq = 100;
     await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"));
+    // A NEWER-seq event adds S2 even with a badly skewed (future) clock.
     emit({
-      id: 101,
+      id: 105,
       type: "thread.updated",
       thread_id: "s2",
       payload: {
         action: "heartbeat",
-        thread: mkThread("s2", { heartbeat_at: new Date().toISOString() }),
+        thread: mkThread("s2", { heartbeat_at: new Date(Date.now() + 90 * 60_000).toISOString() }),
       },
     });
     await until("s2 aggregated via sse upsert", async () => (await remoteIdsOnA()).includes("s2"));
 
-    // 2. Reconnect fetches an authoritative snapshot without S2: the delayed
-    //    entry must be dropped, not merged.
+    // 2. Reconnect fetches an authoritative snapshot (seq 120) without S2:
+    //    the delayed entry must be dropped, not merged.
     snapshot = snapshot.filter((t) => t.id === "s1");
+    snapshotSeq = 120;
     sseRes?.destroy();
     sseRes = null;
     await until("s2 dropped by authoritative snapshot", async () => !(await remoteIdsOnA()).includes("s2"));
     assert.ok((await remoteIdsOnA()).includes("s1"), "snapshot content survives");
 
-    // 3. A delayed event carrying a heartbeat older than the snapshot must
-    //    not resurrect the removed entry.
+    // 3. A delayed event whose seq is at/below the snapshot's must not
+    //    resurrect the removed entry — no matter how fresh its clock claims
+    //    to be (cross-machine skew immunity).
     emit({
-      id: 102,
+      id: 110,
       type: "thread.updated",
       thread_id: "s2",
       payload: {
         action: "heartbeat",
-        thread: mkThread("s2", {
-          heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
-          last_seen_at: new Date(Date.now() - 120_000).toISOString(),
-        }),
+        thread: mkThread("s2", { heartbeat_at: new Date(Date.now() + 2 * 3600_000).toISOString() }),
       },
     });
     await new Promise((r) => setTimeout(r, 400));
-    assert.ok(!(await remoteIdsOnA()).includes("s2"), "stale event must not resurrect removed entry");
+    assert.ok(
+      !(await remoteIdsOnA()).includes("s2"),
+      "stale-seq event must not resurrect removed entry despite a fresh clock",
+    );
 
-    // 4. Legacy shape: an old-version node sends a full stopped object. It
+    // 4. Conversely an event with a seq ABOVE the snapshot admits a new
+    //    entry even when its clock fields look old: ordering follows the
+    //    sender's sequence, never wall clocks.
+    emit({
+      id: 130,
+      type: "thread.updated",
+      thread_id: "s4",
+      payload: {
+        action: "heartbeat",
+        thread: mkThread("s4", {
+          heartbeat_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+          live: true,
+        }),
+      },
+    });
+    await until("new-seq event admitted regardless of clock", async () =>
+      (await remoteIdsOnA()).includes("s4"),
+    );
+
+    // 5. Legacy shape: an old-version node sends a full stopped object. It
     //    stays browsable history but never joins the online topology.
     emit({
-      id: 103,
+      id: 135,
       type: "thread.updated",
       thread_id: "s3",
       payload: {

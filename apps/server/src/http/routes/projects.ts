@@ -48,10 +48,12 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const aggregator = getFederationAggregator(db);
     if (aggregator) {
       // Remote federation nodes join the topology as first-class vertices,
-      // gated by the same server-side liveness verdict as local nodes — an
-      // offline or stopped remote session is history, not topology.
+      // gated by liveness. The sender's verdict travels with the cached
+      // thread (skew-immune); only legacy senders without one fall back to
+      // the local TTL check. Offline/stopped/disconnected sessions are
+      // history, not topology.
       for (const thread of aggregator.getRemoteThreads()) {
-        if (!computeThreadLive(thread)) continue;
+        if (!(thread.live ?? computeThreadLive(thread))) continue;
         graph.nodes.push({
           id: thread.id,
           name: thread.name,

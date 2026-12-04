@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import type { AgentThread, TakeoverMode } from "@conflux/shared";
-import { subscribeLiveEvents } from "../../core/event-bus.js";
+import { getLiveEventSeq, subscribeLiveEvents } from "../../core/event-bus.js";
 import { askThread } from "../../core/messages.js";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
@@ -115,7 +115,12 @@ export function registerFederationRoutes(
   app.get<{ Querystring: { include_offline?: string } }>(
     "/api/federation/threads",
     async (req, reply) => {
+      // Seq is read BEFORE the thread list: any event landing in between
+      // carries a higher id and safely overlays this snapshot on the
+      // receiving side.
+      const seq = getLiveEventSeq();
       return reply.send({
+        seq,
         threads: localFederationThreads(ctx, manager, {
           includeOffline: req.query.include_offline === "true",
         }),
