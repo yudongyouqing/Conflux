@@ -507,3 +507,61 @@ test("presence: scanner process evidence vouches liveness; dead pids and stopped
     rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test("presence: a verified-alive PID is honored before the archive window drops the session", async () => {
+  const home = tempDir("cfx-claude-home-");
+  const repo = tempDir("cfx-claude-repo-");
+  const encoded = "C--repo";
+  const gonePid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+  try {
+    // Two sessions whose transcripts are both far older than the 24h window:
+    // one still owned by a live process, one whose process exited long ago.
+    const aliveId = "sess-alive-old";
+    const deadId = "sess-dead-old";
+    const aliveTranscript = join(home, "projects", encoded, `${aliveId}.jsonl`);
+    const deadTranscript = join(home, "projects", encoded, `${deadId}.jsonl`);
+    ensureFile(aliveTranscript, claudeAssistantClosedLine("很早的回合"));
+    ensureFile(deadTranscript, claudeAssistantClosedLine("早已退出"));
+    ensureFile(
+      join(home, "sessions", `${aliveId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: aliveId, cwd: repo }),
+    );
+    ensureFile(
+      join(home, "sessions", `${deadId}.json`),
+      JSON.stringify({ pid: gonePid, sessionId: deadId, cwd: repo }),
+    );
+    const ancient = Date.now() - 3 * 24 * 3600 * 1000;
+    touch(aliveTranscript, ancient);
+    touch(deadTranscript, ancient);
+
+    const { db, cleanup } = makeDb();
+    try {
+      const coordinator = new DiscoveryCoordinator(db, {
+        enabled: true,
+        claudeHome: home,
+        codexHome: join(home, "codex-empty"),
+        agyHomes: [],
+      });
+      await coordinator.scanOnce();
+
+      // The live owner keeps the session promoted and online even though its
+      // transcript is outside the archive window.
+      const alive = findByRuntimeExternalSession(db, "claude", aliveId);
+      assert.ok(alive, "verified-alive PID must be honored before the window decision");
+      assert.ok(alive.heartbeat_at, "scan keeps heartbeating the idle-but-alive session");
+      assert.ok(isThreadCurrentlyLive(alive));
+
+      // The dead one is neither promoted nor heartbeated.
+      assert.equal(
+        findByRuntimeExternalSession(db, "claude", deadId),
+        null,
+        "stale transcript with a dead PID stays archived",
+      );
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

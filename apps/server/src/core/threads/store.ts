@@ -68,6 +68,7 @@ interface ThreadRow {
   last_synced_context_id: number;
   last_seen_at: string;
   heartbeat_at: string | null;
+  presence_owner: string | null;
   created_at: string;
   updated_at: string;
   project_name?: string | null;
@@ -184,6 +185,7 @@ function toThread(db: DB, row: ThreadRow): AgentThread {
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
     heartbeat_at: row.heartbeat_at ?? null,
+    presence_owner: row.presence_owner ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     pending_approvals: pendingCount,
@@ -331,6 +333,7 @@ export function insertThread(
     last_synced_context_id?: number;
     last_seen_at?: string;
     heartbeat_at?: string | null;
+    presence_owner?: string | null;
   },
 ): AgentThread {
   const id = input.id ?? randomUUID();
@@ -349,8 +352,8 @@ export function insertThread(
        origin, transcript_path, source_variant,
        model, instructions, extra_env,
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id, parent_thread_id,
-       last_synced_context_id, last_seen_at, heartbeat_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -382,6 +385,7 @@ export function insertThread(
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
     input.heartbeat_at ?? null,
+    input.presence_owner ?? null,
     now,
     now,
   );
@@ -417,6 +421,7 @@ export function updateThread(
     mica_pane_id: number | null;
     last_synced_context_id: number;
     last_seen_at: string;
+    presence_owner: string | null;
   }>,
 ): AgentThread | null {
   const sets: string[] = [];
@@ -445,6 +450,34 @@ export function heartbeatThread(db: DB, id: string): void {
          updated_at = ?
      WHERE id = ?`,
   ).run(now, now, now, id);
+}
+
+/**
+ * Bind the latest registration generation to its connection. Every
+ * registration mints a fresh token, so a superseded connection's close is
+ * distinguishable from the current owner's.
+ */
+export function setPresenceOwner(db: DB, id: string, owner: string): void {
+  db.prepare(`UPDATE agent_threads SET presence_owner = ?, updated_at = ? WHERE id = ?`).run(
+    owner,
+    nowIso(),
+    id,
+  );
+}
+
+/**
+ * Conditionally mark a session stopped: succeeds only when the caller still
+ * owns the latest registration generation. A late close from a superseded
+ * connection (reconnect race) is an atomic no-op.
+ */
+export function stopThreadIfPresenceOwner(db: DB, id: string, owner: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE agent_threads SET state = 'stopped', updated_at = ?
+       WHERE id = ? AND presence_owner = ?`,
+    )
+    .run(nowIso(), id, owner);
+  return res.changes > 0;
 }
 
 /**

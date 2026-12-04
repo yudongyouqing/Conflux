@@ -142,6 +142,11 @@ export interface AgentThread {
    * browsable history but never count as online.
    */
   heartbeat_at?: string | null;
+  /**
+   * Registration generation token of the connection that most recently
+   * registered this session; only that connection's close may stop it.
+   */
+  presence_owner?: string | null;
   created_at: string;
   updated_at: string;
   /** Bound external Mica terminal pane, if any. */

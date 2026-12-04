@@ -200,9 +200,13 @@ export class DiscoveryCoordinator {
         const key = sessionKey(session.runtime, session.external_session_id);
         seenKeys.add(key);
         this.sessionsByKey.set(key, session);
+        // A verified-alive owning PID is checked BEFORE the archive window:
+        // an idle-but-running session must keep heartbeating (and stay
+        // reachable) even when its transcript is older than the window.
+        const pidVerifiedAlive = isPidAlive(session.pid);
         const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
-        if (!session.lock.locked && !recent) continue;
-        this.promoteSession(session);
+        if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
+        this.promoteSession(session, { pidVerifiedAlive });
       }
       // Drop records the scan no longer reports — including locked ones: a
       // vanished transcript must never hold a stale lock forever.
@@ -216,7 +220,7 @@ export class DiscoveryCoordinator {
     }
   }
 
-  private promoteSession(session: DiscoveredSession): void {
+  private promoteSession(session: DiscoveredSession, evidence?: { pidVerifiedAlive: boolean }): void {
     try {
       const thread = upsertObservedThread(this.db, {
         runtime: session.runtime,
@@ -233,7 +237,7 @@ export class DiscoveryCoordinator {
       // implies a live owning PID, and a bare live PID keeps even long-idle
       // sessions online. The PID is read from the session's own file in THIS
       // scan cycle — a value persisted in an earlier cycle is never trusted.
-      if (session.lock.locked || isPidAlive(session.pid)) {
+      if (session.lock.locked || evidence?.pidVerifiedAlive || isPidAlive(session.pid)) {
         heartbeatThread(this.db, thread.id);
       }
       const key = sessionKey(session.runtime, session.external_session_id);

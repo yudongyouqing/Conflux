@@ -5,7 +5,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RuntimeId } from "@conflux/shared";
 import { createMcpServer, ensureMcpThread } from "../../mcp/server.js";
 import { parseMicaPaneId } from "../../core/mica/pane-id.js";
-import { getThread, isValidRuntime, updateThread } from "../../core/threads/store.js";
+import {
+  getThread,
+  isValidRuntime,
+  stopThreadIfPresenceOwner,
+} from "../../core/threads/store.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { logger } from "../../log.js";
 import type { ServerContext } from "../context.js";
@@ -14,8 +18,8 @@ interface ActiveMcpHttpSession {
   transport: StreamableHTTPServerTransport;
   server: McpServer;
   peerId: string;
-  /** Shared box tracking this connection's latest heartbeat write. */
-  conn: { lastBeatMs: number };
+  /** Registration generation token; only this connection's close may stop it. */
+  presenceOwner: string;
 }
 
 function headerStr(req: FastifyRequest, key: string): string | undefined {
@@ -44,13 +48,10 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
     sessions.delete(sessionId);
     try {
       if (db.open) {
-        // A reconnect may have re-registered the same peer after this
-        // connection's last beat; only the writer of the newest heartbeat
-        // may stop the thread, so a late close cannot kill the new session.
-        const thread = getThread(db, entry.peerId);
-        const hbMs = thread?.heartbeat_at ? Date.parse(thread.heartbeat_at) : NaN;
-        if (Number.isFinite(hbMs) && hbMs > entry.conn.lastBeatMs) return;
-        const stopped = updateThread(db, entry.peerId, { state: "stopped" });
+        // Conditional stop keyed on the registration generation: a reconnect
+        // that minted a newer token makes this late close an atomic no-op.
+        if (!stopThreadIfPresenceOwner(db, entry.peerId, entry.presenceOwner)) return;
+        const stopped = getThread(db, entry.peerId);
         if (stopped) {
           publishLiveEvent({
             type: "thread.updated",
@@ -106,7 +107,7 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
 
     const rawRuntime = headerStr(req, "x-conflux-runtime")?.toLowerCase();
     const runtime: RuntimeId | undefined = isValidRuntime(rawRuntime) ? rawRuntime : undefined;
-    const conn = { lastBeatMs: 0 };
+    const presenceOwner = randomUUID();
     const peerId = ensureMcpThread(db, {
       id: headerStr(req, "x-conflux-session-id") || `mcp-${randomUUID().slice(0, 10)}`,
       external_session_id: headerStr(req, "x-conflux-session-id"),
@@ -115,20 +116,14 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
       name: headerStr(req, "x-conflux-name"),
       runtime,
       mica_pane_id: parseMicaPaneId(req.headers["x-conflux-mica-pane-id"]),
+      presence_owner: presenceOwner,
     });
-    // Stamp after registration so the registration beat itself always counts
-    // as "ours"; any heartbeat strictly newer than this belongs to a
-    // successor connection.
-    conn.lastBeatMs = Date.now();
 
-    const server = createMcpServer(db, peerId, {
-      allowMicaEnv: false,
-      onHeartbeat: () => (conn.lastBeatMs = Date.now()),
-    });
+    const server = createMcpServer(db, peerId, { allowMicaEnv: false });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {
-        sessions.set(sid, { transport, server, peerId, conn });
+        sessions.set(sid, { transport, server, peerId, presenceOwner });
         logger.info({ sid, peerId }, "remote streamable http mcp peer connected");
       },
     });

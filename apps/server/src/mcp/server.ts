@@ -16,6 +16,7 @@ import {
   isValidIncomingCallMode,
   isValidRuntime,
   listThreads,
+  stopThreadIfPresenceOwner,
   updateThread,
 } from "../core/threads/store.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
@@ -77,6 +78,8 @@ export function ensureMcpThread(
     external_session_id?: string;
     incoming_call_mode?: IncomingCallMode;
     mica_pane_id?: number | null;
+    /** Registration generation token; its connection alone may stop the session. */
+    presence_owner?: string;
   } = {},
 ): string {
   const externalSessionId =
@@ -124,6 +127,9 @@ export function ensureMcpThread(
       ...(opts.incoming_call_mode && isValidIncomingCallMode(opts.incoming_call_mode)
         ? { incoming_call_mode: opts.incoming_call_mode }
         : {}),
+      ...(opts.presence_owner && opts.presence_owner !== existing.presence_owner
+        ? { presence_owner: opts.presence_owner }
+        : {}),
     };
     const updated = Object.keys(patch).length > 0 ? updateThread(db, existing.id, patch) : existing;
     if (updated) {
@@ -154,6 +160,7 @@ export function ensureMcpThread(
     external_session_id: externalSessionId ?? id,
     pid: isRemoteHost ? null : process.ppid || null,
     mica_pane_id: paneId,
+    presence_owner: opts.presence_owner ?? null,
   });
   if (created.mica_pane_id != null) getMicaBridge()?.notifyBindingChanged();
   // A client just registered: that connection itself vouches liveness, so the
@@ -196,8 +203,6 @@ export function createMcpServer(
     runtime?: RuntimeId;
     name?: string;
     allowMicaEnv?: boolean;
-    /** Notified on every heartbeat this server writes for its own thread. */
-    onHeartbeat?: () => void;
   } = {},
 ): McpServer {
   let currentThreadId =
@@ -215,11 +220,10 @@ export function createMcpServer(
     version: APP_VERSION,
   });
 
-  // Every liveness voucher this server writes goes through here so the owning
-  // connection can tell "my heartbeat" from "a newer registration's".
+  // Every liveness voucher this server writes goes through one helper so the
+  // self-beat policy stays uniform across tools.
   const touchHeartbeat = () => {
     heartbeatThread(db, currentThreadId);
-    peerMeta.onHeartbeat?.();
   };
 
   // ---- 4 Golden Inter-Agent Mesh Tools ----
@@ -450,20 +454,17 @@ export function createMcpServer(
 export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: string } = {}): Promise<void> {
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db = openDb(config);
-  const threadId = ensureMcpThread(db);
-  // Stamp after registration so the registration beat itself always counts
-  // as "ours"; any heartbeat strictly newer than this belongs to a successor
-  // connection (reconnect race).
-  const conn = { lastBeatMs: Date.now() };
-  const server = createMcpServer(db, threadId, { onHeartbeat: () => (conn.lastBeatMs = Date.now()) });
+  // Each registration mints its own generation token: only this connection's
+  // close may stop the session, so a reconnect that supersedes us turns our
+  // late close into an atomic conditional no-op.
+  const presenceOwner = randomUUID();
+  const threadId = ensureMcpThread(db, { presence_owner: presenceOwner });
+  const server = createMcpServer(db, threadId);
   const transport = new StdioServerTransport();
 
   const beat = setInterval(() => {
     try {
-      if (db.open) {
-        heartbeatThread(db, threadId);
-        conn.lastBeatMs = Date.now();
-      }
+      if (db.open) heartbeatThread(db, threadId);
     } catch {
       // ignore transient lock
     }
@@ -476,16 +477,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
     cleaned = true;
     clearInterval(beat);
     try {
-      if (db.open) {
-        // A reconnect may have re-registered the same session after our last
-        // beat; only the writer of the newest heartbeat may stop the thread,
-        // so a late close of the old transport cannot kill the new one.
-        const thread = getThread(db, threadId);
-        const hbMs = thread?.heartbeat_at ? Date.parse(thread.heartbeat_at) : NaN;
-        if (!Number.isFinite(hbMs) || hbMs <= conn.lastBeatMs) {
-          updateThread(db, threadId, { state: "stopped" });
-        }
-      }
+      if (db.open) stopThreadIfPresenceOwner(db, threadId, presenceOwner);
     } catch {
       // ignore on exit
     }

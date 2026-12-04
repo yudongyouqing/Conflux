@@ -14,6 +14,7 @@ import {
   getThread,
   heartbeatThread,
   insertThread,
+  stopThreadIfPresenceOwner,
   updateThread,
   upsertObservedThread,
 } from "../core/threads/store.js";
@@ -608,5 +609,116 @@ test("presence: a late-closing old MCP transport must not stop a reconnected ses
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("presence acceptance: idle session with a valid heartbeat stays online and can receive calls", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    const caller = insertThread(db, {
+      id: "accept-caller",
+      project_id: null,
+      name: "呼叫方",
+      kind: "external",
+      runtime: "claude",
+      host: "yuqi",
+      workdir: dataDir,
+      incoming_call_mode: "auto",
+      heartbeat_at: new Date().toISOString(),
+    });
+    const callee = ensureMcpThread(db, {
+      id: "accept-callee",
+      external_session_id: "accept-callee",
+      runtime: "claude",
+      project_dir: dataDir,
+    });
+    const thread = getThread(db, callee)!;
+    assert.equal(thread.state, "idle");
+
+    // Row 1: heartbeat in validity -> online everywhere.
+    const hbMs = Date.parse(thread.heartbeat_at ?? "");
+    assert.ok(Number.isFinite(hbMs), "registration vouches a heartbeat");
+    assert.ok(isThreadCurrentlyLive(thread, hbMs + 60_000), "valid heartbeat keeps it online");
+    const g = buildGraph(db);
+    assert.ok(g.nodes.some((n) => n.id === callee), "online session appears in the live graph");
+
+    // And it can still receive a call.
+    const call = await askThread(db, {
+      from_thread: caller.id,
+      to_thread: callee,
+      question: "在吗？",
+    });
+    assert.equal(call.message.status, "pending");
+  } finally {
+    cleanup();
+  }
+});
+
+test("presence acceptance: expired heartbeat goes offline, keeps history and id, revives on re-registration", async () => {
+  const prevTtl = process.env.CONFLUX_PEER_TTL_MS;
+  process.env.CONFLUX_PEER_TTL_MS = "1";
+  const { db, dataDir, cleanup } = makeDb();
+  const restoreTtl = () => {
+    if (prevTtl === undefined) delete process.env.CONFLUX_PEER_TTL_MS;
+    else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
+  };
+  try {
+    const id = ensureMcpThread(db, {
+      id: "accept-expiring",
+      external_session_id: "accept-expiring",
+      runtime: "claude",
+      project_dir: dataDir,
+    });
+    const hbMs = Date.parse(getThread(db, id)!.heartbeat_at ?? "");
+    assert.ok(Number.isFinite(hbMs));
+
+    // Row 2: no other liveness evidence -> offline once the (tiny test) TTL
+    // passes on the real clock, so graph verdicts follow too.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(isThreadCurrentlyLive(getThread(db, id)!), false);
+    // ...counted out of the live graph while history keeps the row and id.
+    const live = buildGraph(db).nodes.map((n) => n.id);
+    assert.ok(!live.includes(id), "expired session leaves the online set");
+    const full = buildGraph(db, { includeOffline: true }).nodes.map((n) => n.id);
+    assert.ok(full.includes(id), "history keeps the original id reachable");
+
+    // A later valid registration revives it under the same id (default TTL).
+    restoreTtl();
+    heartbeatThread(db, id);
+    assert.ok(isThreadCurrentlyLive(getThread(db, id)!), "re-registration restores presence");
+  } finally {
+    restoreTtl();
+    cleanup();
+  }
+});
+
+test("presence: registration generation tokens gate who may stop a session", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    const ownerA = "gen-token-a";
+    const ownerB = "gen-token-b";
+    ensureMcpThread(db, {
+      id: "gen-peer",
+      external_session_id: "gen-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: ownerA,
+    });
+    // A reconnect mints the newer generation.
+    ensureMcpThread(db, {
+      id: "gen-peer",
+      external_session_id: "gen-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: ownerB,
+    });
+    // The superseded connection's late close is a no-op...
+    assert.equal(stopThreadIfPresenceOwner(db, "gen-peer", ownerA), false);
+    assert.notEqual(getThread(db, "gen-peer")!.state, "stopped");
+    // ...while the current owner's close lands.
+    assert.equal(stopThreadIfPresenceOwner(db, "gen-peer", ownerB), true);
+    assert.equal(getThread(db, "gen-peer")!.state, "stopped");
+  } finally {
+    cleanup();
   }
 });
