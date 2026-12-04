@@ -373,7 +373,15 @@ export class FederationAggregator {
       this.markNodeDisconnected(session.nodeId, "sse eof");
     } catch (err) {
       if (abort.signal.aborted || this.stopped) return;
-      logger.debug({ err, nodeId: session.nodeId }, "federation sse dropped");
+      logger.info(
+        {
+          nodeId: session.nodeId,
+          message: err instanceof Error ? err.message : String(err),
+          cause: err instanceof Error && err.cause ? String(err.cause) : undefined,
+          code: (err as { code?: string }).code,
+        },
+        "federation sse dropped",
+      );
       this.markNodeDisconnected(session.nodeId, "sse error");
     }
   }
