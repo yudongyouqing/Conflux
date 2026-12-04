@@ -893,3 +893,179 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     }
   }
 });
+
+test("federation presence: events that beat a slow snapshot survive the install, removals respect the seq anchor", async () => {
+  resetLiveEventBusForTest();
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-slow-snap-a-"));
+
+  const mkThread = (id: string, over: Partial<AgentThread>): AgentThread =>
+    ({
+      id,
+      project_id: null,
+      name: `slow-snap-${id}`,
+      kind: "external",
+      runtime: "claude",
+      state: "idle",
+      approval_mode: "ask",
+      incoming_call_mode: "auto",
+      host: "slow-snap-node",
+      workdir: "/tmp/slow-snap",
+      worktree_path: null,
+      worktree_branch: null,
+      base_branch: null,
+      model: null,
+      instructions: null,
+      extra_env: null,
+      provider_thread_id: null,
+      active_turn_id: null,
+      pid: null,
+      parent_thread_id: null,
+      last_synced_context_id: 0,
+      last_seen_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      ...over,
+    }) as AgentThread;
+
+  // The scripted peer serves /info immediately but delays /threads, so the
+  // SSE subscription wins the race on every connect/reconnect.
+  let snapshotSeq = 0;
+  let snapshotThreads: AgentThread[] = [];
+  const snapshotDelayMs = 500;
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const emit = (ev: Record<string, unknown>) => {
+    try {
+      sseRes?.write(`data: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // response already gone
+    }
+  };
+  const scripted = createHttpServer((req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          node_id: "slow-snap-node-id",
+          hostname: "slow-snap-node",
+          platform: "linux",
+          version: "0.4.0",
+          port: scriptedPort,
+          active_threads: snapshotThreads.length,
+          locked_threads: 0,
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      const seq = snapshotSeq;
+      const threads = snapshotThreads;
+      setTimeout(() => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ seq, threads }));
+      }, snapshotDelayMs);
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      onSseOpen?.();
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  let onSseOpen: (() => void) | null = null;
+  await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  const scriptedPort = (scripted.address() as { port: number }).port;
+  const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads
+      .filter((t) => t.id.startsWith("remote::"))
+      .map((t) => t.remote_thread_id ?? t.id);
+  };
+
+  try {
+    // 1. Add-order: an SSE event (seq 11) arrives while the empty snapshot
+    //    (seq 10) is still in flight. The install must not wipe it — the
+    //    buffered frame replays over the anchor.
+    snapshotSeq = 10;
+    snapshotThreads = [];
+    const early = mkThread("s-early", { heartbeat_at: new Date().toISOString(), live: true });
+    onSseOpen = () => {
+      emit({
+        id: 11,
+        type: "thread.updated",
+        thread_id: "s-early",
+        payload: { action: "heartbeat", thread: early },
+      });
+    };
+    await until("event beating the slow snapshot survives install", async () =>
+      (await remoteIdsOnA()).includes("s-early"),
+    );
+
+    // 2. Remove-order (older than the snapshot): reconnect with a delayed
+    //    snapshot (seq 30) that still exports the thread, while a removal
+    //    frame (seq 25) is already buffered. The anchor must reject it.
+    snapshotSeq = 30;
+    snapshotThreads = [early];
+    onSseOpen = () => {
+      emit({
+        id: 25,
+        type: "thread.updated",
+        thread_id: "s-early",
+        payload: { action: "presence_offline", thread_id: "s-early" },
+      });
+    };
+    sseRes?.destroy();
+    sseRes = null;
+    const nodeConnected = async () => {
+      const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+        nodes: Array<{ node_id: string; connected: boolean }>;
+      }>;
+      return Boolean((await res).nodes.find((n) => n.node_id === "slow-snap-node-id")?.connected);
+    };
+    await until("disconnect observed", async () => !(await nodeConnected()));
+    await until("node reconnects and installs the newer snapshot", async () => nodeConnected());
+    assert.ok(
+      (await remoteIdsOnA()).includes("s-early"),
+      "removal older than the installed snapshot must not delete an exported entry",
+    );
+
+    // 3. Remove-order (newer than the snapshot): the same removal at seq 35
+    //    applies and the entry leaves the cache.
+    emit({
+      id: 35,
+      type: "thread.updated",
+      thread_id: "s-early",
+      payload: { action: "presence_offline", thread_id: "s-early" },
+    });
+    await until("removal newer than the snapshot applies", async () =>
+      !(await remoteIdsOnA()).includes("s-early"),
+    );
+  } finally {
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});

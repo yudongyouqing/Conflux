@@ -39,6 +39,14 @@ interface NodeSession {
    * sequence, so cross-machine clock skew cannot reorder anything.
    */
   appliedSeq: number;
+  /**
+   * SSE frames buffered while an authoritative snapshot is still in flight.
+   * Snapshot fetch and SSE subscription start in parallel; events that win
+   * the race must not be lost to a (possibly older) snapshot replace.
+   */
+  pendingFrames: string[];
+  /** True once a snapshot has installed; frames then apply directly. */
+  snapshotInstalled: boolean;
 }
 
 /**
@@ -153,6 +161,8 @@ export class FederationAggregator {
       secret: this.secret(),
       threads: new Map(),
       appliedSeq: 0,
+      pendingFrames: [],
+      snapshotInstalled: false,
       connected: false,
       abort: null,
       reconnectTimer: null,
@@ -246,6 +256,9 @@ export class FederationAggregator {
   }
 
   private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
+    // A fresh authoritative snapshot is in flight: frames arriving meanwhile
+    // must buffer, never apply against a soon-to-be-replaced cache.
+    session.snapshotInstalled = false;
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
         signal: AbortSignal.timeout(1500),
@@ -265,6 +278,7 @@ export class FederationAggregator {
       if (typeof body.seq === "number" && body.seq > 0) {
         session.appliedSeq = body.seq;
       }
+      session.snapshotInstalled = true;
       session.connected = true;
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
@@ -273,6 +287,12 @@ export class FederationAggregator {
           thread_id: thread.id,
           payload: { action: "remote_synced", thread },
         });
+      }
+      // Replay whatever won the race against this snapshot: frames newer
+      // than the anchor overlay it, older ones are rejected in the handler.
+      const backlog = session.pendingFrames.splice(0);
+      for (const frame of backlog) {
+        this.handleRemoteFrame(session, frame);
       }
       return true;
     } catch {
@@ -320,6 +340,15 @@ export class FederationAggregator {
   }
 
   private handleRemoteFrame(session: NodeSession, frame: string): void {
+    if (!session.snapshotInstalled) {
+      // Snapshot fetch and SSE subscription race on connect (and on every
+      // reconnect): an event that arrives first must survive the possibly
+      // older snapshot replace, so it buffers until the snapshot installs
+      // and then replays against the anchor seq.
+      session.pendingFrames.push(frame);
+      if (session.pendingFrames.length > 1000) session.pendingFrames.shift();
+      return;
+    }
     let envelope: {
       id?: unknown;
       type?: string;
@@ -340,10 +369,19 @@ export class FederationAggregator {
       case "thread.updated": {
         // Removal actions (explicit close, deletion, TTL sweep) carry only the
         // thread id; dropping an already-absent entry is a harmless no-op, so
-        // duplicates and late deliveries stay idempotent.
+        // duplicates and late deliveries stay idempotent. The same seq anchor
+        // as upserts applies: a removal older than the installed snapshot
+        // must not delete an entry the snapshot still exports.
         const action = envelope.payload?.action;
         if (action === "deleted" || action === "presence_offline" || action === "offline") {
           if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+          if (
+            typeof envelope?.id === "number" &&
+            session.appliedSeq > 0 &&
+            envelope.id <= session.appliedSeq
+          ) {
+            return;
+          }
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
           session.threads.delete(rawThreadId);
