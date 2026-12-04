@@ -169,6 +169,7 @@ export class FederationAggregator {
   }
 
   private connectNode(node: DiscoveredFederationNode): void {
+    logger.info({ nodeId: node.info.node_id, baseUrl: node.base_url }, "federation node attach");
     const existing = this.sessions.get(node.info.node_id);
     if (existing) {
       if (existing.baseUrl !== node.base_url) existing.baseUrl = node.base_url;
@@ -313,13 +314,23 @@ export class FederationAggregator {
         signal: AbortSignal.timeout(1500),
         headers: { ...this.authHeaders(), Accept: "application/json" },
       });
-      if (!res.ok) return false;
+      if (!res.ok) {
+        logger.info(
+          { nodeId: session.nodeId, status: res.status, attempt },
+          "federation snapshot rejected",
+        );
+        return false;
+      }
       const body = (await res.json()) as { threads?: AgentThread[]; seq?: unknown };
       // A newer attempt started (reconnect churn can overlap fetches): this
       // response is stale and must not install — replacing the cache now
       // would wipe entries the newer attempt already replayed, with an
       // already-drained buffer left to save them.
       if (attempt !== session.snapshotAttempt) return true;
+      logger.info(
+        { nodeId: session.nodeId, threads: body.threads?.length ?? 0, seq: body.seq ?? 0, attempt },
+        "federation snapshot installed",
+      );
       const nextThreads = new Map<string, AgentThread>();
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
@@ -356,7 +367,15 @@ export class FederationAggregator {
         void this.syncThreadSnapshot(session);
       }
       return true;
-    } catch {
+    } catch (err) {
+      logger.info(
+        {
+          nodeId: session.nodeId,
+          attempt,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        "federation snapshot fetch failed",
+      );
       return false;
     }
   }
