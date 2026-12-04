@@ -67,6 +67,8 @@ interface ThreadRow {
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
+  heartbeat_at: string | null;
+  presence_owner: string | null;
   created_at: string;
   updated_at: string;
   project_name?: string | null;
@@ -182,6 +184,8 @@ function toThread(db: DB, row: ThreadRow): AgentThread {
     parent_thread_id: row.parent_thread_id,
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
+    heartbeat_at: row.heartbeat_at ?? null,
+    presence_owner: row.presence_owner ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     pending_approvals: pendingCount,
@@ -328,6 +332,8 @@ export function insertThread(
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
     last_seen_at?: string;
+    heartbeat_at?: string | null;
+    presence_owner?: string | null;
   },
 ): AgentThread {
   const id = input.id ?? randomUUID();
@@ -346,8 +352,8 @@ export function insertThread(
        origin, transcript_path, source_variant,
        model, instructions, extra_env,
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id, parent_thread_id,
-       last_synced_context_id, last_seen_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -378,6 +384,8 @@ export function insertThread(
     input.parent_thread_id ?? null,
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
+    input.heartbeat_at ?? null,
+    input.presence_owner ?? null,
     now,
     now,
   );
@@ -413,6 +421,7 @@ export function updateThread(
     mica_pane_id: number | null;
     last_synced_context_id: number;
     last_seen_at: string;
+    presence_owner: string | null;
   }>,
 ): AgentThread | null {
   const sets: string[] = [];
@@ -431,11 +440,44 @@ export function updateThread(
 
 export function heartbeatThread(db: DB, id: string): void {
   const now = nowIso();
-  db.prepare(`UPDATE agent_threads SET last_seen_at = ?, updated_at = ? WHERE id = ?`).run(
-    now,
-    now,
+  // Atomic monotonic update: ISO-8601 strings compare chronologically, so a
+  // concurrently committed observation (or a delayed heartbeat) can never
+  // rewind what a fresher write already recorded.
+  db.prepare(
+    `UPDATE agent_threads
+     SET heartbeat_at = MAX(COALESCE(heartbeat_at, ''), ?),
+         last_seen_at = MAX(last_seen_at, ?),
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(now, now, now, id);
+}
+
+/**
+ * Bind the latest registration generation to its connection. Every
+ * registration mints a fresh token, so a superseded connection's close is
+ * distinguishable from the current owner's.
+ */
+export function setPresenceOwner(db: DB, id: string, owner: string): void {
+  db.prepare(`UPDATE agent_threads SET presence_owner = ?, updated_at = ? WHERE id = ?`).run(
+    owner,
+    nowIso(),
     id,
   );
+}
+
+/**
+ * Conditionally mark a session stopped: succeeds only when the caller still
+ * owns the latest registration generation. A late close from a superseded
+ * connection (reconnect race) is an atomic no-op.
+ */
+export function stopThreadIfPresenceOwner(db: DB, id: string, owner: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE agent_threads SET state = 'stopped', updated_at = ?
+       WHERE id = ? AND presence_owner = ?`,
+    )
+    .run(nowIso(), id, owner);
+  return res.changes > 0;
 }
 
 /**
@@ -493,14 +535,20 @@ export function upsertObservedThread(
         ? { source_variant: input.source_variant }
         : {}),
       ...(input.pid !== undefined && existing.pid !== input.pid ? { pid: input.pid } : {}),
-      ...(input.state && existing.state !== input.state ? { state: input.state } : {}),
+      // An explicitly stopped session stays stopped: only a fresh registration
+      // by the session's client (or a user action) may revive it, never a
+      // delayed scan result.
+      ...(input.state &&
+      existing.state !== "stopped" &&
+      existing.state !== input.state
+        ? { state: input.state }
+        : {}),
       ...(input.title?.trim() &&
       existing.kind === "external" &&
       existing.name !== input.title.trim()
         ? { name: input.title.trim() }
         : {}),
       ...(input.workdir && existing.workdir !== input.workdir ? { workdir: input.workdir } : {}),
-      last_seen_at: input.last_seen_at ?? nowIso(),
     };
     if (!existing.project_id && input.workdir) {
       // Passive discovery only links to already-registered projects.
@@ -508,7 +556,16 @@ export function upsertObservedThread(
       if (project?.id) patch.project_id = project.id;
     }
     const updated = updateThread(db, existing.id, patch);
-    return updated ?? existing;
+    // Transcript activity only ever advances history ordering, atomically:
+    // it must not rewind a heartbeat that arrived first, and it never
+    // vouches liveness (that is heartbeat_at's job, written by trusted
+    // components only).
+    db.prepare(
+      `UPDATE agent_threads
+       SET last_seen_at = MAX(last_seen_at, ?), updated_at = ?
+       WHERE id = ?`,
+    ).run(input.last_seen_at ?? nowIso(), nowIso(), existing.id);
+    return getThread(db, existing.id) ?? updated ?? existing;
   }
 
   const resolvedDir = resolve(input.workdir.trim());

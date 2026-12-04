@@ -16,7 +16,13 @@ import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
-import { getThread, listThreads, upsertObservedThread, updateThread } from "../threads/store.js";
+import {
+  getThread,
+  heartbeatThread,
+  listThreads,
+  upsertObservedThread,
+  updateThread,
+} from "../threads/store.js";
 import {
   createDefaultPaneMatcherDeps,
   matchPaneForObservedThread,
@@ -26,7 +32,7 @@ import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
-import type { DiscoveredSession, RuntimeSessionScanner } from "./types.js";
+import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
 
 const HOST = hostname() || "localhost";
 const DEFAULT_POLL_INTERVAL_MS = 3000;
@@ -194,9 +200,13 @@ export class DiscoveryCoordinator {
         const key = sessionKey(session.runtime, session.external_session_id);
         seenKeys.add(key);
         this.sessionsByKey.set(key, session);
+        // A verified-alive owning PID is checked BEFORE the archive window:
+        // an idle-but-running session must keep heartbeating (and stay
+        // reachable) even when its transcript is older than the window.
+        const pidVerifiedAlive = isPidAlive(session.pid);
         const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
-        if (!session.lock.locked && !recent) continue;
-        this.promoteSession(session);
+        if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
+        this.promoteSession(session, { pidVerifiedAlive });
       }
       // Drop records the scan no longer reports — including locked ones: a
       // vanished transcript must never hold a stale lock forever.
@@ -210,7 +220,7 @@ export class DiscoveryCoordinator {
     }
   }
 
-  private promoteSession(session: DiscoveredSession): void {
+  private promoteSession(session: DiscoveredSession, evidence?: { pidVerifiedAlive: boolean }): void {
     try {
       const thread = upsertObservedThread(this.db, {
         runtime: session.runtime,
@@ -223,6 +233,13 @@ export class DiscoveryCoordinator {
         state: session.lock.locked ? "running" : undefined,
         last_seen_at: session.last_activity_at,
       });
+      // Scanner-verified process evidence vouches liveness: a locked session
+      // implies a live owning PID, and a bare live PID keeps even long-idle
+      // sessions online. The PID is read from the session's own file in THIS
+      // scan cycle — a value persisted in an earlier cycle is never trusted.
+      if (session.lock.locked || evidence?.pidVerifiedAlive || isPidAlive(session.pid)) {
+        heartbeatThread(this.db, thread.id);
+      }
       const key = sessionKey(session.runtime, session.external_session_id);
       const prevThreadId = this.threadIdBySessionKey.get(key);
       this.threadIdBySessionKey.set(key, thread.id);
@@ -355,7 +372,7 @@ export class DiscoveryCoordinator {
       this.lockByThreadId.set(thread.id, lock);
       if (!changed) continue;
       const nextState: ThreadState | undefined =
-        lock.locked && thread.state !== "running"
+        lock.locked && thread.state !== "running" && thread.state !== "stopped"
           ? "running"
           : !lock.locked && thread.state === "running"
             ? "idle"

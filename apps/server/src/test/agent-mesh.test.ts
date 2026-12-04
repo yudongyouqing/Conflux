@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import { createServer } from "node:net";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,7 +10,14 @@ import { fileURLToPath } from "node:url";
 import { WEB_CONSOLE_ID } from "@conflux/shared";
 import { makeDb } from "./helpers.js";
 import { startHttpServer } from "../http/server.js";
-import { insertThread, updateThread } from "../core/threads/store.js";
+import {
+  getThread,
+  heartbeatThread,
+  insertThread,
+  stopThreadIfPresenceOwner,
+  updateThread,
+  upsertObservedThread,
+} from "../core/threads/store.js";
 import { saveRuntimeSettings } from "../core/runtime-env.js";
 import {
   approvePendingCall,
@@ -18,7 +26,9 @@ import {
   replyMessage,
   waitForMessageOutcome,
 } from "../core/messages.js";
-import { buildGraph } from "../core/graph.js";
+import { buildGraph, isThreadCurrentlyLive } from "../core/graph.js";
+import { ThreadManager } from "../core/threads/executor.js";
+import { ensureMcpThread } from "../mcp/server.js";
 import {
   buildOriginalDirectoryWakePlan,
   detectLocalNetworkInfo,
@@ -98,6 +108,10 @@ test("incoming_call_mode (auto/ask/dnd), trace_id, context diff, wait/reply, han
       workdir: "/Users/yuqi/dev/ios-client",
       incoming_call_mode: "ask",
     });
+    // Online peers vouch liveness via heartbeats; plain inserts without one
+    // are history rows and never show up in the live graph.
+    heartbeatThread(db, a.id);
+    heartbeatThread(db, b.id);
 
     // 1. DND refuses INCOMING calls to peer-a...
     await assert.rejects(
@@ -439,5 +453,315 @@ test("Streamable HTTP /mcp exposes 4 golden tools and mesh HTTP routes manage pe
     await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("presence: stale transcript observation must not rewind a fresh heartbeat", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    const id = ensureMcpThread(db, {
+      id: "heartbeat-before-scan",
+      external_session_id: "heartbeat-before-scan",
+      runtime: "claude",
+      project_dir: dataDir,
+    });
+    const heartbeatAt = Date.parse(getThread(db, id)!.last_seen_at);
+    upsertObservedThread(db, {
+      runtime: "claude",
+      external_session_id: "heartbeat-before-scan",
+      workdir: dataDir,
+      last_seen_at: new Date(heartbeatAt - 600_000).toISOString(),
+    });
+    const after = getThread(db, id)!;
+    assert.ok(
+      Date.parse(after.last_seen_at) >= heartbeatAt,
+      "discovery merge rewound the freshest liveness signal",
+    );
+    // Default peer list and the workbench decoration must agree on the verdict
+    // at the same instant (fixed clock, right after the heartbeat).
+    const nowMs = heartbeatAt + 60_000;
+    assert.ok(isThreadCurrentlyLive(after, nowMs), "peer fell out of the default list after scan");
+    const manager = new ThreadManager(db);
+    assert.equal(manager.decorateThread(after).live, true, "workbench kept a regressed peer online");
+  } finally {
+    cleanup();
+  }
+});
+
+test("presence: transcript-only and legacy rows fall offline without a verifiable heartbeat", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    // A session that only ever surfaced through the discovery scanner: a
+    // recent transcript alone means "recently used", never "online".
+    const observed = upsertObservedThread(db, {
+      runtime: "claude",
+      external_session_id: "transcript-only",
+      workdir: dataDir,
+      last_seen_at: new Date(Date.now() - 60_000).toISOString(),
+    });
+    assert.equal(
+      isThreadCurrentlyLive(observed),
+      false,
+      "transcript activity alone must not count as online",
+    );
+    const manager = new ThreadManager(db);
+    assert.equal(manager.decorateThread(observed).live, false);
+
+    // Legacy row shape (pre-migration backfilled origin on an external kind):
+    // still routed through the external heartbeat path — stopped always wins,
+    // a fresh heartbeat keeps it online, and expiry drops it.
+    const heartbeatAt = Date.now() - 30_000;
+    const legacy = insertThread(db, {
+      id: "legacy-external-managed",
+      project_id: null,
+      name: "Legacy backfilled session",
+      kind: "external",
+      runtime: "claude",
+      host: "yuqi",
+      workdir: dataDir,
+      origin: "managed",
+      external_session_id: "legacy-external-managed",
+      last_seen_at: new Date(heartbeatAt).toISOString(),
+      heartbeat_at: new Date(heartbeatAt).toISOString(),
+    });
+    assert.equal(isThreadCurrentlyLive(legacy, heartbeatAt + 60_000), true);
+    assert.equal(isThreadCurrentlyLive(legacy, heartbeatAt + 600_000), false);
+    const stopped = updateThread(db, legacy.id, { state: "stopped" })!;
+    assert.equal(isThreadCurrentlyLive(stopped, heartbeatAt + 60_000), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test("presence: a late-closing old MCP transport must not stop a reconnected session", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-presence-race-"));
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({ host: "127.0.0.1", port, overrideDataDir: dataDir });
+  const dbPath = join(dataDir, "conflux-v2.db");
+  const readState = () => {
+    const ro = new Database(dbPath, { readonly: true });
+    try {
+      return ro.prepare(`SELECT state, heartbeat_at FROM agent_threads WHERE id = ?`).get(
+        "race-peer",
+      ) as { state: string; heartbeat_at: string | null } | undefined;
+    } finally {
+      ro.close();
+    }
+  };
+  try {
+    const openSession = () =>
+      fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "X-Conflux-Session-Id": "race-peer",
+          "X-Conflux-Host": "yuqi",
+          "X-Conflux-Cwd": dataDir,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "race-test", version: "1.0.0" },
+          },
+        }),
+      });
+
+    const a = await openSession();
+    assert.equal(a.status, 200);
+    const sidA = a.headers.get("mcp-session-id");
+    assert.ok(sidA, "Streamable HTTP MCP must return mcp-session-id");
+
+    // Reconnect: the successor registration heartbeats after connection A.
+    await new Promise((r) => setTimeout(r, 25));
+    const b = await openSession();
+    const sidB = b.headers.get("mcp-session-id");
+    assert.ok(sidB && sidB !== sidA, "second connection gets its own transport session");
+
+    // A closes late: the thread belongs to B's newer heartbeat and must stay
+    // online instead of being stopped by the stale transport.
+    const delA = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: { "mcp-session-id": sidA! },
+    });
+    assert.ok(delA.status === 200 || delA.status === 204);
+    const afterA = readState();
+    assert.ok(afterA, "peer row exists");
+    assert.notEqual(
+      afterA.state,
+      "stopped",
+      "late close of the old transport must not stop the reconnected session",
+    );
+    assert.ok(afterA.heartbeat_at, "registration itself vouches liveness");
+
+    // B closes while owning the newest heartbeat: the session goes offline.
+    const delB = await fetch(`${baseUrl}/mcp`, {
+      method: "DELETE",
+      headers: { "mcp-session-id": sidB! },
+    });
+    assert.ok(delB.status === 200 || delB.status === 204);
+    assert.equal(readState()?.state, "stopped", "owner's close marks the session stopped");
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("presence acceptance: idle session with a valid heartbeat stays online and can receive calls", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    const caller = insertThread(db, {
+      id: "accept-caller",
+      project_id: null,
+      name: "呼叫方",
+      kind: "external",
+      runtime: "claude",
+      host: "yuqi",
+      workdir: dataDir,
+      incoming_call_mode: "auto",
+      heartbeat_at: new Date().toISOString(),
+    });
+    const callee = ensureMcpThread(db, {
+      id: "accept-callee",
+      external_session_id: "accept-callee",
+      runtime: "claude",
+      project_dir: dataDir,
+    });
+    const thread = getThread(db, callee)!;
+    assert.equal(thread.state, "idle");
+
+    // Row 1: heartbeat in validity -> online everywhere.
+    const hbMs = Date.parse(thread.heartbeat_at ?? "");
+    assert.ok(Number.isFinite(hbMs), "registration vouches a heartbeat");
+    assert.ok(isThreadCurrentlyLive(thread, hbMs + 60_000), "valid heartbeat keeps it online");
+    const g = buildGraph(db);
+    assert.ok(g.nodes.some((n) => n.id === callee), "online session appears in the live graph");
+
+    // And it can still receive a call.
+    const call = await askThread(db, {
+      from_thread: caller.id,
+      to_thread: callee,
+      question: "在吗？",
+    });
+    assert.equal(call.message.status, "pending");
+  } finally {
+    cleanup();
+  }
+});
+
+test("presence acceptance: expired heartbeat goes offline, keeps history and id, revives on re-registration", async () => {
+  const prevTtl = process.env.CONFLUX_PEER_TTL_MS;
+  process.env.CONFLUX_PEER_TTL_MS = "1";
+  const { db, dataDir, cleanup } = makeDb();
+  const restoreTtl = () => {
+    if (prevTtl === undefined) delete process.env.CONFLUX_PEER_TTL_MS;
+    else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
+  };
+  try {
+    const id = ensureMcpThread(db, {
+      id: "accept-expiring",
+      external_session_id: "accept-expiring",
+      runtime: "claude",
+      project_dir: dataDir,
+    });
+    const hbMs = Date.parse(getThread(db, id)!.heartbeat_at ?? "");
+    assert.ok(Number.isFinite(hbMs));
+
+    // Row 2: no other liveness evidence -> offline once the (tiny test) TTL
+    // passes on the real clock, so graph verdicts follow too.
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(isThreadCurrentlyLive(getThread(db, id)!), false);
+    // ...counted out of the live graph while history keeps the row and id.
+    const live = buildGraph(db).nodes.map((n) => n.id);
+    assert.ok(!live.includes(id), "expired session leaves the online set");
+    const full = buildGraph(db, { includeOffline: true }).nodes.map((n) => n.id);
+    assert.ok(full.includes(id), "history keeps the original id reachable");
+
+    // A later valid registration revives it under the same id (default TTL).
+    restoreTtl();
+    heartbeatThread(db, id);
+    assert.ok(isThreadCurrentlyLive(getThread(db, id)!), "re-registration restores presence");
+  } finally {
+    restoreTtl();
+    cleanup();
+  }
+});
+
+test("presence: registration generation tokens gate who may stop a session", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  try {
+    const ownerA = "gen-token-a";
+    const ownerB = "gen-token-b";
+    ensureMcpThread(db, {
+      id: "gen-peer",
+      external_session_id: "gen-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: ownerA,
+    });
+    // A reconnect mints the newer generation.
+    ensureMcpThread(db, {
+      id: "gen-peer",
+      external_session_id: "gen-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: ownerB,
+    });
+    // The superseded connection's late close is a no-op...
+    assert.equal(stopThreadIfPresenceOwner(db, "gen-peer", ownerA), false);
+    assert.notEqual(getThread(db, "gen-peer")!.state, "stopped");
+    // ...while the current owner's close lands.
+    assert.equal(stopThreadIfPresenceOwner(db, "gen-peer", ownerB), true);
+    assert.equal(getThread(db, "gen-peer")!.state, "stopped");
+  } finally {
+    cleanup();
+  }
+});
+
+test("presence: a stop committed mid-takeover never strands the new owner offline", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  // A second connection stands in for the previous owner's process: its
+  // close commits between the new connection's outer read and its
+  // registration transaction — the committed interleaving the registration
+  // must observe and heal atomically.
+  const db2 = new Database(join(dataDir, "conflux-v2.db"));
+  try {
+    ensureMcpThread(db, {
+      id: "takeover-peer",
+      external_session_id: "takeover-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: "gen-previous",
+    });
+
+    // The previous owner still holds the generation, so its close lands.
+    assert.equal(stopThreadIfPresenceOwner(db2, "takeover-peer", "gen-previous"), true);
+    assert.equal(getThread(db2, "takeover-peer")!.state, "stopped");
+
+    // The new connection registers: ownership switch and state restoration
+    // land in one transaction — never owner=new with state=stopped.
+    ensureMcpThread(db, {
+      id: "takeover-peer",
+      external_session_id: "takeover-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: "gen-current",
+    });
+    const after = getThread(db, "takeover-peer")!;
+    assert.equal(after.presence_owner, "gen-current");
+    assert.notEqual(after.state, "stopped", "new owner must not be stranded on a stopped row");
+    assert.ok(isThreadCurrentlyLive(after), "healed registration is online");
+
+    // The superseded owner's close is now a generation no-op.
+    assert.equal(stopThreadIfPresenceOwner(db2, "takeover-peer", "gen-previous"), false);
+    assert.notEqual(getThread(db, "takeover-peer")!.state, "stopped");
+  } finally {
+    db2.close();
+    cleanup();
   }
 });

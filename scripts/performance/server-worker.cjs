@@ -7,7 +7,7 @@ const root = resolve(__dirname, "../..");
 const { openDb, stopWalCheckpoint } = require(join(root, "apps/server/dist/core/db.js"));
 const { resolveConfig } = require(join(root, "apps/server/dist/config.js"));
 const { saveRuntimeSettings } = require(join(root, "apps/server/dist/core/runtime-env.js"));
-const { insertThread, listThreads } = require(join(root, "apps/server/dist/core/threads/store.js"));
+const { heartbeatThread, insertThread, listThreads } = require(join(root, "apps/server/dist/core/threads/store.js"));
 const { askThread, listMessages } = require(join(root, "apps/server/dist/core/messages.js"));
 const { publishContext, queryContext } = require(join(root, "apps/server/dist/core/context.js"));
 const { buildGraph } = require(join(root, "apps/server/dist/core/graph.js"));
@@ -41,7 +41,7 @@ async function seed(name) {
   try {
     saveRuntimeSettings(db, { pair_cooldown_ms: 0 });
     db.transaction(() => {
-      for (let i = 0; i < size; i++)
+      for (let i = 0; i < size; i++) {
         insertThread(db, {
           id: `perf-${i}`,
           name: `Synthetic ${i}`,
@@ -50,6 +50,10 @@ async function seed(name) {
           kind: "external",
           runtime: "codex",
         });
+        // The graph assertion expects every synthetic thread online: seed a
+        // heartbeat so the unified liveness verdict keeps them visible.
+        heartbeatThread(db, `perf-${i}`);
+      }
       for (let i = 0; i < size * 2; i++)
         publishContext(db, {
           thread_id: `perf-${i % size}`,
