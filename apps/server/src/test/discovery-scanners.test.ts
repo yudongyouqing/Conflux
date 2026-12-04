@@ -565,3 +565,237 @@ test("presence: a verified-alive PID is honored before the archive window drops 
     rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test("claude scanner ignores trailing non-turn metadata records and reads title from head on >256KB files", () => {
+  const home = tempDir("cfx-claude-meta-");
+  const repo = tempDir("cfx-claude-metarepo-");
+  const sessionId = "sess-meta-9999";
+  try {
+    const transcript = join(home, "projects", "C--meta-repo", `${sessionId}.jsonl`);
+    const filler = "a".repeat(2048);
+    const lines: string[] = [
+      "{broken-first-line\n",
+      claudeUserLine("最初的需求标题"),
+    ];
+    // Push the initial user prompt well beyond the 256KB tail window.
+    for (let i = 0; i < 150; i++) {
+      lines.push(claudeAssistantClosedLine(`Chunk ${i}: ${filler}`));
+    }
+    // Trailing non-turn metadata written after end_turn must NOT trigger a false lock.
+    lines.push(`${JSON.stringify({ type: "file-history-snapshot", snapshot: {} })}\n`);
+    lines.push(`${JSON.stringify({ type: "summary", summary: "阶段总结" })}\n`);
+    lines.push(`${JSON.stringify({ type: "progress", data: { pct: 100 } })}\n`);
+    lines.push(`${JSON.stringify({ type: "user", isMeta: true, message: { content: "meta" } })}\n`);
+
+    ensureFile(transcript, lines.join(""));
+    ensureFile(
+      join(home, "sessions", `${sessionId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId, cwd: repo }),
+    );
+    touch(transcript);
+
+    const scanner = createClaudeScanner({ claudeHome: home });
+    const session = scanner.scan().find((s) => s.external_session_id === sessionId);
+    assert.ok(session, "large transcript must be discovered");
+    assert.equal(session.lock.locked, false, "trailing metadata after end_turn must stay unlocked");
+    assert.equal(session.title, "最初的需求标题", "title must come from head and tolerate malformed lines");
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("codex scanner discovers active resumed rollouts from older (>2d) date buckets and locks on local_shell_call", () => {
+  const home = tempDir("cfx-codex-oldbucket-");
+  const repo = tempDir("cfx-codex-oldrepo-");
+  const oldDate = new Date(Date.now() - 5 * 24 * 3600 * 1000);
+  const oldDayDir = join(
+    home,
+    "sessions",
+    String(oldDate.getFullYear()),
+    String(oldDate.getMonth() + 1).padStart(2, "0"),
+    String(oldDate.getDate()).padStart(2, "0"),
+  );
+  const sessionId = "55556666-7777-4888-9999-aaaabbbbcccc";
+  try {
+    const rollout = join(oldDayDir, `rollout-old-${sessionId}.jsonl`);
+    ensureFile(
+      rollout,
+      [
+        JSON.stringify({
+          timestamp: oldDate.toISOString(),
+          type: "session_meta",
+          payload: { id: sessionId, cwd: repo },
+        }),
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "response_item",
+          payload: { type: "local_shell_call", name: "shell", arguments: "{\"cmd\":\"npm test\"}" },
+        }),
+      ].join("\n") + "\n",
+    );
+    touch(rollout, Date.now() - 1000);
+
+    const scanner = createCodexScanner({ codexHome: home });
+    const found = scanner
+      .scan({ windowMs: 24 * 3600 * 1000 })
+      .find((s) => s.external_session_id === sessionId);
+    assert.ok(found, "recently modified rollout in a 5-day-old bucket must be discovered");
+    assert.equal(found.cwd, repo);
+    assert.equal(found.lock.locked, true, "open local_shell_call within freshness window must lock");
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("agy scanner understands native PLANNER_RESPONSE tool_calls and strips USER_REQUEST tags in head titles", () => {
+  const root = tempDir("cfx-agy-native-");
+  const convId = "conv-native-1";
+  try {
+    const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+    const filler = "b".repeat(2048);
+    const lines: string[] = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        content: "<USER_REQUEST>\n优化探测性能\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+      }),
+    ];
+    for (let i = 0; i < 20; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i + 1,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          content: filler,
+        }),
+      );
+    }
+    // Mid-turn PLANNER_RESPONSE with pending tool_calls must keep the session locked.
+    lines.push(
+      JSON.stringify({
+        step_index: 30,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        thinking: "Checking files",
+        tool_calls: [{ name: "read_file", args: { Path: "a.ts" } }],
+      }),
+    );
+    ensureFile(transcript, `${lines.join("\n")}\n`);
+    ensureFile(join(root, "presence", `${convId}.lock`), JSON.stringify({ pid: process.pid }));
+    touch(transcript, Date.now() - 30_000);
+
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+    const midTurn = scanner.scan().find((s) => s.external_session_id === convId)!;
+    assert.ok(midTurn);
+    assert.equal(midTurn.title, "优化探测性能", "head title strips <USER_REQUEST> wrapper");
+    assert.equal(midTurn.lock.locked, true, "PLANNER_RESPONSE with tool_calls must stay locked");
+
+    // Final PLANNER_RESPONSE without tool_calls closes the turn.
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({
+        step_index: 31,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        response: "全部优化完成。",
+      })}\n${JSON.stringify({
+        step_index: 32,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: "reminder",
+      })}\n`,
+      { flag: "a" },
+    );
+    // Keep mtime outside the 15s active-write window to test pure turn-closure.
+    touch(transcript, Date.now() - 25_000);
+    const closed = scanner.scan().find((s) => s.external_session_id === convId)!;
+    assert.equal(closed.lock.locked, false, "final PLANNER_RESPONSE without tool_calls unlocks even with trailing SYSTEM_MESSAGE");
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("steady-state coordinator scan performs zero SQLite writes, preserves updated_at, and avoids startup lock_released storm", async () => {
+  const { db, cleanup } = makeDb();
+  const home = tempDir("cfx-steady-home-");
+  const repo = tempDir("cfx-steady-repo-");
+  resetLiveEventBusForTest();
+  const lockEvents: LiveEventEnvelope[] = [];
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    if (ev.type === "session.lock_changed") lockEvents.push(ev);
+  });
+  try {
+    const idleId = "sess-steady-idle";
+    const activeId = "sess-steady-active";
+    const idlePath = join(home, "projects", "C--repo", `${idleId}.jsonl`);
+    const activePath = join(home, "projects", "C--repo", `${activeId}.jsonl`);
+    ensureFile(idlePath, claudeAssistantClosedLine("已结束"));
+    ensureFile(activePath, claudeUserLine("正在处理"));
+    ensureFile(
+      join(home, "sessions", `${activeId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: activeId, cwd: repo }),
+    );
+    touch(idlePath, Date.now() - 60_000);
+    touch(activePath, Date.now() - 1_000);
+
+    const coordinator = new DiscoveryCoordinator(db, {
+      enabled: true,
+      claudeHome: home,
+      codexHome: join(home, "codex-empty"),
+      agyHomes: [],
+    });
+    await coordinator.scanOnce();
+
+    const idleBefore = findByRuntimeExternalSession(db, "claude", idleId)!;
+    const activeBefore = findByRuntimeExternalSession(db, "claude", activeId)!;
+    assert.ok(idleBefore && activeBefore);
+    // Startup must emit lock_changed for the locked session, NOT a bogus
+    // lock_released event for the already-idle session.
+    assert.ok(lockEvents.some((e) => e.thread_id === activeBefore.id));
+    assert.ok(
+      !lockEvents.some((e) => e.thread_id === idleBefore.id),
+      "already-idle unlocked session must not emit a bogus startup lock_changed event",
+    );
+
+    // Count SQLite writes during a steady-state re-scan when nothing changed.
+    let writes = 0;
+    const origPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      const upper = sql.trim().toUpperCase();
+      if (upper.startsWith("INSERT") || upper.startsWith("UPDATE") || upper.startsWith("DELETE")) {
+        const origRun = stmt.run.bind(stmt);
+        stmt.run = ((...args: unknown[]) => {
+          writes++;
+          return origRun(...args);
+        }) as typeof stmt.run;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    await new Promise((r) => setTimeout(r, 20));
+    await coordinator.scanOnce();
+
+    assert.equal(writes, 0, "unchanged steady-state scan must execute zero SQLite writes");
+    const idleAfter = findByRuntimeExternalSession(db, "claude", idleId)!;
+    assert.equal(
+      idleAfter.updated_at,
+      idleBefore.updated_at,
+      "unchanged idle thread updated_at must not be churned by discovery polls",
+    );
+  } finally {
+    unsubscribe();
+    cleanup();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});

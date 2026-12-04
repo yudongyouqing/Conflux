@@ -81,7 +81,24 @@ export function listRooms(db: DB, projectId?: number | null): Room[] {
       .prepare(`SELECT * FROM rooms WHERE project_id = ? ORDER BY updated_at DESC, id DESC`)
       .all(projectId) as RoomRow[];
   }
-  return rows.map((r) => toRoom(db, r));
+  if (rows.length === 0) return [];
+  const membersByRoom = new Map<number, string[]>();
+  for (const m of db
+    .prepare(`SELECT room_id, thread_id FROM room_members ORDER BY joined_at ASC`)
+    .all() as Array<{ room_id: number; thread_id: string }>) {
+    const list = membersByRoom.get(m.room_id);
+    if (list) list.push(m.thread_id);
+    else membersByRoom.set(m.room_id, [m.thread_id]);
+  }
+  return rows.map((row) => ({
+    id: row.id,
+    project_id: row.project_id,
+    name: row.name,
+    description: row.description,
+    members: membersByRoom.get(row.id) ?? [],
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }));
 }
 
 export function getRoom(db: DB, id: number): Room | null {

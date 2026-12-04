@@ -84,7 +84,10 @@ function readCliVersion(resolvedPath: string): string | null {
 }
 
 let cachedProbes: { at: number; entries: CliProbeEntry[] } | null = null;
-const PROBE_TTL_MS = 60_000;
+// Installed CLI binaries and versions rarely change mid-session; 10 minutes
+// avoids running synchronous `--version` subprocesses every minute on the
+// HTTP event loop (manual refresh & settings save still invalidate at once).
+const PROBE_TTL_MS = 10 * 60_000;
 
 export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProbeEntry[] {
   if (!opts.force && cachedProbes && Date.now() - cachedProbes.at < PROBE_TTL_MS) {

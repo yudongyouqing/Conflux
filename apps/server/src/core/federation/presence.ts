@@ -40,24 +40,27 @@ export function startPresenceSweep(
     } catch {
       return;
     }
-    const decorated = threads.map((t) => (manager ? manager.decorateThread(t) : t));
+    const byId = new Map<string, AgentThread>();
     const next = new Set<string>();
-    for (const thread of decorated) {
-      if (!computeThreadLive(thread, { manager })) continue;
+    const nowMs = Date.now();
+    for (const thread of threads) {
+      byId.set(thread.id, thread);
+      if (!computeThreadLive(thread, { manager, nowMs })) continue;
       next.add(thread.id);
       if (seeded && !online.has(thread.id)) {
+        const decorated = manager ? manager.decorateThread(thread) : thread;
         publishLiveEvent({
           type: "thread.updated",
-          project_id: thread.project_id,
-          thread_id: thread.id,
-          payload: { action: "presence_online", thread },
+          project_id: decorated.project_id,
+          thread_id: decorated.id,
+          payload: { action: "presence_online", thread: decorated },
         });
       }
     }
     if (seeded) {
       for (const id of online) {
         if (next.has(id)) continue;
-        const thread = decorated.find((t) => t.id === id);
+        const thread = byId.get(id);
         publishLiveEvent({
           type: "thread.updated",
           project_id: thread?.project_id ?? null,
