@@ -227,7 +227,13 @@ export class FederationAggregator {
   private markNodeDisconnected(nodeId: string, reason: string): void {
     const session = this.sessions.get(nodeId);
     if (!session) return;
-    if (!session.connected && session.threads.size === 0) return;
+    if (!session.connected && session.threads.size === 0) {
+      // Nothing cached to protect or announce, but the node must still be
+      // retried — a stream that keeps failing before its first success
+      // would otherwise strand the session silently.
+      this.scheduleReconnect(session);
+      return;
+    }
     logger.info({ nodeId, reason }, "federation node disconnected");
     session.connected = false;
     this.teardownSession(session);
@@ -358,7 +364,10 @@ export class FederationAggregator {
     session.abort = abort;
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/events`, {
-        signal: abort.signal,
+        // Bound only the subscription handshake: once the stream is
+        // established, an idle-but-open SSE connection is legal and the
+        // server keep-alive pings carry it.
+        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)]),
         headers: { ...this.authHeaders(), Accept: "text/event-stream" },
       });
       if (!res.ok || !res.body) {
