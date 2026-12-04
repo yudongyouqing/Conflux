@@ -68,6 +68,15 @@ export function replayLiveEventsAfter(
   return ringBuffer.filter((ev) => ev.id > afterId && matchesFilter(ev, filter));
 }
 
+/**
+ * Latest assigned event id — the process-local ordering anchor. Federation
+ * snapshots carry it so receivers can reject events older than the snapshot
+ * by sequence, immune to cross-machine clock skew.
+ */
+export function getLiveEventSeq(): number {
+  return nextEventId;
+}
+
 export function subscribeLiveEvents(
   fn: LiveListener,
   filter?: LiveEventFilter,

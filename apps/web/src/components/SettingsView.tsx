@@ -283,7 +283,7 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
                   className="flex items-center justify-between gap-2 px-3 py-1.5 text-2xs"
                 >
                   <span className="min-w-0 flex-1 truncate font-mono text-ink">{node.base_url}</span>
-                  <span className="shrink-0 text-ink-faint">{node.thread_count} 会话</span>
+                  <span className="shrink-0 text-ink-faint">在线 {node.thread_count}</span>
                   <span
                     className={`shrink-0 font-medium ${node.connected ? "text-success" : "text-danger"}`}
                   >

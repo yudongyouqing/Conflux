@@ -269,8 +269,12 @@ export function WorkspaceSidebar({
     return scoped;
   }, [threads, activeThreadId, filter, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
 
+  // Server-driven verdict only: a session is online when the server says so
+  // (fresh heartbeat / live executor). Offline managed workspaces stay
+  // reachable in the tree but no longer inflate the online count.
   const totalOnlineCount = useMemo(
-    () => threads.filter((t) => t.live !== false || t.kind === "managed").length,
+    () =>
+      threads.filter((t) => t.live === true || (t.live !== false && t.remote_node_id)).length,
     [threads],
   );
   const totalCallingCount = useMemo(
@@ -291,25 +295,64 @@ export function WorkspaceSidebar({
     [threads, pendingCallThreadIds],
   );
 
-  // Strict Host -> Directory -> Session hierarchy
+  // Strict Host -> Directory -> Session hierarchy. Device identity is the
+  // federation node id for remote-aggregated threads (same-name hosts on
+  // different nodes never merge), while locally-labeled hosts — including the
+  // legacy `localhost` rows — all group under this machine.
   const hostTree = useMemo(() => {
+    const localLabel = localHostname || "localhost";
+    const isLocalHostLabel = (h: string | null | undefined) =>
+      !h?.trim() || h.trim().toLowerCase() === "localhost" || h.trim().toLowerCase() === localLabel.toLowerCase();
     const hosts = new Map<
       string,
       {
+        key: string;
+        nodeId: string | null;
         host: string;
         isRemote: boolean;
         dirs: Map<string, { dirPath: string; dirName: string; threads: AgentThread[] }>;
       }
     >();
+    const entryFor = (thread: AgentThread) => {
+      const nodeKey = thread.remote_node_id
+        ? `node:${thread.remote_node_id}`
+        : isLocalHostLabel(thread.host)
+          ? "local"
+          : `host:${thread.host.trim().toLowerCase()}`;
+      let hostEntry = hosts.get(nodeKey);
+      if (!hostEntry) {
+        const displayName = thread.remote_node_id
+          ? (federationNodes.find((n) => n.node_id === thread.remote_node_id)?.hostname ||
+              thread.host ||
+              "remote node")
+          : nodeKey === "local"
+            ? localLabel
+            : (thread.host?.trim() || "unknown host");
+        hostEntry = {
+          key: nodeKey,
+          nodeId: thread.remote_node_id ?? null,
+          host: displayName,
+          isRemote: nodeKey !== "local",
+          dirs: new Map(),
+        };
+        hosts.set(nodeKey, hostEntry);
+      }
+      return hostEntry;
+    };
 
     // Ensure registered local projects show up even before their first workspace is created
     if (filter === "all") {
       for (const proj of projects) {
-        const h = localHostname || "localhost";
-        let hostEntry = hosts.get(h);
+        let hostEntry = hosts.get("local");
         if (!hostEntry) {
-          hostEntry = { host: h, isRemote: false, dirs: new Map() };
-          hosts.set(h, hostEntry);
+          hostEntry = {
+            key: "local",
+            nodeId: null,
+            host: localLabel,
+            isRemote: false,
+            dirs: new Map(),
+          };
+          hosts.set("local", hostEntry);
         }
         if (!hostEntry.dirs.has(proj.root_path)) {
           hostEntry.dirs.set(proj.root_path, {
@@ -322,13 +365,7 @@ export function WorkspaceSidebar({
     }
 
     for (const thread of visibleThreads) {
-      const h = thread.host?.trim() || localHostname || "localhost";
-      const isRemote = h.toLowerCase() !== (localHostname || "localhost").toLowerCase();
-      let hostEntry = hosts.get(h);
-      if (!hostEntry) {
-        hostEntry = { host: h, isRemote, dirs: new Map() };
-        hosts.set(h, hostEntry);
-      }
+      const hostEntry = entryFor(thread);
       const dirPath = baseWorkdirKey(thread, projectsById);
       let dirEntry = hostEntry.dirs.get(dirPath);
       if (!dirEntry) {
@@ -352,7 +389,7 @@ export function WorkspaceSidebar({
       }
     }
     return ordered;
-  }, [visibleThreads, projects, projectsById, localHostname, filter]);
+  }, [visibleThreads, projects, projectsById, localHostname, filter, federationNodes]);
 
   const toggleGroup = (key: string) => {
     setClosedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -465,7 +502,7 @@ export function WorkspaceSidebar({
           )}
 
           {hostTree.map((hostGroup) => {
-            const hostKey = `host:${hostGroup.host}`;
+            const hostKey = hostGroup.key;
             const hostOpen = !closedGroups[hostKey];
             const hostCount = Array.from(hostGroup.dirs.values()).reduce(
               (sum, d) => sum + d.threads.length,
@@ -500,7 +537,9 @@ export function WorkspaceSidebar({
                       </span>
                       {hostGroup.isRemote &&
                         federationNodes.some(
-                          (n) => !n.connected && n.hostname === hostGroup.host,
+                          (n) =>
+                            !n.connected &&
+                            (hostGroup.nodeId ? n.node_id === hostGroup.nodeId : n.hostname === hostGroup.host),
                         ) && (
                           <span className="shrink-0 rounded bg-danger-soft px-1 py-0.5 text-2xs font-medium text-danger">
                             已断线 · 只读锁定

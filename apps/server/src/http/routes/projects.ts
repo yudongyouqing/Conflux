@@ -15,6 +15,7 @@ import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
 import { listPendingThreadApprovals, listThreads } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
+import { computeThreadLive } from "../../core/threads/live.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
 import { resourceId, type ServerContext } from "../context.js";
@@ -46,8 +47,13 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const graph = buildGraph(db);
     const aggregator = getFederationAggregator(db);
     if (aggregator) {
-      // Remote federation nodes join the topology as first-class vertices.
+      // Remote federation nodes join the topology as first-class vertices,
+      // gated by liveness. The sender's verdict travels with the cached
+      // thread (skew-immune); only legacy senders without one fall back to
+      // the local TTL check. Offline/stopped/disconnected sessions are
+      // history, not topology.
       for (const thread of aggregator.getRemoteThreads()) {
+        if (!(thread.live ?? computeThreadLive(thread))) continue;
         graph.nodes.push({
           id: thread.id,
           name: thread.name,
@@ -65,6 +71,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
           context_count: 0,
           room_ids: [],
           live: true,
+          remote_node_id: thread.remote_node_id ?? null,
         });
       }
     }
