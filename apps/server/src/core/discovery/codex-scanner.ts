@@ -1,50 +1,37 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import type { SessionLockState } from "@conflux/shared";
 import {
   CODEX_RECENT_ACTIVITY_MS,
   makeLock,
+  TAIL_READ_BYTES,
   type DiscoveredSession,
   type RuntimeSessionScanner,
+  type ScanOptions,
 } from "./types.js";
-import { readLinesFrom } from "./transcript-reader.js";
+import { readHeadLines, readTailLines } from "./transcript-reader.js";
 
 const HOST = hostname() || "localhost";
-/** Live scans only walk the two most recent date buckets to stay millisecond-fast. */
-const RECENT_DAY_BUCKETS = 2;
 const MAX_TRACKED_ROLLOUTS = 400;
+const FULL_REFRESH_INTERVAL_MS = 60_000;
+const INDEX_TAIL_BYTES = 128 * 1024;
 
-interface ProbeCacheEntry {
+interface FileProbeFacts {
   mtimeMs: number;
-  lock: SessionLockState;
+  size: number;
+  unclosedTurn: boolean;
   meta: { cwd: string; sessionId: string } | null;
-  title: string | null;
-}
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+  fallbackTitle: string | null;
 }
 
 interface RolloutFile {
   path: string;
   mtimeMs: number;
+  size: number;
 }
 
-function recentDayDirs(sessionsRoot: string): string[] {
-  const out: string[] = [];
-  const today = new Date();
-  for (let offset = 0; offset < RECENT_DAY_BUCKETS; offset++) {
-    const d = new Date(today.getTime() - offset * 24 * 3600 * 1000);
-    const dayDir = join(
-      sessionsRoot,
-      String(d.getFullYear()),
-      String(d.getMonth() + 1).padStart(2, "0"),
-      String(d.getDate()).padStart(2, "0"),
-    );
-    if (existsSync(dayDir)) out.push(dayDir);
-  }
-  return out;
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function allDayDirs(sessionsRoot: string): string[] {
@@ -94,7 +81,8 @@ function listRollouts(dayDirs: string[]): RolloutFile[] {
       if (!entry.startsWith("rollout-") || !entry.endsWith(".jsonl")) continue;
       const fullPath = join(dayDir, entry);
       try {
-        files.push({ path: fullPath, mtimeMs: statSync(fullPath).mtimeMs });
+        const st = statSync(fullPath);
+        files.push({ path: fullPath, mtimeMs: st.mtimeMs, size: st.size });
       } catch {
         // unreadable entries are skipped
       }
@@ -103,28 +91,21 @@ function listRollouts(dayDirs: string[]): RolloutFile[] {
   return files;
 }
 
-function readTailRecords(path: string): Record<string, unknown>[] {
-  const { lines } = readLinesFrom(path, 0);
+function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
-  for (const line of lines.slice(-80)) {
+  for (const line of lines) {
     try {
-      const parsed = JSON.parse(line.text);
+      const parsed = JSON.parse(line);
       if (isRecord(parsed)) out.push(parsed);
     } catch {
-      // ignore malformed tail lines
+      // ignore malformed lines
     }
   }
   return out;
 }
 
-/**
- * `session_meta` (the only record carrying the real cwd + session id) lives on
- * line 1 of a rollout file; long sessions push it far outside any tail window,
- * so it must be read from the head explicitly.
- */
-function readHeadSessionMeta(path: string): { cwd: string; sessionId: string } | null {
-  const head = readHeadLines(path, 16 * 1024);
-  for (const line of head) {
+function parseSessionMetaFromLines(lines: string[]): { cwd: string; sessionId: string } | null {
+  for (const line of lines) {
     try {
       const parsed = JSON.parse(line);
       if (!isRecord(parsed) || parsed.type !== "session_meta") continue;
@@ -134,37 +115,24 @@ function readHeadSessionMeta(path: string): { cwd: string; sessionId: string } |
       if (cwd && id) return { cwd, sessionId: id };
       return null;
     } catch {
-      return null;
+      continue;
     }
   }
   return null;
 }
 
-function readHeadLines(path: string, maxBytes: number): string[] {
-  let fd: number | -1;
-  try {
-    fd = openSync(path, "r");
-  } catch {
-    return [];
-  }
-  try {
-    const size = fstatSync(fd).size;
-    const len = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(len);
-    readSync(fd, buf, 0, len, 0);
-    const raw = buf.toString("utf8");
-    // The head may end mid-line; only whole lines are parseable.
-    return raw.split("\n").filter((l, i, arr) => l.trim() && i < arr.length - (raw.endsWith("\n") ? 0 : 1));
-  } catch {
-    return [];
-  } finally {
-    closeSync(fd);
-  }
+/**
+ * `session_meta` (the only record carrying the real cwd + session id) lives on
+ * line 1 of a rollout file; long sessions push it far outside any tail window,
+ * so it must be read from the head explicitly.
+ */
+function readHeadSessionMeta(path: string): { cwd: string; sessionId: string } | null {
+  return parseSessionMetaFromLines(readHeadLines(path, TAIL_READ_BYTES, 20));
 }
 
 /**
  * A Codex turn is open when the tail contains `turn_context` / `user_message` /
- * `function_call` records after the last `task_complete` / `turn_aborted` /
+ * tool call records after the last `task_complete` / `turn_aborted` /
  * final `agent_message`. The freshness window doubles as the stale guard, so a
  * crashed writer unlocks itself after two silent minutes.
  */
@@ -173,20 +141,23 @@ function turnOpenInTail(records: Record<string, unknown>[]): boolean {
   for (const rec of records) {
     const payload = isRecord(rec.payload) ? rec.payload : {};
     const msgType = rec.type === "event_msg" ? payload.type : null;
-    if (rec.type === "turn_context" || msgType === "user_message") open = true;
-    else if (rec.type === "response_item" && payload.type === "function_call") open = true;
-    else if (msgType === "task_complete" || msgType === "turn_aborted" || msgType === "agent_message")
+    if (rec.type === "turn_context" || msgType === "user_message") {
+      open = true;
+    } else if (
+      rec.type === "response_item" &&
+      (payload.type === "function_call" ||
+        payload.type === "local_shell_call" ||
+        payload.type === "custom_tool_call")
+    ) {
+      open = true;
+    } else if (msgType === "task_complete" || msgType === "turn_aborted" || msgType === "agent_message") {
       open = false;
+    }
   }
   return open;
 }
 
-function titleFromRecords(
-  records: Record<string, unknown>[],
-  threadNames: Map<string, string>,
-  sessionId: string | null,
-): string | null {
-  if (sessionId && threadNames.has(sessionId)) return threadNames.get(sessionId)!;
+function fallbackTitleFromRecords(records: Record<string, unknown>[]): string | null {
   for (const rec of records) {
     if (rec.type !== "event_msg") continue;
     const p = isRecord(rec.payload) ? rec.payload : {};
@@ -200,57 +171,65 @@ function titleFromRecords(
 export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSessionScanner {
   const codexHome = opts.codexHome ?? join(homedir(), ".codex");
   const sessionsRoot = join(codexHome, "sessions");
-  const probeCache = new Map<string, ProbeCacheEntry>();
+  const indexPath = join(codexHome, "session_index.jsonl");
+
+  const probeCache = new Map<string, FileProbeFacts>();
+  const hotPaths = new Set<string>();
+  let indexCache: { mtimeMs: number; size: number; map: Map<string, string> } | null = null;
+  let lastFullListAt = 0;
+  let dirty = true;
 
   function readThreadNames(): Map<string, string> {
-    const map = new Map<string, string>();
-    let raw: string;
+    let st;
     try {
-      raw = readFileSync(join(codexHome, "session_index.jsonl"), "utf8");
+      st = statSync(indexPath);
     } catch {
-      return map;
+      indexCache = null;
+      return new Map();
     }
-    {
-      for (const line of raw.split(/\r?\n/).slice(-400)) {
-        if (!line.trim()) continue;
-        try {
-          const parsed = JSON.parse(line);
-          if (!isRecord(parsed)) continue;
-          if (typeof parsed.id === "string" && typeof parsed.thread_name === "string") {
-            map.set(parsed.id, parsed.thread_name);
-          }
-        } catch {
-          // skip malformed index lines
+    if (indexCache && indexCache.mtimeMs === st.mtimeMs && indexCache.size === st.size) {
+      return indexCache.map;
+    }
+    const map = new Map<string, string>();
+    const { lines } = readTailLines(indexPath, INDEX_TAIL_BYTES, 400);
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (!isRecord(parsed)) continue;
+        if (typeof parsed.id === "string" && typeof parsed.thread_name === "string") {
+          map.set(parsed.id, parsed.thread_name);
         }
+      } catch {
+        // skip malformed index lines
       }
     }
+    indexCache = { mtimeMs: st.mtimeMs, size: st.size, map };
     return map;
   }
 
-  function probe(file: RolloutFile, threadNames: Map<string, string>): ProbeCacheEntry {
+  function probeFacts(file: RolloutFile): FileProbeFacts {
     const cached = probeCache.get(file.path);
-    const fresh = Date.now() - file.mtimeMs < CODEX_RECENT_ACTIVITY_MS;
-    // Lock freshness decays with wall time, so locked entries must re-probe.
-    if (cached && cached.mtimeMs === file.mtimeMs && !cached.lock.locked) {
+    if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
       return cached;
     }
-    const records = readTailRecords(file.path);
-    const lock = makeLock({
-      locked: turnOpenInTail(records) && fresh,
-      reason: "external_busy",
-      host: HOST,
-    });
-    // Head-parsed session_meta only changes when the file itself changed.
+    const tail = readTailLines(file.path, TAIL_READ_BYTES, 80);
+    const records = parseJsonRecords(tail.lines);
+    // `session_meta` lives on line 1 and never changes after creation; reuse it
+    // once parsed so growing rollouts never re-open the head.
     const meta =
-      cached && cached.mtimeMs === file.mtimeMs ? cached.meta : readHeadSessionMeta(file.path);
-    const entry: ProbeCacheEntry = {
+      cached?.meta ??
+      (tail.fullFile ? parseSessionMetaFromLines(tail.lines) : null) ??
+      readHeadSessionMeta(file.path);
+    const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
-      lock,
+      size: file.size,
+      unclosedTurn: turnOpenInTail(records),
       meta,
-      title: cached?.title ?? titleFromRecords(records, threadNames, meta?.sessionId ?? null),
+      fallbackTitle: cached?.fallbackTitle ?? fallbackTitleFromRecords(records),
     };
-    probeCache.set(file.path, entry);
-    return entry;
+    probeCache.set(file.path, facts);
+    return facts;
   }
 
   function sessionIdFromFilename(path: string): string {
@@ -261,47 +240,110 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
     return base.replace(/\.jsonl$/, "");
   }
 
-  function buildSession(file: RolloutFile, threadNames: Map<string, string>): DiscoveredSession | null {
-    const probed = probe(file, threadNames);
-    const sessionId = probed.meta?.sessionId ?? sessionIdFromFilename(file.path);
-    const cwd = probed.meta?.cwd;
+  function buildSession(
+    file: RolloutFile,
+    threadNames: Map<string, string>,
+    now: number,
+  ): DiscoveredSession | null {
+    const facts = probeFacts(file);
+    const sessionId = facts.meta?.sessionId ?? sessionIdFromFilename(file.path);
+    const cwd = facts.meta?.cwd;
     if (!cwd) {
       // Without the real cwd a resume is impossible; keep the session only in
       // archive search results.
       return null;
     }
+    const fresh = now - file.mtimeMs < CODEX_RECENT_ACTIVITY_MS;
+    const lock = makeLock({
+      locked: facts.unclosedTurn && fresh,
+      reason: "external_busy",
+      host: HOST,
+    });
     return {
       runtime: "codex",
       external_session_id: sessionId,
       cwd,
-      title: probed.title,
+      title: threadNames.get(sessionId) ?? facts.fallbackTitle,
       transcript_path: file.path,
       source_variant: null,
       pid: null,
-      lock: probed.lock,
+      lock,
       last_activity_at: new Date(file.mtimeMs).toISOString(),
     };
   }
 
+  function statHotRollouts(): RolloutFile[] {
+    const files: RolloutFile[] = [];
+    for (const path of [...hotPaths]) {
+      try {
+        const st = statSync(path);
+        files.push({ path, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        hotPaths.delete(path);
+        probeCache.delete(path);
+      }
+    }
+    return files;
+  }
+
   return {
     runtime: "codex",
-    watchRoots: [codexHome],
-    scan(): DiscoveredSession[] {
+    watchRoots: [sessionsRoot, indexPath],
+    invalidate(): void {
+      dirty = true;
+    },
+    scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       if (!existsSync(codexHome)) return [];
       const threadNames = readThreadNames();
-      return listRollouts(recentDayDirs(sessionsRoot))
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, MAX_TRACKED_ROLLOUTS)
-        .map((f) => buildSession(f, threadNames))
+      const now = Date.now();
+      const useHotOnly =
+        scanOpts?.incremental === true &&
+        !dirty &&
+        lastFullListAt > 0 &&
+        now - lastFullListAt < FULL_REFRESH_INTERVAL_MS &&
+        hotPaths.size > 0;
+
+      // Rollout files live under their creation-date bucket `YYYY/MM/DD/`, so
+      // resumed sessions created days ago still update files in older buckets.
+      // Walking all date dirs (stat-only, zero file opens for cold rollouts)
+      // guarantees resumed sessions are never missed.
+      let files: RolloutFile[];
+      if (useHotOnly) {
+        files = statHotRollouts();
+      } else {
+        files = listRollouts(allDayDirs(sessionsRoot));
+        lastFullListAt = now;
+        dirty = false;
+        const presentPaths = new Set(files.map((f) => f.path));
+        for (const cachedPath of probeCache.keys()) {
+          if (!presentPaths.has(cachedPath)) probeCache.delete(cachedPath);
+        }
+      }
+
+      const windowMs = scanOpts?.windowMs;
+      const candidates =
+        windowMs !== undefined
+          ? files.filter((f) => now - f.mtimeMs < windowMs)
+          : files;
+
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const selected = candidates.slice(0, MAX_TRACKED_ROLLOUTS);
+      if (!useHotOnly) {
+        hotPaths.clear();
+        for (const f of selected) hotPaths.add(f.path);
+      }
+      return selected
+        .map((f) => buildSession(f, threadNames, now))
         .filter((s): s is DiscoveredSession => s !== null);
     },
     searchArchive(q: string, limit: number): DiscoveredSession[] {
       const needle = q.trim().toLowerCase();
       const threadNames = readThreadNames();
+      const now = Date.now();
       const out: DiscoveredSession[] = [];
       for (const file of listRollouts(allDayDirs(sessionsRoot)).sort((a, b) => b.mtimeMs - a.mtimeMs)) {
         if (out.length >= limit) break;
-        const session = buildSession(file, threadNames);
+        const session = buildSession(file, threadNames, now);
         if (!session) continue;
         const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
         if (needle && !hay.includes(needle)) continue;

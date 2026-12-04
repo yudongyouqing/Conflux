@@ -30,6 +30,138 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** Default small window for scanner head/tail metadata & turn-closure probes. */
+const PROBE_WINDOW_BYTES = 16 * 1024;
+/** Fallback tail window when the last JSONL line exceeds 16 KB (e.g. large tool output). */
+const PROBE_TAIL_FALLBACK_BYTES = 64 * 1024;
+
+/**
+ * Read up to `maxLines` complete lines from the beginning of a file within
+ * `maxBytes`. Used by scanners to extract head-anchored metadata (e.g. Codex
+ * `session_meta`, initial user prompt titles) without scanning the whole file.
+ */
+export function readHeadLines(
+  path: string,
+  maxBytes = PROBE_WINDOW_BYTES,
+  maxLines = 60,
+): string[] {
+  let fd: number | -1;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return [];
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size <= 0) return [];
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = readSync(fd, buf, 0, len, 0);
+    if (bytesRead <= 0) return [];
+    const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+    const lines: string[] = [];
+    let lineStart = 0;
+    for (let i = 0; i < slice.length && lines.length < maxLines; i++) {
+      if (slice[i] !== 0x0a) continue;
+      if (i > lineStart) {
+        const end = slice[i - 1] === 0x0d ? i - 1 : i;
+        if (end > lineStart) {
+          lines.push(slice.toString("utf8", lineStart, end));
+        }
+      }
+      lineStart = i + 1;
+    }
+    // If the entire file fit inside `maxBytes` and lacks a trailing newline,
+    // still include that complete final line.
+    if (bytesRead === size && lineStart < slice.length && lines.length < maxLines) {
+      const end = slice[slice.length - 1] === 0x0d ? slice.length - 1 : slice.length;
+      if (end > lineStart) {
+        lines.push(slice.toString("utf8", lineStart, end));
+      }
+    }
+    return lines;
+  } catch {
+    return [];
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Read up to `maxLines` complete trailing lines from a JSONL file using a small
+ * tail read (`maxBytes`, with a 64 KB fallback for oversized trailing records).
+ * Scanning backwards for `\n` avoids decoding or splitting earlier buffer bytes.
+ */
+export function readTailLines(
+  path: string,
+  maxBytes = PROBE_WINDOW_BYTES,
+  maxLines = 40,
+): { lines: string[]; fullFile: boolean } {
+  let fd: number | -1;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return { lines: [], fullFile: false };
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size <= 0) return { lines: [], fullFile: true };
+
+    const readWindow = (windowBytes: number): { lines: string[]; fullFile: boolean } => {
+      const len = Math.min(size, windowBytes);
+      const start = size - len;
+      const fullFile = start === 0;
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = readSync(fd, buf, 0, len, start);
+      if (bytesRead <= 0) return { lines: [], fullFile };
+      const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
+
+      // Ignore a trailing partial line (mid-append without '\n') unless the
+      // file contains no newline at all (single-line file).
+      const lastNl = slice.lastIndexOf(0x0a);
+      if (lastNl < 0) {
+        if (!fullFile) return { lines: [], fullFile: false };
+        const end = slice[slice.length - 1] === 0x0d ? slice.length - 1 : slice.length;
+        const text = end > 0 ? slice.toString("utf8", 0, end) : "";
+        return { lines: text ? [text] : [], fullFile: true };
+      }
+
+      const collected: string[] = [];
+      let endIdx = lastNl;
+      let reachedStart = false;
+      while (collected.length < maxLines && endIdx > 0) {
+        const prevNl = slice.lastIndexOf(0x0a, endIdx - 1);
+        const lineStart = prevNl < 0 ? 0 : prevNl + 1;
+        // When we started mid-file, drop the first fragment because it may
+        // begin in the middle of a JSON record.
+        if (prevNl < 0 && !fullFile) break;
+        const trimEnd = endIdx > lineStart && slice[endIdx - 1] === 0x0d ? endIdx - 1 : endIdx;
+        if (trimEnd > lineStart) {
+          collected.push(slice.toString("utf8", lineStart, trimEnd));
+        }
+        if (prevNl < 0) {
+          reachedStart = true;
+          break;
+        }
+        endIdx = prevNl;
+      }
+      if (endIdx === 0 && fullFile) reachedStart = true;
+      collected.reverse();
+      return { lines: collected, fullFile: fullFile && reachedStart };
+    };
+
+    const first = readWindow(maxBytes);
+    if (first.lines.length > 0 || first.fullFile || size <= PROBE_TAIL_FALLBACK_BYTES) {
+      if (first.lines.length > 0 || first.fullFile) return first;
+    }
+    return readWindow(Math.max(maxBytes * 4, PROBE_TAIL_FALLBACK_BYTES));
+  } catch {
+    return { lines: [], fullFile: false };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Byte-accurate incremental JSONL reader. Splits the raw buffer on `\n` so the
  * returned offsets stay valid even for multi-byte UTF-8 content. A trailing
@@ -330,6 +462,13 @@ export function parseCodexLine(line: string, offset: number): TranscriptItem[] {
   return [];
 }
 
+/** Strip Antigravity CLI's `<USER_REQUEST>...</USER_REQUEST>` envelope when present. */
+export function extractAgyUserText(raw: string): string {
+  const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (match && match[1].trim()) return match[1].trim();
+  return raw.trim();
+}
+
 /** Antigravity `brain/<id>/.system_generated/logs/transcript.jsonl` tolerant mapper. */
 export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
   let obj: Record<string, unknown>;
@@ -345,6 +484,89 @@ export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
   const truncationNote = isRecord(obj.truncated_fields)
     ? `（部分字段过长已截断：${Object.keys(obj.truncated_fields).join(", ")}）`
     : "";
+
+  const rawType = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
+
+  // Native Antigravity CLI/IDE step schema (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`).
+  if (rawType === "USER_INPUT") {
+    const raw = typeof obj.content === "string" ? obj.content : "";
+    const text = extractAgyUserText(raw);
+    return text
+      ? [item({ role: "user", kind: "text", text: text + truncationNote, timestamp }, offset)]
+      : [];
+  }
+  if (rawType === "PLANNER_RESPONSE") {
+    const out: TranscriptItem[] = [];
+    if (typeof obj.thinking === "string" && obj.thinking.trim()) {
+      out.push(
+        item(
+          { role: "assistant", kind: "thinking", text: obj.thinking.trim(), timestamp },
+          offset,
+          out.length,
+        ),
+      );
+    }
+    if (Array.isArray(obj.tool_calls)) {
+      for (const tc of obj.tool_calls) {
+        if (!isRecord(tc)) continue;
+        const toolName = typeof tc.name === "string" ? tc.name : null;
+        if (!toolName) continue;
+        const args = tc.args ?? tc.arguments ?? tc.input;
+        out.push(
+          item(
+            {
+              role: "assistant",
+              kind: "tool_use",
+              text: "",
+              tool_name: toolName,
+              tool_input:
+                args === undefined
+                  ? null
+                  : typeof args === "string"
+                    ? args.slice(0, 8000)
+                    : JSON.stringify(args).slice(0, 8000),
+              timestamp,
+            },
+            offset,
+            out.length,
+          ),
+        );
+      }
+    }
+    const resp =
+      typeof obj.response === "string"
+        ? obj.response.trim()
+        : typeof obj.content === "string"
+          ? obj.content.trim()
+          : "";
+    if (resp) {
+      out.push(
+        item(
+          { role: "assistant", kind: "text", text: resp + truncationNote, timestamp },
+          offset,
+          out.length,
+        ),
+      );
+    }
+    return out;
+  }
+  if (rawType === "GENERIC" && String(obj.source ?? "").toUpperCase() === "MODEL") {
+    const text = typeof obj.content === "string" ? obj.content.trim().slice(0, 8000) : "";
+    return text
+      ? [
+          item(
+            {
+              role: "tool",
+              kind: "tool_result",
+              text: text + truncationNote,
+              is_error: String(obj.status ?? "").toUpperCase() === "ERROR",
+              timestamp,
+            },
+            offset,
+          ),
+        ]
+      : [];
+  }
 
   const fn = isRecord(obj.function) ? obj.function : null;
   const name =
@@ -389,7 +611,7 @@ export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
   }
 
   const extractText = (): string => {
-    const c = obj.content ?? obj.text ?? obj.message ?? obj.prompt ?? obj.query;
+    const c = obj.content ?? obj.text ?? obj.message ?? obj.prompt ?? obj.query ?? obj.response;
     if (typeof c === "string") return c;
     if (Array.isArray(c)) {
       return c
@@ -401,7 +623,7 @@ export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
   };
 
   if (/user|human|prompt/.test(kindHint)) {
-    const text = extractText().trim();
+    const text = extractAgyUserText(extractText());
     return text
       ? [item({ role: "user", kind: "text", text: text + truncationNote, timestamp }, offset)]
       : [];
