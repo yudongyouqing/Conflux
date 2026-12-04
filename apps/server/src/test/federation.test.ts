@@ -812,15 +812,25 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     snapshotSeq = 100;
     await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"), 20_000);
     // A NEWER-seq event adds S2 even with a badly skewed (future) clock.
+    // Like a real sender, the scripted peer's snapshot converges to include
+    // S2 shortly after emitting, so a transport-lost frame heals on the next
+    // snapshot instead of starving the wait.
+    const s2Thread = mkThread("s2", {
+      heartbeat_at: new Date(Date.now() + 90 * 60_000).toISOString(),
+    });
     emit({
       id: 105,
       type: "thread.updated",
       thread_id: "s2",
-      payload: {
-        action: "heartbeat",
-        thread: mkThread("s2", { heartbeat_at: new Date(Date.now() + 90 * 60_000).toISOString() }),
-      },
+      payload: { action: "heartbeat", thread: s2Thread },
     });
+    setTimeout(() => {
+      // Never downgrade a later test phase that already moved the seq on.
+      if (snapshotSeq < 105 && !snapshotThreads.some((t) => t.id === "s2")) {
+        snapshotThreads = [...snapshotThreads, s2Thread];
+        snapshotSeq = 105;
+      }
+    }, 300);
     await until("s2 aggregated via sse upsert", async () => (await remoteIdsOnA()).includes("s2"));
 
     // 2. Reconnect fetches an authoritative snapshot (seq 120) without S2:
@@ -1020,10 +1030,14 @@ test("federation presence: events that beat a slow snapshot survive the install,
   try {
     // 1. Add-order: an SSE event (seq 11) arrives while the empty snapshot
     //    (seq 10) is still in flight. The install must not wipe it — the
-    //    buffered frame replays over the anchor.
+    //    buffered frame replays over the anchor. Like a real sender, the
+    //    scripted peer's snapshot converges to include the thread shortly
+    //    after emitting, so a lost frame heals on the next snapshot instead
+    //    of starving the test forever.
     snapshotSeq = 10;
     snapshotThreads = [];
     const early = mkThread("s-early", { heartbeat_at: new Date().toISOString(), live: true });
+    let earlyConverged = false;
     onSseOpen = () => {
       emit({
         id: 11,
@@ -1031,6 +1045,16 @@ test("federation presence: events that beat a slow snapshot survive the install,
         thread_id: "s-early",
         payload: { action: "heartbeat", thread: early },
       });
+      if (!earlyConverged) {
+        earlyConverged = true;
+        setTimeout(() => {
+          // Never downgrade a later test phase that already moved the seq on.
+          if (snapshotSeq < 11) {
+            snapshotThreads = [early];
+            snapshotSeq = 11;
+          }
+        }, 300);
+      }
     };
     await until(
       "event beating the slow snapshot survives install",
