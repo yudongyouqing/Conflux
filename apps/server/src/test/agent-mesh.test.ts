@@ -722,3 +722,46 @@ test("presence: registration generation tokens gate who may stop a session", () 
     cleanup();
   }
 });
+
+test("presence: a stop committed mid-takeover never strands the new owner offline", () => {
+  const { db, dataDir, cleanup } = makeDb();
+  // A second connection stands in for the previous owner's process: its
+  // close commits between the new connection's outer read and its
+  // registration transaction — the committed interleaving the registration
+  // must observe and heal atomically.
+  const db2 = new Database(join(dataDir, "conflux-v2.db"));
+  try {
+    ensureMcpThread(db, {
+      id: "takeover-peer",
+      external_session_id: "takeover-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: "gen-previous",
+    });
+
+    // The previous owner still holds the generation, so its close lands.
+    assert.equal(stopThreadIfPresenceOwner(db2, "takeover-peer", "gen-previous"), true);
+    assert.equal(getThread(db2, "takeover-peer")!.state, "stopped");
+
+    // The new connection registers: ownership switch and state restoration
+    // land in one transaction — never owner=new with state=stopped.
+    ensureMcpThread(db, {
+      id: "takeover-peer",
+      external_session_id: "takeover-peer",
+      runtime: "claude",
+      project_dir: dataDir,
+      presence_owner: "gen-current",
+    });
+    const after = getThread(db, "takeover-peer")!;
+    assert.equal(after.presence_owner, "gen-current");
+    assert.notEqual(after.state, "stopped", "new owner must not be stranded on a stopped row");
+    assert.ok(isThreadCurrentlyLive(after), "healed registration is online");
+
+    // The superseded owner's close is now a generation no-op.
+    assert.equal(stopThreadIfPresenceOwner(db2, "takeover-peer", "gen-previous"), false);
+    assert.notEqual(getThread(db, "takeover-peer")!.state, "stopped");
+  } finally {
+    db2.close();
+    cleanup();
+  }
+});

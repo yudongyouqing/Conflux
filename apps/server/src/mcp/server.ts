@@ -111,37 +111,52 @@ export function ensureMcpThread(
       );
 
   if (existing) {
-    heartbeatThread(db, existing.id);
-    const patch: Parameters<typeof updateThread>[2] = {
-      ...(existing.state === "stopped" ? { state: "idle" } : {}),
-      ...(paneId !== null && paneId !== existing.mica_pane_id ? { mica_pane_id: paneId } : {}),
-      ...(host && host !== existing.host ? { host } : {}),
-      ...(opts.project_dir?.trim() && workdir !== existing.workdir ? { workdir } : {}),
-      ...(project?.id && existing.project_id !== project.id ? { project_id: project.id } : {}),
-      ...(externalSessionId && !existing.external_session_id
-        ? { external_session_id: externalSessionId }
-        : {}),
-      ...(opts.name?.trim() && opts.name.trim() !== existing.name && existing.kind === "external"
-        ? { name: opts.name.trim() }
-        : {}),
-      ...(opts.incoming_call_mode && isValidIncomingCallMode(opts.incoming_call_mode)
-        ? { incoming_call_mode: opts.incoming_call_mode }
-        : {}),
-      ...(opts.presence_owner && opts.presence_owner !== existing.presence_owner
-        ? { presence_owner: opts.presence_owner }
-        : {}),
-    };
-    const updated = Object.keys(patch).length > 0 ? updateThread(db, existing.id, patch) : existing;
-    if (updated) {
-      if (patch.mica_pane_id !== undefined) getMicaBridge()?.notifyBindingChanged();
+    // Heartbeat, generation takeover and stopped-state restoration share one
+    // IMMEDIATE write transaction: a close committed by the previous owner
+    // between the outer read and this point is observed on the in-transaction
+    // re-read and undone atomically with the ownership switch. Split
+    // statements could strand the new owner on a stopped row (owner=new,
+    // state=stopped, offline despite a live connection).
+    const registerExisting = db.transaction((): ReturnType<typeof getThread> => {
+      const fresh = getThread(db, existing.id);
+      if (!fresh) return null;
+      heartbeatThread(db, fresh.id);
+      const patch: Parameters<typeof updateThread>[2] = {
+        ...(fresh.state === "stopped" ? { state: "idle" } : {}),
+        ...(paneId !== null && paneId !== fresh.mica_pane_id ? { mica_pane_id: paneId } : {}),
+        ...(host && host !== fresh.host ? { host } : {}),
+        ...(opts.project_dir?.trim() && workdir !== fresh.workdir ? { workdir } : {}),
+        ...(project?.id && fresh.project_id !== project.id ? { project_id: project.id } : {}),
+        ...(externalSessionId && !fresh.external_session_id
+          ? { external_session_id: externalSessionId }
+          : {}),
+        ...(opts.name?.trim() && opts.name.trim() !== fresh.name && fresh.kind === "external"
+          ? { name: opts.name.trim() }
+          : {}),
+        ...(opts.incoming_call_mode && isValidIncomingCallMode(opts.incoming_call_mode)
+          ? { incoming_call_mode: opts.incoming_call_mode }
+          : {}),
+        ...(opts.presence_owner && opts.presence_owner !== fresh.presence_owner
+          ? { presence_owner: opts.presence_owner }
+          : {}),
+      };
+      return Object.keys(patch).length > 0 ? updateThread(db, fresh.id, patch) : fresh;
+    });
+    const registered = registerExisting.immediate();
+    if (registered) {
+      if (registered.mica_pane_id !== existing.mica_pane_id) {
+        getMicaBridge()?.notifyBindingChanged();
+      }
       publishLiveEvent({
         type: "thread.updated",
-        project_id: updated.project_id,
-        thread_id: updated.id,
-        payload: { action: "heartbeat", thread: updated },
+        project_id: registered.project_id,
+        thread_id: registered.id,
+        payload: { action: "heartbeat", thread: registered },
       });
+      return existing.id;
     }
-    return existing.id;
+    // The row vanished mid-registration (deleted concurrently): fall through
+    // and recreate it under the same id.
   }
 
   const runtime = opts.runtime && isValidRuntime(opts.runtime) ? opts.runtime : detectExternalRuntime();
