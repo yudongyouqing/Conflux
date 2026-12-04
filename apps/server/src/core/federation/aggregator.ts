@@ -59,6 +59,12 @@ interface NodeSession {
   snapshotInstalled: boolean;
   /** Set when the buffer overflowed; the next install triggers a resync. */
   framesDropped: boolean;
+  /**
+   * Monotonic snapshot attempt counter: only the newest in-flight attempt
+   * may install. A superseded response discards itself instead of wiping
+   * entries a newer install already replayed.
+   */
+  snapshotAttempt: number;
 }
 
 /**
@@ -176,6 +182,7 @@ export class FederationAggregator {
       pendingFrames: [],
       snapshotInstalled: false,
       framesDropped: false,
+      snapshotAttempt: 0,
       connected: false,
       abort: null,
       reconnectTimer: null,
@@ -286,6 +293,7 @@ export class FederationAggregator {
   private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
     // A fresh authoritative snapshot is in flight: frames arriving meanwhile
     // must buffer, never apply against a soon-to-be-replaced cache.
+    const attempt = ++session.snapshotAttempt;
     session.snapshotInstalled = false;
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
@@ -294,6 +302,11 @@ export class FederationAggregator {
       });
       if (!res.ok) return false;
       const body = (await res.json()) as { threads?: AgentThread[]; seq?: unknown };
+      // A newer attempt started (reconnect churn can overlap fetches): this
+      // response is stale and must not install — replacing the cache now
+      // would wipe entries the newer attempt already replayed, with an
+      // already-drained buffer left to save them.
+      if (attempt !== session.snapshotAttempt) return true;
       const nextThreads = new Map<string, AgentThread>();
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
