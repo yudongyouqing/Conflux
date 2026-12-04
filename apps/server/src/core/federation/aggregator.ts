@@ -14,6 +14,14 @@ import type { TailscaleDetector } from "../tailscale/detector.js";
 
 const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15_000];
 
+function reconnectBackoffMs(idx: number): number {
+  // Test seams override the ladder so reconnect-heavy scenarios do not burn
+  // real seconds per retry under CI load.
+  const raw = Number(process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return RECONNECT_BACKOFF_MS[Math.min(idx, RECONNECT_BACKOFF_MS.length - 1)];
+}
+
 export interface FederationAggregatorOptions {
   port: number;
   detector?: TailscaleDetector | null;
@@ -219,7 +227,7 @@ export class FederationAggregator {
 
   private scheduleReconnect(session: NodeSession): void {
     if (this.stopped || session.reconnectTimer) return;
-    const delay = RECONNECT_BACKOFF_MS[Math.min(session.backoffIdx, RECONNECT_BACKOFF_MS.length - 1)];
+    const delay = reconnectBackoffMs(session.backoffIdx);
     session.backoffIdx += 1;
     session.reconnectTimer = setTimeout(() => {
       session.reconnectTimer = null;

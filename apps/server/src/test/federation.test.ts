@@ -696,6 +696,8 @@ test("federation presence: online-only counts, SSE lifecycle 0->1->0, TTL sweep 
 
 test("federation presence: authoritative snapshot beats delayed events; legacy stopped objects stay offline", async () => {
   resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
   const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-scripted-a-"));
 
   const mkThread = (id: string, over: Partial<AgentThread>): AgentThread =>
@@ -771,6 +773,11 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     res.end();
   });
   await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  // Long-lived SSE responses must never trip Node's per-request timeouts,
+  // especially on slow CI runners.
+  scripted.headersTimeout = 0;
+  scripted.requestTimeout = 0;
+  scripted.keepAliveTimeout = 30_000;
   const scriptedPort = (scripted.address() as { port: number }).port;
   const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
 
@@ -803,7 +810,7 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     // 1. Snapshot carries S1; a live SSE upsert adds S2.
     snapshot = [mkThread("s1", { heartbeat_at: new Date().toISOString() })];
     snapshotSeq = 100;
-    await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"));
+    await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"), 20_000);
     // A NEWER-seq event adds S2 even with a badly skewed (future) clock.
     emit({
       id: 105,
@@ -884,6 +891,8 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
     );
     assert.ok(graphIds.some((id) => id.endsWith("::s1")), "online remote stays in topology");
   } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
     await appA.close();
     await new Promise<void>((r) => scripted.close(() => r()));
     try {
@@ -896,6 +905,8 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
 
 test("federation presence: events that beat a slow snapshot survive the install, removals respect the seq anchor", async () => {
   resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
   const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-slow-snap-a-"));
 
   const mkThread = (id: string, over: Partial<AgentThread>): AgentThread =>
@@ -977,6 +988,11 @@ test("federation presence: events that beat a slow snapshot survive the install,
   });
   let onSseOpen: (() => void) | null = null;
   await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  // Long-lived SSE responses must never trip Node's per-request timeouts,
+  // especially on slow CI runners.
+  scripted.headersTimeout = 0;
+  scripted.requestTimeout = 0;
+  scripted.keepAliveTimeout = 30_000;
   const scriptedPort = (scripted.address() as { port: number }).port;
   const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
 
@@ -1016,8 +1032,10 @@ test("federation presence: events that beat a slow snapshot survive the install,
         payload: { action: "heartbeat", thread: early },
       });
     };
-    await until("event beating the slow snapshot survives install", async () =>
-      (await remoteIdsOnA()).includes("s-early"),
+    await until(
+      "event beating the slow snapshot survives install",
+      async () => (await remoteIdsOnA()).includes("s-early"),
+      20_000,
     );
 
     // 2. Remove-order (older than the snapshot): reconnect with a delayed
@@ -1060,6 +1078,8 @@ test("federation presence: events that beat a slow snapshot survive the install,
       !(await remoteIdsOnA()).includes("s-early"),
     );
   } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
     await appA.close();
     await new Promise<void>((r) => scripted.close(() => r()));
     try {
