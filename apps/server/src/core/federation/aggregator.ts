@@ -14,6 +14,8 @@ import type { TailscaleDetector } from "../tailscale/detector.js";
 
 const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15_000];
 
+const PENDING_FRAMES_LIMIT = 1000;
+
 function reconnectBackoffMs(idx: number): number {
   // Test seams override the ladder so reconnect-heavy scenarios do not burn
   // real seconds per retry under CI load.
@@ -55,6 +57,8 @@ interface NodeSession {
   pendingFrames: string[];
   /** True once a snapshot has installed; frames then apply directly. */
   snapshotInstalled: boolean;
+  /** Set when the buffer overflowed; the next install triggers a resync. */
+  framesDropped: boolean;
 }
 
 /**
@@ -171,14 +175,37 @@ export class FederationAggregator {
       appliedSeq: 0,
       pendingFrames: [],
       snapshotInstalled: false,
+      framesDropped: false,
       connected: false,
       abort: null,
       reconnectTimer: null,
       backoffIdx: 0,
     };
     this.sessions.set(session.nodeId, session);
-    void this.syncThreadSnapshot(session);
-    void this.consumeEvents(session);
+    this.attachNode(session);
+  }
+
+  /**
+   * Subscribe first, snapshot second — on first connect and on every
+   * reconnect. With the SSE stream confirmed before the snapshot is read, an
+   * event newer than that snapshot is guaranteed to arrive (buffered while
+   * the fetch is in flight, or live after the install). The reverse order
+   * has an uncovered gap: an event emitted between the snapshot read and the
+   * later subscription is never delivered, and a session that stays online
+   * has no state transition left for the sweep to re-announce it.
+   */
+  private attachNode(session: NodeSession): void {
+    void this.consumeEvents(session, {
+      onSubscribed: () => {
+        void this.syncThreadSnapshot(session).then((ok) => {
+          if (ok) {
+            session.backoffIdx = 0;
+          } else {
+            this.scheduleReconnect(session);
+          }
+        });
+      },
+    });
   }
 
   private teardownSession(session: NodeSession): void {
@@ -231,14 +258,7 @@ export class FederationAggregator {
     session.backoffIdx += 1;
     session.reconnectTimer = setTimeout(() => {
       session.reconnectTimer = null;
-      void this.syncThreadSnapshot(session).then((ok) => {
-        if (ok) {
-          session.backoffIdx = 0;
-          void this.consumeEvents(session);
-        } else {
-          this.scheduleReconnect(session);
-        }
-      });
+      this.attachNode(session);
     }, delay);
     session.reconnectTimer.unref?.();
   }
@@ -302,13 +322,23 @@ export class FederationAggregator {
       for (const frame of backlog) {
         this.handleRemoteFrame(session, frame);
       }
+      if (session.framesDropped) {
+        // The buffer overflowed while this snapshot was in flight, so the
+        // replay may have holes. Re-read the authoritative snapshot instead
+        // of trusting a lossy reorder.
+        session.framesDropped = false;
+        void this.syncThreadSnapshot(session);
+      }
       return true;
     } catch {
       return false;
     }
   }
 
-  private async consumeEvents(session: NodeSession): Promise<void> {
+  private async consumeEvents(
+    session: NodeSession,
+    opts: { onSubscribed?: () => void } = {},
+  ): Promise<void> {
     if (this.stopped) return;
     session.abort?.abort();
     const abort = new AbortController();
@@ -323,6 +353,7 @@ export class FederationAggregator {
         return;
       }
       session.connected = true;
+      opts.onSubscribed?.();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -354,7 +385,10 @@ export class FederationAggregator {
       // older snapshot replace, so it buffers until the snapshot installs
       // and then replays against the anchor seq.
       session.pendingFrames.push(frame);
-      if (session.pendingFrames.length > 1000) session.pendingFrames.shift();
+      if (session.pendingFrames.length > PENDING_FRAMES_LIMIT) {
+        session.pendingFrames.shift();
+        session.framesDropped = true;
+      }
       return;
     }
     let envelope: {

@@ -1113,3 +1113,183 @@ test("federation presence: events that beat a slow snapshot survive the install,
     }
   }
 });
+
+test("federation presence: a session coming online during reconnect stays visible", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-reconn-a-"));
+
+  const mkThread = (id: string, over: Partial<AgentThread>): AgentThread =>
+    ({
+      id,
+      project_id: null,
+      name: `reconn-${id}`,
+      kind: "external",
+      runtime: "claude",
+      state: "idle",
+      approval_mode: "ask",
+      incoming_call_mode: "auto",
+      host: "reconn-node",
+      workdir: "/tmp/reconn",
+      worktree_path: null,
+      worktree_branch: null,
+      base_branch: null,
+      model: null,
+      instructions: null,
+      extra_env: null,
+      provider_thread_id: null,
+      active_turn_id: null,
+      pid: null,
+      parent_thread_id: null,
+      last_synced_context_id: 0,
+      last_seen_at: new Date().toISOString(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      ...over,
+    }) as AgentThread;
+
+  // The scripted peer keeps its snapshot empty for the whole test: the
+  // session is only ever announced via its online event, exactly like a
+  // sender whose sweep has no further transition to publish.
+  const snapshotSeq = 5;
+  const snapshotThreads: AgentThread[] = [];
+  let snapshotDelayMs = 0;
+  let onSnapshotRequested: (() => void) | null = null;
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const emit = (ev: Record<string, unknown>) => {
+    try {
+      sseRes?.write(`data: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // response already gone
+    }
+  };
+  const scripted = createHttpServer((req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          node_id: "reconn-node-id",
+          hostname: "reconn-node",
+          platform: "linux",
+          version: "0.4.0",
+          port: scriptedPort,
+          active_threads: 0,
+          locked_threads: 0,
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      const seq = snapshotSeq;
+      const threads = snapshotThreads;
+      const delay = snapshotDelayMs;
+      onSnapshotRequested?.();
+      setTimeout(() => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ seq, threads }));
+      }, delay);
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  scripted.headersTimeout = 0;
+  scripted.requestTimeout = 0;
+  scripted.keepAliveTimeout = 30_000;
+  const scriptedPort = (scripted.address() as { port: number }).port;
+  const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads
+      .filter((t) => t.id.startsWith("remote::"))
+      .map((t) => t.remote_thread_id ?? t.id);
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "reconn-node-id")?.connected);
+  };
+
+  try {
+    // 1. First attach installs the empty snapshot cleanly.
+    await until("node connected with empty snapshot", nodeConnected, 20_000);
+    assert.equal((await remoteIdsOnA()).length, 0);
+
+    // 2. Arm the reconnect trap: the snapshot response is slow (800ms) and
+    //    the sender announces the session 300ms into that flight — after the
+    //    snapshot was generated, before it installs. The SSE subscription
+    //    must already be standing by then, or the event is lost forever (the
+    //    session stays online, so no sweep transition ever re-announces it).
+    const liveThread = mkThread("s-live", { heartbeat_at: new Date().toISOString(), live: true });
+    snapshotDelayMs = 800;
+    onSnapshotRequested = () => {
+      setTimeout(() => {
+        emit({
+          id: 6,
+          type: "thread.updated",
+          thread_id: "s-live",
+          payload: { action: "presence_online", thread: liveThread },
+        });
+      }, 300);
+    };
+
+    sseRes?.destroy();
+    sseRes = null;
+    await until("disconnect observed", async () => !(await nodeConnected()));
+
+    // 3. Reconnect subscribes first, reads the (still empty) snapshot second;
+    //    the mid-flight online event must survive and the session appear.
+    await until(
+      "mid-reconnect online session becomes visible",
+      async () => (await remoteIdsOnA()).includes("s-live"),
+      20_000,
+    );
+
+    // 4. It stays online with no further events (no flicker, no sweep crutch).
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.ok(
+      (await remoteIdsOnA()).includes("s-live"),
+      "persistently-online session stays visible without re-announcements",
+    );
+    const graphIds = (
+      (await (await fetch(`${baseA}/graph`)).json()) as { nodes: Array<{ id: string }> }
+    ).nodes
+      .filter((n) => n.id.startsWith("remote::"))
+      .map((n) => n.id);
+    assert.ok(graphIds.some((id) => id.endsWith("::s-live")), "online session joins the topology");
+  } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
