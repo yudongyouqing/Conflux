@@ -1293,3 +1293,173 @@ test("federation presence: a session coming online during reconnect stays visibl
     }
   }
 });
+
+test("federation presence: stalled SSE handshakes time out and retry; healthy streams outlive the handshake deadline", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  const prevHandshake = process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS = "400";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-hs-a-"));
+
+  const keepThread = {
+    id: "s-keep",
+    project_id: null,
+    name: "keepalive-session",
+    kind: "external",
+    runtime: "claude",
+    state: "idle",
+    approval_mode: "ask",
+    incoming_call_mode: "auto",
+    host: "stall-node",
+    workdir: "/tmp/stall",
+    worktree_path: null,
+    worktree_branch: null,
+    base_branch: null,
+    model: null,
+    instructions: null,
+    extra_env: null,
+    provider_thread_id: null,
+    active_turn_id: null,
+    pid: null,
+    parent_thread_id: null,
+    last_synced_context_id: 0,
+    last_seen_at: new Date().toISOString(),
+    heartbeat_at: new Date().toISOString(),
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    live: true,
+  } as AgentThread;
+
+  // "stall": accept the SSE request and never send headers — the handshake
+  // must time out and the attach retry. "healthy": respond immediately and
+  // keepalive every 250ms — the stream must outlive the 400ms deadline.
+  let sseMode: "stall" | "healthy" = "stall";
+  let sseRequests = 0;
+  const scripted = createHttpServer((req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          node_id: "stall-node-id",
+          hostname: "stall-node",
+          platform: "linux",
+          version: "0.4.0",
+          port: scriptedPort,
+          active_threads: 1,
+          locked_threads: 0,
+        }),
+      );
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ seq: 1, threads: [keepThread] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      sseRequests += 1;
+      if (sseMode === "stall") return;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      const ping = setInterval(() => {
+        try {
+          res.write(": ping\n\n");
+        } catch {
+          clearInterval(ping);
+        }
+      }, 250);
+      res.on("close", () => clearInterval(ping));
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+  await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  scripted.headersTimeout = 0;
+  scripted.requestTimeout = 0;
+  scripted.keepAliveTimeout = 30_000;
+  const scriptedPort = (scripted.address() as { port: number }).port;
+  const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteThreadOnA = async (): Promise<AgentThread | undefined> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.find((t) => t.id.endsWith("::s-keep"));
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "stall-node-id")?.connected);
+  };
+
+  try {
+    // 1. The stalled handshake must have been attempted and abandoned.
+    await until("stalled sse handshake observed", async () => sseRequests >= 1);
+    await new Promise((r) => setTimeout(r, 700));
+    assert.ok(sseRequests >= 1, "stalled handshake was attempted");
+    assert.ok(
+      !(await remoteThreadOnA()),
+      "a node whose handshake never completes stays invisible",
+    );
+
+    // 2. Go healthy: the retry attaches, installs the snapshot, and the
+    //    session becomes visible.
+    sseMode = "healthy";
+    await until("healthy attach aggregates the session", async () =>
+      Boolean(await remoteThreadOnA()),
+    20_000,
+    );
+    assert.ok(sseRequests >= 2, "stalled handshake timed out into a retry");
+
+    // 3. The healthy stream must outlive the handshake deadline: after 3x
+    //    the 400ms limit the node stays connected, the session stays live,
+    //    no protective remote_disconnected lock appears, and — decisively —
+    //    no new SSE connection is opened (a body-level timeout would flap
+    //    the stream and reconnect on every deadline).
+    const requestsAtHealth = sseRequests;
+    await new Promise((r) => setTimeout(r, 1300));
+    assert.equal(
+      sseRequests,
+      requestsAtHealth,
+      "healthy stream is never torn down past the handshake deadline",
+    );
+    assert.ok(await nodeConnected(), "healthy sse stream survives past the handshake deadline");
+    const after = await remoteThreadOnA();
+    assert.ok(after, "session still aggregated");
+    assert.notEqual(after!.live, false, "keepalive stream is never marked offline");
+    assert.notEqual(after!.lock?.reason, "remote_disconnected", "no protective lock on health");
+    const graphIds = (
+      (await (await fetch(`${baseA}/graph`)).json()) as { nodes: Array<{ id: string }> }
+    ).nodes
+      .filter((n) => n.id.startsWith("remote::"))
+      .map((n) => n.id);
+    assert.ok(graphIds.some((id) => id.endsWith("::s-keep")), "session stays in the topology");
+  } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    if (prevHandshake === undefined) delete process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS;
+    else process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS = prevHandshake;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});

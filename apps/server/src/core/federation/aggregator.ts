@@ -16,6 +16,13 @@ const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15_000];
 
 const PENDING_FRAMES_LIMIT = 1000;
 
+const DEFAULT_SSE_HANDSHAKE_MS = 10_000;
+
+function sseHandshakeTimeoutMs(): number {
+  const raw = Number(process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SSE_HANDSHAKE_MS;
+}
+
 function reconnectBackoffMs(idx: number): number {
   // Test seams override the ladder so reconnect-heavy scenarios do not burn
   // real seconds per retry under CI load.
@@ -362,14 +369,22 @@ export class FederationAggregator {
     session.abort?.abort();
     const abort = new AbortController();
     session.abort = abort;
+    // The handshake gets a clearable timer: it must stop counting the moment
+    // response headers arrive. An AbortSignal.timeout attached to the fetch
+    // stays armed for the whole body and would kill healthy, long-lived SSE
+    // streams (keepalive pings included) at the deadline.
+    const handshake = new AbortController();
+    const handshakeTimer = setTimeout(
+      () => handshake.abort(new Error("federation sse handshake timeout")),
+      sseHandshakeTimeoutMs(),
+    );
+    handshakeTimer.unref?.();
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/events`, {
-        // Bound only the subscription handshake: once the stream is
-        // established, an idle-but-open SSE connection is legal and the
-        // server keep-alive pings carry it.
-        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)]),
+        signal: AbortSignal.any([abort.signal, handshake.signal]),
         headers: { ...this.authHeaders(), Accept: "text/event-stream" },
       });
+      clearTimeout(handshakeTimer);
       if (!res.ok || !res.body) {
         this.scheduleReconnect(session);
         return;
@@ -394,6 +409,7 @@ export class FederationAggregator {
       // Clean EOF: treat as a disconnect and retry.
       this.markNodeDisconnected(session.nodeId, "sse eof");
     } catch (err) {
+      clearTimeout(handshakeTimer);
       if (abort.signal.aborted || this.stopped) return;
       logger.info(
         {
