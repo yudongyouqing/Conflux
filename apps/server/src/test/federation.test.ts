@@ -781,6 +781,14 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
   const scriptedPort = (scripted.address() as { port: number }).port;
   const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
 
+  // Arm the scripted state BEFORE the aggregator starts: the prober attaches
+  // the moment the server is up, and on a slow runner that first attach can
+  // outrun the test body — a snapshot captured before arming would forever
+  // miss the scripted content.
+  const s1Thread = mkThread("s1", { heartbeat_at: new Date().toISOString() });
+  snapshot = [s1Thread];
+  snapshotSeq = 100;
+
   const portA = await getFreePort();
   const baseA = `http://127.0.0.1:${portA}`;
   const appA = await startHttpServer({
@@ -807,9 +815,7 @@ test("federation presence: authoritative snapshot beats delayed events; legacy s
   };
 
   try {
-    // 1. Snapshot carries S1; a live SSE upsert adds S2.
-    snapshot = [mkThread("s1", { heartbeat_at: new Date().toISOString() })];
-    snapshotSeq = 100;
+    // 1. Snapshot carries S1 (armed pre-start); a live SSE upsert adds S2.
     await until("s1 aggregated", async () => (await remoteIdsOnA()).includes("s1"), 20_000);
     // A NEWER-seq event adds S2 even with a badly skewed (future) clock.
     // Like a real sender, the scripted peer's snapshot converges to include
@@ -1006,6 +1012,33 @@ test("federation presence: events that beat a slow snapshot survive the install,
   const scriptedPort = (scripted.address() as { port: number }).port;
   const scriptedBase = `http://127.0.0.1:${scriptedPort}`;
 
+  // Arm the scripted state BEFORE the aggregator starts: the prober attaches
+  // the moment the server is up, and on a slow runner that first attach can
+  // outrun the test body — the SSE open hook would never fire on the already
+  // established stream and the empty snapshot would install unarmed.
+  snapshotSeq = 10;
+  snapshotThreads = [];
+  const early = mkThread("s-early", { heartbeat_at: new Date().toISOString(), live: true });
+  let earlyConverged = false;
+  onSseOpen = () => {
+    emit({
+      id: 11,
+      type: "thread.updated",
+      thread_id: "s-early",
+      payload: { action: "heartbeat", thread: early },
+    });
+    if (!earlyConverged) {
+      earlyConverged = true;
+      setTimeout(() => {
+        // Never downgrade a later test phase that already moved the seq on.
+        if (snapshotSeq < 11) {
+          snapshotThreads = [early];
+          snapshotSeq = 11;
+        }
+      }, 300);
+    }
+  };
+
   const portA = await getFreePort();
   const baseA = `http://127.0.0.1:${portA}`;
   const appA = await startHttpServer({
@@ -1034,28 +1067,6 @@ test("federation presence: events that beat a slow snapshot survive the install,
     //    scripted peer's snapshot converges to include the thread shortly
     //    after emitting, so a lost frame heals on the next snapshot instead
     //    of starving the test forever.
-    snapshotSeq = 10;
-    snapshotThreads = [];
-    const early = mkThread("s-early", { heartbeat_at: new Date().toISOString(), live: true });
-    let earlyConverged = false;
-    onSseOpen = () => {
-      emit({
-        id: 11,
-        type: "thread.updated",
-        thread_id: "s-early",
-        payload: { action: "heartbeat", thread: early },
-      });
-      if (!earlyConverged) {
-        earlyConverged = true;
-        setTimeout(() => {
-          // Never downgrade a later test phase that already moved the seq on.
-          if (snapshotSeq < 11) {
-            snapshotThreads = [early];
-            snapshotSeq = 11;
-          }
-        }, 300);
-      }
-    };
     await until(
       "event beating the slow snapshot survives install",
       async () => (await remoteIdsOnA()).includes("s-early"),
