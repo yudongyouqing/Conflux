@@ -141,6 +141,7 @@ function buildComponents(onBlue: boolean): Components {
           </span>
           <pre
             className={`p-2.5 rounded-lg overflow-x-auto text-xs leading-snug ${
+              // token-exception: hljs code blocks intentionally stay dark across both themes
               onBlue ? "bg-black/20 border border-accent/30" : "bg-gray-900 text-gray-100"
             }`}
           >

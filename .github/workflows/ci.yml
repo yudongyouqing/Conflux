@@ -139,5 +139,6 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run lint
-      - run: node --test scripts/release-config.test.cjs scripts/check-secrets.test.cjs scripts/e2e/chat-first-smoke.test.mjs
+      - run: node --test scripts/release-config.test.cjs scripts/check-secrets.test.cjs scripts/check-repo-invariants.test.mjs scripts/e2e/chat-first-smoke.test.mjs
       - run: npm run check:tokens
+      - run: npm run check:invariants
