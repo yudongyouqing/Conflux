@@ -1,92 +1,96 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import type { SessionLockState } from "@conflux/shared";
 import {
   isPidAlive,
   resolveScanLock,
+  TAIL_READ_BYTES,
   type DiscoveredSession,
   type RuntimeSessionScanner,
+  type ScanOptions,
 } from "./types.js";
-import { readLinesFrom } from "./transcript-reader.js";
+import { readHeadLines, readTailLines } from "./transcript-reader.js";
 
 const HOST = hostname() || "localhost";
 const MAX_TRACKED_FILES = 400;
+const FULL_REFRESH_INTERVAL_MS = 60_000;
+
+const NON_TURN_RECORD_TYPES = new Set([
+  "summary",
+  "file-history-snapshot",
+  "progress",
+  "queue-operation",
+  "last-prompt",
+  "system",
+  "pr-link",
+  "custom-title",
+]);
 
 interface ActiveSessionMeta {
   pid: number | null;
   cwd: string | null;
 }
 
-interface ProbeCacheEntry {
+interface CachedSessionFile {
   mtimeMs: number;
-  pidAlive: boolean;
-  lock: SessionLockState;
+  size: number;
+  sessionId: string;
+  meta: ActiveSessionMeta;
+}
+
+interface FileProbeFacts {
+  mtimeMs: number;
+  size: number;
+  unclosedTurn: boolean;
   title: string | null;
   cwd: string | null;
+}
+
+interface TranscriptFile {
+  sessionId: string;
+  path: string;
+  mtimeMs: number;
+  size: number;
+  encodedCwd: string;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** `~/.claude/sessions/*.json` — live PID registry written by running CLIs. */
-function readActiveSessions(claudeHome: string): Map<string, ActiveSessionMeta> {
-  const map = new Map<string, ActiveSessionMeta>();
-  const dir = join(claudeHome, "sessions");
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return map;
-  }
-  for (const entry of entries) {
-    if (!entry.endsWith(".json")) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(join(dir, entry), "utf8"));
-      if (!isRecord(parsed)) continue;
-      const sessionId =
-        typeof parsed.sessionId === "string" ? parsed.sessionId : entry.replace(/\.json$/, "");
-      map.set(sessionId, {
-        pid: typeof parsed.pid === "number" ? parsed.pid : null,
-        cwd: typeof parsed.cwd === "string" ? parsed.cwd : null,
-      });
-    } catch {
-      // Corrupt session registry entries are skipped, never fatal.
-    }
-  }
-  return map;
-}
-
-function readLastRecords(path: string): Record<string, unknown>[] {
-  const { lines } = readLinesFrom(path, 0);
+function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
-  for (const line of lines.slice(-40)) {
+  for (const line of lines) {
     try {
-      const parsed = JSON.parse(line.text);
+      const parsed = JSON.parse(line);
       if (isRecord(parsed)) out.push(parsed);
     } catch {
-      // ignore malformed tail lines
+      // ignore malformed lines
     }
   }
   return out;
 }
 
 function lastRecordHasPendingWork(records: Record<string, unknown>[]): boolean {
-  const last = records[records.length - 1];
-  if (!last) return false;
-  if (last.type === "assistant") {
-    const message = isRecord(last.message) ? last.message : null;
-    const content = message && Array.isArray(message.content) ? message.content : [];
-    const blocks = content.filter(isRecord);
-    const hasToolUse = blocks.some((b) => b.type === "tool_use");
-    const endTurn = message?.stop_reason === "end_turn";
-    // A closed turn is a plain assistant text reply with no pending tool work.
-    return !endTurn || hasToolUse;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    const type = typeof rec.type === "string" ? rec.type : "";
+    if (!type || NON_TURN_RECORD_TYPES.has(type)) continue;
+    if (type === "user" && rec.isMeta === true) continue;
+    if (type === "assistant") {
+      const message = isRecord(rec.message) ? rec.message : null;
+      const content = message && Array.isArray(message.content) ? message.content : [];
+      const blocks = content.filter(isRecord);
+      const hasToolUse = blocks.some((b) => b.type === "tool_use");
+      const endTurn = message?.stop_reason === "end_turn";
+      // A closed turn is a plain assistant text reply with no pending tool work.
+      return !endTurn || hasToolUse;
+    }
+    // Any non-meta user prompt or tool_result after the last assistant reply
+    // means the turn is still open.
+    return true;
   }
-  // Anything after the last assistant reply (fresh user prompt, tool_result,
-  // system notice) means the turn is still open.
-  return true;
+  return false;
 }
 
 function cwdFromRecords(records: Record<string, unknown>[]): string | null {
@@ -97,29 +101,41 @@ function cwdFromRecords(records: Record<string, unknown>[]): string | null {
   return null;
 }
 
-function titleFromTranscript(path: string): string | null {
-  const { lines } = readLinesFrom(path, 0);
-  for (const line of lines.slice(0, 60)) {
+function extractUserTitle(rec: Record<string, unknown>): string | null {
+  if (rec.type !== "user" || rec.isMeta === true) return null;
+  const message = isRecord(rec.message) ? rec.message : null;
+  const content = message?.content;
+  let text = "";
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    text = content
+      .filter(isRecord)
+      .filter((b) => b.type === "text")
+      .map((b) => (typeof b.text === "string" ? b.text : ""))
+      .join(" ");
+  }
+  text = text.trim().replace(/\s+/g, " ");
+  return text ? text.slice(0, 80) : null;
+}
+
+function titleFromLines(lines: string[]): string | null {
+  for (const line of lines) {
     try {
-      const parsed = JSON.parse(line.text);
+      const parsed = JSON.parse(line);
       if (!isRecord(parsed)) continue;
-      if (parsed.type !== "user" || parsed.isMeta === true) continue;
-      const message = isRecord(parsed.message) ? parsed.message : null;
-      const content = message?.content;
-      let text = "";
-      if (typeof content === "string") text = content;
-      else if (Array.isArray(content)) {
-        text = content
-          .filter(isRecord)
-          .filter((b) => b.type === "text")
-          .map((b) => (typeof b.text === "string" ? b.text : ""))
-          .join(" ");
-      }
-      text = text.trim().replace(/\s+/g, " ");
-      if (text) return text.slice(0, 80);
+      const title = extractUserTitle(parsed);
+      if (title) return title;
     } catch {
-      return null;
+      continue;
     }
+  }
+  return null;
+}
+
+function titleFromRecords(records: Record<string, unknown>[]): string | null {
+  for (const rec of records) {
+    const title = extractUserTitle(rec);
+    if (title) return title;
   }
   return null;
 }
@@ -127,18 +143,65 @@ function titleFromTranscript(path: string): string | null {
 export function createClaudeScanner(opts: { claudeHome?: string } = {}): RuntimeSessionScanner {
   const claudeHome = opts.claudeHome ?? join(homedir(), ".claude");
   const projectsDir = join(claudeHome, "projects");
-  // Probing reads the transcript tail; results are cached per (mtime, pid-state)
-  // so the periodic poll stays stat-only for idle sessions.
-  const probeCache = new Map<string, ProbeCacheEntry>();
+  const sessionsDir = join(claudeHome, "sessions");
 
-  interface TranscriptFile {
-    sessionId: string;
-    path: string;
-    mtimeMs: number;
-    encodedCwd: string;
+  // File-derived facts are cached by (mtimeMs, size). Lock verdicts are
+  // re-evaluated purely in memory so active/locked sessions do zero disk I/O
+  // until the file actually changes.
+  const probeCache = new Map<string, FileProbeFacts>();
+  const sessionFileCache = new Map<string, CachedSessionFile>();
+  const hotFiles = new Map<string, { sessionId: string; path: string; encodedCwd: string }>();
+  let lastFullListAt = 0;
+  let dirty = true;
+
+  /** `~/.claude/sessions/*.json` — live PID registry written by running CLIs. */
+  function readActiveSessions(): Map<string, ActiveSessionMeta> {
+    const map = new Map<string, ActiveSessionMeta>();
+    let entries: string[];
+    try {
+      entries = readdirSync(sessionsDir);
+    } catch {
+      sessionFileCache.clear();
+      return map;
+    }
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+      const fullPath = join(sessionsDir, entry);
+      seen.add(fullPath);
+      try {
+        const st = statSync(fullPath);
+        const cached = sessionFileCache.get(fullPath);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          map.set(cached.sessionId, cached.meta);
+          continue;
+        }
+        const parsed = JSON.parse(readFileSync(fullPath, "utf8"));
+        if (!isRecord(parsed)) continue;
+        const sessionId =
+          typeof parsed.sessionId === "string" ? parsed.sessionId : entry.replace(/\.json$/, "");
+        const meta: ActiveSessionMeta = {
+          pid: typeof parsed.pid === "number" ? parsed.pid : null,
+          cwd: typeof parsed.cwd === "string" ? parsed.cwd : null,
+        };
+        sessionFileCache.set(fullPath, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          sessionId,
+          meta,
+        });
+        map.set(sessionId, meta);
+      } catch {
+        // Corrupt or vanished session registry entries are skipped, never fatal.
+      }
+    }
+    for (const key of sessionFileCache.keys()) {
+      if (!seen.has(key)) sessionFileCache.delete(key);
+    }
+    return map;
   }
 
-  function listTranscriptFiles(): TranscriptFile[] {
+  function listAllTranscriptFiles(): TranscriptFile[] {
     const files: TranscriptFile[] = [];
     let projectDirs: string[];
     try {
@@ -166,6 +229,7 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
             sessionId: entry.replace(/\.jsonl$/, ""),
             path: fullPath,
             mtimeMs: st.mtimeMs,
+            size: st.size,
             encodedCwd: dir,
           });
         } catch {
@@ -176,79 +240,145 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
     return files;
   }
 
-  function probe(file: TranscriptFile, meta: ActiveSessionMeta | undefined): ProbeCacheEntry {
-    const pidAlive = isPidAlive(meta?.pid);
+  function statHotTranscriptFiles(): TranscriptFile[] {
+    const files: TranscriptFile[] = [];
+    for (const [path, ref] of [...hotFiles.entries()]) {
+      try {
+        const st = statSync(path);
+        files.push({
+          sessionId: ref.sessionId,
+          path,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          encodedCwd: ref.encodedCwd,
+        });
+      } catch {
+        hotFiles.delete(path);
+        probeCache.delete(path);
+      }
+    }
+    return files;
+  }
+
+  function probeFacts(file: TranscriptFile): FileProbeFacts {
     const cached = probeCache.get(file.path);
-    // Locked entries always re-probe: the lock verdict can decay with wall
-    // clock even when neither mtime nor pid state changed.
-    if (
-      cached &&
-      cached.mtimeMs === file.mtimeMs &&
-      cached.pidAlive === pidAlive &&
-      !cached.lock.locked
-    ) {
+    if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
       return cached;
     }
-    const records = readLastRecords(file.path);
-    const entry: ProbeCacheEntry = {
+    const tail = readTailLines(file.path, TAIL_READ_BYTES, 40);
+    const records = parseJsonRecords(tail.lines);
+    let title = cached?.title ?? null;
+    if (!title) {
+      if (tail.fullFile) {
+        title = titleFromRecords(records);
+      } else {
+        title = titleFromLines(readHeadLines(file.path, TAIL_READ_BYTES, 60)) ?? titleFromRecords(records);
+      }
+    }
+    const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
-      pidAlive,
-      lock: resolveScanLock({
-        pidAlive,
-        unclosedTurn: lastRecordHasPendingWork(records),
-        mtimeMs: file.mtimeMs,
-        host: HOST,
-        // Claude emits an explicit end_turn record, so a closed reply unlocks
-        // immediately instead of waiting out the write window.
-        requireUnclosed: true,
-      }),
-      title: cached?.title ?? titleFromTranscript(file.path),
+      size: file.size,
+      unclosedTurn: lastRecordHasPendingWork(records),
+      title,
       // Every Claude transcript record repeats its absolute `cwd`; that is the
       // authoritative fallback when no live session registry entry exists.
-      cwd: cwdFromRecords(records),
+      cwd: cwdFromRecords(records) ?? cached?.cwd ?? null,
     };
-    probeCache.set(file.path, entry);
-    return entry;
+    probeCache.set(file.path, facts);
+    return facts;
   }
 
   function buildSession(file: TranscriptFile, active: Map<string, ActiveSessionMeta>): DiscoveredSession {
     const meta = active.get(file.sessionId);
-    const probed = probe(file, meta);
+    const pidAlive = isPidAlive(meta?.pid);
+    const facts = probeFacts(file);
+    const lock = resolveScanLock({
+      pidAlive,
+      unclosedTurn: facts.unclosedTurn,
+      mtimeMs: file.mtimeMs,
+      host: HOST,
+      // Claude emits an explicit end_turn record, so a closed reply unlocks
+      // immediately instead of waiting out the write window.
+      requireUnclosed: true,
+    });
     // Priority: live session registry -> transcript records -> encoded dir
     // name (display-only last resort).
-    const cwd = meta?.cwd?.trim() || probed.cwd || file.encodedCwd;
+    const cwd = meta?.cwd?.trim() || facts.cwd || file.encodedCwd;
     return {
       runtime: "claude",
       external_session_id: file.sessionId,
       cwd,
-      title: probed.title,
+      title: facts.title,
       transcript_path: file.path,
       source_variant: null,
       pid: meta?.pid ?? null,
-      lock: probed.lock,
+      lock,
       last_activity_at: new Date(file.mtimeMs).toISOString(),
     };
   }
 
   return {
     runtime: "claude",
-    watchRoots: [claudeHome],
-    scan(): DiscoveredSession[] {
+    watchRoots: [projectsDir, sessionsDir],
+    invalidate(): void {
+      dirty = true;
+    },
+    scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       if (!existsSync(claudeHome)) return [];
-      const active = readActiveSessions(claudeHome);
-      return listTranscriptFiles()
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, MAX_TRACKED_FILES)
-        .map((f) => buildSession(f, active));
+      const active = readActiveSessions();
+      const now = Date.now();
+      const useHotOnly =
+        scanOpts?.incremental === true &&
+        !dirty &&
+        lastFullListAt > 0 &&
+        now - lastFullListAt < FULL_REFRESH_INTERVAL_MS &&
+        hotFiles.size > 0;
+
+      let files: TranscriptFile[];
+      if (useHotOnly) {
+        files = statHotTranscriptFiles();
+      } else {
+        files = listAllTranscriptFiles();
+        lastFullListAt = now;
+        dirty = false;
+        const presentPaths = new Set(files.map((f) => f.path));
+        for (const cachedPath of probeCache.keys()) {
+          if (!presentPaths.has(cachedPath)) probeCache.delete(cachedPath);
+        }
+      }
+
+      const windowMs = scanOpts?.windowMs;
+      let candidates: TranscriptFile[];
+      if (windowMs !== undefined) {
+        candidates = files.filter(
+          (f) => now - f.mtimeMs < windowMs || active.has(f.sessionId),
+        );
+      } else {
+        candidates = files;
+      }
+
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const selected = candidates.slice(0, MAX_TRACKED_FILES);
+      if (!useHotOnly) {
+        hotFiles.clear();
+        for (const f of selected) {
+          hotFiles.set(f.path, {
+            sessionId: f.sessionId,
+            path: f.path,
+            encodedCwd: f.encodedCwd,
+          });
+        }
+      }
+      return selected.map((f) => buildSession(f, active));
     },
     searchArchive(q: string, limit: number): DiscoveredSession[] {
       const needle = q.trim().toLowerCase();
-      const active = readActiveSessions(claudeHome);
+      const active = readActiveSessions();
       const out: DiscoveredSession[] = [];
-      for (const file of listTranscriptFiles()) {
+      for (const file of listAllTranscriptFiles().sort((a, b) => b.mtimeMs - a.mtimeMs)) {
         if (out.length >= limit) break;
         const session = buildSession(file, active);
-        const hay = `${session.title ?? ""} ${file.encodedCwd} ${file.sessionId}`.toLowerCase();
+        const hay = `${session.title ?? ""} ${session.cwd} ${file.encodedCwd} ${file.sessionId}`.toLowerCase();
         if (needle && !hay.includes(needle)) continue;
         out.push(session);
       }
