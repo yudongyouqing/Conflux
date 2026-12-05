@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * Repository architectural & hygiene invariants enforced automatically in CI:
- * 1. No GitHub issue or PR numbers (#123, PR #45, issue #12) inside source comments.
- * 2. No local `.superpowers/` prototype files tracked in git.
+ * 1. No GitHub issue or PR numbers (#123, PR #45, issue #12) inside source/config comments.
+ * 2. No local `.superpowers/` prototypes or stray temp/test-loader/browser/crash artifacts in git.
+ * 3. Root `AGENTS.md` and `CLAUDE.md` remain present in parallel.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -15,12 +16,23 @@ const SOURCE_DIRS = [
   "apps/web/src",
   "packages/shared/src",
 ];
+const EXTRA_CONFIG_FILES = [
+  "apps/web/tailwind.config.js",
+];
 
 // Tokenize strings and comments so URLs or string literals (e.g. "https://.../#123") are ignored.
 const TOKEN_RE =
   /"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
 // Matches `#123`, `PR #45`, `issue #12` in comments while ignoring CSS hex colors (#fff, #18181B).
 const ISSUE_REF_RE = /(?:^|[\s(（,，:：])(?:(?:PR|pull|issue|issues|fixes|closes)\s*)?#(\d{2,5})\b/gi;
+
+// Stray temp/build/browser/crash artifacts that must never be tracked or left unignored in the repo.
+const STRAY_ARTIFACT_PATTERNS = [
+  { re: /(?:^|\/)\.superpowers(?:\/|$)/i, reason: "local prototype directory must not be tracked" },
+  { re: /(?:^|\/)\.[^/]*(?:test-loader|test-build)[^/]*(?:\/|$)/i, reason: "temporary test build/loader artifact must be removed" },
+  { re: /(?:^|\/)\.[^/]*-browser(?:\/|$)/i, reason: "temporary browser profile directory must be removed" },
+  { re: /\.(?:dmp|tmp)$/i, reason: "crash dump or temporary file must not be kept in the repository" },
+];
 
 export function findIssueRefsInComments(text, rel) {
   const violations = [];
@@ -37,6 +49,21 @@ export function findIssueRefsInComments(text, rel) {
       violations.push(
         `${rel}:${line}: comment references GitHub issue/PR "${fullToken}" — explain why directly in prose; keep ticket numbers in commit/PR descriptions`,
       );
+    }
+  }
+  return violations;
+}
+
+export function findStrayArtifacts(paths) {
+  const violations = [];
+  for (const raw of paths) {
+    const normalized = raw.replace(/\\/g, "/").trim();
+    if (!normalized) continue;
+    for (const { re, reason } of STRAY_ARTIFACT_PATTERNS) {
+      if (re.test(normalized)) {
+        violations.push(`${normalized}: ${reason}`);
+        break;
+      }
     }
   }
   return violations;
@@ -65,14 +92,24 @@ function runCli() {
       violations.push(...findIssueRefsInComments(readFileSync(file, "utf8"), rel));
     }
   }
+  for (const rel of EXTRA_CONFIG_FILES) {
+    const full = join(ROOT, rel);
+    if (existsSync(full)) {
+      violations.push(...findIssueRefsInComments(readFileSync(full, "utf8"), rel));
+    }
+  }
+
+  if (existsSync(join(ROOT, "AGENTS.md")) !== existsSync(join(ROOT, "CLAUDE.md"))) {
+    violations.push("AGENTS.md and CLAUDE.md must be maintained in parallel (English/Chinese)");
+  }
 
   try {
-    const trackedSuperpowers = execFileSync("git", ["-C", ROOT, "ls-files", ".superpowers"], {
-      encoding: "utf8",
-    }).trim();
-    if (trackedSuperpowers) {
-      violations.push(`.superpowers/: local prototype files must not be tracked in git`);
-    }
+    const trackedAndUntracked = execFileSync(
+      "git",
+      ["-C", ROOT, "ls-files", "--cached", "--others", "--exclude-standard"],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    ).split(/\r?\n/);
+    violations.push(...findStrayArtifacts(trackedAndUntracked));
   } catch {
     // Non-git environment (e.g. tarball build): skip git ls-files check.
   }

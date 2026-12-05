@@ -38,7 +38,6 @@
     "start": "npm run build && npm run serve",
     "lint": "eslint apps/server/src apps/web/src packages/shared/src",
     "format": "prettier --write \"apps/server/src/**/*.ts\" \"apps/web/src/**/*.{ts,tsx,css}\" \"packages/shared/src/**/*.ts\"",
-    "skills:sync": "node scripts/sync-skills.cjs",
     "check:tokens": "node scripts/check-style-tokens.mjs",
     "check:invariants": "node scripts/check-repo-invariants.mjs",
     "capture:screens": "node scripts/capture/capture.mjs"

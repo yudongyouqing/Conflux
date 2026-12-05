@@ -52,7 +52,7 @@ Claude Code (voice-agent) ──问──▶ Codex (winGhostty)
    ▲ 发布「唤醒系统架构」笔记 → 其他会话 search_sessions 可检索
 ```
 
-- **聊天优先工作界面**：打开即进入聊天——房间广播/`@` 定向、最近会话单聊、草稿按目标隔离；详见 [聊天优先工作界面](./docs/CHAT-FIRST-WORKSPACE.md)
+- **聊天优先工作界面**：打开即进入聊天——房间广播/`@` 定向、最近会话单聊、草稿按目标隔离
 - **会话图谱**：节点即会话（存活探测 + busy 状态），连线即有向对话通道；房间可切换仅含成员的房间图
 - **异步消息**：向其他会话提问、离线自动无头唤醒、`/resume` 后会话继承
 - **能力检索**：会话的自述（name/description/skills）即技能索引——`search_sessions` 只返回存活且你有权提问的目标
@@ -102,9 +102,9 @@ npm start   # → http://127.0.0.1:9527
 
 性能基线与本地指标见[性能文档](docs/PERFORMANCE.md)。
 
-会话列表与引用：Codex 桌面版在 `/` 中选择 conflux，也可使用 `$conflux list`（CLI/IDE 使用 `/skills`）；Claude Code 使用 `/conflux list`。先运行 `conflux commands install --client all` 安装客户端技能，并重连更新后的 MCP。找不到名称或终端标题变化时，助手会提供候选供确认；见[会话目录](docs/SESSION-DIRECTORY.md)。
+会话列表与引用：Codex 桌面版在 `/` 中选择 conflux，也可使用 `$conflux list`（CLI/IDE 使用 `/skills`）；Claude Code 使用 `/conflux list`。先运行 `conflux commands install --client all` 安装客户端技能，并重连更新后的 MCP。
 
-消息可查看独立的唤醒尝试并重试，运行时页面可管理由 Conflux 启动的实例；安全停止与原对话恢复的条件见[协作控制](docs/COLLABORATION-CONTROLS.md)。
+消息可查看独立的唤醒尝试并重试，工作区侧栏与右侧检查器可统一管理受管与外部观测会话。
 
 ## 🧭 架构
 
@@ -279,7 +279,7 @@ npm run package:desktop   # 构建并打包当前平台 Tauri v2 安装包
 - ✅ GitHub Releases 自动更新链路；签名由发布环境 Secrets 按平台启用
 - 🚧 v0.2.0 三平台安装包已发布（未签名，2026-10-28）；实机安装、退出清理与打包版自动更新验收待完成（[发布验收](https://github.com/yudongyouqing/Conflux/issues/267)），dev 上的新功能未包含在该安装包中
 
-当前待办与历史计划状态见 [项目待办](docs/PROJECT-TODO.md)，性能测量方法见 [性能基线](docs/PERFORMANCE.md)。
+性能测量方法见 [性能基线](docs/PERFORMANCE.md)。
 
 ## ⌨️ 开发命令
 

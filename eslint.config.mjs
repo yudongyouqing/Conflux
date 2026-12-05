@@ -70,4 +70,24 @@ export default tseslint.config(
       ],
     },
   },
+  // Standard REST routes must use ctx.sendHttpError for 404 responses so error envelopes stay uniform.
+  {
+    files: [
+      "apps/server/src/http/routes/threads.ts",
+      "apps/server/src/http/routes/projects.ts",
+      "apps/server/src/http/routes/rooms.ts",
+      "apps/server/src/http/routes/workflows.ts",
+      "apps/server/src/http/routes/mesh.ts",
+      "apps/server/src/http/routes/mica.ts",
+    ],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "CallExpression[callee.property.name='code'][arguments.0.value=404]",
+          message: "Use ctx.sendHttpError(reply, 404, ...) instead of hand-rolling 404 payloads.",
+        },
+      ],
+    },
+  },
 );

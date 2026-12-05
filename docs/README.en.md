@@ -52,7 +52,7 @@ Claude Code (voice-agent) ──asks──▶ Codex (winGhostty)
    ▲ publishes a note → searchable by any session via search_sessions
 ```
 
-- **Chat-first workspace**: the app opens straight into chat — room broadcasts / `@` directed tasks, recent-session DMs, per-target drafts; see [docs/CHAT-FIRST-WORKSPACE.md](./CHAT-FIRST-WORKSPACE.md)
+- **Chat-first workspace**: the app opens straight into chat — room broadcasts / `@` directed tasks, recent-session DMs, per-target drafts
 - **Session graph**: nodes are sessions (liveness + busy state), edges are directed conversation channels
 - **Async messaging**: ask another session, offline targets are headlessly woken, `/resume` lineage carries over
 - **Capability search**: a session's self-description (name/description/skills) is its index — `search_sessions` returns only live sessions you're allowed to ask
@@ -102,9 +102,9 @@ For startup, port, database, MCP, or migration issues, see the [troubleshooting 
 
 See the [performance baseline](PERFORMANCE.md) for local request and graph-build measurements.
 
-Session directory: install client skills with `conflux commands install --client all` and reconnect the updated MCP server. Select conflux from `/` in Codex desktop, use `$conflux list` (CLI/IDE: `/skills`), or `/conflux list` in Claude Code. If a peer name or terminal title changed, the assistant offers candidates for confirmation; see the [session directory guide](SESSION-DIRECTORY.md).
+Session directory: install client skills with `conflux commands install --client all` and reconnect the updated MCP server. Select conflux from `/` in Codex desktop, use `$conflux list` (CLI/IDE: `/skills`), or `/conflux list` in Claude Code.
 
-Messages expose wake attempts and manual retry. The runtime page manages instances launched by Conflux; see [collaboration controls](COLLABORATION-CONTROLS.md) for verified stop and original-conversation resume requirements.
+Messages expose wake attempts and manual retry, and the workspace manages both managed and observed external threads.
 
 ## 🧭 Architecture
 
@@ -279,7 +279,7 @@ Installers land under `apps/desktop-tauri/src-tauri/target/release/bundle/` (ign
 - ✅ GitHub Releases automatic updates; platform signing is enabled through release Secrets
 - 🚧 v0.2.0 unsigned installers for all three platforms published (2026-10-28); real-device install, exit cleanup, and packaged auto-update acceptance pending ([release acceptance](https://github.com/yudongyouqing/Conflux/issues/267)). Features merged only into dev are not in that installer.
 
-See [project follow-ups](PROJECT-TODO.md) and the [performance baseline](PERFORMANCE.md).
+See the [performance baseline](PERFORMANCE.md).
 
 ## ⌨️ Development Commands
 

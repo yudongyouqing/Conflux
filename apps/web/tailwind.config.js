@@ -21,7 +21,7 @@ export default {
           DEFAULT: "rgb(var(--tk-line) / <alpha-value>)",
           strong: "rgb(var(--tk-line-strong) / <alpha-value>)",
         },
-        /** 行级内嵌色块（#109）：替代"列表项 = 描边卡片"的分层方式。
+        /** 行级内嵌色块：替代"列表项 = 描边卡片"的分层方式。
          *  ink 随主题翻转，浅色=淡墨渍 / 深色=淡白提亮，两端通用 */
         tile: {
           DEFAULT: "rgb(var(--tk-ink) / 0.035)",
@@ -56,7 +56,7 @@ export default {
           soft: "rgb(var(--tk-neutral-soft) / <alpha-value>)",
         },
       },
-      /** 动效节拍（#111）：transition-* 不写时长即走这组默认 */
+      /** 动效节拍：transition-* 不写时长即走这组默认 */
       transitionDuration: {
         DEFAULT: "200ms",
         "motion-fast": "150ms",

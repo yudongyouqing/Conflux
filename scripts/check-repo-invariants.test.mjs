@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findIssueRefsInComments } from "./check-repo-invariants.mjs";
+import { findIssueRefsInComments, findStrayArtifacts } from "./check-repo-invariants.mjs";
 import { checkTokenViolations } from "./check-style-tokens.mjs";
 
 test("findIssueRefsInComments catches issue and PR references in comments", () => {
@@ -56,4 +56,23 @@ test("checkTokenViolations allows semantic tokens and annotated token exceptions
   ].join("\n");
   const violations = checkTokenViolations(sample, "apps/web/src/Clean.tsx");
   assert.deepEqual(violations, []);
+});
+
+test("findStrayArtifacts catches temp test loaders, build dirs, browser profiles, and crash dumps", () => {
+  const paths = [
+    ".superpowers/prototype.html",
+    ".thread-status-test-loader.mjs",
+    "apps/server/.thread-diagnostics-test-build/index.js",
+    ".thread-status-browser/Crashpad/report.dmp",
+    "Local State.tmp",
+    "apps/server/src/core/threads/store.ts",
+    "apps/web/tailwind.config.js",
+  ];
+  const violations = findStrayArtifacts(paths);
+  assert.equal(violations.length, 5);
+  assert.ok(violations.some((v) => v.includes(".superpowers")));
+  assert.ok(violations.some((v) => v.includes("test-loader")));
+  assert.ok(violations.some((v) => v.includes("test-build")));
+  assert.ok(violations.some((v) => v.includes("-browser")));
+  assert.ok(violations.some((v) => v.includes(".tmp")));
 });
