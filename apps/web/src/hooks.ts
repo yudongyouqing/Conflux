@@ -1,11 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
+import { useLiveEventsConnected } from "./use-live-events";
+
+/**
+ * Use slow safety-net polling while `/live/events` SSE is connected (updates
+ * arrive incrementally over SSE), and automatically tighten back to fast
+ * fallback intervals if SSE disconnects.
+ */
+function useAdaptiveRefetchInterval(sseConnectedMs: number, fallbackMs: number): number {
+  const connected = useLiveEventsConnected();
+  return connected ? sseConnectedMs : fallbackMs;
+}
 
 export function useWorkspaceTree() {
+  const refetchInterval = useAdaptiveRefetchInterval(60_000, 12_000);
   return useQuery({
     queryKey: ["workspace-tree"],
     queryFn: api.getWorkspaceTree,
-    refetchInterval: 12_000,
+    refetchInterval,
   });
 }
 
@@ -18,37 +30,41 @@ export function useNetworkInfo() {
 }
 
 export function useMeshCalls(status: "active" | "history" | "all" = "all") {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 5_000);
   return useQuery({
     queryKey: ["mesh-calls", status],
     queryFn: () => api.listMeshCalls(status, 120),
-    refetchInterval: 5_000,
+    refetchInterval,
   });
 }
 
 export function useThreadDetail(threadId: string | null) {
+  const refetchInterval = useAdaptiveRefetchInterval(45_000, 8_000);
   return useQuery({
     queryKey: ["thread-detail", threadId],
     queryFn: () => api.getThreadDetail(threadId!),
     enabled: Boolean(threadId),
-    refetchInterval: 8_000,
+    refetchInterval,
   });
 }
 
 export function useThreadEvents(threadId: string | null) {
+  const refetchInterval = useAdaptiveRefetchInterval(20_000, 4_000);
   return useQuery({
     queryKey: ["thread-events", threadId],
     queryFn: () => api.listThreadEvents(threadId!),
     enabled: Boolean(threadId),
-    refetchInterval: 4_000,
+    refetchInterval,
   });
 }
 
 export function useThreadGitStatus(threadId: string | null) {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 10_000);
   return useQuery({
     queryKey: ["thread-git-status", threadId],
     queryFn: () => api.getGitStatus(threadId!),
     enabled: Boolean(threadId),
-    refetchInterval: 10_000,
+    refetchInterval,
   });
 }
 
@@ -95,12 +111,13 @@ export function useDetectPreview(threadId: string | null) {
 }
 
 export function useMicaStatus(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(45_000, 15_000);
   return useQuery({
     queryKey: ["mica-status"],
     queryFn: api.getMicaStatus,
     enabled,
     staleTime: 10_000,
-    refetchInterval: 15_000,
+    refetchInterval,
     // A missing/uninstalled Mica is a normal state, not a query failure.
     retry: false,
   });
@@ -116,11 +133,12 @@ export function useMicaSnapshot(threadId: string | null, active: boolean) {
 }
 
 export function useRoomDetail(roomId: number | null) {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
   return useQuery({
     queryKey: ["room-detail", roomId],
     queryFn: () => api.getRoomDetail(roomId!),
     enabled: roomId !== null,
-    refetchInterval: 6_000,
+    refetchInterval,
   });
 }
 
@@ -133,18 +151,20 @@ export function useContextEntries(opts: { project_id?: number; room_id?: number 
 }
 
 export function useWorkflowRuns(workflowId?: number) {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
   return useQuery({
     queryKey: ["workflow-runs", workflowId ?? "all"],
     queryFn: () => api.listWorkflowRuns(workflowId ? { workflow_id: workflowId } : {}),
-    refetchInterval: 6_000,
+    refetchInterval,
   });
 }
 
 export function useGraph() {
+  const refetchInterval = useAdaptiveRefetchInterval(45_000, 6_000);
   return useQuery({
     queryKey: ["graph"],
     queryFn: api.getGraph,
-    refetchInterval: 6_000,
+    refetchInterval,
   });
 }
 
@@ -190,11 +210,12 @@ export function useArchiveSearch(q: string, enabled: boolean) {
 }
 
 export function useFederationNodes(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(45_000, 8_000);
   return useQuery({
     queryKey: ["federation-nodes"],
     queryFn: api.getFederationNodes,
     enabled,
-    refetchInterval: 8_000,
+    refetchInterval,
   });
 }
 

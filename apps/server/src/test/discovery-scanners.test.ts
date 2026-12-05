@@ -1,18 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { LiveEventEnvelope } from "@conflux/shared";
 import { makeDb } from "./helpers.js";
 import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
 import { DiscoveryCoordinator } from "../core/discovery/coordinator.js";
 import { createClaudeScanner } from "../core/discovery/claude-scanner.js";
 import { createCodexScanner } from "../core/discovery/codex-scanner.js";
-import { createAgyScanner } from "../core/discovery/agy-scanner.js";
+import {
+  filterInteractiveCodexProcesses,
+  matchCodexProcessesToRollouts,
+  type CodexProcessInfo,
+  type CodexProcessProbe,
+} from "../core/discovery/codex-process-probe.js";
+import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
-import { findByRuntimeExternalSession, listThreads } from "../core/threads/store.js";
+import { isThreadCurrentlyLive } from "../core/graph.js";
+import { findByRuntimeExternalSession, listThreads, updateThread } from "../core/threads/store.js";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -439,5 +448,535 @@ test("coordinator layers 24h sessions into agent_threads, archives older ones, a
     cleanup();
     rmSync(home, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("presence: scanner process evidence vouches liveness; dead pids and stopped threads never do", async () => {
+  const home = tempDir("cfx-claude-home-");
+  const repo = tempDir("cfx-claude-repo-");
+  const encoded = "C--repo";
+  // A child that exits immediately gives us a PID that is verifiably gone.
+  const gonePid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+  try {
+    const liveId = "sess-live-presence";
+    const deadId = "sess-dead-presence";
+    const liveTranscript = join(home, "projects", encoded, `${liveId}.jsonl`);
+    const deadTranscript = join(home, "projects", encoded, `${deadId}.jsonl`);
+    ensureFile(liveTranscript, claudeAssistantClosedLine("活着"));
+    ensureFile(deadTranscript, claudeAssistantClosedLine("已退出"));
+    ensureFile(
+      join(home, "sessions", `${liveId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: liveId, cwd: repo }),
+    );
+    ensureFile(
+      join(home, "sessions", `${deadId}.json`),
+      JSON.stringify({ pid: gonePid, sessionId: deadId, cwd: repo }),
+    );
+    touch(liveTranscript);
+    touch(deadTranscript);
+
+    const { db, cleanup } = makeDb();
+    try {
+      const coordinator = new DiscoveryCoordinator(db, {
+        enabled: true,
+        claudeHome: home,
+        codexHome: join(home, "codex-empty"),
+        agyHomes: [],
+      });
+      await coordinator.scanOnce();
+
+      const live = findByRuntimeExternalSession(db, "claude", liveId);
+      assert.ok(live, "live-pid session must be promoted");
+      assert.ok(
+        live.heartbeat_at,
+        "a live owning pid verified by the current scan must vouch liveness",
+      );
+      assert.ok(isThreadCurrentlyLive(live));
+
+      const dead = findByRuntimeExternalSession(db, "claude", deadId);
+      assert.ok(dead, "dead-pid session is still promoted as browsable history");
+      assert.equal(dead.heartbeat_at ?? null, null, "a dead pid must never vouch liveness");
+      assert.equal(isThreadCurrentlyLive(dead), false);
+
+      // An explicitly stopped session stays stopped even when a delayed scan
+      // reports it locked with a live owning pid.
+      updateThread(db, live.id, { state: "stopped" });
+      writeFileSync(liveTranscript, claudeUserLine("再跑一轮"), { flag: "a" });
+      touch(liveTranscript, Date.now() + 5000);
+      await coordinator.scanOnce();
+      const stopped = findByRuntimeExternalSession(db, "claude", liveId)!;
+      assert.equal(stopped.state, "stopped", "delayed scan must not resurrect a stopped session");
+      assert.equal(isThreadCurrentlyLive(stopped), false);
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("presence: a verified-alive PID is honored before the archive window drops the session", async () => {
+  const home = tempDir("cfx-claude-home-");
+  const repo = tempDir("cfx-claude-repo-");
+  const encoded = "C--repo";
+  const gonePid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+  try {
+    // Two sessions whose transcripts are both far older than the 24h window:
+    // one still owned by a live process, one whose process exited long ago.
+    const aliveId = "sess-alive-old";
+    const deadId = "sess-dead-old";
+    const aliveTranscript = join(home, "projects", encoded, `${aliveId}.jsonl`);
+    const deadTranscript = join(home, "projects", encoded, `${deadId}.jsonl`);
+    ensureFile(aliveTranscript, claudeAssistantClosedLine("很早的回合"));
+    ensureFile(deadTranscript, claudeAssistantClosedLine("早已退出"));
+    ensureFile(
+      join(home, "sessions", `${aliveId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: aliveId, cwd: repo }),
+    );
+    ensureFile(
+      join(home, "sessions", `${deadId}.json`),
+      JSON.stringify({ pid: gonePid, sessionId: deadId, cwd: repo }),
+    );
+    const ancient = Date.now() - 3 * 24 * 3600 * 1000;
+    touch(aliveTranscript, ancient);
+    touch(deadTranscript, ancient);
+
+    const { db, cleanup } = makeDb();
+    try {
+      const coordinator = new DiscoveryCoordinator(db, {
+        enabled: true,
+        claudeHome: home,
+        codexHome: join(home, "codex-empty"),
+        agyHomes: [],
+      });
+      await coordinator.scanOnce();
+
+      // The live owner keeps the session promoted and online even though its
+      // transcript is outside the archive window.
+      const alive = findByRuntimeExternalSession(db, "claude", aliveId);
+      assert.ok(alive, "verified-alive PID must be honored before the window decision");
+      assert.ok(alive.heartbeat_at, "scan keeps heartbeating the idle-but-alive session");
+      assert.ok(isThreadCurrentlyLive(alive));
+
+      // The dead one is neither promoted nor heartbeated.
+      assert.equal(
+        findByRuntimeExternalSession(db, "claude", deadId),
+        null,
+        "stale transcript with a dead PID stays archived",
+      );
+    } finally {
+      cleanup();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("claude scanner ignores trailing non-turn metadata records and reads title from head on >256KB files", () => {
+  const home = tempDir("cfx-claude-meta-");
+  const repo = tempDir("cfx-claude-metarepo-");
+  const sessionId = "sess-meta-9999";
+  try {
+    const transcript = join(home, "projects", "C--meta-repo", `${sessionId}.jsonl`);
+    const filler = "a".repeat(2048);
+    const lines: string[] = [
+      "{broken-first-line\n",
+      claudeUserLine("最初的需求标题"),
+    ];
+    // Push the initial user prompt well beyond the 256KB tail window.
+    for (let i = 0; i < 150; i++) {
+      lines.push(claudeAssistantClosedLine(`Chunk ${i}: ${filler}`));
+    }
+    // Trailing non-turn metadata written after end_turn must NOT trigger a false lock.
+    lines.push(`${JSON.stringify({ type: "file-history-snapshot", snapshot: {} })}\n`);
+    lines.push(`${JSON.stringify({ type: "summary", summary: "阶段总结" })}\n`);
+    lines.push(`${JSON.stringify({ type: "progress", data: { pct: 100 } })}\n`);
+    lines.push(`${JSON.stringify({ type: "user", isMeta: true, message: { content: "meta" } })}\n`);
+
+    ensureFile(transcript, lines.join(""));
+    ensureFile(
+      join(home, "sessions", `${sessionId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId, cwd: repo }),
+    );
+    touch(transcript);
+
+    const scanner = createClaudeScanner({ claudeHome: home });
+    const session = scanner.scan().find((s) => s.external_session_id === sessionId);
+    assert.ok(session, "large transcript must be discovered");
+    assert.equal(session.lock.locked, false, "trailing metadata after end_turn must stay unlocked");
+    assert.equal(session.title, "最初的需求标题", "title must come from head and tolerate malformed lines");
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("codex scanner discovers active resumed rollouts from older (>2d) date buckets and locks on local_shell_call", () => {
+  const home = tempDir("cfx-codex-oldbucket-");
+  const repo = tempDir("cfx-codex-oldrepo-");
+  const oldDate = new Date(Date.now() - 5 * 24 * 3600 * 1000);
+  const oldDayDir = join(
+    home,
+    "sessions",
+    String(oldDate.getFullYear()),
+    String(oldDate.getMonth() + 1).padStart(2, "0"),
+    String(oldDate.getDate()).padStart(2, "0"),
+  );
+  const sessionId = "55556666-7777-4888-9999-aaaabbbbcccc";
+  try {
+    const rollout = join(oldDayDir, `rollout-old-${sessionId}.jsonl`);
+    ensureFile(
+      rollout,
+      [
+        JSON.stringify({
+          timestamp: oldDate.toISOString(),
+          type: "session_meta",
+          payload: { id: sessionId, cwd: repo },
+        }),
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          type: "response_item",
+          payload: { type: "local_shell_call", name: "shell", arguments: "{\"cmd\":\"npm test\"}" },
+        }),
+      ].join("\n") + "\n",
+    );
+    touch(rollout, Date.now() - 1000);
+
+    const scanner = createCodexScanner({ codexHome: home });
+    const found = scanner
+      .scan({ windowMs: 24 * 3600 * 1000 })
+      .find((s) => s.external_session_id === sessionId);
+    assert.ok(found, "recently modified rollout in a 5-day-old bucket must be discovered");
+    assert.equal(found.cwd, repo);
+    assert.equal(found.lock.locked, true, "open local_shell_call within freshness window must lock");
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("agy scanner understands native PLANNER_RESPONSE tool_calls and strips USER_REQUEST tags in head titles", () => {
+  const root = tempDir("cfx-agy-native-");
+  const convId = "conv-native-1";
+  try {
+    const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+    const filler = "b".repeat(2048);
+    const lines: string[] = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        content: "<USER_REQUEST>\n优化探测性能\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+      }),
+    ];
+    for (let i = 0; i < 20; i++) {
+      lines.push(
+        JSON.stringify({
+          step_index: i + 1,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "DONE",
+          content: filler,
+        }),
+      );
+    }
+    // Mid-turn PLANNER_RESPONSE with pending tool_calls must keep the session locked.
+    lines.push(
+      JSON.stringify({
+        step_index: 30,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        thinking: "Checking files",
+        tool_calls: [{ name: "read_file", args: { Path: "a.ts" } }],
+      }),
+    );
+    ensureFile(transcript, `${lines.join("\n")}\n`);
+    ensureFile(join(root, "presence", `${convId}.lock`), JSON.stringify({ pid: process.pid }));
+    touch(transcript, Date.now() - 30_000);
+
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+    const midTurn = scanner.scan().find((s) => s.external_session_id === convId)!;
+    assert.ok(midTurn);
+    assert.equal(midTurn.title, "优化探测性能", "head title strips <USER_REQUEST> wrapper");
+    assert.equal(midTurn.lock.locked, true, "PLANNER_RESPONSE with tool_calls must stay locked");
+
+    // Final PLANNER_RESPONSE without tool_calls closes the turn.
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({
+        step_index: 31,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        response: "全部优化完成。",
+      })}\n${JSON.stringify({
+        step_index: 32,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        content: "reminder",
+      })}\n`,
+      { flag: "a" },
+    );
+    // Keep mtime outside the 15s active-write window to test pure turn-closure.
+    touch(transcript, Date.now() - 25_000);
+    const closed = scanner.scan().find((s) => s.external_session_id === convId)!;
+    assert.equal(closed.lock.locked, false, "final PLANNER_RESPONSE without tool_calls unlocks even with trailing SYSTEM_MESSAGE");
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("steady-state coordinator scan performs zero SQLite writes, preserves updated_at, and avoids startup lock_released storm", async () => {
+  const { db, cleanup } = makeDb();
+  const home = tempDir("cfx-steady-home-");
+  const repo = tempDir("cfx-steady-repo-");
+  resetLiveEventBusForTest();
+  const lockEvents: LiveEventEnvelope[] = [];
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    if (ev.type === "session.lock_changed") lockEvents.push(ev);
+  });
+  try {
+    const idleId = "sess-steady-idle";
+    const activeId = "sess-steady-active";
+    const idlePath = join(home, "projects", "C--repo", `${idleId}.jsonl`);
+    const activePath = join(home, "projects", "C--repo", `${activeId}.jsonl`);
+    ensureFile(idlePath, claudeAssistantClosedLine("已结束"));
+    ensureFile(activePath, claudeUserLine("正在处理"));
+    ensureFile(
+      join(home, "sessions", `${activeId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: activeId, cwd: repo }),
+    );
+    touch(idlePath, Date.now() - 60_000);
+    touch(activePath, Date.now() - 1_000);
+
+    const coordinator = new DiscoveryCoordinator(db, {
+      enabled: true,
+      claudeHome: home,
+      codexHome: join(home, "codex-empty"),
+      agyHomes: [],
+    });
+    await coordinator.scanOnce();
+
+    const idleBefore = findByRuntimeExternalSession(db, "claude", idleId)!;
+    const activeBefore = findByRuntimeExternalSession(db, "claude", activeId)!;
+    assert.ok(idleBefore && activeBefore);
+    // Startup must emit lock_changed for the locked session, NOT a bogus
+    // lock_released event for the already-idle session.
+    assert.ok(lockEvents.some((e) => e.thread_id === activeBefore.id));
+    assert.ok(
+      !lockEvents.some((e) => e.thread_id === idleBefore.id),
+      "already-idle unlocked session must not emit a bogus startup lock_changed event",
+    );
+
+    // Count SQLite writes during a steady-state re-scan when nothing changed.
+    let writes = 0;
+    const origPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      const upper = sql.trim().toUpperCase();
+      if (upper.startsWith("INSERT") || upper.startsWith("UPDATE") || upper.startsWith("DELETE")) {
+        const origRun = stmt.run.bind(stmt);
+        stmt.run = ((...args: unknown[]) => {
+          writes++;
+          return origRun(...args);
+        }) as typeof stmt.run;
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    await new Promise((r) => setTimeout(r, 20));
+    await coordinator.scanOnce();
+
+    assert.equal(writes, 0, "unchanged steady-state scan must execute zero SQLite writes");
+    const idleAfter = findByRuntimeExternalSession(db, "claude", idleId)!;
+    assert.equal(
+      idleAfter.updated_at,
+      idleBefore.updated_at,
+      "unchanged idle thread updated_at must not be churned by discovery polls",
+    );
+  } finally {
+    unsubscribe();
+    cleanup();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("agy scanner probes conversation_summaries.db read-only for real workspace cwd and fallback title", () => {
+  const root = tempDir("cfx-agy-db-");
+  const repo = join(root, "项目", "my-app");
+  const convId = "conv-db-100";
+  try {
+    mkdirSync(repo, { recursive: true });
+    const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+    // Transcript has only a planner step (no user title) so summary title fills in.
+    ensureFile(
+      transcript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        response: "Done.",
+      })}\n`,
+    );
+    touch(transcript);
+
+    const dbPath = join(root, "conversation_summaries.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL
+      );
+    `);
+    const fileUri = pathToFileURL(repo).href;
+    db.prepare(
+      `INSERT INTO conversation_summaries (conversation_id, title, workspace_uris) VALUES (?, ?, ?)`,
+    ).run(convId, "AGY Summary Title", JSON.stringify([fileUri]));
+    db.close();
+
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+    const found = scanner.scan().find((s) => s.external_session_id === convId);
+    assert.ok(found, "conversation must be discovered");
+    assert.equal(found.cwd, repo, "cwd must come from conversation_summaries.db workspace_uris");
+    assert.equal(found.title, "AGY Summary Title", "summary title serves as fallback when transcript lacks a user prompt");
+
+    // Cross-platform URI decoder check
+    assert.equal(parseAgyWorkspaceUris('["file:///Users/dev/demo%20repo"]')?.endsWith("demo repo"), true);
+    assert.equal(parseAgyWorkspaceUris("[]"), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("codex process probe filters daemons, deduplicates node wrappers, and vouches live idle sessions", async () => {
+  const filtered = filterInteractiveCodexProcesses([
+    {
+      pid: 100,
+      ppid: 1,
+      name: "codex.exe",
+      cmdline: "codex.exe app-server --listen unix:// --managed-daemon",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 101,
+      ppid: 100,
+      name: "codex.exe",
+      cmdline: "codex.exe app-server daemon pid-update-loop",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 102,
+      ppid: 1,
+      name: "codex-windows-sandbox-service.exe",
+      cmdline: "",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 200,
+      ppid: 1,
+      name: "node.exe",
+      cmdline: "node.exe C:\\nvm\\node_modules\\@openai\\codex\\bin\\codex.js resume 11111111-2222-4333-8444-555566667777",
+      startedAtMs: 2000,
+    },
+    {
+      pid: 201,
+      ppid: 200,
+      name: "codex.exe",
+      cmdline: "codex.exe resume 11111111-2222-4333-8444-555566667777 -C \"C:\\Projects\\demo\"",
+      startedAtMs: 2000,
+    },
+  ]);
+  assert.equal(filtered.length, 1, "daemons excluded and node wrapper deduplicated to native codex child");
+  assert.equal(filtered[0].pid, 201);
+  assert.equal(filtered[0].sessionId, "11111111-2222-4333-8444-555566667777");
+  assert.equal(filtered[0].cwd, "C:\\Projects\\demo");
+
+  // Conservative matching: bare process must NOT claim historical rollouts predating launch.
+  const now = Date.now();
+  const matched = matchCodexProcessesToRollouts(
+    [
+      { sessionId: "old-hist", cwd: "C:\\Projects\\demo", mtimeMs: now - 3600_000 },
+      { sessionId: "active-one", cwd: "C:\\Projects\\demo", mtimeMs: now - 10_000 },
+    ],
+    [
+      { pid: 300, ppid: 1, startedAtMs: now - 60_000, cmdline: "codex", sessionId: null, cwd: null },
+    ],
+  );
+  assert.equal(matched.get("active-one"), 300);
+  assert.equal(matched.has("old-hist"), false, "bare process must never claim historical rollouts");
+
+  // End-to-end: an idle Codex session with a live probed PID stays ONLINE and UNLOCKED.
+  const { db, cleanup } = makeDb();
+  const home = tempDir("cfx-codex-proc-");
+  const repo = tempDir("cfx-codex-procrepo-");
+  const sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const oldDate = new Date(now - 3 * 24 * 3600 * 1000);
+  const oldDayDir = join(
+    home,
+    "sessions",
+    String(oldDate.getFullYear()),
+    String(oldDate.getMonth() + 1).padStart(2, "0"),
+    String(oldDate.getDate()).padStart(2, "0"),
+  );
+  try {
+    const rollout = join(oldDayDir, `rollout-old-${sid}.jsonl`);
+    ensureFile(
+      rollout,
+      [
+        JSON.stringify({ timestamp: oldDate.toISOString(), type: "session_meta", payload: { id: sid, cwd: repo } }),
+        JSON.stringify({ timestamp: oldDate.toISOString(), type: "event_msg", payload: { type: "task_complete" } }),
+      ].join("\n") + "\n",
+    );
+    touch(rollout, oldDate.getTime());
+
+    let procs: CodexProcessInfo[] = [
+      {
+        pid: process.pid,
+        ppid: 1,
+        startedAtMs: now - 30_000,
+        cmdline: `codex resume ${sid}`,
+        sessionId: sid,
+        cwd: repo,
+      },
+    ];
+    const probe: CodexProcessProbe = {
+      getSnapshot: () => procs,
+      refreshIfStale: () => {},
+    };
+
+    const coordinator = new DiscoveryCoordinator(db, {
+      enabled: true,
+      claudeHome: join(home, "claude-empty"),
+      codexHome: home,
+      agyHomes: [],
+      codexProcessProbe: probe,
+    });
+    await coordinator.scanOnce();
+
+    const thread = findByRuntimeExternalSession(db, "codex", sid);
+    assert.ok(thread, "live-probed Codex session must be promoted even if transcript is older than 24h");
+    assert.equal(thread.pid, process.pid);
+    assert.ok(thread.heartbeat_at, "live Codex process vouches online heartbeat");
+    assert.equal(isThreadCurrentlyLive(thread), true);
+    assert.equal(coordinator.computeEffectiveLock(thread).locked, false, "idle Codex session stays unlocked");
+
+    // Once the Codex process exits, pid clears on the next scan.
+    procs = [];
+    await coordinator.scanOnce();
+    const afterExit = findByRuntimeExternalSession(db, "codex", sid)!;
+    assert.equal(afterExit.pid, null);
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type {
   AgentThread,
   ArchivedSessionSummary,
@@ -13,10 +13,18 @@ import type { DB } from "../db.js";
 import { logger } from "../../log.js";
 import { getSetting, resolveRuntimeExecutable, setSetting } from "../runtime-env.js";
 import { buildOriginalDirectoryWakePlan } from "../hooks.js";
-import { isGitRepo } from "../git-worktree.js";
+import { isGitRepo, normalizePathKey } from "../git-worktree.js";
+import { listProjects } from "../projects.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
-import { getThread, listThreads, upsertObservedThread, updateThread } from "../threads/store.js";
+import {
+  getThread,
+  heartbeatThread,
+  listExternalThreadSnapshots,
+  upsertObservedThread,
+  updateThread,
+  type ExternalThreadSnapshot,
+} from "../threads/store.js";
 import {
   createDefaultPaneMatcherDeps,
   matchPaneForObservedThread,
@@ -24,9 +32,10 @@ import {
 } from "../mica/pane-matcher.js";
 import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
+import { createCodexProcessProbe, type CodexProcessProbe } from "./codex-process-probe.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
-import type { DiscoveredSession, RuntimeSessionScanner } from "./types.js";
+import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
 
 const HOST = hostname() || "localhost";
 const DEFAULT_POLL_INTERVAL_MS = 3000;
@@ -36,6 +45,11 @@ const ARCHIVE_WINDOW_MS = 24 * 3600 * 1000;
 const ACTIVE_THREAD_TTL_MS = 5 * 60 * 1000;
 /** Per-thread cooldown so unbound sessions running outside Mica do not spin OS queries. */
 const PANE_MATCH_COOLDOWN_MS = 60_000;
+/** Short TTL for negative/archived transcript existence checks during thread decoration. */
+const TRANSCRIPT_EXISTS_TTL_MS = 10_000;
+const TRANSCRIPT_EXISTS_MAX_ENTRIES = 2000;
+const DEFAULT_EXTERNAL_LIVE_TTL_MS = 120_000;
+const MAX_HEARTBEAT_THROTTLE_MS = 30_000;
 const TAKEOVER_SETTING_KEY = "takeover_mode";
 
 export interface DiscoveryOptions {
@@ -62,6 +76,14 @@ export interface DiscoveryOptions {
   enableMicaAutoMatch?: boolean;
   /** Injectable deps for hook-free Mica pane auto-matching (used by tests). */
   paneMatcherDeps?: PaneMatcherDeps | null;
+  /**
+   * Opt-in OS process probing for runtimes without PID files (Codex CLI).
+   * Disabled by default so unit tests never inspect host processes unless
+   * `codexProcessProbe` is injected explicitly.
+   */
+  enableProcessProbe?: boolean;
+  /** Injectable Codex process probe (used by tests). */
+  codexProcessProbe?: CodexProcessProbe | null;
 }
 
 export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): DiscoveryOptions {
@@ -77,6 +99,7 @@ export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): 
     ],
     archiveWindowMs: ARCHIVE_WINDOW_MS,
     enableMicaAutoMatch: false,
+    enableProcessProbe: false,
     ...patch,
   };
 }
@@ -85,17 +108,41 @@ function sessionKey(runtime: string, externalId: string): string {
   return `${runtime}::${externalId}`;
 }
 
+function heartbeatThrottleMs(): number {
+  const raw = Number(process.env.CONFLUX_PEER_TTL_MS || DEFAULT_EXTERNAL_LIVE_TTL_MS);
+  const ttlMs = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_EXTERNAL_LIVE_TTL_MS;
+  return Math.max(500, Math.min(MAX_HEARTBEAT_THROTTLE_MS, Math.floor(ttlMs / 4)));
+}
+
+function isRelevantWatchFilename(filename: string | Buffer | null | undefined): boolean {
+  if (!filename) return true;
+  const name = String(filename).replace(/\\/g, "/");
+  // Ignore noisy subagent sidechains, temp/log files, and SQLite journals.
+  if (name.includes("/subagents/")) return false;
+  if (/\.(log|tmp|bak|swp|wal|shm|db-wal|db-shm|pb|pbtxt)$/i.test(name)) return false;
+  return true;
+}
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+type LockThreadInput = Pick<AgentThread, "id" | "kind" | "origin" | "state" | "host" | "runtime" | "external_session_id">;
+
 export class DiscoveryCoordinator {
   readonly db: DB;
   readonly opts: DiscoveryOptions;
   private readonly scanners: RuntimeSessionScanner[];
   private readonly paneMatcherDeps: PaneMatcherDeps | null;
+  private readonly codexProcessProbe: CodexProcessProbe | null;
   private watchers: FSWatcher[] = [];
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private started = false;
   private stopped = false;
   private scanning = false;
+  private activeScanPromise: Promise<void> | null = null;
+  private readonly dirtyScanners = new Set<RuntimeSessionScanner>();
 
   private readonly sessionsByKey = new Map<string, DiscoveredSession>();
   private readonly threadIdBySessionKey = new Map<string, string>();
@@ -106,6 +153,7 @@ export class DiscoveryCoordinator {
   private readonly paneMatchInFlight = new Set<string>();
   private readonly paneMatchAttempted = new Map<string, { at: number; pid: number | null }>();
   private readonly paneMatchPromises = new Set<Promise<void>>();
+  private readonly transcriptExistsCache = new Map<string, { exists: boolean; at: number }>();
 
   constructor(db: DB, opts: Partial<DiscoveryOptions> = {}) {
     this.db = db;
@@ -113,9 +161,12 @@ export class DiscoveryCoordinator {
     this.paneMatcherDeps =
       this.opts.paneMatcherDeps ??
       (this.opts.enableMicaAutoMatch ? createDefaultPaneMatcherDeps(this.db) : null);
+    this.codexProcessProbe =
+      this.opts.codexProcessProbe ??
+      (this.opts.enableProcessProbe ? createCodexProcessProbe() : null);
     this.scanners = [
       createClaudeScanner({ claudeHome: this.opts.claudeHome }),
-      createCodexScanner({ codexHome: this.opts.codexHome }),
+      createCodexScanner({ codexHome: this.opts.codexHome, processProbe: this.codexProcessProbe }),
       createAgyScanner({ agyHomes: this.opts.agyHomes }),
     ];
   }
@@ -124,22 +175,49 @@ export class DiscoveryCoordinator {
     if (this.started || this.stopped) return;
     this.started = true;
     void this.scanOnce();
-    for (const root of new Set(this.scanners.flatMap((s) => s.watchRoots))) {
-      if (!existsSync(root)) continue;
-      try {
-        // Recursive watching covers nested project/date trees on Windows and
-        // macOS; on platforms without it the periodic poll is the fallback.
-        this.watchers.push(watch(root, { recursive: true }, () => this.scheduleScan()));
-      } catch {
+    const watched = new Set<string>();
+    for (const scanner of this.scanners) {
+      for (const root of scanner.watchRoots) {
+        let target = root;
+        let recursive = true;
+        if (!existsSync(target)) {
+          // Watch the immediate parent non-recursively so creating the target
+          // subdir later invalidates this scanner without watching noisy logs.
+          const parent = dirname(root);
+          if (!existsSync(parent)) continue;
+          target = parent;
+          recursive = false;
+        } else {
+          try {
+            if (!statSync(target).isDirectory()) recursive = false;
+          } catch {
+            continue;
+          }
+        }
+        const watchKey = `${target}::${recursive ? "r" : "n"}`;
+        if (watched.has(watchKey)) continue;
+        watched.add(watchKey);
+        const onChange = (_eventType: string, filename: string | Buffer | null) => {
+          if (!isRelevantWatchFilename(filename)) return;
+          scanner.invalidate?.();
+          this.dirtyScanners.add(scanner);
+          this.scheduleScan();
+        };
         try {
-          this.watchers.push(watch(root, () => this.scheduleScan()));
+          // Recursive watching covers nested project/date trees on Windows and
+          // macOS; on platforms without it the periodic poll is the fallback.
+          this.watchers.push(watch(target, { recursive }, onChange));
         } catch {
-          // Directory disappeared or watcher unsupported: poll still covers it.
+          try {
+            this.watchers.push(watch(target, onChange));
+          } catch {
+            // Directory disappeared or watcher unsupported: poll still covers it.
+          }
         }
       }
     }
     this.pollTimer = setInterval(() => {
-      void this.scanOnce();
+      void this.scanInternal({ fromPoll: true });
     }, this.opts.pollIntervalMs);
     this.pollTimer.unref?.();
   }
@@ -162,84 +240,280 @@ export class DiscoveryCoordinator {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.dirtyScanners.clear();
+    this.codexProcessProbe?.stop?.();
     this.paneMatchInFlight.clear();
     this.paneMatchAttempted.clear();
     this.paneMatchPromises.clear();
+    this.transcriptExistsCache.clear();
   }
 
   private scheduleScan(): void {
     if (this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.scanOnce();
+      void this.scanInternal({ fromWatch: true });
     }, WATCH_DEBOUNCE_MS);
     this.debounceTimer.unref?.();
   }
 
   async scanOnce(): Promise<void> {
+    if (this.activeScanPromise) {
+      await this.activeScanPromise;
+    }
+    await this.scanInternal({ fromPoll: false, fromWatch: false });
+  }
+
+  private async scanInternal(trigger: { fromPoll?: boolean; fromWatch?: boolean }): Promise<void> {
     if (this.scanning || this.stopped || !this.db.open) return;
     this.scanning = true;
-    try {
+    const run = (async () => {
+      try {
+      // Watcher-triggered scans only re-run the scanner(s) whose roots changed,
+      // preserving cached sessions for untouched runtimes.
+      const dirtySubset =
+        trigger.fromWatch && this.dirtyScanners.size > 0
+          ? new Set(this.dirtyScanners)
+          : null;
+      this.dirtyScanners.clear();
+      const targetScanners = dirtySubset ? [...dirtySubset] : this.scanners;
+      const scannedRuntimes = new Set<string>(targetScanners.map((s) => s.runtime));
+      const incremental = trigger.fromPoll === true && this.watchers.length > 0;
+
       const sessions: DiscoveredSession[] = [];
-      for (const scanner of this.scanners) {
+      for (let i = 0; i < targetScanners.length; i++) {
+        if (this.stopped || !this.db.open) return;
+        const scanner = targetScanners[i];
         try {
-          sessions.push(...scanner.scan());
+          sessions.push(
+            ...scanner.scan({
+              windowMs: this.opts.archiveWindowMs,
+              incremental,
+            }),
+          );
         } catch (err) {
           logger.warn({ err, runtime: scanner.runtime }, "discovery scan failed");
         }
+        // Yield between runtimes so HTTP/SSE requests are never blocked behind
+        // multi-scanner filesystem bursts.
+        if (i + 1 < targetScanners.length) {
+          await yieldEventLoop();
+        }
       }
-      const now = Date.now();
-      const seenKeys = new Set<string>();
-      for (const session of sessions) {
-        const key = sessionKey(session.runtime, session.external_session_id);
-        seenKeys.add(key);
-        this.sessionsByKey.set(key, session);
-        const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
-        if (!session.lock.locked && !recent) continue;
-        this.promoteSession(session);
-      }
-      // Drop records the scan no longer reports — including locked ones: a
-      // vanished transcript must never hold a stale lock forever.
-      for (const key of [...this.sessionsByKey.keys()]) {
-        if (!seenKeys.has(key)) this.sessionsByKey.delete(key);
-      }
-      this.syncLockStates();
+      if (this.stopped || !this.db.open) return;
+
+      // Snapshot + reconcile + lock-sync in ONE SQLite transaction so a cold
+      // startup promoting dozens of sessions pays 1 commit instead of 100+.
+      // Live events and pane-match tasks are buffered and dispatched after
+      // commit so subscribers always observe committed DB state.
+      const pendingEvents: Array<Parameters<typeof publishLiveEvent>[0]> = [];
+      const pendingPaneMatches: Array<{ threadId: string; pid: number | null; cwd: string }> = [];
+
+      const reconcileTx = this.db.transaction(() => {
+        // Snapshot all existing external/observed threads in ONE lightweight SQL
+        // query so unchanged sessions incur zero writes and zero N+1 lookups.
+        const existingList = listExternalThreadSnapshots(this.db);
+        const byId = new Map<string, ExternalThreadSnapshot>();
+        const byRuntimeExt = new Map<string, ExternalThreadSnapshot>();
+        const byRuntimeId = new Map<string, ExternalThreadSnapshot>();
+        for (const row of existingList) {
+          byId.set(row.id, row);
+          if (row.external_session_id) {
+            byRuntimeExt.set(sessionKey(row.runtime, row.external_session_id), row);
+          }
+          byRuntimeId.set(sessionKey(row.runtime, row.id), row);
+        }
+
+        // Lazily load registered project roots at most once per scan if any
+        // matched thread lacks a project_id.
+        let projectRoots: Array<{ id: number; key: string }> | null = null;
+        const matchesRegisteredProject = (workdir: string): boolean => {
+          if (!workdir.trim()) return false;
+          if (projectRoots === null) {
+            projectRoots = listProjects(this.db).map((p) => ({
+              id: p.id,
+              key: normalizePathKey(p.root_path),
+            }));
+          }
+          if (projectRoots.length === 0) return false;
+          const norm = normalizePathKey(workdir.trim());
+          for (const proj of projectRoots) {
+            if (norm === proj.key || norm.startsWith(`${proj.key}/`) || norm.startsWith(`${proj.key}\\`)) {
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const now = Date.now();
+        const hbThrottle = heartbeatThrottleMs();
+        const seenKeys = new Set<string>();
+        for (const session of sessions) {
+          const key = sessionKey(session.runtime, session.external_session_id);
+          seenKeys.add(key);
+          this.sessionsByKey.set(key, session);
+          if (session.transcript_path) {
+            this.transcriptExistsCache.set(session.transcript_path, { exists: true, at: now });
+          }
+          // A verified-alive owning PID is checked BEFORE the archive window:
+          // an idle-but-running session must keep heartbeating (and stay
+          // reachable) even when its transcript is older than the window.
+          const pidVerifiedAlive = isPidAlive(session.pid);
+          const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
+          if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
+
+          const existing = byRuntimeExt.get(key) ?? byRuntimeId.get(key) ?? null;
+          this.promoteSession(
+            session,
+            existing,
+            { pidVerifiedAlive, now, hbThrottle, matchesRegisteredProject, pendingEvents, pendingPaneMatches },
+            byId,
+            byRuntimeExt,
+          );
+        }
+
+        // Drop records the scan no longer reports — including locked ones: a
+        // vanished transcript must never hold a stale lock forever. Also clear
+        // stale PIDs on observed rows that no longer report a live owner.
+        for (const [key, session] of [...this.sessionsByKey.entries()]) {
+          if (scannedRuntimes.has(session.runtime) && !seenKeys.has(key)) {
+            this.sessionsByKey.delete(key);
+          }
+        }
+        for (const row of byId.values()) {
+          if (row.origin !== "observed" || row.pid === null || !scannedRuntimes.has(row.runtime)) {
+            continue;
+          }
+          const key = row.external_session_id ? sessionKey(row.runtime, row.external_session_id) : null;
+          if (!key || !seenKeys.has(key)) {
+            updateThread(this.db, row.id, { pid: null });
+            row.pid = null;
+          }
+        }
+        this.syncLockStates(byId, pendingEvents);
+      });
+
+      reconcileTx();
+
+      for (const ev of pendingEvents) publishLiveEvent(ev);
+      for (const pm of pendingPaneMatches) this.schedulePaneMatch(pm.threadId, pm.pid, pm.cwd);
       this.tailActiveTranscripts();
-    } finally {
-      this.scanning = false;
-    }
+      } finally {
+        this.scanning = false;
+        this.activeScanPromise = null;
+      }
+    })();
+    this.activeScanPromise = run;
+    await run;
   }
 
-  private promoteSession(session: DiscoveredSession): void {
+  private sessionNeedsUpsert(
+    session: DiscoveredSession,
+    existing: ExternalThreadSnapshot,
+    matchesRegisteredProject: (workdir: string) => boolean,
+  ): boolean {
+    if (session.transcript_path && existing.transcript_path !== session.transcript_path) return true;
+    if (session.source_variant && existing.source_variant !== session.source_variant) return true;
+    if (session.pid !== undefined && existing.pid !== session.pid) return true;
+    if (session.lock.locked && existing.state !== "stopped" && existing.state !== "running") return true;
+    const trimmedTitle = session.title?.trim();
+    if (trimmedTitle && existing.kind === "external" && existing.name !== trimmedTitle) return true;
+    const resolvedCwd = session.cwd?.trim() ? resolve(session.cwd.trim()) : "";
+    if (resolvedCwd && existing.workdir !== resolvedCwd) return true;
+    if (session.last_activity_at > existing.last_seen_at) return true;
+    if (!existing.project_id && resolvedCwd && matchesRegisteredProject(resolvedCwd)) return true;
+    return false;
+  }
+
+  private promoteSession(
+    session: DiscoveredSession,
+    existing: ExternalThreadSnapshot | null,
+    ctx: {
+      pidVerifiedAlive: boolean;
+      now: number;
+      hbThrottle: number;
+      matchesRegisteredProject: (workdir: string) => boolean;
+      pendingEvents: Array<Parameters<typeof publishLiveEvent>[0]>;
+      pendingPaneMatches: Array<{ threadId: string; pid: number | null; cwd: string }>;
+    },
+    byId: Map<string, ExternalThreadSnapshot>,
+    byRuntimeExt: Map<string, ExternalThreadSnapshot>,
+  ): void {
     try {
-      const thread = upsertObservedThread(this.db, {
-        runtime: session.runtime,
-        external_session_id: session.external_session_id,
-        workdir: session.cwd,
-        title: session.title,
-        transcript_path: session.transcript_path,
-        source_variant: session.source_variant,
-        pid: session.pid,
-        state: session.lock.locked ? "running" : undefined,
-        last_seen_at: session.last_activity_at,
-      });
       const key = sessionKey(session.runtime, session.external_session_id);
-      const prevThreadId = this.threadIdBySessionKey.get(key);
-      this.threadIdBySessionKey.set(key, thread.id);
-      if (prevThreadId !== thread.id) {
-        const manager = this.resolveManager();
-        publishLiveEvent({
-          type: "thread.updated",
-          project_id: thread.project_id,
-          thread_id: thread.id,
-          payload: {
-            action: "discovered",
-            thread: manager ? manager.decorateThread(thread) : thread,
-          },
+      let snapshot: ExternalThreadSnapshot;
+      let fullThread: AgentThread | null = null;
+
+      if (!existing || this.sessionNeedsUpsert(session, existing, ctx.matchesRegisteredProject)) {
+        fullThread = upsertObservedThread(this.db, {
+          runtime: session.runtime,
+          external_session_id: session.external_session_id,
+          workdir: session.cwd,
+          title: session.title,
+          transcript_path: session.transcript_path,
+          source_variant: session.source_variant,
+          pid: session.pid,
+          state: session.lock.locked ? "running" : undefined,
+          last_seen_at: session.last_activity_at,
         });
+        snapshot = {
+          id: fullThread.id,
+          project_id: fullThread.project_id,
+          name: fullThread.name,
+          kind: fullThread.kind,
+          runtime: fullThread.runtime,
+          state: fullThread.state,
+          host: fullThread.host,
+          workdir: fullThread.workdir,
+          external_session_id: fullThread.external_session_id ?? null,
+          origin: fullThread.origin ?? "observed",
+          transcript_path: fullThread.transcript_path ?? null,
+          source_variant: fullThread.source_variant ?? null,
+          pid: fullThread.pid,
+          mica_pane_id: fullThread.mica_pane_id ?? null,
+          last_seen_at: fullThread.last_seen_at,
+          heartbeat_at: fullThread.heartbeat_at ?? null,
+        };
+        byId.set(snapshot.id, snapshot);
+        if (snapshot.external_session_id) {
+          byRuntimeExt.set(sessionKey(snapshot.runtime, snapshot.external_session_id), snapshot);
+        }
+      } else {
+        snapshot = existing;
       }
-      if (thread.mica_pane_id == null && this.paneMatcherDeps) {
-        this.schedulePaneMatch(thread.id, session.pid, session.cwd);
+
+      // Scanner-verified process evidence vouches liveness: a locked session
+      // implies a live owning PID, and a bare live PID keeps even long-idle
+      // sessions online. Throttle steady-state refreshes within the heartbeat
+      // TTL so SQLite does not take a write transaction every 3 seconds.
+      if (session.lock.locked || ctx.pidVerifiedAlive) {
+        const lastHbMs = snapshot.heartbeat_at ? Date.parse(snapshot.heartbeat_at) : NaN;
+        if (!Number.isFinite(lastHbMs) || ctx.now - lastHbMs >= ctx.hbThrottle) {
+          heartbeatThread(this.db, snapshot.id);
+          snapshot.heartbeat_at = new Date(ctx.now).toISOString();
+          if (fullThread) fullThread.heartbeat_at = snapshot.heartbeat_at;
+        }
+      }
+
+      const prevThreadId = this.threadIdBySessionKey.get(key);
+      this.threadIdBySessionKey.set(key, snapshot.id);
+      if (prevThreadId !== snapshot.id) {
+        const threadForEvent = fullThread ?? getThread(this.db, snapshot.id);
+        if (threadForEvent) {
+          const manager = this.resolveManager();
+          ctx.pendingEvents.push({
+            type: "thread.updated",
+            project_id: threadForEvent.project_id,
+            thread_id: threadForEvent.id,
+            payload: {
+              action: "discovered",
+              thread: manager ? manager.decorateThread(threadForEvent) : threadForEvent,
+            },
+          });
+        }
+      }
+      if (snapshot.mica_pane_id == null && this.paneMatcherDeps) {
+        ctx.pendingPaneMatches.push({ threadId: snapshot.id, pid: session.pid, cwd: session.cwd });
       }
     } catch (err) {
       logger.warn({ err, session: session.external_session_id }, "promote discovered session failed");
@@ -284,7 +558,9 @@ export class DiscoveryCoordinator {
     return this.opts.threadManager ?? getThreadManager();
   }
 
-  getSessionForThread(thread: AgentThread): DiscoveredSession | null {
+  getSessionForThread(
+    thread: Pick<AgentThread, "runtime" | "external_session_id">,
+  ): DiscoveredSession | null {
     if (!thread.external_session_id) return null;
     return this.sessionsByKey.get(sessionKey(thread.runtime, thread.external_session_id)) ?? null;
   }
@@ -293,7 +569,7 @@ export class DiscoveryCoordinator {
    * Priority: managed executor turn > local takeover in flight > live scanner
    * verdict. Pure function over current state — safe to call from decorate.
    */
-  computeEffectiveLock(thread: AgentThread): SessionLockState {
+  computeEffectiveLock(thread: LockThreadInput): SessionLockState {
     if (
       thread.kind === "managed" &&
       (thread.state === "running" || thread.state === "waiting_approval")
@@ -334,41 +610,55 @@ export class DiscoveryCoordinator {
   }
 
   /** Recompute locks for every known external-ish thread and publish changes. */
-  private syncLockStates(): void {
+  private syncLockStates(
+    preloaded?: Map<string, ExternalThreadSnapshot>,
+    pendingEvents?: Array<Parameters<typeof publishLiveEvent>[0]>,
+  ): void {
     if (!this.db.open) return;
-    let threads: AgentThread[];
-    try {
-      threads = listThreads(this.db).filter(
-        (t) =>
-          t.kind === "external" ||
-          t.origin === "observed" ||
-          t.origin === "hook_mcp",
-      );
-    } catch {
-      return;
+    let threads: ExternalThreadSnapshot[];
+    if (preloaded) {
+      threads = [...preloaded.values()];
+    } else {
+      try {
+        threads = listExternalThreadSnapshots(this.db);
+      } catch {
+        return;
+      }
     }
+    const emit = (ev: Parameters<typeof publishLiveEvent>[0]) => {
+      if (pendingEvents) pendingEvents.push(ev);
+      else publishLiveEvent(ev);
+    };
+    const presentIds = new Set<string>();
     const manager = this.resolveManager();
     for (const thread of threads) {
+      presentIds.add(thread.id);
       const lock = this.computeEffectiveLock(thread);
       const prev = this.lockByThreadId.get(thread.id);
-      const changed = !prev || prev.locked !== lock.locked || prev.reason !== lock.reason;
       this.lockByThreadId.set(thread.id, lock);
+      // On first sighting of an already-unlocked, non-running historical thread,
+      // seed the cache silently instead of firing a bogus `lock_released` storm
+      // across hundreds of idle/stopped rows at startup.
+      if (!prev && !lock.locked && thread.state !== "running") continue;
+      const changed = !prev || prev.locked !== lock.locked || prev.reason !== lock.reason;
       if (!changed) continue;
       const nextState: ThreadState | undefined =
-        lock.locked && thread.state !== "running"
+        lock.locked && thread.state !== "running" && thread.state !== "stopped"
           ? "running"
           : !lock.locked && thread.state === "running"
             ? "idle"
             : undefined;
-      const updated = nextState ? updateThread(this.db, thread.id, { state: nextState }) : thread;
-      publishLiveEvent({
+      const updated = nextState
+        ? updateThread(this.db, thread.id, { state: nextState })
+        : getThread(this.db, thread.id);
+      emit({
         type: "session.lock_changed",
         project_id: thread.project_id,
         thread_id: thread.id,
         payload: { lock },
       });
       if (updated) {
-        publishLiveEvent({
+        emit({
           type: "thread.updated",
           project_id: updated.project_id,
           thread_id: updated.id,
@@ -379,6 +669,9 @@ export class DiscoveryCoordinator {
         });
       }
     }
+    for (const id of this.lockByThreadId.keys()) {
+      if (!presentIds.has(id)) this.lockByThreadId.delete(id);
+    }
   }
 
   /** Register interest in a thread's transcript tail (HTTP read or takeover). */
@@ -387,7 +680,22 @@ export class DiscoveryCoordinator {
   }
 
   isTranscriptAvailable(thread: AgentThread): boolean {
-    return Boolean(thread.transcript_path && existsSync(thread.transcript_path));
+    const path = thread.transcript_path;
+    if (!path) return false;
+    // Live scanner already confirmed the transcript exists on disk.
+    const session = this.getSessionForThread(thread);
+    if (session?.transcript_path === path) return true;
+    const now = Date.now();
+    const cached = this.transcriptExistsCache.get(path);
+    if (cached && now - cached.at < TRANSCRIPT_EXISTS_TTL_MS) {
+      return cached.exists;
+    }
+    if (this.transcriptExistsCache.size >= TRANSCRIPT_EXISTS_MAX_ENTRIES) {
+      this.transcriptExistsCache.clear();
+    }
+    const exists = existsSync(path);
+    this.transcriptExistsCache.set(path, { exists, at: now });
+    return exists;
   }
 
   getTranscriptPath(threadId: string): string | null {

@@ -412,6 +412,106 @@ describe("Phase 5: sidebar locked filter, node pills & disconnected host label",
   });
 });
 
+describe("Presence: server-verdict counts and node-identity grouping", () => {
+  const offlineManaged = makeThread({
+    id: "thr-managed-off",
+    name: "离线托管",
+    kind: "managed",
+    host: "local-pc",
+    origin: "managed",
+    remote_node_id: undefined,
+    remote_thread_id: undefined,
+    state: "idle",
+    live: false,
+  });
+  const onlineExternal = makeThread({
+    id: "thr-ext-on",
+    name: "本地在线",
+    kind: "external",
+    host: "localhost",
+    origin: "hook_mcp",
+    remote_node_id: undefined,
+    remote_thread_id: undefined,
+    live: true,
+  });
+  const remoteNodeX = makeThread({
+    id: "remote::node-x::r1",
+    remote_node_id: "node-x",
+    host: "same-name",
+    name: "节点X会话",
+  });
+  const remoteNodeY = makeThread({
+    id: "remote::node-y::r2",
+    remote_node_id: "node-y",
+    host: "same-name",
+    name: "节点Y会话",
+  });
+
+  function renderSidebar(threads: AgentThread[]) {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({
+          nodes: [
+            { node_id: "node-x", base_url: "http://10.0.0.1:9527", hostname: "same-name", connected: true, thread_count: 1 },
+            { node_id: "node-y", base_url: "http://10.0.0.2:9527", hostname: "same-name", connected: true, thread_count: 1 },
+          ],
+          settings: { manual_peers: [], has_secret: false, auto_discovery: true },
+        });
+      }
+      if (url.includes("/threads/archive")) return jsonRes({ sessions: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+    return render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [],
+          threads,
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "local-pc",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+  }
+
+  it("counts only server-verified online sessions and folds legacy localhost rows into this machine", async () => {
+    const view = renderSidebar([offlineManaged, onlineExternal]);
+    await waitFor(() => {
+      assert.match(
+        view.getByTestId("sidebar-filter-all").textContent ?? "",
+        /在线 1/,
+        "offline managed workspaces must not inflate the online count",
+      );
+    });
+    // The offline managed workspace stays reachable in the tree.
+    assert.ok(view.getByTestId("sidebar-thread-thr-managed-off"));
+    // Legacy `localhost` labels group under this machine, not a ghost remote.
+    assert.ok(view.getByTestId("sidebar-host-local-pc"));
+    assert.equal(
+      view.container.querySelectorAll('[data-testid^="sidebar-host-"]').length,
+      1,
+      "local rows never split into a second machine group",
+    );
+  });
+
+  it("keeps same-name federation nodes as distinct device groups", async () => {
+    const view = renderSidebar([remoteNodeX, remoteNodeY]);
+    await waitFor(() => {
+      assert.ok(view.getByTestId("sidebar-thread-remote::node-x::r1"));
+      assert.ok(view.getByTestId("sidebar-thread-remote::node-y::r2"));
+    });
+    assert.equal(
+      view.container.querySelectorAll('[data-testid="sidebar-host-same-name"]').length,
+      2,
+      "two nodes sharing a hostname stay separate devices",
+    );
+  });
+});
+
 describe("Phase 5: settings node connectivity probe", () => {
   it("shows RTT, version and secret verdict from POST /federation/nodes/test", async () => {
     let testedUrl = "";

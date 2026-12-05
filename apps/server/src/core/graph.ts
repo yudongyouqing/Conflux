@@ -11,23 +11,12 @@ import { hostname } from "node:os";
 import type { DB } from "./db.js";
 import { listThreads } from "./threads/store.js";
 import { getThreadManager } from "./threads/executor.js";
+import { computeThreadLive } from "./threads/live.js";
 
-const DEFAULT_EXTERNAL_LIVE_TTL_MS = 120_000;
 const LOCAL_HOST = hostname() || "localhost";
 
 export function isThreadCurrentlyLive(thread: AgentThread, nowMs = Date.now()): boolean {
-  if (thread.state === "stopped") return false;
-  if (thread.kind === "managed") {
-    const manager = getThreadManager();
-    if (manager) {
-      return manager.isLive(thread.id) || thread.state === "running" || thread.state === "waiting_approval";
-    }
-    return true;
-  }
-  const ttlMs = Number(process.env.CONFLUX_PEER_TTL_MS || DEFAULT_EXTERNAL_LIVE_TTL_MS);
-  const lastSeen = Date.parse(thread.last_seen_at);
-  if (!Number.isFinite(lastSeen)) return true;
-  return nowMs - lastSeen <= ttlMs;
+  return computeThreadLive(thread, { manager: getThreadManager(), nowMs });
 }
 
 interface RawGraphEdgeRow {

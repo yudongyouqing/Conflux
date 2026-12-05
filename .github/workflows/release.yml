@@ -143,4 +143,13 @@ jobs:
       - name: Create GitHub Release and upload artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --generate-notes --verify-tag
+        run: |
+          # Multi-path artifact downloads preserve subdirectories (nsis/, msi/,
+          # dmg/, appimage/, deb/, rpm/); collect files recursively instead of
+          # passing top-level directories to gh release create.
+          mapfile -t assets < <(find release -type f | sort)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "No release artifacts found under release/" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --generate-notes --verify-tag

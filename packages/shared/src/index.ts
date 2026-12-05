@@ -135,6 +135,18 @@ export interface AgentThread {
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
+  /**
+   * Last time a trusted component (MCP client call, hook, message activity,
+   * executor poll, scanner-verified process) vouched this session is alive.
+   * Null on legacy rows and transcript-only observations — those stay
+   * browsable history but never count as online.
+   */
+  heartbeat_at?: string | null;
+  /**
+   * Registration generation token of the connection that most recently
+   * registered this session; only that connection's close may stop it.
+   */
+  presence_owner?: string | null;
   created_at: string;
   updated_at: string;
   /** Bound external Mica terminal pane, if any. */
@@ -642,6 +654,12 @@ export interface GraphNode {
   context_count: number;
   room_ids: number[];
   live?: boolean;
+  /**
+   * Origin federation node for remote-aggregated threads — the stable device
+   * identity (same-name hosts on different nodes stay distinct). Absent on
+   * local threads and on payloads from older versions.
+   */
+  remote_node_id?: string | null;
 }
 
 export interface GraphEdge {

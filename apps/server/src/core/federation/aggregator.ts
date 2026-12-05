@@ -14,6 +14,23 @@ import type { TailscaleDetector } from "../tailscale/detector.js";
 
 const RECONNECT_BACKOFF_MS = [1000, 2000, 5000, 15_000];
 
+const PENDING_FRAMES_LIMIT = 1000;
+
+const DEFAULT_SSE_HANDSHAKE_MS = 10_000;
+
+function sseHandshakeTimeoutMs(): number {
+  const raw = Number(process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SSE_HANDSHAKE_MS;
+}
+
+function reconnectBackoffMs(idx: number): number {
+  // Test seams override the ladder so reconnect-heavy scenarios do not burn
+  // real seconds per retry under CI load.
+  const raw = Number(process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS);
+  if (Number.isFinite(raw) && raw > 0) return raw;
+  return RECONNECT_BACKOFF_MS[Math.min(idx, RECONNECT_BACKOFF_MS.length - 1)];
+}
+
 export interface FederationAggregatorOptions {
   port: number;
   detector?: TailscaleDetector | null;
@@ -33,6 +50,28 @@ interface NodeSession {
   abort: AbortController | null;
   reconnectTimer: NodeJS.Timeout | null;
   backoffIdx: number;
+  /**
+   * Sender event-bus seq covered by the last authoritative snapshot (0 = no
+   * seq yet, e.g. an older sender). Ordering is anchored to the sender's own
+   * sequence, so cross-machine clock skew cannot reorder anything.
+   */
+  appliedSeq: number;
+  /**
+   * SSE frames buffered while an authoritative snapshot is still in flight.
+   * Snapshot fetch and SSE subscription start in parallel; events that win
+   * the race must not be lost to a (possibly older) snapshot replace.
+   */
+  pendingFrames: string[];
+  /** True once a snapshot has installed; frames then apply directly. */
+  snapshotInstalled: boolean;
+  /** Set when the buffer overflowed; the next install triggers a resync. */
+  framesDropped: boolean;
+  /**
+   * Monotonic snapshot attempt counter: only the newest in-flight attempt
+   * may install. A superseded response discards itself instead of wiping
+   * entries a newer install already replayed.
+   */
+  snapshotAttempt: number;
 }
 
 /**
@@ -130,6 +169,7 @@ export class FederationAggregator {
   }
 
   private connectNode(node: DiscoveredFederationNode): void {
+    logger.info({ nodeId: node.info.node_id, baseUrl: node.base_url }, "federation node attach");
     const existing = this.sessions.get(node.info.node_id);
     if (existing) {
       if (existing.baseUrl !== node.base_url) existing.baseUrl = node.base_url;
@@ -146,14 +186,41 @@ export class FederationAggregator {
         : "tailscale",
       secret: this.secret(),
       threads: new Map(),
+      appliedSeq: 0,
+      pendingFrames: [],
+      snapshotInstalled: false,
+      framesDropped: false,
+      snapshotAttempt: 0,
       connected: false,
       abort: null,
       reconnectTimer: null,
       backoffIdx: 0,
     };
     this.sessions.set(session.nodeId, session);
-    void this.syncThreadSnapshot(session);
-    void this.consumeEvents(session);
+    this.attachNode(session);
+  }
+
+  /**
+   * Subscribe first, snapshot second — on first connect and on every
+   * reconnect. With the SSE stream confirmed before the snapshot is read, an
+   * event newer than that snapshot is guaranteed to arrive (buffered while
+   * the fetch is in flight, or live after the install). The reverse order
+   * has an uncovered gap: an event emitted between the snapshot read and the
+   * later subscription is never delivered, and a session that stays online
+   * has no state transition left for the sweep to re-announce it.
+   */
+  private attachNode(session: NodeSession): void {
+    void this.consumeEvents(session, {
+      onSubscribed: () => {
+        void this.syncThreadSnapshot(session).then((ok) => {
+          if (ok) {
+            session.backoffIdx = 0;
+          } else {
+            this.scheduleReconnect(session);
+          }
+        });
+      },
+    });
   }
 
   private teardownSession(session: NodeSession): void {
@@ -168,14 +235,22 @@ export class FederationAggregator {
   private markNodeDisconnected(nodeId: string, reason: string): void {
     const session = this.sessions.get(nodeId);
     if (!session) return;
-    if (!session.connected && session.threads.size === 0) return;
+    if (!session.connected && session.threads.size === 0) {
+      // Nothing cached to protect or announce, but the node must still be
+      // retried — a stream that keeps failing before its first success
+      // would otherwise strand the session silently.
+      this.scheduleReconnect(session);
+      return;
+    }
     logger.info({ nodeId, reason }, "federation node disconnected");
     session.connected = false;
     this.teardownSession(session);
-    // Protective lock: while the remote node is unreachable we cannot know its
-    // real state, so writes must stay blocked instead of racing a ghost.
+    // The sender owns the online verdict; once its connection drops, its
+    // threads leave the online set immediately — details stay browsable and
+    // a protective lock keeps writes blocked instead of racing a ghost.
     const now = new Date().toISOString();
     for (const thread of session.threads.values()) {
+      thread.live = false;
       thread.lock = {
         locked: true,
         reason: "remote_disconnected",
@@ -183,6 +258,11 @@ export class FederationAggregator {
         host: thread.host,
         updated_at: now,
       };
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: thread.id,
+        payload: { action: "remote_disconnected", thread },
+      });
       publishLiveEvent({
         type: "session.lock_changed",
         thread_id: thread.id,
@@ -195,18 +275,11 @@ export class FederationAggregator {
 
   private scheduleReconnect(session: NodeSession): void {
     if (this.stopped || session.reconnectTimer) return;
-    const delay = RECONNECT_BACKOFF_MS[Math.min(session.backoffIdx, RECONNECT_BACKOFF_MS.length - 1)];
+    const delay = reconnectBackoffMs(session.backoffIdx);
     session.backoffIdx += 1;
     session.reconnectTimer = setTimeout(() => {
       session.reconnectTimer = null;
-      void this.syncThreadSnapshot(session).then((ok) => {
-        if (ok) {
-          session.backoffIdx = 0;
-          void this.consumeEvents(session);
-        } else {
-          this.scheduleReconnect(session);
-        }
-      });
+      this.attachNode(session);
     }, delay);
     session.reconnectTimer.unref?.();
   }
@@ -232,18 +305,45 @@ export class FederationAggregator {
   }
 
   private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
+    // A fresh authoritative snapshot is in flight: frames arriving meanwhile
+    // must buffer, never apply against a soon-to-be-replaced cache.
+    const attempt = ++session.snapshotAttempt;
+    session.snapshotInstalled = false;
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
         signal: AbortSignal.timeout(1500),
         headers: { ...this.authHeaders(), Accept: "application/json" },
       });
-      if (!res.ok) return false;
-      const body = (await res.json()) as { threads: AgentThread[] };
+      if (!res.ok) {
+        logger.info(
+          { nodeId: session.nodeId, status: res.status, attempt },
+          "federation snapshot rejected",
+        );
+        return false;
+      }
+      const body = (await res.json()) as { threads?: AgentThread[]; seq?: unknown };
+      // A newer attempt started (reconnect churn can overlap fetches): this
+      // response is stale and must not install — replacing the cache now
+      // would wipe entries the newer attempt already replayed, with an
+      // already-drained buffer left to save them.
+      if (attempt !== session.snapshotAttempt) return true;
+      logger.info(
+        { nodeId: session.nodeId, threads: body.threads?.length ?? 0, seq: body.seq ?? 0, attempt },
+        "federation snapshot installed",
+      );
       const nextThreads = new Map<string, AgentThread>();
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
       }
+      // Authoritative replace: entries the peer no longer exports are gone,
+      // and the sender's event seq becomes the ordering anchor — a delayed
+      // event carrying a seq at or below this is rejected regardless of any
+      // clock skew between the two machines.
       session.threads = nextThreads;
+      if (typeof body.seq === "number" && body.seq > 0) {
+        session.appliedSeq = body.seq;
+      }
+      session.snapshotInstalled = true;
       session.connected = true;
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
@@ -253,27 +353,63 @@ export class FederationAggregator {
           payload: { action: "remote_synced", thread },
         });
       }
+      // Replay whatever won the race against this snapshot: frames newer
+      // than the anchor overlay it, older ones are rejected in the handler.
+      const backlog = session.pendingFrames.splice(0);
+      for (const frame of backlog) {
+        this.handleRemoteFrame(session, frame);
+      }
+      if (session.framesDropped) {
+        // The buffer overflowed while this snapshot was in flight, so the
+        // replay may have holes. Re-read the authoritative snapshot instead
+        // of trusting a lossy reorder.
+        session.framesDropped = false;
+        void this.syncThreadSnapshot(session);
+      }
       return true;
-    } catch {
+    } catch (err) {
+      logger.info(
+        {
+          nodeId: session.nodeId,
+          attempt,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        "federation snapshot fetch failed",
+      );
       return false;
     }
   }
 
-  private async consumeEvents(session: NodeSession): Promise<void> {
+  private async consumeEvents(
+    session: NodeSession,
+    opts: { onSubscribed?: () => void } = {},
+  ): Promise<void> {
     if (this.stopped) return;
     session.abort?.abort();
     const abort = new AbortController();
     session.abort = abort;
+    // The handshake gets a clearable timer: it must stop counting the moment
+    // response headers arrive. An AbortSignal.timeout attached to the fetch
+    // stays armed for the whole body and would kill healthy, long-lived SSE
+    // streams (keepalive pings included) at the deadline.
+    const handshake = new AbortController();
+    const handshakeTimer = setTimeout(
+      () => handshake.abort(new Error("federation sse handshake timeout")),
+      sseHandshakeTimeoutMs(),
+    );
+    handshakeTimer.unref?.();
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/events`, {
-        signal: abort.signal,
+        signal: AbortSignal.any([abort.signal, handshake.signal]),
         headers: { ...this.authHeaders(), Accept: "text/event-stream" },
       });
+      clearTimeout(handshakeTimer);
       if (!res.ok || !res.body) {
         this.scheduleReconnect(session);
         return;
       }
       session.connected = true;
+      opts.onSubscribed?.();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -292,15 +428,40 @@ export class FederationAggregator {
       // Clean EOF: treat as a disconnect and retry.
       this.markNodeDisconnected(session.nodeId, "sse eof");
     } catch (err) {
+      clearTimeout(handshakeTimer);
       if (abort.signal.aborted || this.stopped) return;
-      logger.debug({ err, nodeId: session.nodeId }, "federation sse dropped");
+      logger.info(
+        {
+          nodeId: session.nodeId,
+          message: err instanceof Error ? err.message : String(err),
+          cause: err instanceof Error && err.cause ? String(err.cause) : undefined,
+          code: (err as { code?: string }).code,
+        },
+        "federation sse dropped",
+      );
       this.markNodeDisconnected(session.nodeId, "sse error");
     }
   }
 
   private handleRemoteFrame(session: NodeSession, frame: string): void {
-    let envelope: { type?: string; thread_id?: string | null; payload?: Record<string, unknown> } | null =
-      null;
+    if (!session.snapshotInstalled) {
+      // Snapshot fetch and SSE subscription race on connect (and on every
+      // reconnect): an event that arrives first must survive the possibly
+      // older snapshot replace, so it buffers until the snapshot installs
+      // and then replays against the anchor seq.
+      session.pendingFrames.push(frame);
+      if (session.pendingFrames.length > PENDING_FRAMES_LIMIT) {
+        session.pendingFrames.shift();
+        session.framesDropped = true;
+      }
+      return;
+    }
+    let envelope: {
+      id?: unknown;
+      type?: string;
+      thread_id?: string | null;
+      payload?: Record<string, unknown>;
+    } | null = null;
     for (const line of frame.split("\n")) {
       if (!line.startsWith("data:")) continue;
       try {
@@ -313,12 +474,49 @@ export class FederationAggregator {
     const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
     switch (envelope.type) {
       case "thread.updated": {
+        // Removal actions (explicit close, deletion, TTL sweep) carry only the
+        // thread id; dropping an already-absent entry is a harmless no-op, so
+        // duplicates and late deliveries stay idempotent. The same seq anchor
+        // as upserts applies: a removal older than the installed snapshot
+        // must not delete an entry the snapshot still exports.
+        const action = envelope.payload?.action;
+        if (action === "deleted" || action === "presence_offline" || action === "offline") {
+          if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+          if (
+            typeof envelope?.id === "number" &&
+            session.appliedSeq > 0 &&
+            envelope.id <= session.appliedSeq
+          ) {
+            return;
+          }
+          const removed = session.threads.get(rawThreadId);
+          if (!removed) return;
+          session.threads.delete(rawThreadId);
+          publishLiveEvent({
+            type: "thread.updated",
+            thread_id: removed.id,
+            payload: { action: "remote_removed", thread_id: removed.id, node_id: session.nodeId },
+          });
+          return;
+        }
         const thread = envelope.payload?.thread as AgentThread | undefined;
         if (!thread?.id) return;
         // Ignore threads that already carry a remote namespace: a node must
         // never re-broadcast another node's threads (loop prevention).
         if (thread.id.startsWith("remote::")) return;
         const prev = session.threads.get(thread.id);
+        if (
+          !prev &&
+          typeof envelope?.id === "number" &&
+          session.appliedSeq > 0 &&
+          envelope.id <= session.appliedSeq
+        ) {
+          // A thread missing from the last authoritative snapshot may only
+          // re-enter via an event newer than that snapshot's seq; anything
+          // older is a delayed delivery that would resurrect an entry the
+          // peer already removed.
+          return;
+        }
         const next = this.toRemoteThread(session, thread);
         // Event ordering vs lock_changed is not guaranteed; never let a
         // lock-less update snapshot erase a fresher lock verdict.

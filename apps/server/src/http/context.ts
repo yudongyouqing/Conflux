@@ -8,6 +8,7 @@ import {
 } from "../core/db.js";
 import { logger } from "../log.js";
 import { WEB_CONSOLE_ID } from "@conflux/shared";
+import type { ThreadManager } from "../core/threads/executor.js";
 
 export { WEB_CONSOLE_ID };
 
@@ -15,6 +16,12 @@ export interface ServerContext {
   db: DB;
   dataDir: string;
   port: number;
+  /**
+   * The owning server's thread manager. Route files must prefer this over the
+   * module-global slot: two servers can live in one process (tests, tooling)
+   * and the global only remembers the most recent one.
+   */
+  threadManager: ThreadManager | null;
   requireSession(req: { headers: Record<string, string | string[] | undefined> }): string;
   sendError(reply: FastifyReply, err: unknown, statusOverride?: number): FastifyReply;
   sendHttpError(reply: FastifyReply, status: number, message: string): FastifyReply;
@@ -35,7 +42,7 @@ export function resourceId(raw: string): number {
 
 export function createServerContext(
   db: DB,
-  opts: { dataDir: string; port: number },
+  opts: { dataDir: string; port: number; threadManager?: ThreadManager | null },
 ): ServerContext {
   const { dataDir, port } = opts;
 
@@ -60,7 +67,16 @@ export function createServerContext(
     return retryOnBusy(db, op, { budgetMs: BUSY_TIMEOUT_MS });
   }
 
-  return { db, dataDir, port, requireSession, sendError, sendHttpError, write };
+  return {
+    db,
+    dataDir,
+    port,
+    threadManager: opts.threadManager ?? null,
+    requireSession,
+    sendError,
+    sendHttpError,
+    write,
+  };
 }
 
 function publicStatus(err: unknown, code: PublicErrorCode): number {

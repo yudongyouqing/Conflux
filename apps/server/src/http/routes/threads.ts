@@ -40,7 +40,6 @@ import {
   listThreads,
   updateThread,
 } from "../../core/threads/store.js";
-import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
@@ -48,7 +47,7 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   const { db, requireSession, sendHttpError } = ctx;
 
   const requireManager = () => {
-    const manager = getThreadManager();
+    const manager = ctx.threadManager;
     if (!manager) {
       throw Object.assign(new Error("thread executor unavailable"), { statusCode: 503 });
     }
@@ -58,7 +57,7 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
   app.get<{ Querystring: { project_id?: string; kind?: "managed" | "external" } }>(
     "/threads",
     async (req, reply) => {
-      const manager = getThreadManager();
+      const manager = ctx.threadManager;
       const opts = {
         ...(req.query.project_id ? { project_id: resourceId(req.query.project_id) } : {}),
         ...(req.query.kind ? { kind: req.query.kind } : {}),
@@ -526,7 +525,7 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
         external_session_id: req.body.external_session_id.trim(),
       });
       if (!thread) return sendHttpError(reply, 404, "archived session not found");
-      const manager = getThreadManager();
+      const manager = ctx.threadManager;
       const decorated = manager ? manager.decorateThread(thread) : thread;
       publishLiveEvent({
         type: "thread.updated",

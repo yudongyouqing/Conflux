@@ -141,29 +141,54 @@ function bindPane(
   return paneId;
 }
 
-/** Walk the full ancestor chain of a pid via `ps` (POSIX). */
-async function posixAncestorPids(pid: number): Promise<number[]> {
+const PROCESS_SNAPSHOT_TTL_MS = 3_000;
+const PANE_LIST_CACHE_TTL_MS = 2_000;
+
+let cachedProcMap: { at: number; map: Map<number, number> } | null = null;
+let inFlightProcMap: Promise<Map<number, number> | null> | null = null;
+
+function walkParentMap(snapshot: Map<number, number> | null, pid: number): number[] {
+  if (!snapshot) return [];
   const chain: number[] = [];
-  let current = pid;
-  for (let depth = 0; depth < 16 && current > 1; depth++) {
-    const ppid = await new Promise<number | null>((resolve) => {
-      execFile(
-        "ps",
-        ["-o", "ppid=", "-p", String(current)],
-        { timeout: 5_000, windowsHide: true, shell: false },
-        (err, stdout) => resolve(err ? null : Number(stdout.trim())),
-      );
-    });
-    if (ppid == null || !Number.isSafeInteger(ppid) || ppid <= 1) break;
-    chain.push(ppid);
-    current = ppid;
+  const visited = new Set<number>([pid]);
+  let current = snapshot.get(pid);
+  for (let depth = 0; depth < 16 && current != null && current > 1; depth++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    chain.push(current);
+    current = snapshot.get(current);
   }
   return chain;
 }
 
-/** One read-only CIM snapshot of pid -> ppid, then walk locally (Windows). */
-async function windowsAncestorPids(pid: number): Promise<number[]> {
-  const snapshot = await new Promise<Map<number, number> | null>((resolve) => {
+/** Single-call POSIX process table snapshot (replaces up to 16 sequential `ps` calls). */
+function fetchPosixProcessMap(): Promise<Map<number, number> | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "ps",
+      ["-eo", "pid=,ppid="],
+      { timeout: 5_000, windowsHide: true, shell: false, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        const map = new Map<number, number>();
+        for (const line of stdout.split(/\r?\n/)) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length < 2) continue;
+          const c = Number(parts[0]);
+          const p = Number(parts[1]);
+          if (Number.isSafeInteger(c) && Number.isSafeInteger(p) && c > 0 && p > 0) {
+            map.set(c, p);
+          }
+        }
+        resolve(map);
+      },
+    );
+  });
+}
+
+/** One read-only CIM snapshot of pid -> ppid on Windows. */
+function fetchWindowsProcessMap(): Promise<Map<number, number> | null> {
+  return new Promise((resolve) => {
     execFile(
       "powershell.exe",
       [
@@ -188,28 +213,65 @@ async function windowsAncestorPids(pid: number): Promise<number[]> {
       },
     );
   });
-  if (!snapshot) return [];
-  const chain: number[] = [];
-  let current = snapshot.get(pid);
-  for (let depth = 0; depth < 16 && current != null && current > 1; depth++) {
-    chain.push(current);
-    current = snapshot.get(current);
+}
+
+/**
+ * Singleflight + short-TTL process table snapshot so bursts of unbound observed
+ * threads on startup share one OS query instead of spawning N shells at once.
+ */
+async function getCachedProcessMap(): Promise<Map<number, number> | null> {
+  const now = Date.now();
+  if (cachedProcMap && now - cachedProcMap.at < PROCESS_SNAPSHOT_TTL_MS) {
+    return cachedProcMap.map;
   }
-  return chain;
+  if (!inFlightProcMap) {
+    const fetcher = process.platform === "win32" ? fetchWindowsProcessMap : fetchPosixProcessMap;
+    inFlightProcMap = fetcher()
+      .then((map) => {
+        if (map) cachedProcMap = { at: Date.now(), map };
+        return map;
+      })
+      .finally(() => {
+        inFlightProcMap = null;
+      });
+  }
+  return inFlightProcMap;
+}
+
+async function cachedAncestorPids(pid: number): Promise<number[]> {
+  return walkParentMap(await getCachedProcessMap(), pid);
 }
 
 export function createProcessAncestorResolver(): (pid: number) => Promise<number[]> {
-  return process.platform === "win32" ? windowsAncestorPids : posixAncestorPids;
+  return cachedAncestorPids;
 }
 
 /** Production deps: real Mica pane list plus the platform process resolver. */
 export function createDefaultPaneMatcherDeps(db: DB, runner?: MicaRunner): PaneMatcherDeps {
   const resolve = () => runner ?? createDefaultMicaRunner(resolveMicaExecutable(db));
+  let cachedPanes: { at: number; panes: PaneCandidate[] } | null = null;
+  let inFlightPanes: Promise<PaneCandidate[]> | null = null;
   return {
     async listPanes(): Promise<PaneCandidate[]> {
-      const { running, panes } = await createMicaClient(resolve()).list();
-      if (!running) return [];
-      return panes.map((p: MicaPaneInfo) => ({ pane_id: p.pane_id, pid: p.pid, cwd: p.cwd }));
+      const now = Date.now();
+      if (cachedPanes && now - cachedPanes.at < PANE_LIST_CACHE_TTL_MS) {
+        return cachedPanes.panes;
+      }
+      if (!inFlightPanes) {
+        inFlightPanes = createMicaClient(resolve())
+          .list()
+          .then(({ running, panes }) => {
+            const mapped = running
+              ? panes.map((p: MicaPaneInfo) => ({ pane_id: p.pane_id, pid: p.pid, cwd: p.cwd }))
+              : [];
+            cachedPanes = { at: Date.now(), panes: mapped };
+            return mapped;
+          })
+          .finally(() => {
+            inFlightPanes = null;
+          });
+      }
+      return inFlightPanes;
     },
     ancestorPids: createProcessAncestorResolver(),
   };

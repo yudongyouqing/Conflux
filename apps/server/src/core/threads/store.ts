@@ -67,6 +67,8 @@ interface ThreadRow {
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
+  heartbeat_at: string | null;
+  presence_owner: string | null;
   created_at: string;
   updated_at: string;
   project_name?: string | null;
@@ -140,16 +142,11 @@ export function isValidRuntime(v: unknown): v is RuntimeId {
   return typeof v === "string" && VALID_RUNTIMES.has(v as RuntimeId);
 }
 
-function toThread(db: DB, row: ThreadRow): AgentThread {
-  const pendingCount = (
-    db
-      .prepare(`SELECT COUNT(*) AS n FROM thread_approvals WHERE thread_id = ? AND state = 'pending'`)
-      .get(row.id) as { n: number }
-  ).n;
-  const roomRows = db
-    .prepare(`SELECT room_id FROM room_members WHERE thread_id = ? ORDER BY room_id ASC`)
-    .all(row.id) as Array<{ room_id: number }>;
-
+function rowToThread(
+  row: ThreadRow,
+  pendingCount: number,
+  roomIds: number[],
+): AgentThread {
   return {
     id: row.id,
     project_id: row.project_id,
@@ -182,12 +179,59 @@ function toThread(db: DB, row: ThreadRow): AgentThread {
     parent_thread_id: row.parent_thread_id,
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
+    heartbeat_at: row.heartbeat_at ?? null,
+    presence_owner: row.presence_owner ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     pending_approvals: pendingCount,
     project_name: row.project_name ?? null,
-    room_ids: roomRows.map((r) => r.room_id),
+    room_ids: roomIds,
   };
+}
+
+function toThread(db: DB, row: ThreadRow): AgentThread {
+  const pendingCount = (
+    db
+      .prepare(`SELECT COUNT(*) AS n FROM thread_approvals WHERE thread_id = ? AND state = 'pending'`)
+      .get(row.id) as { n: number }
+  ).n;
+  const roomRows = db
+    .prepare(`SELECT room_id FROM room_members WHERE thread_id = ? ORDER BY room_id ASC`)
+    .all(row.id) as Array<{ room_id: number }>;
+  return rowToThread(
+    row,
+    pendingCount,
+    roomRows.map((r) => r.room_id),
+  );
+}
+
+/**
+ * Batch-hydrate thread rows in O(1) SQL queries (3 total instead of 1 + 2N),
+ * avoiding N+1 approval-count and room-membership lookups on list endpoints.
+ */
+function hydrateThreads(db: DB, rows: ThreadRow[]): AgentThread[] {
+  if (rows.length === 0) return [];
+  if (rows.length === 1) return [toThread(db, rows[0])];
+
+  const pendingByThread = new Map<string, number>();
+  for (const r of db
+    .prepare(`SELECT thread_id, COUNT(*) AS n FROM thread_approvals WHERE state = 'pending' GROUP BY thread_id`)
+    .all() as Array<{ thread_id: string; n: number }>) {
+    pendingByThread.set(r.thread_id, r.n);
+  }
+
+  const roomsByThread = new Map<string, number[]>();
+  for (const r of db
+    .prepare(`SELECT thread_id, room_id FROM room_members ORDER BY room_id ASC`)
+    .all() as Array<{ thread_id: string; room_id: number }>) {
+    const list = roomsByThread.get(r.thread_id);
+    if (list) list.push(r.room_id);
+    else roomsByThread.set(r.thread_id, [r.room_id]);
+  }
+
+  return rows.map((row) =>
+    rowToThread(row, pendingByThread.get(row.id) ?? 0, roomsByThread.get(row.id) ?? []),
+  );
 }
 
 function toRun(row: RunRow): ThreadRun {
@@ -293,7 +337,77 @@ export function listThreads(
        ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
     )
     .all(...params) as ThreadRow[];
-  return rows.map((r) => toThread(db, r));
+  return hydrateThreads(db, rows);
+}
+
+/**
+ * Lightweight snapshot of external/observed/hook threads for discovery sync
+ * and lock evaluation in a single SQL query (skips approvals/rooms hydration).
+ */
+export interface ExternalThreadSnapshot {
+  id: string;
+  project_id: number | null;
+  name: string;
+  kind: ThreadKind;
+  runtime: RuntimeId;
+  state: ThreadState;
+  host: string;
+  workdir: string;
+  external_session_id: string | null;
+  origin: ThreadOrigin;
+  transcript_path: string | null;
+  source_variant: string | null;
+  pid: number | null;
+  mica_pane_id: number | null;
+  last_seen_at: string;
+  heartbeat_at: string | null;
+}
+
+export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
+  const rows = db
+    .prepare(
+      `SELECT id, project_id, name, kind, runtime, state, host, workdir,
+              external_session_id, origin, transcript_path, source_variant,
+              pid, mica_pane_id, last_seen_at, heartbeat_at
+       FROM agent_threads
+       WHERE kind = 'external' OR origin IN ('observed', 'hook_mcp')`,
+    )
+    .all() as Array<{
+    id: string;
+    project_id: number | null;
+    name: string;
+    kind: string;
+    runtime: string;
+    state: string;
+    host: string | null;
+    workdir: string;
+    external_session_id: string | null;
+    origin: string | null;
+    transcript_path: string | null;
+    source_variant: string | null;
+    pid: number | null;
+    mica_pane_id: number | null;
+    last_seen_at: string;
+    heartbeat_at: string | null;
+  }>;
+  return rows.map((row) => ({
+    id: row.id,
+    project_id: row.project_id,
+    name: row.name,
+    kind: (row.kind === "external" ? "external" : "managed") as ThreadKind,
+    runtime: (isValidRuntime(row.runtime) ? row.runtime : "claude") as RuntimeId,
+    state: row.state as ThreadState,
+    host: row.host?.trim() || LOCAL_HOST,
+    workdir: row.workdir,
+    external_session_id: row.external_session_id ?? null,
+    origin: toThreadOrigin(row.origin),
+    transcript_path: row.transcript_path ?? null,
+    source_variant: row.source_variant ?? null,
+    pid: row.pid,
+    mica_pane_id: row.mica_pane_id ?? null,
+    last_seen_at: row.last_seen_at,
+    heartbeat_at: row.heartbeat_at ?? null,
+  }));
 }
 
 export function insertThread(
@@ -328,6 +442,8 @@ export function insertThread(
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
     last_seen_at?: string;
+    heartbeat_at?: string | null;
+    presence_owner?: string | null;
   },
 ): AgentThread {
   const id = input.id ?? randomUUID();
@@ -346,8 +462,8 @@ export function insertThread(
        origin, transcript_path, source_variant,
        model, instructions, extra_env,
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id, parent_thread_id,
-       last_synced_context_id, last_seen_at, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -378,6 +494,8 @@ export function insertThread(
     input.parent_thread_id ?? null,
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
+    input.heartbeat_at ?? null,
+    input.presence_owner ?? null,
     now,
     now,
   );
@@ -413,6 +531,7 @@ export function updateThread(
     mica_pane_id: number | null;
     last_synced_context_id: number;
     last_seen_at: string;
+    presence_owner: string | null;
   }>,
 ): AgentThread | null {
   const sets: string[] = [];
@@ -431,11 +550,44 @@ export function updateThread(
 
 export function heartbeatThread(db: DB, id: string): void {
   const now = nowIso();
-  db.prepare(`UPDATE agent_threads SET last_seen_at = ?, updated_at = ? WHERE id = ?`).run(
-    now,
-    now,
+  // Atomic monotonic update: ISO-8601 strings compare chronologically, so a
+  // concurrently committed observation (or a delayed heartbeat) can never
+  // rewind what a fresher write already recorded.
+  db.prepare(
+    `UPDATE agent_threads
+     SET heartbeat_at = MAX(COALESCE(heartbeat_at, ''), ?),
+         last_seen_at = MAX(last_seen_at, ?),
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(now, now, now, id);
+}
+
+/**
+ * Bind the latest registration generation to its connection. Every
+ * registration mints a fresh token, so a superseded connection's close is
+ * distinguishable from the current owner's.
+ */
+export function setPresenceOwner(db: DB, id: string, owner: string): void {
+  db.prepare(`UPDATE agent_threads SET presence_owner = ?, updated_at = ? WHERE id = ?`).run(
+    owner,
+    nowIso(),
     id,
   );
+}
+
+/**
+ * Conditionally mark a session stopped: succeeds only when the caller still
+ * owns the latest registration generation. A late close from a superseded
+ * connection (reconnect race) is an atomic no-op.
+ */
+export function stopThreadIfPresenceOwner(db: DB, id: string, owner: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE agent_threads SET state = 'stopped', updated_at = ?
+       WHERE id = ? AND presence_owner = ?`,
+    )
+    .run(nowIso(), id, owner);
+  return res.changes > 0;
 }
 
 /**
@@ -483,6 +635,7 @@ export function upsertObservedThread(
     last_seen_at?: string;
   },
 ): AgentThread {
+  const resolvedWorkdir = input.workdir?.trim() ? resolve(input.workdir.trim()) : "";
   const existing = findByRuntimeExternalSession(db, input.runtime, input.external_session_id);
   if (existing) {
     const patch: Parameters<typeof updateThread>[2] = {
@@ -493,22 +646,55 @@ export function upsertObservedThread(
         ? { source_variant: input.source_variant }
         : {}),
       ...(input.pid !== undefined && existing.pid !== input.pid ? { pid: input.pid } : {}),
-      ...(input.state && existing.state !== input.state ? { state: input.state } : {}),
+      // An explicitly stopped session stays stopped: only a fresh registration
+      // by the session's client (or a user action) may revive it, never a
+      // delayed scan result.
+      ...(input.state &&
+      existing.state !== "stopped" &&
+      existing.state !== input.state
+        ? { state: input.state }
+        : {}),
       ...(input.title?.trim() &&
       existing.kind === "external" &&
       existing.name !== input.title.trim()
         ? { name: input.title.trim() }
         : {}),
-      ...(input.workdir && existing.workdir !== input.workdir ? { workdir: input.workdir } : {}),
-      last_seen_at: input.last_seen_at ?? nowIso(),
+      ...(resolvedWorkdir && existing.workdir !== resolvedWorkdir
+        ? { workdir: resolvedWorkdir }
+        : {}),
     };
-    if (!existing.project_id && input.workdir) {
+    if (!existing.project_id && resolvedWorkdir) {
       // Passive discovery only links to already-registered projects.
-      const project = findExistingProjectForDir(db, input.workdir);
+      const project = findExistingProjectForDir(db, resolvedWorkdir);
       if (project?.id) patch.project_id = project.id;
     }
-    const updated = updateThread(db, existing.id, patch);
-    return updated ?? existing;
+    const nextLastSeen = input.last_seen_at ?? nowIso();
+    const lastSeenAdvances = nextLastSeen > existing.last_seen_at;
+    const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
+    // Zero-write fast path: when neither metadata nor last_seen_at advanced,
+    // leave the row untouched so periodic scans never churn SQLite WAL or
+    // scramble `updated_at` recency ordering.
+    if (patchEntries.length === 0 && !lastSeenAdvances) {
+      return existing;
+    }
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const [key, val] of patchEntries) {
+      sets.push(`${key} = ?`);
+      params.push(val);
+    }
+    // Transcript activity only ever advances history ordering, atomically:
+    // it must not rewind a heartbeat that arrived first, and it never
+    // vouches liveness (that is heartbeat_at's job, written by trusted
+    // components only).
+    if (lastSeenAdvances) {
+      sets.push("last_seen_at = MAX(last_seen_at, ?)");
+      params.push(nextLastSeen);
+    }
+    sets.push("updated_at = ?");
+    params.push(nowIso(), existing.id);
+    db.prepare(`UPDATE agent_threads SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    return getThread(db, existing.id) ?? existing;
   }
 
   const resolvedDir = resolve(input.workdir.trim());
@@ -542,7 +728,7 @@ export function listThreadsByMicaPane(db: DB, paneId: number): AgentThread[] {
        WHERE t.mica_pane_id = ?`,
     )
     .all(paneId) as ThreadRow[];
-  return rows.map((r) => toThread(db, r));
+  return hydrateThreads(db, rows);
 }
 
 export function listMicaBoundThreads(db: DB): AgentThread[] {
@@ -554,7 +740,7 @@ export function listMicaBoundThreads(db: DB): AgentThread[] {
        WHERE t.mica_pane_id IS NOT NULL`,
     )
     .all() as ThreadRow[];
-  return rows.map((r) => toThread(db, r));
+  return hydrateThreads(db, rows);
 }
 
 export function deleteThreadRow(db: DB, id: string): boolean {

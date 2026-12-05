@@ -16,6 +16,7 @@ import {
   isValidIncomingCallMode,
   isValidRuntime,
   listThreads,
+  stopThreadIfPresenceOwner,
   updateThread,
 } from "../core/threads/store.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
@@ -77,6 +78,8 @@ export function ensureMcpThread(
     external_session_id?: string;
     incoming_call_mode?: IncomingCallMode;
     mica_pane_id?: number | null;
+    /** Registration generation token; its connection alone may stop the session. */
+    presence_owner?: string;
   } = {},
 ): string {
   const externalSessionId =
@@ -108,34 +111,52 @@ export function ensureMcpThread(
       );
 
   if (existing) {
-    heartbeatThread(db, existing.id);
-    const patch: Parameters<typeof updateThread>[2] = {
-      ...(existing.state === "stopped" ? { state: "idle" } : {}),
-      ...(paneId !== null && paneId !== existing.mica_pane_id ? { mica_pane_id: paneId } : {}),
-      ...(host && host !== existing.host ? { host } : {}),
-      ...(opts.project_dir?.trim() && workdir !== existing.workdir ? { workdir } : {}),
-      ...(project?.id && existing.project_id !== project.id ? { project_id: project.id } : {}),
-      ...(externalSessionId && !existing.external_session_id
-        ? { external_session_id: externalSessionId }
-        : {}),
-      ...(opts.name?.trim() && opts.name.trim() !== existing.name && existing.kind === "external"
-        ? { name: opts.name.trim() }
-        : {}),
-      ...(opts.incoming_call_mode && isValidIncomingCallMode(opts.incoming_call_mode)
-        ? { incoming_call_mode: opts.incoming_call_mode }
-        : {}),
-    };
-    const updated = Object.keys(patch).length > 0 ? updateThread(db, existing.id, patch) : existing;
-    if (updated) {
-      if (patch.mica_pane_id !== undefined) getMicaBridge()?.notifyBindingChanged();
+    // Heartbeat, generation takeover and stopped-state restoration share one
+    // IMMEDIATE write transaction: a close committed by the previous owner
+    // between the outer read and this point is observed on the in-transaction
+    // re-read and undone atomically with the ownership switch. Split
+    // statements could strand the new owner on a stopped row (owner=new,
+    // state=stopped, offline despite a live connection).
+    const registerExisting = db.transaction((): ReturnType<typeof getThread> => {
+      const fresh = getThread(db, existing.id);
+      if (!fresh) return null;
+      heartbeatThread(db, fresh.id);
+      const patch: Parameters<typeof updateThread>[2] = {
+        ...(fresh.state === "stopped" ? { state: "idle" } : {}),
+        ...(paneId !== null && paneId !== fresh.mica_pane_id ? { mica_pane_id: paneId } : {}),
+        ...(host && host !== fresh.host ? { host } : {}),
+        ...(opts.project_dir?.trim() && workdir !== fresh.workdir ? { workdir } : {}),
+        ...(project?.id && fresh.project_id !== project.id ? { project_id: project.id } : {}),
+        ...(externalSessionId && !fresh.external_session_id
+          ? { external_session_id: externalSessionId }
+          : {}),
+        ...(opts.name?.trim() && opts.name.trim() !== fresh.name && fresh.kind === "external"
+          ? { name: opts.name.trim() }
+          : {}),
+        ...(opts.incoming_call_mode && isValidIncomingCallMode(opts.incoming_call_mode)
+          ? { incoming_call_mode: opts.incoming_call_mode }
+          : {}),
+        ...(opts.presence_owner && opts.presence_owner !== fresh.presence_owner
+          ? { presence_owner: opts.presence_owner }
+          : {}),
+      };
+      return Object.keys(patch).length > 0 ? updateThread(db, fresh.id, patch) : fresh;
+    });
+    const registered = registerExisting.immediate();
+    if (registered) {
+      if (registered.mica_pane_id !== existing.mica_pane_id) {
+        getMicaBridge()?.notifyBindingChanged();
+      }
       publishLiveEvent({
         type: "thread.updated",
-        project_id: updated.project_id,
-        thread_id: updated.id,
-        payload: { action: "heartbeat", thread: updated },
+        project_id: registered.project_id,
+        thread_id: registered.id,
+        payload: { action: "heartbeat", thread: registered },
       });
+      return existing.id;
     }
-    return existing.id;
+    // The row vanished mid-registration (deleted concurrently): fall through
+    // and recreate it under the same id.
   }
 
   const runtime = opts.runtime && isValidRuntime(opts.runtime) ? opts.runtime : detectExternalRuntime();
@@ -154,13 +175,18 @@ export function ensureMcpThread(
     external_session_id: externalSessionId ?? id,
     pid: isRemoteHost ? null : process.ppid || null,
     mica_pane_id: paneId,
+    presence_owner: opts.presence_owner ?? null,
   });
   if (created.mica_pane_id != null) getMicaBridge()?.notifyBindingChanged();
+  // A client just registered: that connection itself vouches liveness, so the
+  // session enters the online set immediately instead of waiting for its
+  // first tool call.
+  heartbeatThread(db, created.id);
   publishLiveEvent({
     type: "thread.updated",
     project_id: created.project_id,
     thread_id: created.id,
-    payload: { action: "registered", thread: created },
+    payload: { action: "registered", thread: getThread(db, id) ?? created },
   });
   return id;
 }
@@ -209,6 +235,12 @@ export function createMcpServer(
     version: APP_VERSION,
   });
 
+  // Every liveness voucher this server writes goes through one helper so the
+  // self-beat policy stays uniform across tools.
+  const touchHeartbeat = () => {
+    heartbeatThread(db, currentThreadId);
+  };
+
   // ---- 4 Golden Inter-Agent Mesh Tools ----
 
   server.tool(
@@ -220,7 +252,7 @@ export function createMcpServer(
     },
     async (args) => {
       try {
-        heartbeatThread(db, currentThreadId);
+        touchHeartbeat();
         const nowMs = Date.now();
         let peers = listThreads(db).map((t) => ({
           id: t.id,
@@ -387,7 +419,7 @@ export function createMcpServer(
     },
     async (args) => {
       try {
-        heartbeatThread(db, currentThreadId);
+        touchHeartbeat();
         let paneId: number;
         let resolvedThreadId: string | null = null;
         if (args.pane_id != null) {
@@ -437,7 +469,11 @@ export function createMcpServer(
 export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: string } = {}): Promise<void> {
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db = openDb(config);
-  const threadId = ensureMcpThread(db);
+  // Each registration mints its own generation token: only this connection's
+  // close may stop the session, so a reconnect that supersedes us turns our
+  // late close into an atomic conditional no-op.
+  const presenceOwner = randomUUID();
+  const threadId = ensureMcpThread(db, { presence_owner: presenceOwner });
   const server = createMcpServer(db, threadId);
   const transport = new StdioServerTransport();
 
@@ -450,12 +486,13 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   }, 30_000);
   beat.unref();
 
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
     clearInterval(beat);
     try {
-      if (db.open) {
-        updateThread(db, threadId, { state: "stopped" });
-      }
+      if (db.open) stopThreadIfPresenceOwner(db, threadId, presenceOwner);
     } catch {
       // ignore on exit
     }
@@ -464,6 +501,9 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   };
   process.once("SIGINT", cleanup);
   process.once("SIGTERM", cleanup);
+  // Graceful stdio close (parent CLI exited without a signal) must also take
+  // the session offline in time instead of waiting for TTL convergence.
+  transport.onclose = cleanup;
 
   logger.info({ threadId, dbPath: config.dbPath }, "conflux mcp mesh server starting on stdio");
   await server.connect(transport);

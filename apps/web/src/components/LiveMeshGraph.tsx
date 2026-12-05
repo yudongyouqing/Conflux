@@ -70,27 +70,39 @@ export function LiveMeshGraph({
     [graph.nodes],
   );
 
-  // Organize live nodes strictly as Host -> Directory -> Session with deterministic coordinates
+  // Organize live nodes strictly as Host -> Directory -> Session with deterministic coordinates.
+  // Device identity mirrors the sidebar: federation node id for remote threads
+  // (same-name hosts stay distinct), legacy `localhost` labels fold into this
+  // machine, and direct external MCP clients keep their own host column.
   const layout = useMemo(() => {
-    const byHost = new Map<string, Map<string, GraphNode[]>>();
+    const localLabel = localHostname || "localhost";
+    const isLocalHostLabel = (h: string | null | undefined) =>
+      !h?.trim() || h.trim().toLowerCase() === "localhost" || h.trim().toLowerCase() === localLabel.toLowerCase();
+    const byHost = new Map<string, { display: string; isRemote: boolean; dirs: Map<string, GraphNode[]> }>();
     for (const node of liveNodes) {
-      const h = node.host || localHostname || "localhost";
-      let dirs = byHost.get(h);
-      if (!dirs) {
-        dirs = new Map();
-        byHost.set(h, dirs);
+      const key = node.remote_node_id
+        ? `node:${node.remote_node_id}`
+        : isLocalHostLabel(node.host)
+          ? "local"
+          : `host:${(node.host || "unknown").trim().toLowerCase()}`;
+      let entry = byHost.get(key);
+      if (!entry) {
+        entry = {
+          display: key === "local" ? localLabel : (node.host || "unknown host"),
+          isRemote: key !== "local",
+          dirs: new Map(),
+        };
+        byHost.set(key, entry);
       }
       const dir = node.workdir || "workspace";
-      const list = dirs.get(dir) ?? [];
+      const list = entry.dirs.get(dir) ?? [];
       list.push(node);
-      dirs.set(dir, list);
+      entry.dirs.set(dir, list);
     }
 
-    const hostKeys = Array.from(byHost.keys()).sort((a, b) => {
-      const aRemote = a.toLowerCase() !== (localHostname || "localhost").toLowerCase();
-      const bRemote = b.toLowerCase() !== (localHostname || "localhost").toLowerCase();
-      return Number(aRemote) - Number(bRemote);
-    });
+    const hostKeys = Array.from(byHost.keys()).sort(
+      (a, b) => Number(byHost.get(a)!.isRemote) - Number(byHost.get(b)!.isRemote),
+    );
 
     const hosts: PositionedHost[] = [];
     const nodePos = new Map<string, { x: number; y: number }>();
@@ -101,8 +113,7 @@ export function LiveMeshGraph({
     let maxCanvasH = 560;
 
     for (const h of hostKeys) {
-      const isRemote = h.toLowerCase() !== (localHostname || "localhost").toLowerCase();
-      const dirsMap = byHost.get(h)!;
+      const { display, isRemote, dirs: dirsMap } = byHost.get(h)!;
       const dirsOut: PositionedHost["dirs"] = [];
       let cursorY = 24 + HOST_HEADER_H;
 
@@ -126,7 +137,7 @@ export function LiveMeshGraph({
       }
 
       const hostH = Math.max(cursorY - 24 + 8, 220);
-      hosts.push({ host: h, isRemote, x: cursorX, y: 24, w: hostColW, h: hostH, dirs: dirsOut });
+      hosts.push({ host: display, isRemote, x: cursorX, y: 24, w: hostColW, h: hostH, dirs: dirsOut });
       maxCanvasH = Math.max(maxCanvasH, hostH + 48);
       cursorX += hostColW + hostGapX;
     }

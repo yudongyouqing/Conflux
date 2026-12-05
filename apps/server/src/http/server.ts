@@ -182,7 +182,13 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     });
   }
 
-  const ctx = createServerContext(db, { dataDir: config.dataDir, port });
+  const ctx = createServerContext(db, {
+    dataDir: config.dataDir,
+    port,
+    // The owning manager travels with the context so every route file talks
+    // to THIS server's executor even when several servers share a process.
+    threadManager,
+  });
   app.setNotFoundHandler((req, reply) =>
     ctx.sendError(reply, httpError(404, `route not found: ${req.method} ${req.url}`)),
   );
