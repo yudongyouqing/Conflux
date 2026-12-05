@@ -30,12 +30,30 @@ export interface DiscoveredSession {
   last_activity_at: string;
 }
 
+export interface ScanOptions {
+  /**
+   * Optional recency window (ms) supplied by the coordinator. When set,
+   * scanners may skip reading/probing cold files older than this window unless
+   * they carry live process/presence evidence (archived files remain available
+   * via `searchArchive`).
+   */
+  windowMs?: number;
+  /**
+   * Hint that this scan is a periodic tick rather than a cold startup or
+   * watcher-invalidated refresh; scanners may reuse cached directory indexes
+   * for cold buckets and refresh them periodically.
+   */
+  incremental?: boolean;
+}
+
 export interface RuntimeSessionScanner {
   readonly runtime: DiscoveredRuntime;
-  /** Directories whose changes invalidate this scanner's cached view. */
+  /** Directories or files whose changes invalidate this scanner's cached view. */
   readonly watchRoots: string[];
-  /** Fast periodic scan: recent sessions only (lock state fully evaluated). */
-  scan(): DiscoveredSession[];
+  /** Fast periodic scan: recent/live sessions (lock state fully evaluated). */
+  scan(opts?: ScanOptions): DiscoveredSession[];
+  /** Mark cached directory indexes dirty (e.g. after an fs.watch event). */
+  invalidate?(): void;
   /** On-demand full-history search for sessions older than the live window. */
   searchArchive(q: string, limit: number): DiscoveredSession[];
 }

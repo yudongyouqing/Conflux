@@ -14,7 +14,9 @@ import {
   parseAgyLine,
   parseClaudeLine,
   parseCodexLine,
+  readHeadLines,
   readLinesFrom,
+  readTailLines,
   readTranscript,
 } from "../core/discovery/transcript-reader.js";
 
@@ -121,6 +123,92 @@ test("claude/codex/agy line mappers normalize the three transcript formats", () 
   assert.deepEqual(parseClaudeLine("{broken", 1), []);
   assert.deepEqual(parseCodexLine("not json", 1), []);
   assert.deepEqual(parseAgyLine("", 1), []);
+
+  // Native Antigravity step schema: USER_INPUT, PLANNER_RESPONSE, GENERIC.
+  const nativeUser = parseAgyLine(
+    JSON.stringify({
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-01T09:00:00Z",
+      content: "<USER_REQUEST>\n检查构建状态\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>",
+    }),
+    80,
+  );
+  assert.equal(nativeUser.length, 1);
+  assert.equal(nativeUser[0].role, "user");
+  assert.equal(nativeUser[0].text, "检查构建状态");
+
+  const nativePlanner = parseAgyLine(
+    JSON.stringify({
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-01T09:00:01Z",
+      thinking: "先读配置",
+      tool_calls: [{ name: "read_file", args: { Path: "package.json" } }],
+      response: "正在检查。",
+    }),
+    90,
+  );
+  assert.equal(nativePlanner.length, 3);
+  assert.equal(nativePlanner[0].kind, "thinking");
+  assert.equal(nativePlanner[1].kind, "tool_use");
+  assert.equal(nativePlanner[1].tool_name, "read_file");
+  assert.equal(nativePlanner[2].kind, "text");
+  assert.equal(nativePlanner[2].text, "正在检查。");
+
+  const nativeGenericErr = parseAgyLine(
+    JSON.stringify({
+      step_index: 2,
+      source: "MODEL",
+      type: "GENERIC",
+      status: "ERROR",
+      created_at: "2026-12-01T09:00:02Z",
+      content: "file not found",
+    }),
+    100,
+  );
+  assert.equal(nativeGenericErr.length, 1);
+  assert.equal(nativeGenericErr[0].role, "tool");
+  assert.equal(nativeGenericErr[0].kind, "tool_result");
+  assert.equal(nativeGenericErr[0].is_error, true);
+});
+
+test("readHeadLines and readTailLines handle CRLF, maxLines truncation, and oversized trailing records", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfx-headtail-"));
+  try {
+    const file = join(dir, "sample.jsonl");
+    const rows = Array.from({ length: 10 }, (_, i) => JSON.stringify({ i }));
+    writeFileSync(file, `${rows.join("\r\n")}\r\n`, "utf8");
+
+    const head = readHeadLines(file, 4096, 3);
+    assert.deepEqual(head.map((l) => JSON.parse(l).i), [0, 1, 2]);
+
+    const tailTrunc = readTailLines(file, 4096, 3);
+    assert.deepEqual(tailTrunc.lines.map((l) => JSON.parse(l).i), [7, 8, 9]);
+    assert.equal(tailTrunc.fullFile, false, "truncated tail must not claim fullFile=true");
+
+    const tailAll = readTailLines(file, 4096, 20);
+    assert.equal(tailAll.lines.length, 10);
+    assert.equal(tailAll.fullFile, true);
+
+    // Oversized >16KB trailing line falls back to the 64KB window cleanly.
+    const bigFile = join(dir, "big.jsonl");
+    const bigPayload = "z".repeat(24 * 1024);
+    writeFileSync(
+      bigFile,
+      `${JSON.stringify({ head: true })}\n${JSON.stringify({ big: bigPayload })}\n`,
+      "utf8",
+    );
+    const bigTail = readTailLines(bigFile, 16 * 1024, 5);
+    assert.equal(bigTail.lines.length, 2);
+    assert.equal(JSON.parse(bigTail.lines[1]).big.length, 24 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("readLinesFrom reads incrementally by byte offset and tolerates a trailing partial line", () => {

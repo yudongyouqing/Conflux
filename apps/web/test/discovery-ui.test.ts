@@ -7,9 +7,13 @@ import type {
   AgentThread,
   ArchivedSessionSummary,
   CliProbeEntry,
+  Graph,
   Project,
+  ThreadDetailResponse,
   ThreadTranscriptResponse,
+  WorkspaceTreeResponse,
 } from "@conflux/shared";
+import { applyLiveEventToCache } from "../src/use-live-events";
 
 // Bootstrap JSDOM before importing @testing-library/react
 const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
@@ -421,5 +425,158 @@ describe("Takeover policy settings & archive search UI", () => {
       assert.equal(selectedId, "imported-1");
     });
     assert.equal((importedBody as { external_session_id?: string } | null)?.external_session_id, "sess-old-99");
+  });
+});
+
+describe("Full-first then incremental SSE cache merge", () => {
+  it("patches workspace-tree, thread-detail, and graph incrementally without redundant refetches", () => {
+    const qc = new QueryClient();
+    const invalidations: unknown[] = [];
+    const scheduleInvalidate = (key: readonly unknown[]) => {
+      invalidations.push(key);
+    };
+
+    const initialThread = makeThread({
+      id: "obs-claude-1",
+      name: "初始标题",
+      state: "idle",
+      live: true,
+    });
+    const initialTree: WorkspaceTreeResponse = {
+      projects: [],
+      threads: [initialThread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: PROBES,
+    };
+    const initialDetail: ThreadDetailResponse = {
+      thread: initialThread,
+      runs: [],
+      pending_approvals: [],
+      checkpoints: [],
+      queued_run_ids: [],
+    };
+    const initialGraph: Graph = {
+      nodes: [
+        {
+          id: "obs-claude-1",
+          name: "初始标题",
+          kind: "external",
+          runtime: "claude",
+          state: "idle",
+          host: "yuqi-desktop",
+          incoming_call_mode: "auto",
+          external_session_id: "sess-abc",
+          project_id: 1,
+          project_name: "my-app",
+          workdir: "C:\\Projects\\my-app",
+          worktree_branch: null,
+          pending_approvals: 0,
+          context_count: 0,
+          room_ids: [],
+          live: true,
+        },
+      ],
+      edges: [],
+    };
+
+    qc.setQueryData(["workspace-tree"], initialTree);
+    qc.setQueryData(["thread-detail", "obs-claude-1"], initialDetail);
+    qc.setQueryData(["graph"], initialGraph);
+
+    // 1. session.lock_changed updates lock in place with zero refetches.
+    applyLiveEventToCache(
+      qc,
+      {
+        id: 1,
+        type: "session.lock_changed",
+        thread_id: "obs-claude-1",
+        ts: "2026-12-05T00:00:00Z",
+        payload: {
+          lock: {
+            locked: true,
+            reason: "external_busy",
+            source: "local_scanner",
+            host: "yuqi-desktop",
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        },
+      },
+      scheduleInvalidate,
+    );
+    assert.equal(invalidations.length, 0);
+    assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads[0].lock?.locked, true);
+    assert.equal(
+      qc.getQueryData<ThreadDetailResponse>(["thread-detail", "obs-claude-1"])?.thread.lock?.locked,
+      true,
+    );
+
+    // 2. thread.updated patches existing live thread across tree, detail, and graph with zero refetches.
+    applyLiveEventToCache(
+      qc,
+      {
+        id: 2,
+        type: "thread.updated",
+        thread_id: "obs-claude-1",
+        ts: "2026-12-05T00:00:01Z",
+        payload: {
+          action: "lock_engaged",
+          thread: { ...initialThread, name: "运行中标题", state: "running", live: true },
+        },
+      },
+      scheduleInvalidate,
+    );
+    assert.equal(invalidations.length, 0);
+    assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads[0].name, "运行中标题");
+    assert.equal(qc.getQueryData<Graph>(["graph"])?.nodes[0].state, "running");
+
+    // 3. presence_offline marks thread offline in tree/detail and removes it from live graph with zero refetches.
+    applyLiveEventToCache(
+      qc,
+      {
+        id: 3,
+        type: "thread.updated",
+        thread_id: "obs-claude-1",
+        ts: "2026-12-05T00:00:02Z",
+        payload: { action: "presence_offline", thread_id: "obs-claude-1" },
+      },
+      scheduleInvalidate,
+    );
+    assert.equal(invalidations.length, 0);
+    assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads[0].live, false);
+    assert.equal(qc.getQueryData<Graph>(["graph"])?.nodes.length, 0);
+
+    // 4. deleted removes thread cleanly with zero refetches.
+    applyLiveEventToCache(
+      qc,
+      {
+        id: 4,
+        type: "thread.updated",
+        thread_id: "obs-claude-1",
+        ts: "2026-12-05T00:00:03Z",
+        payload: { action: "deleted" },
+      },
+      scheduleInvalidate,
+    );
+    assert.equal(invalidations.length, 0);
+    assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads.length, 0);
+    assert.equal(qc.getQueryData(["thread-detail", "obs-claude-1"]), undefined);
+
+    // 5. Brand-new online thread prepends into tree and coalesces a graph sync.
+    const freshThread = makeThread({ id: "new-codex-2", runtime: "codex", live: true });
+    applyLiveEventToCache(
+      qc,
+      {
+        id: 5,
+        type: "thread.updated",
+        thread_id: "new-codex-2",
+        ts: "2026-12-05T00:00:04Z",
+        payload: { action: "discovered", thread: freshThread },
+      },
+      scheduleInvalidate,
+    );
+    assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads[0].id, "new-codex-2");
+    assert.deepEqual(invalidations, [["graph"]]);
   });
 });

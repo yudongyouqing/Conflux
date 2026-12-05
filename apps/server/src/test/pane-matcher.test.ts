@@ -8,6 +8,7 @@ import { DiscoveryCoordinator } from "../core/discovery/coordinator.js";
 import { insertThread, getThread, listThreads, updateThread } from "../core/threads/store.js";
 import type { AgentThread } from "@conflux/shared";
 import {
+  createDefaultPaneMatcherDeps,
   isRemoteThread,
   isRemoteThreadId,
   matchPaneForObservedThread,
@@ -258,5 +259,41 @@ test("normalizeCwd unifies separators, case and trailing slashes per platform", 
     assert.equal(normalizeCwd("/tmp/x/"), "/tmp/x");
     assert.equal(normalizeCwd("/tmp//x//"), "/tmp/x");
     assert.equal(normalizeCwd("/TMP/x/"), "/TMP/x", "case stays significant on POSIX");
+  }
+});
+
+test("createDefaultPaneMatcherDeps deduplicates concurrent listPanes calls via singleflight cache", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "conflux-pane-sf-"));
+  const db = makeDb(dir);
+  try {
+    let runnerCalls = 0;
+    const depsInstance = createDefaultPaneMatcherDeps(db, {
+      async exec() {
+        runnerCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { pane_id: 7, tab_index: 0, title: "sh", cwd: DEMO, pid: 100 },
+          ]),
+          stderr: "",
+        };
+      },
+      spawn() {
+        throw new Error("spawn unused");
+      },
+    });
+    const results = await Promise.all([
+      depsInstance.listPanes(),
+      depsInstance.listPanes(),
+      depsInstance.listPanes(),
+      depsInstance.listPanes(),
+    ]);
+    assert.equal(runnerCalls, 1, "concurrent listPanes bursts must share one mica CLI call");
+    assert.equal(results.every((r) => r.length === 1 && r[0].pane_id === 7), true);
+  } finally {
+    stopWalCheckpoint(db);
+    db.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
