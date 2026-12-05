@@ -37,7 +37,9 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
     const refresh = req.query.refresh === "1" || req.query.refresh === "true";
     // LAN-scan fallback stays intact; the real Tailscale snapshot rides along.
     const snapshot = await getSharedTailscaleDetector().status(refresh);
-    const serveState = snapshot.installed ? await getTailscaleServeStatus(port) : null;
+    const serveState = snapshot.installed
+      ? await getTailscaleServeStatus(port, { force: refresh })
+      : null;
     return reply.send({
       ...base,
       tailscale: {

@@ -125,7 +125,10 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     )) as { diff: string };
     assert.ok(gitDiff.diff.includes("+export const greeting = 'v2';"));
 
-    const tree = (await fetch(`${baseUrl}/workspace/tree`).then((r) => r.json())) as {
+    const treeRes = await fetch(`${baseUrl}/workspace/tree`);
+    const treeEtag = treeRes.headers.get("etag");
+    assert.ok(treeEtag, "GET /workspace/tree should emit an ETag");
+    const tree = (await treeRes.json()) as {
       projects: unknown[];
       threads: unknown[];
       cli_probes: unknown[];
@@ -134,9 +137,21 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     assert.equal(tree.threads.length, 1);
     assert.equal(tree.cli_probes.length, 4);
 
+    // Identical state revalidates with 304 Not Modified.
+    const tree304 = await fetch(`${baseUrl}/workspace/tree`, {
+      headers: { "If-None-Match": treeEtag },
+    });
+    assert.equal(tree304.status, 304);
+
     // 4. Stop & cleanup worktree cleanly via HTTP.
     const stopRes = await fetch(`${baseUrl}/threads/${thread.id}/stop`, { method: "POST" });
     assert.equal(stopRes.status, 200);
+    // Mutation must invalidate the cached ETag immediately.
+    const treeAfterStop = await fetch(`${baseUrl}/workspace/tree`, {
+      headers: { "If-None-Match": treeEtag },
+    });
+    assert.equal(treeAfterStop.status, 200);
+    assert.notEqual(treeAfterStop.headers.get("etag"), treeEtag);
     const cleanRes = await fetch(`${baseUrl}/threads/${thread.id}/worktree/cleanup`, {
       method: "POST",
     });

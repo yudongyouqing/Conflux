@@ -385,7 +385,9 @@ export async function askThread(
           hopCount,
           now,
         );
-      return getMessage(db, Number(res.lastInsertRowid))!;
+      const msgId = Number(res.lastInsertRowid);
+      db.prepare(`UPDATE edges SET last_message_id = ? WHERE rowid = ?`).run(msgId, edgeRow.id);
+      return getMessage(db, msgId)!;
     })
     .immediate();
 
