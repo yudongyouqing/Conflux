@@ -1,76 +1,99 @@
 <div align="center">
-  <img src="assets/conflux-readme-banner.png" alt="Conflux — AI coding sessions converging into one workspace" width="100%">
-</div>
-
-<div align="center">
+  <img src="../apps/web/public/favicon.svg" alt="Conflux logo" width="68" height="68">
   <h1>Conflux</h1>
-  <p><b>Every AI coding session, flowing into one workspace.</b></p>
-  <p>A local-first desktop workspace for observing, orchestrating, and federating AI coding agents</p>
+  <p><b>Every AI coding session, flowing into one local-first workspace.</b></p>
   <p><a href="../README.md">简体中文</a> ｜ English</p>
-  <p><b>Local-first · Multi-runtime discovery · MCP Peer Mesh · Mica terminal bridge · LAN/Tailscale federation · Tauri v2</b></p>
-  <p><a href="#screenshots">Screenshots</a> · <a href="#key-capabilities">Capabilities</a> · <a href="#-quick-start">Quick start</a> · <a href="#-architecture">Architecture</a> · <a href="#-mcp--multi-runtime-setup">MCP setup</a> · <a href="#-development--verification">Commands</a></p>
   <p>
-    <img src="https://img.shields.io/badge/Tauri-v2-FFC131?logo=tauri&logoColor=white" alt="Tauri v2">
-    <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React">
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js">
+    <a href="https://github.com/yudongyouqing/Conflux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yudongyouqing/Conflux/ci.yml?branch=dev&label=CI" alt="CI Status"></a>
+    <img src="https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2">
+    <img src="https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white" alt="React 18">
+    <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=nodedotjs&logoColor=white" alt="Node.js 22+">
     <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   </p>
 </div>
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/workbench-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/workbench-light.png">
+    <img src="assets/screenshots/workbench-dark.png" alt="Conflux multi-agent workbench — session tree, peer calls, inline diff, and Git inspector" width="100%">
+  </picture>
+</p>
 
-AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) typically run in isolated terminals or windows: it is hard to see who is busy, what changed, where an agent is blocked, or how to let two sessions exchange context and review findings directly.
+## Why Conflux
 
-**Conflux converges those sessions into one local-first workspace**: it discovers local multi-runtime sessions automatically, connects peers through a unified MCP Peer Mesh, integrates with external Mica terminal splits and tab badges, and federates across LAN / Tailscale peers — with no external database, message broker, or hosted control plane. Data stays in a local SQLite WAL database by default.
+AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in isolated terminals. It is hard to see which sessions are active, what files they are modifying, or how to let two agents exchange context and review findings directly.
 
-> The public project name, CLI entry, and npm package names are `Conflux` (`conflux` / `@conflux/shared`). Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` environment variables have been removed; the default data directory remains `~/.muiltchat` (`conflux-v2.db`). See [migration guidance](MIGRATION.md).
+**Conflux is a local-first desktop workspace** that brings local and remote AI coding sessions into one live topology and workbench. It discovers local multi-runtime sessions automatically, connects peers through a unified MCP Peer Mesh, integrates with external Mica terminal splits and tab badges, and federates across LAN / Tailscale peers — with no external database, message broker, or hosted control plane. Data stays in a local SQLite WAL database by default.
 
-## Screenshots
+> [!NOTE]
+> The public project name, CLI entry, and package names are `Conflux` (`conflux` / `@conflux/shared`). Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` environment variables have been removed; the default data directory remains `~/.muiltchat` (`conflux-v2.db`). See [MIGRATION.md](MIGRATION.md).
+
+## Visual Tour
 
 <table>
-<tr>
-<td width="50%"><img src="assets/screenshots/graph-light.png" alt="Live mesh graph — light" /><p align="center"><sub>Live mesh graph grouped by Host → Directory → Session with status and peer calls</sub></p></td>
-<td width="50%"><img src="assets/screenshots/messages-light.png" alt="Workspace and collaboration stream — light" /><p align="center"><sub>Multi-agent threads, peer call cards, and centralized approval inbox</sub></p></td>
-</tr>
-<tr>
-<td width="50%"><img src="assets/screenshots/detail-light.png" alt="Right inspector and workspace tools" /><p align="center"><sub>Inline Git diff review annotations, shared context memory, and thread handoffs</sub></p></td>
-<td width="50%"><img src="assets/screenshots/graph-dark.png" alt="Dark theme" /><p align="center"><sub>Semantic design-token light/dark themes with custom palette support</sub></p></td>
-</tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/screenshots/graph-dark.png" alt="Live mesh graph (dark theme)" />
+      <p align="center"><sub><b>Live Mesh Graph (Dark)</b>: grouped by local and remote Tailscale/LAN hosts with active peer-call edges</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/screenshots/workbench-light.png" alt="Multi-agent workbench (light theme)" />
+      <p align="center"><sub><b>Multi-Agent Workbench (Light)</b>: peer call cards, inline edit diffs, and split Git &amp; PR review</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="assets/screenshots/graph-light.png" alt="Live mesh graph (light theme)" />
+      <p align="center"><sub><b>Light Topology</b>: semantic design-token dark and light themes with custom palette support</sub></p>
+    </td>
+    <td width="50%">
+      <img src="assets/screenshots/messages-dark.png" alt="Peer call history archive" />
+      <p align="center"><sub><b>Peer Call History</b>: auditable cross-session questions and replies with trace IDs</sub></p>
+    </td>
+  </tr>
 </table>
 
-## Key Capabilities
+## Key Features
 
-- **Local multi-runtime discovery**: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners with incremental byte-offset JSONL transcript streaming, 24h active session merging, and on-demand archive search/import.
-- **Unified workbench & Git review**: Run managed threads (direct workspace, Git worktree, or PR checkout) alongside observed external sessions; queue inline diff annotations to send to agents in one click; manage approvals, Rooms, and DAG Workflows.
-- **MCP Peer Mesh (stdio + Streamable HTTP)**: Six focused tools (`list_peers`, `ask_peer`, `check_inbox`, `reply_peer`, `register_peer`, `read_mica_snapshot`) with synchronous wait or async wake, configurable incoming call approval modes, and execution locks.
-- **Mica external-terminal bridge**: Shell-free CLI control channel (`open` / `attach` / `split` / `focus` / `close` / read-only snapshots), live thread-state mirroring onto terminal tab badges, and one-click send-snapshot-to-agent recovery on non-zero pane exits.
-- **LAN / Tailscale peer-to-peer federation**: Real Tailscale status probing, opt-in `tailscale serve`, SSRF-guarded peer probing, and per-node SSE aggregation (`remote::<node>::<id>`) with no central server required.
+- **Local multi-runtime discovery**: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners parse JSONL transcripts incrementally by byte offset, merge 24h-active sessions, and support on-demand archive search/import.
+- **Unified workbench & Git review**: Manage direct, Git worktree, or PR-checkout threads alongside observed external sessions; queue inline diff annotations to send back to agents; manage approvals, Rooms, and DAG Workflows.
+- **MCP Peer Mesh (stdio + Streamable HTTP)**: Six focused tools for peer registration, liveness discovery, synchronous or async cross-session Q&A, and read-only terminal snapshots with configurable incoming call policies.
+- **Mica external-terminal bridge**: Shell-free CLI control channel (`open` / `attach` / `split` / `focus` / `close` / read-only snapshots), live thread-state mirroring onto terminal tab badges, and one-click send-snapshot-to-agent recovery on non-zero exits.
+- **LAN / Tailscale peer-to-peer federation**: Real Tailscale status probing, opt-in `tailscale serve`, SSRF-guarded peer probing, and per-node SSE aggregation (`remote::<node>::<id>`) with no central server.
 
-## 🚀 Quick Start
+## Quick Start
 
-**Requirements**: Node.js 22 LTS · npm ≥ 9 · Rust toolchain for building the Tauri v2 desktop shell.
+### Prerequisites
+
+- Node.js 22 LTS · npm >= 9
+- [Rust toolchain](https://www.rust-lang.org/tools/install) for building or packaging the Tauri v2 desktop app
+
+### Install & Run
 
 ```bash
 git clone https://github.com/yudongyouqing/Conflux.git
 cd Conflux
 npm ci
 
-# Start the desktop client (builds, reuses/launches the local server, opens the Tauri v2 window)
+# Launch the Tauri v2 desktop app (builds and starts/reuses the local server)
 npm run dev:desktop
 ```
 
-Development endpoints:
+| Endpoint | URL |
+| --- | --- |
+| Web workspace (dev) | `http://127.0.0.1:5173` |
+| HTTP API server | `http://127.0.0.1:9527` |
+| OpenAPI / Swagger UI | `http://127.0.0.1:9527/docs` |
+| Streamable HTTP MCP | `http://127.0.0.1:9527/mcp` |
 
-| Endpoint            | URL                          |
-| ------------------- | ---------------------------- |
-| Web workspace       | <http://127.0.0.1:5173>      |
-| API server          | <http://127.0.0.1:9527>      |
-| OpenAPI docs        | <http://127.0.0.1:9527/docs> |
-| Streamable HTTP MCP | <http://127.0.0.1:9527/mcp>  |
+> [!WARNING]
+> Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time — both share ports and the local SQLite data directory. Use `npm run dev:web-stack` for browser-only development, or `npm start` for a local production build.
 
-> ⚠️ Do not run `npm run dev:web-stack` and `npm run dev:desktop` simultaneously (they share ports and the SQLite data directory). Use `npm run dev:web-stack` for browser-only development, or `npm start` for a local production build. Cross-machine HTTP or federation access requires `-H 0.0.0.0` (the default bind is loopback-only `127.0.0.1`).
+> [!TIP]
+> The server binds to `127.0.0.1` by default. For cross-machine Streamable HTTP MCP or LAN / Tailscale federation, pass `-H 0.0.0.0` explicitly (`npx tsx apps/server/src/index.ts serve -H 0.0.0.0`).
 
-## 🧭 Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -79,7 +102,7 @@ flowchart LR
         web["React workspace<br/>apps/web · React Flow"]
     end
     subgraph server["apps/server · Fastify"]
-        api["HTTP API + SSE + OpenAPI<br/>127.0.0.1:9527"]
+        api["HTTP API + SSE + OpenAPI"]
         mcp["MCP (stdio & /mcp)"]
         cli["conflux CLI"]
         core["core (threads / discovery / mica / federation)"]
@@ -95,15 +118,15 @@ flowchart LR
 
 ```text
 apps/
-  desktop-tauri/ Tauri v2 desktop shell (Rust), tray, external-link boundary, and server staging
-  server/        Fastify API, SQLite core, session discovery, Mica bridge, federation, MCP, and CLI
-  web/           Vite + React + Tailwind + React Flow workspace
+  desktop-tauri/  Tauri v2 desktop shell (Rust), tray, external-link boundary, and server staging
+  server/         Fastify API, SQLite core, session discovery, Mica bridge, federation, MCP, and CLI
+  web/            Vite + React + Tailwind + React Flow workspace
 packages/
-  shared/        Shared TypeScript contracts for server and web
-scripts/         Static guards (tokens / invariants / secrets), E2E smoke, and perf benchmarks
+  shared/         Shared TypeScript contracts for server and web
+scripts/          Static guards (tokens / invariants / secrets), screenshot capture rig, E2E, and perf
 ```
 
-## 🔌 MCP & Multi-Runtime Setup
+## MCP & CLI Usage
 
 ### Claude Code (`.mcp.json`)
 
@@ -118,7 +141,7 @@ scripts/         Static guards (tokens / invariants / secrets), E2E smoke, and p
 }
 ```
 
-You can also connect over Streamable HTTP at `http://127.0.0.1:9527/mcp` (remote clients pass `X-Conflux-Mica-Pane-Id` explicitly and never inherit local env vars). Fully restart the MCP host after editing config.
+You can also connect over Streamable HTTP at `http://127.0.0.1:9527/mcp` (remote clients pass `X-Conflux-Mica-Pane-Id` explicitly and never inherit local env vars).
 
 ### Codex CLI (`.codex/config.toml`)
 
@@ -129,32 +152,46 @@ args = ["tsx", "apps/server/src/index.ts", "mcp"]
 startup_timeout_sec = 60
 ```
 
-On Windows, use `command = "cmd"` with `args = ["/c", "npx", "tsx", "apps/server/src/index.ts", "mcp"]` when invoking `npx.cmd`.
+> [!NOTE]
+> On Windows, use `command = "cmd"` and `args = ["/c", "npx", "tsx", "apps/server/src/index.ts", "mcp"]` when invoking `npx.cmd`. Fully restart the MCP host after editing config.
 
-### CLI & Hooks
+### MCP Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `list_peers` | List online peers across local and federated machines (with `mica_pane_id` and liveness) |
+| `ask_peer` | Ask another online peer a question with optional diff context and sync wait |
+| `check_inbox` | Fetch pending peer questions addressed to the current session |
+| `reply_peer` | Reply to an incoming peer call and close the exchange |
+| `register_peer` | Explicitly register current session metadata (name, workdir, runtime) |
+| `read_mica_snapshot` | Pull a read-only plain-text snapshot from a peer's bound Mica terminal pane |
+
+### Common CLI Commands
 
 ```bash
-npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]   # Start local server (with local discovery enabled)
+npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]   # Start local server with local discovery enabled
 npx tsx apps/server/src/index.ts status               # Inspect server and thread summary
-npx tsx apps/server/src/index.ts hook install claude  # Install original-directory lifecycle hooks
+npx tsx apps/server/src/index.ts hook install claude  # Install Claude Code lifecycle hooks
 npx tsx apps/server/src/index.ts hook check           # Verify hook installation
 npx tsx apps/server/src/index.ts project ls           # List registered projects
 npx tsx apps/server/src/index.ts thread ls            # List threads
-npx tsx apps/server/src/index.ts workflow ls          # Manage multi-agent DAG workflows
+npx tsx apps/server/src/index.ts workflow ls          # Inspect and run multi-agent DAG workflows
 ```
 
-## 💾 Data Directory & Environment
+## Data & Configuration
 
-The default data directory is `~/.muiltchat` with SQLite WAL database `conflux-v2.db` (physically isolated from legacy `data.db`). Precedence: `--data-dir` → `CONFLUX_HOME` → project-scoped `.muiltchat` (`--scope project` + `CLAUDE_PROJECT_DIR`) → `~/.muiltchat`.
+Data directory precedence: `--data-dir` → `CONFLUX_HOME` → project-scoped `.muiltchat` (`--scope project` + `CLAUDE_PROJECT_DIR`) → `~/.muiltchat`. The database file is `conflux-v2.db` (SQLite WAL mode).
 
-Key environment variables: `CONFLUX_HOME`, `CONFLUX_HOST` (default `127.0.0.1`), `CONFLUX_PORT` (default `9527`). Keep real API keys in local config only — never commit credentials.
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `CONFLUX_HOME` | `~/.muiltchat` | Data and SQLite directory |
+| `CONFLUX_HOST` | `127.0.0.1` | HTTP bind host |
+| `CONFLUX_PORT` | `9527` | HTTP / SSE / `/mcp` port |
 
-## ⌨️ Development & Verification
+## Development & Verification
 
 ```bash
 npm run build                            # Build shared → server → web
-npm run dev:desktop                      # Tauri v2 desktop dev mode
-npm run dev:web-stack                    # Browser-only dev stack (server + Vite)
 npm run package:desktop                  # Package Tauri v2 installers for current OS
 npm test -w apps/server                  # Server test suite
 npm run test:process-e2e -w apps/server  # Process-level E2E (run serially)
@@ -164,42 +201,27 @@ npm run lint                             # ESLint (layer, stdout, shell-free, an
 npm run check:tokens                     # Design-token static guard (11px floor, no raw grays/shadows)
 npm run check:invariants                 # Repo invariants (no issue refs in comments, no stray artifacts)
 npm run check:secrets                    # Secret scan
-npm run ci:test                          # Full local CI-equivalent test & guard run
+npm run capture:screens                  # Regenerate isolated README screenshots
 ```
 
-## 📡 HTTP API
+## Documentation
 
-The local server binds to `127.0.0.1:9527` by default, with OpenAPI / Swagger UI at [`/docs`](http://127.0.0.1:9527/docs). Core endpoints:
+| Document | Contents |
+| --- | --- |
+| [Machine setup](SETUP.md) | From-scratch dev environment checklist (bilingual) |
+| [Migration guide](MIGRATION.md) | Legacy directory and environment variable migration |
+| [Troubleshooting](TROUBLESHOOTING.md) | Ports, database, MCP, and data recovery |
+| [Performance baseline](PERFORMANCE.md) | Server and browser benchmark methodology |
+| [Contributing](../CONTRIBUTING.md) | Development standards, branching, and PR workflow |
+| [Changelog](../CHANGELOG.md) | Release history |
+| [简体中文](../README.md) | Chinese documentation |
 
-`/healthz` · `/workspace/tree` · `/graph` · `/projects` · `/threads` · `/rooms` · `/workflows` · `/mesh/*` · `/mica/*` · `/federation/*` · `/mcp` · `/events` · `/settings` · `/runtimes/probe`
+## Acknowledgements
 
-## 🤝 Contributing & Acknowledgements
-
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](../CONTRIBUTING.md) and ensure builds, static guards, and affected tests pass before opening a PR.
-
-Conflux's parallel workspace, inline diff annotations, and native-terminal integration take inspiration from these open-source projects and standards (independently designed and implemented, with no affiliation):
-- [Orca](https://github.com/stablyai/orca) — parallel worktree workspaces and inline diff review annotations
-- [Ghostty](https://github.com/ghostty-org/ghostty) — native performance and restrained desktop craft
-- [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) — cross-process and cross-host agent tool interoperability
-
-## 📚 Documentation
-
-| Doc                                   | Contents                                            |
-| ------------------------------------- | --------------------------------------------------- |
-| [Machine setup](SETUP.md)             | From-scratch dev environment checklist (bilingual)  |
-| [Migration guide](MIGRATION.md)       | Legacy naming/directory compatibility and migration |
-| [Troubleshooting](TROUBLESHOOTING.md) | Ports, database, MCP, and data recovery             |
-| [Performance baseline](PERFORMANCE.md) | Server and browser benchmark methodology           |
-| [Contributing](../CONTRIBUTING.md)    | Development standards and PR workflow               |
-| [Changelog](../CHANGELOG.md)          | Release history                                     |
-| [简体中文](../README.md)              | Chinese documentation                               |
+Conflux's parallel worktree workspaces, inline diff annotations, and native-terminal integration draw inspiration from [Orca](https://github.com/stablyai/orca), [Ghostty](https://github.com/ghostty-org/ghostty), and the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) (independently designed and implemented, with no affiliation).
 
 ---
 
-<div align="center">
-
-**Bring every AI coding session into one workspace.**
-
-Conflux is released under the [MIT License](../LICENSE) · screenshots generated by the [capture rig](../scripts/capture/capture.mjs)
-
-</div>
+<p align="center">
+  <a href="../LICENSE">MIT License</a> · Screenshots generated automatically by the isolated <a href="../scripts/capture/capture.mjs">capture rig</a>
+</p>

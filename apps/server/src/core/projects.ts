@@ -98,12 +98,14 @@ export function createProject(
 export function findExistingProjectForDir(db: DB, dir: string | null | undefined): Project | null {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
-  const existing = findProjectByPath(db, abs);
-  if (existing) return existing;
   const norm = normalizePathKey(abs);
-  for (const proj of listProjects(db)) {
+  const projects = listProjects(db);
+  for (const proj of projects) {
+    if (normalizePathKey(proj.root_path) === norm) return proj;
+  }
+  for (const proj of projects) {
     const rootKey = normalizePathKey(proj.root_path);
-    if (norm === rootKey || norm.startsWith(`${rootKey}/`) || norm.startsWith(`${rootKey}\\`)) {
+    if (norm.startsWith(`${rootKey}/`) || norm.startsWith(`${rootKey}\\`)) {
       return proj;
     }
   }
