@@ -3,6 +3,9 @@ import type { Graph, GraphNode, IncomingCallMode, Message } from "@conflux/share
 import { Check, ChevronDown, Folder, PhoneOff, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import { incomingModeClass, incomingModeLabel } from "./call-mode";
+
+export { incomingModeClass, incomingModeLabel };
 
 interface LiveMeshGraphProps {
   graph: Graph;
@@ -23,17 +26,6 @@ function nextIncomingMode(current: IncomingCallMode): IncomingCallMode {
   if (current === "auto") return "ask";
   if (current === "ask") return "dnd";
   return "auto";
-}
-
-export function incomingModeLabel(mode: IncomingCallMode, withPrefix = false): string {
-  const base = mode === "auto" ? "自动接听" : mode === "ask" ? "需我放行" : "免打扰";
-  return withPrefix ? `来电：${base}` : base;
-}
-
-export function incomingModeClass(mode: IncomingCallMode): string {
-  if (mode === "auto") return "border-success/35 bg-success-soft text-success";
-  if (mode === "ask") return "border-warning/35 bg-warning-soft text-warning";
-  return "border-danger/35 bg-danger-soft text-danger";
 }
 
 interface PositionedHost {

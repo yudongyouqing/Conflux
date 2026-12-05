@@ -29,11 +29,12 @@ export function useNetworkInfo() {
   });
 }
 
-export function useMeshCalls(status: "active" | "history" | "all" = "all") {
+export function useMeshCalls(status: "active" | "history" | "all" = "all", enabled = true) {
   const refetchInterval = useAdaptiveRefetchInterval(30_000, 5_000);
   return useQuery({
     queryKey: ["mesh-calls", status],
     queryFn: () => api.listMeshCalls(status, 120),
+    enabled,
     refetchInterval,
   });
 }
@@ -159,11 +160,12 @@ export function useWorkflowRuns(workflowId?: number) {
   });
 }
 
-export function useGraph() {
+export function useGraph(enabled = true) {
   const refetchInterval = useAdaptiveRefetchInterval(45_000, 6_000);
   return useQuery({
     queryKey: ["graph"],
     queryFn: api.getGraph,
+    enabled,
     refetchInterval,
   });
 }

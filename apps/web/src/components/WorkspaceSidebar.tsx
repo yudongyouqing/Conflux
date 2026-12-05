@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
 import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
 import { api } from "../api";
@@ -192,7 +192,7 @@ function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: str
   );
 }
 
-export function WorkspaceSidebar({
+export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   collapsed,
   projects,
   threads,
@@ -270,30 +270,29 @@ export function WorkspaceSidebar({
   }, [threads, activeThreadId, filter, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
 
   // Server-driven verdict only: a session is online when the server says so
-  // (fresh heartbeat / live executor). Offline managed workspaces stay
-  // reachable in the tree but no longer inflate the online count.
-  const totalOnlineCount = useMemo(
-    () =>
-      threads.filter((t) => t.live === true || (t.live !== false && t.remote_node_id)).length,
-    [threads],
-  );
-  const totalCallingCount = useMemo(
-    () => threads.filter((t) => callPartnerByThread.has(t.id)).length,
-    [threads, callPartnerByThread],
-  );
-  const totalLockedCount = useMemo(
-    () =>
-      threads.filter(
-        (t) => t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval",
-      ).length,
-    [threads],
-  );
-  const totalApprovalCount = useMemo(
-    () =>
-      threads.filter((t) => (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id))
-        .length,
-    [threads, pendingCallThreadIds],
-  );
+  // (fresh heartbeat / live executor). Single pass over threads avoids 4
+  // throwaway array allocations per render.
+  const { totalOnlineCount, totalCallingCount, totalLockedCount, totalApprovalCount } =
+    useMemo(() => {
+      let online = 0;
+      let calling = 0;
+      let locked = 0;
+      let approval = 0;
+      for (const t of threads) {
+        if (t.live === true || (t.live !== false && t.remote_node_id)) online++;
+        if (callPartnerByThread.has(t.id)) calling++;
+        if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
+          locked++;
+        }
+        if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
+      }
+      return {
+        totalOnlineCount: online,
+        totalCallingCount: calling,
+        totalLockedCount: locked,
+        totalApprovalCount: approval,
+      };
+    }, [threads, callPartnerByThread, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
@@ -727,4 +726,4 @@ export function WorkspaceSidebar({
       </div>
     </aside>
   );
-}
+});
