@@ -32,9 +32,16 @@ import { resourceId, type ServerContext } from "../context.js";
 export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write, port } = ctx;
 
+  const NETWORK_INFO_TTL_MS = 10_000;
+  let cachedLocalNet: { value: ReturnType<typeof detectLocalNetworkInfo>; expiresAt: number } | null = null;
+
   app.get<{ Querystring: { refresh?: string } }>("/system/network", async (req, reply) => {
-    const base = detectLocalNetworkInfo(port);
     const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+    const now = Date.now();
+    if (refresh || !cachedLocalNet || now >= cachedLocalNet.expiresAt) {
+      cachedLocalNet = { value: detectLocalNetworkInfo(port), expiresAt: now + NETWORK_INFO_TTL_MS };
+    }
+    const base = cachedLocalNet.value;
     // LAN-scan fallback stays intact; the real Tailscale snapshot rides along.
     const snapshot = await getSharedTailscaleDetector().status(refresh);
     const serveState = snapshot.installed
