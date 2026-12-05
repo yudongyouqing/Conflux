@@ -22,7 +22,7 @@
     "perf:contention": "npm run build -w packages/shared && npm run build -w apps/server && node scripts/performance/contention.cjs",
     "perf:soak": "npm run build -w packages/shared && npm run build -w apps/server && node scripts/performance/soak.cjs",
     "test:perf:server": "npm run build -w packages/shared && npm run build -w apps/server && node --test scripts/performance/*.test.cjs",
-    "ci:test": "npm test -w apps/server && npm test -w apps/web && npm run test:desktop && node --test scripts/release-config.test.cjs scripts/check-secrets.test.cjs scripts/e2e/chat-first-smoke.test.mjs && npm run lint && npm run check:tokens && npm run test:process-e2e -w apps/server",
+    "ci:test": "npm test -w apps/server && npm test -w apps/web && npm run test:desktop && node --test scripts/release-config.test.cjs scripts/check-secrets.test.cjs scripts/check-repo-invariants.test.mjs scripts/e2e/chat-first-smoke.test.mjs && npm run lint && npm run check:tokens && npm run check:invariants && npm run test:process-e2e -w apps/server",
     "ci:build": "npm run build",
     "check:secrets": "node scripts/check-secrets.cjs",
     "dev:server": "npm run dev -w apps/server",
@@ -38,8 +38,8 @@
     "start": "npm run build && npm run serve",
     "lint": "eslint apps/server/src apps/web/src packages/shared/src",
     "format": "prettier --write \"apps/server/src/**/*.ts\" \"apps/web/src/**/*.{ts,tsx,css}\" \"packages/shared/src/**/*.ts\"",
-    "skills:sync": "node scripts/sync-skills.cjs",
     "check:tokens": "node scripts/check-style-tokens.mjs",
+    "check:invariants": "node scripts/check-repo-invariants.mjs",
     "capture:screens": "node scripts/capture/capture.mjs"
   },
   "dependencies": {
