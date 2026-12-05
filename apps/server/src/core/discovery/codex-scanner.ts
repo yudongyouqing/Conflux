@@ -10,6 +10,7 @@ import {
   type ScanOptions,
 } from "./types.js";
 import { readHeadLines, readTailLines } from "./transcript-reader.js";
+import { matchCodexProcessesToRollouts, type CodexProcessProbe } from "./codex-process-probe.js";
 
 const HOST = hostname() || "localhost";
 const MAX_TRACKED_ROLLOUTS = 400;
@@ -168,8 +169,11 @@ function fallbackTitleFromRecords(records: Record<string, unknown>[]): string | 
   return null;
 }
 
-export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSessionScanner {
+export function createCodexScanner(
+  opts: { codexHome?: string; processProbe?: CodexProcessProbe | null } = {},
+): RuntimeSessionScanner {
   const codexHome = opts.codexHome ?? join(homedir(), ".codex");
+  const processProbe = opts.processProbe ?? null;
   const sessionsRoot = join(codexHome, "sessions");
   const indexPath = join(codexHome, "session_index.jsonl");
 
@@ -234,7 +238,11 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
 
   function sessionIdFromFilename(path: string): string {
     const base = path.split(/[\\/]/).pop() ?? "";
-    // rollout-<timestamp>-<session-id>.jsonl — the trailing UUID is the id.
+    // rollout-<timestamp>-<uuid>.jsonl — match standard UUID before greedy fallback.
+    const uuid = base.match(
+      /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$/,
+    );
+    if (uuid) return uuid[1];
     const m = base.match(/^rollout-.*-([0-9a-fA-F-]{8,})\.jsonl$/);
     if (m) return m[1];
     return base.replace(/\.jsonl$/, "");
@@ -294,6 +302,7 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
     },
     scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       if (!existsSync(codexHome)) return [];
+      processProbe?.refreshIfStale();
       const threadNames = readThreadNames();
       const now = Date.now();
       const useHotOnly =
@@ -320,10 +329,19 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
         }
       }
 
+      const liveProcs = processProbe?.getSnapshot() ?? [];
+      const explicitIds = new Set(
+        liveProcs.map((p) => p.sessionId?.toLowerCase()).filter((v): v is string => Boolean(v)),
+      );
+
       const windowMs = scanOpts?.windowMs;
       const candidates =
         windowMs !== undefined
-          ? files.filter((f) => now - f.mtimeMs < windowMs)
+          ? files.filter(
+              (f) =>
+                now - f.mtimeMs < windowMs ||
+                (explicitIds.size > 0 && explicitIds.has(sessionIdFromFilename(f.path).toLowerCase())),
+            )
           : files;
 
       candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -332,9 +350,30 @@ export function createCodexScanner(opts: { codexHome?: string } = {}): RuntimeSe
         hotPaths.clear();
         for (const f of selected) hotPaths.add(f.path);
       }
-      return selected
-        .map((f) => buildSession(f, threadNames, now))
-        .filter((s): s is DiscoveredSession => s !== null);
+
+      const built: Array<{ session: DiscoveredSession; mtimeMs: number }> = [];
+      for (const f of selected) {
+        const s = buildSession(f, threadNames, now);
+        if (s) built.push({ session: s, mtimeMs: f.mtimeMs });
+      }
+
+      if (liveProcs.length > 0 && built.length > 0) {
+        const pidBySession = matchCodexProcessesToRollouts(
+          built.map(({ session, mtimeMs }) => ({
+            sessionId: session.external_session_id,
+            cwd: session.cwd,
+            mtimeMs,
+          })),
+          liveProcs,
+        );
+        for (const { session } of built) {
+          const matchedPid = pidBySession.get(session.external_session_id);
+          if (matchedPid !== undefined) {
+            session.pid = matchedPid;
+          }
+        }
+      }
+      return built.map((b) => b.session);
     },
     searchArchive(q: string, limit: number): DiscoveredSession[] {
       const needle = q.trim().toLowerCase();

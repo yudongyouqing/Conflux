@@ -1,6 +1,8 @@
+import Database from "better-sqlite3";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   ACTIVE_WRITE_WINDOW_MS,
   isPidAlive,
@@ -24,6 +26,19 @@ interface CachedPresenceFile {
   pid: number | null;
 }
 
+interface SummaryMeta {
+  cwd: string | null;
+  title: string | null;
+}
+
+interface CachedSummaryDb {
+  dbMtimeMs: number;
+  dbSize: number;
+  walMtimeMs: number;
+  walSize: number;
+  byId: Map<string, SummaryMeta>;
+}
+
 interface FileProbeFacts {
   mtimeMs: number;
   size: number;
@@ -40,6 +55,49 @@ interface AgyTranscriptFile {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Decode an Antigravity `file://` workspace URI (e.g. `file:///C:/Project%20folder/...`
+ * or `file:///Users/...`) into a local filesystem path safely across platforms.
+ */
+export function parseAgyWorkspaceUris(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let candidates: unknown[];
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      candidates = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return null;
+    }
+  } else {
+    candidates = [trimmed];
+  }
+
+  for (const item of candidates) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const uri = item.trim();
+    if (/^file:/i.test(uri)) {
+      try {
+        const fsPath = fileURLToPath(uri);
+        if (fsPath.trim()) return fsPath;
+      } catch {
+        // Cross-platform fallback (e.g. decoding a Windows file:///C:/... URI on POSIX).
+        try {
+          const decoded = decodeURIComponent(new URL(uri).pathname);
+          const cleaned = /^\/[A-Za-z]:\//.test(decoded) ? decoded.slice(1) : decoded;
+          if (cleaned.trim()) return cleaned;
+        } catch {
+          continue;
+        }
+      }
+    } else {
+      return uri;
+    }
+  }
+  return null;
 }
 
 function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
@@ -117,7 +175,8 @@ function titleFromRecords(records: Record<string, unknown>[]): string | null {
  * Antigravity stores conversations under a root with two variants:
  * `~/.gemini/antigravity-cli` (CLI) and `~/.gemini/antigravity` (IDE).
  * Presence locks under `presence/<conversation-id>.lock` mark live sessions;
- * transcript lives at `brain/<id>/.system_generated/logs/transcript.jsonl`.
+ * transcript lives at `brain/<id>/.system_generated/logs/transcript.jsonl`;
+ * workspace URIs and titles live in read-only `conversation_summaries.db`.
  */
 export function createAgyScanner(
   opts: { agyHomes?: Array<{ root: string; variant: string }> } = {},
@@ -131,9 +190,85 @@ export function createAgyScanner(
 
   const probeCache = new Map<string, FileProbeFacts>();
   const presenceFileCache = new Map<string, CachedPresenceFile>();
+  const summaryDbCache = new Map<string, CachedSummaryDb>();
   const hotByRoot = new Map<string, Map<string, string>>();
   let lastFullListAt = 0;
   let dirty = true;
+
+  /**
+   * Read-only probe of `<agy-root>/conversation_summaries.db` to recover each
+   * conversation's real workspace `cwd` (and fallback title). Cached by both
+   * main DB and `-wal` `(mtimeMs, size)` so steady-state scans never open SQLite.
+   */
+  function readConversationSummaries(root: string): Map<string, SummaryMeta> {
+    const dbPath = join(root, "conversation_summaries.db");
+    let dbSt;
+    try {
+      dbSt = statSync(dbPath);
+    } catch {
+      summaryDbCache.delete(root);
+      return new Map();
+    }
+    let walMtimeMs = 0;
+    let walSize = 0;
+    try {
+      const walSt = statSync(`${dbPath}-wal`);
+      walMtimeMs = walSt.mtimeMs;
+      walSize = walSt.size;
+    } catch {
+      // No active WAL file
+    }
+
+    const cached = summaryDbCache.get(root);
+    if (
+      cached &&
+      cached.dbMtimeMs === dbSt.mtimeMs &&
+      cached.dbSize === dbSt.size &&
+      cached.walMtimeMs === walMtimeMs &&
+      cached.walSize === walSize
+    ) {
+      return cached.byId;
+    }
+
+    const byId = new Map<string, SummaryMeta>();
+    let db: Database.Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 50 });
+      const rows = db
+        .prepare(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+        .all() as Array<{
+        conversation_id: string;
+        title?: string | null;
+        workspace_uris?: string | null;
+      }>;
+      for (const row of rows) {
+        if (typeof row.conversation_id !== "string" || !row.conversation_id) continue;
+        const cwd = parseAgyWorkspaceUris(row.workspace_uris);
+        const title =
+          typeof row.title === "string" && row.title.trim()
+            ? row.title.trim().replace(/\s+/g, " ").slice(0, 80)
+            : null;
+        byId.set(row.conversation_id, { cwd, title });
+      }
+      summaryDbCache.set(root, {
+        dbMtimeMs: dbSt.mtimeMs,
+        dbSize: dbSt.size,
+        walMtimeMs,
+        walSize,
+        byId,
+      });
+      return byId;
+    } catch {
+      // Incompatible schema or transient lock: keep last good cache if present.
+      return cached?.byId ?? byId;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
 
   function readPresenceLock(root: string): Map<string, number | null> {
     const map = new Map<string, number | null>();
@@ -264,6 +399,7 @@ export function createAgyScanner(
     useHotOnly = false,
   ): DiscoveredSession[] {
     const presence = readPresenceLock(root);
+    const summaries = readConversationSummaries(root);
     const files = useHotOnly ? statHotTranscripts(root, presence) : listAllTranscripts(root);
 
     const windowMs = scanOpts?.windowMs;
@@ -287,6 +423,7 @@ export function createAgyScanner(
       // null = opaque lock file without a pid; true/false = checked liveness.
       const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
       const facts = probeFacts(file);
+      const summary = summaries.get(file.conversationId);
       const activeWrite = now - file.mtimeMs < ACTIVE_WRITE_WINDOW_MS;
       let locked = false;
       if (lockSeen && pidAlive !== false) {
@@ -298,8 +435,8 @@ export function createAgyScanner(
       return {
         runtime: "antigravity" as DiscoveredRuntime,
         external_session_id: file.conversationId,
-        cwd: root,
-        title: facts.title,
+        cwd: summary?.cwd || root,
+        title: facts.title ?? summary?.title ?? null,
         transcript_path: file.path,
         source_variant: variant,
         pid: presencePid ?? null,
@@ -354,7 +491,7 @@ export function createAgyScanner(
         if (!existsSync(home.root)) continue;
         for (const session of buildSessions(home.root, home.variant, now)) {
           if (out.length >= limit) return out;
-          const hay = `${session.title ?? ""} ${session.external_session_id}`.toLowerCase();
+          const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
           if (needle && !hay.includes(needle)) continue;
           out.push(session);
         }

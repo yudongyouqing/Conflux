@@ -57,7 +57,7 @@ export function buildCli(_argv?: string[]): Command {
         scope: g.scope,
         overrideDataDir: g.dataDir,
         // Real CLI homes are only scanned by the user-facing serve entry.
-        discoveryOptions: { enabled: true, enableMicaAutoMatch: true },
+        discoveryOptions: { enabled: true, enableMicaAutoMatch: true, enableProcessProbe: true },
         federationOptions: { enabled: true, useTailscaleDetector: true },
       });
       const shutdown = async () => {

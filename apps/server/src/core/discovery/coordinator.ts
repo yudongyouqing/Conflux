@@ -32,6 +32,7 @@ import {
 } from "../mica/pane-matcher.js";
 import { createClaudeScanner } from "./claude-scanner.js";
 import { createCodexScanner } from "./codex-scanner.js";
+import { createCodexProcessProbe, type CodexProcessProbe } from "./codex-process-probe.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
 import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
@@ -75,6 +76,14 @@ export interface DiscoveryOptions {
   enableMicaAutoMatch?: boolean;
   /** Injectable deps for hook-free Mica pane auto-matching (used by tests). */
   paneMatcherDeps?: PaneMatcherDeps | null;
+  /**
+   * Opt-in OS process probing for runtimes without PID files (Codex CLI).
+   * Disabled by default so unit tests never inspect host processes unless
+   * `codexProcessProbe` is injected explicitly.
+   */
+  enableProcessProbe?: boolean;
+  /** Injectable Codex process probe (used by tests). */
+  codexProcessProbe?: CodexProcessProbe | null;
 }
 
 export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): DiscoveryOptions {
@@ -90,6 +99,7 @@ export function defaultDiscoveryOptions(patch: Partial<DiscoveryOptions> = {}): 
     ],
     archiveWindowMs: ARCHIVE_WINDOW_MS,
     enableMicaAutoMatch: false,
+    enableProcessProbe: false,
     ...patch,
   };
 }
@@ -124,12 +134,14 @@ export class DiscoveryCoordinator {
   readonly opts: DiscoveryOptions;
   private readonly scanners: RuntimeSessionScanner[];
   private readonly paneMatcherDeps: PaneMatcherDeps | null;
+  private readonly codexProcessProbe: CodexProcessProbe | null;
   private watchers: FSWatcher[] = [];
   private pollTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private started = false;
   private stopped = false;
   private scanning = false;
+  private activeScanPromise: Promise<void> | null = null;
   private readonly dirtyScanners = new Set<RuntimeSessionScanner>();
 
   private readonly sessionsByKey = new Map<string, DiscoveredSession>();
@@ -149,9 +161,12 @@ export class DiscoveryCoordinator {
     this.paneMatcherDeps =
       this.opts.paneMatcherDeps ??
       (this.opts.enableMicaAutoMatch ? createDefaultPaneMatcherDeps(this.db) : null);
+    this.codexProcessProbe =
+      this.opts.codexProcessProbe ??
+      (this.opts.enableProcessProbe ? createCodexProcessProbe() : null);
     this.scanners = [
       createClaudeScanner({ claudeHome: this.opts.claudeHome }),
-      createCodexScanner({ codexHome: this.opts.codexHome }),
+      createCodexScanner({ codexHome: this.opts.codexHome, processProbe: this.codexProcessProbe }),
       createAgyScanner({ agyHomes: this.opts.agyHomes }),
     ];
   }
@@ -226,6 +241,7 @@ export class DiscoveryCoordinator {
       this.debounceTimer = null;
     }
     this.dirtyScanners.clear();
+    this.codexProcessProbe?.stop?.();
     this.paneMatchInFlight.clear();
     this.paneMatchAttempted.clear();
     this.paneMatchPromises.clear();
@@ -242,13 +258,17 @@ export class DiscoveryCoordinator {
   }
 
   async scanOnce(): Promise<void> {
+    if (this.activeScanPromise) {
+      await this.activeScanPromise;
+    }
     await this.scanInternal({ fromPoll: false, fromWatch: false });
   }
 
   private async scanInternal(trigger: { fromPoll?: boolean; fromWatch?: boolean }): Promise<void> {
     if (this.scanning || this.stopped || !this.db.open) return;
     this.scanning = true;
-    try {
+    const run = (async () => {
+      try {
       // Watcher-triggered scans only re-run the scanner(s) whose roots changed,
       // preserving cached sessions for untouched runtimes.
       const dirtySubset =
@@ -257,7 +277,7 @@ export class DiscoveryCoordinator {
           : null;
       this.dirtyScanners.clear();
       const targetScanners = dirtySubset ? [...dirtySubset] : this.scanners;
-      const scannedRuntimes = new Set(targetScanners.map((s) => s.runtime));
+      const scannedRuntimes = new Set<string>(targetScanners.map((s) => s.runtime));
       const incremental = trigger.fromPoll === true && this.watchers.length > 0;
 
       const sessions: DiscoveredSession[] = [];
@@ -353,10 +373,21 @@ export class DiscoveryCoordinator {
         }
 
         // Drop records the scan no longer reports — including locked ones: a
-        // vanished transcript must never hold a stale lock forever.
+        // vanished transcript must never hold a stale lock forever. Also clear
+        // stale PIDs on observed rows that no longer report a live owner.
         for (const [key, session] of [...this.sessionsByKey.entries()]) {
           if (scannedRuntimes.has(session.runtime) && !seenKeys.has(key)) {
             this.sessionsByKey.delete(key);
+          }
+        }
+        for (const row of byId.values()) {
+          if (row.origin !== "observed" || row.pid === null || !scannedRuntimes.has(row.runtime)) {
+            continue;
+          }
+          const key = row.external_session_id ? sessionKey(row.runtime, row.external_session_id) : null;
+          if (!key || !seenKeys.has(key)) {
+            updateThread(this.db, row.id, { pid: null });
+            row.pid = null;
           }
         }
         this.syncLockStates(byId, pendingEvents);
@@ -367,9 +398,13 @@ export class DiscoveryCoordinator {
       for (const ev of pendingEvents) publishLiveEvent(ev);
       for (const pm of pendingPaneMatches) this.schedulePaneMatch(pm.threadId, pm.pid, pm.cwd);
       this.tailActiveTranscripts();
-    } finally {
-      this.scanning = false;
-    }
+      } finally {
+        this.scanning = false;
+        this.activeScanPromise = null;
+      }
+    })();
+    this.activeScanPromise = run;
+    await run;
   }
 
   private sessionNeedsUpsert(

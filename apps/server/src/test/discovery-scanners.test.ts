@@ -1,16 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { LiveEventEnvelope } from "@conflux/shared";
 import { makeDb } from "./helpers.js";
 import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
 import { DiscoveryCoordinator } from "../core/discovery/coordinator.js";
 import { createClaudeScanner } from "../core/discovery/claude-scanner.js";
 import { createCodexScanner } from "../core/discovery/codex-scanner.js";
-import { createAgyScanner } from "../core/discovery/agy-scanner.js";
+import {
+  filterInteractiveCodexProcesses,
+  matchCodexProcessesToRollouts,
+  type CodexProcessInfo,
+  type CodexProcessProbe,
+} from "../core/discovery/codex-process-probe.js";
+import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
 import { findByRuntimeExternalSession, listThreads, updateThread } from "../core/threads/store.js";
@@ -794,6 +802,179 @@ test("steady-state coordinator scan performs zero SQLite writes, preserves updat
     );
   } finally {
     unsubscribe();
+    cleanup();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("agy scanner probes conversation_summaries.db read-only for real workspace cwd and fallback title", () => {
+  const root = tempDir("cfx-agy-db-");
+  const repo = join(root, "项目", "my-app");
+  const convId = "conv-db-100";
+  try {
+    mkdirSync(repo, { recursive: true });
+    const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
+    // Transcript has only a planner step (no user title) so summary title fills in.
+    ensureFile(
+      transcript,
+      `${JSON.stringify({
+        step_index: 0,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        response: "Done.",
+      })}\n`,
+    );
+    touch(transcript);
+
+    const dbPath = join(root, "conversation_summaries.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL
+      );
+    `);
+    const fileUri = pathToFileURL(repo).href;
+    db.prepare(
+      `INSERT INTO conversation_summaries (conversation_id, title, workspace_uris) VALUES (?, ?, ?)`,
+    ).run(convId, "AGY Summary Title", JSON.stringify([fileUri]));
+    db.close();
+
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+    const found = scanner.scan().find((s) => s.external_session_id === convId);
+    assert.ok(found, "conversation must be discovered");
+    assert.equal(found.cwd, repo, "cwd must come from conversation_summaries.db workspace_uris");
+    assert.equal(found.title, "AGY Summary Title", "summary title serves as fallback when transcript lacks a user prompt");
+
+    // Cross-platform URI decoder check
+    assert.equal(parseAgyWorkspaceUris('["file:///Users/dev/demo%20repo"]')?.endsWith("demo repo"), true);
+    assert.equal(parseAgyWorkspaceUris("[]"), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("codex process probe filters daemons, deduplicates node wrappers, and vouches live idle sessions", async () => {
+  const filtered = filterInteractiveCodexProcesses([
+    {
+      pid: 100,
+      ppid: 1,
+      name: "codex.exe",
+      cmdline: "codex.exe app-server --listen unix:// --managed-daemon",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 101,
+      ppid: 100,
+      name: "codex.exe",
+      cmdline: "codex.exe app-server daemon pid-update-loop",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 102,
+      ppid: 1,
+      name: "codex-windows-sandbox-service.exe",
+      cmdline: "",
+      startedAtMs: 1000,
+    },
+    {
+      pid: 200,
+      ppid: 1,
+      name: "node.exe",
+      cmdline: "node.exe C:\\nvm\\node_modules\\@openai\\codex\\bin\\codex.js resume 11111111-2222-4333-8444-555566667777",
+      startedAtMs: 2000,
+    },
+    {
+      pid: 201,
+      ppid: 200,
+      name: "codex.exe",
+      cmdline: "codex.exe resume 11111111-2222-4333-8444-555566667777 -C \"C:\\Projects\\demo\"",
+      startedAtMs: 2000,
+    },
+  ]);
+  assert.equal(filtered.length, 1, "daemons excluded and node wrapper deduplicated to native codex child");
+  assert.equal(filtered[0].pid, 201);
+  assert.equal(filtered[0].sessionId, "11111111-2222-4333-8444-555566667777");
+  assert.equal(filtered[0].cwd, "C:\\Projects\\demo");
+
+  // Conservative matching: bare process must NOT claim historical rollouts predating launch.
+  const now = Date.now();
+  const matched = matchCodexProcessesToRollouts(
+    [
+      { sessionId: "old-hist", cwd: "C:\\Projects\\demo", mtimeMs: now - 3600_000 },
+      { sessionId: "active-one", cwd: "C:\\Projects\\demo", mtimeMs: now - 10_000 },
+    ],
+    [
+      { pid: 300, ppid: 1, startedAtMs: now - 60_000, cmdline: "codex", sessionId: null, cwd: null },
+    ],
+  );
+  assert.equal(matched.get("active-one"), 300);
+  assert.equal(matched.has("old-hist"), false, "bare process must never claim historical rollouts");
+
+  // End-to-end: an idle Codex session with a live probed PID stays ONLINE and UNLOCKED.
+  const { db, cleanup } = makeDb();
+  const home = tempDir("cfx-codex-proc-");
+  const repo = tempDir("cfx-codex-procrepo-");
+  const sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const oldDate = new Date(now - 3 * 24 * 3600 * 1000);
+  const oldDayDir = join(
+    home,
+    "sessions",
+    String(oldDate.getFullYear()),
+    String(oldDate.getMonth() + 1).padStart(2, "0"),
+    String(oldDate.getDate()).padStart(2, "0"),
+  );
+  try {
+    const rollout = join(oldDayDir, `rollout-old-${sid}.jsonl`);
+    ensureFile(
+      rollout,
+      [
+        JSON.stringify({ timestamp: oldDate.toISOString(), type: "session_meta", payload: { id: sid, cwd: repo } }),
+        JSON.stringify({ timestamp: oldDate.toISOString(), type: "event_msg", payload: { type: "task_complete" } }),
+      ].join("\n") + "\n",
+    );
+    touch(rollout, oldDate.getTime());
+
+    let procs: CodexProcessInfo[] = [
+      {
+        pid: process.pid,
+        ppid: 1,
+        startedAtMs: now - 30_000,
+        cmdline: `codex resume ${sid}`,
+        sessionId: sid,
+        cwd: repo,
+      },
+    ];
+    const probe: CodexProcessProbe = {
+      getSnapshot: () => procs,
+      refreshIfStale: () => {},
+    };
+
+    const coordinator = new DiscoveryCoordinator(db, {
+      enabled: true,
+      claudeHome: join(home, "claude-empty"),
+      codexHome: home,
+      agyHomes: [],
+      codexProcessProbe: probe,
+    });
+    await coordinator.scanOnce();
+
+    const thread = findByRuntimeExternalSession(db, "codex", sid);
+    assert.ok(thread, "live-probed Codex session must be promoted even if transcript is older than 24h");
+    assert.equal(thread.pid, process.pid);
+    assert.ok(thread.heartbeat_at, "live Codex process vouches online heartbeat");
+    assert.equal(isThreadCurrentlyLive(thread), true);
+    assert.equal(coordinator.computeEffectiveLock(thread).locked, false, "idle Codex session stays unlocked");
+
+    // Once the Codex process exits, pid clears on the next scan.
+    procs = [];
+    await coordinator.scanOnce();
+    const afterExit = findByRuntimeExternalSession(db, "codex", sid)!;
+    assert.equal(afterExit.pid, null);
+  } finally {
     cleanup();
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
