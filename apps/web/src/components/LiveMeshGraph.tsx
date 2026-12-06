@@ -4,6 +4,7 @@ import { Check, ChevronDown, Folder, PhoneOff, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { incomingModeClass, incomingModeLabel } from "./call-mode";
+import { RuntimeBadge, runtimeDisplayLabel } from "./brand-icons";
 
 export { incomingModeClass, incomingModeLabel };
 
@@ -373,13 +374,16 @@ export function LiveMeshGraph({
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <strong className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink">
-                            <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                node.state === "waiting_approval"
-                                  ? "bg-warning animate-pulse"
-                                  : "bg-success"
-                              }`}
-                            />
+                            <span className="relative inline-flex shrink-0">
+                              <RuntimeBadge runtime={node.runtime} size="sm" />
+                              <span
+                                className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-surface ${
+                                  node.state === "waiting_approval"
+                                    ? "bg-warning animate-pulse"
+                                    : "bg-success"
+                                }`}
+                              />
+                            </span>
                             <span className="truncate">{node.name}</span>
                           </strong>
                           <span
@@ -395,9 +399,9 @@ export function LiveMeshGraph({
                           </span>
                         </div>
 
-                        <div className="mt-1 truncate font-mono text-2xs text-ink-faint">
-                          {(node.external_session_id || node.id).slice(0, 14)} ·{" "}
-                          {node.worktree_branch || node.runtime}
+                        <div className="mt-1 truncate pl-6 font-mono text-2xs text-ink-faint">
+                          {runtimeDisplayLabel(node.runtime)} ·{" "}
+                          {node.worktree_branch || (node.external_session_id || node.id).slice(0, 12)}
                         </div>
 
                         <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-2">

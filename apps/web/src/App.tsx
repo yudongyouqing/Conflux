@@ -28,6 +28,7 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
+import { RuntimeBadge, runtimeDisplayLabel } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
 const LiveMeshGraph = lazy(() =>
@@ -419,13 +420,22 @@ export default function App() {
                   className="flex min-w-0 items-stretch overflow-x-auto"
                 >
                   <div className="flex shrink-0 items-center gap-2 border-r border-line px-3 text-xs text-ink-muted">
+                    {activeThread && (
+                      <RuntimeBadge
+                        runtime={activeThread.runtime}
+                        sourceVariant={activeThread.source_variant}
+                        size="xs"
+                      />
+                    )}
                     <strong className="font-semibold text-ink">
                       {activeThread ? activeThread.name : "未选择工作区"}
                     </strong>
                     {activeThread && (
                       <span className="hidden font-mono text-2xs text-ink-faint sm:inline">
                         {shortDirName(activeThread.workdir)} /{" "}
-                        {activeThread.worktree_branch || activeThread.base_branch || activeThread.runtime}
+                        {activeThread.worktree_branch ||
+                          activeThread.base_branch ||
+                          runtimeDisplayLabel(activeThread.runtime, activeThread.source_variant)}
                       </span>
                     )}
                   </div>
@@ -638,6 +648,11 @@ export default function App() {
                           <>
                             <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-2.5">
                               <div className="flex min-w-0 items-center gap-1.5">
+                                <RuntimeBadge
+                                  runtime={companionThread.runtime}
+                                  sourceVariant={companionThread.source_variant}
+                                  size="xs"
+                                />
                                 <span className="text-2xs text-ink-faint">同伴</span>
                                 <select
                                   data-testid="companion-peer-select"

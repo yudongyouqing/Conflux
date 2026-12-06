@@ -3,6 +3,7 @@ import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId }
 import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
+import { RuntimeBadge, runtimeDisplayLabel } from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -166,6 +167,11 @@ function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: str
                   data-testid="archive-result-row"
                   className="flex items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-tile-hover"
                 >
+                  <RuntimeBadge
+                    runtime={session.runtime}
+                    sourceVariant={session.source_variant}
+                    size="xs"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-2xs font-medium text-ink">{session.title}</div>
                     <div className="truncate font-mono text-2xs text-ink-faint">
@@ -638,7 +644,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                       >
                                         <div className="flex items-center justify-between gap-1.5">
                                           <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-                                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotCls}`} />
+                                            <span className="relative inline-flex shrink-0">
+                                              <RuntimeBadge
+                                                runtime={thread.runtime}
+                                                sourceVariant={thread.source_variant}
+                                                size="sm"
+                                              />
+                                              <span
+                                                className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-rail ${dotCls}`}
+                                              />
+                                            </span>
                                             <span
                                               className={`truncate ${
                                                 active ? "font-semibold text-ink" : ""
@@ -678,10 +693,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                           ) : null}
                                         </div>
 
-                                        <div className="flex items-center gap-1.5 pl-3 font-mono text-2xs text-ink-faint">
-                                          <span className="truncate">
-                                            {thread.worktree_branch || thread.base_branch || thread.runtime}
+                                        <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
+                                          <span className="shrink-0">
+                                            {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
                                           </span>
+                                          {(thread.worktree_branch || thread.base_branch) && (
+                                            <>
+                                              <span>·</span>
+                                              <span className="truncate">
+                                                {thread.worktree_branch || thread.base_branch}
+                                              </span>
+                                            </>
+                                          )}
                                           {prNum && (
                                             <>
                                               <span>·</span>
