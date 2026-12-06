@@ -658,6 +658,17 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
       state: "idle",
       live: false,
     });
+    const emptyGhostShell = makeThread({
+      id: "ext-ghost-empty",
+      project_id: 1,
+      workdir: "C:\\Projects\\muiltchat",
+      name: "claude-muiltchat",
+      origin: "hook_mcp",
+      state: "idle",
+      live: false,
+      transcript_available: false,
+      transcript_path: null,
+    });
 
     globalThis.fetch = (async () => jsonRes({ nodes: [], sessions: [] })) as typeof fetch;
 
@@ -666,7 +677,7 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         React.createElement(WorkspaceSidebar, {
           collapsed: false,
           projects,
-          threads: [...offlineHistory, liveNoise, codexHistory],
+          threads: [...offlineHistory, liveNoise, codexHistory, emptyGhostShell],
           activeCalls: [],
           activeThreadId: null,
           localHostname: "yuqi-desktop",
@@ -693,6 +704,9 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     // Empty repo does NOT render a wasted "暂无工作区" placeholder row.
     assert.ok(view.getByTestId("sidebar-dir-empty-repo"));
     assert.equal(view.queryByText("暂无工作区"), null);
+
+    // Disconnected empty MCP/hook ghost shells without transcripts are hidden.
+    assert.equal(view.queryByTestId("sidebar-thread-ext-ghost-empty"), null);
 
     // Non-project noise dirs (.codex, home dir, WindowsApps install dir) are collapsed under "其他目录".
     assert.equal(view.queryByTestId("sidebar-dir-.codex"), null);

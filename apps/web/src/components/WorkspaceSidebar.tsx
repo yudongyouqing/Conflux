@@ -330,16 +330,29 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return set;
   }, [activeCalls]);
 
-  // Apply node scoping first, then filter mode. Under "all", keep resumable
-  // recent history alongside live/managed sessions so folders never mislead as
-  // empty "0" buckets; per-folder caps keep the list compact.
+  // Apply node scoping first, then filter mode. Keep:
+  // - all managed workspaces (backed by thread_events),
+  // - all online / locked / active-call / pending-approval / selected sessions,
+  // - offline external sessions ONLY when they have a readable transcript on disk
+  //   (filters out disconnected empty MCP/hook ghost shells with zero content).
   const scopedThreads = useMemo(() => {
-    if (nodeFilter === "all") return threads;
+    const meaningful = threads.filter(
+      (t) =>
+        t.kind === "managed" ||
+        t.id === activeThreadId ||
+        isServerOnline(t) ||
+        isThreadLocked(t) ||
+        t.transcript_available === true ||
+        (t.pending_approvals ?? 0) > 0 ||
+        callPartnerByThread.has(t.id) ||
+        pendingCallThreadIds.has(t.id),
+    );
+    if (nodeFilter === "all") return meaningful;
     if (nodeFilter === "local") {
-      return threads.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id);
+      return meaningful.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id);
     }
-    return threads.filter((t) => t.remote_node_id === nodeFilter);
-  }, [threads, nodeFilter]);
+    return meaningful.filter((t) => t.remote_node_id === nodeFilter);
+  }, [threads, activeThreadId, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
 
   const visibleThreads = useMemo(() => {
     if (filter === "locked") {
