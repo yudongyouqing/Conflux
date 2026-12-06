@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
 import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
+import { RuntimeBadge, runtimeDisplayLabel } from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -166,6 +167,11 @@ function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: str
                   data-testid="archive-result-row"
                   className="flex items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-tile-hover"
                 >
+                  <RuntimeBadge
+                    runtime={session.runtime}
+                    sourceVariant={session.source_variant}
+                    size="xs"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-2xs font-medium text-ink">{session.title}</div>
                     <div className="truncate font-mono text-2xs text-ink-faint">
@@ -192,7 +198,7 @@ function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: str
   );
 }
 
-export function WorkspaceSidebar({
+export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   collapsed,
   projects,
   threads,
@@ -270,30 +276,29 @@ export function WorkspaceSidebar({
   }, [threads, activeThreadId, filter, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
 
   // Server-driven verdict only: a session is online when the server says so
-  // (fresh heartbeat / live executor). Offline managed workspaces stay
-  // reachable in the tree but no longer inflate the online count.
-  const totalOnlineCount = useMemo(
-    () =>
-      threads.filter((t) => t.live === true || (t.live !== false && t.remote_node_id)).length,
-    [threads],
-  );
-  const totalCallingCount = useMemo(
-    () => threads.filter((t) => callPartnerByThread.has(t.id)).length,
-    [threads, callPartnerByThread],
-  );
-  const totalLockedCount = useMemo(
-    () =>
-      threads.filter(
-        (t) => t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval",
-      ).length,
-    [threads],
-  );
-  const totalApprovalCount = useMemo(
-    () =>
-      threads.filter((t) => (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id))
-        .length,
-    [threads, pendingCallThreadIds],
-  );
+  // (fresh heartbeat / live executor). Single pass over threads avoids 4
+  // throwaway array allocations per render.
+  const { totalOnlineCount, totalCallingCount, totalLockedCount, totalApprovalCount } =
+    useMemo(() => {
+      let online = 0;
+      let calling = 0;
+      let locked = 0;
+      let approval = 0;
+      for (const t of threads) {
+        if (t.live === true || (t.live !== false && t.remote_node_id)) online++;
+        if (callPartnerByThread.has(t.id)) calling++;
+        if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
+          locked++;
+        }
+        if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
+      }
+      return {
+        totalOnlineCount: online,
+        totalCallingCount: calling,
+        totalLockedCount: locked,
+        totalApprovalCount: approval,
+      };
+    }, [threads, callPartnerByThread, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
@@ -639,7 +644,16 @@ export function WorkspaceSidebar({
                                       >
                                         <div className="flex items-center justify-between gap-1.5">
                                           <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-                                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotCls}`} />
+                                            <span className="relative inline-flex shrink-0">
+                                              <RuntimeBadge
+                                                runtime={thread.runtime}
+                                                sourceVariant={thread.source_variant}
+                                                size="sm"
+                                              />
+                                              <span
+                                                className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-rail ${dotCls}`}
+                                              />
+                                            </span>
                                             <span
                                               className={`truncate ${
                                                 active ? "font-semibold text-ink" : ""
@@ -679,10 +693,18 @@ export function WorkspaceSidebar({
                                           ) : null}
                                         </div>
 
-                                        <div className="flex items-center gap-1.5 pl-3 font-mono text-2xs text-ink-faint">
-                                          <span className="truncate">
-                                            {thread.worktree_branch || thread.base_branch || thread.runtime}
+                                        <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
+                                          <span className="shrink-0">
+                                            {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
                                           </span>
+                                          {(thread.worktree_branch || thread.base_branch) && (
+                                            <>
+                                              <span>·</span>
+                                              <span className="truncate">
+                                                {thread.worktree_branch || thread.base_branch}
+                                              </span>
+                                            </>
+                                          )}
                                           {prNum && (
                                             <>
                                               <span>·</span>
@@ -727,4 +749,4 @@ export function WorkspaceSidebar({
       </div>
     </aside>
   );
-}
+});

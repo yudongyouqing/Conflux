@@ -151,7 +151,15 @@ function turnOpenInTail(records: Record<string, unknown>[]): boolean {
         payload.type === "custom_tool_call")
     ) {
       open = true;
-    } else if (msgType === "task_complete" || msgType === "turn_aborted" || msgType === "agent_message") {
+    } else if (
+      msgType === "task_complete" ||
+      msgType === "turn_aborted" ||
+      msgType === "agent_message" ||
+      (rec.type === "response_item" &&
+        payload.type === "message" &&
+        payload.role === "assistant" &&
+        payload.phase === "final_answer")
+    ) {
       open = false;
     }
   }

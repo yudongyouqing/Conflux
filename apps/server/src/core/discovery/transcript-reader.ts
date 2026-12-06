@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import type {
   RuntimeId,
   ThreadTranscriptResponse,
@@ -187,30 +187,35 @@ export function readLinesFrom(path: string, cursor = 0): TailResult {
       hasMoreBefore = start > 0;
       if (start > 0) {
         // Avoid slicing a record in half: advance to the first newline.
-        const probe = Buffer.alloc(Math.min(64 * 1024, size - start));
-        readSync(fd, probe, 0, probe.length, start);
-        const nl = probe.indexOf(0x0a);
+        const probeLen = Math.min(64 * 1024, size - start);
+        const probe = Buffer.allocUnsafe(probeLen);
+        const probeRead = readSync(fd, probe, 0, probeLen, start);
+        const nl = probe.subarray(0, probeRead).indexOf(0x0a);
         if (nl >= 0) start = start + nl + 1;
         else start = size;
       }
     }
     const readLen = Math.min(size - start, MAX_READ_CHUNK);
     if (readLen <= 0) return { lines: [], endOffset: start, hasMoreBefore };
-    const buf = Buffer.alloc(readLen);
-    readSync(fd, buf, 0, readLen, start);
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync(fd, buf, 0, readLen, start);
+    const slice = bytesRead === readLen ? buf : buf.subarray(0, bytesRead);
 
     const lines: TailLine[] = [];
     let lineStart = 0;
-    for (let i = 0; i < buf.length; i++) {
-      if (buf[i] !== 0x0a) continue;
+    for (let i = 0; i < slice.length; i++) {
+      if (slice[i] !== 0x0a) continue;
       if (i > lineStart) {
-        lines.push({
-          text: buf.toString("utf8", lineStart, i).replace(/\r$/, ""),
-          offset: start + lineStart,
-          // Byte-precise end (i + 1 covers the \n; any \r lives inside the
-          // line range), so multi-byte UTF-8 never skews the next cursor.
-          nextOffset: start + i + 1,
-        });
+        const end = slice[i - 1] === 0x0d ? i - 1 : i;
+        if (end > lineStart) {
+          lines.push({
+            text: slice.toString("utf8", lineStart, end),
+            offset: start + lineStart,
+            // Byte-precise end (i + 1 covers the \n; any \r lives inside the
+            // line range), so multi-byte UTF-8 never skews the next cursor.
+            nextOffset: start + i + 1,
+          });
+        }
       }
       lineStart = i + 1;
     }
@@ -650,6 +655,22 @@ export function parserForRuntime(runtime: RuntimeId): TranscriptLineParser {
   }
 }
 
+interface CachedTranscriptTail {
+  size: number;
+  mtimeMs: number;
+  items: TranscriptItem[];
+  next_cursor: number;
+  has_more_before: boolean;
+}
+
+const MAX_TRANSCRIPT_CACHE_ENTRIES = 64;
+const transcriptTailCache = new Map<string, CachedTranscriptTail>();
+
+/** Clear the in-process transcript tail cache (useful for tests). */
+export function clearTranscriptCache(): void {
+  transcriptTailCache.clear();
+}
+
 /**
  * Incremental transcript read for one thread. `cursor` is the byte offset
  * previously returned in `next_cursor`; omit it for a tail-first load.
@@ -670,17 +691,60 @@ export function readTranscript(
     next_cursor: 0,
     has_more_before: false,
   };
-  if (!input.transcript_path || !existsSync(input.transcript_path)) return base;
+  if (!input.transcript_path) return base;
+  let stat: { size: number; mtimeMs: number };
+  try {
+    const s = statSync(input.transcript_path);
+    stat = { size: s.size, mtimeMs: s.mtimeMs };
+  } catch {
+    return base;
+  }
+
+  const cursor = opts.cursor ?? 0;
+  const limit = Math.max(1, Math.min(opts.limit ?? 400, 1000));
+
+  // Fast path 1: incremental poll with no newly appended bytes skips open/read/parse.
+  if (Number.isFinite(cursor) && cursor > 0 && cursor === stat.size) {
+    return {
+      ...base,
+      available: true,
+      items: [],
+      next_cursor: cursor,
+      has_more_before: false,
+    };
+  }
+
+  // Fast path 2: tail-first load (`cursor <= 0`) on an unchanged file hits the
+  // bounded (size, mtimeMs)-validated LRU cache instead of re-parsing 256 KB JSONL.
+  const useCache = !Number.isFinite(cursor) || cursor <= 0;
+  const cacheKey = useCache ? `${input.transcript_path}\0${input.runtime}\0${limit}` : "";
+  if (useCache) {
+    const cached = transcriptTailCache.get(cacheKey);
+    if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      // Refresh LRU recency.
+      transcriptTailCache.delete(cacheKey);
+      transcriptTailCache.set(cacheKey, cached);
+      return {
+        thread_id: input.thread_id,
+        runtime: input.runtime,
+        available: true,
+        items: cached.items,
+        next_cursor: cached.next_cursor,
+        has_more_before: cached.has_more_before,
+      };
+    }
+  }
+
   let tail: TailResult;
   try {
-    tail = readLinesFrom(input.transcript_path, opts.cursor ?? 0);
+    tail = readLinesFrom(input.transcript_path, cursor);
   } catch {
     return { ...base, available: true };
   }
   const parser = parserForRuntime(input.runtime);
-  const limit = Math.max(1, Math.min(opts.limit ?? 400, 1000));
   const items: TranscriptItem[] = [];
   let nextCursor = tail.endOffset;
+  let hitLimit = false;
   for (const line of tail.lines) {
     const mapped = parser(line.text, line.offset);
     if (mapped.length === 0) {
@@ -689,10 +753,35 @@ export function readTranscript(
       continue;
     }
     for (const it of mapped) {
-      if (items.length >= limit) return { ...base, available: true, items, next_cursor: nextCursor, has_more_before: tail.hasMoreBefore };
+      if (items.length >= limit) {
+        hitLimit = true;
+        break;
+      }
       items.push(it);
     }
+    if (hitLimit) break;
     nextCursor = line.nextOffset;
   }
-  return { ...base, available: true, items, next_cursor: nextCursor, has_more_before: tail.hasMoreBefore };
+
+  if (useCache) {
+    if (transcriptTailCache.size >= MAX_TRANSCRIPT_CACHE_ENTRIES) {
+      const oldestKey = transcriptTailCache.keys().next().value;
+      if (oldestKey !== undefined) transcriptTailCache.delete(oldestKey);
+    }
+    transcriptTailCache.set(cacheKey, {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      items,
+      next_cursor: nextCursor,
+      has_more_before: tail.hasMoreBefore,
+    });
+  }
+
+  return {
+    ...base,
+    available: true,
+    items,
+    next_cursor: nextCursor,
+    has_more_before: tail.hasMoreBefore,
+  };
 }

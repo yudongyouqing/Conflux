@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Contrast,
   History,
@@ -25,7 +26,7 @@ interface ActivityRailProps {
   onToggleSidebar: () => void;
 }
 
-export function ActivityRail({
+export const ActivityRail = memo(function ActivityRail({
   screen,
   activeCallCount,
   sidebarCollapsed,
@@ -162,4 +163,4 @@ export function ActivityRail({
       </button>
     </nav>
   );
-}
+});

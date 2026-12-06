@@ -37,6 +37,7 @@ import { FederationAggregator } from "../core/federation/aggregator.js";
 import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
+import { probeLocalClisAsync } from "../core/cli-probe.js";
 import { registerFederationRoutes } from "./routes/federation.js";
 
 export interface HttpServerOptions {
@@ -101,7 +102,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   });
   if (discovery.opts.enabled) {
     setDiscoveryCoordinator(db, discovery);
-    discovery.start();
   }
   // Exposed for integration tests that need to drive scans deterministically.
   (app as FastifyInstance & { confluxDiscovery?: DiscoveryCoordinator }).confluxDiscovery =
@@ -136,7 +136,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   }
   if (opts.federationOptions?.enabled) {
     setFederationAggregator(db, federation);
-    federation.start();
   }
   (app as FastifyInstance & { confluxFederation?: FederationAggregator }).confluxFederation =
     federation;
@@ -214,6 +213,21 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   } catch (err) {
     await closeResources();
     throw err;
+  }
+
+  // Start background scanners/probes only after Fastify plugins and the HTTP
+  // socket are live, so heavy initial CLI-home scans never trip plugin timeouts
+  // or delay first-byte readiness.
+  if (discovery.opts.enabled) {
+    discovery.start();
+  }
+  if (opts.federationOptions?.enabled) {
+    federation.start();
+  }
+  // Pre-warm CLI probe cache asynchronously after the HTTP socket is live
+  // when running as an interactive server (tests leave discovery disabled).
+  if (discovery.opts.enabled) {
+    void probeLocalClisAsync(db);
   }
 
   logger.info({ webDist, host, port, dbPath: config.dbPath }, "conflux v2 http server listening");

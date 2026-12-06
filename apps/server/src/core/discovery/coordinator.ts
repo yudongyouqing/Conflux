@@ -355,10 +355,10 @@ export class DiscoveryCoordinator {
           if (session.transcript_path) {
             this.transcriptExistsCache.set(session.transcript_path, { exists: true, at: now });
           }
-          // A verified-alive owning PID is checked BEFORE the archive window:
-          // an idle-but-running session must keep heartbeating (and stay
-          // reachable) even when its transcript is older than the window.
-          const pidVerifiedAlive = isPidAlive(session.pid);
+          // Verified live process or OS-held presence lock is checked BEFORE
+          // the archive window: an idle-but-running session stays online (and
+          // unlocked!) even when its transcript is older than the window.
+          const pidVerifiedAlive = isPidAlive(session.pid) || session.presence_live === true;
           const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
           if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
 

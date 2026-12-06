@@ -1,16 +1,14 @@
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import rehypeHighlight from "rehype-highlight";
-import { cloneElement, isValidElement, type ReactNode } from "react";
+import { cloneElement, isValidElement, memo, useEffect, useState, type ReactNode } from "react";
 
 /**
  * Markdown renderer for message bubbles. AI sessions answer in Markdown
  * (bold, lists, code fences); rendering it raw as pre-wrap text wastes that.
  *
- * Two tones: "light" for neutral/incoming bubbles (gray text on white),
- * "blue" for the outgoing accent bubble (palette-aware text). Element styling is
- * hand-mapped Tailwind (no typography plugin) so it stays consistent with
- * the workspace's design language.
+ * Syntax highlighting loads lazily via a compact 17-language highlight.js core
+ * chunk on the first fenced code block, keeping highlight grammars completely
+ * out of the initial entry bundle.
  */
 
 interface MarkdownTextProps {
@@ -20,7 +18,67 @@ interface MarkdownTextProps {
 }
 
 const REMARK_PLUGINS = [remarkGfm];
-const REHYPE_PLUGINS = [rehypeHighlight];
+
+type HighlightFn = (code: string, lang: string) => string | null;
+let loadedHighlighter: HighlightFn | null = null;
+let highlighterPromise: Promise<HighlightFn> | null = null;
+
+function loadHighlighter(): Promise<HighlightFn> {
+  if (loadedHighlighter) return Promise.resolve(loadedHighlighter);
+  if (!highlighterPromise) {
+    highlighterPromise = import("./code-highlight").then((mod) => {
+      loadedHighlighter = mod.highlightCodeBlock;
+      return loadedHighlighter;
+    });
+  }
+  return highlighterPromise;
+}
+
+function extractLang(className: string | undefined): string | null {
+  if (!className) return null;
+  const m = className.match(/(?:^|\s)language-([^\s]+)/);
+  return m ? m[1] : null;
+}
+
+function HighlightedCodeBlock({
+  className,
+  children,
+}: {
+  className?: string;
+  children?: ReactNode;
+}) {
+  const lang = extractLang(className);
+  const rawCode = typeof children === "string" ? children : Array.isArray(children) ? children.join("") : null;
+  const syncHtml =
+    lang && rawCode !== null && loadedHighlighter ? loadedHighlighter(rawCode, lang) : null;
+  const [asyncHtml, setAsyncHtml] = useState<string | null>(syncHtml);
+
+  useEffect(() => {
+    if (!lang || rawCode === null) {
+      setAsyncHtml(null);
+      return;
+    }
+    if (loadedHighlighter) {
+      setAsyncHtml(loadedHighlighter(rawCode, lang));
+      return;
+    }
+    let cancelled = false;
+    void loadHighlighter().then((fn) => {
+      if (!cancelled) setAsyncHtml(fn(rawCode, lang));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, rawCode]);
+
+  const html = syncHtml ?? asyncHtml;
+  const blockCls = `hljs bg-transparent font-mono text-xs block overflow-x-auto ${className ?? ""}`;
+  if (html !== null) {
+    // highlight.js escapes all source text via escapeHTML and emits only <span class="hljs-..."> tokens.
+    return <code className={blockCls} dangerouslySetInnerHTML={{ __html: html }} />;
+  }
+  return <code className={blockCls}>{children}</code>;
+}
 
 function makeCodeComponent(onBlue: boolean) {
   return function MarkdownCode({
@@ -32,16 +90,7 @@ function makeCodeComponent(onBlue: boolean) {
   }) {
     const isBlock = /language-|(^|\s)hljs(\s|$)/.test(className ?? "");
     if (isBlock) {
-      // rehype-highlight decorates className with "language-x hljs" and wraps
-      // the content in hljs token spans; keep those classes (token colors) but
-      // let the surrounding pre own the background
-      return (
-        <code
-          className={`hljs bg-transparent font-mono text-xs block overflow-x-auto ${className ?? ""}`}
-        >
-          {children}
-        </code>
-      );
+      return <HighlightedCodeBlock className={className}>{children}</HighlightedCodeBlock>;
     }
     return (
       <code
@@ -177,18 +226,18 @@ const COMPONENTS_BY_TONE: Record<"light" | "blue", Components> = {
   blue: buildComponents(true),
 };
 
-export function MarkdownText({ children, tone = "light", className }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText({
+  children,
+  tone = "light",
+  className,
+}: MarkdownTextProps) {
   return (
     <div
       className={`text-sm leading-relaxed [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${className ?? ""}`}
     >
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={COMPONENTS_BY_TONE[tone]}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS_BY_TONE[tone]}>
         {children}
       </ReactMarkdown>
     </div>
   );
-}
+});

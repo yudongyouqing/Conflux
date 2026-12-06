@@ -40,6 +40,22 @@ export interface TailscaleServeOptions {
   exec?: TailscaleExec;
   /** Binary override / candidate list (tests inject non-standard paths). */
   candidates?: string[];
+  /** Bypass the short-lived serve status cache. */
+  force?: boolean;
+}
+
+const SERVE_STATUS_TTL_MS = 30_000;
+const serveStatusCache = new Map<number, { at: number; value: { enabled: boolean; https_url: string | null } }>();
+const serveStatusInFlight = new Map<number, Promise<{ enabled: boolean; https_url: string | null }>>();
+
+export function clearTailscaleServeCache(port?: number): void {
+  if (port === undefined) {
+    serveStatusCache.clear();
+    serveStatusInFlight.clear();
+  } else {
+    serveStatusCache.delete(port);
+    serveStatusInFlight.delete(port);
+  }
 }
 
 /**
@@ -50,19 +66,43 @@ export async function getTailscaleServeStatus(
   port: number,
   opts: TailscaleServeOptions = {},
 ): Promise<{ enabled: boolean; https_url: string | null }> {
-  const exec = opts.exec ?? defaultServeExec;
-  try {
-    const { stdout } = await exec(resolveTailscaleBinary(opts.candidates), ["serve", "status", "--json"], {
-      timeout: PROBE_TIMEOUT_MS,
-    });
-    const parsed = JSON.parse(stdout) as unknown;
-    const text = JSON.stringify(parsed ?? {});
-    const served = text.includes(String(port));
-    const match = text.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i);
-    return { enabled: served, https_url: served && match ? match[0] : null };
-  } catch {
-    return { enabled: false, https_url: null };
+  const useCache = !opts.exec && !opts.candidates;
+  if (useCache && !opts.force) {
+    const cached = serveStatusCache.get(port);
+    if (cached && Date.now() - cached.at < SERVE_STATUS_TTL_MS) {
+      return cached.value;
+    }
+    const pending = serveStatusInFlight.get(port);
+    if (pending) return pending;
   }
+  const exec = opts.exec ?? defaultServeExec;
+  const run = (async () => {
+    try {
+      const { stdout } = await exec(resolveTailscaleBinary(opts.candidates), ["serve", "status", "--json"], {
+        timeout: PROBE_TIMEOUT_MS,
+      });
+      const parsed = JSON.parse(stdout) as unknown;
+      const text = JSON.stringify(parsed ?? {});
+      const served = text.includes(String(port));
+      const match = text.match(/https:\/\/[a-z0-9.-]+\.ts\.net/i);
+      const value = { enabled: served, https_url: served && match ? match[0] : null };
+      if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
+      return value;
+    } catch {
+      const value = { enabled: false, https_url: null };
+      if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
+      return value;
+    }
+  })();
+  if (useCache) {
+    serveStatusInFlight.set(port, run);
+    try {
+      return await run;
+    } finally {
+      if (serveStatusInFlight.get(port) === run) serveStatusInFlight.delete(port);
+    }
+  }
+  return run;
 }
 
 /**
@@ -78,6 +118,7 @@ export async function enableTailscaleServe(
     await exec(resolveTailscaleBinary(opts.candidates), ["serve", "--bg", String(port)], {
       timeout: PROBE_TIMEOUT_MS,
     });
+    clearTailscaleServeCache(port);
     const detector: TailscaleDetector = getSharedTailscaleDetector();
     const snapshot = await detector.status(true);
     const httpsUrl = snapshot.magic_dns ? `https://${snapshot.magic_dns}` : null;
@@ -106,6 +147,7 @@ export async function disableTailscaleServe(
     await exec(resolveTailscaleBinary(opts.candidates), ["serve", "--https=443", "off"], {
       timeout: PROBE_TIMEOUT_MS,
     });
+    clearTailscaleServeCache(_port);
     return { ok: true, enabled: false, https_url: null, message: "已关闭 tailscale serve" };
   } catch (err) {
     return {
