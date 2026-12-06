@@ -39,6 +39,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
+const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
 const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
 
@@ -733,5 +734,279 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.ok(view.getByTestId("sidebar-dir-.codex"));
     assert.ok(view.getByTestId("sidebar-dir-alice"));
     assert.ok(view.getByTestId("sidebar-dir-app"));
+  });
+
+  it("loads older transcript history on click and exports Markdown for external threads", async () => {
+    const extThread = makeThread({
+      id: "obs-claude-page",
+      state: "idle",
+      live: false,
+      transcript_available: true,
+    });
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.endsWith("/threads/obs-claude-page")) {
+        const detail: ThreadDetailResponse = {
+          thread: extThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        };
+        return jsonRes(detail);
+      }
+      if (url.includes("/threads/obs-claude-page/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/obs-claude-page/transcript?before=120")) {
+        const older: ThreadTranscriptResponse = {
+          thread_id: extThread.id,
+          runtime: "claude",
+          source_path: extThread.transcript_path ?? null,
+          truncated: false,
+          has_more_before: false,
+          oldest_offset: 0,
+          items: [
+            {
+              id: "item-older-1",
+              role: "user",
+              kind: "text",
+              text: "更早的历史提问内容",
+              timestamp: "2026-12-01T00:00:00Z",
+              raw_offset: 0,
+            },
+          ],
+        };
+        return jsonRes(older);
+      }
+      if (url.includes("/threads/obs-claude-page/transcript")) {
+        const latest: ThreadTranscriptResponse = {
+          thread_id: extThread.id,
+          runtime: "claude",
+          source_path: extThread.transcript_path ?? null,
+          truncated: true,
+          has_more_before: true,
+          oldest_offset: 120,
+          items: [
+            {
+              id: "item-latest-2",
+              role: "assistant",
+              kind: "text",
+              text: "最新一轮回复内容",
+              timestamp: "2026-12-01T00:01:00Z",
+              raw_offset: 120,
+            },
+          ],
+        };
+        return jsonRes(latest);
+      }
+      if (url.includes("/threads/obs-claude-page/export?format=markdown")) {
+        return jsonRes({
+          thread_id: extThread.id,
+          format: "markdown",
+          filename: "obs-claude-page.md",
+          item_count: 2,
+          markdown: "# 外部会话\n\n更早的历史提问内容\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: extThread.id,
+          cliProbes: PROBES,
+          allThreads: [extThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByText("最新一轮回复内容"));
+      assert.ok(view.getByTestId("transcript-load-older-btn"));
+    });
+
+    fireEvent.click(view.getByTestId("transcript-load-older-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText("更早的历史提问内容"));
+      assert.equal(view.queryByTestId("transcript-truncated-banner"), null);
+    });
+    assert.ok(requests.some((u) => u.includes("/threads/obs-claude-page/transcript?before=120")));
+
+    fireEvent.click(view.getByTestId("export-markdown-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText(/Markdown 交接文档（2 条记录）/));
+    });
+    assert.ok(requests.some((u) => u.includes("/threads/obs-claude-page/export?format=markdown")));
+  });
+
+  it("exposes Markdown export button on managed threads with timeline events", async () => {
+    const managedThread = makeThread({
+      id: "thr-managed-export",
+      name: "Managed 实现线程",
+      kind: "managed",
+      origin: "managed",
+      state: "idle",
+      live: true,
+      transcript_available: false,
+      transcript_path: null,
+    });
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.endsWith("/threads/thr-managed-export")) {
+        const detail: ThreadDetailResponse = {
+          thread: managedThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        };
+        return jsonRes(detail);
+      }
+      if (url.includes("/threads/thr-managed-export/events")) {
+        return jsonRes({
+          events: [
+            {
+              seq: 1,
+              thread_id: managedThread.id,
+              run_id: 10,
+              type: "user",
+              payload: { text: "帮我检查构建状态" },
+              created_at: "2026-12-01T00:00:00Z",
+            },
+            {
+              seq: 2,
+              thread_id: managedThread.id,
+              run_id: 10,
+              type: "text",
+              payload: { text: "构建已全部通过。" },
+              created_at: "2026-12-01T00:00:05Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/threads/thr-managed-export/export?format=markdown")) {
+        return jsonRes({
+          thread_id: managedThread.id,
+          format: "markdown",
+          filename: "thr-managed-export.md",
+          item_count: 2,
+          markdown: "# Managed 实现线程\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: managedThread.id,
+          cliProbes: PROBES,
+          allThreads: [managedThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByText("构建已全部通过。"));
+      assert.ok(view.getByTestId("export-markdown-btn"));
+    });
+
+    fireEvent.click(view.getByTestId("export-markdown-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText(/Markdown 交接文档（2 条记录）/));
+    });
+    assert.ok(
+      requests.some((u) => u.includes("/threads/thr-managed-export/export?format=markdown")),
+    );
+  });
+
+  it("CommandPalette queries FTS5 transcript search and navigates on hit click", async () => {
+    const selected: string[] = [];
+    let closed = false;
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.includes("/transcripts/search")) {
+        return jsonRes({
+          query: "websocket",
+          hits: [
+            {
+              thread_id: "obs-claude-9",
+              thread_name: "排查 WebSocket 断连",
+              runtime: "claude",
+              workdir: "C:\\Projects\\my-app",
+              role: "assistant",
+              snippet: "修复了 websocket 重连退避策略",
+              timestamp: "2026-12-01T10:00:00Z",
+              raw_offset: 512,
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      React.createElement(CommandPalette, {
+        open: true,
+        onClose: () => {
+          closed = true;
+        },
+        threads: [],
+        activeThreadId: null,
+        localHostname: "yuqi-desktop",
+        isSplit: false,
+        sidebarCollapsed: false,
+        onSelectThread: (id: string) => selected.push(id),
+        onOpenCompanion: () => {},
+        onSelectTool: () => {},
+        onSelectScreen: () => {},
+        onOpenNewWorkspace: () => {},
+        onOpenConnect: () => {},
+        onOpenHistory: () => {},
+        onToggleSplit: () => {},
+        onToggleSidebar: () => {},
+        onToggleTheme: () => {},
+      }),
+    );
+
+    fireEvent.change(view.getByTestId("command-palette-input"), {
+      target: { value: "websocket" },
+    });
+
+    await waitFor(() => {
+      assert.ok(view.getByText("会话内容命中"));
+      assert.ok(view.getByText("修复了 websocket 重连退避策略"));
+    });
+    assert.ok(requests.some((u) => u.includes("/transcripts/search?q=websocket&limit=8")));
+
+    fireEvent.click(view.getByTestId("palette-item-fts-obs-claude-9-512-0"));
+    assert.deepEqual(selected, ["obs-claude-9"]);
+    assert.equal(closed, true);
   });
 });

@@ -1273,6 +1273,21 @@ export function AgentWorkbench({
             </div>
           )}
 
+          {!showTranscript && timeline.length > 0 && (
+            <div className="flex flex-wrap items-center justify-end gap-2 text-2xs text-ink-faint">
+              <button
+                type="button"
+                data-testid="export-markdown-btn"
+                disabled={exportingMd}
+                onClick={() => void handleExportMarkdown()}
+                className="inline-flex items-center gap-1 rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+              >
+                <Copy className="h-3 w-3" />
+                <span>{exportingMd ? "导出中..." : "导出 MD"}</span>
+              </button>
+            </div>
+          )}
+
           {timeline.map((item) => {
             if (item.kind === "user") {
               const cp = item.runId !== null ? checkpointByRun.get(item.runId) : undefined;
