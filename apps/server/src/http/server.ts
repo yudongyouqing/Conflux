@@ -38,6 +38,7 @@ import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
+import { pruneStaleEmptyExternalShells } from "../core/threads/store.js";
 import { registerFederationRoutes } from "./routes/federation.js";
 
 export interface HttpServerOptions {
@@ -80,6 +81,14 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db: DB = openDb(config);
   db.pragma("busy_timeout = 50");
+  try {
+    const pruned = pruneStaleEmptyExternalShells(db);
+    if (pruned.prunedThreads > 0 || pruned.prunedProjects > 0) {
+      logger.info(pruned, "pruned stale empty external ghost shells");
+    }
+  } catch (err) {
+    logger.debug({ err }, "startup ghost-shell prune skipped");
+  }
 
   const host = resolveHttpHost(opts.host);
   const port = resolveHttpPort(opts.port);

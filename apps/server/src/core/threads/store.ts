@@ -22,7 +22,7 @@ import type {
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
 import { normalizePathKey } from "../git-worktree.js";
-import { findExistingProjectForDir } from "../projects.js";
+import { findExistingProjectForDir, invalidateProjectCache } from "../projects.js";
 import type { ApprovalResponseExtra } from "../managed-codex/approvals.js";
 
 const VALID_RUNTIMES = new Set<RuntimeId>(["claude", "codex", "antigravity", "acp"]);
@@ -1141,4 +1141,58 @@ export function listThreadCheckpoints(db: DB, threadId: string, limit = 50): Thr
     .prepare(`SELECT * FROM thread_checkpoints WHERE thread_id = ? ORDER BY id DESC LIMIT ?`)
     .all(threadId, Math.max(1, Math.min(limit, 200))) as CheckpointRow[];
   return rows.map(toCheckpoint);
+}
+
+/**
+ * Safely garbage-collect stale (>24h inactive) disconnected external MCP/hook
+ * ghost shells that cannot be resumed in any CLI (no transcript_path and zero
+ * events, runs, messages, approvals, context entries, or room memberships),
+ * plus orphan non-Git auto-registered projects left with zero references.
+ * Never touches real Git projects, managed threads, live/recent sessions, or
+ * any session carrying real history.
+ */
+export function pruneStaleEmptyExternalShells(
+  db: DB,
+  olderThanMs = 24 * 3600 * 1000,
+): { prunedThreads: number; prunedProjects: number } {
+  const cutoffIso = new Date(Date.now() - Math.max(0, olderThanMs)).toISOString();
+  const tx = db.transaction(() => {
+    const delThreads = db
+      .prepare(
+        `DELETE FROM agent_threads
+         WHERE kind = 'external'
+           AND (transcript_path IS NULL OR transcript_path = '')
+           AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+           AND last_seen_at < ?
+           AND state NOT IN ('running', 'waiting_approval')
+           AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM thread_runs r WHERE r.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM thread_approvals a WHERE a.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_thread = agent_threads.id OR m.to_thread = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM room_members rm WHERE rm.thread_id = agent_threads.id)`,
+      )
+      .run(cutoffIso, cutoffIso);
+
+    const delProjects = db
+      .prepare(
+        `DELETE FROM projects
+         WHERE is_git_repo = 0
+           AND NOT EXISTS (SELECT 1 FROM agent_threads t WHERE t.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = projects.id)`,
+      )
+      .run();
+
+    return {
+      prunedThreads: delThreads.changes,
+      prunedProjects: delProjects.changes,
+    };
+  });
+  const result = tx();
+  if (result.prunedProjects > 0) {
+    invalidateProjectCache(db);
+  }
+  return result;
 }

@@ -629,6 +629,15 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-01T00:00:00Z",
       },
+      {
+        id: 6,
+        name: "empty-non-git",
+        root_path: "C:\\Users\\alice\\Documents\\Codex\\2026-11-22\\x20",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
     ];
     const offlineHistory = Array.from({ length: 5 }, (_, i) =>
       makeThread({
@@ -658,6 +667,14 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
       state: "idle",
       live: false,
     });
+    const codexAppHistory = makeThread({
+      id: "codex-app-1",
+      project_id: 5,
+      workdir: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app",
+      name: "codex app 会话",
+      state: "idle",
+      live: false,
+    });
     const emptyGhostShell = makeThread({
       id: "ext-ghost-empty",
       project_id: 1,
@@ -677,7 +694,7 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         React.createElement(WorkspaceSidebar, {
           collapsed: false,
           projects,
-          threads: [...offlineHistory, liveNoise, codexHistory, emptyGhostShell],
+          threads: [...offlineHistory, liveNoise, codexHistory, codexAppHistory, emptyGhostShell],
           activeCalls: [],
           activeThreadId: null,
           localHostname: "yuqi-desktop",
@@ -701,8 +718,9 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.ok(view.getByTestId("sidebar-thread-hist-2"));
     assert.ok(view.getByTestId("sidebar-thread-hist-1"));
 
-    // Empty repo does NOT render a wasted "暂无工作区" placeholder row.
+    // Empty Git repo stays as a compact launcher (no "暂无工作区"), while empty non-Git dirs disappear completely.
     assert.ok(view.getByTestId("sidebar-dir-empty-repo"));
+    assert.equal(view.queryByTestId("sidebar-dir-empty-non-git"), null);
     assert.equal(view.queryByText("暂无工作区"), null);
 
     // Disconnected empty MCP/hook ghost shells without transcripts are hidden.

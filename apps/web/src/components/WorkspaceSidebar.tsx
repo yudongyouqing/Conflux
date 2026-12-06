@@ -448,7 +448,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         isRemote: boolean;
         dirs: Map<
           string,
-          { dirPath: string; dirName: string; isNoise: boolean; threads: AgentThread[] }
+          {
+            dirPath: string;
+            dirName: string;
+            isNoise: boolean;
+            isGitRepo: boolean;
+            threads: AgentThread[];
+          }
         >;
       }
     >();
@@ -498,6 +504,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             dirPath: proj.root_path,
             dirName: proj.name || dirDisplayName(proj.root_path),
             isNoise: isNoiseWorkspaceDir(proj.root_path, proj),
+            isGitRepo: Boolean(proj.is_git_repo),
             threads: [],
           });
         }
@@ -517,6 +524,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           dirPath,
           dirName: matchedProj?.name || dirDisplayName(dirPath),
           isNoise: !hostEntry.isRemote && isNoiseWorkspaceDir(dirPath, matchedProj),
+          isGitRepo: Boolean(matchedProj?.is_git_repo),
           threads: [],
         };
         hostEntry.dirs.set(dirPath, dirEntry);
@@ -535,10 +543,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       d.threads.some((t) => isThreadLocked(t) || isServerOnline(t) || t.id === activeThreadId);
 
     for (const host of ordered) {
-      const sortedDirs = Array.from(host.dirs.values()).map((dir) => ({
-        ...dir,
-        threads: sortThreadRows(dir.threads),
-      }));
+      // Drop empty non-Git auto-registered directories (e.g. one-off app install
+      // or scratch folders whose ghost MCP shells were filtered/pruned); keep
+      // real Git repositories even when empty so users can launch new worktrees.
+      const sortedDirs = Array.from(host.dirs.values())
+        .filter((dir) => dir.threads.length > 0 || dir.isGitRepo)
+        .map((dir) => ({
+          ...dir,
+          threads: sortThreadRows(dir.threads),
+        }));
       // Disambiguate folders sharing the same leaf name (e.g. two nested `app` dirs).
       const nameFreq = new Map<string, number>();
       for (const dir of sortedDirs) {

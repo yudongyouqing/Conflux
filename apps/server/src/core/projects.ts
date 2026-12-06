@@ -48,7 +48,7 @@ interface NormalizedProjectEntry {
 
 const projectIndexCache = new WeakMap<DB, NormalizedProjectEntry[]>();
 
-function invalidateProjectCache(db: DB): void {
+export function invalidateProjectCache(db: DB): void {
   projectIndexCache.delete(db);
 }
 
