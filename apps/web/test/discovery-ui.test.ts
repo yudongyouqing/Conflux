@@ -580,3 +580,115 @@ describe("Full-first then incremental SSE cache merge", () => {
     assert.deepEqual(invalidations, [["graph"]]);
   });
 });
+
+describe("Dual-zone sidebar inbox & denoised project tree", () => {
+  it("surfaces live sessions in flat inbox, separates noise dirs, caps history at 3 with expand-more, and drops empty placeholders", async () => {
+    const projects: Project[] = [
+      {
+        id: 1,
+        name: "muiltchat",
+        root_path: "C:\\Projects\\muiltchat",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 2,
+        name: "empty-repo",
+        root_path: "C:\\Projects\\empty-repo",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 3,
+        name: ".codex",
+        root_path: "C:\\Users\\alice\\.codex",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 4,
+        name: "alice",
+        root_path: "C:\\Users\\alice",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    ];
+    const offlineHistory = Array.from({ length: 5 }, (_, i) =>
+      makeThread({
+        id: `hist-${i + 1}`,
+        project_id: 1,
+        workdir: "C:\\Projects\\muiltchat",
+        name: `历史会话 ${i + 1}`,
+        state: "idle",
+        live: false,
+        last_seen_at: `2026-12-0${i + 1}T10:00:00Z`,
+      }),
+    );
+    const liveNoise = makeThread({
+      id: "live-home-1",
+      project_id: 4,
+      workdir: "C:\\Users\\alice",
+      name: "家目录活跃会话",
+      state: "idle",
+      live: true,
+      last_seen_at: "2026-12-06T12:00:00Z",
+    });
+    const codexHistory = makeThread({
+      id: "codex-hist-1",
+      project_id: 3,
+      workdir: "C:\\Users\\alice\\.codex",
+      name: "codex 配置会话",
+      state: "idle",
+      live: false,
+    });
+
+    globalThis.fetch = (async () => jsonRes({ nodes: [], sessions: [] })) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [...offlineHistory, liveNoise, codexHistory],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+
+    // Zone 1: Flat live inbox shows the live session immediately at the top.
+    assert.ok(view.getByTestId("sidebar-live-inbox"));
+    assert.ok(view.getByTestId("inbox-thread-live-home-1"));
+
+    // Zone 2: Real repo shows default 3 most recent historical sessions + Show More (2 hidden).
+    assert.ok(view.getByTestId("sidebar-thread-hist-5"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-4"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-3"));
+    assert.equal(view.queryByTestId("sidebar-thread-hist-2"), null);
+
+    fireEvent.click(view.getByTestId("dir-expand-more-muiltchat"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-2"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-1"));
+
+    // Empty repo does NOT render a wasted "暂无工作区" placeholder row.
+    assert.ok(view.getByTestId("sidebar-dir-empty-repo"));
+    assert.equal(view.queryByText("暂无工作区"), null);
+
+    // Non-project noise dirs (.codex, home dir) are collapsed under "其他目录".
+    assert.equal(view.queryByTestId("sidebar-dir-.codex"), null);
+    fireEvent.click(view.getByTestId("sidebar-other-dirs-toggle"));
+    assert.ok(view.getByTestId("sidebar-dir-.codex"));
+    assert.ok(view.getByTestId("sidebar-dir-alice"));
+  });
+});
