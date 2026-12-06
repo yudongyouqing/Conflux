@@ -620,6 +620,15 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-01T00:00:00Z",
       },
+      {
+        id: 5,
+        name: "app",
+        root_path: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
     ];
     const offlineHistory = Array.from({ length: 5 }, (_, i) =>
       makeThread({
@@ -685,10 +694,12 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.ok(view.getByTestId("sidebar-dir-empty-repo"));
     assert.equal(view.queryByText("暂无工作区"), null);
 
-    // Non-project noise dirs (.codex, home dir) are collapsed under "其他目录".
+    // Non-project noise dirs (.codex, home dir, WindowsApps install dir) are collapsed under "其他目录".
     assert.equal(view.queryByTestId("sidebar-dir-.codex"), null);
+    assert.equal(view.queryByTestId("sidebar-dir-app"), null);
     fireEvent.click(view.getByTestId("sidebar-other-dirs-toggle"));
     assert.ok(view.getByTestId("sidebar-dir-.codex"));
     assert.ok(view.getByTestId("sidebar-dir-alice"));
+    assert.ok(view.getByTestId("sidebar-dir-app"));
   });
 });

@@ -96,16 +96,33 @@ export function isNoiseWorkspaceDir(dirPath: string, project?: Project | null): 
   ) {
     return true;
   }
-  // OS temp directories
+  // OS temp / app installation directories (e.g. WindowsApps\OpenAI.Codex_*\app,
+  // Program Files, macOS /Applications/*.app, AppData\Local\Programs)
   if (
     lower === "/tmp" ||
     lower === "/var/tmp" ||
     lower.includes("/appdata/local/temp") ||
+    lower.includes("/appdata/local/programs/") ||
+    lower.includes("/appdata/roaming/") ||
+    lower.includes("/program files/windowsapps/") ||
+    lower.includes("/program files/") ||
+    lower.includes("/program files (x86)/") ||
+    lower.startsWith("/applications/") ||
+    lower.includes(".app/contents/") ||
     lower.includes("/.gemini/antigravity")
   ) {
     return true;
   }
   return false;
+}
+
+function parentDisambiguatedDirName(dirPath: string): string {
+  const cleaned = dirPath.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  }
+  return parts[parts.length - 1] || cleaned || "workspace";
 }
 
 /** Running / locked threads pin to the top, followed by live online, then recency. */
@@ -509,6 +526,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         ...dir,
         threads: sortThreadRows(dir.threads),
       }));
+      // Disambiguate folders sharing the same leaf name (e.g. two nested `app` dirs).
+      const nameFreq = new Map<string, number>();
+      for (const dir of sortedDirs) {
+        nameFreq.set(dir.dirName, (nameFreq.get(dir.dirName) ?? 0) + 1);
+      }
+      for (const dir of sortedDirs) {
+        if ((nameFreq.get(dir.dirName) ?? 0) > 1) {
+          dir.dirName = parentDisambiguatedDirName(dir.dirPath);
+        }
+      }
       sortedDirs.sort((a, b) => {
         const aActive = dirHasActive(a) ? 0 : 1;
         const bActive = dirHasActive(b) ? 0 : 1;
