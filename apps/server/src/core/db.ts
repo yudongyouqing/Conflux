@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 26;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -228,8 +228,10 @@ CREATE TABLE IF NOT EXISTS edges (
   to_thread        TEXT NOT NULL,
   weight           INTEGER NOT NULL DEFAULT 1,
   last_interact_at TEXT NOT NULL,
+  last_message_id  INTEGER,
   PRIMARY KEY (from_thread, to_thread)
 );
+CREATE INDEX IF NOT EXISTS idx_edges_last_interact ON edges(last_interact_at DESC);
 
 CREATE TABLE IF NOT EXISTS messages (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -248,6 +250,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_thread, status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_thread, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(from_thread, to_thread, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_status_id ON messages(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id ASC);
 
 CREATE TABLE IF NOT EXISTS room_tasks (
@@ -305,6 +309,7 @@ CREATE TABLE IF NOT EXISTS thread_approvals (
   resolved_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_thread_approvals_state ON thread_approvals(state, id);
+CREATE INDEX IF NOT EXISTS idx_thread_approvals_thread_state ON thread_approvals(thread_id, state);
 CREATE INDEX IF NOT EXISTS idx_thread_approvals_run ON thread_approvals(run_id, state);
 
 CREATE TABLE IF NOT EXISTS context_entries (
@@ -447,6 +452,20 @@ export function openDb(config: Config): DB {
     }
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
+    }
+    const edgeCols = new Set(
+      (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!edgeCols.has("last_message_id")) {
+      db.exec(`ALTER TABLE edges ADD COLUMN last_message_id INTEGER`);
+      db.exec(`
+        UPDATE edges
+        SET last_message_id = (
+          SELECT MAX(m.id) FROM messages m
+          WHERE m.from_thread = edges.from_thread AND m.to_thread = edges.to_thread
+        )
+        WHERE last_message_id IS NULL
+      `);
     }
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
     logger.info({ from: current, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");

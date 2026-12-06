@@ -4,7 +4,6 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ACTIVE_WRITE_WINDOW_MS,
   isPidAlive,
   makeLock,
   STALE_LOCK_TIMEOUT_MS,
@@ -20,10 +19,16 @@ const HOST = hostname() || "localhost";
 const MAX_TRACKED_CONVERSATIONS = 400;
 const FULL_REFRESH_INTERVAL_MS = 60_000;
 
+interface PresenceEntry {
+  pid: number | null;
+  /** True when the OS rejected reads with EBUSY/EACCES (exclusive live file lock). */
+  osLocked: boolean;
+}
+
 interface CachedPresenceFile {
   mtimeMs: number;
   size: number;
-  pid: number | null;
+  entry: PresenceEntry;
 }
 
 interface SummaryMeta {
@@ -113,18 +118,31 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   return out;
 }
 
+const AGY_TERMINAL_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "ABORTED"]);
+
 function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const rawType = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
-    if (rawType === "SYSTEM_MESSAGE") continue;
+    const rawStatus = typeof rec.status === "string" ? rec.status.toUpperCase() : "";
+
+    // Non-turn metadata/checkpoint steps never open a turn.
+    if (rawType === "SYSTEM_MESSAGE" || rawType === "CHECKPOINT") continue;
+
+    // Terminal error records end the turn rather than leaving it locked.
+    if (rawType === "ERROR_MESSAGE") return false;
 
     // Native Antigravity step schema: a PLANNER_RESPONSE with pending tool_calls
-    // is mid-turn; a PLANNER_RESPONSE without tool_calls closes the turn.
+    // is mid-turn; a PLANNER_RESPONSE without tool_calls (or errored/cancelled)
+    // closes the turn immediately.
     if (rawType === "PLANNER_RESPONSE") {
+      if (AGY_TERMINAL_STATUSES.has(rawStatus)) return false;
       return Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0;
     }
     if (rawType === "USER_INPUT" || rawType === "GENERIC") {
+      if (rawStatus === "CANCELLED" || rawStatus === "CANCELED" || rawStatus === "ABORTED") {
+        return false;
+      }
       return true;
     }
 
@@ -135,7 +153,9 @@ function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
       // A final assistant text reply closes the turn.
       return false;
     }
-    return true;
+    if (/user|human|prompt|tool|function/.test(kindHint)) {
+      return true;
+    }
   }
   return false;
 }
@@ -270,8 +290,8 @@ export function createAgyScanner(
     }
   }
 
-  function readPresenceLock(root: string): Map<string, number | null> {
-    const map = new Map<string, number | null>();
+  function readPresenceLock(root: string): Map<string, PresenceEntry> {
+    const map = new Map<string, PresenceEntry>();
     const presenceDir = join(root, "presence");
     let entries: string[];
     try {
@@ -288,19 +308,26 @@ export function createAgyScanner(
       try {
         const st = statSync(fullPath);
         const cached = presenceFileCache.get(fullPath);
-        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-          map.set(id, cached.pid);
+        if (cached && !cached.entry.osLocked && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          map.set(id, cached.entry);
           continue;
         }
         let pid: number | null = null;
+        let osLocked = false;
         try {
           const parsed = JSON.parse(readFileSync(fullPath, "utf8"));
           if (isRecord(parsed) && typeof parsed.pid === "number") pid = parsed.pid;
-        } catch {
-          // Lock bodies are opaque; a missing pid just means "presence only".
+        } catch (err) {
+          const code = (err as { code?: string } | null)?.code;
+          if (code === "EBUSY" || code === "EACCES") {
+            // Exclusive OS file lock held by a live CLI/IDE process.
+            osLocked = true;
+          }
+          // Otherwise lock body is opaque JSON/empty; pid remains null.
         }
-        presenceFileCache.set(fullPath, { mtimeMs: st.mtimeMs, size: st.size, pid });
-        map.set(id, pid);
+        const info: PresenceEntry = { pid, osLocked };
+        presenceFileCache.set(fullPath, { mtimeMs: st.mtimeMs, size: st.size, entry: info });
+        map.set(id, info);
       } catch {
         // vanished lock file
       }
@@ -335,7 +362,7 @@ export function createAgyScanner(
     return files;
   }
 
-  function statHotTranscripts(root: string, presence: Map<string, number | null>): AgyTranscriptFile[] {
+  function statHotTranscripts(root: string, presence: Map<string, PresenceEntry>): AgyTranscriptFile[] {
     const hot = hotByRoot.get(root);
     const files: AgyTranscriptFile[] = [];
     const seenIds = new Set<string>();
@@ -418,19 +445,20 @@ export function createAgyScanner(
     }
 
     return selected.map((file) => {
-      const presencePid = presence.get(file.conversationId);
-      const lockSeen = presencePid !== undefined;
+      const presenceInfo = presence.get(file.conversationId);
+      const lockSeen = presenceInfo !== undefined;
+      const presencePid = presenceInfo?.pid ?? null;
       // null = opaque lock file without a pid; true/false = checked liveness.
       const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
       const facts = probeFacts(file);
       const summary = summaries.get(file.conversationId);
-      const activeWrite = now - file.mtimeMs < ACTIVE_WRITE_WINDOW_MS;
       let locked = false;
       if (lockSeen && pidAlive !== false) {
-        // An opaque lock has no pid to vouch for it, so silence past the stale
-        // window must expire it; a live pid keeps the session trusted.
-        const stale = pidAlive === null && now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
-        locked = !stale && (activeWrite || facts.unclosedTurn);
+        // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
+        // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
+        // merely because the CLI or IDE holds presence/<id>.lock while idle.
+        const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
+        locked = !stale && facts.unclosedTurn;
       }
       return {
         runtime: "antigravity" as DiscoveredRuntime,
@@ -439,7 +467,8 @@ export function createAgyScanner(
         title: facts.title ?? summary?.title ?? null,
         transcript_path: file.path,
         source_variant: variant,
-        pid: presencePid ?? null,
+        pid: presencePid,
+        presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
         lock: makeLock({ locked, reason: "external_busy", host: HOST }),
         last_activity_at: new Date(file.mtimeMs).toISOString(),
       };

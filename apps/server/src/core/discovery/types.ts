@@ -26,6 +26,12 @@ export interface DiscoveredSession {
   transcript_path: string | null;
   source_variant: string | null;
   pid: number | null;
+  /**
+   * True when the scanner verified a live owning process or OS-held presence
+   * lock even while the session is idle (unlocked). Keeps background CLI/IDE
+   * sessions online without falsely engaging the execution lock.
+   */
+  presence_live?: boolean;
   lock: SessionLockState;
   last_activity_at: string;
 }
@@ -112,9 +118,9 @@ export function resolveScanLock(input: {
   const now = Date.now();
   const freshnessMs = input.freshnessMs ?? ACTIVE_WRITE_WINDOW_MS;
   const activeWrite = input.mtimeMs !== null && now - input.mtimeMs < freshnessMs;
-  const stale =
-    input.mtimeMs === null ||
-    (!input.pidAlive && now - input.mtimeMs > STALE_LOCK_TIMEOUT_MS);
+  // Even with a live background CLI/IDE process, a transcript silent beyond
+  // STALE_LOCK_TIMEOUT_MS is idle/aborted rather than actively replying.
+  const stale = input.mtimeMs === null || now - input.mtimeMs > STALE_LOCK_TIMEOUT_MS;
   // A dead PID means nobody is driving the session: unlock immediately.
   const busy = input.requireUnclosed ? input.unclosedTurn : input.unclosedTurn || activeWrite;
   const locked = input.pidAlive && !stale && busy;

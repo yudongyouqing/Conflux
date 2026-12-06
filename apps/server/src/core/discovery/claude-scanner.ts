@@ -15,16 +15,7 @@ const HOST = hostname() || "localhost";
 const MAX_TRACKED_FILES = 400;
 const FULL_REFRESH_INTERVAL_MS = 60_000;
 
-const NON_TURN_RECORD_TYPES = new Set([
-  "summary",
-  "file-history-snapshot",
-  "progress",
-  "queue-operation",
-  "last-prompt",
-  "system",
-  "pr-link",
-  "custom-title",
-]);
+const CLOSED_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens"]);
 
 interface ActiveSessionMeta {
   pid: number | null;
@@ -71,24 +62,42 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   return out;
 }
 
+function isClaudeInterruptedUserRecord(rec: Record<string, unknown>): boolean {
+  const message = isRecord(rec.message) ? rec.message : null;
+  const content = message?.content;
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    const blocks = content.filter(isRecord);
+    if (blocks.length === 0 || blocks.some((b) => b.type !== "text")) return false;
+    text = blocks.map((b) => (typeof b.text === "string" ? b.text : "")).join(" ");
+  }
+  return /^\[Request interrupted by user/i.test(text.trim());
+}
+
 function lastRecordHasPendingWork(records: Record<string, unknown>[]): boolean {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const type = typeof rec.type === "string" ? rec.type : "";
-    if (!type || NON_TURN_RECORD_TYPES.has(type)) continue;
-    if (type === "user" && rec.isMeta === true) continue;
+    // Only actual user/assistant turn records decide whether a reply is in flight.
+    // Trailing metadata records (cost-state, permission-mode, summary, system,
+    // last-prompt, progress, etc.) must never lock an idle background CLI.
     if (type === "assistant") {
       const message = isRecord(rec.message) ? rec.message : null;
       const content = message && Array.isArray(message.content) ? message.content : [];
       const blocks = content.filter(isRecord);
       const hasToolUse = blocks.some((b) => b.type === "tool_use");
-      const endTurn = message?.stop_reason === "end_turn";
+      const stopReason = typeof message?.stop_reason === "string" ? message.stop_reason : "";
+      const closed = CLOSED_STOP_REASONS.has(stopReason);
       // A closed turn is a plain assistant text reply with no pending tool work.
-      return !endTurn || hasToolUse;
+      return !closed || hasToolUse;
     }
-    // Any non-meta user prompt or tool_result after the last assistant reply
-    // means the turn is still open.
-    return true;
+    if (type === "user") {
+      if (rec.isMeta === true) continue;
+      if (isClaudeInterruptedUserRecord(rec)) return false;
+      return true;
+    }
   }
   return false;
 }

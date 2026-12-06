@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
@@ -189,15 +190,57 @@ function rowToThread(
   };
 }
 
+interface StoreStatements {
+  getThread: Database.Statement<[string]>;
+  pendingByThread: Database.Statement<[]>;
+  roomsByThread: Database.Statement<[]>;
+  pendingForOne: Database.Statement<[string]>;
+  roomsForOne: Database.Statement<[string]>;
+  listAllThreads: Database.Statement<[]>;
+}
+
+const storeStmtCache = new WeakMap<DB, StoreStatements>();
+
+function getStoreStmts(db: DB): StoreStatements {
+  let cached = storeStmtCache.get(db);
+  if (!cached) {
+    cached = {
+      getThread: db.prepare<[string]>(
+        `SELECT t.*, p.name AS project_name,
+                (SELECT COUNT(*) FROM thread_approvals a WHERE a.thread_id = t.id AND a.state = 'pending') AS pending_count,
+                (SELECT GROUP_CONCAT(room_id) FROM (SELECT room_id FROM room_members rm WHERE rm.thread_id = t.id ORDER BY room_id ASC)) AS room_ids_csv
+         FROM agent_threads t
+         LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.id = ?`,
+      ),
+      pendingByThread: db.prepare<[]>(
+        `SELECT thread_id, COUNT(*) AS n FROM thread_approvals WHERE state = 'pending' GROUP BY thread_id`,
+      ),
+      roomsByThread: db.prepare<[]>(
+        `SELECT thread_id, room_id FROM room_members ORDER BY room_id ASC`,
+      ),
+      pendingForOne: db.prepare<[string]>(
+        `SELECT COUNT(*) AS n FROM thread_approvals WHERE thread_id = ? AND state = 'pending'`,
+      ),
+      roomsForOne: db.prepare<[string]>(
+        `SELECT room_id FROM room_members WHERE thread_id = ? ORDER BY room_id ASC`,
+      ),
+      listAllThreads: db.prepare<[]>(
+        `SELECT t.*, p.name AS project_name
+         FROM agent_threads t
+         LEFT JOIN projects p ON p.id = t.project_id
+         ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
+      ),
+    };
+    storeStmtCache.set(db, cached);
+  }
+  return cached;
+}
+
 function toThread(db: DB, row: ThreadRow): AgentThread {
-  const pendingCount = (
-    db
-      .prepare(`SELECT COUNT(*) AS n FROM thread_approvals WHERE thread_id = ? AND state = 'pending'`)
-      .get(row.id) as { n: number }
-  ).n;
-  const roomRows = db
-    .prepare(`SELECT room_id FROM room_members WHERE thread_id = ? ORDER BY room_id ASC`)
-    .all(row.id) as Array<{ room_id: number }>;
+  const stmts = getStoreStmts(db);
+  const pendingCount = (stmts.pendingForOne.get(row.id) as { n: number }).n;
+  const roomRows = stmts.roomsForOne.all(row.id) as Array<{ room_id: number }>;
   return rowToThread(
     row,
     pendingCount,
@@ -213,17 +256,14 @@ function hydrateThreads(db: DB, rows: ThreadRow[]): AgentThread[] {
   if (rows.length === 0) return [];
   if (rows.length === 1) return [toThread(db, rows[0])];
 
+  const stmts = getStoreStmts(db);
   const pendingByThread = new Map<string, number>();
-  for (const r of db
-    .prepare(`SELECT thread_id, COUNT(*) AS n FROM thread_approvals WHERE state = 'pending' GROUP BY thread_id`)
-    .all() as Array<{ thread_id: string; n: number }>) {
+  for (const r of stmts.pendingByThread.all() as Array<{ thread_id: string; n: number }>) {
     pendingByThread.set(r.thread_id, r.n);
   }
 
   const roomsByThread = new Map<string, number[]>();
-  for (const r of db
-    .prepare(`SELECT thread_id, room_id FROM room_members ORDER BY room_id ASC`)
-    .all() as Array<{ thread_id: string; room_id: number }>) {
+  for (const r of stmts.roomsByThread.all() as Array<{ thread_id: string; room_id: number }>) {
     const list = roomsByThread.get(r.thread_id);
     if (list) list.push(r.room_id);
     else roomsByThread.set(r.thread_id, [r.room_id]);
@@ -295,15 +335,14 @@ function toCheckpoint(row: CheckpointRow): ThreadCheckpoint {
 }
 
 export function getThread(db: DB, id: string): AgentThread | null {
-  const row = db
-    .prepare(
-      `SELECT t.*, p.name AS project_name
-       FROM agent_threads t
-       LEFT JOIN projects p ON p.id = t.project_id
-       WHERE t.id = ?`,
-    )
-    .get(id) as ThreadRow | undefined;
-  return row ? toThread(db, row) : null;
+  const row = getStoreStmts(db).getThread.get(id) as
+    | (ThreadRow & { pending_count?: number; room_ids_csv?: string | null })
+    | undefined;
+  if (!row) return null;
+  const roomIds = row.room_ids_csv
+    ? row.room_ids_csv.split(",").map((s) => Number(s))
+    : [];
+  return rowToThread(row, row.pending_count ?? 0, roomIds);
 }
 
 export function getThreadOwnerToken(db: DB, id: string): string | null {
@@ -317,6 +356,10 @@ export function listThreads(
   db: DB,
   opts: { project_id?: number; kind?: ThreadKind } = {},
 ): AgentThread[] {
+  if (opts.project_id === undefined && !opts.kind) {
+    const rows = getStoreStmts(db).listAllThreads.all() as ThreadRow[];
+    return hydrateThreads(db, rows);
+  }
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (opts.project_id !== undefined) {

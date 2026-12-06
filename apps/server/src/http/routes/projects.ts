@@ -9,7 +9,8 @@ import {
   searchProjectFiles,
 } from "../../core/projects.js";
 import { createTemplate, deleteTemplate, listTemplates } from "../../core/templates.js";
-import { clearCliProbeCache, probeLocalClis } from "../../core/cli-probe.js";
+import { clearCliProbeCache, probeLocalClisAsync } from "../../core/cli-probe.js";
+import { getLiveEventSeq } from "../../core/event-bus.js";
 import { getRuntimeSettings, saveRuntimeSettings } from "../../core/runtime-env.js";
 import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
@@ -23,64 +24,134 @@ import { resourceId, type ServerContext } from "../context.js";
 export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write } = ctx;
 
+  // Per-DB cached serialized payloads for heavy read endpoints (/workspace/tree, /graph).
+  // Keyed on SQLite total_changes + PRAGMA data_version (cross-process writes) +
+  // live-event sequence + remote thread state + active TTL setting so any local
+  // or external mutation invalidates instantaneously, while unchanged JSON
+  // preserves its ETag across revalidations for zero-byte 304 responses.
+  const totalChangesStmt = db.prepare<[]>(`SELECT total_changes() AS n`);
+  const remoteSig = (
+    remoteThreads: ReturnType<
+      NonNullable<ReturnType<typeof getFederationAggregator>>["getRemoteThreads"]
+    >,
+  ): string => {
+    if (remoteThreads.length === 0) return "0";
+    let sig = `${remoteThreads.length}`;
+    for (const t of remoteThreads) {
+      sig += `|${t.id}:${t.state}:${t.live ? 1 : 0}:${t.lock?.locked ? 1 : 0}`;
+    }
+    return sig;
+  };
+  const readPeerTtlMs = (): number => {
+    const raw = Number(process.env.CONFLUX_PEER_TTL_MS || 120_000);
+    return Number.isFinite(raw) && raw > 0 ? raw : 120_000;
+  };
+  const readDbVersionKey = (remoteSignature: string, ttlMs: number): string => {
+    const localWrites = (totalChangesStmt.get() as { n: number }).n;
+    const crossProc = db.pragma("data_version", { simple: true }) as number;
+    return `${localWrites}:${crossProc}:${getLiveEventSeq()}:${remoteSignature}:${ttlMs}`;
+  };
+  interface SerializedCacheEntry {
+    key: string;
+    validUntilMs: number;
+    etag: string;
+    json: string;
+  }
+  let cacheRevision = 0;
+  let treeCache: SerializedCacheEntry | null = null;
+  let graphCache: SerializedCacheEntry | null = null;
+
   app.get("/healthz", async (_req, reply) =>
     reply.send({ ok: true, version: APP_VERSION, schema: "v2" }),
   );
 
-  app.get("/workspace/tree", async (_req, reply) => {
-    const manager = getThreadManager();
-    const threads = manager ? manager.listDecoratedThreads() : listThreads(db);
+  app.get("/workspace/tree", async (req, reply) => {
     const aggregator = getFederationAggregator(db);
     const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
-    const tree: WorkspaceTreeResponse = {
-      projects: listProjects(db),
-      threads: [...threads, ...remoteThreads],
-      rooms: listRooms(db),
-      workflows: listWorkflows(db),
-      pending_approvals: listPendingThreadApprovals(db),
-      cli_probes: probeLocalClis(db),
-    };
-    return reply.send(tree);
+    const probes = await probeLocalClisAsync(db);
+    const ttlMs = readPeerTtlMs();
+    const now = Date.now();
+    const cacheKey = `${readDbVersionKey(remoteSig(remoteThreads), ttlMs)}:${probes.length}`;
+    if (!treeCache || treeCache.key !== cacheKey || now >= treeCache.validUntilMs) {
+      const manager = getThreadManager();
+      const threads = manager ? manager.listDecoratedThreads() : listThreads(db);
+      const tree: WorkspaceTreeResponse = {
+        projects: listProjects(db),
+        threads: [...threads, ...remoteThreads],
+        rooms: listRooms(db),
+        workflows: listWorkflows(db),
+        pending_approvals: listPendingThreadApprovals(db),
+        cli_probes: probes,
+      };
+      const json = JSON.stringify(tree);
+      const etag =
+        treeCache && treeCache.json === json ? treeCache.etag : `W/"tree-${++cacheRevision}"`;
+      const validUntilMs = ttlMs < 1000 ? 0 : now + Math.min(5000, Math.floor(ttlMs / 4));
+      treeCache = { key: cacheKey, validUntilMs, etag, json };
+    }
+    reply.header("ETag", treeCache.etag);
+    reply.header("Cache-Control", "no-cache");
+    if (req.headers["if-none-match"] === treeCache.etag) {
+      return reply.code(304).send();
+    }
+    return reply.type("application/json; charset=utf-8").send(treeCache.json);
   });
 
-  app.get("/graph", async (_req, reply) => {
-    const graph = buildGraph(db);
+  app.get("/graph", async (req, reply) => {
     const aggregator = getFederationAggregator(db);
-    if (aggregator) {
-      // Remote federation nodes join the topology as first-class vertices,
-      // gated by liveness. The sender's verdict travels with the cached
-      // thread (skew-immune); only legacy senders without one fall back to
-      // the local TTL check. Offline/stopped/disconnected sessions are
-      // history, not topology.
-      for (const thread of aggregator.getRemoteThreads()) {
-        if (!(thread.live ?? computeThreadLive(thread))) continue;
-        graph.nodes.push({
-          id: thread.id,
-          name: thread.name,
-          kind: thread.kind,
-          runtime: thread.runtime,
-          state: thread.state,
-          host: thread.host,
-          incoming_call_mode: thread.incoming_call_mode,
-          external_session_id: thread.external_session_id ?? null,
-          project_id: null,
-          project_name: null,
-          workdir: thread.workdir,
-          worktree_branch: thread.worktree_branch,
-          pending_approvals: 0,
-          context_count: 0,
-          room_ids: [],
-          live: true,
-          remote_node_id: thread.remote_node_id ?? null,
-        });
+    const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+    const ttlMs = readPeerTtlMs();
+    const now = Date.now();
+    const cacheKey = readDbVersionKey(remoteSig(remoteThreads), ttlMs);
+    if (!graphCache || graphCache.key !== cacheKey || now >= graphCache.validUntilMs) {
+      const graph = buildGraph(db);
+      if (remoteThreads.length > 0) {
+        // Remote federation nodes join the topology as first-class vertices,
+        // gated by liveness. The sender's verdict travels with the cached
+        // thread (skew-immune); only legacy senders without one fall back to
+        // the local TTL check. Offline/stopped/disconnected sessions are
+        // history, not topology.
+        for (const thread of remoteThreads) {
+          if (!(thread.live ?? computeThreadLive(thread))) continue;
+          graph.nodes.push({
+            id: thread.id,
+            name: thread.name,
+            kind: thread.kind,
+            runtime: thread.runtime,
+            state: thread.state,
+            host: thread.host,
+            incoming_call_mode: thread.incoming_call_mode,
+            external_session_id: thread.external_session_id ?? null,
+            project_id: null,
+            project_name: null,
+            workdir: thread.workdir,
+            worktree_branch: thread.worktree_branch,
+            pending_approvals: 0,
+            context_count: 0,
+            room_ids: [],
+            live: true,
+            remote_node_id: thread.remote_node_id ?? null,
+          });
+        }
       }
+      const json = JSON.stringify(graph);
+      const etag =
+        graphCache && graphCache.json === json ? graphCache.etag : `W/"graph-${++cacheRevision}"`;
+      const validUntilMs = ttlMs < 1000 ? 0 : now + Math.min(5000, Math.floor(ttlMs / 4));
+      graphCache = { key: cacheKey, validUntilMs, etag, json };
     }
-    return reply.send(graph);
+    reply.header("ETag", graphCache.etag);
+    reply.header("Cache-Control", "no-cache");
+    if (req.headers["if-none-match"] === graphCache.etag) {
+      return reply.code(304).send();
+    }
+    return reply.type("application/json; charset=utf-8").send(graphCache.json);
   });
 
   app.get<{ Querystring: { refresh?: string } }>("/runtimes/probe", async (req, reply) => {
     const force = req.query.refresh === "1" || req.query.refresh === "true";
-    return reply.send({ runtimes: probeLocalClis(db, { force }) });
+    if (force) treeCache = null;
+    return reply.send({ runtimes: await probeLocalClisAsync(db, { force }) });
   });
 
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
@@ -88,6 +159,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   app.put<{ Body: Partial<RuntimeSettings> }>("/settings", async (req, reply) => {
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
     clearCliProbeCache();
+    treeCache = null;
     return reply.send({ settings });
   });
 

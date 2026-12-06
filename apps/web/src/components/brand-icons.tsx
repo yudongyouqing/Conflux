@@ -63,3 +63,53 @@ export function RuntimeGlyph({ runtime, size = 14, className }: { runtime: strin
   if (runtime === "antigravity") return <AntigravityIcon size={size} className={className} />;
   return <AcpIcon size={size} className={className} />;
 }
+
+export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | null): string {
+  if (runtime === "claude") return "Claude Code";
+  if (runtime === "codex") return "Codex";
+  if (runtime === "antigravity") {
+    if (sourceVariant === "antigravity-ide") return "AGY IDE";
+    if (sourceVariant === "antigravity-cli") return "AGY CLI";
+    return "Antigravity";
+  }
+  if (runtime === "acp") return "ACP";
+  return runtime;
+}
+
+export function runtimeToneClass(runtime: string): string {
+  if (runtime === "claude") return "border-warning/30 bg-warning-soft text-warning";
+  if (runtime === "codex") return "border-success/30 bg-success-soft text-success";
+  if (runtime === "antigravity") return "border-info/30 bg-info-soft text-info";
+  return "border-line-strong bg-elev text-ink-muted";
+}
+
+export function RuntimeBadge({
+  runtime,
+  sourceVariant,
+  size = "sm",
+  className = "",
+}: {
+  runtime: string;
+  sourceVariant?: string | null;
+  size?: "xs" | "sm" | "md";
+  className?: string;
+}) {
+  const label = runtimeDisplayLabel(runtime, sourceVariant);
+  const boxCls =
+    size === "xs"
+      ? "h-4 w-4 rounded"
+      : size === "md"
+        ? "h-6 w-6 rounded-md"
+        : "h-5 w-5 rounded-[5px]";
+  const iconSize = size === "xs" ? 10 : size === "md" ? 14 : 12;
+  return (
+    <span
+      title={label}
+      aria-label={label}
+      data-runtime-badge={runtime}
+      className={`inline-flex shrink-0 items-center justify-center border ${boxCls} ${runtimeToneClass(runtime)} ${className}`}
+    >
+      <RuntimeGlyph runtime={runtime} size={iconSize} />
+    </span>
+  );
+}

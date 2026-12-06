@@ -1,9 +1,12 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { promisify } from "node:util";
 import type { CliProbeEntry, RuntimeId } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { getRuntimeSettings } from "./runtime-env.js";
+
+const execFileAsync = promisify(execFile);
 
 const MODEL_CATALOG: Record<RuntimeId, string[]> = {
   claude: ["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
@@ -83,11 +86,108 @@ function readCliVersion(resolvedPath: string): string | null {
   }
 }
 
+async function readCliVersionAsync(resolvedPath: string): Promise<string | null> {
+  try {
+    const isCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(resolvedPath);
+    const { stdout } = isCmd
+      ? await execFileAsync(
+          process.env.comspec ?? "cmd.exe",
+          ["/d", "/s", "/c", `"${resolvedPath}" --version`],
+          {
+            encoding: "utf8",
+            timeout: 8000,
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            shell: false,
+          },
+        )
+      : await execFileAsync(resolvedPath, ["--version"], {
+          encoding: "utf8",
+          timeout: 8000,
+          windowsHide: true,
+          shell: false,
+        });
+    if (!stdout) return null;
+    const first = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean);
+    return first ? first.slice(0, 120) : null;
+  } catch {
+    return null;
+  }
+}
+
 let cachedProbes: { at: number; entries: CliProbeEntry[] } | null = null;
+let inFlightProbe: Promise<CliProbeEntry[]> | null = null;
 // Installed CLI binaries and versions rarely change mid-session; 10 minutes
-// avoids running synchronous `--version` subprocesses every minute on the
-// HTTP event loop (manual refresh & settings save still invalidate at once).
+// avoids running `--version` subprocesses repeatedly (manual refresh & settings
+// save still invalidate at once).
 const PROBE_TTL_MS = 10 * 60_000;
+
+/**
+ * Non-blocking parallel CLI probe: runs `--version` checks concurrently via
+ * async `execFile` with single-flight coalescing so `/workspace/tree` never
+ * blocks the HTTP event loop for >1s on cold startup.
+ */
+export async function probeLocalClisAsync(
+  db?: DB,
+  opts: { force?: boolean } = {},
+): Promise<CliProbeEntry[]> {
+  if (!opts.force && cachedProbes && Date.now() - cachedProbes.at < PROBE_TTL_MS) {
+    return cachedProbes.entries;
+  }
+  if (!opts.force && inFlightProbe) {
+    return inFlightProbe;
+  }
+  const run = (async (): Promise<CliProbeEntry[]> => {
+    const settings = db ? getRuntimeSettings(db) : null;
+    const specs: Array<{ runtime: RuntimeId; executable: string }> = [
+      { runtime: "antigravity", executable: process.env.ANTIGRAVITY_PATH || settings?.antigravity_path || "agy" },
+      { runtime: "claude", executable: process.env.CLAUDE_PATH || settings?.claude_path || "claude" },
+      { runtime: "codex", executable: process.env.CODEX_PATH || settings?.codex_path || "codex" },
+      { runtime: "acp", executable: process.env.ACP_AGENT_PATH?.trim() || settings?.acp_path?.trim() || "" },
+    ];
+
+    const resolvedList = specs.map(({ runtime, executable }) => {
+      const resolved = !executable
+        ? null
+        : existsSync(executable) && isFile(executable)
+          ? resolve(executable)
+          : resolveExecutableOnPath(executable);
+      return { runtime, executable, resolved };
+    });
+
+    const uniquePaths = [...new Set(resolvedList.map((r) => r.resolved).filter((p): p is string => Boolean(p)))];
+    const versions = new Map<string, string | null>();
+    await Promise.all(
+      uniquePaths.map(async (p) => {
+        versions.set(p, await readCliVersionAsync(p));
+      }),
+    );
+
+    const entries: CliProbeEntry[] = resolvedList.map(({ runtime, executable, resolved }) => ({
+      runtime,
+      label: LABELS[runtime],
+      executable,
+      resolved_path: resolved,
+      available: resolved !== null,
+      version: resolved ? (versions.get(resolved) ?? null) : null,
+      models: MODEL_CATALOG[runtime],
+      supports_steer: true,
+    }));
+
+    cachedProbes = { at: Date.now(), entries };
+    return entries;
+  })();
+
+  inFlightProbe = run;
+  try {
+    return await run;
+  } finally {
+    if (inFlightProbe === run) inFlightProbe = null;
+  }
+}
 
 export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProbeEntry[] {
   if (!opts.force && cachedProbes && Date.now() - cachedProbes.at < PROBE_TTL_MS) {
@@ -135,6 +235,7 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
 
 export function clearCliProbeCache(): void {
   cachedProbes = null;
+  inFlightProbe = null;
 }
 
 export function getSameSeriesModels(runtime: RuntimeId): string[] {

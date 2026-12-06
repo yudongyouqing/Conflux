@@ -7,6 +7,7 @@ import {
   type GraphNode,
   type MessageStatus,
 } from "@conflux/shared";
+import type Database from "better-sqlite3";
 import { hostname } from "node:os";
 import type { DB } from "./db.js";
 import { listThreads } from "./threads/store.js";
@@ -14,6 +15,46 @@ import { getThreadManager } from "./threads/executor.js";
 import { computeThreadLive } from "./threads/live.js";
 
 const LOCAL_HOST = hostname() || "localhost";
+
+interface GraphStatements {
+  ctxCounts: Database.Statement<[]>;
+  edgesWithLastMessage: Database.Statement<[]>;
+}
+
+const graphStmtCache = new WeakMap<DB, GraphStatements>();
+
+function getGraphStmts(db: DB): GraphStatements {
+  let cached = graphStmtCache.get(db);
+  if (!cached) {
+    cached = {
+      ctxCounts: db.prepare<[]>(
+        `SELECT thread_id, COUNT(*) AS n FROM context_entries GROUP BY thread_id`,
+      ),
+      // O(1) PK join via edges.last_message_id; falls back to single indexed MAX(id)
+      // lookup via idx_messages_pair_id only if a row was inserted without last_message_id.
+      edgesWithLastMessage: db.prepare<[]>(
+        `SELECT e.rowid AS id, e.from_thread AS "from", e.to_thread AS "to",
+                e.weight, e.last_interact_at,
+                m.question AS last_message,
+                m.id AS last_message_id,
+                m.status AS last_status,
+                m.trace_id AS trace_id,
+                m.hop_count AS hop_count
+         FROM edges e
+         LEFT JOIN messages m
+           ON m.id = COALESCE(
+             e.last_message_id,
+             (SELECT m2.id FROM messages m2
+              WHERE m2.from_thread = e.from_thread AND m2.to_thread = e.to_thread
+              ORDER BY m2.id DESC LIMIT 1)
+           )
+         ORDER BY e.last_interact_at DESC`,
+      ),
+    };
+    graphStmtCache.set(db, cached);
+  }
+  return cached;
+}
 
 export function isThreadCurrentlyLive(thread: AgentThread, nowMs = Date.now()): boolean {
   return computeThreadLive(thread, { manager: getThreadManager(), nowMs });
@@ -40,10 +81,9 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
     ? allThreads
     : allThreads.filter((t) => isThreadCurrentlyLive(t, nowMs));
 
+  const stmts = getGraphStmts(db);
   const ctxCounts = new Map<string, number>();
-  for (const row of db
-    .prepare(`SELECT thread_id, COUNT(*) AS n FROM context_entries GROUP BY thread_id`)
-    .all() as Array<{ thread_id: string; n: number }>) {
+  for (const row of stmts.ctxCounts.all() as Array<{ thread_id: string; n: number }>) {
     ctxCounts.set(row.thread_id, row.n);
   }
 
@@ -66,29 +106,7 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
     live: isThreadCurrentlyLive(t, nowMs),
   }));
 
-  const rawEdges = db
-    .prepare(
-      `SELECT e.rowid AS id, e.from_thread AS "from", e.to_thread AS "to",
-              e.weight, e.last_interact_at,
-              (SELECT m.question FROM messages m
-               WHERE m.from_thread = e.from_thread AND m.to_thread = e.to_thread
-               ORDER BY m.id DESC LIMIT 1) AS last_message,
-              (SELECT m.id FROM messages m
-               WHERE m.from_thread = e.from_thread AND m.to_thread = e.to_thread
-               ORDER BY m.id DESC LIMIT 1) AS last_message_id,
-              (SELECT m.status FROM messages m
-               WHERE m.from_thread = e.from_thread AND m.to_thread = e.to_thread
-               ORDER BY m.id DESC LIMIT 1) AS last_status,
-              (SELECT m.trace_id FROM messages m
-               WHERE m.from_thread = e.from_thread AND m.to_thread = e.to_thread
-               ORDER BY m.id DESC LIMIT 1) AS trace_id,
-              (SELECT m.hop_count FROM messages m
-               WHERE m.from_thread = e.from_thread AND m.to_thread = e.to_thread
-               ORDER BY m.id DESC LIMIT 1) AS hop_count
-       FROM edges e
-       ORDER BY e.last_interact_at DESC`,
-    )
-    .all() as RawGraphEdgeRow[];
+  const rawEdges = stmts.edgesWithLastMessage.all() as RawGraphEdgeRow[];
 
   const knownIds = new Set(nodes.map((n) => n.id));
   if (

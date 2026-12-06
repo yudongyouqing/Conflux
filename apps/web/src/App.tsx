@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Columns2,
@@ -27,19 +27,28 @@ import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
-import {
-  incomingModeClass,
-  incomingModeLabel,
-  LiveMeshGraph,
-} from "./components/LiveMeshGraph";
-import { NewWorkspaceModal } from "./components/NewWorkspaceModal";
-import {
-  CallHistoryModal,
-  ConnectRemoteModal,
-} from "./components/ConnectAndHistoryModals";
-import { CommandPalette } from "./components/CommandPalette";
-import { SettingsView } from "./components/SettingsView";
+import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
+import { RuntimeBadge, runtimeDisplayLabel } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
+
+const LiveMeshGraph = lazy(() =>
+  import("./components/LiveMeshGraph").then((m) => ({ default: m.LiveMeshGraph })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+const NewWorkspaceModal = lazy(() =>
+  import("./components/NewWorkspaceModal").then((m) => ({ default: m.NewWorkspaceModal })),
+);
+const ConnectRemoteModal = lazy(() =>
+  import("./components/ConnectAndHistoryModals").then((m) => ({ default: m.ConnectRemoteModal })),
+);
+const CallHistoryModal = lazy(() =>
+  import("./components/ConnectAndHistoryModals").then((m) => ({ default: m.CallHistoryModal })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
 
 const DEFAULT_DARK_THEME = BUILTIN_THEMES[0].name;
 const DEFAULT_LIGHT_THEME = BUILTIN_THEMES[1].name;
@@ -81,22 +90,6 @@ export default function App() {
   useLiveEvents(true);
   const qc = useQueryClient();
 
-  const treeQuery = useWorkspaceTree();
-  const graphQuery = useGraph();
-  const networkQuery = useNetworkInfo();
-  const activeCallsQuery = useMeshCalls("active");
-  const allCallsQuery = useMeshCalls("all");
-  const historyCallsQuery = useMeshCalls("history");
-
-  const projects = treeQuery.data?.projects ?? [];
-  const threads = treeQuery.data?.threads ?? [];
-  const cliProbes = treeQuery.data?.cli_probes ?? [];
-  const activeCalls = activeCallsQuery.data?.calls ?? [];
-  const allCalls = allCallsQuery.data?.calls ?? [];
-  const historyCalls = historyCallsQuery.data?.calls ?? [];
-  const network = networkQuery.data;
-  const localHostname = network?.hostname ?? "localhost";
-
   const [screen, setScreen] = useState<MainScreen>("workspace");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
@@ -107,6 +100,7 @@ export default function App() {
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitRightRef = useRef<HTMLDivElement | null>(null);
   const splitPctRef = useRef<number>(splitPct);
   splitPctRef.current = splitPct;
   const [forkModalOpen, setForkModalOpen] = useState(false);
@@ -119,7 +113,23 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
-  const [isDark, setIsDark] = useState<boolean>(() =>
+  const treeQuery = useWorkspaceTree();
+  const graphQuery = useGraph(screen === "graph");
+  const networkQuery = useNetworkInfo();
+  const activeCallsQuery = useMeshCalls("active");
+  const allCallsQuery = useMeshCalls("all");
+  const historyCallsQuery = useMeshCalls("history", historyOpen);
+
+  const projects = treeQuery.data?.projects ?? [];
+  const threads = treeQuery.data?.threads ?? [];
+  const cliProbes = treeQuery.data?.cli_probes ?? [];
+  const activeCalls = activeCallsQuery.data?.calls ?? [];
+  const allCalls = allCallsQuery.data?.calls ?? [];
+  const historyCalls = historyCallsQuery.data?.calls ?? [];
+  const network = networkQuery.data;
+  const localHostname = network?.hostname ?? "localhost";
+
+  const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
   );
 
@@ -172,11 +182,19 @@ export default function App() {
       if (rect.width <= 0) return;
       const rightPx = rect.right - ev.clientX;
       const pct = clampSplitPct((rightPx / rect.width) * 100);
-      setSplitPct(pct);
+      splitPctRef.current = pct;
+      // Mutate the CSS custom property directly during drag so resizing runs
+      // with zero React re-renders; commit final percentage on pointerup.
+      if (splitRightRef.current) {
+        splitRightRef.current.style.setProperty("--split-w", `${pct}%`);
+      } else {
+        setSplitPct(pct);
+      }
     };
 
     const onPointerUp = () => {
       setIsResizingSplit(false);
+      setSplitPct(splitPctRef.current);
       try {
         window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, String(splitPctRef.current));
       } catch {
@@ -235,22 +253,36 @@ export default function App() {
     return m ? ` :${m[1]}` : "";
   }, [activeThread?.preview_url]);
 
-  const handleToggleTheme = () => {
-    const nextDark = !isDark;
-    setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
-    setIsDark(nextDark);
-  };
+  const handleToggleTheme = useCallback(() => {
+    setIsDark((prev) => {
+      const nextDark = !prev;
+      setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
+      return nextDark;
+    });
+  }, []);
 
-  const handleApplyThemeChoice = (themeName: string | null) => {
+  const handleApplyThemeChoice = useCallback((themeName: string | null) => {
     setActiveCustomTheme(themeName);
     setIsDark(document.documentElement.dataset.theme !== "light");
-  };
+  }, []);
 
-  const handleEnterWorkspace = (threadId: string) => {
-    setActiveThreadId(threadId);
-    setScreen("workspace");
-    if (isSplit) setLeftTab("chat");
-  };
+  const handleEnterWorkspace = useCallback(
+    (threadId: string) => {
+      setActiveThreadId(threadId);
+      setScreen("workspace");
+      if (isSplit) setLeftTab("chat");
+    },
+    [isSplit],
+  );
+
+  const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleOpenHistory = useCallback(() => setHistoryOpen(true), []);
+  const handleOpenConnect = useCallback(() => setConnectOpen(true), []);
+  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((v) => !v), []);
+  const handleOpenNewWorkspace = useCallback(
+    (prefillDir?: string) => setNewWsModal({ open: true, prefillDir }),
+    [],
+  );
 
   const handleToggleSplit = (force?: boolean) => {
     const next = typeof force === "boolean" ? force : !isSplit;
@@ -357,11 +389,11 @@ export default function App() {
           activeCallCount={activeCalls.length}
           sidebarCollapsed={sidebarCollapsed}
           onSelectScreen={setScreen}
-          onOpenCommandPalette={() => setPaletteOpen(true)}
-          onOpenHistory={() => setHistoryOpen(true)}
-          onOpenConnect={() => setConnectOpen(true)}
+          onOpenCommandPalette={handleOpenCommandPalette}
+          onOpenHistory={handleOpenHistory}
+          onOpenConnect={handleOpenConnect}
           onToggleTheme={handleToggleTheme}
-          onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          onToggleSidebar={handleToggleSidebar}
         />
 
         {/* 2. Smooth Collapsible 272px Host -> Dir -> Workspace Sidebar */}
@@ -373,7 +405,7 @@ export default function App() {
           activeThreadId={activeThreadId}
           localHostname={localHostname}
           onSelectThread={handleEnterWorkspace}
-          onOpenNewWorkspace={(prefillDir) => setNewWsModal({ open: true, prefillDir })}
+          onOpenNewWorkspace={handleOpenNewWorkspace}
         />
 
         {/* 3. Main Area */}
@@ -388,13 +420,22 @@ export default function App() {
                   className="flex min-w-0 items-stretch overflow-x-auto"
                 >
                   <div className="flex shrink-0 items-center gap-2 border-r border-line px-3 text-xs text-ink-muted">
+                    {activeThread && (
+                      <RuntimeBadge
+                        runtime={activeThread.runtime}
+                        sourceVariant={activeThread.source_variant}
+                        size="xs"
+                      />
+                    )}
                     <strong className="font-semibold text-ink">
                       {activeThread ? activeThread.name : "未选择工作区"}
                     </strong>
                     {activeThread && (
                       <span className="hidden font-mono text-2xs text-ink-faint sm:inline">
                         {shortDirName(activeThread.workdir)} /{" "}
-                        {activeThread.worktree_branch || activeThread.base_branch || activeThread.runtime}
+                        {activeThread.worktree_branch ||
+                          activeThread.base_branch ||
+                          runtimeDisplayLabel(activeThread.runtime, activeThread.source_variant)}
                       </span>
                     )}
                   </div>
@@ -548,6 +589,7 @@ export default function App() {
 
                   {/* RIGHT RESIZABLE SPLIT PANE (Owns Git & PR | Terminal | Files | Preview | Companion Peer) */}
                   <div
+                    ref={splitRightRef}
                     data-testid="workspace-split-right"
                     data-open={isSplit ? "true" : "false"}
                     style={{ ["--split-w" as string]: `${splitPct}%` }}
@@ -606,6 +648,11 @@ export default function App() {
                           <>
                             <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-2.5">
                               <div className="flex min-w-0 items-center gap-1.5">
+                                <RuntimeBadge
+                                  runtime={companionThread.runtime}
+                                  sourceVariant={companionThread.source_variant}
+                                  size="xs"
+                                />
                                 <span className="text-2xs text-ink-faint">同伴</span>
                                 <select
                                   data-testid="companion-peer-select"
@@ -686,18 +733,22 @@ export default function App() {
 
           {/* SCREEN B: CONFLUX LIVE MCP TOPOLOGY GRAPH */}
           {screen === "graph" && (
-            <LiveMeshGraph
-              graph={graphQuery.data ?? { nodes: [], edges: [] }}
-              activeCalls={activeCalls}
-              allCalls={allCalls}
-              localHostname={localHostname}
-              onEnterWorkspace={handleEnterWorkspace}
-            />
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载实时拓扑...</div>}>
+              <LiveMeshGraph
+                graph={graphQuery.data ?? { nodes: [], edges: [] }}
+                activeCalls={activeCalls}
+                allCalls={allCalls}
+                localHostname={localHostname}
+                onEnterWorkspace={handleEnterWorkspace}
+              />
+            </Suspense>
           )}
 
           {/* SCREEN C: SETTINGS */}
           {screen === "settings" && (
-            <SettingsView cliProbes={cliProbes} onSelectTheme={handleApplyThemeChoice} />
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载设置...</div>}>
+              <SettingsView cliProbes={cliProbes} onSelectTheme={handleApplyThemeChoice} />
+            </Suspense>
           )}
         </main>
       </div>
@@ -740,50 +791,60 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Modals */}
-      <NewWorkspaceModal
-        open={newWsModal.open}
-        onClose={() => setNewWsModal({ open: false })}
-        projects={projects}
-        defaultDir={newWsModal.prefillDir}
-        cliProbes={cliProbes}
-        onCreated={(thread) => {
-          void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-          handleEnterWorkspace(thread.id);
-        }}
-      />
+      {/* Modals (lazy-loaded on first open so they never bloat initial startup) */}
+      <Suspense fallback={null}>
+        {newWsModal.open && (
+          <NewWorkspaceModal
+            open={newWsModal.open}
+            onClose={() => setNewWsModal({ open: false })}
+            projects={projects}
+            defaultDir={newWsModal.prefillDir}
+            cliProbes={cliProbes}
+            onCreated={(thread) => {
+              void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+              handleEnterWorkspace(thread.id);
+            }}
+          />
+        )}
 
-      <ConnectRemoteModal
-        open={connectOpen}
-        onClose={() => setConnectOpen(false)}
-        network={network}
-      />
+        {connectOpen && (
+          <ConnectRemoteModal
+            open={connectOpen}
+            onClose={() => setConnectOpen(false)}
+            network={network}
+          />
+        )}
 
-      <CallHistoryModal
-        open={historyOpen}
-        onClose={() => setHistoryOpen(false)}
-        calls={historyCalls}
-      />
+        {historyOpen && (
+          <CallHistoryModal
+            open={historyOpen}
+            onClose={() => setHistoryOpen(false)}
+            calls={historyCalls}
+          />
+        )}
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        threads={threads}
-        activeThreadId={activeThreadId}
-        localHostname={localHostname}
-        isSplit={isSplit}
-        sidebarCollapsed={sidebarCollapsed}
-        onSelectThread={handleEnterWorkspace}
-        onOpenCompanion={handleOpenCompanionPeer}
-        onSelectTool={handleSelectToolFromPalette}
-        onSelectScreen={setScreen}
-        onOpenNewWorkspace={() => setNewWsModal({ open: true })}
-        onOpenConnect={() => setConnectOpen(true)}
-        onOpenHistory={() => setHistoryOpen(true)}
-        onToggleSplit={() => handleToggleSplit()}
-        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
-        onToggleTheme={handleToggleTheme}
-      />
+        {paletteOpen && (
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            threads={threads}
+            activeThreadId={activeThreadId}
+            localHostname={localHostname}
+            isSplit={isSplit}
+            sidebarCollapsed={sidebarCollapsed}
+            onSelectThread={handleEnterWorkspace}
+            onOpenCompanion={handleOpenCompanionPeer}
+            onSelectTool={handleSelectToolFromPalette}
+            onSelectScreen={setScreen}
+            onOpenNewWorkspace={() => setNewWsModal({ open: true })}
+            onOpenConnect={() => setConnectOpen(true)}
+            onOpenHistory={() => setHistoryOpen(true)}
+            onToggleSplit={() => handleToggleSplit()}
+            onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+            onToggleTheme={handleToggleTheme}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
