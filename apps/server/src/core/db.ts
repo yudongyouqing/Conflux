@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -392,6 +392,36 @@ CREATE TABLE IF NOT EXISTS audit_log (
   result         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+CREATE TABLE IF NOT EXISTS transcript_index_state (
+  thread_id       TEXT PRIMARY KEY REFERENCES agent_threads(id) ON DELETE CASCADE,
+  transcript_path TEXT NOT NULL,
+  runtime         TEXT NOT NULL,
+  file_size       INTEGER NOT NULL DEFAULT 0,
+  file_mtime_ms   REAL NOT NULL DEFAULT 0,
+  indexed_offset  INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transcript_entries (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id  TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+  item_id    TEXT NOT NULL,
+  role       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  tool_name  TEXT,
+  tool_input TEXT,
+  is_error   INTEGER NOT NULL DEFAULT 0,
+  timestamp  TEXT NOT NULL,
+  raw_offset INTEGER NOT NULL,
+  UNIQUE(thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_entries_thread_offset
+  ON transcript_entries(thread_id, raw_offset DESC, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_entries_fts
+  USING fts5(thread_id UNINDEXED, entry_id UNINDEXED, text, tokenize='unicode61');
 `;
 
 export function openDb(config: Config): DB {

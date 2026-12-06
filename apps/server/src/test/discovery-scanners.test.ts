@@ -21,7 +21,14 @@ import {
 import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
-import { findByRuntimeExternalSession, listThreads, updateThread } from "../core/threads/store.js";
+import {
+  findByRuntimeExternalSession,
+  insertThread,
+  listThreads,
+  pruneStaleEmptyExternalShells,
+  updateThread,
+} from "../core/threads/store.js";
+import { listProjects } from "../core/projects.js";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1111,5 +1118,107 @@ test("idle background CLI/IDE sessions stay unlocked; lock engages only during a
     rmSync(claudeHome, { recursive: true, force: true });
     rmSync(agyRoot, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("pruneStaleEmptyExternalShells removes old empty MCP ghosts & orphan non-Git dirs while preserving real history", () => {
+  const { db, cleanup } = makeDb();
+  const nonGitDir = tempDir("cfx-nongit-ghost-");
+  const gitDir = tempDir("cfx-git-keep-");
+  try {
+    const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    const now = new Date().toISOString();
+
+    // Seed one non-Git orphan project and one real Git project.
+    const nonGitProjId = Number(
+      db
+        .prepare(
+          `INSERT INTO projects (name, root_path, default_branch, is_git_repo, created_at, updated_at)
+           VALUES ('x20', ?, NULL, 0, ?, ?)`,
+        )
+        .run(nonGitDir, oldIso, oldIso).lastInsertRowid,
+    );
+    const gitProjId = Number(
+      db
+        .prepare(
+          `INSERT INTO projects (name, root_path, default_branch, is_git_repo, created_at, updated_at)
+           VALUES ('real-repo', ?, 'main', 1, ?, ?)`,
+        )
+        .run(gitDir, oldIso, oldIso).lastInsertRowid,
+    );
+
+    // 1. Stale empty external ghost shell -> MUST be pruned.
+    const ghost = insertThread(db, {
+      id: "ext-dead-ghost-1",
+      project_id: nonGitProjId,
+      name: "claude-x20",
+      kind: "external",
+      origin: "hook_mcp",
+      runtime: "claude",
+      workdir: nonGitDir,
+      transcript_path: null,
+    });
+    db.prepare(`UPDATE agent_threads SET last_seen_at = ?, heartbeat_at = NULL WHERE id = ?`).run(
+      oldIso,
+      ghost.id,
+    );
+
+    // 2. Stale external session WITH a real transcript -> MUST stay.
+    const withTranscript = insertThread(db, {
+      id: "real-transcript-1",
+      project_id: gitProjId,
+      name: "real session",
+      kind: "external",
+      origin: "observed",
+      runtime: "claude",
+      workdir: gitDir,
+      transcript_path: join(gitDir, "session.jsonl"),
+    });
+    db.prepare(`UPDATE agent_threads SET last_seen_at = ?, heartbeat_at = NULL WHERE id = ?`).run(
+      oldIso,
+      withTranscript.id,
+    );
+
+    // 3. Recent empty external session (< 24h) -> MUST stay.
+    const recentEmpty = insertThread(db, {
+      id: "ext-recent-1",
+      project_id: gitProjId,
+      name: "claude-live",
+      kind: "external",
+      origin: "hook_mcp",
+      runtime: "claude",
+      workdir: gitDir,
+      transcript_path: null,
+    });
+    db.prepare(`UPDATE agent_threads SET last_seen_at = ? WHERE id = ?`).run(now, recentEmpty.id);
+
+    // 4. Managed thread with no transcript -> MUST stay.
+    const managed = insertThread(db, {
+      id: "managed-keep-1",
+      project_id: gitProjId,
+      name: "managed",
+      kind: "managed",
+      origin: "managed",
+      runtime: "codex",
+      workdir: gitDir,
+    });
+    db.prepare(`UPDATE agent_threads SET last_seen_at = ? WHERE id = ?`).run(oldIso, managed.id);
+
+    const res = pruneStaleEmptyExternalShells(db);
+    assert.equal(res.prunedThreads, 1, "only stale empty external ghost shell is pruned");
+    assert.equal(res.prunedProjects, 1, "orphan non-Git project with 0 remaining threads is pruned");
+
+    const remainingIds = new Set(listThreads(db).map((t) => t.id));
+    assert.equal(remainingIds.has(ghost.id), false);
+    assert.equal(remainingIds.has(withTranscript.id), true);
+    assert.equal(remainingIds.has(recentEmpty.id), true);
+    assert.equal(remainingIds.has(managed.id), true);
+
+    const remainingProjNames = listProjects(db).map((p) => p.name);
+    assert.deepEqual(remainingProjNames, ["real-repo"], "real Git project stays intact");
+  } finally {
+    cleanup();
+    rmSync(nonGitDir, { recursive: true, force: true });
+    rmSync(gitDir, { recursive: true, force: true });
   }
 });

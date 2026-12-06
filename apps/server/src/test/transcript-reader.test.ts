@@ -18,7 +18,15 @@ import {
   readLinesFrom,
   readTailLines,
   readTranscript,
+  readTranscriptBefore,
 } from "../core/discovery/transcript-reader.js";
+import {
+  exportThreadAsMarkdown,
+  searchTranscripts,
+  syncThreadTranscriptIndex,
+} from "../core/discovery/transcript-index.js";
+import { appendThreadEvent, insertThread } from "../core/threads/store.js";
+import { makeDb } from "./helpers.js";
 
 const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.meta.url));
 
@@ -547,6 +555,24 @@ test("HTTP transcript sync + takeover: 409 while locked, worktree fork during lo
       takeover_mode: string;
     };
     assert.equal(gotSetting.takeover_mode, "worktree_fork");
+
+    // 8. FTS5 cross-session search and Markdown handoff export over HTTP.
+    const searchRes = (await (
+      await fetch(`${baseUrl}/transcripts/search?q=${encodeURIComponent("增量补充")}`)
+    ).json()) as { query: string; hits: Array<{ thread_id: string; snippet: string }> };
+    assert.equal(searchRes.hits.length > 0, true, "FTS5/CJK search finds observed transcript");
+    assert.equal(searchRes.hits[0].thread_id, observed.id);
+
+    const exportJson = (await (
+      await fetch(`${baseUrl}/threads/${observed.id}/export?format=markdown`)
+    ).json()) as { format: string; markdown: string; item_count: number };
+    assert.equal(exportJson.format, "markdown");
+    assert.ok(exportJson.markdown.includes("## User"));
+    assert.ok(exportJson.markdown.includes("登录 bug"));
+
+    const exportRaw = await fetch(`${baseUrl}/threads/${observed.id}/export?format=markdown&raw=1`);
+    assert.equal(exportRaw.status, 200);
+    assert.match(exportRaw.headers.get("content-type") ?? "", /text\/markdown/);
   } finally {
     unsubscribe();
     await app.close();
@@ -557,5 +583,140 @@ test("HTTP transcript sync + takeover: 409 while locked, worktree fork during lo
         // Windows may briefly hold WAL/worktree handles; temp dirs are disposable.
       }
     }
+  }
+});
+
+test("backward pagination, incremental SQLite FTS5 indexing, CJK search, and Markdown export", () => {
+  const { db, cleanup } = makeDb();
+  const dir = mkdtempSync(join(tmpdir(), "cfx-fts5-"));
+  try {
+    const file = join(dir, "long-session.jsonl");
+    const lines: string[] = [];
+    // Generate > 300 KB JSONL so initial tail read triggers has_more_before = true.
+    for (let i = 0; i < 420; i++) {
+      const marker = i === 4 ? "EARLY_UNIQUE_TOKEN_404" : i === 410 ? "LATE_UNIQUE_TOKEN_909" : "";
+      const cjk = i === 12 ? "排查数据库连接池死锁问题" : "";
+      lines.push(
+        JSON.stringify({
+          type: i % 2 === 0 ? "user" : "assistant",
+          message: {
+            content:
+              i % 2 === 0
+                ? `turn-${i} ${marker} ${cjk} ${"x".repeat(650)}`
+                : [{ type: "text", text: `reply-${i} ${"y".repeat(650)}` }],
+          },
+          timestamp: `2026-12-06T00:00:${String(i % 60).padStart(2, "0")}Z`,
+        }),
+      );
+    }
+    writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+
+    // 1. Initial tail read reports has_more_before + oldest_offset; backward pagination reaches BOF.
+    const tail = readTranscript(
+      { thread_id: "thr-long", runtime: "claude", transcript_path: file },
+      { cursor: 0, limit: 100 },
+    );
+    assert.equal(tail.has_more_before, true);
+    assert.ok(tail.oldest_offset && tail.oldest_offset > 0);
+
+    let cursorBefore = tail.oldest_offset!;
+    let foundEarly = tail.items.some((i) => i.text.includes("EARLY_UNIQUE_TOKEN_404"));
+    let rounds = 0;
+    while (!foundEarly && cursorBefore > 0 && rounds < 10) {
+      const prev = readTranscriptBefore(
+        { thread_id: "thr-long", runtime: "claude", transcript_path: file },
+        cursorBefore,
+        { limit: 150 },
+      );
+      if (prev.items.some((i) => i.text.includes("EARLY_UNIQUE_TOKEN_404"))) {
+        foundEarly = true;
+      }
+      if (!prev.has_more_before || (prev.oldest_offset ?? 0) >= cursorBefore) break;
+      cursorBefore = prev.oldest_offset!;
+      rounds++;
+    }
+    assert.equal(foundEarly, true, "backward pagination must reach early turns before the 256KB tail");
+
+    // 2. Incremental SQLite FTS5 indexing (external JSONL + managed thread_events).
+    const extThread = insertThread(db, {
+      name: "Long External Session",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: file,
+    });
+    const firstSync = syncThreadTranscriptIndex(db, {
+      thread_id: extThread.id,
+      runtime: "claude",
+      transcript_path: file,
+    });
+    assert.equal(firstSync.indexed > 0, true);
+    const noopSync = syncThreadTranscriptIndex(db, {
+      thread_id: extThread.id,
+      runtime: "claude",
+      transcript_path: file,
+    });
+    assert.equal(noopSync.indexed, 0, "unchanged transcript must be a zero-write no-op");
+
+    // Append a brand new turn and confirm incremental sync indexes only the delta.
+    writeFileSync(
+      file,
+      `${JSON.stringify({
+        type: "user",
+        message: { content: "DELTA_APPENDED_TOKEN_777" },
+        timestamp: "2026-12-06T01:00:00Z",
+      })}\n`,
+      { flag: "a" },
+    );
+    const deltaSync = syncThreadTranscriptIndex(db, {
+      thread_id: extThread.id,
+      runtime: "claude",
+      transcript_path: file,
+    });
+    assert.equal(deltaSync.indexed, 1, "incremental append should parse only newly appended bytes");
+
+    // FTS5 English token search + CJK substring search.
+    const ftsEn = searchTranscripts(db, "DELTA_APPENDED_TOKEN_777", { warmUnindexed: false });
+    assert.equal(ftsEn.hits.length, 1);
+    assert.equal(ftsEn.hits[0].thread_id, extThread.id);
+
+    const ftsCjk = searchTranscripts(db, "数据库连接池死锁", { warmUnindexed: false });
+    assert.equal(ftsCjk.hits.length, 1);
+    assert.equal(ftsCjk.hits[0].thread_id, extThread.id);
+
+    // 3. Managed thread events are also searchable & exportable as Markdown.
+    const managedThread = insertThread(db, {
+      name: "Managed Codex Session",
+      kind: "managed",
+      runtime: "codex",
+      workdir: dir,
+    });
+    appendThreadEvent(db, {
+      threadId: managedThread.id,
+      runId: null,
+      type: "user",
+      payload: { text: "Please audit AUTH_TOKEN_ROTATION flow" },
+    });
+    appendThreadEvent(db, {
+      threadId: managedThread.id,
+      runId: null,
+      type: "text",
+      payload: { text: "Verified token rotation with zero leaks." },
+    });
+
+    const managedSearch = searchTranscripts(db, "AUTH_TOKEN_ROTATION", { warmUnindexed: false });
+    assert.equal(managedSearch.hits.length, 1);
+    assert.equal(managedSearch.hits[0].thread_id, managedThread.id);
+
+    const exported = exportThreadAsMarkdown(db, managedThread);
+    assert.equal(exported.format, "markdown");
+    assert.equal(exported.item_count, 2);
+    assert.ok(exported.markdown.includes("# Managed Codex Session"));
+    assert.ok(exported.markdown.includes("AUTH_TOKEN_ROTATION"));
+    assert.ok(exported.markdown.includes("Verified token rotation"));
+  } finally {
+    cleanup();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

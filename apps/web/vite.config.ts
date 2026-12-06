@@ -50,6 +50,7 @@ export default defineConfig({
       "/workspace": API_TARGET,
       "/projects": API_TARGET,
       "/threads": API_TARGET,
+      "/transcripts": API_TARGET,
       "/rooms": API_TARGET,
       "/mesh": API_TARGET,
       "/system": API_TARGET,

@@ -133,11 +133,15 @@ export default function App() {
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
   );
 
-  // Auto-select first local managed workspace (falling back to first live peer)
+  // Auto-select first live session, falling back to managed or readable history
   useEffect(() => {
     if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
     if (threads.length > 0) {
-      const preferred = threads.find((t) => t.kind === "managed") ?? threads[0];
+      const preferred =
+        threads.find((t) => t.live === true) ??
+        threads.find((t) => t.kind === "managed") ??
+        threads.find((t) => t.transcript_available === true) ??
+        threads[0];
       setActiveThreadId(preferred.id);
     }
   }, [activeThreadId, threads]);

@@ -10,7 +10,12 @@ import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { logger } from "../../log.js";
 import { MicaCliError } from "../../core/mica/client.js";
 import { getMicaBridge } from "../../core/mica/watcher.js";
-import { readTranscript } from "../../core/discovery/transcript-reader.js";
+import { readTranscript, readTranscriptBefore } from "../../core/discovery/transcript-reader.js";
+import {
+  exportThreadAsMarkdown,
+  searchTranscripts,
+  syncThreadTranscriptIndex,
+} from "../../core/discovery/transcript-index.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { parseRemoteThreadId } from "../../core/federation/types.js";
 import { getSetting, setSetting } from "../../core/runtime-env.js";
@@ -463,39 +468,99 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
 
   // ---- Local discovery: transcript sync, archive & unified-lock takeover ----
 
-  app.get<{ Params: { id: string }; Querystring: { cursor?: string; limit?: string } }>(
-    "/threads/:id/transcript",
-    async (req, reply) => {
-      const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
-      const limit = req.query.limit ? Number(req.query.limit) : 400;
-      const aggregator = getFederationAggregator(db);
-      if (parseRemoteThreadId(req.params.id) && aggregator) {
-        const remoteRes = await aggregator.fetchRemoteTranscript(
-          req.params.id,
-          Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
-          Number.isFinite(limit) ? limit : 400,
-        );
-        if (!remoteRes) return sendHttpError(reply, 502, "远程节点 transcript 拉取失败");
-        return reply.send(remoteRes);
-      }
-      const thread = getThread(db, req.params.id);
-      if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const coordinator = getDiscoveryCoordinator(db);
-      coordinator?.markThreadActive(thread.id);
-      const res = readTranscript(
+  app.get<{
+    Params: { id: string };
+    Querystring: { cursor?: string; before?: string; limit?: string };
+  }>("/threads/:id/transcript", async (req, reply) => {
+    const cursor = req.query.cursor ? Number(req.query.cursor) : 0;
+    const before = req.query.before ? Number(req.query.before) : 0;
+    const limit = req.query.limit ? Number(req.query.limit) : 400;
+    const safeLimit = Number.isFinite(limit) ? limit : 400;
+    const aggregator = getFederationAggregator(db);
+    if (parseRemoteThreadId(req.params.id) && aggregator) {
+      const remoteRes = await aggregator.fetchRemoteTranscript(
+        req.params.id,
+        Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+        safeLimit,
+      );
+      if (!remoteRes) return sendHttpError(reply, 502, "远程节点 transcript 拉取失败");
+      return reply.send(remoteRes);
+    }
+    const thread = getThread(db, req.params.id);
+    if (!thread) return sendHttpError(reply, 404, "thread not found");
+    const coordinator = getDiscoveryCoordinator(db);
+    coordinator?.markThreadActive(thread.id);
+
+    // Backward history pagination: fetch items strictly before `before` byte offset.
+    if (Number.isFinite(before) && before > 0) {
+      const res = readTranscriptBefore(
         {
           thread_id: thread.id,
           runtime: thread.runtime,
           transcript_path: thread.transcript_path ?? null,
         },
-        {
-          cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
-          limit: Number.isFinite(limit) ? limit : 400,
-        },
+        before,
+        { limit: safeLimit },
       );
       return reply.send(res);
+    }
+
+    const res = readTranscript(
+      {
+        thread_id: thread.id,
+        runtime: thread.runtime,
+        transcript_path: thread.transcript_path ?? null,
+      },
+      {
+        cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+        limit: safeLimit,
+      },
+    );
+    // Keep SQLite FTS5 index warm incrementally for opened transcripts.
+    if (thread.transcript_path) {
+      try {
+        syncThreadTranscriptIndex(db, {
+          thread_id: thread.id,
+          runtime: thread.runtime,
+          transcript_path: thread.transcript_path,
+        });
+      } catch (err) {
+        logger.debug({ err, threadId: thread.id }, "transcript index sync skipped");
+      }
+    }
+    return reply.send(res);
+  });
+
+  app.get<{ Querystring: { q?: string; thread_id?: string; limit?: string } }>(
+    "/transcripts/search",
+    async (req, reply) => {
+      const q = (req.query.q ?? "").trim();
+      const limit = req.query.limit ? Number(req.query.limit) : 30;
+      const result = searchTranscripts(db, q, {
+        ...(req.query.thread_id ? { threadId: req.query.thread_id } : {}),
+        limit: Number.isFinite(limit) ? limit : 30,
+      });
+      return reply.send(result);
     },
   );
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { format?: string; include_tools?: string; include_thinking?: string; limit?: string; raw?: string };
+  }>("/threads/:id/export", async (req, reply) => {
+    const thread = getThread(db, req.params.id);
+    if (!thread) return sendHttpError(reply, 404, "thread not found");
+    const limit = req.query.limit ? Number(req.query.limit) : 300;
+    const exported = exportThreadAsMarkdown(db, thread, {
+      includeTools: req.query.include_tools !== "0" && req.query.include_tools !== "false",
+      includeThinking: req.query.include_thinking === "1" || req.query.include_thinking === "true",
+      limit: Number.isFinite(limit) ? limit : 300,
+    });
+    if (req.query.raw === "1" || req.query.raw === "true") {
+      return reply.type("text/markdown; charset=utf-8").send(exported.markdown);
+    }
+    return reply.send(exported);
+  });
 
   app.get<{ Querystring: { q?: string; runtime?: string; limit?: string } }>(
     "/threads/archive",

@@ -230,6 +230,62 @@ export interface ThreadTranscriptResponse {
   /** Byte offset for incremental polling / SSE sync. */
   next_cursor: number;
   has_more_before: boolean;
+  /** Earliest byte offset among returned items (pass to `?before=` to paginate backward). */
+  oldest_offset?: number;
+}
+
+export type CanonicalEventKind =
+  | "user"
+  | "text"
+  | "thinking"
+  | "tool_use"
+  | "tool_result"
+  | "approval"
+  | "summary"
+  | "status"
+  | "error";
+
+/** Unified event model bridging managed `ThreadEvent`s and external `TranscriptItem`s. */
+export interface CanonicalSessionEvent {
+  id: string;
+  source: "managed" | "transcript";
+  role: TranscriptRole;
+  kind: CanonicalEventKind;
+  text: string;
+  tool_name?: string | null;
+  tool_input?: string | null;
+  is_error?: boolean;
+  timestamp: string;
+  raw_offset?: number;
+  seq?: number;
+  run_id?: number | null;
+}
+
+export interface TranscriptSearchHit {
+  thread_id: string;
+  thread_name: string;
+  runtime: RuntimeId;
+  source_variant?: string | null;
+  workdir: string;
+  role: TranscriptRole;
+  kind: TranscriptItemKind;
+  snippet: string;
+  timestamp: string;
+  raw_offset: number;
+}
+
+export interface TranscriptSearchResponse {
+  query: string;
+  hits: TranscriptSearchHit[];
+}
+
+export interface ThreadExportResponse {
+  thread_id: string;
+  title: string;
+  runtime: RuntimeId;
+  format: "markdown";
+  markdown: string;
+  item_count: number;
 }
 
 export interface ArchivedSessionSummary {
