@@ -1,0 +1,22 @@
+name: Chore / Docs / Refactor
+description: Maintenance, CI/CD, documentation, or non-behavioral refactoring task
+title: "chore: "
+labels: ["chore"]
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective
+      description: What needs to be cleaned up, documented, or automated, and why?
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Done Criteria
+      placeholder: |
+        - [ ] Deliverable 1
+        - [ ] Repo checks / CI green
+    validations:
+      required: true

@@ -1,0 +1,38 @@
+name: Feature Request
+description: Propose a new capability or UX improvement for Conflux
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: background
+    attributes:
+      label: Background & Problem
+      description: What real workflow pain or gap does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed Scope
+      description: Key behaviors, APIs, or UI flows included in this change.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints & Out of Scope
+      description: Hard technical constraints (e.g. native SDK/protocol priority) and what this issue explicitly does NOT cover.
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      placeholder: |
+        - [ ] Behavior 1 verified
+        - [ ] Tests cover key paths and edge cases
+    validations:
+      required: true

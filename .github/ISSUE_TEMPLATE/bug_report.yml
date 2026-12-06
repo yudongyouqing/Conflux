@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug, regression, or unexpected behavior in Conflux
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem Summary
+      description: Briefly describe what went wrong and how it impacts your workflow.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      multiple: true
+      options:
+        - Web UI (apps/web)
+        - Server / API / SQLite (apps/server)
+        - Session Discovery / Locking
+        - Managed Runtime (Claude / Codex / ACP)
+        - Desktop App (Tauri)
+        - Federation / MCP / Hooks
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node version, runtime versions (Claude Code / Codex / Antigravity).
+      placeholder: "Windows 11 / macOS 15, Node 22, Claude 2.x, Codex 0.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      placeholder: |
+        1. Start Conflux ...
+        2. Open session ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: |
+        - Expected: ...
+        - Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs, Screenshots, or Root-Cause Notes
+      description: Optional console logs, server logs, or screenshots.
+    validations:
+      required: false
