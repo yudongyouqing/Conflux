@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AgentThread } from "@conflux/shared";
+import type { AgentThread, TranscriptSearchHit } from "@conflux/shared";
+import { api } from "../api";
 import {
   Columns2,
   Contrast,
@@ -42,7 +43,7 @@ export interface CommandPaletteProps {
 
 interface PaletteItem {
   id: string;
-  group: "工作区与同伴" | "当前工作区工具" | "快捷操作";
+  group: "工作区与同伴" | "会话内容命中" | "当前工作区工具" | "快捷操作";
   title: string;
   subtitle?: string;
   keywords: string;
@@ -88,6 +89,7 @@ export function CommandPalette({
   onToggleTheme,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const [ftsHits, setFtsHits] = useState<TranscriptSearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -97,10 +99,35 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     setQuery("");
+    setFtsHits([]);
     setSelectedIndex(0);
     const id = window.setTimeout(() => inputRef.current?.focus(), 0);
     return () => window.clearTimeout(id);
   }, [open]);
+
+  // Cross-session SQLite FTS5 content search when query >= 2 chars.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || trimmed.length < 2) {
+      setFtsHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .searchTranscripts(trimmed, { limit: 8 })
+        .then((res) => {
+          if (!cancelled) setFtsHits(res.hits ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setFtsHits([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
     const items: PaletteItem[] = [];
@@ -282,11 +309,25 @@ export function CommandPalette({
     const q = query.trim().toLowerCase();
     if (!q) return allItems;
     const tokens = q.split(/\s+/).filter(Boolean);
-    return allItems.filter((item) => {
+    const localMatches = allItems.filter((item) => {
       const hay = `${item.title} ${item.subtitle ?? ""} ${item.keywords}`.toLowerCase();
       return tokens.every((tok) => hay.includes(tok));
     });
-  }, [allItems, query]);
+    const ftsItems: PaletteItem[] = ftsHits.map((hit, idx) => ({
+      id: `fts-${hit.thread_id}-${hit.raw_offset}-${idx}`,
+      group: "会话内容命中",
+      title: hit.thread_name,
+      subtitle: hit.snippet,
+      keywords: hit.snippet,
+      badge: hit.role === "user" ? "用户" : hit.role === "tool" ? "工具" : "回复",
+      runtime: hit.runtime,
+      onRun: () => {
+        onSelectThread(hit.thread_id);
+        onClose();
+      },
+    }));
+    return [...localMatches, ...ftsItems];
+  }, [allItems, ftsHits, query, onSelectThread, onClose]);
 
   useEffect(() => {
     setSelectedIndex(0);

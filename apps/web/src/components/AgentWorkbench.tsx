@@ -11,6 +11,7 @@ import type {
   ThreadApproval,
   ThreadCheckpoint,
   ThreadEvent,
+  ThreadTranscriptResponse,
   TranscriptItem,
 } from "@conflux/shared";
 import {
@@ -844,6 +845,56 @@ export function AgentWorkbench({
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
 
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [exportingMd, setExportingMd] = useState(false);
+
+  const handleLoadOlderTranscript = async () => {
+    const current = transcriptQuery.data;
+    if (!current || loadingOlder) return;
+    const before =
+      current.oldest_offset ??
+      (current.items.length > 0 ? current.items[0].raw_offset : 0);
+    if (!before || before <= 0) return;
+    setLoadingOlder(true);
+    try {
+      const older = await api.getThreadTranscriptBefore(threadId, before, 200);
+      qc.setQueryData<ThreadTranscriptResponse>(["thread-transcript", threadId], (prev) => {
+        if (!prev) return older;
+        const seen = new Set(prev.items.map((i) => i.id));
+        const prepended = older.items.filter((i) => !seen.has(i.id));
+        return {
+          ...prev,
+          items: [...prepended, ...prev.items],
+          has_more_before: older.has_more_before,
+          oldest_offset: older.oldest_offset ?? prev.oldest_offset,
+        };
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const handleExportMarkdown = async () => {
+    if (exportingMd) return;
+    setExportingMd(true);
+    setActionError(null);
+    try {
+      const res = await api.exportThreadMarkdown(threadId);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(res.markdown);
+        setActionNotice(`已复制 Markdown 交接文档（${res.item_count} 条记录）`);
+      } else {
+        setActionNotice(`已生成 Markdown 交接文档（${res.item_count} 条记录）`);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingMd(false);
+    }
+  };
+
   const handleTimelineScroll = () => {
     const el = timelineRef.current;
     if (!el) return;
@@ -1126,10 +1177,21 @@ export function AgentWorkbench({
               {transcriptQuery.data?.has_more_before && (
                 <div
                   data-testid="transcript-truncated-banner"
-                  className="flex items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/25 px-3 py-1.5 text-2xs text-warning"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning-soft/25 px-3 py-1.5 text-2xs text-warning"
                 >
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
-                  <span>该会话记录过长，仅展示最近一段（更早内容仍在原工具的本地文件中）。</span>
+                  <span className="inline-flex items-center gap-2">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span>该会话记录过长，当前展示最近一段，可按需向上加载更早历史。</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="transcript-load-older-btn"
+                    disabled={loadingOlder}
+                    onClick={() => void handleLoadOlderTranscript()}
+                    className="rounded border border-warning/40 bg-surface px-2 py-0.5 font-medium text-warning hover:bg-warning-soft disabled:opacity-50"
+                  >
+                    {loadingOlder ? "加载中..." : "加载更早历史"}
+                  </button>
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
@@ -1145,6 +1207,16 @@ export function AgentWorkbench({
                   className="rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink"
                 >
                   {toolsOpen ? "全部折叠工具调用" : "全部展开工具调用"}
+                </button>
+                <button
+                  type="button"
+                  data-testid="export-markdown-btn"
+                  disabled={exportingMd}
+                  onClick={() => void handleExportMarkdown()}
+                  className="inline-flex items-center gap-1 rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>{exportingMd ? "导出中..." : "导出 MD"}</span>
                 </button>
                 {copiedNotice && <span className="text-success">已复制</span>}
                 <input

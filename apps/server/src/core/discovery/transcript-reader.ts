@@ -655,12 +655,73 @@ export function parserForRuntime(runtime: RuntimeId): TranscriptLineParser {
   }
 }
 
+/**
+ * Read complete JSONL lines strictly before `beforeOffset` within a bounded
+ * backward window (`maxBytes`, default 256 KB). Aligns the start to the next
+ * newline whenever `start > 0` so partial records are never split.
+ */
+export function readLinesBefore(
+  path: string,
+  beforeOffset: number,
+  maxBytes = INITIAL_TAIL_BYTES,
+): { lines: TailLine[]; startOffset: number; hasMoreBefore: boolean } {
+  if (!Number.isFinite(beforeOffset) || beforeOffset <= 0) {
+    return { lines: [], startOffset: 0, hasMoreBefore: false };
+  }
+  let fd: number | -1;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return { lines: [], startOffset: 0, hasMoreBefore: false };
+  }
+  try {
+    const size = fstatSync(fd).size;
+    const end = Math.min(size, Math.floor(beforeOffset));
+    if (end <= 0) return { lines: [], startOffset: 0, hasMoreBefore: false };
+    let start = Math.max(0, end - maxBytes);
+    const hasMoreBefore = start > 0;
+    if (start > 0) {
+      const probeLen = Math.min(64 * 1024, end - start);
+      const probe = Buffer.allocUnsafe(probeLen);
+      const probeRead = readSync(fd, probe, 0, probeLen, start);
+      const nl = probe.subarray(0, probeRead).indexOf(0x0a);
+      if (nl >= 0) start = start + nl + 1;
+      else start = end;
+    }
+    const readLen = end - start;
+    if (readLen <= 0) return { lines: [], startOffset: start, hasMoreBefore };
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync(fd, buf, 0, readLen, start);
+    const slice = bytesRead === readLen ? buf : buf.subarray(0, bytesRead);
+    const lines: TailLine[] = [];
+    let lineStart = 0;
+    for (let i = 0; i < slice.length; i++) {
+      if (slice[i] !== 0x0a) continue;
+      if (i > lineStart) {
+        const lineEnd = slice[i - 1] === 0x0d ? i - 1 : i;
+        if (lineEnd > lineStart) {
+          lines.push({
+            text: slice.toString("utf8", lineStart, lineEnd),
+            offset: start + lineStart,
+            nextOffset: start + i + 1,
+          });
+        }
+      }
+      lineStart = i + 1;
+    }
+    return { lines, startOffset: start, hasMoreBefore };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 interface CachedTranscriptTail {
   size: number;
   mtimeMs: number;
   items: TranscriptItem[];
   next_cursor: number;
   has_more_before: boolean;
+  oldest_offset?: number;
 }
 
 const MAX_TRANSCRIPT_CACHE_ENTRIES = 64;
@@ -731,6 +792,7 @@ export function readTranscript(
         items: cached.items,
         next_cursor: cached.next_cursor,
         has_more_before: cached.has_more_before,
+        ...(cached.oldest_offset !== undefined ? { oldest_offset: cached.oldest_offset } : {}),
       };
     }
   }
@@ -763,6 +825,8 @@ export function readTranscript(
     nextCursor = line.nextOffset;
   }
 
+  const oldestOffset = items.length > 0 ? items[0].raw_offset : undefined;
+
   if (useCache) {
     if (transcriptTailCache.size >= MAX_TRANSCRIPT_CACHE_ENTRIES) {
       const oldestKey = transcriptTailCache.keys().next().value;
@@ -774,6 +838,7 @@ export function readTranscript(
       items,
       next_cursor: nextCursor,
       has_more_before: tail.hasMoreBefore,
+      ...(oldestOffset !== undefined ? { oldest_offset: oldestOffset } : {}),
     });
   }
 
@@ -783,5 +848,77 @@ export function readTranscript(
     items,
     next_cursor: nextCursor,
     has_more_before: tail.hasMoreBefore,
+    ...(oldestOffset !== undefined ? { oldest_offset: oldestOffset } : {}),
+  };
+}
+
+/**
+ * Backward pagination over an external JSONL transcript: returns up to `limit`
+ * parsed items strictly preceding `beforeOffset` in chronological order, along
+ * with the new `oldest_offset` and `has_more_before` flag.
+ */
+export function readTranscriptBefore(
+  input: {
+    thread_id: string;
+    runtime: RuntimeId;
+    transcript_path: string | null;
+  },
+  beforeOffset: number,
+  opts: { limit?: number } = {},
+): ThreadTranscriptResponse {
+  const base: ThreadTranscriptResponse = {
+    thread_id: input.thread_id,
+    runtime: input.runtime,
+    available: false,
+    items: [],
+    next_cursor: 0,
+    has_more_before: false,
+  };
+  if (!input.transcript_path) return base;
+  let size: number;
+  try {
+    size = statSync(input.transcript_path).size;
+  } catch {
+    return base;
+  }
+  const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
+  const parser = parserForRuntime(input.runtime);
+  const collected: TranscriptItem[] = [];
+  let cursorBefore = Math.min(size, Math.max(0, Math.floor(beforeOffset)));
+  let hasMoreBefore = false;
+
+  // Walk backward in up to 4 windows (1 MB max) until `limit` items are found
+  // or BOF is reached, so dense metadata regions never return an empty page.
+  for (let round = 0; round < 4 && cursorBefore > 0 && collected.length < limit; round++) {
+    const chunk = readLinesBefore(input.transcript_path, cursorBefore, INITIAL_TAIL_BYTES);
+    hasMoreBefore = chunk.hasMoreBefore;
+    const chunkItems: TranscriptItem[] = [];
+    for (const line of chunk.lines) {
+      const mapped = parser(line.text, line.offset);
+      for (const it of mapped) chunkItems.push(it);
+    }
+    if (chunkItems.length > 0) {
+      collected.unshift(...chunkItems);
+    }
+    if (chunk.startOffset >= cursorBefore) {
+      hasMoreBefore = false;
+      break;
+    }
+    cursorBefore = chunk.startOffset;
+  }
+
+  let items = collected;
+  if (items.length > limit) {
+    items = items.slice(items.length - limit);
+    hasMoreBefore = true;
+  }
+  const oldestOffset = items.length > 0 ? items[0].raw_offset : cursorBefore;
+  return {
+    ...base,
+    available: true,
+    items,
+    next_cursor: size,
+    has_more_before: hasMoreBefore && oldestOffset > 0,
+    oldest_offset: oldestOffset,
   };
 }

@@ -40,8 +40,10 @@ import {
   type ThreadApproval,
   type ThreadDetailResponse,
   type ThreadEvent,
+  type ThreadExportResponse,
   type ThreadRun,
   type ThreadTranscriptResponse,
+  type TranscriptSearchResponse,
   type WorkflowDefinition,
   type WorkflowRun,
   type WorkflowStepDefinition,
@@ -280,11 +282,31 @@ export const api = {
       `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
     ),
 
-  // Local session discovery: transcript sync, archive & unified-lock takeover
+  // Local session discovery: transcript sync, backward pagination, FTS5 search, export & takeover
   getThreadTranscript: (threadId: string, cursor = 0, limit = 400) =>
     request<ThreadTranscriptResponse>(
       `/threads/${threadId}/transcript?cursor=${cursor}&limit=${limit}`,
     ),
+  getThreadTranscriptBefore: (threadId: string, before: number, limit = 200) =>
+    request<ThreadTranscriptResponse>(
+      `/threads/${threadId}/transcript?before=${before}&limit=${limit}`,
+    ),
+  searchTranscripts: (q: string, opts: { thread_id?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams({ q });
+    if (opts.thread_id) qs.set("thread_id", opts.thread_id);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`);
+  },
+  exportThreadMarkdown: (
+    threadId: string,
+    opts: { includeTools?: boolean; includeThinking?: boolean; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams({ format: "markdown" });
+    if (opts.includeTools === false) qs.set("include_tools", "0");
+    if (opts.includeThinking) qs.set("include_thinking", "1");
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return request<ThreadExportResponse>(`/threads/${threadId}/export?${qs.toString()}`);
+  },
   searchArchiveSessions: (q: string, runtime?: string, limit = 50) => {
     const qs = new URLSearchParams();
     if (q) qs.set("q", q);
