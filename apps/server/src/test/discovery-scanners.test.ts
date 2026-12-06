@@ -980,3 +980,136 @@ test("codex process probe filters daemons, deduplicates node wrappers, and vouch
     rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
+
+test("idle background CLI/IDE sessions stay unlocked; lock engages only during active reply generation", () => {
+  const claudeHome = tempDir("cfx-claude-idle-");
+  const agyRoot = tempDir("cfx-agy-idle-");
+  const repo = tempDir("cfx-idle-repo-");
+  try {
+    // 1. Claude CLI open in background with trailing cost-state / permission-mode metadata after end_turn.
+    const claudeId = "sess-claude-idle-meta";
+    const claudeTranscript = join(claudeHome, "projects", "C--repo", `${claudeId}.jsonl`);
+    ensureFile(
+      claudeTranscript,
+      [
+        claudeUserLine("帮我看下代码").trim(),
+        claudeAssistantClosedLine("已经看完了。").trim(),
+        JSON.stringify({ type: "cost-state", totalCostUsd: 0.12 }),
+        JSON.stringify({ type: "permission-mode", mode: "default" }),
+      ].join("\n") + "\n",
+    );
+    ensureFile(
+      join(claudeHome, "sessions", `${claudeId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: claudeId, cwd: repo }),
+    );
+    touch(claudeTranscript);
+
+    const claudeScanner = createClaudeScanner({ claudeHome });
+    const claudeIdle = claudeScanner.scan().find((s) => s.external_session_id === claudeId)!;
+    assert.equal(
+      claudeIdle.lock.locked,
+      false,
+      "Claude trailing cost-state/permission-mode metadata after end_turn must not lock idle CLI",
+    );
+
+    // Claude interrupted by user (Esc/Ctrl+C) while CLI stays open -> unlocked.
+    writeFileSync(
+      claudeTranscript,
+      `${claudeUserLine("[Request interrupted by user]")}`,
+      { flag: "a" },
+    );
+    touch(claudeTranscript, Date.now() + 1000);
+    assert.equal(
+      claudeScanner.scan().find((s) => s.external_session_id === claudeId)!.lock.locked,
+      false,
+      "Claude interrupted prompt must not keep the session locked",
+    );
+
+    // Claude with live PID but silent > 5min on an abandoned open turn -> unlocked.
+    writeFileSync(claudeTranscript, claudeUserLine("卡住未结束"), { flag: "a" });
+    touch(claudeTranscript, Date.now() - 6 * 60 * 1000);
+    assert.equal(
+      claudeScanner.scan().find((s) => s.external_session_id === claudeId)!.lock.locked,
+      false,
+      "live background CLI silent beyond STALE_LOCK_TIMEOUT_MS must unlock",
+    );
+
+    // 2. AGY CLI/IDE open in background (live PID in presence lock + fresh mtime) after finished PLANNER_RESPONSE.
+    const agyId = "conv-agy-idle-bg";
+    const agyTranscript = join(agyRoot, "brain", agyId, ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      agyTranscript,
+      [
+        JSON.stringify({ type: "USER_INPUT", status: "DONE", content: "优化性能" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", content: "已完成优化。" }),
+      ].join("\n") + "\n",
+    );
+    ensureFile(join(agyRoot, "presence", `${agyId}.lock`), JSON.stringify({ pid: process.pid }));
+    touch(agyTranscript);
+
+    const agyScanner = createAgyScanner({ agyHomes: [{ root: agyRoot, variant: "antigravity-ide" }] });
+    const agyIdle = agyScanner.scan().find((s) => s.external_session_id === agyId)!;
+    assert.equal(agyIdle.presence_live, true, "live presence PID still keeps AGY session online");
+    assert.equal(
+      agyIdle.lock.locked,
+      false,
+      "finished PLANNER_RESPONSE unlocks immediately even with fresh mtime and background presence lock",
+    );
+
+    // Trailing CHECKPOINT or ERROR_MESSAGE metadata keeps AGY unlocked.
+    writeFileSync(
+      agyTranscript,
+      `${JSON.stringify({ type: "CHECKPOINT", status: "DONE" })}\n`,
+      { flag: "a" },
+    );
+    touch(agyTranscript, Date.now() + 1000);
+    assert.equal(
+      agyScanner.scan().find((s) => s.external_session_id === agyId)!.lock.locked,
+      false,
+      "trailing CHECKPOINT after closed reply must not lock",
+    );
+
+    // Active tool_calls turn DOES lock while generating.
+    writeFileSync(
+      agyTranscript,
+      `${JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "read_file" }] })}\n`,
+      { flag: "a" },
+    );
+    touch(agyTranscript, Date.now() + 2000);
+    assert.equal(
+      agyScanner.scan().find((s) => s.external_session_id === agyId)!.lock.locked,
+      true,
+      "PLANNER_RESPONSE with pending tool_calls must lock while executing",
+    );
+
+    // ERROR_MESSAGE ends the turn and unlocks immediately.
+    writeFileSync(
+      agyTranscript,
+      `${JSON.stringify({ type: "ERROR_MESSAGE", status: "DONE", content: "cancelled" })}\n`,
+      { flag: "a" },
+    );
+    touch(agyTranscript, Date.now() + 3000);
+    assert.equal(
+      agyScanner.scan().find((s) => s.external_session_id === agyId)!.lock.locked,
+      false,
+      "ERROR_MESSAGE must unlock immediately",
+    );
+
+    // Live PID + silent > 5min on an abandoned open turn also unlocks.
+    writeFileSync(
+      agyTranscript,
+      `${JSON.stringify({ type: "USER_INPUT", status: "DONE", content: "中断的任务" })}\n`,
+      { flag: "a" },
+    );
+    touch(agyTranscript, Date.now() - 6 * 60 * 1000);
+    assert.equal(
+      agyScanner.scan().find((s) => s.external_session_id === agyId)!.lock.locked,
+      false,
+      "live background AGY IDE silent beyond STALE_LOCK_TIMEOUT_MS must unlock",
+    );
+  } finally {
+    rmSync(claudeHome, { recursive: true, force: true });
+    rmSync(agyRoot, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
