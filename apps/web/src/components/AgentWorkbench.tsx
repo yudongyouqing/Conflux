@@ -18,6 +18,7 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   ArrowUpRight,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -114,6 +115,42 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
     });
   }
   return items;
+}
+
+type TimelineSegment =
+  | { type: "item"; item: TimelineItem }
+  | { type: "process"; items: TimelineItem[] };
+
+/**
+ * Collapse runs of intermediate reasoning/tool steps between conversational
+ * turns into a single process group. A run is wrapped only when it contains at
+ * least one thinking segment or >= 3 consecutive tool steps, so standalone
+ * 1–2 tool-call turns keep their direct cards.
+ */
+function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
+  const segments: TimelineSegment[] = [];
+  let run: TimelineItem[] = [];
+  const flush = () => {
+    if (run.length === 0) return;
+    const thinkingCount = run.filter((i) => i.kind === "thinking").length;
+    const toolCount = run.length - thinkingCount;
+    if (thinkingCount >= 1 || toolCount >= 3) {
+      segments.push({ type: "process", items: run });
+    } else {
+      for (const item of run) segments.push({ type: "item", item });
+    }
+    run = [];
+  };
+  for (const item of items) {
+    if (item.kind === "thinking" || item.kind === "tool") {
+      run.push(item);
+    } else {
+      flush();
+      segments.push({ type: "item", item });
+    }
+  }
+  flush();
+  return segments;
 }
 
 function extractInlineDiff(payload: Record<string, unknown>): {
@@ -317,6 +354,55 @@ function ThinkingRow({ text }: { text: string }) {
       {open && (
         <div className="mt-1 whitespace-pre-wrap pb-1 text-xs leading-relaxed text-ink-muted">
           {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function processGroupSummary(thinkingCount: number, toolCount: number): string {
+  if (thinkingCount > 0 && toolCount > 0) {
+    return `思考与执行过程（${thinkingCount} 段思考 · ${toolCount} 次工具调用）`;
+  }
+  if (thinkingCount > 0) {
+    return `思考过程（${thinkingCount} 段思考）`;
+  }
+  return `执行过程（${toolCount} 次工具调用）`;
+}
+
+/** One default-collapsed disclosure row covering a run of thinking + tool timeline steps. */
+function TimelineProcessGroup({ items }: { items: TimelineItem[] }) {
+  const [open, setOpen] = useState(false);
+  const thinkingCount = items.filter((i) => i.kind === "thinking").length;
+  const toolCount = items.length - thinkingCount;
+  return (
+    <div data-testid="thinking-process-group" className="rounded-lg border border-line bg-paper/60">
+      <button
+        type="button"
+        data-testid="thinking-process-group-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Brain className="h-3 w-3 shrink-0 text-ink-faint" />
+        <span className="truncate font-medium">
+          {processGroupSummary(thinkingCount, toolCount)}
+        </span>
+      </button>
+      {open && (
+        <div className="space-y-1.5 border-t border-line px-3 py-2">
+          {items.map((item) =>
+            item.kind === "thinking" ? (
+              <ThinkingRow key={item.key} text={item.text ?? ""} />
+            ) : (
+              <ToolRow key={item.key} item={item} />
+            ),
+          )}
         </div>
       )}
     </div>
@@ -647,6 +733,125 @@ function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
   return blocks;
 }
 
+type TranscriptSegment =
+  | { type: "block"; block: TranscriptBlock }
+  | { type: "process"; blocks: TranscriptBlock[] };
+
+/** True for intermediate reasoning/tool steps eligible for process grouping. */
+function isTranscriptProcessStep(block: TranscriptBlock): boolean {
+  if (block.type === "item") {
+    // Choice prompts, summaries, errors and conversational text stay standalone.
+    return (
+      block.item.kind === "thinking" ||
+      block.item.kind === "tool_use" ||
+      block.item.kind === "tool_result"
+    );
+  }
+  // Interactive choice cards must never hide behind a collapsed group.
+  return !isTranscriptUserInputTool(block.use.tool_name);
+}
+
+/**
+ * Collapse runs of thinking + non-choice tool steps between conversational
+ * turns into one process group. Wrap only when the run has at least one
+ * thinking segment or >= 3 consecutive tool steps; a standalone 1–2 tool-call
+ * turn keeps its direct transcript-tool-pair-card rows.
+ */
+function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[] {
+  const segments: TranscriptSegment[] = [];
+  let run: TranscriptBlock[] = [];
+  const flush = () => {
+    if (run.length === 0) return;
+    const thinkingCount = run.filter(
+      (b) => b.type === "item" && b.item.kind === "thinking",
+    ).length;
+    const toolCount = run.length - thinkingCount;
+    if (thinkingCount >= 1 || toolCount >= 3) {
+      segments.push({ type: "process", blocks: run });
+    } else {
+      for (const block of run) segments.push({ type: "block", block });
+    }
+    run = [];
+  };
+  for (const block of blocks) {
+    if (isTranscriptProcessStep(block)) {
+      run.push(block);
+    } else {
+      flush();
+      segments.push({ type: "block", block });
+    }
+  }
+  flush();
+  return segments;
+}
+
+/** Collapsed disclosure covering a run of transcript thinking + tool steps. */
+function ThinkingProcessGroup({
+  blocks,
+  autoExpand,
+  toolsOpen,
+  expandNonce,
+  onCopyItem,
+}: {
+  blocks: TranscriptBlock[];
+  autoExpand: boolean;
+  toolsOpen: boolean;
+  expandNonce: number;
+  onCopyItem: (text: string) => void;
+}) {
+  const [open, setOpen] = useState(toolsOpen);
+  useEffect(() => {
+    if (expandNonce > 0) setOpen(toolsOpen);
+  }, [expandNonce, toolsOpen]);
+  const expanded = open || autoExpand;
+  const thinkingCount = blocks.filter(
+    (b) => b.type === "item" && b.item.kind === "thinking",
+  ).length;
+  const toolCount = blocks.length - thinkingCount;
+  return (
+    <div data-testid="thinking-process-group" className="rounded-lg border border-line bg-paper/60">
+      <button
+        type="button"
+        data-testid="thinking-process-group-toggle"
+        aria-expanded={expanded}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+        )}
+        <Brain className="h-3 w-3 shrink-0 text-ink-faint" />
+        <span className="truncate font-medium">
+          {processGroupSummary(thinkingCount, toolCount)}
+        </span>
+      </button>
+      {expanded && (
+        <div className="space-y-1.5 border-t border-line px-3 py-2">
+          {blocks.map((block) => {
+            if (block.type === "tool_pair") {
+              return (
+                <TranscriptToolPairCard
+                  key={`${block.use.id}-${expandNonce}`}
+                  use={block.use}
+                  result={block.result}
+                  defaultOpen={toolsOpen}
+                  onCopy={onCopyItem}
+                />
+              );
+            }
+            if (block.item.kind === "thinking") {
+              return <ThinkingRow key={block.item.id} text={block.item.text} />;
+            }
+            return <TranscriptToolRow key={block.item.id} item={block.item} />;
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CopyableTextRow({
   text,
   children,
@@ -688,8 +893,9 @@ function TranscriptView({
   expandNonce: number;
   onCopyItem: (text: string) => void;
 }) {
-  // Group first, then filter the grouped blocks: a hit on either side of a
-  // tool pair keeps the whole card (with its status badge) intact.
+  // Group first, then filter the grouped segments: a hit on either side of a
+  // tool pair keeps the whole card (with its status badge) intact, and a hit
+  // anywhere inside a process group keeps — and expands — the whole run.
   const needle = filterText.trim().toLowerCase();
   const blockMatches = (block: TranscriptBlock): boolean => {
     if (!needle) return true;
@@ -704,7 +910,14 @@ function TranscriptView({
       (block.item.tool_input ?? "").toLowerCase().includes(needle)
     );
   };
-  const visibleBlocks = groupTranscriptBlocks(items).filter(blockMatches);
+  const segmentMatches = (segment: TranscriptSegment): boolean => {
+    if (!needle) return true;
+    if (segment.type === "process") return segment.blocks.some(blockMatches);
+    return blockMatches(segment.block);
+  };
+  const visibleSegments = buildTranscriptSegments(groupTranscriptBlocks(items)).filter(
+    segmentMatches,
+  );
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
@@ -712,7 +925,7 @@ function TranscriptView({
       </div>
     );
   }
-  if (visibleBlocks.length === 0) {
+  if (visibleSegments.length === 0) {
     return (
       <div data-testid="transcript-filter-empty" className="py-10 text-center text-xs text-ink-faint">
         没有匹配「{filterText.trim()}」的记录。
@@ -721,7 +934,21 @@ function TranscriptView({
   }
   return (
     <div data-testid="thread-transcript-view" className="space-y-4">
-      {visibleBlocks.map((block) => {
+      {visibleSegments.map((segment) => {
+        if (segment.type === "process") {
+          const first = segment.blocks[0];
+          return (
+            <ThinkingProcessGroup
+              key={`process-${first.type === "item" ? first.item.id : first.use.id}`}
+              blocks={segment.blocks}
+              autoExpand={Boolean(needle)}
+              toolsOpen={toolsOpen}
+              expandNonce={expandNonce}
+              onCopyItem={onCopyItem}
+            />
+          );
+        }
+        const block = segment.block;
         if (block.type === "tool_pair") {
           if (isTranscriptUserInputTool(block.use.tool_name)) {
             return (
@@ -981,6 +1208,7 @@ export function AgentWorkbench({
   };
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const initialScrollDoneRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const modelSelectRef = useRef<HTMLSelectElement>(null);
@@ -1001,6 +1229,7 @@ export function AgentWorkbench({
   const sessionLocked = thread?.lock?.locked === true;
 
   const timeline = useMemo(() => buildTimeline(events), [events]);
+  const timelineSegments = useMemo(() => buildTimelineSegments(timeline), [timeline]);
 
   const checkpointByRun = useMemo(() => {
     const map = new Map<number, ThreadCheckpoint>();
@@ -1011,18 +1240,25 @@ export function AgentWorkbench({
   }, [checkpoints]);
 
   // Switching threads must not inherit the previous thread's filter or
-  // scroll-follow decision.
+  // scroll-follow decision; jump straight to the latest message on first load.
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
+    initialScrollDoneRef.current = false;
   }, [threadId]);
 
-  // Follow the stream only while the reader is at the bottom; scrolling up
-  // pauses auto-follow so history stays readable, with a jump-back affordance.
+  // Follow the stream only while the reader is at the bottom; jump instantly on
+  // first content paint so threads open at the newest message, then smooth-scroll
+  // on subsequent live deltas.
   useEffect(() => {
     if (!autoScroll) return;
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
+    const hasContent =
+      timeline.length > 0 || pendingApprovals.length > 0 || transcriptItems.length > 0;
+    if (!hasContent) return;
+    const behavior: ScrollBehavior = initialScrollDoneRef.current ? "smooth" : "auto";
+    initialScrollDoneRef.current = true;
+    scrollEndRef.current?.scrollIntoView({ behavior, block: "end" });
+  }, [threadId, timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
 
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [exportingMd, setExportingMd] = useState(false);
@@ -1034,6 +1270,7 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
+    setAutoScroll(false);
     setLoadingOlder(true);
     try {
       const older = await api.getThreadTranscriptBefore(threadId, before, 200);
@@ -1556,7 +1793,16 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {timeline.map((item) => {
+          {timelineSegments.map((segment) => {
+            if (segment.type === "process") {
+              return (
+                <TimelineProcessGroup
+                  key={`process-${segment.items[0].key}`}
+                  items={segment.items}
+                />
+              );
+            }
+            const item = segment.item;
             if (item.kind === "user") {
               const cp = item.runId !== null ? checkpointByRun.get(item.runId) : undefined;
               const isSteer = Boolean(item.payload.steer) || item.payload.phase === "steered";

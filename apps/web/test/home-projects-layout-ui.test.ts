@@ -351,7 +351,6 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
           curatedProjectsOnly: true,
           onSelectThread: () => {},
           onOpenNewWorkspace: () => {},
-          onOpenHome: () => {},
           onOpenAddProject: () => {},
           onRemoveProject: (id) => {
             removedId = id;
@@ -435,6 +434,12 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.ok(view.getByTestId("top-tab-git"));
     assert.ok(view.getByTestId("top-tab-term"));
 
+    // Noise-reduced chrome: no companion peer tab, no home / history rail buttons.
+    assert.equal(view.queryByTestId("top-tab-peer"), null);
+    assert.equal(view.queryByTestId("companion-peer-pane"), null);
+    assert.equal(view.queryByTestId("rail-home-btn"), null);
+    assert.equal(view.queryByTestId("rail-history-btn"), null);
+
     // Pop terminal directly to right side split
     fireEvent.click(view.getByTestId("top-tab-pop-term"));
     await waitFor(() => {
@@ -452,5 +457,47 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "top");
+  });
+
+  it("App starts directly in single-pane workspace even with zero projects (no home redirect)", async () => {
+    const emptyTree: WorkspaceTreeResponse = {
+      projects: [],
+      threads: [],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(emptyTree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+
+    // Lands on the workspace empty state — never the old home picker screen.
+    await waitFor(() => {
+      assert.ok(view.getByText("还没有打开的工作区"));
+    });
+    assert.equal(view.queryByTestId("home-project-picker"), null);
+    assert.equal(view.queryByTestId("rail-home-btn"), null);
+    assert.equal(view.queryByTestId("rail-history-btn"), null);
+    assert.ok(view.getByTestId("rail-workspace-btn"));
+    assert.ok(view.getByTestId("workspace-statusbar"));
+    // No saved dock preference: single-pane (top) layout by default.
+    assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), null);
   });
 });

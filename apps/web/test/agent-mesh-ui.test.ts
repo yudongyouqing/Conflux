@@ -134,7 +134,6 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
         onSelectScreen: (s) => {
           selectedScreen = s;
         },
-        onOpenHistory: () => {},
         onOpenConnect: () => {},
         onToggleTheme: () => {},
         onToggleSidebar: () => {
@@ -144,6 +143,11 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     );
 
     assert.equal(view.getByTestId("rail-active-calls-badge").textContent, "2");
+    // Noise-reduced rail: no home / call-history buttons; the brand logo goes to workspace.
+    assert.equal(view.queryByTestId("rail-home-btn"), null);
+    assert.equal(view.queryByTestId("rail-history-btn"), null);
+    fireEvent.click(view.getByTestId("rail-brand-logo"));
+    assert.equal(selectedScreen, "workspace");
     fireEvent.click(view.getByTestId("rail-graph-btn"));
     assert.equal(selectedScreen, "graph");
     fireEvent.click(view.getByTestId("rail-sidebar-toggle-btn"));
@@ -580,7 +584,7 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     assert.equal(jumpedTo, "codex-mac");
   });
 
-  it("CommandPalette fuzzy-filters workspaces, opens companion split, and closes on Esc", () => {
+  it("CommandPalette fuzzy-filters workspaces, navigates on click, and closes on Esc", () => {
     const localThread = makeThread();
     const remoteThread = makeThread({
       id: "codex-mac",
@@ -591,7 +595,7 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
       workdir: "/Users/yuqi/dev/ios-client",
     });
 
-    let companionOpened = "";
+    const selected: string[] = [];
     let closedCount = 0;
     const view = render(
       React.createElement(CommandPalette, {
@@ -604,15 +608,13 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
         localHostname: "yuqi",
         isSplit: true,
         sidebarCollapsed: false,
-        onSelectThread: () => {},
-        onOpenCompanion: (id) => {
-          companionOpened = id;
+        onSelectThread: (id) => {
+          selected.push(id);
         },
         onSelectTool: () => {},
         onSelectScreen: () => {},
         onOpenNewWorkspace: () => {},
         onOpenConnect: () => {},
-        onOpenHistory: () => {},
         onToggleSplit: () => {},
         onToggleSidebar: () => {},
         onToggleTheme: () => {},
@@ -622,8 +624,12 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     const input = view.getByTestId("command-palette-input");
     fireEvent.change(input, { target: { value: "mac-mini" } });
     assert.ok(view.getByTestId("palette-item-thread-codex-mac"));
-    fireEvent.click(view.getByTestId("palette-companion-thread-codex-mac"));
-    assert.equal(companionOpened, "codex-mac");
+    // Companion split and call-history actions are gone from the palette.
+    assert.equal(view.queryByTestId("palette-companion-thread-codex-mac"), null);
+    assert.equal(view.queryByTestId("palette-item-tool-peer"), null);
+    assert.equal(view.queryByTestId("palette-item-action-history"), null);
+    fireEvent.click(view.getByTestId("palette-item-thread-codex-mac"));
+    assert.deepEqual(selected, ["codex-mac"]);
     assert.equal(closedCount, 1);
 
     fireEvent.keyDown(window, { key: "Escape" });

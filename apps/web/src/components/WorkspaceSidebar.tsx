@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
-import { Archive, Download, Lock, MoreVertical, Plus, Search, X } from "lucide-react";
-import { api } from "../api";
+import type { AgentThread, Message, Project } from "@conflux/shared";
+import { Download, Lock, MoreVertical, Plus, X } from "lucide-react";
 import { useFederationNodes } from "../hooks";
 import { ConfluxLogo, RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
@@ -17,7 +16,6 @@ interface WorkspaceSidebarProps {
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
   curatedProjectsOnly?: boolean;
-  onOpenHome?: () => void;
   onOpenAddProject?: () => void;
   onRemoveProject?: (projectId: number) => void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
@@ -190,134 +188,6 @@ function sortThreadRows(threads: AgentThread[]): AgentThread[] {
   );
 }
 
-const ARCHIVE_RUNTIME_LABELS: Partial<Record<RuntimeId, string>> = {
-  claude: "Claude",
-  codex: "Codex",
-  antigravity: "AGY",
-};
-
-/** On-demand search & import of sessions older than the 24h live window. */
-function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: string) => void }) {
-  const [open, setOpen] = useState(false);
-  const [q, setQ] = useState("");
-  const [results, setResults] = useState<ArchivedSessionSummary[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [importingKey, setImportingKey] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setSearching(true);
-    const timer = setTimeout(() => {
-      void api
-        .searchArchiveSessions(q)
-        .then((res) => {
-          if (!cancelled) {
-            setResults(res.sessions);
-            setError(null);
-          }
-        })
-        .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [open, q]);
-
-  const importSession = async (session: ArchivedSessionSummary) => {
-    const key = `${session.runtime}::${session.external_session_id}`;
-    setImportingKey(key);
-    setError(null);
-    try {
-      const res = await api.importArchiveSession({
-        runtime: session.runtime,
-        external_session_id: session.external_session_id,
-      });
-      onSelectThread(res.thread.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setImportingKey(null);
-    }
-  };
-
-  return (
-    <div data-testid="archive-search-panel" className="shrink-0 border-t border-line">
-      <button
-        type="button"
-        data-testid="archive-toggle-btn"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
-      >
-        <Archive className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-        <span className="flex-1 font-medium">历史归档（24h 前）</span>
-      </button>
-      {open && (
-        <div className="space-y-1.5 px-2 pb-2">
-          <div className="flex items-center gap-1.5 rounded-md border border-line bg-elev px-2 py-1">
-            <Search className="h-3 w-3 shrink-0 text-ink-faint" />
-            <input
-              type="text"
-              data-testid="archive-search-input"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              placeholder="搜索标题 / 目录 / 会话 ID"
-              className="w-full bg-transparent text-2xs text-ink placeholder:text-ink-faint focus:outline-none"
-            />
-          </div>
-          {error && <div className="px-1 text-2xs text-danger">{error}</div>}
-          {searching && <div className="px-1 text-2xs text-ink-faint">搜索中...</div>}
-          {!searching && results.length === 0 && (
-            <div className="px-1 py-2 text-2xs text-ink-faint">没有匹配的历史会话</div>
-          )}
-          <div className="max-h-56 space-y-0.5 overflow-y-auto">
-            {results.map((session) => {
-              const key = `${session.runtime}::${session.external_session_id}`;
-              return (
-                <div
-                  key={key}
-                  data-testid="archive-result-row"
-                  className="flex items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-tile-hover"
-                >
-                  <RuntimeBadge
-                    runtime={session.runtime}
-                    sourceVariant={session.source_variant}
-                    size="xs"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-2xs font-medium text-ink">{session.title}</div>
-                    <div className="truncate font-mono text-2xs text-ink-faint">
-                      {ARCHIVE_RUNTIME_LABELS[session.runtime] ?? session.runtime} ·{" "}
-                      {new Date(session.last_activity_at).toLocaleString()}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="archive-import-btn"
-                    disabled={importingKey === key}
-                    onClick={() => void importSession(session)}
-                    className="inline-flex h-5 shrink-0 items-center rounded bg-accent px-1.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
-                  >
-                    {importingKey === key ? "导入中" : "导入"}
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   collapsed,
   projects,
@@ -328,7 +198,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onSelectThread,
   onOpenNewWorkspace,
   curatedProjectsOnly = false,
-  onOpenHome,
   onOpenAddProject,
   onRemoveProject,
   onOpenImportSessions,
@@ -918,16 +787,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               </div>
               <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
                 <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
-                {onOpenHome && (
-                  <button
-                    type="button"
-                    data-testid="sidebar-empty-pick-projects-btn"
-                    onClick={onOpenHome}
-                    className="inline-flex h-6 items-center rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                  >
-                    选择目录
-                  </button>
-                )}
+                <span className="text-2xs text-ink-faint">点击右上角「添加项目」选择要展示的目录。</span>
               </div>
             </section>
           ) : hostTree.length === 0 ? (
@@ -1372,8 +1232,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           })}
         </div>
 
-        {/* Session import footer: modal launcher when provided, legacy inline panel fallback */}
-        {onOpenImportSessions ? (
+        {/* Session import footer: clean modal launcher when provided */}
+        {onOpenImportSessions && (
           <div className="shrink-0 border-t border-line p-2">
             <button
               type="button"
@@ -1387,8 +1247,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               </span>
             </button>
           </div>
-        ) : (
-          <ArchiveSearchPanel onSelectThread={onSelectThread} />
         )}
       </div>
     </aside>

@@ -804,25 +804,45 @@ export function readTranscript(
     return { ...base, available: true };
   }
   const parser = parserForRuntime(input.runtime);
-  const items: TranscriptItem[] = [];
+  let items: TranscriptItem[] = [];
   let nextCursor = tail.endOffset;
-  let hitLimit = false;
-  for (const line of tail.lines) {
-    const mapped = parser(line.text, line.offset);
-    if (mapped.length === 0) {
-      // Even unparsed lines advance the cursor: their bytes are consumed.
-      nextCursor = line.nextOffset;
-      continue;
+  let hasMoreBefore = tail.hasMoreBefore;
+
+  if (useCache) {
+    // Initial tail-first load (`cursor <= 0`): parse the full tail window and
+    // keep the NEWEST `limit` items (bottom-up), never truncating EOF messages.
+    const allItems: TranscriptItem[] = [];
+    for (const line of tail.lines) {
+      const mapped = parser(line.text, line.offset);
+      for (const it of mapped) allItems.push(it);
     }
-    for (const it of mapped) {
-      if (items.length >= limit) {
-        hitLimit = true;
-        break;
+    if (allItems.length > limit) {
+      items = allItems.slice(allItems.length - limit);
+      hasMoreBefore = true;
+    } else {
+      items = allItems;
+    }
+    nextCursor = tail.endOffset;
+  } else {
+    // Incremental forward poll (`cursor > 0`): consume in order up to `limit`.
+    let hitLimit = false;
+    for (const line of tail.lines) {
+      const mapped = parser(line.text, line.offset);
+      if (mapped.length === 0) {
+        // Even unparsed lines advance the cursor: their bytes are consumed.
+        nextCursor = line.nextOffset;
+        continue;
       }
-      items.push(it);
+      for (const it of mapped) {
+        if (items.length >= limit) {
+          hitLimit = true;
+          break;
+        }
+        items.push(it);
+      }
+      if (hitLimit) break;
+      nextCursor = line.nextOffset;
     }
-    if (hitLimit) break;
-    nextCursor = line.nextOffset;
   }
 
   const oldestOffset = items.length > 0 ? items[0].raw_offset : undefined;
@@ -837,7 +857,7 @@ export function readTranscript(
       mtimeMs: stat.mtimeMs,
       items,
       next_cursor: nextCursor,
-      has_more_before: tail.hasMoreBefore,
+      has_more_before: hasMoreBefore,
       ...(oldestOffset !== undefined ? { oldest_offset: oldestOffset } : {}),
     });
   }
@@ -847,7 +867,7 @@ export function readTranscript(
     available: true,
     items,
     next_cursor: nextCursor,
-    has_more_before: tail.hasMoreBefore,
+    has_more_before: hasMoreBefore,
     ...(oldestOffset !== undefined ? { oldest_offset: oldestOffset } : {}),
   };
 }

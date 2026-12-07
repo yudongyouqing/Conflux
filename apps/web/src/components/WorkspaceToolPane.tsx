@@ -39,11 +39,11 @@ import {
   useWorkspaceFiles,
 } from "../hooks";
 
-export type WorkspaceToolTab = "git" | "term" | "files" | "preview" | "peer";
+export type WorkspaceToolTab = "git" | "term" | "files" | "preview";
 
 interface WorkspaceToolPaneProps {
   thread: AgentThread;
-  tool: Exclude<WorkspaceToolTab, "peer">;
+  tool: WorkspaceToolTab;
   layout: "split" | "full";
   onSendPromptToAgent: (promptText: string) => Promise<void> | void;
 }

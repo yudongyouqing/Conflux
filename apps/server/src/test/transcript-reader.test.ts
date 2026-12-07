@@ -720,3 +720,47 @@ test("backward pagination, incremental SQLite FTS5 indexing, CJK search, and Mar
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("readTranscript initial load (cursor=0) returns newest limit items from EOF and pages backward cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cfx-tail-bottom-up-"));
+  try {
+    const file = join(dir, "session.jsonl");
+    const lines = Array.from({ length: 20 }, (_, idx) =>
+      JSON.stringify({
+        type: "user",
+        message: { content: `MSG_${String(idx + 1).padStart(2, "0")}` },
+        timestamp: `2026-12-07T00:00:${String(idx).padStart(2, "0")}Z`,
+      }),
+    );
+    const content = `${lines.join("\n")}\n`;
+    writeFileSync(file, content, "utf8");
+    const fileSize = Buffer.byteLength(content, "utf8");
+
+    const page1 = readTranscript(
+      { thread_id: "t-tail", runtime: "claude", transcript_path: file },
+      { limit: 5 },
+    );
+    assert.equal(page1.available, true);
+    assert.deepEqual(
+      page1.items.map((it) => it.text),
+      ["MSG_16", "MSG_17", "MSG_18", "MSG_19", "MSG_20"],
+      "initial load must return the newest items at EOF, never the head of the tail window",
+    );
+    assert.equal(page1.has_more_before, true);
+    assert.equal(page1.next_cursor, fileSize);
+    assert.ok(typeof page1.oldest_offset === "number" && page1.oldest_offset > 0);
+
+    const page2 = readTranscriptBefore(
+      { thread_id: "t-tail", runtime: "claude", transcript_path: file },
+      page1.oldest_offset!,
+      { limit: 5 },
+    );
+    assert.deepEqual(
+      page2.items.map((it) => it.text),
+      ["MSG_11", "MSG_12", "MSG_13", "MSG_14", "MSG_15"],
+    );
+    assert.equal(page2.has_more_before, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

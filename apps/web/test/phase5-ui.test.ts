@@ -564,3 +564,231 @@ describe("Phase 5: settings node connectivity probe", () => {
     assert.ok(testedUrl.includes("/federation/nodes/test"));
   });
 });
+
+describe("Workbench noise reduction: collapsible thinking process groups", () => {
+  const noiseThread = makeThread({
+    id: "thr-noise-1",
+    kind: "external",
+    origin: "observed",
+    host: "local-pc",
+    remote_node_id: undefined,
+    remote_thread_id: undefined,
+    transcript_available: true,
+    transcript_path: "/home/.claude/noise.jsonl",
+    lock: {
+      locked: false,
+      reason: null,
+      source: "local_scanner",
+      host: "local-pc",
+      updated_at: "2026-12-01T10:00:00Z",
+    },
+  });
+
+  function renderNoiseWorkbench() {
+    const transcript: ThreadTranscriptResponse = {
+      thread_id: "thr-noise-1",
+      runtime: "claude",
+      available: true,
+      items: [
+        { id: "n10", role: "user", kind: "text", text: "帮我重构支付模块", timestamp: "2026-12-01T10:00:00Z", raw_offset: 10 },
+        { id: "n20", role: "assistant", kind: "thinking", text: "先看现有支付代码结构", timestamp: "2026-12-01T10:00:10Z", raw_offset: 20 },
+        { id: "n30", role: "assistant", kind: "tool_use", text: "", tool_name: "Grep", tool_input: "payment", timestamp: "2026-12-01T10:00:20Z", raw_offset: 30 },
+        { id: "n40", role: "tool", kind: "tool_result", text: "3 处匹配", timestamp: "2026-12-01T10:00:30Z", raw_offset: 40 },
+        { id: "n50", role: "assistant", kind: "tool_use", text: "", tool_name: "Read", tool_input: "src/pay.ts", timestamp: "2026-12-01T10:00:40Z", raw_offset: 50 },
+        { id: "n60", role: "tool", kind: "tool_result", text: "200 行", timestamp: "2026-12-01T10:00:50Z", raw_offset: 60 },
+        { id: "n70", role: "assistant", kind: "thinking", text: "手续费计算重复，抽公共函数", timestamp: "2026-12-01T10:01:00Z", raw_offset: 70 },
+        {
+          id: "n80",
+          role: "assistant",
+          kind: "tool_use",
+          text: "request_user_input",
+          tool_name: "request_user_input",
+          tool_input: JSON.stringify({
+            questions: [{ question: "用哪个方案？", options: [{ label: "方案 A" }, { label: "方案 B" }] }],
+          }),
+          timestamp: "2026-12-01T10:01:10Z",
+          raw_offset: 80,
+        },
+        { id: "n90", role: "assistant", kind: "text", text: "重构完成，共抽取 2 个公共函数。", timestamp: "2026-12-01T10:02:00Z", raw_offset: 90 },
+      ],
+      next_cursor: 100,
+      has_more_before: false,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/threads/thr-noise-1/transcript")) return jsonRes(transcript);
+      if (url.includes("/settings/takeover")) return jsonRes({ takeover_mode: "resume_wait" });
+      if (url.includes("/threads/thr-noise-1")) {
+        return jsonRes({
+          thread: noiseThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+    return render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "thr-noise-1",
+          cliProbes: PROBES,
+          allThreads: [noiseThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+  }
+
+  it("collapses consecutive thinking + tool transcript steps into one default-collapsed group", async () => {
+    const view = renderNoiseWorkbench();
+    await waitFor(() => {
+      assert.ok(view.getByTestId("thread-transcript-view"));
+    });
+
+    // One process group covers both thinking segments and both tool pairs.
+    const groups = view.getAllByTestId("thinking-process-group");
+    assert.equal(groups.length, 1);
+    assert.match(groups[0].textContent ?? "", /2 段思考/);
+    assert.match(groups[0].textContent ?? "", /2 次工具调用/);
+    assert.equal(
+      view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
+      "false",
+      "group is collapsed by default",
+    );
+
+    // Collapsed by default: reasoning text and tool identities stay hidden.
+    assert.equal(view.queryByText(/先看现有支付代码结构/), null);
+    assert.equal(view.queryByText(/Grep/), null);
+
+    // Conversational anchors stay visible outside the group.
+    assert.ok(view.getByText("帮我重构支付模块"));
+    assert.ok(view.getByText(/重构完成，共抽取 2 个公共函数。/));
+    assert.ok(view.getByTestId("transcript-choice-card"), "interactive choice card never collapses");
+
+    // Expanding reveals the two tool pair cards and both thinking rows.
+    fireEvent.click(view.getByTestId("thinking-process-group-toggle"));
+    await waitFor(() => {
+      assert.equal(view.getAllByTestId("transcript-tool-pair-card").length, 2);
+    });
+    const thinkRows = view.getAllByText(/思考过程（\d+ 字）/);
+    assert.equal(thinkRows.length, 2);
+
+    // Each reasoning row stays individually collapsed until clicked.
+    assert.equal(view.queryByText(/先看现有支付代码结构/), null);
+    fireEvent.click(thinkRows[0]);
+    assert.ok(view.getByText(/先看现有支付代码结构/));
+  });
+
+  it("auto-expands the process group when filtering or expanding all tools", async () => {
+    const view = renderNoiseWorkbench();
+    await waitFor(() => {
+      assert.ok(view.getByTestId("thread-transcript-view"));
+    });
+
+    // A keyword hit inside the run keeps AND expands the whole group.
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "手续费" } });
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
+        "true",
+      );
+    });
+    assert.equal(view.getAllByTestId("transcript-tool-pair-card").length, 2);
+
+    // Clearing the filter collapses back; the expand-all toggle re-opens the group.
+    fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "" } });
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
+        "false",
+      );
+    });
+    fireEvent.click(view.getByTestId("transcript-toggle-tools-btn"));
+    await waitFor(() => {
+      assert.equal(
+        view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
+        "true",
+      );
+    });
+  });
+
+  it("groups managed timeline thinking + tool runs while keeping standalone tool turns direct", async () => {
+    const managedNoise = makeThread({
+      id: "thr-managed-noise",
+      name: "Managed 噪音压缩线程",
+      kind: "managed",
+      origin: "managed",
+      host: "local-pc",
+      remote_node_id: undefined,
+      remote_thread_id: undefined,
+      state: "idle",
+      transcript_available: false,
+      transcript_path: null,
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/threads/thr-managed-noise")) {
+        return jsonRes({
+          thread: managedNoise,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      if (url.includes("/threads/thr-managed-noise/events")) {
+        return jsonRes({
+          events: [
+            { seq: 1, thread_id: "thr-managed-noise", run_id: 1, type: "user", payload: { text: "第一轮：检查构建" }, created_at: "2026-12-01T00:00:00Z" },
+            { seq: 2, thread_id: "thr-managed-noise", run_id: 1, type: "thinking", payload: { text: "先看构建配置" }, created_at: "2026-12-01T00:00:01Z" },
+            { seq: 3, thread_id: "thr-managed-noise", run_id: 1, type: "tool", payload: { name: "Bash", command: "npm test" }, created_at: "2026-12-01T00:00:02Z" },
+            { seq: 4, thread_id: "thr-managed-noise", run_id: 1, type: "tool", payload: { name: "Read" }, created_at: "2026-12-01T00:00:03Z" },
+            { seq: 5, thread_id: "thr-managed-noise", run_id: 1, type: "text", payload: { text: "构建正常，12 个用例通过。" }, created_at: "2026-12-01T00:00:04Z" },
+            { seq: 6, thread_id: "thr-managed-noise", run_id: 2, type: "user", payload: { text: "第二轮：看下 README" }, created_at: "2026-12-01T00:01:00Z" },
+            { seq: 7, thread_id: "thr-managed-noise", run_id: 2, type: "tool", payload: { name: "Read" }, created_at: "2026-12-01T00:01:01Z" },
+            { seq: 8, thread_id: "thr-managed-noise", run_id: 2, type: "text", payload: { text: "README 已更新。" }, created_at: "2026-12-01T00:01:02Z" },
+          ],
+        });
+      }
+      if (url.includes("/settings/takeover")) return jsonRes({ takeover_mode: "resume_wait" });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: "thr-managed-noise",
+          cliProbes: PROBES,
+          allThreads: [managedNoise],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByText(/第一轮：检查构建/));
+    });
+
+    // Run 1 (thinking + 2 tools) collapses into one group; run 2's single
+    // tool turn stays as a direct timeline card.
+    assert.equal(view.getAllByTestId("thinking-process-group").length, 1);
+    assert.match(view.getByTestId("thinking-process-group").textContent ?? "", /1 段思考/);
+    assert.match(view.getByTestId("thinking-process-group").textContent ?? "", /2 次工具调用/);
+    assert.equal(view.getAllByTestId("timeline-tool-card").length, 1);
+    assert.equal(view.queryByText(/先看构建配置/), null);
+
+    fireEvent.click(view.getByTestId("thinking-process-group-toggle"));
+    await waitFor(() => {
+      assert.equal(view.getAllByTestId("timeline-tool-card").length, 3);
+    });
+    assert.ok(view.getByText(/README 已更新。/));
+  });
+});
