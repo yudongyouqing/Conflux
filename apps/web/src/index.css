@@ -55,6 +55,7 @@ body,
  * Light Zinc baseline (:root) + Dark Zinc-Obsidian (data-theme="dark"). */
 :root {
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.2, 0, 0, 1);
   --tk-ink: 9 9 11;
   --tk-rail: 236 238 242;
   --tk-paper: 244 245 247;
@@ -120,8 +121,11 @@ body {
   color: rgb(var(--tk-ink));
 }
 
+button {
+  transition: transform 120ms ease-out;
+}
 button:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.96);
 }
 
 ::-webkit-scrollbar {
@@ -177,22 +181,29 @@ button:active:not(:disabled) {
   grid-template-rows: 1fr;
   opacity: 1;
   transition:
-    grid-template-rows 260ms var(--ease-expo),
-    opacity 200ms ease;
+    grid-template-rows 190ms var(--ease-spring),
+    opacity 150ms ease-out;
 }
 .cfx-acc-group[data-open="false"] > .cfx-acc-body {
   grid-template-rows: 0fr;
   opacity: 0;
   pointer-events: none;
+  transition:
+    grid-template-rows 140ms var(--ease-spring),
+    opacity 110ms ease-out;
 }
 .cfx-acc-inner {
   overflow: hidden;
   min-height: 0;
   transform: translateY(0);
-  transition: transform 260ms var(--ease-expo);
+  transition: transform 190ms var(--ease-spring);
 }
 .cfx-acc-group[data-open="false"] > .cfx-acc-body > .cfx-acc-inner {
-  transform: translateY(-5px);
+  transform: translateY(-4px);
+  transition: transform 140ms var(--ease-spring);
+}
+.cfx-acc-group[data-menu-open="true"] > .cfx-acc-body > .cfx-acc-inner {
+  overflow: visible;
 }
 
 .cfx-split-right {
@@ -201,17 +212,37 @@ button:active:not(:disabled) {
   overflow: hidden;
   border-left: 1px solid transparent;
   transition:
-    width 280ms var(--ease-expo),
-    opacity 220ms ease,
-    border-color 220ms ease;
+    width 160ms var(--ease-spring),
+    opacity 120ms ease-out,
+    border-color 140ms ease-out;
   will-change: width;
 }
 .cfx-split-right[data-open="true"] {
   width: var(--split-w, 49%);
   opacity: 1;
   border-left-color: rgb(var(--tk-line));
+  transition:
+    width 220ms var(--ease-spring),
+    opacity 180ms ease-out,
+    border-color 180ms ease-out;
 }
-.cfx-split-right.is-resizing {
+.cfx-split-right-inner {
+  min-width: 300px;
+  transform: translateX(14px);
+  opacity: 0;
+  transition:
+    transform 160ms var(--ease-spring),
+    opacity 120ms ease-out;
+}
+.cfx-split-right[data-open="true"] > .cfx-split-right-inner {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform 220ms var(--ease-spring),
+    opacity 180ms ease-out;
+}
+.cfx-split-right.is-resizing,
+.cfx-split-right.is-resizing > .cfx-split-right-inner {
   transition: none !important;
 }
 
@@ -222,19 +253,44 @@ button:active:not(:disabled) {
   border-bottom: 1px solid rgb(var(--tk-line));
   background: rgb(var(--tk-rail));
   transition:
-    grid-template-rows 240ms var(--ease-expo),
-    opacity 180ms ease,
-    border-color 180ms ease;
+    grid-template-rows 200ms var(--ease-spring),
+    opacity 160ms ease-out,
+    border-color 160ms ease-out;
 }
 .cfx-tool-row-wrap[data-docked="side"] {
   grid-template-rows: 0fr;
   opacity: 0;
   border-bottom-color: transparent;
   pointer-events: none;
+  transition:
+    grid-template-rows 150ms var(--ease-spring),
+    opacity 110ms ease-out,
+    border-color 120ms ease-out;
 }
 .cfx-tool-row-inner {
   overflow: hidden;
   min-height: 0;
+  transform: translateY(0);
+  transition: transform 200ms var(--ease-spring);
+}
+.cfx-tool-row-wrap[data-docked="side"] > .cfx-tool-row-inner {
+  transform: translateY(-6px);
+  transition: transform 150ms var(--ease-spring);
+}
+
+@keyframes cfx-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.cfx-popover-menu {
+  transform-origin: top right;
+  animation: cfx-menu-in 140ms var(--ease-spring) both;
 }
 
 .cfx-audit-drawer {

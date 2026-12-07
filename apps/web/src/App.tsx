@@ -6,7 +6,6 @@ import {
   GitBranch,
   Globe,
   MessageSquare,
-  Rows2,
   Terminal,
   Users,
   X,
@@ -594,7 +593,7 @@ export default function App() {
                     })()}
                 </div>
 
-                {/* Right Controls: Incoming Call Mode + Single [两行 | 分屏] Segmented Switch */}
+                {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
                 {activeThread && (
                   <div className="flex shrink-0 items-center gap-2">
                     <button
@@ -609,40 +608,21 @@ export default function App() {
                       {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
                     </button>
 
-                    <div
-                      role="group"
-                      aria-label="布局模式"
-                      className="inline-flex items-center gap-0.5 rounded-md border border-line-strong bg-rail p-0.5"
+                    <button
+                      type="button"
+                      data-testid="split-toggle-btn"
+                      aria-pressed={isSplit}
+                      title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
+                      onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+                      className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
+                        isSplit
+                          ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                          : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+                      }`}
                     >
-                      <button
-                        type="button"
-                        data-testid="two-row-toggle-btn"
-                        title="顶部两行"
-                        onClick={() => setToolDockMode("top")}
-                        className={`inline-flex h-6 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-                          !isSplit
-                            ? "bg-elev font-semibold text-ink shadow-card"
-                            : "text-ink-faint hover:text-ink"
-                        }`}
-                      >
-                        <Rows2 className="h-3.5 w-3.5" />
-                        <span>两行</span>
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="split-toggle-btn"
-                        title="移到侧边分屏"
-                        onClick={() => setToolDockMode("side")}
-                        className={`inline-flex h-6 items-center gap-1 rounded px-2 text-2xs transition-colors ${
-                          isSplit
-                            ? "bg-elev font-semibold text-ink shadow-card"
-                            : "text-ink-faint hover:text-ink"
-                        }`}
-                      >
-                        <Columns2 className="h-3.5 w-3.5" />
-                        <span>分屏</span>
-                      </button>
-                    </div>
+                      <Columns2 className="h-3.5 w-3.5" />
+                      <span>分屏</span>
+                    </button>
                   </div>
                 )}
               </header>
@@ -887,6 +867,7 @@ export default function App() {
                       isResizingSplit ? "is-resizing" : ""
                     }`}
                   >
+                    <div className="cfx-split-right-inner flex min-h-0 flex-1 flex-col">
                     <div className="flex h-9 shrink-0 items-center justify-between border-b border-line bg-rail px-2">
                       <div className="flex items-center gap-1 overflow-x-auto">
                         {splitToolTabDefs.map((tab) => {
@@ -1015,6 +996,7 @@ export default function App() {
                         )}
                       </div>
                     )}
+                    </div>
                   </div>
                 </div>
               )}

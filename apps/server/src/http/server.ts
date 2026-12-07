@@ -39,6 +39,10 @@ import { getFederationSettings, saveFederationSettings } from "../core/federatio
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
 import { pruneStaleEmptyExternalShells } from "../core/threads/store.js";
+import {
+  backfillLegacySourceVariants,
+  pruneObservedSubagentThreads,
+} from "../core/discovery/source-backfill.js";
 import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 
@@ -89,8 +93,12 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     if (pruned.prunedThreads > 0 || pruned.prunedProjects > 0) {
       logger.info(pruned, "pruned stale empty external ghost shells");
     }
+    const backfilled = backfillLegacySourceVariants(db);
+    if (backfilled > 0) {
+      logger.info({ backfilled }, "backfilled legacy external source_variant metadata");
+    }
   } catch (err) {
-    logger.debug({ err }, "startup ghost-shell prune skipped");
+    logger.debug({ err }, "startup maintenance skipped");
   }
 
   const host = resolveHttpHost(opts.host);
@@ -113,6 +121,14 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     threadManager,
   });
   if (discovery.opts.enabled) {
+    try {
+      const prunedSubs = pruneObservedSubagentThreads(db, { agyHomes: discovery.opts.agyHomes });
+      if (prunedSubs.prunedThreads > 0 || prunedSubs.prunedProjects > 0) {
+        logger.info(prunedSubs, "pruned previously-imported observed subagent threads");
+      }
+    } catch (err) {
+      logger.debug({ err }, "observed subagent prune skipped");
+    }
     setDiscoveryCoordinator(db, discovery);
   }
   // Exposed for integration tests that need to drive scans deterministically.

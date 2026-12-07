@@ -20,6 +20,10 @@ import {
 } from "../core/discovery/codex-process-probe.js";
 import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
+import {
+  backfillLegacySourceVariants,
+  pruneObservedSubagentThreads,
+} from "../core/discovery/source-backfill.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
 import {
   findByRuntimeExternalSession,
@@ -1363,5 +1367,295 @@ test("scanners extract CLI/App/IDE provenance and keep lock active while waiting
     rmSync(codexHome, { recursive: true, force: true });
     rmSync(agyHome, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("backfillLegacySourceVariants populates source_variant for older external threads with NULL variant", () => {
+  const { db, cleanup } = makeDb();
+  const dir = tempDir("cfx-backfill-");
+  try {
+    const claudeFile = join(dir, "claude-old.jsonl");
+    const codexFile = join(dir, "rollout-old.jsonl");
+    ensureFile(claudeFile, JSON.stringify({ type: "user", entrypoint: "cli", message: { content: "hi" } }) + "\n");
+    ensureFile(
+      codexFile,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: "cx-1", cwd: dir, originator: "Codex Desktop", source: "vscode" },
+      }) + "\n",
+    );
+
+    const t1 = insertThread(db, {
+      id: "legacy-claude-1",
+      name: "Old Claude",
+      kind: "external",
+      origin: "observed",
+      runtime: "claude",
+      workdir: dir,
+      transcript_path: claudeFile,
+    });
+    const t2 = insertThread(db, {
+      id: "legacy-codex-1",
+      name: "Old Codex",
+      kind: "external",
+      origin: "observed",
+      runtime: "codex",
+      workdir: dir,
+      transcript_path: codexFile,
+    });
+    const t3 = insertThread(db, {
+      id: "legacy-agy-1",
+      name: "Old AGY",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: dir,
+      transcript_path: join(dir, ".gemini", "antigravity-cli", "brain", "abc", "transcript.jsonl"),
+    });
+
+    const count = backfillLegacySourceVariants(db);
+    assert.equal(count, 3);
+
+    const byId = new Map(listThreads(db).map((t) => [t.id, t]));
+    assert.equal(byId.get(t1.id)?.source_variant, "claude-cli");
+    assert.equal(byId.get(t2.id)?.source_variant, "codex-app");
+    assert.equal(byId.get(t3.id)?.source_variant, "antigravity-cli");
+
+    // Idempotent second run does zero updates
+    assert.equal(backfillLegacySourceVariants(db), 0);
+  } finally {
+    cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy scanner excludes subagent conversations marked by parent_conversation_id, nesting_depth, or conversation_parents", () => {
+  const root = tempDir("cfx-agy-sub-");
+  const repo = join(root, "repo");
+  try {
+    mkdirSync(repo, { recursive: true });
+    const makeTranscript = (id: string, text: string) => {
+      const p = join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+      ensureFile(p, JSON.stringify({ type: "USER_INPUT", content: text }) + "\n");
+      touch(p);
+      return p;
+    };
+
+    makeTranscript("conv-top-1", "Main user conversation");
+    makeTranscript("conv-sub-parent", "You are an impartial senior reviewer");
+    makeTranscript("conv-sub-depth", "Nested worker task");
+    makeTranscript("conv-sub-agent", "Workflow research agent");
+    makeTranscript("conv-sub-table", "Listed only in conversation_parents");
+
+    const dbPath = join(root, "conversation_summaries.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        agent_name TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT NOT NULL
+      ) WITHOUT ROWID;
+    `);
+    const uri = JSON.stringify([pathToFileURL(repo).href]);
+    const ins = db.prepare(
+      `INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth, agent_name) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    ins.run("conv-top-1", "Main user conversation", uri, "", 0, "");
+    ins.run("conv-sub-parent", "Subagent by parent col", uri, "conv-top-1", 0, "");
+    ins.run("conv-sub-depth", "Subagent by depth", uri, "", 1, "");
+    ins.run("conv-sub-agent", "", uri, "", 0, "research");
+    db.prepare(`INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)`).run(
+      "conv-sub-table",
+      "conv-top-1",
+    );
+    db.close();
+
+    const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
+    const scannedIds = scanner.scan().map((s) => s.external_session_id);
+    assert.deepEqual(scannedIds, ["conv-top-1"]);
+
+    const archivedIds = scanner.searchArchive("", 20).map((s) => s.external_session_id);
+    assert.deepEqual(archivedIds, ["conv-top-1"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("codex scanner excludes subagent rollouts while keeping top-level rollouts", () => {
+  const codexHome = tempDir("cfx-codex-sub-");
+  const repo = tempDir("cfx-codex-sub-repo-");
+  try {
+    const dayDir = join(codexHome, "sessions", "2026", "12", "07");
+    const mainId = "11111111-2222-4333-8444-555566667777";
+    const subId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const mainFile = join(dayDir, `rollout-2026-12-07T01-00-00-${mainId}.jsonl`);
+    const subFile = join(dayDir, `rollout-2026-12-07T01-05-00-${subId}.jsonl`);
+
+    ensureFile(
+      mainFile,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: mainId, cwd: repo, originator: "Codex Desktop", source: "vscode" },
+        }),
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Top-level prompt" } }),
+      ].join("\n") + "\n",
+    );
+    ensureFile(
+      subFile,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: subId,
+            cwd: repo,
+            originator: "Codex Desktop",
+            source: { subagent: { thread_spawn: { parent_thread_id: mainId, depth: 1 } } },
+          },
+        }),
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Subagent prompt" } }),
+      ].join("\n") + "\n",
+    );
+    touch(mainFile);
+    touch(subFile);
+
+    const scanner = createCodexScanner({ codexHome });
+    assert.deepEqual(
+      scanner.scan().map((s) => s.external_session_id),
+      [mainId],
+    );
+    assert.deepEqual(
+      scanner.searchArchive("", 20).map((s) => s.external_session_id),
+      [mainId],
+    );
+  } finally {
+    rmSync(codexHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("pruneObservedSubagentThreads cleans previously-imported observed subagent rows and FTS entries", () => {
+  const { db, cleanup } = makeDb();
+  const root = tempDir("cfx-prune-sub-");
+  try {
+    const agyHome = join(root, "antigravity-cli");
+    mkdirSync(agyHome, { recursive: true });
+    const summaryDb = new Database(join(agyHome, "conversation_summaries.db"));
+    summaryDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    summaryDb
+      .prepare(
+        `INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run("agy-main", "Top AGY", "[]", "", 0);
+    summaryDb
+      .prepare(
+        `INSERT INTO conversation_summaries (conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run("agy-sub", "Sub AGY", "[]", "agy-main", 1);
+    summaryDb.close();
+
+    const codexSubFile = join(root, "rollout-sub.jsonl");
+    const codexMainFile = join(root, "rollout-main.jsonl");
+    ensureFile(
+      codexSubFile,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: "cx-sub", cwd: root, originator: "Codex Desktop", source: { subagent: "review" } },
+      }) + "\n",
+    );
+    ensureFile(
+      codexMainFile,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: "cx-main", cwd: root, originator: "codex_cli_rs", source: "cli" },
+      }) + "\n",
+    );
+
+    const agyMain = insertThread(db, {
+      id: "t-agy-main",
+      name: "Top AGY",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: root,
+      external_session_id: "agy-main",
+    });
+    const agySub = insertThread(db, {
+      id: "t-agy-sub",
+      name: "Sub AGY",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: root,
+      external_session_id: "agy-sub",
+    });
+    const cxMain = insertThread(db, {
+      id: "t-cx-main",
+      name: "Top Codex",
+      kind: "external",
+      origin: "observed",
+      runtime: "codex",
+      workdir: root,
+      external_session_id: "cx-main",
+      transcript_path: codexMainFile,
+    });
+    insertThread(db, {
+      id: "t-cx-sub",
+      name: "Sub Codex",
+      kind: "external",
+      origin: "observed",
+      runtime: "codex",
+      workdir: root,
+      external_session_id: "cx-sub",
+      transcript_path: codexSubFile,
+    });
+    const managedKeep = insertThread(db, {
+      id: "t-managed-keep",
+      name: "Managed",
+      kind: "managed",
+      origin: "managed",
+      runtime: "codex",
+      workdir: root,
+      external_session_id: "cx-sub",
+      transcript_path: codexSubFile,
+    });
+
+    db.prepare(`INSERT INTO transcript_entries_fts (thread_id, entry_id, text) VALUES (?, ?, ?)`).run(
+      agySub.id,
+      "1",
+      "subagent secret text",
+    );
+
+    const res = pruneObservedSubagentThreads(db, { agyHomes: [{ root: agyHome }] });
+    assert.equal(res.prunedThreads, 2);
+
+    const remainingIds = listThreads(db).map((t) => t.id).sort();
+    assert.deepEqual(remainingIds, [agyMain.id, cxMain.id, managedKeep.id].sort());
+
+    const ftsLeft = db
+      .prepare(`SELECT COUNT(*) AS n FROM transcript_entries_fts WHERE thread_id = ?`)
+      .get(agySub.id) as { n: number };
+    assert.equal(ftsLeft.n, 0, "pruned subagent FTS entries must also be removed");
+
+    // Idempotent second run
+    assert.equal(pruneObservedSubagentThreads(db, { agyHomes: [{ root: agyHome }] }).prunedThreads, 0);
+  } finally {
+    cleanup();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
