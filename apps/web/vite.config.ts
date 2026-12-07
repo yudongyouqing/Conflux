@@ -70,6 +70,7 @@ export default defineConfig({
       "/docs": API_TARGET,
       "/runtimes": API_TARGET,
       "/mica": API_TARGET,
+      "/skills": API_TARGET,
     },
   },
 });

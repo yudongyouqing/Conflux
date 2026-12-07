@@ -9,10 +9,11 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
+  Sparkles,
 } from "lucide-react";
 import { ConfluxLogo } from "./brand-icons";
 
-export type MainScreen = "workspace" | "graph" | "settings";
+export type MainScreen = "workspace" | "graph" | "skills" | "settings";
 
 interface ActivityRailProps {
   screen: MainScreen;
@@ -86,6 +87,17 @@ export const ActivityRail = memo(function ActivityRail({
             {activeCallCount}
           </span>
         )}
+      </button>
+
+      <button
+        type="button"
+        data-testid="rail-skills-btn"
+        title="本机 Skills 管理"
+        aria-label="本机 Skills 管理"
+        onClick={() => onSelectScreen("skills")}
+        className={btnCls(screen === "skills")}
+      >
+        <Sparkles className="h-4 w-4" />
       </button>
 
       <button
