@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
-import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
+import { Archive, ChevronDown, Download, Lock, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
 import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./brand-icons";
@@ -16,6 +16,15 @@ interface WorkspaceSidebarProps {
   localHostname: string;
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
+  curatedProjectsOnly?: boolean;
+  onOpenHome?: () => void;
+  onOpenAddProject?: () => void;
+  onRemoveProject?: (projectId: number) => void;
+  onOpenImportSessions?: (dirPath?: string | null) => void;
+}
+
+function normalizePathKey(dirPath: string): string {
+  return dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 function dirDisplayName(dirPath: string): string {
@@ -279,6 +288,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   localHostname,
   onSelectThread,
   onOpenNewWorkspace,
+  curatedProjectsOnly = false,
+  onOpenHome,
+  onOpenAddProject,
+  onRemoveProject,
+  onOpenImportSessions,
 }: WorkspaceSidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>("all");
   const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
@@ -297,7 +311,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const projectsByPath = useMemo(() => {
     const m = new Map<string, Project>();
-    for (const p of projects) m.set(p.root_path, p);
+    for (const p of projects) {
+      m.set(p.root_path, p);
+      m.set(normalizePathKey(p.root_path), p);
+    }
     return m;
   }, [projects]);
 
@@ -451,6 +468,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           {
             dirPath: string;
             dirName: string;
+            projectId: number | null;
             isNoise: boolean;
             isGitRepo: boolean;
             threads: AgentThread[];
@@ -503,7 +521,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           hostEntry.dirs.set(proj.root_path, {
             dirPath: proj.root_path,
             dirName: proj.name || dirDisplayName(proj.root_path),
-            isNoise: isNoiseWorkspaceDir(proj.root_path, proj),
+            projectId: proj.id,
+            isNoise: curatedProjectsOnly ? false : isNoiseWorkspaceDir(proj.root_path, proj),
             isGitRepo: Boolean(proj.is_git_repo),
             threads: [],
           });
@@ -513,17 +532,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
     for (const thread of visibleThreads) {
       const hostEntry = entryFor(thread);
-      const dirPath = baseWorkdirKey(thread, projectsById);
+      const rawDirPath = baseWorkdirKey(thread, projectsById);
+      const matchedProj =
+        (thread.project_id ? projectsById.get(thread.project_id) : null) ??
+        projectsByPath.get(rawDirPath) ??
+        projectsByPath.get(normalizePathKey(rawDirPath)) ??
+        null;
+      // In curated mode, local Zone 2 only lists explicitly selected project directories.
+      // Live/active threads from unpinned directories still surface in Zone 1 untouched.
+      if (curatedProjectsOnly && !hostEntry.isRemote && !matchedProj) {
+        continue;
+      }
+      const dirPath = matchedProj?.root_path ?? rawDirPath;
       let dirEntry = hostEntry.dirs.get(dirPath);
       if (!dirEntry) {
-        const matchedProj =
-          (thread.project_id ? projectsById.get(thread.project_id) : null) ??
-          projectsByPath.get(dirPath) ??
-          null;
         dirEntry = {
           dirPath,
           dirName: matchedProj?.name || dirDisplayName(dirPath),
-          isNoise: !hostEntry.isRemote && isNoiseWorkspaceDir(dirPath, matchedProj),
+          projectId: matchedProj?.id ?? null,
+          isNoise:
+            curatedProjectsOnly && matchedProj
+              ? false
+              : !hostEntry.isRemote && isNoiseWorkspaceDir(dirPath, matchedProj),
           isGitRepo: Boolean(matchedProj?.is_git_repo),
           threads: [],
         };
@@ -543,11 +573,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       d.threads.some((t) => isThreadLocked(t) || isServerOnline(t) || t.id === activeThreadId);
 
     for (const host of ordered) {
-      // Drop empty non-Git auto-registered directories (e.g. one-off app install
-      // or scratch folders whose ghost MCP shells were filtered/pruned); keep
-      // real Git repositories even when empty so users can launch new worktrees.
+      // Drop empty non-Git auto-registered directories; keep curated user projects
+      // and real Git repositories even when empty so users can launch or import.
       const sortedDirs = Array.from(host.dirs.values())
-        .filter((dir) => dir.threads.length > 0 || dir.isGitRepo)
+        .filter(
+          (dir) =>
+            dir.threads.length > 0 ||
+            dir.isGitRepo ||
+            (curatedProjectsOnly && dir.projectId !== null),
+        )
         .map((dir) => ({
           ...dir,
           threads: sortThreadRows(dir.threads),
@@ -584,6 +618,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     nodeFilter,
     federationNodes,
     activeThreadId,
+    curatedProjectsOnly,
   ]);
 
   const singleLocalHost = hostTree.length === 1 && !hostTree[0].isRemote;
@@ -806,12 +841,42 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </section>
           )}
 
-          {/* ZONE 2: Denoised Project Workspaces Tree */}
-          {hostTree.length === 0 && (
+          {/* ZONE 2: Project Workspaces Tree */}
+          {curatedProjectsOnly && projects.length === 0 && filter === "all" && (nodeFilter === "all" || nodeFilter === "local") ? (
+            <section className="space-y-1.5" aria-label="项目工作区">
+              <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
+                <span>项目工作区</span>
+                {onOpenAddProject && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-add-project-btn"
+                    onClick={onOpenAddProject}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>添加项目</span>
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
+                <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
+                {onOpenHome && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-empty-pick-projects-btn"
+                    onClick={onOpenHome}
+                    className="inline-flex h-6 items-center rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                  >
+                    选择目录
+                  </button>
+                )}
+              </div>
+            </section>
+          ) : hostTree.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-ink-faint">
               暂无匹配的工作区，点击右上角「+ 新建」开始。
             </div>
-          )}
+          ) : null}
 
           {hostTree.map((hostGroup) => {
             const hostKey = hostGroup.key;
@@ -873,14 +938,38 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       )}
                     </button>
                     {!hostGroup.isRemote && (
-                      <button
-                        type="button"
-                        title={`在 ${dirGroup.dirName} 新建工作区`}
-                        onClick={() => onOpenNewWorkspace(dirGroup.dirPath)}
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-                      >
-                        <Plus className="h-3 w-3" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        {onOpenImportSessions && (
+                          <button
+                            type="button"
+                            data-testid={`sidebar-dir-import-${dirGroup.dirName}`}
+                            title={`导入 ${dirGroup.dirName} 的会话`}
+                            onClick={() => onOpenImportSessions(dirGroup.dirPath)}
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                          >
+                            <Download className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          title={`在 ${dirGroup.dirName} 新建工作区`}
+                          onClick={() => onOpenNewWorkspace(dirGroup.dirPath)}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                        {curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject && (
+                          <button
+                            type="button"
+                            data-testid={`sidebar-dir-remove-${dirGroup.dirName}`}
+                            title={`移出 ${dirGroup.dirName}`}
+                            onClick={() => onRemoveProject(dirGroup.projectId!)}
+                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-danger-soft hover:text-danger transition-colors"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -1062,11 +1151,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 data-open={hostOpen ? "true" : "false"}
                 className="cfx-acc-group"
               >
-                <div className="cfx-acc-head">
+                <div className="cfx-acc-head flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => toggleGroup(hostKey)}
-                    className={`flex w-full items-center justify-between gap-1.5 rounded-[5px] px-1.5 py-1 text-left transition-colors hover:bg-tile-hover ${
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[5px] px-1.5 py-1 text-left transition-colors hover:bg-tile-hover ${
                       singleLocalHost ? "text-2xs text-ink-faint" : "text-xs"
                     }`}
                   >
@@ -1107,6 +1196,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       {hostCount}
                     </span>
                   </button>
+                  {!hostGroup.isRemote && onOpenAddProject && (
+                    <button
+                      type="button"
+                      data-testid="sidebar-add-project-btn"
+                      title="添加项目目录"
+                      onClick={onOpenAddProject}
+                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>添加项目</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="cfx-acc-body">
@@ -1154,8 +1255,24 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           })}
         </div>
 
-        {/* 24h+ history archive: search & import on demand */}
-        <ArchiveSearchPanel onSelectThread={onSelectThread} />
+        {/* Session import footer: modal launcher when provided, legacy inline panel fallback */}
+        {onOpenImportSessions ? (
+          <div className="shrink-0 border-t border-line p-2">
+            <button
+              type="button"
+              data-testid="sidebar-import-sessions-btn"
+              onClick={() => onOpenImportSessions(null)}
+              className="flex h-7 w-full items-center justify-between gap-1.5 rounded-md border border-line bg-elev px-2.5 text-2xs font-medium text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink transition-colors"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Download className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                <span>导入会话</span>
+              </span>
+            </button>
+          </div>
+        ) : (
+          <ArchiveSearchPanel onSelectThread={onSelectThread} />
+        )}
       </div>
     </aside>
   );

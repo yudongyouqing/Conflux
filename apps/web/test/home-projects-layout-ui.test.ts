@@ -1,0 +1,450 @@
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type {
+  AgentThread,
+  ArchivedSessionSummary,
+  DiscoveredProjectCandidate,
+  Project,
+  WorkspaceTreeResponse,
+} from "@conflux/shared";
+
+const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+  url: "http://localhost:3120/",
+});
+const g = globalThis as Record<string, unknown>;
+g.window = dom.window;
+g.document = dom.window.document;
+Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
+g.HTMLElement = dom.window.HTMLElement;
+g.Element = dom.window.Element;
+g.Node = dom.window.Node;
+g.Event = dom.window.Event;
+g.CustomEvent = dom.window.CustomEvent;
+g.MouseEvent = dom.window.MouseEvent;
+g.KeyboardEvent = dom.window.KeyboardEvent;
+g.localStorage = dom.window.localStorage;
+g.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
+g.IS_REACT_ACT_ENVIRONMENT = true;
+if (!dom.window.HTMLElement.prototype.scrollIntoView) {
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+}
+// Minimal EventSource stub for App live-events hook
+if (!("EventSource" in globalThis)) {
+  g.EventSource = class MockEventSource {
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    addEventListener() {}
+    close() {}
+  };
+}
+
+const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { default: App } = await import("../src/App.tsx");
+const { HomeProjectPicker } = await import("../src/components/HomeProjectPicker.tsx");
+const { AddProjectModal } = await import("../src/components/AddProjectModal.tsx");
+const { ImportSessionsModal } = await import("../src/components/ImportSessionsModal.tsx");
+const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
+
+const originalFetch = globalThis.fetch;
+
+function withQueryClient(node: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 0 } },
+  });
+  return React.createElement(QueryClientProvider, { client: qc }, node);
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    id: 1,
+    name: "Conflux",
+    root_path: "/Users/dev/code/Conflux",
+    default_branch: "dev",
+    is_git_repo: true,
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
+  return {
+    id: "thr-1",
+    project_id: 1,
+    name: "fix/oauth-callback",
+    kind: "managed",
+    runtime: "claude",
+    state: "idle",
+    approval_mode: "ask",
+    incoming_call_mode: "auto",
+    host: "mac-local",
+    workdir: "/Users/dev/code/Conflux",
+    worktree_path: null,
+    worktree_branch: "fix/oauth-callback",
+    base_branch: "dev",
+    pr_url: null,
+    preview_url: null,
+    external_session_id: null,
+    transcript_available: true,
+    model: null,
+    instructions: null,
+    extra_env: null,
+    provider_thread_id: null,
+    active_turn_id: null,
+    pid: 1234,
+    parent_thread_id: null,
+    last_synced_context_id: 0,
+    last_seen_at: "2026-12-07T10:00:00Z",
+    created_at: "2026-12-07T10:00:00Z",
+    updated_at: "2026-12-07T10:00:00Z",
+    live: true,
+    pending_approvals: 0,
+    ...overrides,
+  } as AgentThread;
+}
+
+beforeEach(() => {
+  dom.window.localStorage.clear();
+  dom.window.document.documentElement.dataset.theme = "dark";
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+});
+
+describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", () => {
+  it("HomeProjectPicker lists discovered directories, lets user toggle selection, and creates selected projects", async () => {
+    const candidates: DiscoveredProjectCandidate[] = [
+      {
+        root_path: "/Users/dev/code/Conflux",
+        name: "Conflux",
+        is_git_repo: true,
+        default_branch: "dev",
+        project_id: null,
+        runtimes: ["claude", "codex"],
+        session_count: 4,
+        recent_session_count: 2,
+        last_activity_at: "2026-12-07T10:00:00Z",
+      },
+      {
+        root_path: "/Users/dev/code/billing",
+        name: "billing",
+        is_git_repo: true,
+        default_branch: "main",
+        project_id: null,
+        runtimes: ["codex"],
+        session_count: 2,
+        recent_session_count: 1,
+        last_activity_at: "2026-12-06T10:00:00Z",
+      },
+    ];
+    const createdPaths: string[] = [];
+    let finished = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/projects/discovered")) return jsonRes({ projects: candidates });
+      if (url.endsWith("/projects") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { root_path: string; name?: string };
+        createdPaths.push(body.root_path);
+        return jsonRes({ project: makeProject({ id: createdPaths.length, root_path: body.root_path, name: body.name ?? "p" }) }, 201);
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(HomeProjectPicker, {
+          localHostname: "mac-local",
+          projects: [],
+          onDone: () => {
+            finished = true;
+          },
+          onOpenImportModal: () => {},
+          onRefreshWorkspace: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("home-dir-row-Conflux"));
+      assert.ok(view.getByTestId("home-dir-row-billing"));
+    });
+
+    // Uncheck billing so only Conflux is registered
+    fireEvent.click(view.getByTestId("home-dir-row-billing"));
+    fireEvent.click(view.getByTestId("home-confirm-btn"));
+
+    await waitFor(() => {
+      assert.equal(finished, true);
+    });
+    assert.deepEqual(createdPaths, ["/Users/dev/code/Conflux"]);
+  });
+
+  it("AddProjectModal adds custom directory paths and toggles candidate projects", async () => {
+    const created: string[] = [];
+    const deleted: number[] = [];
+    const existing = makeProject({ id: 7, name: "Conflux", root_path: "/Users/dev/code/Conflux" });
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/projects/discovered")) {
+        return jsonRes({
+          projects: [
+            {
+              root_path: existing.root_path,
+              name: existing.name,
+              is_git_repo: true,
+              default_branch: "dev",
+              project_id: existing.id,
+              runtimes: [],
+              session_count: 0,
+              recent_session_count: 0,
+              last_activity_at: existing.updated_at,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/projects") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { root_path: string };
+        created.push(body.root_path);
+        return jsonRes({ project: makeProject({ id: 9, root_path: body.root_path, name: "new-repo" }) }, 201);
+      }
+      if (url.endsWith("/projects/7") && init?.method === "DELETE") {
+        deleted.push(7);
+        return jsonRes({ ok: true });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AddProjectModal, {
+          open: true,
+          projects: [existing],
+          onClose: () => {},
+          onChanged: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("add-project-candidate-Conflux"));
+    });
+
+    fireEvent.change(view.getByTestId("add-project-path-input"), {
+      target: { value: "/Users/dev/code/new-repo" },
+    });
+    fireEvent.click(view.getByTestId("add-project-submit-btn"));
+    await waitFor(() => {
+      assert.deepEqual(created, ["/Users/dev/code/new-repo"]);
+    });
+
+    fireEvent.click(view.getByText("移出"));
+    await waitFor(() => {
+      assert.deepEqual(deleted, [7]);
+    });
+  });
+
+  it("ImportSessionsModal filters by directory & runtime and imports with ensure_project", async () => {
+    const sessions: ArchivedSessionSummary[] = [
+      {
+        runtime: "claude",
+        external_session_id: "ext-1",
+        cwd: "/Users/dev/code/Conflux",
+        title: "修复登录回调",
+        transcript_path: "/tmp/ext-1.jsonl",
+        last_activity_at: "2026-12-06T12:00:00Z",
+        source_variant: "claude-cli",
+        already_imported: false,
+      },
+    ];
+    const requestedUrls: string[] = [];
+    const importedPayloads: Array<Record<string, unknown>> = [];
+    let importedThreadId = "";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("/threads/archive/import")) {
+        importedPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return jsonRes({ thread: makeThread({ id: "thr-imported-1" }) }, 201);
+      }
+      if (url.includes("/threads/archive")) {
+        return jsonRes({ sessions });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(ImportSessionsModal, {
+          open: true,
+          initialDir: "/Users/dev/code/Conflux",
+          projects: [makeProject()],
+          onClose: () => {},
+          onImported: (id) => {
+            importedThreadId = id;
+          },
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("import-session-row"));
+    });
+    assert.ok(
+      requestedUrls.some((u) => u.includes("include_recent=1") && u.includes("dir=")),
+      "archive query passes include_recent=1 and directory filter",
+    );
+
+    fireEvent.click(view.getByTestId("import-session-single-btn"));
+    await waitFor(() => {
+      assert.equal(importedThreadId, "thr-imported-1");
+    });
+    assert.equal(importedPayloads[0]?.ensure_project, true);
+    assert.equal(importedPayloads[0]?.external_session_id, "ext-1");
+  });
+
+  it("WorkspaceSidebar in curatedProjectsOnly mode leaves Zone 1 live inbox untouched while scoping Zone 2 to curated projects", () => {
+    const pinnedProject = makeProject({ id: 1, name: "Conflux", root_path: "/Users/dev/code/Conflux" });
+    const pinnedThread = makeThread({
+      id: "pinned-1",
+      project_id: 1,
+      workdir: "/Users/dev/code/Conflux",
+      name: "pinned-session",
+      live: false,
+    });
+    const unpinnedLiveThread = makeThread({
+      id: "unpinned-live-1",
+      project_id: null,
+      workdir: "/Users/dev/code/docs-portal",
+      name: "live-docs-session",
+      kind: "external",
+      live: true,
+      state: "running",
+    });
+
+    globalThis.fetch = (async () => jsonRes({ nodes: [] })) as typeof fetch;
+
+    let importDir: string | null | undefined;
+    let removedId: number | null = null;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [pinnedProject],
+          threads: [pinnedThread, unpinnedLiveThread],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "mac-local",
+          curatedProjectsOnly: true,
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onOpenHome: () => {},
+          onOpenAddProject: () => {},
+          onRemoveProject: (id) => {
+            removedId = id;
+          },
+          onOpenImportSessions: (dir) => {
+            importDir = dir;
+          },
+        }),
+      ),
+    );
+
+    // Zone 1 keeps unpinned live thread untouched
+    assert.ok(view.getByTestId("sidebar-live-inbox"));
+    assert.ok(view.getByTestId("inbox-thread-unpinned-live-1"));
+
+    // Zone 2 only renders curated project directory, not unregistered docs-portal
+    assert.ok(view.getByTestId("sidebar-dir-Conflux"));
+    assert.equal(view.queryByTestId("sidebar-dir-docs-portal"), null);
+
+    // Per-directory import & remove actions work
+    fireEvent.click(view.getByTestId("sidebar-dir-import-Conflux"));
+    assert.equal(importDir, "/Users/dev/code/Conflux");
+    fireEvent.click(view.getByTestId("sidebar-dir-remove-Conflux"));
+    assert.equal(removedId, 1);
+
+    // Bottom modal launcher replaces inline archive accordion
+    assert.ok(view.getByTestId("sidebar-import-sessions-btn"));
+  });
+
+  it("App defaults to Two-Row header with single [两行 | 分屏] switch and docks tools cleanly to side split", async () => {
+    const project = makeProject();
+    const thread = makeThread();
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      if (url.includes("/git/status")) return jsonRes({ branch: "dev", files: [], is_git_repo: true });
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/threads/thr-1/events")) return jsonRes({ events: [] });
+      if (url.includes("/threads/thr-1")) {
+        return jsonRes({ thread, runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-tool-row"));
+    });
+
+    // Default Two-Row mode: Row 2 open, right split closed, single segmented control
+    assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
+    assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    assert.ok(view.getByTestId("two-row-toggle-btn"));
+    assert.ok(view.getByTestId("split-toggle-btn"));
+    assert.ok(view.getByTestId("top-tab-git"));
+    assert.ok(view.getByTestId("top-tab-term"));
+
+    // Pop terminal directly to right side split
+    fireEvent.click(view.getByTestId("top-tab-pop-term"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "side");
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+    });
+    assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "side");
+
+    // Switch back to Two-Row mode
+    fireEvent.click(view.getByTestId("two-row-toggle-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    });
+    assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "top");
+  });
+});

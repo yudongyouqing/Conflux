@@ -568,45 +568,59 @@ export function registerThreadRoutes(
     return reply.send(exported);
   });
 
-  app.get<{ Querystring: { q?: string; runtime?: string; limit?: string } }>(
-    "/threads/archive",
-    async (req, reply) => {
-      const coordinator = getDiscoveryCoordinator(db);
-      if (!coordinator) return reply.send({ sessions: [] });
-      const limit = req.query.limit ? Number(req.query.limit) : 50;
-      const sessions = coordinator.searchArchivedSessions(
-        req.query.q ?? "",
-        req.query.runtime,
-        Number.isFinite(limit) ? limit : 50,
-      );
-      return reply.send({ sessions });
-    },
-  );
+  app.get<{
+    Querystring: {
+      q?: string;
+      runtime?: string;
+      limit?: string;
+      dir?: string;
+      include_recent?: string;
+      days?: string;
+    };
+  }>("/threads/archive", async (req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    if (!coordinator) return reply.send({ sessions: [] });
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    const days = req.query.days ? Number(req.query.days) : undefined;
+    const includeRecent =
+      req.query.include_recent === "1" || req.query.include_recent === "true";
+    const sessions = coordinator.searchArchivedSessions(
+      req.query.q ?? "",
+      req.query.runtime,
+      Number.isFinite(limit) ? limit : 50,
+      {
+        ...(req.query.dir ? { dir: req.query.dir } : {}),
+        ...(includeRecent ? { includeRecent: true } : {}),
+        ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
+      },
+    );
+    return reply.send({ sessions });
+  });
 
-  app.post<{ Body: { runtime: RuntimeId; external_session_id: string } }>(
-    "/threads/archive/import",
-    async (req, reply) => {
-      const coordinator = getDiscoveryCoordinator(db);
-      if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
-      if (!req.body?.external_session_id?.trim()) {
-        return sendHttpError(reply, 400, "external_session_id is required");
-      }
-      const thread = coordinator.importArchivedSession({
-        runtime: req.body.runtime,
-        external_session_id: req.body.external_session_id.trim(),
-      });
-      if (!thread) return sendHttpError(reply, 404, "archived session not found");
-      const manager = ctx.threadManager;
-      const decorated = manager ? manager.decorateThread(thread) : thread;
-      publishLiveEvent({
-        type: "thread.updated",
-        project_id: decorated.project_id,
-        thread_id: decorated.id,
-        payload: { action: "archive_imported", thread: decorated },
-      });
-      return reply.code(201).send({ thread: decorated });
-    },
-  );
+  app.post<{
+    Body: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean };
+  }>("/threads/archive/import", async (req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    if (!coordinator) return sendHttpError(reply, 503, "discovery unavailable");
+    if (!req.body?.external_session_id?.trim()) {
+      return sendHttpError(reply, 400, "external_session_id is required");
+    }
+    const thread = coordinator.importArchivedSession({
+      runtime: req.body.runtime,
+      external_session_id: req.body.external_session_id.trim(),
+      ensure_project: Boolean(req.body.ensure_project),
+    });
+    if (!thread) return sendHttpError(reply, 404, "archived session not found");
+    const manager = ctx.threadManager;
+    const decorated = manager ? manager.decorateThread(thread) : thread;
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: decorated.project_id,
+      thread_id: decorated.id,
+      payload: { action: "archive_imported", thread: decorated },
+    });
+    return reply.code(201).send({ thread: decorated });
+  });
 
   app.get("/settings/takeover", async (_req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);

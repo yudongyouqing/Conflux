@@ -215,6 +215,28 @@ button:active:not(:disabled) {
   transition: none !important;
 }
 
+.cfx-tool-row-wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  border-bottom: 1px solid rgb(var(--tk-line));
+  background: rgb(var(--tk-rail));
+  transition:
+    grid-template-rows 240ms var(--ease-expo),
+    opacity 180ms ease,
+    border-color 180ms ease;
+}
+.cfx-tool-row-wrap[data-docked="side"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  border-bottom-color: transparent;
+  pointer-events: none;
+}
+.cfx-tool-row-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .cfx-audit-drawer {
   width: 368px;
   flex-shrink: 0;
