@@ -182,6 +182,7 @@ export type SessionLockReason =
   | "running_turn"
   | "managed_executing"
   | "external_busy"
+  | "waiting_user_input"
   | "remote_running"
   | "remote_disconnected";
 

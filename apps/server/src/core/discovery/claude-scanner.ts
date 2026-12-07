@@ -3,6 +3,7 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
   isPidAlive,
+  isUserInputToolName,
   resolveScanLock,
   TAIL_READ_BYTES,
   type DiscoveredSession,
@@ -20,6 +21,7 @@ const CLOSED_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens"])
 interface ActiveSessionMeta {
   pid: number | null;
   cwd: string | null;
+  sourceVariant: string | null;
 }
 
 interface CachedSessionFile {
@@ -33,6 +35,8 @@ interface FileProbeFacts {
   mtimeMs: number;
   size: number;
   unclosedTurn: boolean;
+  waitingUserInput: boolean;
+  sourceVariant: string | null;
   title: string | null;
   cwd: string | null;
 }
@@ -76,7 +80,35 @@ function isClaudeInterruptedUserRecord(rec: Record<string, unknown>): boolean {
   return /^\[Request interrupted by user/i.test(text.trim());
 }
 
-function lastRecordHasPendingWork(records: Record<string, unknown>[]): boolean {
+function normalizeClaudeVariant(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes("desktop") || lower.includes("app")) return "claude-app";
+  if (lower.includes("vscode") || lower.includes("ide") || lower.includes("cursor") || lower.includes("jetbrains")) {
+    return "claude-ide";
+  }
+  if (lower.includes("sdk")) return "claude-sdk";
+  if (lower === "cli" || lower.includes("terminal")) return "claude-cli";
+  return null;
+}
+
+function variantFromRecords(records: Record<string, unknown>[]): string | null {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i];
+    const v =
+      normalizeClaudeVariant(rec.entrypoint) ??
+      normalizeClaudeVariant(rec.source) ??
+      normalizeClaudeVariant(rec.client);
+    if (v) return v;
+  }
+  return null;
+}
+
+function inspectClaudeTailTurn(records: Record<string, unknown>[]): {
+  unclosedTurn: boolean;
+  waitingUserInput: boolean;
+} {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const type = typeof rec.type === "string" ? rec.type : "";
@@ -87,19 +119,23 @@ function lastRecordHasPendingWork(records: Record<string, unknown>[]): boolean {
       const message = isRecord(rec.message) ? rec.message : null;
       const content = message && Array.isArray(message.content) ? message.content : [];
       const blocks = content.filter(isRecord);
-      const hasToolUse = blocks.some((b) => b.type === "tool_use");
+      const toolBlocks = blocks.filter((b) => b.type === "tool_use");
+      const hasToolUse = toolBlocks.length > 0;
+      const waitingUserInput = toolBlocks.some((b) => isUserInputToolName(b.name));
       const stopReason = typeof message?.stop_reason === "string" ? message.stop_reason : "";
       const closed = CLOSED_STOP_REASONS.has(stopReason);
       // A closed turn is a plain assistant text reply with no pending tool work.
-      return !closed || hasToolUse;
+      return { unclosedTurn: !closed || hasToolUse, waitingUserInput };
     }
     if (type === "user") {
       if (rec.isMeta === true) continue;
-      if (isClaudeInterruptedUserRecord(rec)) return false;
-      return true;
+      if (isClaudeInterruptedUserRecord(rec)) {
+        return { unclosedTurn: false, waitingUserInput: false };
+      }
+      return { unclosedTurn: true, waitingUserInput: false };
     }
   }
-  return false;
+  return { unclosedTurn: false, waitingUserInput: false };
 }
 
 function cwdFromRecords(records: Record<string, unknown>[]): string | null {
@@ -192,6 +228,10 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
         const meta: ActiveSessionMeta = {
           pid: typeof parsed.pid === "number" ? parsed.pid : null,
           cwd: typeof parsed.cwd === "string" ? parsed.cwd : null,
+          sourceVariant:
+            normalizeClaudeVariant(parsed.entrypoint) ??
+            normalizeClaudeVariant(parsed.kind) ??
+            normalizeClaudeVariant(parsed.source),
         };
         sessionFileCache.set(fullPath, {
           mtimeMs: st.mtimeMs,
@@ -284,10 +324,13 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
         title = titleFromLines(readHeadLines(file.path, TAIL_READ_BYTES, 60)) ?? titleFromRecords(records);
       }
     }
+    const turnState = inspectClaudeTailTurn(records);
     const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
       size: file.size,
-      unclosedTurn: lastRecordHasPendingWork(records),
+      unclosedTurn: turnState.unclosedTurn,
+      waitingUserInput: turnState.waitingUserInput,
+      sourceVariant: variantFromRecords(records) ?? cached?.sourceVariant ?? null,
       title,
       // Every Claude transcript record repeats its absolute `cwd`; that is the
       // authoritative fallback when no live session registry entry exists.
@@ -304,6 +347,7 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
     const lock = resolveScanLock({
       pidAlive,
       unclosedTurn: facts.unclosedTurn,
+      waitingUserInput: facts.waitingUserInput,
       mtimeMs: file.mtimeMs,
       host: HOST,
       // Claude emits an explicit end_turn record, so a closed reply unlocks
@@ -313,13 +357,14 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
     // Priority: live session registry -> transcript records -> encoded dir
     // name (display-only last resort).
     const cwd = meta?.cwd?.trim() || facts.cwd || file.encodedCwd;
+    const sourceVariant = meta?.sourceVariant ?? facts.sourceVariant ?? "claude-cli";
     return {
       runtime: "claude",
       external_session_id: file.sessionId,
       cwd,
       title: facts.title,
       transcript_path: file.path,
-      source_variant: null,
+      source_variant: sourceVariant,
       pid: meta?.pid ?? null,
       lock,
       last_activity_at: new Date(file.mtimeMs).toISOString(),

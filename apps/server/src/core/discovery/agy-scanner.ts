@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isPidAlive,
+  isUserInputToolName,
   makeLock,
   STALE_LOCK_TIMEOUT_MS,
   TAIL_READ_BYTES,
@@ -48,6 +49,7 @@ interface FileProbeFacts {
   mtimeMs: number;
   size: number;
   unclosedTurn: boolean;
+  waitingUserInput: boolean;
   title: string | null;
 }
 
@@ -120,7 +122,17 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
 
 const AGY_TERMINAL_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "ABORTED"]);
 
-function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
+function agyToolCallIsUserInput(toolCall: unknown): boolean {
+  if (!isRecord(toolCall)) return false;
+  if (isUserInputToolName(toolCall.name)) return true;
+  if (isRecord(toolCall.function) && isUserInputToolName(toolCall.function.name)) return true;
+  return false;
+}
+
+function inspectAgyTailTurn(records: Record<string, unknown>[]): {
+  unclosedTurn: boolean;
+  waitingUserInput: boolean;
+} {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const rawType = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
@@ -130,20 +142,34 @@ function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
     if (rawType === "SYSTEM_MESSAGE" || rawType === "CHECKPOINT") continue;
 
     // Terminal error records end the turn rather than leaving it locked.
-    if (rawType === "ERROR_MESSAGE") return false;
+    if (rawType === "ERROR_MESSAGE") {
+      return { unclosedTurn: false, waitingUserInput: false };
+    }
 
     // Native Antigravity step schema: a PLANNER_RESPONSE with pending tool_calls
-    // is mid-turn; a PLANNER_RESPONSE without tool_calls (or errored/cancelled)
-    // closes the turn immediately.
+    // is mid-turn; ask_question / WAITING_FOR_USER holds the waiting_user_input lock.
     if (rawType === "PLANNER_RESPONSE") {
-      if (AGY_TERMINAL_STATUSES.has(rawStatus)) return false;
-      return Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0;
+      if (AGY_TERMINAL_STATUSES.has(rawStatus)) {
+        return { unclosedTurn: false, waitingUserInput: false };
+      }
+      const toolCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+      const waitingUserInput =
+        rawStatus === "WAITING_FOR_USER" ||
+        rec.waiting_for_user === true ||
+        toolCalls.some(agyToolCallIsUserInput);
+      return {
+        unclosedTurn: toolCalls.length > 0 || waitingUserInput,
+        waitingUserInput,
+      };
     }
     if (rawType === "USER_INPUT" || rawType === "GENERIC") {
       if (rawStatus === "CANCELLED" || rawStatus === "CANCELED" || rawStatus === "ABORTED") {
-        return false;
+        return { unclosedTurn: false, waitingUserInput: false };
       }
-      return true;
+      if (rawStatus === "WAITING_FOR_USER" || rec.waiting_for_user === true) {
+        return { unclosedTurn: true, waitingUserInput: true };
+      }
+      return { unclosedTurn: true, waitingUserInput: false };
     }
 
     const kindHint = String(
@@ -151,13 +177,13 @@ function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
     ).toLowerCase();
     if (/assistant|model|agent|response|answer/.test(kindHint) && !/tool|function/.test(kindHint)) {
       // A final assistant text reply closes the turn.
-      return false;
+      return { unclosedTurn: false, waitingUserInput: false };
     }
     if (/user|human|prompt|tool|function/.test(kindHint)) {
-      return true;
+      return { unclosedTurn: true, waitingUserInput: false };
     }
   }
-  return false;
+  return { unclosedTurn: false, waitingUserInput: false };
 }
 
 function extractUserTitle(rec: Record<string, unknown>): string | null {
@@ -408,10 +434,12 @@ export function createAgyScanner(
         title = titleFromLines(readHeadLines(file.path, TAIL_READ_BYTES, 40)) ?? titleFromRecords(records);
       }
     }
+    const turnState = inspectAgyTailTurn(records);
     const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
       size: file.size,
-      unclosedTurn: lastRecordUnclosed(records),
+      unclosedTurn: turnState.unclosedTurn,
+      waitingUserInput: turnState.waitingUserInput,
       title,
     };
     probeCache.set(file.path, facts);
@@ -453,12 +481,20 @@ export function createAgyScanner(
       const facts = probeFacts(file);
       const summary = summaries.get(file.conversationId);
       let locked = false;
+      let reason: "external_busy" | "waiting_user_input" = "external_busy";
       if (lockSeen && pidAlive !== false) {
-        // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
-        // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
-        // merely because the CLI or IDE holds presence/<id>.lock while idle.
-        const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
-        locked = !stale && facts.unclosedTurn;
+        if (facts.waitingUserInput) {
+          // Presence lock + live PID blocked on an interactive choice tool must
+          // stay locked until answered or closed (never expire on silence).
+          locked = true;
+          reason = "waiting_user_input";
+        } else {
+          // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
+          // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
+          // merely because the CLI or IDE holds presence/<id>.lock while idle.
+          const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
+          locked = !stale && facts.unclosedTurn;
+        }
       }
       return {
         runtime: "antigravity" as DiscoveredRuntime,
@@ -469,7 +505,7 @@ export function createAgyScanner(
         source_variant: variant,
         pid: presencePid,
         presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
-        lock: makeLock({ locked, reason: "external_busy", host: HOST }),
+        lock: makeLock({ locked, reason, host: HOST }),
         last_activity_at: new Date(file.mtimeMs).toISOString(),
       };
     });
