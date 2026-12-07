@@ -371,9 +371,13 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.ok(view.getByTestId("sidebar-dir-Conflux"));
     assert.equal(view.queryByTestId("sidebar-dir-docs-portal"), null);
 
-    // Per-directory import & remove actions work
+    // Per-directory overflow menu (⋮) houses import & remove while keeping + direct
+    assert.ok(view.getByTestId("sidebar-dir-new-Conflux"));
+    assert.equal(view.queryByTestId("sidebar-dir-import-Conflux"), null);
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));
     fireEvent.click(view.getByTestId("sidebar-dir-import-Conflux"));
     assert.equal(importDir, "/Users/dev/code/Conflux");
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));
     fireEvent.click(view.getByTestId("sidebar-dir-remove-Conflux"));
     assert.equal(removedId, 1);
 
@@ -423,11 +427,11 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.ok(view.getByTestId("workspace-tool-row"));
     });
 
-    // Default Two-Row mode: Row 2 open, right split closed, single segmented control
+    // Default Two-Row mode: Row 2 open, right split closed, single split toggle button
     assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
     assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
-    assert.ok(view.getByTestId("two-row-toggle-btn"));
-    assert.ok(view.getByTestId("split-toggle-btn"));
+    assert.equal(view.queryByTestId("two-row-toggle-btn"), null);
+    assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");
     assert.ok(view.getByTestId("top-tab-git"));
     assert.ok(view.getByTestId("top-tab-term"));
 
@@ -437,14 +441,16 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "side");
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
     });
+    assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "true");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "side");
 
-    // Switch back to Two-Row mode
-    fireEvent.click(view.getByTestId("two-row-toggle-btn"));
+    // Toggle single split button again to return to Two-Row mode
+    fireEvent.click(view.getByTestId("split-toggle-btn"));
     await waitFor(() => {
       assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
     });
+    assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "top");
   });
 });

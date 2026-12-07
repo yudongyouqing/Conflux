@@ -1,9 +1,9 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
-import { Archive, Download, Lock, Plus, Search, X } from "lucide-react";
+import { Archive, Download, Lock, MoreVertical, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
-import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
+import { ConfluxLogo, RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -21,6 +21,45 @@ interface WorkspaceSidebarProps {
   onOpenAddProject?: () => void;
   onRemoveProject?: (projectId: number) => void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
+}
+
+const PROJECT_BADGE_TONES = [
+  "bg-rose-500/85 text-white",
+  "bg-blue-500/85 text-white",
+  "bg-amber-600/85 text-white",
+  "bg-emerald-600/85 text-white",
+  "bg-indigo-500/85 text-white",
+  "bg-teal-600/85 text-white",
+  "bg-orange-600/85 text-white",
+  "bg-purple-500/85 text-white",
+] as const;
+
+function ProjectDirBadge({ name }: { name: string }) {
+  const normalized = name.trim().toLowerCase();
+  if (normalized === "conflux" || normalized === "muiltchat") {
+    return (
+      <span
+        aria-hidden="true"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] border border-line-strong bg-elev text-ink"
+      >
+        <ConfluxLogo size={12} />
+      </span>
+    );
+  }
+  let hash = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0;
+  }
+  const tone = PROJECT_BADGE_TONES[hash % PROJECT_BADGE_TONES.length];
+  const initial = (name.trim().charAt(0) || "P").toUpperCase();
+  return (
+    <span
+      aria-hidden="true"
+      className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-[11px] font-semibold leading-none ${tone}`}
+    >
+      {initial}
+    </span>
+  );
 }
 
 function normalizePathKey(dirPath: string): string {
@@ -298,10 +337,29 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [showOtherDirs, setShowOtherDirs] = useState<Record<string, boolean>>({});
+  const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   // Node scoping: all machines, this machine only, or one federation node.
   const [nodeFilter, setNodeFilter] = useState<string>("all");
   const federationQuery = useFederationNodes();
   const federationNodes = federationQuery.data?.nodes ?? [];
+
+  useEffect(() => {
+    if (!openMenuDirKey) return;
+    const onPointerDown = (e: Event) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.("[data-dir-menu-root]")) return;
+      setOpenMenuDirKey(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenuDirKey(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuDirKey]);
 
   const projectsById = useMemo(() => {
     const m = new Map<number, Project>();
@@ -905,6 +963,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   : dirGroup.threads.slice(0, cap);
               const hiddenCount = dirGroup.threads.length - visibleRows.length;
 
+              const canImport = Boolean(!hostGroup.isRemote && onOpenImportSessions);
+              const canRemove = Boolean(
+                !hostGroup.isRemote && curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject,
+              );
+              const hasOverflowMenu = canImport || canRemove;
+              const menuOpen = openMenuDirKey === dirKey;
+
               return (
                 <div
                   key={dirKey}
@@ -915,52 +980,115 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   }`}
                 >
                   <div
-                    className="cfx-acc-head flex items-center gap-0.5"
+                    data-dir-menu-root={menuOpen ? "true" : undefined}
+                    className="cfx-acc-head group/dir relative flex items-center rounded-md transition-colors hover:bg-tile-hover"
                     title={dirGroup.dirPath}
                   >
                     <button
                       type="button"
                       aria-expanded={hasThreads ? dirOpen : undefined}
                       onClick={() => (hasThreads ? toggleGroup(dirKey) : onOpenNewWorkspace(dirGroup.dirPath))}
-                      className="flex min-w-0 flex-1 items-center justify-between gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] font-medium text-ink transition-colors ${
+                        !hostGroup.isRemote
+                          ? menuOpen
+                            ? "pr-14"
+                            : "group-hover/dir:pr-14 group-focus-within/dir:pr-14"
+                          : ""
+                      }`}
                     >
-                      <span className="truncate font-mono">{dirGroup.dirName}</span>
+                      <ProjectDirBadge name={dirGroup.dirName} />
+                      <span className="truncate">{dirGroup.dirName}</span>
                       {hasThreads && (
-                        <span className="font-mono text-2xs text-ink-faint tabular-nums">
+                        <span
+                          className={`ml-auto font-mono text-2xs text-ink-faint tabular-nums transition-opacity duration-150 ${
+                            !hostGroup.isRemote
+                              ? menuOpen
+                                ? "opacity-0"
+                                : "group-hover/dir:opacity-0 group-focus-within/dir:opacity-0"
+                              : ""
+                          }`}
+                        >
                           {dirGroup.threads.length}
                         </span>
                       )}
                     </button>
                     {!hostGroup.isRemote && (
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        {onOpenImportSessions && (
-                          <button
-                            type="button"
-                            data-testid={`sidebar-dir-import-${dirGroup.dirName}`}
-                            title={`导入 ${dirGroup.dirName} 的会话`}
-                            onClick={() => onOpenImportSessions(dirGroup.dirPath)}
-                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-                          >
-                            <Download className="h-3 w-3" />
-                          </button>
-                        )}
+                      <div
+                        className={`absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity duration-150 ${
+                          menuOpen
+                            ? "pointer-events-auto opacity-100"
+                            : "pointer-events-none opacity-0 group-hover/dir:pointer-events-auto group-hover/dir:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100"
+                        }`}
+                      >
                         <button
                           type="button"
-                          title={`在 ${dirGroup.dirName} 新建工作区`}
-                          onClick={() => onOpenNewWorkspace(dirGroup.dirPath)}
-                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                          data-testid={`sidebar-dir-new-${dirGroup.dirName}`}
+                          title={`在 ${dirGroup.dirName} 新建会话`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenMenuDirKey(null);
+                            onOpenNewWorkspace(dirGroup.dirPath);
+                          }}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-tile-active hover:text-ink transition-colors"
                         >
-                          <Plus className="h-3 w-3" />
+                          <Plus className="h-3.5 w-3.5" />
                         </button>
-                        {curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject && (
+                        {hasOverflowMenu && (
                           <button
                             type="button"
-                            data-testid={`sidebar-dir-remove-${dirGroup.dirName}`}
-                            title={`移出 ${dirGroup.dirName}`}
-                            onClick={() => onRemoveProject(dirGroup.projectId!)}
-                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-danger-soft hover:text-danger transition-colors"
+                            data-testid={`sidebar-dir-menu-${dirGroup.dirName}`}
+                            title="更多操作"
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setOpenMenuDirKey((prev) => (prev === dirKey ? null : dirKey));
+                            }}
+                            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
+                              menuOpen
+                                ? "bg-tile-active text-ink"
+                                : "text-ink-muted hover:bg-tile-active hover:text-ink"
+                            }`}
                           >
-                            <X className="h-3 w-3" />
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {menuOpen && hasOverflowMenu && (
+                      <div
+                        role="menu"
+                        data-testid={`sidebar-dir-popover-${dirGroup.dirName}`}
+                        className="cfx-popover-menu absolute right-1 top-full z-30 mt-1 min-w-[136px] rounded-md border border-line-strong bg-elev p-1 shadow-overlay"
+                      >
+                        {canImport && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid={`sidebar-dir-import-${dirGroup.dirName}`}
+                            onClick={() => {
+                              setOpenMenuDirKey(null);
+                              onOpenImportSessions!(dirGroup.dirPath);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink hover:bg-tile-hover transition-colors"
+                          >
+                            <Download className="h-3.5 w-3.5 text-ink-faint" />
+                            <span>导入会话</span>
+                          </button>
+                        )}
+                        {canRemove && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid={`sidebar-dir-remove-${dirGroup.dirName}`}
+                            onClick={() => {
+                              setOpenMenuDirKey(null);
+                              onRemoveProject!(dirGroup.projectId!);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-danger hover:bg-danger-soft transition-colors"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            <span>移出项目</span>
                           </button>
                         )}
                       </div>
@@ -1143,6 +1271,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 key={hostKey}
                 data-testid={`sidebar-host-${hostGroup.host}`}
                 data-open={hostOpen ? "true" : "false"}
+                data-menu-open={openMenuDirKey?.startsWith(`dir:${hostGroup.host}:`) ? "true" : undefined}
                 className="cfx-acc-group"
               >
                 <div className="cfx-acc-head flex items-center gap-1">

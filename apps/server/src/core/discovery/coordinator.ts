@@ -153,6 +153,7 @@ export class DiscoveryCoordinator {
   private readonly paneMatchInFlight = new Set<string>();
   private readonly paneMatchAttempted = new Map<string, { at: number; pid: number | null }>();
   private readonly paneMatchPromises = new Set<Promise<void>>();
+  private readonly pendingTimers = new Set<NodeJS.Timeout>();
   private readonly transcriptExistsCache = new Map<string, { exists: boolean; at: number }>();
 
   constructor(db: DB, opts: Partial<DiscoveryOptions> = {}) {
@@ -240,6 +241,10 @@ export class DiscoveryCoordinator {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    for (const timer of this.pendingTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingTimers.clear();
     this.dirtyScanners.clear();
     this.codexProcessProbe?.stop?.();
     this.paneMatchInFlight.clear();
@@ -718,6 +723,7 @@ export class DiscoveryCoordinator {
   }
 
   private tailThreadTranscript(threadId: string): void {
+    if (this.stopped || !this.db.open) return;
     const thread = getThread(this.db, threadId);
     if (!thread?.transcript_path || !existsSync(thread.transcript_path)) return;
     let size: number;
@@ -1007,10 +1013,16 @@ export class DiscoveryCoordinator {
     if (entry) entry.pid = child.pid ?? null;
     const finish = () => {
       this.takeovers.delete(threadId);
+      if (this.stopped || !this.db.open) return;
       this.markThreadActive(threadId);
       this.syncLockStates();
       // Give the CLI a moment to flush its final transcript records, then push.
-      setTimeout(() => this.tailThreadTranscript(threadId), 400).unref?.();
+      const timer = setTimeout(() => {
+        this.pendingTimers.delete(timer);
+        this.tailThreadTranscript(threadId);
+      }, 400);
+      timer.unref?.();
+      this.pendingTimers.add(timer);
     };
     child.once("exit", finish);
     child.once("error", (err) => {
