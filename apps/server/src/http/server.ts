@@ -209,7 +209,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   });
 
   registerProjectRoutes(app, ctx);
-  registerThreadRoutes(app, ctx);
+  registerThreadRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
   registerRoomAndMemoryRoutes(app, ctx);
   registerWorkflowRoutes(app, ctx);
   registerLiveEventsRoutes(app);

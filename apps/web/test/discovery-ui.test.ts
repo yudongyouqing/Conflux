@@ -1147,4 +1147,144 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
       assert.ok(card.textContent?.includes("协议保真度最高"));
     });
   });
+
+  it("AgentWorkbench slash command popover enforces two-step Enter (insert first, execute on second Enter)", async () => {
+    const managedCodex = makeThread({
+      id: "thr-codex-slash",
+      runtime: "codex",
+      name: "Codex 托管工作台",
+      kind: "managed",
+      origin: "managed",
+      state: "idle",
+      live: true,
+      transcript_available: false,
+      transcript_path: null,
+    });
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method, body });
+
+      if (url.endsWith("/threads/thr-codex-slash")) {
+        return jsonRes({
+          thread: managedCodex,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/thr-codex-slash/commands") && method === "GET") {
+        return jsonRes({
+          thread_id: managedCodex.id,
+          runtime: "codex",
+          commands: [
+            {
+              name: "compact",
+              description: "压缩当前 Codex 会话上下文（原生 RPC）",
+              source: "runtime",
+              native_rpc: true,
+            },
+            {
+              name: "export",
+              description: "导出当前会话为 Markdown 交接文档并复制",
+              source: "host",
+            },
+            {
+              name: "interview-me",
+              description: "需求对齐访谈",
+              source: "skill",
+              scope: "global",
+            },
+          ],
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/commands/execute") && method === "POST") {
+        return jsonRes({
+          handled: true,
+          mode: "native_rpc",
+          message: "已触发 Codex 原生上下文压缩 (/compact)",
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/export?format=markdown")) {
+        return jsonRes({
+          thread_id: managedCodex.id,
+          format: "markdown",
+          filename: "thr-codex-slash.md",
+          item_count: 1,
+          markdown: "# Codex 托管工作台\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: managedCodex.id,
+          cliProbes: PROBES,
+          allThreads: [managedCodex],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    const textarea = (await view.findByTestId("workbench-composer-input")) as HTMLTextAreaElement;
+
+    // 1. Type "/comp" -> popover opens filtered to /compact
+    fireEvent.change(textarea, { target: { value: "/comp" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("slash-command-popover"));
+      assert.ok(view.getByTestId("slash-cmd-option-compact"));
+    });
+
+    // 2. First Enter ONLY inserts "/compact " and closes popover (MUST NOT execute yet)
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    assert.equal(textarea.value, "/compact ");
+    assert.equal(view.queryByTestId("slash-command-popover"), null);
+    assert.equal(
+      requests.some((r) => r.url.includes("/commands/execute")),
+      false,
+      "first Enter must NOT execute slash command",
+    );
+
+    // 3. Second Enter executes native Codex /compact RPC
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      assert.ok(
+        requests.some(
+          (r) =>
+            r.method === "POST" &&
+            r.url.includes("/threads/thr-codex-slash/commands/execute") &&
+            (r.body as { command?: string }).command === "compact",
+        ),
+      );
+      assert.ok(view.getByText(/已触发 Codex 原生上下文压缩/));
+    });
+
+    // 4. Host command /export: first Enter inserts, second Enter triggers Markdown export
+    fireEvent.change(textarea, { target: { value: "/ex" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("slash-cmd-option-export"));
+    });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    assert.equal(textarea.value, "/export ");
+    assert.equal(requests.some((r) => r.url.includes("/export?format=markdown")), false);
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      assert.ok(requests.some((r) => r.url.includes("/export?format=markdown")));
+    });
+  });
 });
