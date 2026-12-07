@@ -1,6 +1,15 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ApprovalDecision, ThreadApproval } from "@conflux/shared";
-import { AlertTriangle, Check, CheckCircle2, ExternalLink, MessageSquare, ShieldAlert, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ExternalLink,
+  Lock,
+  MessageSquare,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { RuntimeGlyph } from "./brand-icons";
 
 interface NativeOption {
@@ -13,6 +22,9 @@ interface UserInputQuestion {
   id: string;
   header?: string;
   question: string;
+  multiSelect?: boolean;
+  isOther?: boolean;
+  isSecret?: boolean;
   options?: Array<{ label: string; description?: string }>;
 }
 
@@ -29,6 +41,8 @@ interface ApprovalCardProps {
   onResolve: (params: ResolveApprovalParams) => Promise<unknown> | void;
   onJumpToThread?: (threadId: string) => void;
   compact?: boolean;
+  variant?: "banner" | "dock";
+  enableShortcuts?: boolean;
 }
 
 function parseOptions(payload: Record<string, unknown>): NativeOption[] {
@@ -79,17 +93,31 @@ function parseQuestions(payload: Record<string, unknown>): UserInputQuestion[] {
     if (!question) continue;
     const opts = Array.isArray(rec.options)
       ? rec.options
-          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-          .map((o) => ({
-            label: typeof o.label === "string" ? o.label : String(o.value ?? ""),
-            description: typeof o.description === "string" ? o.description : undefined,
-          }))
-          .filter((o) => o.label.length > 0)
+          .map((o) => {
+            if (typeof o === "string") return { label: o };
+            if (!o || typeof o !== "object") return null;
+            const oRec = o as Record<string, unknown>;
+            const label =
+              typeof oRec.label === "string"
+                ? oRec.label
+                : typeof oRec.value === "string"
+                  ? oRec.value
+                  : "";
+            if (!label) return null;
+            return {
+              label,
+              description: typeof oRec.description === "string" ? oRec.description : undefined,
+            };
+          })
+          .filter((v): v is { label: string; description?: string } => v !== null)
       : undefined;
     out.push({
       id,
       header: typeof rec.header === "string" ? rec.header : undefined,
       question,
+      multiSelect: rec.multiSelect === true || rec.is_multi_select === true,
+      isOther: rec.isOther === true,
+      isSecret: rec.isSecret === true,
       options: opts && opts.length > 0 ? opts : undefined,
     });
   }
@@ -134,15 +162,129 @@ export function ApprovalCard({
   onResolve,
   onJumpToThread,
   compact = false,
+  variant = "banner",
+  enableShortcuts = false,
 }: ApprovalCardProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [selectedOptions, setSelectedOptions] = useState<Record<string, string[]>>({});
+  const [customText, setCustomText] = useState<Record<string, string>>({});
+  const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
   const [freeInput, setFreeInput] = useState("");
 
   const options = parseOptions(approval.payload);
   const questions = parseQuestions(approval.payload);
   const { title, detail } = summarizePayload(approval);
+
+  const handleAction = useCallback(
+    async (
+      decision: ApprovalDecision,
+      extra?: { option_id?: string; answers?: Record<string, string | string[]> },
+    ) => {
+      setSubmitting(true);
+      setError(null);
+      try {
+        await onResolve({
+          threadId: approval.thread_id,
+          approvalId: approval.id,
+          decision,
+          ...extra,
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [approval.id, approval.thread_id, onResolve],
+  );
+
+  const toggleQuestionOption = useCallback((q: UserInputQuestion, label: string) => {
+    setSelectedOptions((prev) => {
+      const current = prev[q.id] ?? [];
+      if (q.multiSelect) {
+        const exists = current.includes(label);
+        return {
+          ...prev,
+          [q.id]: exists ? current.filter((v) => v !== label) : [...current, label],
+        };
+      }
+      return { ...prev, [q.id]: [label] };
+    });
+    if (!q.multiSelect) {
+      setCustomText((prev) => ({ ...prev, [q.id]: label }));
+    }
+  }, []);
+
+  const handleSubmitUserInput = useCallback(async () => {
+    const payloadAnswers: Record<string, string | string[]> = {};
+    if (questions.length > 0) {
+      for (const q of questions) {
+        const picked = selectedOptions[q.id] ?? [];
+        const typed = (customText[q.id] ?? "").trim();
+        if (q.multiSelect) {
+          const merged = [...picked];
+          if (typed && !merged.includes(typed)) merged.push(typed);
+          payloadAnswers[q.id] = merged;
+        } else {
+          payloadAnswers[q.id] = typed || picked[0] || "";
+        }
+      }
+    } else {
+      payloadAnswers.response = freeInput;
+    }
+    await handleAction("accept", { answers: payloadAnswers });
+  }, [customText, freeInput, handleAction, questions, selectedOptions]);
+
+  useEffect(() => {
+    if (
+      !enableShortcuts ||
+      approval.state !== "pending" ||
+      approval.kind !== "userInput" ||
+      submitting ||
+      questions.length === 0
+    ) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() ?? "";
+      const inEditable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void handleAction("cancel");
+        return;
+      }
+      if (inEditable) return;
+
+      if (e.key >= "1" && e.key <= "9") {
+        const q = questions[Math.min(activeQuestionIdx, questions.length - 1)];
+        const opt = q?.options?.[Number(e.key) - 1];
+        if (q && opt) {
+          e.preventDefault();
+          toggleQuestionOption(q, opt.label);
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        void handleSubmitUserInput();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeQuestionIdx,
+    approval.kind,
+    approval.state,
+    enableShortcuts,
+    handleAction,
+    handleSubmitUserInput,
+    questions,
+    submitting,
+    toggleQuestionOption,
+  ]);
 
   if (approval.state === "auto_approved") {
     return (
@@ -168,53 +310,25 @@ export function ApprovalCard({
     );
   }
 
-  const handleAction = async (
-    decision: ApprovalDecision,
-    extra?: { option_id?: string; answers?: Record<string, string | string[]> },
-  ) => {
-    setSubmitting(true);
-    setError(null);
-    try {
-      await onResolve({
-        threadId: approval.thread_id,
-        approvalId: approval.id,
-        decision,
-        ...extra,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSubmitUserInput = async () => {
-    const payloadAnswers: Record<string, string> = {};
-    if (questions.length > 0) {
-      for (const q of questions) {
-        payloadAnswers[q.id] = answers[q.id] ?? "";
-      }
-    } else {
-      payloadAnswers.response = freeInput;
-    }
-    await handleAction("accept", { answers: payloadAnswers });
-  };
+  const cardSurfaceCls =
+    variant === "dock"
+      ? "rounded-xl border border-accent/45 bg-paper shadow-raised p-3.5"
+      : `rounded-lg border border-warning/35 bg-warning-soft/40 ${compact ? "p-2.5" : "p-3"}`;
 
   return (
-    <div
-      data-testid={`approval-card-${approval.id}`}
-      className={`rounded-lg border border-warning/35 bg-warning-soft/40 ${compact ? "p-2.5" : "p-3"}`}
-    >
+    <div data-testid={`approval-card-${approval.id}`} className={cardSurfaceCls}>
       <div className="flex items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           {approval.kind === "userInput" ? (
-            <MessageSquare className="h-3.5 w-3.5 shrink-0 text-warning" />
+            <MessageSquare
+              className={`h-3.5 w-3.5 shrink-0 ${variant === "dock" ? "text-accent" : "text-warning"}`}
+            />
           ) : (
             <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" />
           )}
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <span className="text-xs font-medium text-ink">
-              {approval.kind === "userInput" ? "需要补充信息" : "等待审批"}
+              {approval.kind === "userInput" ? "需要你的选择 / 输入" : "等待审批"}
             </span>
             {approval.thread_name && (
               <span className="inline-flex items-center gap-1 rounded bg-surface px-1.5 py-0.5 text-2xs text-ink-muted">
@@ -222,7 +336,12 @@ export function ApprovalCard({
                 {approval.thread_name}
               </span>
             )}
-            <span className="font-mono text-2xs text-warning">{title}</span>
+            <span className="font-mono text-2xs text-ink-faint">{title}</span>
+            {enableShortcuts && approval.kind === "userInput" && questions.length > 0 && (
+              <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
+                1-9 快选 · Enter 提交 · Esc 取消
+              </span>
+            )}
           </div>
         </div>
         {onJumpToThread && (
@@ -244,44 +363,107 @@ export function ApprovalCard({
       )}
 
       {approval.kind === "userInput" ? (
-        <div className="mt-2.5 space-y-2">
+        <div className="mt-2.5 space-y-3">
           {questions.length > 0 ? (
-            questions.map((q) => (
-              <div key={q.id} className="space-y-1">
-                <label className="block text-xs font-medium text-ink">
-                  {q.header ? `${q.header}: ` : ""}
-                  {q.question}
-                </label>
-                {q.options && q.options.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {q.options.map((opt) => {
-                      const active = answers[q.id] === opt.label;
-                      return (
-                        <button
-                          key={opt.label}
-                          type="button"
-                          onClick={() => setAnswers((prev) => ({ ...prev, [q.id]: opt.label }))}
-                          className={`rounded-md border px-2 py-0.5 text-2xs transition-colors ${
-                            active
-                              ? "border-accent bg-accent-soft font-medium text-accent"
-                              : "border-line bg-surface text-ink-muted hover:bg-tile-hover"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                <input
-                  type="text"
-                  value={answers[q.id] ?? ""}
-                  onChange={(e) => setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                  placeholder="输入回答..."
-                  className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink focus:border-accent focus:outline-none"
-                />
-              </div>
-            ))
+            questions.map((q, qIdx) => {
+              const picked = selectedOptions[q.id] ?? [];
+              return (
+                <div
+                  key={q.id}
+                  onClick={() => setActiveQuestionIdx(qIdx)}
+                  className="space-y-1.5"
+                >
+                  <label className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-ink">
+                    {questions.length > 1 && (
+                      <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
+                        {qIdx + 1}/{questions.length}
+                      </span>
+                    )}
+                    <span>
+                      {q.header ? `${q.header}: ` : ""}
+                      {q.question}
+                    </span>
+                    {q.multiSelect && (
+                      <span className="rounded bg-info-soft px-1.5 py-0.2 text-2xs text-info">
+                        可多选
+                      </span>
+                    )}
+                    {q.isSecret && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.2 text-2xs text-warning">
+                        <Lock className="h-2.5 w-2.5" />
+                        保密输入
+                      </span>
+                    )}
+                  </label>
+                  {q.options && q.options.length > 0 && (
+                    <div className="grid gap-1.5 sm:grid-cols-2">
+                      {q.options.map((opt, optIdx) => {
+                        const active = picked.includes(opt.label);
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            data-testid={`choice-option-${q.id}-${optIdx}`}
+                            aria-pressed={active}
+                            onClick={() => toggleQuestionOption(q, opt.label)}
+                            className={`flex flex-col items-start gap-0.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                              active
+                                ? "border-accent bg-accent-soft text-ink"
+                                : "border-line bg-surface text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+                            }`}
+                          >
+                            <div className="flex w-full items-center gap-1.5 text-xs font-medium">
+                              <span
+                                className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded font-mono text-2xs ${
+                                  active
+                                    ? "bg-accent text-on-accent"
+                                    : "bg-elev text-ink-faint"
+                                }`}
+                              >
+                                {active && q.multiSelect ? (
+                                  <Check className="h-2.5 w-2.5" />
+                                ) : (
+                                  optIdx + 1
+                                )}
+                              </span>
+                              <span className="truncate">{opt.label}</span>
+                            </div>
+                            {opt.description && (
+                              <span className="pl-5.5 text-2xs leading-snug text-ink-faint">
+                                {opt.description}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <input
+                    type={q.isSecret ? "password" : "text"}
+                    data-testid={`choice-input-${q.id}`}
+                    value={customText[q.id] ?? ""}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomText((prev) => ({ ...prev, [q.id]: val }));
+                      if (!q.multiSelect) {
+                        setSelectedOptions((prev) => ({
+                          ...prev,
+                          [q.id]: val ? [val] : [],
+                        }));
+                      }
+                    }}
+                    placeholder={
+                      q.isSecret
+                        ? "输入保密内容（不会明文落盘）…"
+                        : q.isOther || (q.options && q.options.length > 0)
+                          ? "其他 / 自定义补充说明…"
+                          : "输入回答..."
+                    }
+                    className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                  />
+                </div>
+              );
+            })
           ) : (
             <input
               type="text"
@@ -294,15 +476,17 @@ export function ApprovalCard({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              data-testid={`choice-submit-${approval.id}`}
               disabled={submitting}
               onClick={() => void handleSubmitUserInput()}
-              className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
               <Check className="h-3 w-3" />
               提交回答
             </button>
             <button
               type="button"
+              data-testid={`choice-cancel-${approval.id}`}
               disabled={submitting}
               onClick={() => void handleAction("cancel")}
               className="rounded-md px-2 py-1 text-xs text-ink-muted hover:bg-tile-hover"

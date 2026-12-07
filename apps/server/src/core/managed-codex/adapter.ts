@@ -140,17 +140,40 @@ export const codexAdapter: RuntimeAdapter = {
     await conn.request("turn/interrupt", { threadId, turnId });
   },
 
+  formatApprovalResponse(decision, extra, kind) {
+    if (kind === "userInput") {
+      if (decision !== "accept") {
+        return { answers: {} };
+      }
+      const formatted: Record<string, { answers: string[] }> = {};
+      for (const [qId, val] of Object.entries(extra?.answers ?? {})) {
+        if (Array.isArray(val)) {
+          formatted[qId] = { answers: val.map(String).filter((s) => s.length > 0) };
+        } else if (typeof val === "string" && val.length > 0) {
+          formatted[qId] = { answers: [val] };
+        } else {
+          formatted[qId] = { answers: [] };
+        }
+      }
+      return { answers: formatted };
+    }
+    return { decision };
+  },
+
   respond(conn: AdapterConnection, rpcId, result) {
     conn.respond(rpcId, result);
   },
 
   classifyServerRequest(method, params, ctx): ServerRequestClassification {
     const kind: ApprovalKind | null =
-      method === "item/commandExecution/requestApproval"
+      method === "item/commandExecution/requestApproval" ||
+      method === "item/permissions/requestApproval"
         ? "commandExecution"
         : method === "item/fileChange/requestApproval"
           ? "fileChange"
-          : method === "item/userInput/request" || method === "requestUserInput"
+          : method === "item/tool/requestUserInput" ||
+              method === "item/userInput/request" ||
+              method === "requestUserInput"
             ? "userInput"
             : null;
     if (!kind) {

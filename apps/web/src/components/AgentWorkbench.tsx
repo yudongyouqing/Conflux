@@ -988,6 +988,8 @@ export function AgentWorkbench({
   const thread = detailQuery.data?.thread;
   const runs = detailQuery.data?.runs ?? [];
   const pendingApprovals: ThreadApproval[] = detailQuery.data?.pending_approvals ?? [];
+  const pendingActionApprovals = pendingApprovals.filter((ap) => ap.kind !== "userInput");
+  const pendingChoiceApprovals = pendingApprovals.filter((ap) => ap.kind === "userInput");
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
 
@@ -1419,11 +1421,11 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Pinned Top Pending Approvals Strip (Conductor Mission Control) */}
-      {pendingApprovals.length > 0 && (
+      {/* Pinned Top Pending Approvals Strip (command / file execution approvals) */}
+      {pendingActionApprovals.length > 0 && (
         <div className="shrink-0 border-b border-warning/30 bg-warning-soft/20 px-5 py-3">
           <div className="mx-auto max-w-[840px] space-y-2">
-            {pendingApprovals.map((ap) => (
+            {pendingActionApprovals.map((ap) => (
               <ApprovalCard key={ap.id} approval={ap} onResolve={onResolveApproval} />
             ))}
           </div>
@@ -1723,6 +1725,26 @@ export function AgentWorkbench({
               改用 Worktree 新开分支会话
             </button>
           )}
+        </div>
+      )}
+
+      {/* Bottom-Docked Native Interactive Choice Panel (AskUserQuestion / requestUserInput) */}
+      {pendingChoiceApprovals.length > 0 && (
+        <div
+          data-testid="workbench-choice-dock"
+          className="shrink-0 border-t border-accent/30 bg-elev/70 px-5 py-3 lg:px-8"
+        >
+          <div className="mx-auto max-w-[840px] space-y-2.5">
+            {pendingChoiceApprovals.map((ap) => (
+              <ApprovalCard
+                key={ap.id}
+                approval={ap}
+                variant="dock"
+                enableShortcuts={!hidden}
+                onResolve={onResolveApproval}
+              />
+            ))}
+          </div>
         </div>
       )}
 
