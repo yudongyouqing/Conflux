@@ -221,6 +221,15 @@ export function useFederationNodes(enabled = true) {
   });
 }
 
+export function useSkillsInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["skills-inventory"],
+    queryFn: api.listSkills,
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {

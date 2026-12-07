@@ -8,6 +8,7 @@ import {
   type CliProbeEntry,
   type ContextEntry,
   type ContextKind,
+  type DeploySkillRequest,
   type FederationSettings,
   type ForkHandoffResult,
   type GitCommitResult,
@@ -35,6 +36,8 @@ import {
   type RoomTask,
   type RuntimeId,
   type RuntimeSettings,
+  type SkillContentResponse,
+  type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
   type ThreadApproval,
@@ -43,6 +46,7 @@ import {
   type ThreadExportResponse,
   type ThreadRun,
   type ThreadTranscriptResponse,
+  type ToggleSkillRequest,
   type TranscriptSearchResponse,
   type WorkflowDefinition,
   type WorkflowRun,
@@ -510,4 +514,29 @@ export const api = {
     prompt?: string;
     delivery_mode?: ManagedDeliveryMode;
   }) => request<HandoffResult>("/handoff", { method: "POST", body: JSON.stringify(body) }),
+
+  // Local Skill Manager (Agent x Global/Project taxonomy)
+  listSkills: () => request<SkillInventoryResponse>("/skills"),
+  getSkillContent: (path: string) =>
+    request<SkillContentResponse>(`/skills/content?path=${encodeURIComponent(path)}`),
+  saveSkillContent: (skill_file: string, content: string) =>
+    request<SkillContentResponse>("/skills/content", {
+      method: "PUT",
+      body: JSON.stringify({ skill_file, content }),
+    }),
+  deploySkill: (body: DeploySkillRequest) =>
+    request<{ target_dir: string; target_file: string; overwritten: boolean }>("/skills/deploy", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  toggleSkill: (body: ToggleSkillRequest) =>
+    request<{ skill_dir: string; enabled: boolean }>("/skills/toggle", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteSkillDeployment: (skill_dir: string) =>
+    request<{ deleted: string }>("/skills/deployment", {
+      method: "DELETE",
+      body: JSON.stringify({ skill_dir }),
+    }),
 };

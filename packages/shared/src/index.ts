@@ -825,3 +825,72 @@ export interface MicaWatchEvent {
   prompt_state?: MicaPromptState;
   badge?: MicaPaneBadge | null;
 }
+
+// ---- Local Skill Manager (Agent x Global/Project taxonomy) ----
+
+export type SkillAgent = "shared" | "claude" | "codex" | "antigravity";
+
+export type SkillScope = "global" | "project";
+
+export type SkillSyncState = "canonical" | "synced" | "customized";
+
+export interface SkillDeployment {
+  id: string;
+  skill_name: string;
+  dir_name: string;
+  agent: SkillAgent;
+  scope: SkillScope;
+  project_id: number | null;
+  project_name: string | null;
+  project_root: string | null;
+  skill_dir: string;
+  skill_file: string;
+  enabled: boolean;
+  is_symlink: boolean;
+  content_hash: string;
+  sync_state: SkillSyncState;
+  updated_at: string;
+}
+
+export interface SkillInventoryEntry {
+  skill_name: string;
+  description: string;
+  agents: SkillAgent[];
+  scopes: SkillScope[];
+  enabled_count: number;
+  disabled_count: number;
+  deployments: SkillDeployment[];
+}
+
+export interface SkillProjectTarget {
+  id: number;
+  name: string;
+  root_path: string;
+}
+
+export interface SkillInventoryResponse {
+  skills: SkillInventoryEntry[];
+  projects: SkillProjectTarget[];
+  scanned_at: string;
+}
+
+export interface SkillContentResponse {
+  skill_file: string;
+  content: string;
+  content_hash: string;
+  updated_at: string;
+}
+
+export interface DeploySkillRequest {
+  source_dir: string;
+  target_agent: SkillAgent;
+  target_scope: SkillScope;
+  project_id?: number | null;
+  overwrite?: boolean;
+}
+
+export interface ToggleSkillRequest {
+  skill_dir: string;
+  agent: SkillAgent;
+  enabled: boolean;
+}

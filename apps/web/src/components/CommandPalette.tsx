@@ -14,6 +14,7 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Terminal,
   Users,
 } from "lucide-react";
@@ -267,6 +268,18 @@ export function CommandPalette({
         icon: Contrast,
         onRun: () => {
           onToggleTheme();
+          onClose();
+        },
+      },
+      {
+        id: "action-skills",
+        group: "快捷操作",
+        title: "本机 Skills 管理",
+        subtitle: "按 Agent × 全局/项目分类查看、部署、开关与编辑 Skills",
+        keywords: "skills skill 技能 管理 部署 分类",
+        icon: Sparkles,
+        onRun: () => {
+          onSelectScreen("skills");
           onClose();
         },
       },

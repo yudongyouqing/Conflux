@@ -34,6 +34,9 @@ import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 const LiveMeshGraph = lazy(() =>
   import("./components/LiveMeshGraph").then((m) => ({ default: m.LiveMeshGraph })),
 );
+const SkillsView = lazy(() =>
+  import("./components/SkillsView").then((m) => ({ default: m.SkillsView })),
+);
 const SettingsView = lazy(() =>
   import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
 );
@@ -745,6 +748,13 @@ export default function App() {
                 localHostname={localHostname}
                 onEnterWorkspace={handleEnterWorkspace}
               />
+            </Suspense>
+          )}
+
+          {/* SCREEN B2: LOCAL SKILL MANAGER */}
+          {screen === "skills" && (
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载 Skills 管理台...</div>}>
+              <SkillsView />
             </Suspense>
           )}
 
