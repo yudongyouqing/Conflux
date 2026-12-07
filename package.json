@@ -40,7 +40,8 @@
     "format": "prettier --write \"apps/server/src/**/*.ts\" \"apps/web/src/**/*.{ts,tsx,css}\" \"packages/shared/src/**/*.ts\"",
     "check:tokens": "node scripts/check-style-tokens.mjs",
     "check:invariants": "node scripts/check-repo-invariants.mjs",
-    "capture:screens": "node scripts/capture/capture.mjs"
+    "capture:screens": "node scripts/capture/capture.mjs",
+    "generate:icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
     "conflux": "file:apps/server"

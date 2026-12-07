@@ -9,6 +9,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "macos", test))]
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -17,6 +19,8 @@ use tauri::{
 
 const DEFAULT_PORT: u16 = 9527;
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NavigationDecision {
@@ -495,8 +499,21 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(template_icon) = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG) {
+                    tray_builder = tray_builder
+                        .icon(template_icon)
+                        .icon_as_template(true);
+                } else if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
             }
             let _ = tray_builder.build(app)?;
 
@@ -692,5 +709,12 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn embedded_macos_tray_template_icon_decodes_cleanly() {
+        let img = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG).expect("valid PNG tray template");
+        assert_eq!(img.width(), 44);
+        assert_eq!(img.height(), 44);
     }
 }
