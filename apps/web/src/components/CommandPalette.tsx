@@ -7,7 +7,6 @@ import {
   Folder,
   GitBranch,
   Globe,
-  History,
   Link2,
   Network,
   PanelLeft,
@@ -16,7 +15,6 @@ import {
   Settings,
   Sparkles,
   Terminal,
-  Users,
 } from "lucide-react";
 import type { MainScreen } from "./ActivityRail";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
@@ -31,12 +29,10 @@ export interface CommandPaletteProps {
   isSplit: boolean;
   sidebarCollapsed: boolean;
   onSelectThread: (threadId: string) => void;
-  onOpenCompanion: (threadId: string) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenNewWorkspace: () => void;
   onOpenConnect: () => void;
-  onOpenHistory: () => void;
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
@@ -44,7 +40,7 @@ export interface CommandPaletteProps {
 
 interface PaletteItem {
   id: string;
-  group: "工作区与同伴" | "会话内容命中" | "当前工作区工具" | "快捷操作";
+  group: "工作区与会话" | "会话内容命中" | "当前工作区工具" | "快捷操作";
   title: string;
   subtitle?: string;
   keywords: string;
@@ -52,10 +48,6 @@ interface PaletteItem {
   shortcut?: string;
   runtime?: AgentThread["runtime"];
   icon?: typeof Search;
-  secondaryAction?: {
-    label: string;
-    onClick: () => void;
-  };
   onRun: () => void;
 }
 
@@ -79,12 +71,10 @@ export function CommandPalette({
   isSplit,
   sidebarCollapsed,
   onSelectThread,
-  onOpenCompanion,
   onSelectTool,
   onSelectScreen,
   onOpenNewWorkspace,
   onOpenConnect,
-  onOpenHistory,
   onToggleSplit,
   onToggleSidebar,
   onToggleTheme,
@@ -139,21 +129,12 @@ export function CommandPalette({
       const isActive = t.id === activeThreadId;
       items.push({
         id: `thread-${t.id}`,
-        group: "工作区与同伴",
+        group: "工作区与会话",
         title: t.name,
         subtitle: `${host} · ${dir}${t.worktree_branch ? ` (${t.worktree_branch})` : ""}`,
         keywords: `${t.name} ${host} ${t.workdir} ${t.runtime} ${t.worktree_branch ?? ""} ${t.id}`,
         badge: isActive ? "当前" : t.kind === "external" ? "外部" : undefined,
         runtime: t.runtime,
-        secondaryAction: !isActive
-          ? {
-              label: "右侧对比",
-              onClick: () => {
-                onOpenCompanion(t.id);
-                onClose();
-              },
-            }
-          : undefined,
         onRun: () => {
           onSelectThread(t.id);
           onClose();
@@ -167,7 +148,6 @@ export function CommandPalette({
         { id: "term", title: "打开嵌入式终端", subtitle: "在当前工作区目录运行命令", icon: Terminal },
         { id: "files", title: "打开文件浏览器", subtitle: "浏览与查看工作区源码文件", icon: Folder },
         { id: "preview", title: "打开本地预览", subtitle: "自动检测并预览本机开发服务", icon: Globe },
-        { id: "peer", title: "右侧并排同伴对比", subtitle: "双 Agent 分屏同屏查看与协作", icon: Users },
       ];
       for (const tool of toolEntries) {
         items.push({
@@ -223,22 +203,10 @@ export function CommandPalette({
         },
       },
       {
-        id: "action-history",
-        group: "快捷操作",
-        title: "通话历史记录",
-        subtitle: "查看所有跨 Agent 互调历史",
-        keywords: "history calls 通话 历史",
-        icon: History,
-        onRun: () => {
-          onOpenHistory();
-          onClose();
-        },
-      },
-      {
         id: "action-split",
         group: "快捷操作",
         title: isSplit ? "关闭分屏" : "开启双栏分屏",
-        subtitle: "切换对话与工具/同伴的并排视图",
+        subtitle: "切换对话与工具的并排视图",
         keywords: "split 分屏",
         icon: Columns2,
         onRun: () => {
@@ -306,12 +274,10 @@ export function CommandPalette({
     sidebarCollapsed,
     modKey,
     onSelectThread,
-    onOpenCompanion,
     onSelectTool,
     onSelectScreen,
     onOpenNewWorkspace,
     onOpenConnect,
-    onOpenHistory,
     onToggleSplit,
     onToggleSidebar,
     onToggleTheme,
@@ -477,19 +443,6 @@ export function CommandPalette({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
-                        {item.secondaryAction && (
-                          <button
-                            type="button"
-                            data-testid={`palette-companion-${item.id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              item.secondaryAction?.onClick();
-                            }}
-                            className="rounded border border-line-strong bg-elev px-1.5 py-0.5 text-2xs text-ink-muted hover:bg-surface hover:text-ink"
-                          >
-                            {item.secondaryAction.label}
-                          </button>
-                        )}
                         {item.shortcut && (
                           <kbd className="rounded border border-line bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint">
                             {item.shortcut}

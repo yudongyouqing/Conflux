@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { CliProbeEntry, RuntimeSettings, TakeoverMode } from "@conflux/shared";
+import type { CliProbeEntry, Project, RuntimeSettings, TakeoverMode } from "@conflux/shared";
 import { GitBranch, Globe, RefreshCw, Save, Timer } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
@@ -12,13 +12,28 @@ import {
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
 import { RuntimeGlyph } from "./brand-icons";
+import { HomeProjectPicker } from "./HomeProjectPicker";
 
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
   onSelectTheme: (themeName: string | null) => void;
+  /** Project-directory curation props — provide all three to embed the picker. */
+  localHostname?: string;
+  projects?: Project[];
+  onOpenImportModal?: (dirPath?: string | null) => void;
+  onRefreshWorkspace?: () => Promise<void> | void;
+  onDoneProjects?: () => void;
 }
 
-export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
+export function SettingsView({
+  cliProbes,
+  onSelectTheme,
+  localHostname,
+  projects,
+  onOpenImportModal,
+  onRefreshWorkspace,
+  onDoneProjects,
+}: SettingsViewProps) {
   const qc = useQueryClient();
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
@@ -192,7 +207,7 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
           <div>
             <h1 className="text-[15px] font-semibold text-ink">系统设置</h1>
             <p className="mt-0.5 text-xs text-ink-faint">
-              主题色板、本机 CLI 引擎路径与自主互调防循环护栏。
+              项目目录管理、主题色板、本机 CLI 引擎路径与自主互调防循环护栏。
             </p>
           </div>
           {notice && (
@@ -201,6 +216,28 @@ export function SettingsView({ cliProbes, onSelectTheme }: SettingsViewProps) {
             </span>
           )}
         </div>
+
+        {/* Project directory curation (embedded Home Project Picker) */}
+        {projects !== undefined && localHostname !== undefined && onRefreshWorkspace && (
+          <section
+            data-testid="settings-projects-section"
+            className="space-y-3 border-b border-line pb-6"
+          >
+            <div className="text-xs font-medium text-ink">项目目录管理</div>
+            <p className="text-2xs text-ink-faint">
+              勾选要在侧边栏展示的本机目录、添加自定义路径，或取消勾选将其移出；确认后立即生效。
+            </p>
+            <div className="flex h-[480px] flex-col overflow-hidden rounded-xl border border-line bg-surface">
+              <HomeProjectPicker
+                localHostname={localHostname}
+                projects={projects}
+                onDone={() => onDoneProjects?.()}
+                onOpenImportModal={(dir) => onOpenImportModal?.(dir ?? null)}
+                onRefreshWorkspace={() => onRefreshWorkspace?.()}
+              />
+            </div>
+          </section>
+        )}
 
         {/* Tailscale & multi-node federation */}
         <section className="space-y-3 border-b border-line pb-6">

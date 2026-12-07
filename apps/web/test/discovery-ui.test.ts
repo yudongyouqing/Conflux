@@ -5,8 +5,8 @@ import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AgentThread,
-  ArchivedSessionSummary,
   CliProbeEntry,
+  DiscoveredProjectCandidate,
   Graph,
   Project,
   ThreadDetailResponse,
@@ -330,7 +330,7 @@ describe("Takeover policy settings & archive search UI", () => {
     });
   });
 
-  it("WorkspaceSidebar pins running sessions first with a lock badge and imports archived sessions", async () => {
+  it("WorkspaceSidebar pins running sessions first with a lock badge and keeps only the modal import launcher", async () => {
     const projects: Project[] = [
       {
         id: 1,
@@ -369,28 +369,9 @@ describe("Takeover policy settings & archive search UI", () => {
       },
     });
 
-    const archived: ArchivedSessionSummary[] = [
-      {
-        runtime: "claude",
-        external_session_id: "sess-old-99",
-        cwd: "C:\\Projects\\my-app",
-        title: "两周前的重构",
-        transcript_path: null,
-        last_activity_at: "2026-11-15T00:00:00Z",
-      },
-    ];
-    let importedBody: Record<string, unknown> | null = null;
-    let selectedId = "";
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes("/threads/archive/import")) {
-        importedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        return jsonRes({ thread: makeThread({ id: "imported-1" }) }, 201);
-      }
-      if (url.includes("/threads/archive")) return jsonRes({ sessions: archived });
-      return jsonRes({});
-    }) as typeof fetch;
+    globalThis.fetch = (async () => jsonRes({ nodes: [], sessions: [] })) as typeof fetch;
 
+    let importDir: string | null | undefined;
     const view = render(
       withQueryClient(
         React.createElement(WorkspaceSidebar, {
@@ -400,10 +381,11 @@ describe("Takeover policy settings & archive search UI", () => {
           activeCalls: [],
           activeThreadId: null,
           localHostname: "yuqi-desktop",
-          onSelectThread: (id: string) => {
-            selectedId = id;
-          },
+          onSelectThread: () => {},
           onOpenNewWorkspace: () => {},
+          onOpenImportSessions: (dir) => {
+            importDir = dir ?? null;
+          },
         }),
       ),
     );
@@ -416,16 +398,71 @@ describe("Takeover policy settings & archive search UI", () => {
     );
     assert.ok(view.getByTestId("sidebar-lock-badge-running-1"));
 
-    fireEvent.click(view.getByTestId("archive-toggle-btn"));
-    fireEvent.change(view.getByTestId("archive-search-input"), { target: { value: "重构" } });
+    // Legacy inline archive accordion is gone; only the clean modal launcher stays.
+    assert.equal(view.queryByTestId("archive-toggle-btn"), null);
+    assert.equal(view.queryByTestId("archive-search-panel"), null);
+    fireEvent.click(view.getByTestId("sidebar-import-sessions-btn"));
+    assert.equal(importDir, null);
+  });
+
+  it("SettingsView embeds the project directory picker section when curation props are provided", async () => {
+    const candidates: DiscoveredProjectCandidate[] = [
+      {
+        root_path: "C:\\Projects\\my-app",
+        name: "my-app",
+        is_git_repo: true,
+        default_branch: "main",
+        project_id: null,
+        runtimes: ["claude"],
+        session_count: 2,
+        recent_session_count: 1,
+        last_activity_at: "2026-12-06T00:00:00Z",
+      },
+    ];
+    let refreshed = 0;
+    let doneProjects = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/projects/discovered")) return jsonRes({ projects: candidates });
+      if (url.includes("/mica/status")) {
+        return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
+      }
+      return jsonRes({ settings: {} });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(SettingsView, {
+          cliProbes: PROBES,
+          onSelectTheme: () => {},
+          localHostname: "yuqi-desktop",
+          projects: [],
+          onOpenImportModal: () => {},
+          onRefreshWorkspace: () => {
+            refreshed += 1;
+          },
+          onDoneProjects: () => {
+            doneProjects += 1;
+          },
+        }),
+      ),
+    );
+
     await waitFor(() => {
-      assert.ok(view.getByTestId("archive-result-row"));
+      assert.ok(view.getByTestId("settings-projects-section"));
     });
-    fireEvent.click(view.getByTestId("archive-import-btn"));
+    assert.ok(view.getByTestId("home-project-picker"));
     await waitFor(() => {
-      assert.equal(selectedId, "imported-1");
+      assert.ok(view.getByTestId("home-dir-row-my-app"));
     });
-    assert.equal((importedBody as { external_session_id?: string } | null)?.external_session_id, "sess-old-99");
+    assert.match(view.getByTestId("settings-projects-section").textContent ?? "", /项目目录管理/);
+
+    // Confirming inside Settings refreshes the tree and reports completion.
+    fireEvent.click(view.getByTestId("home-confirm-btn"));
+    await waitFor(() => {
+      assert.equal(refreshed, 1);
+      assert.equal(doneProjects, 1);
+    });
   });
 });
 
@@ -983,12 +1020,10 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         isSplit: false,
         sidebarCollapsed: false,
         onSelectThread: (id: string) => selected.push(id),
-        onOpenCompanion: () => {},
         onSelectTool: () => {},
         onSelectScreen: () => {},
         onOpenNewWorkspace: () => {},
         onOpenConnect: () => {},
-        onOpenHistory: () => {},
         onToggleSplit: () => {},
         onToggleSidebar: () => {},
         onToggleTheme: () => {},

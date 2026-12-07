@@ -1,13 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUpRight,
   Columns2,
   Folder,
   GitBranch,
   Globe,
   MessageSquare,
   Terminal,
-  Users,
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -31,9 +29,6 @@ import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
-const HomeProjectPicker = lazy(() =>
-  import("./components/HomeProjectPicker").then((m) => ({ default: m.HomeProjectPicker })),
-);
 const AddProjectModal = lazy(() =>
   import("./components/AddProjectModal").then((m) => ({ default: m.AddProjectModal })),
 );
@@ -56,9 +51,6 @@ const NewWorkspaceModal = lazy(() =>
 const ConnectRemoteModal = lazy(() =>
   import("./components/ConnectAndHistoryModals").then((m) => ({ default: m.ConnectRemoteModal })),
 );
-const CallHistoryModal = lazy(() =>
-  import("./components/ConnectAndHistoryModals").then((m) => ({ default: m.CallHistoryModal })),
-);
 const CommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
 );
@@ -67,7 +59,6 @@ const DEFAULT_DARK_THEME = BUILTIN_THEMES[0].name;
 const DEFAULT_LIGHT_THEME = BUILTIN_THEMES[1].name;
 const SPLIT_RATIO_STORAGE_KEY = "conflux.split-ratio";
 const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
-const HOME_ONBOARDING_DONE_KEY = "conflux.home-onboarding-done";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
@@ -82,22 +73,6 @@ function loadInitialToolDockMode(): ToolDockMode {
     // ignore storage errors
   }
   return "top";
-}
-
-function isHomeOnboardingDone(): boolean {
-  try {
-    return window.localStorage.getItem(HOME_ONBOARDING_DONE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function markHomeOnboardingDone(): void {
-  try {
-    window.localStorage.setItem(HOME_ONBOARDING_DONE_KEY, "1");
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function clampSplitPct(value: number): number {
@@ -134,7 +109,6 @@ export default function App() {
   const [screen, setScreen] = useState<MainScreen>("workspace");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [companionThreadId, setCompanionThreadId] = useState<string | null>(null);
   const [toolDockMode, setToolDockModeState] = useState<ToolDockMode>(() =>
     loadInitialToolDockMode(),
   );
@@ -148,8 +122,6 @@ export default function App() {
   const splitPctRef = useRef<number>(splitPct);
   splitPctRef.current = splitPct;
   const [forkModalOpen, setForkModalOpen] = useState(false);
-  const [companionForkModalOpen, setCompanionForkModalOpen] = useState(false);
-  const initialHomeCheckedRef = useRef(false);
 
   const [newWsModal, setNewWsModal] = useState<{ open: boolean; prefillDir?: string }>({
     open: false,
@@ -159,7 +131,6 @@ export default function App() {
     open: false,
   });
   const [connectOpen, setConnectOpen] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   const treeQuery = useWorkspaceTree();
@@ -167,30 +138,18 @@ export default function App() {
   const networkQuery = useNetworkInfo();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
-  const historyCallsQuery = useMeshCalls("history", historyOpen);
 
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
-  const historyCalls = historyCallsQuery.data?.calls ?? [];
   const network = networkQuery.data;
   const localHostname = network?.hostname ?? "localhost";
 
   const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
   );
-
-  // On first visit with no configured project directories yet, land on the Home
-  // Project Directory picker (while keeping Zone 1 active sessions clickable).
-  useEffect(() => {
-    if (initialHomeCheckedRef.current || !treeQuery.isSuccess) return;
-    initialHomeCheckedRef.current = true;
-    if (projects.length === 0 && !isHomeOnboardingDone()) {
-      setScreen("home");
-    }
-  }, [treeQuery.isSuccess, projects.length]);
 
   // Auto-select first live session, falling back to managed or readable history
   useEffect(() => {
@@ -204,18 +163,6 @@ export default function App() {
       setActiveThreadId(preferred.id);
     }
   }, [activeThreadId, threads]);
-
-  // Keep companion peer thread pointed at a different live workspace when available
-  useEffect(() => {
-    const others = threads.filter((t) => t.id !== activeThreadId);
-    if (others.length === 0) {
-      if (companionThreadId !== null) setCompanionThreadId(null);
-      return;
-    }
-    if (!companionThreadId || !others.some((t) => t.id === companionThreadId)) {
-      setCompanionThreadId(others[0].id);
-    }
-  }, [threads, activeThreadId, companionThreadId]);
 
   // Global ⌘B / Ctrl+B (sidebar) and ⌘K / Ctrl+K (command palette) shortcuts
   useEffect(() => {
@@ -285,16 +232,6 @@ export default function App() {
     [threads, activeThreadId],
   );
 
-  const companionPeers = useMemo(
-    () => threads.filter((t) => t.id !== activeThreadId),
-    [threads, activeThreadId],
-  );
-
-  const companionThread = useMemo(
-    () => companionPeers.find((t) => t.id === companionThreadId) ?? companionPeers[0] ?? null,
-    [companionPeers, companionThreadId],
-  );
-
   const gitStatus = useThreadGitStatus(activeThread?.id ?? null);
   const prDetail = useThreadPrDetail(activeThread?.id ?? null);
 
@@ -349,7 +286,6 @@ export default function App() {
 
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
-      markHomeOnboardingDone();
       setActiveThreadId(threadId);
       setScreen("workspace");
       if (isSplit) setLeftTab("chat");
@@ -372,14 +308,12 @@ export default function App() {
     [handleRefreshWorkspace],
   );
 
-  const handleOpenHome = useCallback(() => setScreen("home"), []);
   const handleOpenAddProject = useCallback(() => setAddProjectOpen(true), []);
   const handleOpenImportSessions = useCallback(
     (dirPath?: string | null) => setImportModal({ open: true, initialDir: dirPath ?? null }),
     [],
   );
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
-  const handleOpenHistory = useCallback(() => setHistoryOpen(true), []);
   const handleOpenConnect = useCallback(() => setConnectOpen(true), []);
   const handleToggleSidebar = useCallback(() => setSidebarCollapsed((v) => !v), []);
   const handleOpenNewWorkspace = useCallback(
@@ -424,21 +358,8 @@ export default function App() {
     void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
   };
 
-  const handleOpenCompanionPeer = (threadId: string) => {
-    setScreen("workspace");
-    if (threadId === activeThreadId) {
-      return;
-    }
-    setCompanionThreadId(threadId);
-    handlePopToolToSide("peer");
-  };
-
   const handleSelectToolFromPalette = (tool: WorkspaceToolTab) => {
     setScreen("workspace");
-    if (tool === "peer") {
-      handlePopToolToSide("peer");
-      return;
-    }
     if (isSplit) {
       setRightTool(tool);
     } else {
@@ -447,8 +368,8 @@ export default function App() {
     }
   };
 
-  const baseToolTabDefs: Array<{
-    id: Exclude<WorkspaceToolTab, "peer">;
+  const toolTabDefs: Array<{
+    id: WorkspaceToolTab;
     label: string;
     icon: typeof GitBranch;
   }> = [
@@ -460,19 +381,6 @@ export default function App() {
     { id: "term", label: "终端", icon: Terminal },
     { id: "files", label: "文件", icon: Folder },
     { id: "preview", label: `预览${previewPortLabel}`, icon: Globe },
-  ];
-
-  const splitToolTabDefs: Array<{
-    id: WorkspaceToolTab;
-    label: string;
-    icon: typeof GitBranch;
-  }> = [
-    ...baseToolTabDefs,
-    {
-      id: "peer",
-      label: companionPeers.length > 0 ? `同伴 (${companionPeers.length})` : "同伴",
-      icon: Users,
-    },
   ];
 
   const prChecksSummary = useMemo(() => {
@@ -498,7 +406,6 @@ export default function App() {
           sidebarCollapsed={sidebarCollapsed}
           onSelectScreen={setScreen}
           onOpenCommandPalette={handleOpenCommandPalette}
-          onOpenHistory={handleOpenHistory}
           onOpenConnect={handleOpenConnect}
           onToggleTheme={handleToggleTheme}
           onToggleSidebar={handleToggleSidebar}
@@ -515,7 +422,6 @@ export default function App() {
           curatedProjectsOnly
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
-          onOpenHome={handleOpenHome}
           onOpenAddProject={handleOpenAddProject}
           onRemoveProject={(id) => void handleRemoveProject(id)}
           onOpenImportSessions={handleOpenImportSessions}
@@ -523,31 +429,6 @@ export default function App() {
 
         {/* 3. Main Area */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
-          {/* SCREEN 0: HOME PROJECT DIRECTORY PICKER */}
-          {screen === "home" && (
-            <Suspense
-              fallback={
-                <div className="flex flex-1 items-center justify-center text-xs text-ink-faint">
-                  正在加载项目目录...
-                </div>
-              }
-            >
-              <HomeProjectPicker
-                localHostname={localHostname}
-                projects={projects}
-                onOpenImportModal={handleOpenImportSessions}
-                onRefreshWorkspace={handleRefreshWorkspace}
-                onDone={(opts) => {
-                  markHomeOnboardingDone();
-                  if (opts?.focusThreadId) {
-                    setActiveThreadId(opts.focusThreadId);
-                  }
-                  setScreen("workspace");
-                }}
-              />
-            </Suspense>
-          )}
-
           {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -652,7 +533,7 @@ export default function App() {
 
                       <span className="mx-1 h-4 w-px shrink-0 bg-line-strong" />
 
-                      {splitToolTabDefs.map((tab) => {
+                      {toolTabDefs.map((tab) => {
                         const Icon = tab.icon;
                         const active = leftTab === tab.id;
                         return (
@@ -742,94 +623,13 @@ export default function App() {
                       hidden={!isSplit && leftTab !== "chat"}
                     />
 
-                    {!isSplit && leftTab !== "chat" && leftTab !== "peer" && (
+                    {!isSplit && leftTab !== "chat" && (
                       <WorkspaceToolPane
                         thread={activeThread}
                         tool={leftTab}
                         layout="full"
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
-                    )}
-
-                    {!isSplit && leftTab === "peer" && (
-                      <div
-                        data-testid="companion-peer-pane-full"
-                        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
-                      >
-                        {companionThread ? (
-                          <>
-                            <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-2.5">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                <RuntimeBadge
-                                  runtime={companionThread.runtime}
-                                  sourceVariant={companionThread.source_variant}
-                                  size="xs"
-                                />
-                                <span className="text-2xs text-ink-faint">同伴</span>
-                                <select
-                                  value={companionThread.id}
-                                  onChange={(e) => setCompanionThreadId(e.target.value)}
-                                  className="h-6 max-w-[220px] rounded border border-line-strong bg-elev px-1.5 text-2xs font-medium text-ink focus:outline-none"
-                                >
-                                  {companionPeers.map((peer) => (
-                                    <option key={peer.id} value={peer.id}>
-                                      {peer.name} · {peer.host || localHostname}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleEnterWorkspace(companionThread.id)}
-                                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:border-line-strong hover:text-ink"
-                              >
-                                <span>设为主工作区</span>
-                                <ArrowUpRight className="h-3 w-3" />
-                              </button>
-                            </div>
-                            <AgentWorkbench
-                              threadId={companionThread.id}
-                              cliProbes={cliProbes}
-                              allThreads={threads}
-                              peerCalls={allCalls}
-                              onResolveApproval={(params) =>
-                                api.resolveApproval(params.threadId, params.approvalId, {
-                                  decision: params.decision,
-                                  option_id: params.option_id,
-                                  answers: params.answers,
-                                }).then(() => {
-                                  void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                                  void qc.invalidateQueries({ queryKey: ["thread-detail", params.threadId] });
-                                })
-                              }
-                              onSelectThread={handleEnterWorkspace}
-                              onOpenGraph={() => setScreen("graph")}
-                              forkModalOpen={companionForkModalOpen}
-                              onSetForkModalOpen={setCompanionForkModalOpen}
-                            />
-                          </>
-                        ) : (
-                          <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
-                            <div className="text-xs font-semibold text-ink">还没有其他在线同伴</div>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setNewWsModal({ open: true })}
-                                className="h-7 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                              >
-                                + 新建工作区
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConnectOpen(true)}
-                                className="h-7 rounded-md border border-line-strong bg-elev px-3 text-2xs text-ink-muted hover:text-ink"
-                              >
-                                接入远程 Agent
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
                     )}
                   </div>
 
@@ -857,7 +657,7 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* RIGHT RESIZABLE SPLIT PANE (Owns Git & PR | Terminal | Files | Preview | Companion Peer) */}
+                  {/* RIGHT RESIZABLE SPLIT PANE (Owns Git & PR | Terminal | Files | Preview) */}
                   <div
                     ref={splitRightRef}
                     data-testid="workspace-split-right"
@@ -870,7 +670,7 @@ export default function App() {
                     <div className="cfx-split-right-inner flex min-h-0 flex-1 flex-col">
                     <div className="flex h-9 shrink-0 items-center justify-between border-b border-line bg-rail px-2">
                       <div className="flex items-center gap-1 overflow-x-auto">
-                        {splitToolTabDefs.map((tab) => {
+                        {toolTabDefs.map((tab) => {
                           const Icon = tab.icon;
                           const active = rightTool === tab.id;
                           return (
@@ -901,100 +701,13 @@ export default function App() {
                       </button>
                     </div>
 
-                    {isSplit && rightTool !== "peer" && (
+                    {isSplit && (
                       <WorkspaceToolPane
                         thread={activeThread}
                         tool={rightTool}
                         layout="split"
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
-                    )}
-
-                    {isSplit && rightTool === "peer" && (
-                      <div
-                        data-testid="companion-peer-pane"
-                        className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
-                      >
-                        {companionThread ? (
-                          <>
-                            <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-2.5">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                <RuntimeBadge
-                                  runtime={companionThread.runtime}
-                                  sourceVariant={companionThread.source_variant}
-                                  size="xs"
-                                />
-                                <span className="text-2xs text-ink-faint">同伴</span>
-                                <select
-                                  data-testid="companion-peer-select"
-                                  value={companionThread.id}
-                                  onChange={(e) => setCompanionThreadId(e.target.value)}
-                                  className="h-6 max-w-[220px] rounded border border-line-strong bg-elev px-1.5 text-2xs font-medium text-ink focus:outline-none"
-                                >
-                                  {companionPeers.map((peer) => (
-                                    <option key={peer.id} value={peer.id}>
-                                      {peer.name} · {peer.host || localHostname}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                              <button
-                                type="button"
-                                data-testid="companion-promote-btn"
-                                title="将该同伴切换到左侧主工作区"
-                                onClick={() => handleEnterWorkspace(companionThread.id)}
-                                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:border-line-strong hover:text-ink"
-                              >
-                                <span>设为主工作区</span>
-                                <ArrowUpRight className="h-3 w-3" />
-                              </button>
-                            </div>
-                            <AgentWorkbench
-                              threadId={companionThread.id}
-                              cliProbes={cliProbes}
-                              allThreads={threads}
-                              peerCalls={allCalls}
-                              onResolveApproval={(params) =>
-                                api.resolveApproval(params.threadId, params.approvalId, {
-                                  decision: params.decision,
-                                  option_id: params.option_id,
-                                  answers: params.answers,
-                                }).then(() => {
-                                  void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                                  void qc.invalidateQueries({ queryKey: ["thread-detail", params.threadId] });
-                                })
-                              }
-                              onSelectThread={handleEnterWorkspace}
-                              onOpenGraph={() => setScreen("graph")}
-                              forkModalOpen={companionForkModalOpen}
-                              onSetForkModalOpen={setCompanionForkModalOpen}
-                            />
-                          </>
-                        ) : (
-                          <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
-                            <div className="text-xs font-semibold text-ink">还没有其他在线同伴</div>
-                            <p className="max-w-xs text-2xs text-ink-faint">
-                              新建第二个本地工作区，或接入远程 Mac / Linux 上的 Agent，即可在这里双屏并行查看对话与互调。
-                            </p>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setNewWsModal({ open: true })}
-                                className="h-7 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                              >
-                                + 新建工作区
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConnectOpen(true)}
-                                className="h-7 rounded-md border border-line-strong bg-elev px-3 text-2xs text-ink-muted hover:text-ink"
-                              >
-                                接入远程 Agent
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
                     )}
                     </div>
                   </div>
@@ -1023,10 +736,18 @@ export default function App() {
             </Suspense>
           )}
 
-          {/* SCREEN C: SETTINGS */}
+          {/* SCREEN C: SETTINGS (incl. project directory curation) */}
           {screen === "settings" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载设置...</div>}>
-              <SettingsView cliProbes={cliProbes} onSelectTheme={handleApplyThemeChoice} />
+              <SettingsView
+                cliProbes={cliProbes}
+                onSelectTheme={handleApplyThemeChoice}
+                localHostname={localHostname}
+                projects={projects}
+                onOpenImportModal={handleOpenImportSessions}
+                onRefreshWorkspace={handleRefreshWorkspace}
+                onDoneProjects={() => setScreen("workspace")}
+              />
             </Suspense>
           )}
         </main>
@@ -1116,14 +837,6 @@ export default function App() {
           />
         )}
 
-        {historyOpen && (
-          <CallHistoryModal
-            open={historyOpen}
-            onClose={() => setHistoryOpen(false)}
-            calls={historyCalls}
-          />
-        )}
-
         {paletteOpen && (
           <CommandPalette
             open={paletteOpen}
@@ -1134,12 +847,10 @@ export default function App() {
             isSplit={isSplit}
             sidebarCollapsed={sidebarCollapsed}
             onSelectThread={handleEnterWorkspace}
-            onOpenCompanion={handleOpenCompanionPeer}
             onSelectTool={handleSelectToolFromPalette}
             onSelectScreen={setScreen}
             onOpenNewWorkspace={() => setNewWsModal({ open: true })}
             onOpenConnect={() => setConnectOpen(true)}
-            onOpenHistory={() => setHistoryOpen(true)}
             onToggleSplit={() => handleToggleSplit()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleTheme={handleToggleTheme}
