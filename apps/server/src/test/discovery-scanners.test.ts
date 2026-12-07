@@ -1222,3 +1222,146 @@ test("pruneStaleEmptyExternalShells removes old empty MCP ghosts & orphan non-Gi
     rmSync(gitDir, { recursive: true, force: true });
   }
 });
+
+test("scanners extract CLI/App/IDE provenance and keep lock active while waiting on interactive choices", () => {
+  const claudeHome = tempDir("cfx-claude-choice-");
+  const codexHome = tempDir("cfx-codex-choice-");
+  const agyHome = tempDir("cfx-agy-choice-");
+  const repo = tempDir("cfx-choice-repo-");
+  const tenMinAgo = Date.now() - 10 * 60_000;
+
+  try {
+    // 1. Claude: AskUserQuestion stays locked past 5-minute stale guard while PID is alive,
+    //    and provenance detects claude-app vs claude-cli.
+    const claudeId = "claude-choice-1";
+    const claudeFile = join(claudeHome, "projects", "encoded", `${claudeId}.jsonl`);
+    ensureFile(
+      claudeFile,
+      JSON.stringify({
+        type: "assistant",
+        entrypoint: "claude-desktop",
+        cwd: repo,
+        message: {
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_1",
+              name: "AskUserQuestion",
+              input: { questions: [{ question: "Pick one", options: [{ label: "A" }, { label: "B" }] }] },
+            },
+          ],
+        },
+        timestamp: new Date(tenMinAgo).toISOString(),
+      }) + "\n",
+    );
+    ensureFile(
+      join(claudeHome, "sessions", `${claudeId}.json`),
+      JSON.stringify({ pid: process.pid, sessionId: claudeId, cwd: repo, entrypoint: "claude-desktop" }),
+    );
+    touch(claudeFile, tenMinAgo);
+
+    const claudeScanner = createClaudeScanner({ claudeHome });
+    const cWaiting = claudeScanner.scan().find((s) => s.external_session_id === claudeId)!;
+    assert.equal(cWaiting.source_variant, "claude-app");
+    assert.equal(cWaiting.lock.locked, true, "alive Claude blocked on AskUserQuestion must stay locked past 5m");
+    assert.equal(cWaiting.lock.reason, "waiting_user_input");
+
+    // Once user answers and assistant closes turn, lock releases immediately.
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: "A" }] } }) +
+        "\n" +
+        claudeAssistantClosedLine("好的，按 A 执行。"),
+      { flag: "a" },
+    );
+    touch(claudeFile, Date.now());
+    const cDone = claudeScanner.scan().find((s) => s.external_session_id === claudeId)!;
+    assert.equal(cDone.lock.locked, false, "answering choice + closing turn must unlock Claude");
+
+    // 2. Codex: Desktop App provenance + request_user_input stays locked past 2m (even with trailing agent_message).
+    const codexAppId = "11111111-2222-3333-4444-555555555555";
+    const codexCliId = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    const codexAppFile = join(codexHome, "sessions", "2026", "12", "07", `rollout-2026-12-07T00-00-00-${codexAppId}.jsonl`);
+    const codexCliFile = join(codexHome, "sessions", "2026", "12", "07", `rollout-2026-12-07T00-00-00-${codexCliId}.jsonl`);
+    ensureFile(
+      codexAppFile,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: codexAppId, cwd: repo, originator: "Codex Desktop", source: "vscode" },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            name: "request_user_input",
+            arguments: JSON.stringify({ questions: [{ id: "q1", question: "部署环境？" }] }),
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: { type: "agent_message", message: "请选择一个选项" },
+        }),
+      ].join("\n") + "\n",
+    );
+    ensureFile(
+      codexCliFile,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: codexCliId, cwd: repo, originator: "codex-tui", source: "cli" },
+      }) + "\n",
+    );
+    touch(codexAppFile, tenMinAgo);
+    touch(codexCliFile, tenMinAgo);
+
+    const codexScanner = createCodexScanner({ codexHome });
+    const codexSessions = codexScanner.scan();
+    const cxApp = codexSessions.find((s) => s.external_session_id === codexAppId)!;
+    const cxCli = codexSessions.find((s) => s.external_session_id === codexCliId)!;
+    assert.equal(cxApp.source_variant, "codex-app");
+    assert.equal(cxCli.source_variant, "codex-cli");
+    assert.equal(cxApp.lock.locked, true, "Codex Desktop waiting on request_user_input must stay locked past 2m");
+    assert.equal(cxApp.lock.reason, "waiting_user_input");
+
+    // Answering + task_complete unlocks immediately.
+    writeFileSync(
+      codexAppFile,
+      [
+        JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: "prod" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+      ].join("\n") + "\n",
+      { flag: "a" },
+    );
+    touch(codexAppFile, Date.now());
+    const cxDone = codexScanner.scan().find((s) => s.external_session_id === codexAppId)!;
+    assert.equal(cxDone.lock.locked, false, "completing Codex choice must unlock");
+
+    // 3. Antigravity: ask_question stays locked past 5-minute stale timeout while presence lock is held.
+    const agyId = "agy-choice-1";
+    const agyTranscript = join(agyHome, "brain", agyId, ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      agyTranscript,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "default_api:ask_question", args: { questions: [{ question: "Next?" }] } }],
+      }) + "\n",
+    );
+    ensureFile(join(agyHome, "presence", `${agyId}.lock`), JSON.stringify({ pid: process.pid }));
+    touch(agyTranscript, tenMinAgo);
+
+    const agyScanner = createAgyScanner({
+      agyHomes: [{ root: agyHome, variant: "antigravity-ide" }],
+    });
+    const agySess = agyScanner.scan().find((s) => s.external_session_id === agyId)!;
+    assert.equal(agySess.source_variant, "antigravity-ide");
+    assert.equal(agySess.lock.locked, true, "Antigravity blocked on ask_question must stay locked past 5m");
+    assert.equal(agySess.lock.reason, "waiting_user_input");
+  } finally {
+    rmSync(claudeHome, { recursive: true, force: true });
+    rmSync(codexHome, { recursive: true, force: true });
+    rmSync(agyHome, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

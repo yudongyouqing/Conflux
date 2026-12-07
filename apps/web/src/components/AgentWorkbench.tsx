@@ -363,6 +363,162 @@ function TranscriptToolRow({ item }: { item: TranscriptItem }) {
   );
 }
 
+const TRANSCRIPT_USER_INPUT_TOOLS = new Set([
+  "askuserquestion",
+  "ask_user_question",
+  "ask_user",
+  "ask_question",
+  "request_user_input",
+  "requestuserinput",
+]);
+
+function isTranscriptUserInputTool(name?: string | null): boolean {
+  if (!name) return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  const base = trimmed.includes(":") ? trimmed.slice(trimmed.lastIndexOf(":") + 1) : trimmed;
+  return TRANSCRIPT_USER_INPUT_TOOLS.has(base.toLowerCase());
+}
+
+interface ParsedTranscriptQuestion {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: Array<{ label: string; description?: string }>;
+}
+
+function parseTranscriptQuestions(rawInput?: string | null): ParsedTranscriptQuestion[] {
+  if (!rawInput) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawInput);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const rec = parsed as Record<string, unknown>;
+  const rawList = Array.isArray(rec.questions) ? rec.questions : rec.question ? [rec] : [];
+  const out: ParsedTranscriptQuestion[] = [];
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const q = entry as Record<string, unknown>;
+    const text =
+      typeof q.question === "string"
+        ? q.question
+        : typeof q.prompt === "string"
+          ? q.prompt
+          : "";
+    if (!text.trim()) continue;
+    const opts = Array.isArray(q.options)
+      ? q.options
+          .map((o) => {
+            if (typeof o === "string") return { label: o };
+            if (!o || typeof o !== "object") return null;
+            const oRec = o as Record<string, unknown>;
+            const label =
+              typeof oRec.label === "string"
+                ? oRec.label
+                : typeof oRec.value === "string"
+                  ? oRec.value
+                  : "";
+            if (!label) return null;
+            return {
+              label,
+              description: typeof oRec.description === "string" ? oRec.description : undefined,
+            };
+          })
+          .filter((v): v is { label: string; description?: string } => v !== null)
+      : [];
+    out.push({
+      header: typeof q.header === "string" ? q.header : undefined,
+      question: text,
+      multiSelect: q.multiSelect === true || q.is_multi_select === true,
+      options: opts,
+    });
+  }
+  return out;
+}
+
+/** Structured read-only card for interactive choice prompts inside external transcripts. */
+function TranscriptChoiceCard({
+  use,
+  result,
+}: {
+  use: TranscriptItem;
+  result: TranscriptItem | null;
+}) {
+  const questions = parseTranscriptQuestions(use.tool_input);
+  const answered = Boolean(result);
+  return (
+    <div
+      data-testid="transcript-choice-card"
+      className={`rounded-lg border px-3.5 py-3 ${
+        answered
+          ? "border-line bg-paper"
+          : "border-warning/45 bg-warning-soft/25"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 text-2xs">
+        <span className="font-medium text-ink">
+          {answered ? "交互式选择（已回答）" : "等待你在原端做出选择"}
+        </span>
+        <span
+          className={`rounded px-1.5 py-0.5 font-mono ${
+            answered ? "bg-success-soft text-success" : "bg-warning-soft text-warning"
+          }`}
+        >
+          {answered ? "已选择" : "等待选择"}
+        </span>
+      </div>
+      {questions.length > 0 ? (
+        <div className="mt-2 space-y-2.5">
+          {questions.map((q, qi) => (
+            <div key={qi} className="space-y-1.5">
+              <div className="text-xs font-medium text-ink">
+                {q.header ? `${q.header} · ` : ""}
+                {q.question}
+                {q.multiSelect && (
+                  <span className="ml-1.5 rounded bg-elev px-1 py-0.2 text-2xs text-ink-faint">
+                    可多选
+                  </span>
+                )}
+              </div>
+              {q.options.length > 0 && (
+                <div className="grid gap-1 sm:grid-cols-2">
+                  {q.options.map((opt, oi) => (
+                    <div
+                      key={oi}
+                      className="rounded-md border border-line bg-surface px-2.5 py-1.5 text-2xs"
+                    >
+                      <div className="font-medium text-ink">
+                        <span className="mr-1.5 font-mono text-ink-faint">{oi + 1}.</span>
+                        {opt.label}
+                      </div>
+                      {opt.description && (
+                        <div className="mt-0.5 text-ink-faint">{opt.description}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : use.tool_input ? (
+        <pre className="mt-2 max-h-36 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap">
+          {use.tool_input}
+        </pre>
+      ) : null}
+      {result?.text && (
+        <div className="mt-2 border-t border-line pt-2 text-2xs text-ink-muted">
+          <span className="font-medium text-ink">已提交回答：</span>
+          <span className="whitespace-pre-wrap">{result.text}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** A tool_use and its trailing tool_result collapse into one paired card. */
 function TranscriptToolPairCard({
   use,
@@ -561,6 +717,15 @@ function TranscriptView({
     <div data-testid="thread-transcript-view" className="space-y-4">
       {visibleBlocks.map((block) => {
         if (block.type === "tool_pair") {
+          if (isTranscriptUserInputTool(block.use.tool_name)) {
+            return (
+              <TranscriptChoiceCard
+                key={block.use.id}
+                use={block.use}
+                result={block.result}
+              />
+            );
+          }
           return (
             <TranscriptToolPairCard
               key={`${block.use.id}-${expandNonce}`}
@@ -1436,7 +1601,9 @@ export function AgentWorkbench({
           <span className="min-w-0 flex-1 truncate text-xs text-warning">
             {thread.lock?.reason === "remote_disconnected"
               ? "远程节点连接中断/重连中，屏幕已保护性锁定，恢复后自动同步"
-              : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
+              : thread.lock?.reason === "waiting_user_input"
+                ? `该会话正在 ${thread.lock?.host || thread.host} 上等待你的选项/输入，屏幕已锁定，完成选择后自动解锁`
+                : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
             {thread.lock?.source && (
               <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
                 {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}

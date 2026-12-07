@@ -3,7 +3,7 @@ import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId }
 import { Archive, ChevronDown, Lock, Plus, Search } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
-import { RuntimeBadge, runtimeDisplayLabel } from "./brand-icons";
+import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -713,12 +713,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   const hasPendingCall = pendingCallThreadIds.has(thread.id);
                   const pendingTotal = (thread.pending_approvals ?? 0) + (hasPendingCall ? 1 : 0);
                   const isLocked = isThreadLocked(thread);
+                  const isWaitingChoice =
+                    isLocked && thread.lock?.reason === "waiting_user_input";
+                  const variantTag = sourceVariantTag(thread.source_variant);
                   const isRemote = Boolean(thread.remote_node_id || thread.id.startsWith("remote::"));
                   const dirLabel =
                     (thread.project_id ? projectsById.get(thread.project_id)?.name : null) ||
                     dirDisplayName(baseWorkdirKey(thread, projectsById));
                   const dotCls =
-                    pendingTotal > 0 || thread.state === "waiting_approval"
+                    pendingTotal > 0 || thread.state === "waiting_approval" || isWaitingChoice
                       ? "bg-warning animate-pulse"
                       : callInfo
                         ? "bg-info animate-pulse"
@@ -758,9 +761,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             待批 {pendingTotal}
                           </span>
                         ) : isLocked ? (
-                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning">
+                          <span
+                            data-testid={`inbox-lock-badge-${thread.id}`}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
+                          >
                             <Lock className="h-2.5 w-2.5 animate-pulse" />
-                            运行
+                            {isWaitingChoice ? "等待选择" : "运行"}
                           </span>
                         ) : callInfo ? (
                           <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
@@ -774,6 +780,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <span className="shrink-0">
                           {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
                         </span>
+                        {variantTag && (
+                          <span
+                            data-testid={`source-variant-badge-${thread.id}`}
+                            className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
+                              variantTag === "App" || variantTag === "IDE"
+                                ? "bg-info-soft text-info"
+                                : "bg-tile text-ink-faint"
+                            }`}
+                          >
+                            {variantTag}
+                          </span>
+                        )}
                         {isRemote && thread.host && (
                           <>
                             <span>·</span>
@@ -937,11 +955,17 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                   ) : isLocked ? (
                                     <span
                                       data-testid={`sidebar-lock-badge-${thread.id}`}
-                                      title="会话运行中，输入区已锁定"
+                                      title={
+                                        thread.lock?.reason === "waiting_user_input"
+                                          ? "会话正在等待用户选择/输入，输入区已锁定"
+                                          : "会话运行中，输入区已锁定"
+                                      }
                                       className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
                                     >
                                       <Lock className="h-2.5 w-2.5 animate-pulse" />
-                                      运行
+                                      {thread.lock?.reason === "waiting_user_input"
+                                        ? "等待选择"
+                                        : "运行"}
                                     </span>
                                   ) : hostGroup.isRemote ? (
                                     <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
@@ -961,6 +985,22 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                   <span className="shrink-0">
                                     {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
                                   </span>
+                                  {(() => {
+                                    const tag = sourceVariantTag(thread.source_variant);
+                                    if (!tag) return null;
+                                    return (
+                                      <span
+                                        data-testid={`sidebar-source-variant-${thread.id}`}
+                                        className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
+                                          tag === "App" || tag === "IDE"
+                                            ? "bg-info-soft text-info"
+                                            : "bg-tile text-ink-faint"
+                                        }`}
+                                      >
+                                        {tag}
+                                      </span>
+                                    );
+                                  })()}
                                   {(thread.worktree_branch || thread.base_branch) && (
                                     <>
                                       <span>·</span>
