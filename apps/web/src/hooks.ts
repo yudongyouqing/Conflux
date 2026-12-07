@@ -21,6 +21,15 @@ export function useWorkspaceTree() {
   });
 }
 
+export function useDiscoveredProjects(enabled = true) {
+  return useQuery({
+    queryKey: ["discovered-projects"],
+    queryFn: api.listDiscoveredProjects,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function useNetworkInfo() {
   return useQuery({
     queryKey: ["system-network"],

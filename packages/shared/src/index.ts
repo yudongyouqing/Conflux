@@ -104,6 +104,18 @@ export interface Project {
   updated_at: string;
 }
 
+export interface DiscoveredProjectCandidate {
+  root_path: string;
+  name: string;
+  is_git_repo: boolean;
+  default_branch: string | null;
+  project_id: number | null;
+  runtimes: RuntimeId[];
+  session_count: number;
+  recent_session_count: number;
+  last_activity_at: string | null;
+}
+
 export interface ProjectFileMatch {
   path: string;
   name: string;
@@ -297,6 +309,7 @@ export interface ArchivedSessionSummary {
   transcript_path: string | null;
   last_activity_at: string;
   source_variant?: string | null;
+  already_imported?: boolean;
 }
 
 export interface AgentTemplate {

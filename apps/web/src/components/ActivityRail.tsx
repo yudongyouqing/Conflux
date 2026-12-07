@@ -1,6 +1,7 @@
 import { memo } from "react";
 import {
   Contrast,
+  FolderKanban,
   History,
   Link2,
   Network,
@@ -13,7 +14,7 @@ import {
 } from "lucide-react";
 import { ConfluxLogo } from "./brand-icons";
 
-export type MainScreen = "workspace" | "graph" | "skills" | "settings";
+export type MainScreen = "home" | "workspace" | "graph" | "skills" | "settings";
 
 interface ActivityRailProps {
   screen: MainScreen;
@@ -51,13 +52,26 @@ export const ActivityRail = memo(function ActivityRail({
       aria-label="主功能导航"
       className="flex w-12 shrink-0 select-none flex-col items-center gap-2 border-r border-line bg-rail py-3"
     >
-      <div
-        title="Conflux"
+      <button
+        type="button"
+        title="Conflux · 项目目录"
         data-testid="rail-brand-logo"
-        className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-on-accent"
+        onClick={() => onSelectScreen("home")}
+        className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-on-accent hover:bg-accent-deep transition-colors"
       >
         <ConfluxLogo size={18} />
-      </div>
+      </button>
+
+      <button
+        type="button"
+        data-testid="rail-home-btn"
+        title="项目目录"
+        aria-label="项目目录"
+        onClick={() => onSelectScreen("home")}
+        className={btnCls(screen === "home")}
+      >
+        <FolderKanban className="h-4 w-4" />
+      </button>
 
       <button
         type="button"

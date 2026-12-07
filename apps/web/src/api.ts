@@ -9,6 +9,7 @@ import {
   type ContextEntry,
   type ContextKind,
   type DeploySkillRequest,
+  type DiscoveredProjectCandidate,
   type FederationSettings,
   type ForkHandoffResult,
   type GitCommitResult,
@@ -189,6 +190,8 @@ export const api = {
 
   // Projects
   listProjects: () => request<{ projects: Project[] }>("/projects"),
+  listDiscoveredProjects: () =>
+    request<{ projects: DiscoveredProjectCandidate[] }>("/projects/discovered"),
   createProject: (body: { root_path: string; name?: string }) =>
     request<{ project: Project }>("/projects", { method: "POST", body: JSON.stringify(body) }),
   deleteProject: (id: number) => request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
@@ -314,14 +317,26 @@ export const api = {
     if (opts.limit) qs.set("limit", String(opts.limit));
     return request<ThreadExportResponse>(`/threads/${threadId}/export?${qs.toString()}`);
   },
-  searchArchiveSessions: (q: string, runtime?: string, limit = 50) => {
+  searchArchiveSessions: (
+    q: string,
+    runtime?: string,
+    limit = 50,
+    opts?: { dir?: string; includeRecent?: boolean; days?: number },
+  ) => {
     const qs = new URLSearchParams();
     if (q) qs.set("q", q);
     if (runtime) qs.set("runtime", runtime);
+    if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.includeRecent) qs.set("include_recent", "1");
+    if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
     return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
   },
-  importArchiveSession: (body: { runtime: RuntimeId; external_session_id: string }) =>
+  importArchiveSession: (body: {
+    runtime: RuntimeId;
+    external_session_id: string;
+    ensure_project?: boolean;
+  }) =>
     request<{ thread: AgentThread }>("/threads/archive/import", {
       method: "POST",
       body: JSON.stringify(body),
