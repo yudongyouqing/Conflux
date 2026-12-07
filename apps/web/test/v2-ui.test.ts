@@ -712,4 +712,63 @@ describe("Conflux v2 Web UI components", () => {
     assert.ok(bar.className.includes("pl-20"));
     assert.match(bar.textContent ?? "", /Conflux — Mica Agent/);
   });
+
+  it("ApprovalCard dock supports multiSelect, option descriptions, isSecret masking, and 1-9 keyboard shortcuts", async () => {
+    const resolved: Array<Record<string, unknown>> = [];
+    const choiceApproval = makeApproval({
+      id: 77,
+      kind: "userInput",
+      payload: {
+        toolName: "AskUserQuestion",
+        questions: [
+          {
+            id: "q_features",
+            header: "功能",
+            question: "需要启用哪些模块？",
+            multiSelect: true,
+            isOther: true,
+            options: [
+              { label: "Skills 管理", description: "按 Agent 与项目分类" },
+              { label: "斜杠命令", description: "输入框 / 补全" },
+            ],
+          },
+          {
+            id: "q_secret",
+            header: "密钥",
+            question: "输入临时口令",
+            isSecret: true,
+          },
+        ],
+      },
+    });
+
+    const view = render(
+      React.createElement(ApprovalCard, {
+        approval: choiceApproval,
+        variant: "dock",
+        enableShortcuts: true,
+        onResolve: (params) => {
+          resolved.push(params as unknown as Record<string, unknown>);
+        },
+      }),
+    );
+
+    assert.ok(view.getByText("按 Agent 与项目分类"));
+    assert.ok(view.getByText("可多选"));
+    const secretInput = view.getByTestId("choice-input-q_secret") as HTMLInputElement;
+    assert.equal(secretInput.type, "password");
+
+    // Keyboard shortcut '1' selects option 1, click option 2 adds second selection (multiSelect)
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.click(view.getByTestId("choice-option-q_features-1"));
+    fireEvent.change(secretInput, { target: { value: "my-secret" } });
+    fireEvent.click(view.getByTestId("choice-submit-77"));
+
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].decision, "accept");
+    assert.deepEqual(resolved[0].answers, {
+      q_features: ["Skills 管理", "斜杠命令"],
+      q_secret: "my-secret",
+    });
+  });
 });
