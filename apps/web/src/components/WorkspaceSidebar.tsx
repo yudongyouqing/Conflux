@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId } from "@conflux/shared";
-import { Archive, ChevronDown, Download, Lock, Plus, Search, X } from "lucide-react";
+import { Archive, Download, Lock, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
 import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
@@ -214,12 +214,12 @@ function ArchiveSearchPanel({ onSelectThread }: { onSelectThread: (threadId: str
       <button
         type="button"
         data-testid="archive-toggle-btn"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
       >
         <Archive className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
         <span className="flex-1 font-medium">历史归档（24h 前）</span>
-        <ChevronDown className={`h-3 w-3 shrink-0 text-ink-faint transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {open && (
         <div className="space-y-1.5 px-2 pb-2">
@@ -920,17 +920,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   >
                     <button
                       type="button"
+                      aria-expanded={hasThreads ? dirOpen : undefined}
                       onClick={() => (hasThreads ? toggleGroup(dirKey) : onOpenNewWorkspace(dirGroup.dirPath))}
-                      className="flex min-w-0 flex-1 items-center justify-between gap-1 rounded-[5px] px-1.5 py-1 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                      className="flex min-w-0 flex-1 items-center justify-between gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
                     >
-                      <span className="inline-flex min-w-0 items-center gap-1.5">
-                        {hasThreads ? (
-                          <ChevronDown className="cfx-acc-chevron h-3 w-3 shrink-0 text-ink-faint" />
-                        ) : (
-                          <span className="h-3 w-3 shrink-0" />
-                        )}
-                        <span className="truncate font-mono">{dirGroup.dirName}</span>
-                      </span>
+                      <span className="truncate font-mono">{dirGroup.dirName}</span>
                       {hasThreads && (
                         <span className="font-mono text-2xs text-ink-faint tabular-nums">
                           {dirGroup.threads.length}
@@ -1154,8 +1148,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 <div className="cfx-acc-head flex items-center gap-1">
                   <button
                     type="button"
+                    aria-expanded={hostOpen}
                     onClick={() => toggleGroup(hostKey)}
-                    className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[5px] px-1.5 py-1 text-left transition-colors hover:bg-tile-hover ${
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[5px] px-2 py-1 text-left transition-colors hover:bg-tile-hover ${
                       singleLocalHost ? "text-2xs text-ink-faint" : "text-xs"
                     }`}
                   >
@@ -1168,7 +1163,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             : "text-ink"
                       }`}
                     >
-                      <ChevronDown className="cfx-acc-chevron h-3 w-3 shrink-0 text-ink-faint" />
                       {!singleLocalHost && (
                         <span
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -1221,22 +1215,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             <button
                               type="button"
                               data-testid="sidebar-other-dirs-toggle"
+                              aria-expanded={otherOpen}
                               onClick={() =>
                                 setShowOtherDirs((prev) => ({
                                   ...prev,
                                   [hostKey]: !prev[hostKey],
                                 }))
                               }
-                              className="flex w-full items-center justify-between gap-1 rounded-[5px] px-1.5 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                              className="flex w-full items-center justify-between gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
                             >
-                              <span className="inline-flex items-center gap-1.5">
-                                <ChevronDown
-                                  className={`h-3 w-3 shrink-0 transition-transform ${
-                                    otherOpen ? "" : "-rotate-90"
-                                  }`}
-                                />
-                                <span>其他目录</span>
-                              </span>
+                              <span>其他目录</span>
                               <span className="font-mono tabular-nums">{noiseDirs.length}</span>
                             </button>
                           )}
