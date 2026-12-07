@@ -14,7 +14,34 @@ export const STALE_LOCK_TIMEOUT_MS = 5 * 60_000;
 /** Codex rollouts only count as running while they were touched within this window. */
 export const CODEX_RECENT_ACTIVITY_MS = 2 * 60_000;
 
+/**
+ * Grace window for sessions blocked on an interactive user-choice tool when
+ * no owning OS PID could be matched (e.g. Codex Desktop App / IDE host).
+ * Keeps the lock active while the user reads options instead of expiring
+ * after 2 minutes, while still avoiding permanent deadlocks on abandoned files.
+ */
+export const WAITING_INPUT_NO_PID_TIMEOUT_MS = 60 * 60_000;
+
 export const TAIL_READ_BYTES = 16 * 1024;
+
+const USER_INPUT_TOOL_SET = new Set([
+  "askuserquestion",
+  "ask_user_question",
+  "ask_user",
+  "ask_question",
+  "request_user_input",
+  "requestuserinput",
+]);
+
+/** Match interactive choice/question tools across Claude, Codex, and Antigravity. */
+export function isUserInputToolName(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  // Strip optional namespace prefixes like `default_api:ask_question` or `mcp__foo__ask_question`.
+  const base = trimmed.includes(":") ? trimmed.slice(trimmed.lastIndexOf(":") + 1) : trimmed;
+  return USER_INPUT_TOOL_SET.has(base.toLowerCase());
+}
 
 export type DiscoveredRuntime = "claude" | "codex" | "antigravity";
 
@@ -108,6 +135,7 @@ export function makeLock(input: {
 export function resolveScanLock(input: {
   pidAlive: boolean;
   unclosedTurn: boolean;
+  waitingUserInput?: boolean;
   mtimeMs: number | null;
   host: string;
   reason?: SessionLockState["reason"];
@@ -116,6 +144,12 @@ export function resolveScanLock(input: {
   requireUnclosed?: boolean;
 }): SessionLockState {
   const now = Date.now();
+  // An alive process blocked on an interactive choice tool (AskUserQuestion /
+  // request_user_input / ask_question) produces zero JSONL writes while the
+  // user thinks — never expire that lock on file-inactivity timeouts.
+  if (input.waitingUserInput && input.pidAlive) {
+    return makeLock({ locked: true, reason: "waiting_user_input", host: input.host });
+  }
   const freshnessMs = input.freshnessMs ?? ACTIVE_WRITE_WINDOW_MS;
   const activeWrite = input.mtimeMs !== null && now - input.mtimeMs < freshnessMs;
   // Even with a live background CLI/IDE process, a transcript silent beyond

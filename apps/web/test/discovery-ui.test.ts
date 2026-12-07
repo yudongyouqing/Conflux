@@ -1009,4 +1009,142 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.deepEqual(selected, ["obs-claude-9"]);
     assert.equal(closed, true);
   });
+
+  it("renders CLI/App provenance badges, waiting_user_input lock state, and structured external choice cards", async () => {
+    const waitingAppThread = makeThread({
+      id: "obs-codex-choice",
+      runtime: "codex",
+      name: "Codex 桌面选项会话",
+      source_variant: "codex-app",
+      state: "running",
+      live: true,
+      lock: {
+        locked: true,
+        reason: "waiting_user_input",
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    });
+    const cliThread = makeThread({
+      id: "obs-claude-cli",
+      runtime: "claude",
+      name: "Claude 终端会话",
+      source_variant: "claude-cli",
+      state: "idle",
+      live: false,
+      lock: {
+        locked: false,
+        reason: null,
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/threads/obs-codex-choice")) {
+        return jsonRes({
+          thread: waitingAppThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (url.includes("/threads/obs-codex-choice/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/obs-codex-choice/transcript")) {
+        return jsonRes({
+          thread_id: waitingAppThread.id,
+          runtime: "codex",
+          available: true,
+          next_cursor: 512,
+          has_more_before: false,
+          oldest_offset: 0,
+          items: [
+            {
+              id: "choice-tu-1",
+              role: "assistant",
+              kind: "tool_use",
+              text: "request_user_input",
+              tool_name: "request_user_input",
+              tool_input: JSON.stringify({
+                questions: [
+                  {
+                    header: "方案选择",
+                    question: "要采用哪个 SDK？",
+                    options: [
+                      { label: "官方原生 SDK", description: "协议保真度最高" },
+                      { label: "轻量 CLI 封装", description: "零额外依赖" },
+                    ],
+                  },
+                ],
+              }),
+              timestamp: "2026-12-07T00:00:00Z",
+              raw_offset: 100,
+            },
+          ],
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({ nodes: [], sessions: [] });
+    }) as typeof fetch;
+
+    const sidebarView = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [
+            {
+              id: 1,
+              name: "my-app",
+              root_path: "C:\\Projects\\my-app",
+              default_branch: "main",
+              is_git_repo: true,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+          threads: [waitingAppThread, cliThread],
+          activeCalls: [],
+          activeThreadId: waitingAppThread.id,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+
+    assert.equal(sidebarView.getByTestId("source-variant-badge-obs-codex-choice").textContent, "App");
+    assert.equal(sidebarView.getByTestId("sidebar-source-variant-obs-claude-cli").textContent, "CLI");
+    assert.ok(sidebarView.getByTestId("inbox-lock-badge-obs-codex-choice").textContent?.includes("等待选择"));
+
+    cleanup();
+
+    const wbView = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: waitingAppThread.id,
+          cliProbes: PROBES,
+          allThreads: [waitingAppThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(wbView.getByTestId("session-lock-banner").textContent?.includes("等待你的选项/输入"));
+      const card = wbView.getByTestId("transcript-choice-card");
+      assert.ok(card.textContent?.includes("要采用哪个 SDK？"));
+      assert.ok(card.textContent?.includes("官方原生 SDK"));
+      assert.ok(card.textContent?.includes("协议保真度最高"));
+    });
+  });
 });
