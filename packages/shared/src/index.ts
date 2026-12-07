@@ -895,3 +895,33 @@ export interface ToggleSkillRequest {
   agent: SkillAgent;
   enabled: boolean;
 }
+
+// ---- Native `/` Slash Commands & Skills Autocomplete ----
+
+export type SlashCommandSource = "runtime" | "skill" | "host";
+
+export interface SlashCommandItem {
+  name: string;
+  description: string;
+  argument_hint?: string;
+  source: SlashCommandSource;
+  scope?: SkillScope | null;
+  native_rpc?: boolean;
+}
+
+export interface ThreadCommandsResponse {
+  thread_id: string;
+  runtime: RuntimeId;
+  commands: SlashCommandItem[];
+}
+
+export interface ThreadCommandExecuteRequest {
+  command: string;
+  args?: string;
+}
+
+export interface ThreadCommandExecuteResponse {
+  handled: boolean;
+  mode: "native_rpc" | "prompt";
+  message?: string;
+}

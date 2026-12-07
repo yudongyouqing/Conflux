@@ -16,6 +16,8 @@ import {
   searchTranscripts,
   syncThreadTranscriptIndex,
 } from "../../core/discovery/transcript-index.js";
+import { listThreadSlashCommands } from "../../core/slash-commands.js";
+import type { SkillManagerOptions } from "../../core/skills.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { parseRemoteThreadId } from "../../core/federation/types.js";
 import { getSetting, setSetting } from "../../core/runtime-env.js";
@@ -48,7 +50,11 @@ import {
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
-export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): void {
+export function registerThreadRoutes(
+  app: FastifyInstance,
+  ctx: ServerContext,
+  opts: SkillManagerOptions = {},
+): void {
   const { db, requireSession, sendHttpError } = ctx;
 
   const requireManager = () => {
@@ -665,6 +671,37 @@ export function registerThreadRoutes(app: FastifyInstance, ctx: ServerContext): 
         return sendHttpError(reply, res.status, res.reason);
       }
       return reply.send(res);
+    },
+  );
+
+  // ---- Native `/` Slash Commands & Skills Discovery / Execution ----
+
+  app.get<{ Params: { id: string } }>("/threads/:id/commands", async (req, reply) => {
+    const thread = getThread(db, req.params.id);
+    if (!thread) return sendHttpError(reply, 404, "thread not found");
+    const manager = ctx.threadManager;
+    const liveRuntimeCommands = manager ? await manager.listLiveRuntimeCommands(thread.id) : [];
+    return reply.send(
+      listThreadSlashCommands(db, thread, {
+        homeDir: opts.homeDir,
+        liveRuntimeCommands,
+      }),
+    );
+  });
+
+  app.post<{ Params: { id: string }; Body: { command?: string; args?: string } }>(
+    "/threads/:id/commands/execute",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const cmd = req.body?.command?.trim() ?? "";
+      if (!cmd) return sendHttpError(reply, 400, "command is required");
+      const result = await requireManager().executeNativeSlashCommand(
+        thread.id,
+        cmd,
+        req.body?.args ?? "",
+      );
+      return reply.send(result);
     },
   );
 }

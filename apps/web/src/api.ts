@@ -41,6 +41,9 @@ import {
   type SystemNetworkInfo,
   type TakeoverMode,
   type ThreadApproval,
+  type ThreadCommandExecuteRequest,
+  type ThreadCommandExecuteResponse,
+  type ThreadCommandsResponse,
   type ThreadDetailResponse,
   type ThreadEvent,
   type ThreadExportResponse,
@@ -538,5 +541,14 @@ export const api = {
     request<{ deleted: string }>("/skills/deployment", {
       method: "DELETE",
       body: JSON.stringify({ skill_dir }),
+    }),
+
+  // Native `/` Slash Commands & Skills discovery / execution
+  getThreadCommands: (threadId: string) =>
+    request<ThreadCommandsResponse>(`/threads/${threadId}/commands`),
+  executeThreadCommand: (threadId: string, body: ThreadCommandExecuteRequest) =>
+    request<ThreadCommandExecuteResponse>(`/threads/${threadId}/commands/execute`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 };

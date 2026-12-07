@@ -557,6 +557,93 @@ export class ThreadManager {
     return { accepted: true };
   }
 
+  /** Query live SDK-reported slash commands when the active connection supports `commands/list`. */
+  async listLiveRuntimeCommands(
+    threadId: string,
+  ): Promise<Array<{ name: string; description?: string; argumentHint?: string }>> {
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "claude") return [];
+    try {
+      const res = (await live.proc.conn.request("commands/list")) as {
+        commands?: Array<{ name?: string; description?: string; argumentHint?: string }>;
+      } | null;
+      return (res?.commands ?? [])
+        .filter((c): c is { name: string; description?: string; argumentHint?: string } =>
+          typeof c?.name === "string" && c.name.trim().length > 0,
+        );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Execute a native runtime RPC slash command on a live managed thread
+   * (e.g. Codex `thread/compact/start` for `/compact`, `review/start` for `/review`).
+   * Returns `handled: false` when the command should instead be sent as a normal turn prompt.
+   */
+  async executeNativeSlashCommand(
+    threadId: string,
+    rawCommand: string,
+    rawArgs = "",
+  ): Promise<{ handled: boolean; mode: "native_rpc" | "prompt"; message?: string }> {
+    const command = rawCommand.replace(/^\/+/, "").trim().toLowerCase();
+    const args = rawArgs.trim();
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex") {
+      return { handled: false, mode: "prompt" };
+    }
+
+    if (command === "compact") {
+      await live.proc.conn.request("thread/compact/start", {
+        threadId: live.providerThreadId,
+      });
+      const ev = appendThreadEvent(this.db, {
+        threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: { phase: "compact", text: "已触发 Codex 原生上下文压缩 (/compact)" },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: threadId,
+        payload: { event: ev },
+      });
+      return {
+        handled: true,
+        mode: "native_rpc",
+        message: "已触发 Codex 原生上下文压缩 (/compact)",
+      };
+    }
+
+    if (command === "review") {
+      await live.proc.conn.request("review/start", {
+        threadId: live.providerThreadId,
+        ...(args ? { instructions: args } : {}),
+      });
+      const ev = appendThreadEvent(this.db, {
+        threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: {
+          phase: "review",
+          text: args ? `已触发 Codex 原生 Review: ${args}` : "已触发 Codex 原生 Review (/review)",
+        },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: threadId,
+        payload: { event: ev },
+      });
+      return {
+        handled: true,
+        mode: "native_rpc",
+        message: "已触发 Codex 原生 Review (/review)",
+      };
+    }
+
+    return { handled: false, mode: "prompt" };
+  }
+
   async resolveApproval(
     threadId: string,
     approvalId: number,

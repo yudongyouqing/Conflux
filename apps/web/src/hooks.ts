@@ -230,6 +230,15 @@ export function useSkillsInventory(enabled = true) {
   });
 }
 
+export function useThreadCommands(threadId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["thread-commands", threadId],
+    queryFn: () => api.getThreadCommands(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {

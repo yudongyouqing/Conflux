@@ -38,7 +38,13 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useTakeoverSettings, useThreadDetail, useThreadEvents, useThreadTranscript } from "../hooks";
+import {
+  useTakeoverSettings,
+  useThreadCommands,
+  useThreadDetail,
+  useThreadEvents,
+  useThreadTranscript,
+} from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { MarkdownText } from "./MarkdownText";
 import { RuntimeGlyph } from "./brand-icons";
@@ -935,6 +941,7 @@ export function AgentWorkbench({
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
   const takeoverSettings = useTakeoverSettings();
+  const commandsQuery = useThreadCommands(threadId, !hidden);
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -945,6 +952,10 @@ export function AgentWorkbench({
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atMatches, setAtMatches] = useState<ProjectFileMatch[]>([]);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+
+  // / slash command & skills autocomplete (two-step Enter: first inserts, second executes)
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
   // Fork & Handoff modal state
   const [forkRuntime, setForkRuntime] = useState<RuntimeId>("claude");
@@ -972,6 +983,7 @@ export function AgentWorkbench({
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
+  const modelSelectRef = useRef<HTMLSelectElement>(null);
 
   const thread = detailQuery.data?.thread;
   const runs = detailQuery.data?.runs ?? [];
@@ -1125,14 +1137,51 @@ export function AgentWorkbench({
     void qc.invalidateQueries({ queryKey: ["thread-git-diff", threadId] });
   };
 
+  const slashMatches = useMemo(() => {
+    if (slashQuery === null) return [];
+    const list = commandsQuery.data?.commands ?? [];
+    const needle = slashQuery.trim().toLowerCase();
+    if (!needle) return list;
+    const rank = (cmd: (typeof list)[number]) => {
+      const name = cmd.name.toLowerCase();
+      if (name === needle) return 0;
+      if (name.startsWith(needle)) return 1;
+      if (name.includes(needle)) return 2;
+      if (cmd.description.toLowerCase().includes(needle)) return 3;
+      return 99;
+    };
+    return list
+      .map((cmd) => ({ cmd, score: rank(cmd) }))
+      .filter((entry) => entry.score < 99)
+      .sort((a, b) => a.score - b.score)
+      .map((entry) => entry.cmd);
+  }, [commandsQuery.data?.commands, slashQuery]);
+
   const handlePromptChange = (val: string) => {
     setPrompt(val);
+    const slashMatch = /^\/([^\s]*)$/.exec(val);
+    if (slashMatch) {
+      setSlashQuery(slashMatch[1]);
+      setSlashActiveIdx(0);
+      setAtQuery(null);
+      return;
+    }
+    setSlashQuery(null);
     const match = /(?:^|\s)@([^\s@]*)$/.exec(val);
     if (match) {
       setAtQuery(match[1]);
     } else {
       setAtQuery(null);
     }
+  };
+
+  const insertSlashCommand = (cmdName: string) => {
+    // First Enter/Tab/click strictly inserts `/cmd ` and closes the popover;
+    // pressing Enter a second time executes to prevent accidental misfires.
+    setPrompt(`/${cmdName} `);
+    setSlashQuery(null);
+    setSlashActiveIdx(0);
+    textareaRef.current?.focus();
   };
 
   const insertAtFile = (filePath: string) => {
@@ -1148,6 +1197,58 @@ export function AgentWorkbench({
     setSending(true);
     setActionError(null);
     try {
+      const slashExec = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+      if (slashExec) {
+        const cmdName = slashExec[1].toLowerCase();
+        const cmdArgs = (slashExec[2] ?? "").trim();
+        if (cmdName === "export") {
+          setPrompt("");
+          setSlashQuery(null);
+          await handleExportMarkdown();
+          return;
+        }
+        if (cmdName === "fork") {
+          setPrompt("");
+          setSlashQuery(null);
+          onSetForkModalOpen(true);
+          return;
+        }
+        if (cmdName === "model") {
+          setPrompt("");
+          setSlashQuery(null);
+          if (cmdArgs) {
+            await handleModelSwitch(cmdArgs);
+          } else {
+            modelSelectRef.current?.focus();
+            setActionNotice("请在左下角选择模型，或输入 /model <模型名>");
+          }
+          return;
+        }
+        if (cmdName === "clear") {
+          setPrompt("");
+          setSlashQuery(null);
+          setActionNotice("已清空当前输入；如需全新上下文请点击左侧「+ 新建」");
+          return;
+        }
+        if (
+          thread?.kind === "managed" &&
+          thread.runtime === "codex" &&
+          (cmdName === "compact" || cmdName === "review")
+        ) {
+          const execRes = await api.executeThreadCommand(threadId, {
+            command: cmdName,
+            args: cmdArgs,
+          });
+          if (execRes.handled) {
+            setPrompt("");
+            setSlashQuery(null);
+            setActionNotice(execRes.message ?? `已执行 /${cmdName}`);
+            invalidateThread();
+            return;
+          }
+        }
+      }
+
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
           // Locally discovered sessions are driven through the takeover path
@@ -1650,6 +1751,54 @@ export function AgentWorkbench({
       {/* Conductor Bottom Composer */}
       <div className="shrink-0 border-t border-line bg-surface px-5 py-3.5 lg:px-8">
         <div className="mx-auto max-w-[840px]">
+          {slashQuery !== null && slashMatches.length > 0 && (
+            <div
+              data-testid="slash-command-popover"
+              className="mb-1.5 max-h-56 overflow-y-auto rounded-lg border border-line-strong bg-surface p-1 shadow-raised"
+            >
+              {slashMatches.map((cmd, idx) => (
+                <button
+                  key={`${cmd.source}-${cmd.name}`}
+                  type="button"
+                  data-testid={`slash-cmd-option-${cmd.name}`}
+                  onClick={() => insertSlashCommand(cmd.name)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    idx === slashActiveIdx
+                      ? "bg-tile-active text-ink"
+                      : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <span className="font-semibold text-ink">/{cmd.name}</span>
+                      {cmd.argument_hint && (
+                        <span className="text-2xs text-ink-faint">{cmd.argument_hint}</span>
+                      )}
+                    </div>
+                    <div className="truncate text-2xs text-ink-faint">{cmd.description}</div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      cmd.source === "host"
+                        ? "bg-accent-soft text-accent"
+                        : cmd.source === "skill"
+                          ? "bg-info-soft text-info"
+                          : "bg-elev text-ink-muted"
+                    }`}
+                  >
+                    {cmd.source === "host"
+                      ? "Conflux"
+                      : cmd.source === "skill"
+                        ? cmd.scope === "project"
+                          ? "项目 Skill"
+                          : "Skill"
+                        : "原生"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
           {atQuery !== null && atMatches.length > 0 && (
             <div
               data-testid="at-file-popover"
@@ -1683,6 +1832,28 @@ export function AgentWorkbench({
               disabled={sessionLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onKeyDown={(e) => {
+                if (slashQuery !== null && slashMatches.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashActiveIdx((i) => (i + 1) % slashMatches.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashActiveIdx((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    const picked = slashMatches[Math.min(slashActiveIdx, slashMatches.length - 1)];
+                    if (picked) insertSlashCommand(picked.name);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    setSlashQuery(null);
+                    return;
+                  }
+                }
                 if (atQuery !== null && atMatches.length > 0) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
@@ -1729,6 +1900,7 @@ export function AgentWorkbench({
                   <label className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ink-muted hover:bg-tile-hover transition-colors">
                     <Cpu className="h-3 w-3 shrink-0 opacity-70" />
                     <select
+                      ref={modelSelectRef}
                       data-testid="workbench-model-select"
                       aria-label="切换同系模型"
                       value={thread.model ?? ""}
