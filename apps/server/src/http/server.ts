@@ -40,6 +40,7 @@ import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
 import { pruneStaleEmptyExternalShells } from "../core/threads/store.js";
 import { registerFederationRoutes } from "./routes/federation.js";
+import { registerSkillRoutes } from "./routes/skills.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -67,6 +68,8 @@ export interface HttpServerOptions {
     useTailscaleDetector?: boolean;
     fetchImpl?: typeof fetch;
   };
+  /** Override user home directory for local skill discovery/management (used by tests). */
+  skillsHomeDir?: string;
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
@@ -216,6 +219,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // The owning manager is passed explicitly: the module-global manager slot
   // cannot disambiguate two servers living in one process (tests, tooling).
   registerFederationRoutes(app, ctx, { threadManager });
+  registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
 
   try {
     await app.listen({ host, port });
