@@ -1208,6 +1208,7 @@ export function AgentWorkbench({
   };
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
+  const initialScrollDoneRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const modelSelectRef = useRef<HTMLSelectElement>(null);
@@ -1239,18 +1240,25 @@ export function AgentWorkbench({
   }, [checkpoints]);
 
   // Switching threads must not inherit the previous thread's filter or
-  // scroll-follow decision.
+  // scroll-follow decision; jump straight to the latest message on first load.
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
+    initialScrollDoneRef.current = false;
   }, [threadId]);
 
-  // Follow the stream only while the reader is at the bottom; scrolling up
-  // pauses auto-follow so history stays readable, with a jump-back affordance.
+  // Follow the stream only while the reader is at the bottom; jump instantly on
+  // first content paint so threads open at the newest message, then smooth-scroll
+  // on subsequent live deltas.
   useEffect(() => {
     if (!autoScroll) return;
-    scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
+    const hasContent =
+      timeline.length > 0 || pendingApprovals.length > 0 || transcriptItems.length > 0;
+    if (!hasContent) return;
+    const behavior: ScrollBehavior = initialScrollDoneRef.current ? "smooth" : "auto";
+    initialScrollDoneRef.current = true;
+    scrollEndRef.current?.scrollIntoView({ behavior, block: "end" });
+  }, [threadId, timeline.length, pendingApprovals.length, transcriptItems.length, autoScroll]);
 
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [exportingMd, setExportingMd] = useState(false);
@@ -1262,6 +1270,7 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
+    setAutoScroll(false);
     setLoadingOlder(true);
     try {
       const older = await api.getThreadTranscriptBefore(threadId, before, 200);
