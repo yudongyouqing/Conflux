@@ -3,7 +3,7 @@ import type { AgentThread, ArchivedSessionSummary, Message, Project, RuntimeId }
 import { Archive, ChevronDown, Download, Lock, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
-import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./brand-icons";
+import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -813,7 +813,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <span className="truncate">{dirLabel}</span>
                         <span>·</span>
                         <span className="shrink-0">
-                          {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
+                          {runtimeBaseLabel(thread.runtime)}
                         </span>
                         {variantTag && (
                           <span
@@ -1072,7 +1072,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
                                 <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
                                   <span className="shrink-0">
-                                    {runtimeDisplayLabel(thread.runtime, thread.source_variant)}
+                                    {runtimeBaseLabel(thread.runtime)}
                                   </span>
                                   {(() => {
                                     const tag = sourceVariantTag(thread.source_variant);

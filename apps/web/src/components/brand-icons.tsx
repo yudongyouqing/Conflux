@@ -64,6 +64,14 @@ export function RuntimeGlyph({ runtime, size = 14, className }: { runtime: strin
   return <AcpIcon size={size} className={className} />;
 }
 
+export function runtimeBaseLabel(runtime: string): string {
+  if (runtime === "claude") return "Claude Code";
+  if (runtime === "codex") return "Codex";
+  if (runtime === "antigravity") return "AGY";
+  if (runtime === "acp") return "ACP";
+  return runtime;
+}
+
 export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | null): string {
   if (runtime === "claude") {
     if (sourceVariant === "claude-app") return "Claude App";

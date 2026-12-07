@@ -35,6 +35,7 @@ interface CachedPresenceFile {
 interface SummaryMeta {
   cwd: string | null;
   title: string | null;
+  isSubagent: boolean;
 }
 
 interface CachedSummaryDb {
@@ -218,6 +219,66 @@ function titleFromRecords(records: Record<string, unknown>[]): string | null {
 }
 
 /**
+ * Read Antigravity subagent conversation IDs from `<root>/conversation_summaries.db`
+ * (read-only). Tolerates older/minimal schemas lacking hierarchy columns or tables.
+ */
+export function readAgySubagentIds(root: string): Set<string> {
+  const ids = new Set<string>();
+  const dbPath = join(root, "conversation_summaries.db");
+  if (!existsSync(dbPath)) return ids;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 50 });
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const hasParentCol = cols.has("parent_conversation_id");
+    const hasDepthCol = cols.has("nesting_depth");
+    const hasAgentNameCol = cols.has("agent_name");
+    if (hasParentCol || hasDepthCol || hasAgentNameCol) {
+      const predicates: string[] = [];
+      if (hasParentCol) predicates.push(`TRIM(COALESCE(parent_conversation_id, '')) != ''`);
+      if (hasDepthCol) predicates.push(`COALESCE(nesting_depth, 0) > 0`);
+      if (hasAgentNameCol) predicates.push(`TRIM(COALESCE(agent_name, '')) != ''`);
+      const rows = db
+        .prepare(`SELECT conversation_id FROM conversation_summaries WHERE ${predicates.join(" OR ")}`)
+        .all() as Array<{ conversation_id?: unknown }>;
+      for (const row of rows) {
+        if (typeof row.conversation_id === "string" && row.conversation_id) {
+          ids.add(row.conversation_id);
+        }
+      }
+    }
+    const hasParentsTable = Boolean(
+      db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`)
+        .get(),
+    );
+    if (hasParentsTable) {
+      const parentRows = db
+        .prepare(`SELECT conversation_id FROM conversation_parents`)
+        .all() as Array<{ conversation_id?: unknown }>;
+      for (const row of parentRows) {
+        if (typeof row.conversation_id === "string" && row.conversation_id) {
+          ids.add(row.conversation_id);
+        }
+      }
+    }
+  } catch {
+    // Ignore locked/missing/incompatible DBs
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+  return ids;
+}
+
+/**
  * Antigravity stores conversations under a root with two variants:
  * `~/.gemini/antigravity-cli` (CLI) and `~/.gemini/antigravity` (IDE).
  * Presence locks under `presence/<conversation-id>.lock` mark live sessions;
@@ -280,13 +341,50 @@ export function createAgyScanner(
     let db: Database.Database | null = null;
     try {
       db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 50 });
+      const cols = new Set(
+        (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        ),
+      );
+      const hasParentCol = cols.has("parent_conversation_id");
+      const hasDepthCol = cols.has("nesting_depth");
+      const hasAgentNameCol = cols.has("agent_name");
+      const selectCols = [
+        "conversation_id",
+        "title",
+        "workspace_uris",
+        ...(hasParentCol ? ["parent_conversation_id"] : []),
+        ...(hasDepthCol ? ["nesting_depth"] : []),
+        ...(hasAgentNameCol ? ["agent_name"] : []),
+      ];
       const rows = db
-        .prepare(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+        .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
         .all() as Array<{
         conversation_id: string;
         title?: string | null;
         workspace_uris?: string | null;
+        parent_conversation_id?: string | null;
+        nesting_depth?: number | null;
+        agent_name?: string | null;
       }>;
+
+      const childIds = new Set<string>();
+      const hasParentsTable = Boolean(
+        db
+          .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`)
+          .get(),
+      );
+      if (hasParentsTable) {
+        const parentRows = db
+          .prepare(`SELECT conversation_id FROM conversation_parents`)
+          .all() as Array<{ conversation_id?: unknown }>;
+        for (const r of parentRows) {
+          if (typeof r.conversation_id === "string" && r.conversation_id) {
+            childIds.add(r.conversation_id);
+          }
+        }
+      }
+
       for (const row of rows) {
         if (typeof row.conversation_id !== "string" || !row.conversation_id) continue;
         const cwd = parseAgyWorkspaceUris(row.workspace_uris);
@@ -294,7 +392,17 @@ export function createAgyScanner(
           typeof row.title === "string" && row.title.trim()
             ? row.title.trim().replace(/\s+/g, " ").slice(0, 80)
             : null;
-        byId.set(row.conversation_id, { cwd, title });
+        const isSubagent =
+          (typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim().length > 0) ||
+          Number(row.nesting_depth ?? 0) > 0 ||
+          (typeof row.agent_name === "string" && row.agent_name.trim().length > 0) ||
+          childIds.has(row.conversation_id);
+        byId.set(row.conversation_id, { cwd, title, isSubagent });
+      }
+      for (const childId of childIds) {
+        if (!byId.has(childId)) {
+          byId.set(childId, { cwd: null, title: null, isSubagent: true });
+        }
       }
       summaryDbCache.set(root, {
         dbMtimeMs: dbSt.mtimeMs,
@@ -458,10 +566,12 @@ export function createAgyScanner(
     const files = useHotOnly ? statHotTranscripts(root, presence) : listAllTranscripts(root);
 
     const windowMs = scanOpts?.windowMs;
-    const candidates =
-      windowMs !== undefined
-        ? files.filter((f) => now - f.mtimeMs < windowMs || presence.has(f.conversationId))
-        : files;
+    // Exclude spawned Antigravity subagent conversations before capping so
+    // background helper agents never clutter the sidebar or evict user sessions.
+    const candidates = files.filter((f) => {
+      if (summaries.get(f.conversationId)?.isSubagent) return false;
+      return windowMs === undefined || now - f.mtimeMs < windowMs || presence.has(f.conversationId);
+    });
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const selected = candidates.slice(0, MAX_TRACKED_CONVERSATIONS);

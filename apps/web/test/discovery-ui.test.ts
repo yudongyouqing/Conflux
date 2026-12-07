@@ -1122,6 +1122,11 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.equal(sidebarView.getByTestId("source-variant-badge-obs-codex-choice").textContent, "App");
     assert.equal(sidebarView.getByTestId("sidebar-source-variant-obs-claude-cli").textContent, "CLI");
     assert.ok(sidebarView.getByTestId("inbox-lock-badge-obs-codex-choice").textContent?.includes("等待选择"));
+    // Guard against duplicated labels like "Codex App App" or "Claude CLI CLI"
+    const inboxRowText = sidebarView.getByTestId("inbox-thread-obs-codex-choice").textContent ?? "";
+    assert.equal(inboxRowText.includes("AppApp") || inboxRowText.includes("App App"), false);
+    const cliRowText = sidebarView.getByTestId("sidebar-thread-obs-claude-cli").textContent ?? "";
+    assert.equal(cliRowText.includes("CLICLI") || cliRowText.includes("CLI CLI"), false);
 
     cleanup();
 

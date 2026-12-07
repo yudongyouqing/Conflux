@@ -23,6 +23,7 @@ interface CodexSessionMeta {
   cwd: string;
   sessionId: string;
   sourceVariant: string | null;
+  isSubagent: boolean;
 }
 
 interface FileProbeFacts {
@@ -114,6 +115,19 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   return out;
 }
 
+export function isCodexSubagentSource(source: unknown): boolean {
+  if (typeof source === "string") {
+    return source.trim().toLowerCase().includes("subagent");
+  }
+  if (isRecord(source)) {
+    if ("subagent" in source) return true;
+    for (const key of Object.keys(source)) {
+      if (key.toLowerCase().includes("subagent")) return true;
+    }
+  }
+  return false;
+}
+
 function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
   const orig = typeof originator === "string" ? originator.trim().toLowerCase() : "";
   const src = typeof source === "string" ? source.trim().toLowerCase() : "";
@@ -141,6 +155,7 @@ function parseSessionMetaFromLines(lines: string[]): CodexSessionMeta | null {
           cwd,
           sessionId: id,
           sourceVariant: normalizeCodexVariant(payload.originator, payload.source),
+          isSubagent: isCodexSubagentSource(payload.source),
         };
       }
       return null;
@@ -340,6 +355,11 @@ export function createCodexScanner(
     now: number,
   ): { session: DiscoveredSession; facts: FileProbeFacts } | null {
     const facts = probeFacts(file);
+    if (facts.meta?.isSubagent) {
+      // Spawned Codex subagent rollouts belong to their parent conversation,
+      // not as top-level workspace threads.
+      return null;
+    }
     const sessionId = facts.meta?.sessionId ?? sessionIdFromFilename(file.path);
     const cwd = facts.meta?.cwd;
     if (!cwd) {
