@@ -1,8 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveGitBinary } from "../core/git-worktree.js";
 import { createProject, discoverProjectCandidates, isNoiseProjectDir } from "../core/projects.js";
 import { startHttpServer } from "../http/server.js";
 import { makeDb } from "./helpers.js";
@@ -11,14 +13,24 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+function initGitDir(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  execFileSync(resolveGitBinary(), ["init", "-b", "main"], {
+    cwd: dir,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
 describe("Project directory discovery & enhanced session archive import", () => {
   it("discoverProjectCandidates aggregates sessions, strips worktrees, filters noise, and counts recent 7d", () => {
     const root = makeTempDir("cfx-proj-disc-");
     const repoA = join(root, "repo-alpha");
     const repoB = join(root, "repo-beta");
     const noiseDot = join(root, ".codex");
-    mkdirSync(repoA, { recursive: true });
-    mkdirSync(repoB, { recursive: true });
+    initGitDir(repoA);
+    initGitDir(repoB);
     mkdirSync(noiseDot, { recursive: true });
 
     const { db, cleanup } = makeDb();
@@ -50,7 +62,7 @@ describe("Project directory discovery & enhanced session archive import", () => 
       assert.equal(isNoiseProjectDir("/tmp", false), true);
     } finally {
       cleanup();
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -61,8 +73,8 @@ describe("Project directory discovery & enhanced session archive import", () => 
     const repoA = join(root, "alpha-repo");
     const repoB = join(root, "beta-repo");
     mkdirSync(dbDir, { recursive: true });
-    mkdirSync(repoA, { recursive: true });
-    mkdirSync(repoB, { recursive: true });
+    initGitDir(repoA);
+    initGitDir(repoB);
 
     // Seed two Claude JSONL transcripts: one recent (1h ago) in repoA, one old (5d ago) in repoB
     const claudeProjDir = join(claudeHome, "projects", "fixture-proj");
@@ -127,7 +139,7 @@ describe("Project directory discovery & enhanced session archive import", () => 
       assert.ok(projBody.projects.some((p) => p.name === "beta-repo"));
     } finally {
       await server.close();
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });
