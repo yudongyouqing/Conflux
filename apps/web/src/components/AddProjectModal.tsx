@@ -117,21 +117,27 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[82vh] w-full max-w-[580px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
-        <div className="flex items-center justify-between border-b border-line bg-paper px-4 py-3">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="添加项目目录"
+        className="cfx-glass-overlay flex max-h-[82vh] w-full max-w-[580px] flex-col overflow-hidden rounded-xl"
+      >
+        <div className="flex items-center justify-between border-b border-line bg-paper/70 px-4 py-3">
           <h2 className="text-sm font-semibold text-ink">添加项目目录</h2>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
           <div className="flex items-center gap-2">
             <input
               type="text"
@@ -145,7 +151,7 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
                 }
               }}
               placeholder="输入目录路径，如 ~/code/my-app"
-              className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink focus:outline-none"
+              className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink"
             />
             {hasNativePicker && (
               <button
@@ -225,7 +231,7 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
           </div>
         </div>
 
-        <div className="flex justify-end border-t border-line bg-paper px-4 py-2.5">
+        <div className="flex justify-end border-t border-line bg-paper/70 px-4 py-2.5">
           <button
             type="button"
             onClick={onClose}

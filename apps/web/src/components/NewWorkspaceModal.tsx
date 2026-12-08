@@ -146,21 +146,27 @@ export function NewWorkspaceModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建工作区"
+        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
+      >
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <h2 className="text-sm font-semibold text-ink">新建工作区</h2>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto p-4">
+        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain p-4">
           {/* Engine Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">引擎</label>
@@ -207,7 +213,7 @@ export function NewWorkspaceModal({
                 value={workdir}
                 onChange={(e) => setWorkdir(e.target.value)}
                 placeholder="例如 C:\Projects\my-app 或 /Users/you/dev/repo"
-                className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
               />
               {hasNativePicker && (
                 <button
@@ -281,7 +287,7 @@ export function NewWorkspaceModal({
                 value={branchName}
                 onChange={(e) => setBranchName(e.target.value)}
                 placeholder="新分支名（留空自动生成，如 feat/login）"
-                className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
               />
             )}
 
@@ -292,7 +298,7 @@ export function NewWorkspaceModal({
                 value={prNumber}
                 onChange={(e) => setPrNumber(e.target.value)}
                 placeholder="输入已有 PR 编号（如 42），通过 gh 检出到独立 Worktree"
-                className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
               />
             )}
           </div>
@@ -340,7 +346,7 @@ export function NewWorkspaceModal({
                         value={name}
                         onChange={(e) => setName(e.target.value)}
                         placeholder="留空按引擎与目录命名"
-                        className="h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 text-xs text-ink focus:border-ink focus:outline-none"
+                        className="h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 text-xs text-ink focus:border-ink"
                       />
                     </div>
                     <div>
@@ -351,7 +357,7 @@ export function NewWorkspaceModal({
                         <select
                           value={model}
                           onChange={(e) => setModel(e.target.value)}
-                          className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:outline-none"
+                          className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
                         >
                           <option value="">默认模型</option>
                           {(activeProbe?.models ?? []).map((m) => (
@@ -382,7 +388,7 @@ export function NewWorkspaceModal({
                       value={initialPrompt}
                       onChange={(e) => setInitialPrompt(e.target.value)}
                       placeholder="创建后立即发送给该 Agent 的任务…"
-                      className="w-full resize-none rounded-md border border-line-strong bg-elev px-2.5 py-1.5 text-xs text-ink focus:border-ink focus:outline-none"
+                      className="w-full resize-none rounded-md border border-line-strong bg-elev px-2.5 py-1.5 text-xs text-ink focus:border-ink"
                     />
                   </div>
                 </div>

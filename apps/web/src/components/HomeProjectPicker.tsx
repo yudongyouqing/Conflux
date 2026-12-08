@@ -278,7 +278,7 @@ export function HomeProjectPicker({
                 </span>
               </div>
               <div className="flex items-center gap-2">
-                <div className="flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-surface px-2">
+                <div className="flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-surface px-2 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
                   <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                   <input
                     type="text"
@@ -316,7 +316,7 @@ export function HomeProjectPicker({
                   }
                 }}
                 placeholder="输入目录路径，如 ~/code/my-app"
-                className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink focus:outline-none"
+                className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink"
               />
               {hasNativePicker && (
                 <button
@@ -511,7 +511,7 @@ export function HomeProjectPicker({
               data-testid="home-confirm-btn"
               disabled={submitting}
               onClick={() => void handleConfirm()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+              className="cfx-tactile-primary inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
               <span>{submitting ? "保存中..." : "进入工作区"}</span>
               <ArrowRight className="h-3.5 w-3.5" />

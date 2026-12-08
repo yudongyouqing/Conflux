@@ -369,11 +369,16 @@ export function CommandPalette({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/40 px-4 pt-[12vh] backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
     >
-      <div className="flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        className="cfx-glass-overlay flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
+      >
         {/* Search Input */}
-        <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+        <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
           <Search className="h-4 w-4 shrink-0 text-ink-faint" />
           <input
             ref={inputRef}
@@ -390,7 +395,7 @@ export function CommandPalette({
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto py-1.5">
+        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5">
           {groups.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-ink-faint">
               没有匹配「{query}」的工作区或命令
@@ -458,7 +463,7 @@ export function CommandPalette({
         </div>
 
         {/* Footer Hints */}
-        <div className="flex items-center justify-between border-t border-line bg-paper px-3.5 py-1.5 text-2xs text-ink-faint">
+        <div className="flex items-center justify-between border-t border-line bg-paper/70 px-3.5 py-1.5 text-2xs text-ink-faint">
           <div className="flex items-center gap-3">
             <span>↑↓ 选择</span>
             <span>↵ 执行</span>
