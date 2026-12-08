@@ -90,6 +90,7 @@ export type LiveEventType =
   | "context.updated"
   | "git.dirty"
   | "mica.updated"
+  | "mica.screen_frame"
   | "session.lock_changed"
   | "transcript.delta"
   | "federation.updated";
@@ -772,17 +773,90 @@ export interface WorkspaceTreeResponse {
   cli_probes: CliProbeEntry[];
 }
 
-// ---- Mica external terminal bridge (L1 control-plane) ----
+// ---- Mica external terminal bridge (L1 CLI + v2 mica-mux control-plane) ----
 
 export type MicaBadgeState = "none" | "idle" | "running" | "attention";
 
 /** How `POST /threads/:id/mica/open` materializes the terminal surface. */
-export type MicaOpenMode = "tab" | "window" | "split";
+export type MicaOpenMode = "tab" | "window" | "split" | "headless";
 
 /** Split anchor direction; Mica also accepts vertical/horizontal aliases. */
 export type MicaSplitDirection = "right" | "down";
 
 export type MicaPromptState = "unknown" | "idle" | "running";
+
+export type MicaDomainKind = "local" | "wsl" | "ssh_mux" | "ssh_raw";
+
+export type MicaDomainState = "connected" | "reconnecting" | "disconnected";
+
+export type MicaPathStyle = "windows" | "posix";
+
+export type MicaPaneOwner = "user" | "conflux";
+
+export type MicaProgressKind = "none" | "normal" | "error" | "indeterminate" | "paused";
+
+export type MicaPaneSignal = "SIGINT" | "SIGTERM" | "EOF";
+
+export type MicaPaneCloseReason =
+  | "user_closed"
+  | "process_exit"
+  | "server_shutdown"
+  | "domain_lost";
+
+export type MicaScreenFrameMode = "full" | "append";
+
+export interface MicaDomainCapabilities {
+  env_injection: boolean;
+  lossless_reconnect: boolean;
+  kitty_graphics: boolean;
+  process_inspect: boolean;
+}
+
+export interface MicaDomainInfo {
+  domain_id: string;
+  kind: MicaDomainKind;
+  state: MicaDomainState;
+  os: string;
+  path_style: MicaPathStyle;
+  hostname: string | null;
+  rtt_ms: number | null;
+  capabilities: MicaDomainCapabilities;
+}
+
+export interface MicaProgressState {
+  state: MicaProgressKind;
+  value: number | null;
+}
+
+export interface MicaForegroundProcess {
+  pid: number | null;
+  name: string | null;
+}
+
+export interface MicaEndpointInfo {
+  ctl_endpoint: string;
+  running: boolean;
+  protocol_version: number;
+}
+
+export interface MicaScreenCursor {
+  row: number;
+  col: number;
+  visible: boolean;
+}
+
+export interface MicaScreenFrame {
+  pane_id: number;
+  seq: number;
+  screen_rev: number;
+  mode: MicaScreenFrameMode;
+  cols: number;
+  rows: number;
+  cursor: MicaScreenCursor;
+  text: string;
+  total_lines: number;
+  truncated: boolean;
+}
 
 export interface MicaPaneBadge {
   state: MicaBadgeState;
@@ -791,8 +865,8 @@ export interface MicaPaneBadge {
 }
 
 export interface MicaPaneInfo {
-  window_id: number;
-  tab_index: number;
+  window_id: number | null;
+  tab_index: number | null;
   pane_id: number;
   pid: number | null;
   cwd: string | null;
@@ -803,6 +877,18 @@ export interface MicaPaneInfo {
   prompt_state: MicaPromptState;
   last_exit_code: number | null;
   badge: MicaPaneBadge | null;
+  /** v2 mux fields (omitted when connected via legacy v1 CLI). */
+  domain_id?: string;
+  domain_kind?: MicaDomainKind;
+  domain_state?: MicaDomainState;
+  path_style?: MicaPathStyle;
+  gui_attached?: boolean;
+  workspace_group?: string | null;
+  owner?: MicaPaneOwner;
+  metadata?: Record<string, string>;
+  foreground_process?: MicaForegroundProcess | null;
+  host_mapped_cwd?: string | null;
+  progress?: MicaProgressState | null;
 }
 
 export interface MicaReadResult {
@@ -818,6 +904,10 @@ export interface MicaStatusResponse {
   running: boolean;
   executable: string;
   panes: MicaPaneInfo[];
+  protocol_version?: number;
+  transport?: "mux_v2" | "cli_v1";
+  gui_attached?: boolean;
+  domains?: MicaDomainInfo[];
 }
 
 export type MicaWatchEventType =
@@ -827,19 +917,38 @@ export type MicaWatchEventType =
   | "cwd_changed"
   | "title_changed"
   | "prompt_state_changed"
-  | "badge_changed";
+  | "badge_changed"
+  | "progress_changed"
+  | "osc_notification"
+  | "domain_state_changed"
+  | "gui_attach_changed"
+  | "resync_required";
 
 export interface MicaWatchEvent {
   type: MicaWatchEventType;
-  window_id?: number;
-  tab_index?: number;
+  seq?: number;
+  window_id?: number | null;
+  tab_index?: number | null;
   pane_id?: number;
   pid?: number | null;
   cwd?: string | null;
+  path_style?: MicaPathStyle;
+  host_mapped_cwd?: string | null;
   exit_code?: number | null;
+  reason?: MicaPaneCloseReason;
   title?: string;
+  body?: string;
+  source?: "osc9" | "osc777" | string;
   prompt_state?: MicaPromptState;
   badge?: MicaPaneBadge | null;
+  progress?: MicaProgressState | null;
+  domain_id?: string;
+  state?: MicaDomainState;
+  affected_pane_ids?: number[];
+  gui_attached?: boolean;
+  window_count?: number;
+  current_seq?: number;
+  pane?: MicaPaneInfo;
 }
 
 // ---- Local Skill Manager (Agent x Global/Project taxonomy) ----

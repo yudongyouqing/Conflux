@@ -33,6 +33,9 @@ export interface PaneCandidate {
   pane_id: number;
   pid: number | null;
   cwd: string | null;
+  domain_id?: string;
+  path_style?: "windows" | "posix";
+  metadata?: Record<string, string>;
 }
 
 export interface PaneMatcherDeps {
@@ -90,7 +93,16 @@ export async function matchPaneForObservedThread(
   const panes = await deps.listPanes();
   if (panes.length === 0) return null;
 
-  // 1. PID ancestry: the session process descends from a pane's shell.
+  // 0. Exact mux metadata binding: zero guesswork, skips OS process table queries.
+  const byMeta = panes.filter((p) => p.metadata?.["conflux.thread_id"] === thread.id);
+  if (byMeta.length === 1) return bindPane(db, thread, byMeta[0].pane_id, "metadata");
+  if (byMeta.length > 1) return null;
+
+  const localPathStyle: "windows" | "posix" = process.platform === "win32" ? "windows" : "posix";
+  const localPanes = panes.filter((p) => !p.domain_id || p.domain_id === "local");
+  if (localPanes.length === 0) return null;
+
+  // 1. PID ancestry (strictly local PID namespace): the session process descends from a pane's shell.
   if (typeof observed.pid === "number" && Number.isSafeInteger(observed.pid) && observed.pid > 0) {
     let ancestors: number[];
     try {
@@ -99,14 +111,14 @@ export async function matchPaneForObservedThread(
       ancestors = [];
     }
     const family = new Set<number>([observed.pid, ...ancestors]);
-    const byPid = panes.filter((p) => p.pid != null && family.has(p.pid));
+    const byPid = localPanes.filter((p) => p.pid != null && family.has(p.pid));
     // One process has exactly one ancestry; more than one hit means the pane
     // list is lying, which is a "do not guess" situation.
     if (byPid.length === 1) return bindPane(db, thread, byPid[0].pane_id, "pid_ancestry");
     if (byPid.length > 1) return null;
   }
 
-  // 2. Unique unclaimed cwd: multiple same-directory panes stay unbound.
+  // 2. Unique unclaimed cwd (same path style only): multiple same-directory panes stay unbound.
   const cwd = observed.cwd ?? thread.workdir;
   if (cwd) {
     const wanted = normalizeCwd(cwd);
@@ -115,8 +127,12 @@ export async function matchPaneForObservedThread(
         .filter((t) => t.id !== thread.id && t.mica_pane_id != null)
         .map((t) => t.mica_pane_id),
     );
-    const byCwd = panes.filter(
-      (p) => p.cwd != null && normalizeCwd(p.cwd) === wanted && !claimed.has(p.pane_id),
+    const byCwd = localPanes.filter(
+      (p) =>
+        (!p.path_style || p.path_style === localPathStyle) &&
+        p.cwd != null &&
+        normalizeCwd(p.cwd) === wanted &&
+        !claimed.has(p.pane_id),
     );
     if (byCwd.length === 1) return bindPane(db, thread, byCwd[0].pane_id, "unique_cwd");
   }
@@ -262,7 +278,14 @@ export function createDefaultPaneMatcherDeps(db: DB, runner?: MicaRunner): PaneM
           .list()
           .then(({ running, panes }) => {
             const mapped = running
-              ? panes.map((p: MicaPaneInfo) => ({ pane_id: p.pane_id, pid: p.pid, cwd: p.cwd }))
+              ? panes.map((p: MicaPaneInfo) => ({
+                  pane_id: p.pane_id,
+                  pid: p.pid,
+                  cwd: p.cwd,
+                  ...(p.domain_id !== undefined ? { domain_id: p.domain_id } : {}),
+                  ...(p.path_style !== undefined ? { path_style: p.path_style } : {}),
+                  ...(p.metadata !== undefined ? { metadata: p.metadata } : {}),
+                }))
               : [];
             cachedPanes = { at: Date.now(), panes: mapped };
             return mapped;

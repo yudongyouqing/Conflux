@@ -193,10 +193,15 @@ export function ImportSessionsModal({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[84vh] w-full max-w-[660px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
-        <div className="flex items-center justify-between border-b border-line bg-paper px-4 py-3">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="导入会话"
+        className="cfx-glass-overlay flex max-h-[84vh] w-full max-w-[660px] flex-col overflow-hidden rounded-xl"
+      >
+        <div className="flex items-center justify-between border-b border-line bg-paper/70 px-4 py-3">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-ink">导入会话</h2>
             <span className="rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-muted">
@@ -205,16 +210,17 @@ export function ImportSessionsModal({
           </div>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex h-8 min-w-[200px] flex-1 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5">
+            <div className="flex h-8 min-w-[200px] flex-1 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
               <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
               <input
                 type="text"
@@ -230,7 +236,7 @@ export function ImportSessionsModal({
               data-testid="import-sessions-dir-select"
               value={dirFilter}
               onChange={(e) => setDirFilter(e.target.value)}
-              className="h-8 w-44 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:outline-none"
+              className="h-8 w-44 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
             >
               <option value="all">全部目录</option>
               {dirOptions.map((d) => (
@@ -354,7 +360,7 @@ export function ImportSessionsModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-line bg-paper px-4 py-2.5">
+        <div className="flex items-center justify-end gap-2 border-t border-line bg-paper/70 px-4 py-2.5">
           <button
             type="button"
             onClick={onClose}

@@ -46,7 +46,12 @@ const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/r
 const { default: App } = await import("../src/App.tsx");
 const { HomeProjectPicker } = await import("../src/components/HomeProjectPicker.tsx");
 const { AddProjectModal } = await import("../src/components/AddProjectModal.tsx");
+const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
+const { CallHistoryModal, ConnectRemoteModal } = await import(
+  "../src/components/ConnectAndHistoryModals.tsx"
+);
 const { ImportSessionsModal } = await import("../src/components/ImportSessionsModal.tsx");
+const { NewWorkspaceModal } = await import("../src/components/NewWorkspaceModal.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
 
 const originalFetch = globalThis.fetch;
@@ -499,6 +504,160 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.ok(view.getByTestId("workspace-statusbar"));
     // No saved dock preference: single-pane (top) layout by default.
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), null);
+  });
+
+  it("all modal dialogs expose dialog semantics, accessible close labels, dark-safe scrims, glass overlays, and Escape dismissal", async () => {
+    globalThis.fetch = (async () => jsonRes({ projects: [], sessions: [] })) as typeof fetch;
+
+    const addView = render(
+      withQueryClient(
+        React.createElement(AddProjectModal, {
+          open: true,
+          projects: [],
+          onClose: () => {},
+          onChanged: () => {},
+        }),
+      ),
+    );
+    const addBackdrop = addView.getByTestId("add-project-modal");
+    assert.ok(addBackdrop.className.includes("cfx-scrim"));
+    assert.equal(addBackdrop.className.includes("bg-ink/40"), false);
+    const addDialog = addView.getByRole("dialog");
+    assert.equal(addDialog.getAttribute("aria-modal"), "true");
+    assert.ok(addDialog.className.includes("cfx-glass-overlay"));
+    assert.ok(addView.getByRole("button", { name: "关闭" }));
+    addView.unmount();
+
+    const paletteView = render(
+      React.createElement(CommandPalette, {
+        open: true,
+        threads: [],
+        activeThreadId: null,
+        theme: "dark",
+        sidebarCollapsed: false,
+        onClose: () => {},
+        onSelectThread: () => {},
+        onOpenNewWorkspace: () => {},
+        onOpenConnect: () => {},
+        onOpenGraph: () => {},
+        onOpenSkills: () => {},
+        onOpenSettings: () => {},
+        onToggleTheme: () => {},
+        onToggleSidebar: () => {},
+      }),
+    );
+    const paletteBackdrop = paletteView.getByTestId("command-palette");
+    assert.ok(paletteBackdrop.className.includes("cfx-scrim"));
+    assert.equal(paletteBackdrop.className.includes("bg-ink/40"), false);
+    const paletteDialog = paletteView.getByRole("dialog");
+    assert.equal(paletteDialog.getAttribute("aria-modal"), "true");
+    assert.ok(paletteDialog.className.includes("cfx-glass-overlay"));
+    paletteView.unmount();
+
+    let connectClosed = false;
+    const connectView = render(
+      React.createElement(ConnectRemoteModal, {
+        open: true,
+        onClose: () => {
+          connectClosed = true;
+        },
+        network: null,
+      }),
+    );
+    const connectBackdrop = connectView.getByTestId("connect-remote-modal");
+    assert.ok(connectBackdrop.className.includes("cfx-scrim"));
+    assert.equal(connectBackdrop.className.includes("bg-ink/40"), false);
+    const connectDialog = connectView.getByRole("dialog");
+    assert.equal(connectDialog.getAttribute("aria-modal"), "true");
+    assert.ok(connectDialog.className.includes("cfx-glass-overlay"));
+    assert.ok(connectView.getByRole("button", { name: "关闭" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    assert.equal(connectClosed, true);
+    connectView.unmount();
+
+    let historyClosed = false;
+    const historyView = render(
+      React.createElement(CallHistoryModal, {
+        open: true,
+        onClose: () => {
+          historyClosed = true;
+        },
+        calls: [],
+      }),
+    );
+    const historyBackdrop = historyView.getByTestId("call-history-modal");
+    assert.ok(historyBackdrop.className.includes("cfx-scrim"));
+    assert.equal(historyBackdrop.className.includes("bg-ink/40"), false);
+    const historyDialog = historyView.getByRole("dialog");
+    assert.equal(historyDialog.getAttribute("aria-modal"), "true");
+    assert.ok(historyDialog.className.includes("cfx-glass-overlay"));
+    assert.ok(historyView.getByRole("button", { name: "关闭" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    assert.equal(historyClosed, true);
+    historyView.unmount();
+
+    const importView = render(
+      withQueryClient(
+        React.createElement(ImportSessionsModal, {
+          open: true,
+          projects: [],
+          onClose: () => {},
+          onImported: () => {},
+        }),
+      ),
+    );
+    const importBackdrop = importView.getByTestId("import-sessions-modal");
+    assert.ok(importBackdrop.className.includes("cfx-scrim"));
+    assert.equal(importBackdrop.className.includes("bg-ink/40"), false);
+    const importDialog = importView.getByRole("dialog");
+    assert.equal(importDialog.getAttribute("aria-modal"), "true");
+    assert.ok(importDialog.className.includes("cfx-glass-overlay"));
+    assert.ok(
+      importView
+        .getAllByRole("button", { name: "关闭" })
+        .some((btn) => btn.getAttribute("aria-label") === "关闭"),
+    );
+    importView.unmount();
+
+    const newWsView = render(
+      React.createElement(NewWorkspaceModal, {
+        open: true,
+        projects: [],
+        cliProbes: [],
+        onClose: () => {},
+        onCreated: () => {},
+      }),
+    );
+    const newWsBackdrop = newWsView.getByTestId("new-workspace-modal");
+    assert.ok(newWsBackdrop.className.includes("cfx-scrim"));
+    assert.equal(newWsBackdrop.className.includes("bg-ink/40"), false);
+    const newWsDialog = newWsView.getByRole("dialog");
+    assert.equal(newWsDialog.getAttribute("aria-modal"), "true");
+    assert.ok(newWsDialog.className.includes("cfx-glass-overlay"));
+    assert.ok(newWsView.getByRole("button", { name: "关闭" }));
+    newWsView.unmount();
+  });
+
+  it("WorkspaceSidebar allows text selection and applies tactile primary elevation to the new-workspace CTA", () => {
+    globalThis.fetch = (async () => jsonRes({ nodes: [] })) as typeof fetch;
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [makeProject()],
+          threads: [makeThread()],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "mac-local",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+    const aside = view.getByTestId("workspace-sidebar");
+    assert.equal(aside.className.includes("select-none"), false);
+    const newBtn = view.getByTestId("sidebar-new-workspace-btn");
+    assert.ok(newBtn.className.includes("cfx-tactile-primary"));
   });
 
   it("WorkspaceSidebar quick pick-runtime launcher starts a session in 2 clicks, starts curated projects clean, and supports non-destructive soft-dismiss", async () => {

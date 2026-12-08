@@ -34,14 +34,14 @@ interface WorkspaceSidebarProps {
 }
 
 const PROJECT_BADGE_TONES = [
-  "bg-rose-500/85 text-white",
-  "bg-blue-500/85 text-white",
-  "bg-amber-600/85 text-white",
-  "bg-emerald-600/85 text-white",
-  "bg-indigo-500/85 text-white",
-  "bg-teal-600/85 text-white",
-  "bg-orange-600/85 text-white",
-  "bg-purple-500/85 text-white",
+  "bg-rose-600/90 text-white",
+  "bg-blue-600/90 text-white",
+  "bg-amber-700/90 text-white",
+  "bg-emerald-700/90 text-white",
+  "bg-indigo-600/90 text-white",
+  "bg-teal-700/90 text-white",
+  "bg-orange-700/90 text-white",
+  "bg-purple-600/90 text-white",
 ] as const;
 
 function ProjectDirBadge({ name }: { name: string }) {
@@ -595,9 +595,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   return (
     <aside
       data-testid="workspace-sidebar"
-      className={`cfx-sidebar select-none border-r border-line bg-paper ${
-        collapsed ? "is-collapsed" : ""
-      }`}
+      className={`cfx-sidebar border-r border-line bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
         {/* Top Header */}
@@ -607,7 +605,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             type="button"
             data-testid="sidebar-new-workspace-btn"
             onClick={() => onOpenNewWorkspace()}
-            className="inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
+            className="cfx-tactile-primary inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
           >
             <Plus className="h-3 w-3" />
             <span>新建</span>
@@ -633,7 +631,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 onClick={() => setFilter(item.id)}
                 className={`h-6 rounded-[5px] border text-2xs transition-colors ${
                   active
-                    ? "border-line-strong bg-elev font-semibold text-ink"
+                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
                     : item.accent
                       ? "border-transparent text-warning hover:bg-tile-hover"
                       : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
@@ -649,7 +647,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         {federationNodes.length > 0 && (
           <div
             data-testid="node-filter-pills"
-            className="flex items-center gap-1 overflow-x-auto border-b border-line px-2 py-1.5"
+            className="flex items-center gap-1 overflow-x-auto overscroll-contain border-b border-line px-2 py-1.5"
           >
             {(
               [
@@ -691,7 +689,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         )}
 
         {/* Dual-Zone Sidebar Body: Flat Live Inbox + Denoised Project Tree */}
-        <div className="flex-1 space-y-2 overflow-y-auto px-1.5 py-2">
+        <div className="flex-1 space-y-2 overflow-y-auto overscroll-contain px-1.5 py-2">
           {/* ZONE 1: Flat Live / Attention Inbox (zero tree nesting) */}
           {liveInboxThreads.length > 0 && (
             <section
@@ -967,7 +965,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       <div
                         role="menu"
                         data-testid={`sidebar-dir-quick-launch-${dirGroup.dirName}`}
-                        className="cfx-popover-menu absolute right-1 top-full z-30 mt-1 min-w-[176px] rounded-md border border-line-strong bg-elev p-1 shadow-overlay"
+                        className="cfx-popover-menu cfx-glass absolute right-1 top-full z-30 mt-1 min-w-[176px] rounded-md border border-line-strong p-1"
                       >
                         <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">
                           快速新建会话
@@ -1038,7 +1036,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       <div
                         role="menu"
                         data-testid={`sidebar-dir-popover-${dirGroup.dirName}`}
-                        className="cfx-popover-menu absolute right-1 top-full z-30 mt-1 min-w-[136px] rounded-md border border-line-strong bg-elev p-1 shadow-overlay"
+                        className="cfx-popover-menu cfx-glass absolute right-1 top-full z-30 mt-1 min-w-[136px] rounded-md border border-line-strong p-1"
                       >
                         {canImport && (
                           <button
