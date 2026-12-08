@@ -40,7 +40,7 @@ export const ActivityRail = memo(function ActivityRail({
   const btnCls = (active: boolean) =>
     `relative flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
       active
-        ? "bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
+        ? "cfx-tactile bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
         : "text-ink-faint hover:bg-tile-hover hover:text-ink"
     }`;
 

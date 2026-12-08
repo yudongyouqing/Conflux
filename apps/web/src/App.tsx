@@ -497,7 +497,7 @@ export default function App() {
                       onClick={() => setToolDockMode(isSplit ? "top" : "side")}
                       className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
                         isSplit
-                          ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                          ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
                           : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
                       }`}
                     >

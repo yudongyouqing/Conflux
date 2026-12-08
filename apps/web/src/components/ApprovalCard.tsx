@@ -312,7 +312,7 @@ export function ApprovalCard({
 
   const cardSurfaceCls =
     variant === "dock"
-      ? "rounded-xl border border-accent/45 bg-paper shadow-raised p-3.5"
+      ? "cfx-glass rounded-xl border border-accent/45 p-3.5 overscroll-contain"
       : `rounded-lg border border-warning/35 bg-warning-soft/40 ${compact ? "p-2.5" : "p-3"}`;
 
   return (
@@ -357,7 +357,7 @@ export function ApprovalCard({
       </div>
 
       {detail && (
-        <pre className="mt-2 max-h-24 overflow-auto rounded-md bg-surface/90 px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap break-all">
+        <pre className="mt-2 max-h-24 overflow-auto overscroll-contain rounded-md bg-surface/90 px-2.5 py-1.5 font-mono text-2xs text-ink whitespace-pre-wrap break-all">
           {detail}
         </pre>
       )}
@@ -408,7 +408,7 @@ export function ApprovalCard({
                             onClick={() => toggleQuestionOption(q, opt.label)}
                             className={`flex flex-col items-start gap-0.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
                               active
-                                ? "border-accent bg-accent-soft text-ink"
+                                ? "cfx-tactile border-accent bg-accent-soft text-ink"
                                 : "border-line bg-surface text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
                             }`}
                           >
@@ -459,7 +459,7 @@ export function ApprovalCard({
                           ? "其他 / 自定义补充说明…"
                           : "输入回答..."
                     }
-                    className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                    className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-faint focus:border-accent"
                   />
                 </div>
               );
@@ -470,7 +470,7 @@ export function ApprovalCard({
               value={freeInput}
               onChange={(e) => setFreeInput(e.target.value)}
               placeholder="输入回复给 Agent..."
-              className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink focus:border-accent focus:outline-none"
+              className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink focus:border-accent"
             />
           )}
           <div className="flex items-center gap-1.5">
@@ -479,7 +479,7 @@ export function ApprovalCard({
               data-testid={`choice-submit-${approval.id}`}
               disabled={submitting}
               onClick={() => void handleSubmitUserInput()}
-              className="inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
+              className="cfx-tactile-primary inline-flex items-center gap-1 rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
               <Check className="h-3 w-3" />
               提交回答
@@ -512,8 +512,8 @@ export function ApprovalCard({
                 }
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
                   isReject
-                    ? "bg-surface text-danger hover:bg-danger-soft"
-                    : "bg-accent text-on-accent hover:bg-accent-deep"
+                    ? "cfx-tactile bg-surface text-danger hover:bg-danger-soft"
+                    : "cfx-tactile-primary bg-accent text-on-accent hover:bg-accent-deep"
                 }`}
               >
                 {isReject ? <X className="h-3 w-3" /> : <Check className="h-3 w-3" />}
@@ -529,7 +529,7 @@ export function ApprovalCard({
             disabled={submitting}
             data-testid={`approval-accept-${approval.id}`}
             onClick={() => void handleAction("accept")}
-            className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
+            className="cfx-tactile-primary inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
           >
             <Check className="h-3 w-3" />
             允许执行
@@ -539,7 +539,7 @@ export function ApprovalCard({
             disabled={submitting}
             data-testid={`approval-decline-${approval.id}`}
             onClick={() => void handleAction("decline")}
-            className="inline-flex items-center gap-1 rounded-md bg-surface px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger-soft disabled:opacity-50"
+            className="cfx-tactile inline-flex items-center gap-1 rounded-md bg-surface px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger-soft disabled:opacity-50"
           >
             <X className="h-3 w-3" />
             拒绝

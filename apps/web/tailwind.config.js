@@ -17,6 +17,8 @@ export default {
         paper: "rgb(var(--tk-paper) / <alpha-value>)",
         surface: "rgb(var(--tk-surface) / <alpha-value>)",
         elev: "rgb(var(--tk-elev) / <alpha-value>)",
+        /** 模态遮罩专用近黑色板（不随 ink 翻转）；组件侧用 .cfx-scrim 携带主题化的透明度与模糊。 */
+        scrim: "rgb(var(--tk-scrim) / <alpha-value>)",
         line: {
           DEFAULT: "rgb(var(--tk-line) / <alpha-value>)",
           strong: "rgb(var(--tk-line-strong) / <alpha-value>)",
@@ -86,11 +88,12 @@ export default {
         /** mono 只用于真的终端数据（id/路径/代码/会话名），不做装饰 */
         mono: ['"IBM Plex Mono"', '"Cascadia Mono"', "Consolas", "monospace"],
       },
-      /** 阴影只给浮起物：卡片静态无影或极浅，浮层/拖拽/选中才升级 */
+      /** 阴影只给浮起物：卡片静态无影或极浅，浮层/拖拽/选中才升级。
+       *  指向 index.css 的主题变量，浅色柔和中性 / 深色深黑 + 顶部高光边。 */
       boxShadow: {
-        card: "0 1px 2px rgba(17, 24, 39, 0.04)",
-        raised: "0 6px 20px rgba(17, 24, 39, 0.08), 0 1px 3px rgba(17, 24, 39, 0.05)",
-        overlay: "0 16px 40px rgba(17, 24, 39, 0.18), 0 2px 6px rgba(17, 24, 39, 0.08)",
+        card: "var(--shadow-card)",
+        raised: "var(--shadow-raised)",
+        overlay: "var(--shadow-overlay)",
       },
     },
   },
