@@ -1730,7 +1730,7 @@ export function AgentWorkbench({
                   value={transcriptFilter}
                   onChange={(e) => setTranscriptFilter(e.target.value)}
                   placeholder="过滤关键字…"
-                  className="ml-auto w-36 rounded border border-line bg-elev px-1.5 py-0.5 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                  className="ml-auto w-36 rounded border border-line bg-elev px-1.5 py-0.5 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-ink-muted"
                 />
               </div>
               <TranscriptView
@@ -1944,7 +1944,7 @@ export function AgentWorkbench({
       {sessionLocked && thread && (
         <div
           data-testid="session-lock-banner"
-          className="flex shrink-0 items-center gap-2 border-t border-warning/40 bg-warning-soft/30 px-5 py-2 lg:px-8"
+          className="cfx-glass flex shrink-0 items-center gap-2 border-t border-warning/40 px-5 py-2 lg:px-8"
         >
           <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
           <span className="min-w-0 flex-1 truncate text-xs text-warning">
@@ -2000,7 +2000,7 @@ export function AgentWorkbench({
           {slashQuery !== null && slashMatches.length > 0 && (
             <div
               data-testid="slash-command-popover"
-              className="mb-1.5 max-h-56 overflow-y-auto rounded-lg border border-line-strong bg-surface p-1 shadow-raised"
+              className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
               {slashMatches.map((cmd, idx) => (
                 <button
@@ -2048,7 +2048,7 @@ export function AgentWorkbench({
           {atQuery !== null && atMatches.length > 0 && (
             <div
               data-testid="at-file-popover"
-              className="mb-1.5 max-h-48 overflow-y-auto rounded-lg border border-line-strong bg-surface p-1 shadow-raised"
+              className="cfx-glass mb-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
               {atMatches.map((file, idx) => (
                 <button
@@ -2069,7 +2069,7 @@ export function AgentWorkbench({
             </div>
           )}
 
-          <div className="rounded-xl border border-line-strong bg-paper/50 transition-colors focus-within:border-accent focus-within:bg-surface">
+          <div className="rounded-xl border border-line-strong bg-paper/50 transition-colors focus-within:border-line-strong focus-within:bg-surface focus-within:ring-1 focus-within:ring-ink/25">
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -2151,7 +2151,7 @@ export function AgentWorkbench({
                       aria-label="切换同系模型"
                       value={thread.model ?? ""}
                       onChange={(e) => void handleModelSwitch(e.target.value)}
-                      className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink focus:outline-none"
+                      className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
                     >
                       <option value="">默认模型</option>
                       {models.map((m) => (
@@ -2233,7 +2233,7 @@ export function AgentWorkbench({
                   disabled={sessionLocked || sending || !prompt.trim()}
                   data-testid="composer-send-btn"
                   onClick={() => void handleSend("queue")}
-                  className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
+                  className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
                 >
                   <Send className="h-3 w-3" />
                   {sessionLocked ? "已锁定" : isBusy ? "排队" : "发送"}
@@ -2249,17 +2249,26 @@ export function AgentWorkbench({
       {forkModalOpen && (
         <div
           data-testid="fork-handoff-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onSetForkModalOpen(false);
+          }}
+          className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-md rounded-xl border border-line-strong bg-surface p-4 shadow-overlay">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="原地接力"
+            className="cfx-glass-overlay w-full max-w-md rounded-xl p-4"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-[13.5px] font-semibold text-ink">原地接力 (Fork & Handoff)</h3>
               <button
                 type="button"
+                aria-label="关闭"
                 onClick={() => onSetForkModalOpen(false)}
                 className="rounded-md p-1 text-ink-muted hover:bg-tile-hover"
               >
-                <X className="h-4 w-4" />
+                <X aria-hidden="true" className="h-4 w-4" />
               </button>
             </div>
             <p className="mt-1.5 text-xs text-ink-muted">

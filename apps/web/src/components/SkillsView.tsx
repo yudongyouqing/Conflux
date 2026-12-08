@@ -294,7 +294,7 @@ export function SkillsView() {
 
         {/* Search Input */}
         <div className="border-b border-line px-3 py-2">
-          <div className="flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1">
+          <div className="flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
             <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
             <input
               type="text"
@@ -374,7 +374,7 @@ export function SkillsView() {
                 onChange={(e) =>
                   setProjectFilter(e.target.value === "all" ? "all" : Number(e.target.value))
                 }
-                className="ml-auto rounded border border-line bg-surface px-1.5 py-0.5 text-2xs text-ink focus:outline-none"
+                className="ml-auto rounded border border-line bg-surface px-1.5 py-0.5 text-2xs text-ink"
               >
                 <option value="all">全部项目</option>
                 {projects.map((p) => (
@@ -388,7 +388,7 @@ export function SkillsView() {
         </div>
 
         {/* Scrollable Skill List */}
-        <div className="min-h-0 flex-1 overflow-y-auto p-2 space-y-1">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2 space-y-1">
           {inventoryQuery.isLoading ? (
             <div className="py-10 text-center text-xs text-ink-faint">正在扫描本机 Skills…</div>
           ) : filteredSkills.length === 0 ? (
@@ -635,7 +635,7 @@ export function SkillsView() {
                   data-testid="skill-deploy-agent-select"
                   value={deployAgent}
                   onChange={(e) => setDeployAgent(e.target.value as SkillAgent)}
-                  className="h-7 rounded border border-line bg-surface px-2 text-xs text-ink focus:outline-none"
+                  className="h-7 rounded border border-line bg-surface px-2 text-xs text-ink"
                 >
                   {ALL_AGENTS.map((a) => (
                     <option key={a} value={a}>
@@ -647,7 +647,7 @@ export function SkillsView() {
                   data-testid="skill-deploy-scope-select"
                   value={deployScope}
                   onChange={(e) => setDeployScope(e.target.value as SkillScope)}
-                  className="h-7 rounded border border-line bg-surface px-2 text-xs text-ink focus:outline-none"
+                  className="h-7 rounded border border-line bg-surface px-2 text-xs text-ink"
                 >
                   <option value="project">项目局部</option>
                   <option value="global">全局目录</option>
@@ -659,7 +659,7 @@ export function SkillsView() {
                     onChange={(e) =>
                       setDeployProjectId(e.target.value ? Number(e.target.value) : "")
                     }
-                    className="h-7 max-w-[200px] rounded border border-line bg-surface px-2 text-xs text-ink focus:outline-none"
+                    className="h-7 max-w-[200px] rounded border border-line bg-surface px-2 text-xs text-ink"
                   >
                     {projects.length === 0 ? (
                       <option value="">暂无已注册项目</option>
@@ -746,7 +746,7 @@ export function SkillsView() {
                     rows={16}
                     value={draftText}
                     onChange={(e) => setDraftText(e.target.value)}
-                    className="w-full rounded-lg border border-line-strong bg-paper p-3.5 font-mono text-xs leading-relaxed text-ink focus:border-accent focus:outline-none"
+                    className="w-full rounded-lg border border-line-strong bg-paper p-3.5 font-mono text-xs leading-relaxed text-ink focus:border-accent"
                   />
                 ) : (
                   <div

@@ -114,9 +114,14 @@ export function NewAgentModal({
   return (
     <div
       data-testid="new-agent-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 p-4"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建 Agent 线程"
+        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl"
+      >
         <div className="flex h-11 items-center justify-between border-b border-line px-4">
           <h2 className="text-[13.5px] font-semibold text-ink">新建 Agent 线程</h2>
           <button
@@ -125,11 +130,11 @@ export function NewAgentModal({
             aria-label="关闭弹窗"
             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 space-y-3.5 overflow-y-auto px-4 py-4">
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4">
           {/* Primary 3 CLI engines (custom ACP only when configured or explicitly expanded) */}
           <div>
             <div className="mb-1.5 flex items-center justify-between">
