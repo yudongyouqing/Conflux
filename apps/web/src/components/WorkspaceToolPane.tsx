@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, MicaReadResult, WorkspaceTerminalRunResult } from "@conflux/shared";
 import {
   AppWindow,
+  ArrowDown,
   Check,
   ChevronLeft,
   Columns2,
@@ -20,6 +21,7 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   Unlink2,
@@ -30,6 +32,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   useDetectPreview,
+  useMicaScreenStream,
   useMicaSnapshot,
   useMicaStatus,
   useThreadGitDiff,
@@ -292,10 +295,46 @@ export function WorkspaceToolPane({
   useEffect(() => {
     setDismissedExitAlert((dismissed) => (dismissed === exitAlertKey ? dismissed : null));
   }, [exitAlertKey]);
+  const micaPeekActive = tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null;
+  const micaLiveStream = useMicaScreenStream(
+    remoteFederated ? null : thread.id,
+    boundPaneId,
+    micaPeekActive,
+    micaStatus.data?.transport,
+  );
   const micaSnapshot = useMicaSnapshot(
     remoteFederated ? null : thread.id,
-    tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
+    micaPeekActive && !micaLiveStream.streaming,
   );
+  const micaScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const displayedMicaText = micaLiveStream.streaming
+    ? micaLiveStream.text
+    : (micaSnapshot.data?.text ?? "");
+  const displayedMicaCols = micaLiveStream.streaming
+    ? micaLiveStream.cols
+    : (micaSnapshot.data?.cols ?? null);
+  const displayedMicaRows = micaLiveStream.streaming
+    ? micaLiveStream.rows
+    : (micaSnapshot.data?.rows ?? null);
+  const displayedMicaTruncated = micaLiveStream.streaming
+    ? micaLiveStream.truncated
+    : Boolean(micaSnapshot.data?.truncated);
+
+  useEffect(() => {
+    if (!micaPeekActive) {
+      stickToBottomRef.current = true;
+      setShowScrollBottom(false);
+      return;
+    }
+    const el = micaScrollRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [micaPeekActive, displayedMicaText, micaLiveStream.screenRev]);
 
   // ---- File Explorer State ----
   const [currentDir, setCurrentDir] = useState("");
@@ -1199,8 +1238,26 @@ export function WorkspaceToolPane({
       setMicaBusy(true);
       setMicaNotice(null);
       try {
-        await api.focusMica(thread.id);
+        await api.focusMica(thread.id, { attach_gui: true });
         invalidateMica();
+      } catch (err) {
+        setMicaNotice({ ok: false, text: micaErrMsg(err) });
+        invalidateMica();
+      } finally {
+        setMicaBusy(false);
+      }
+    };
+
+    const handleMicaSignal = async () => {
+      if (boundPaneId == null || micaBusy) return;
+      setMicaBusy(true);
+      setMicaNotice(null);
+      try {
+        await api.signalMica(thread.id, "SIGINT");
+        setMicaNotice({ ok: true, text: "已向 Mica 终端发送 Ctrl+C (SIGINT)" });
+        if (!micaLiveStream.streaming) {
+          window.setTimeout(() => void micaSnapshot.refetch(), 300);
+        }
       } catch (err) {
         setMicaNotice({ ok: false, text: micaErrMsg(err) });
         invalidateMica();
@@ -1214,7 +1271,18 @@ export function WorkspaceToolPane({
       setMicaBusy(true);
       setMicaNotice(null);
       try {
+        const liveSnap: MicaReadResult | undefined =
+          failureCode === null && micaLiveStream.streaming && micaLiveStream.paneId === boundPaneId
+            ? {
+                pane_id: boundPaneId,
+                cols: micaLiveStream.cols ?? 100,
+                rows: micaLiveStream.rows ?? 30,
+                text: micaLiveStream.text,
+                truncated: micaLiveStream.truncated,
+              }
+            : undefined;
         const snap =
+          liveSnap ??
           (failureCode === null ? micaSnapshot.data : undefined) ??
           (await api.readMicaSnapshot(thread.id, { scrollback: true, lines: 200 }));
         if (snap.pane_id !== boundPaneId) {
@@ -1238,8 +1306,10 @@ export function WorkspaceToolPane({
         // Literal mode keeps Windows paths intact (C:\repo\test); the server
         // appends Enter as a separate escaped \r keystroke.
         await api.sendMicaText(thread.id, { text: raw, submit: true, literal: true });
-        // Give the terminal a beat to render before pulling a fresh snapshot.
-        window.setTimeout(() => void micaSnapshot.refetch(), 400);
+        if (!micaLiveStream.streaming) {
+          // Give the terminal a beat to render before pulling a fresh snapshot.
+          window.setTimeout(() => void micaSnapshot.refetch(), 400);
+        }
       } catch (err) {
         setMicaNotice({ ok: false, text: micaErrMsg(err) });
         invalidateMica();
@@ -1295,16 +1365,26 @@ export function WorkspaceToolPane({
                 />
                 <span className="font-mono">Mica #{boundPaneId}</span>
                 {!boundPane && <span className="text-ink-faint">离线</span>}
+                {boundPane && boundPane.gui_attached === false && (
+                  <span data-testid="mica-detached-tag" className="text-info">
+                    后台保活
+                  </span>
+                )}
               </span>
               <button
                 type="button"
                 disabled={micaBusy}
                 data-testid="mica-focus-btn"
+                title={
+                  boundPane?.gui_attached === false
+                    ? "拉起原生 Mica 窗口并聚焦此会话"
+                    : "聚焦到原生 Mica 终端窗口"
+                }
                 onClick={() => void handleMicaFocus()}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40"
               >
                 <LocateFixed className="h-3 w-3" />
-                <span>聚焦</span>
+                <span>{boundPane?.gui_attached === false ? "唤起 Mica" : "聚焦"}</span>
               </button>
               <button
                 type="button"
@@ -1364,7 +1444,7 @@ export function WorkspaceToolPane({
                       : "text-ink-muted hover:text-ink"
                   }`}
                 >
-                  Mica 快照
+                  {micaStatus.data?.transport === "mux_v2" ? "Mica 实时" : "Mica 快照"}
                 </button>
               </div>
             </>
@@ -1466,31 +1546,71 @@ export function WorkspaceToolPane({
         )}
 
         {micaView === "mica" && boundPaneId != null ? (
-          <div data-testid="mica-snapshot-view" className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center justify-between border-b border-line bg-elev px-3 py-1 font-sans text-2xs text-ink-faint">
-              <span>
-                mica read --scrollback · pane #{boundPaneId}
-                {micaSnapshot.data?.truncated ? " · 已截断" : ""}
+          <div data-testid="mica-snapshot-view" className="relative flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center justify-between gap-2 border-b border-line bg-elev px-3 py-1 font-sans text-2xs text-ink-faint">
+              <span className="inline-flex items-center gap-1.5">
+                {micaLiveStream.streaming ? (
+                  <span
+                    data-testid="mica-live-indicator"
+                    className="inline-flex items-center gap-1 font-semibold text-success"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-success animate-pulse" />
+                    <span>实时流</span>
+                  </span>
+                ) : (
+                  <span data-testid="mica-live-indicator">快照</span>
+                )}
+                <span>
+                  · pane #{boundPaneId}
+                  {displayedMicaTruncated ? " · 已截断" : ""}
+                </span>
               </span>
-              {micaSnapshot.data && (
+              {displayedMicaCols != null && displayedMicaRows != null && (
                 <span className="font-mono">
-                  {micaSnapshot.data.cols}×{micaSnapshot.data.rows}
+                  {displayedMicaCols}×{displayedMicaRows}
                 </span>
               )}
             </div>
-            <div className="flex-1 overflow-auto p-3.5 leading-relaxed">
-              {micaSnapshot.isLoading ? (
+            <div
+              ref={micaScrollRef}
+              onScroll={() => {
+                const el = micaScrollRef.current;
+                if (!el) return;
+                const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+                stickToBottomRef.current = atBottom;
+                setShowScrollBottom(!atBottom);
+              }}
+              className="flex-1 overflow-auto p-3.5 leading-relaxed"
+            >
+              {!micaLiveStream.streaming && micaSnapshot.isLoading ? (
                 <div className="text-2xs text-ink-faint">读取快照中…</div>
-              ) : micaSnapshot.isError ? (
+              ) : !micaLiveStream.streaming && micaSnapshot.isError ? (
                 <div className="text-2xs text-danger">
                   {micaErrMsg(micaSnapshot.error)}
                 </div>
               ) : (
                 <pre className="whitespace-pre-wrap break-words text-ink">
-                  {micaSnapshot.data?.text?.trimEnd() || "（当前屏幕为空）"}
+                  {displayedMicaText.trimEnd() || "（当前屏幕为空）"}
                 </pre>
               )}
             </div>
+            {showScrollBottom && (
+              <button
+                type="button"
+                data-testid="mica-scroll-bottom-btn"
+                onClick={() => {
+                  stickToBottomRef.current = true;
+                  setShowScrollBottom(false);
+                  if (micaScrollRef.current) {
+                    micaScrollRef.current.scrollTop = micaScrollRef.current.scrollHeight;
+                  }
+                }}
+                className="absolute bottom-12 right-4 inline-flex h-6 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 font-sans text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+              >
+                <ArrowDown className="h-3 w-3" />
+                <span>跳到最新</span>
+              </button>
+            )}
             <div className="flex items-center gap-2 border-t border-line bg-paper px-3.5 py-2">
               <span className="text-success">❯</span>
               <input
@@ -1505,6 +1625,17 @@ export function WorkspaceToolPane({
                 placeholder={micaBusy ? "发送中…" : "输入命令回车发送到 Mica…"}
                 className="flex-1 bg-transparent font-mono text-xs text-ink placeholder:text-ink-faint focus:outline-none"
               />
+              <button
+                type="button"
+                data-testid="mica-signal-btn"
+                title="向 Mica 终端发送 Ctrl+C (SIGINT)"
+                disabled={micaBusy}
+                onClick={() => void handleMicaSignal()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 font-sans text-2xs text-ink-muted hover:bg-tile-hover hover:text-danger disabled:opacity-40"
+              >
+                <Square className="h-2.5 w-2.5" />
+                <span>Ctrl+C</span>
+              </button>
               <button
                 type="button"
                 disabled={micaBusy || !micaInput.trim()}
