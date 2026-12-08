@@ -26,6 +26,7 @@ import {
   type MicaBadgeState,
   type MicaOpenMode,
   type MicaPaneInfo,
+  type MicaPaneSignal,
   type MicaReadResult,
   type MicaSplitDirection,
   type MicaStatusResponse,
@@ -423,7 +424,13 @@ export const api = {
   listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
   openInMica: (
     threadId: string,
-    body: { mode?: MicaOpenMode; direction?: MicaSplitDirection; command?: string; force_new?: boolean } = {},
+    body: {
+      mode?: MicaOpenMode;
+      direction?: MicaSplitDirection;
+      command?: string;
+      argv?: string[];
+      force_new?: boolean;
+    } = {},
   ) =>
     request<{ pane: MicaPaneInfo; thread: AgentThread; reused: boolean }>(
       `/threads/${threadId}/mica/open`,
@@ -439,13 +446,30 @@ export const api = {
       `/threads/${threadId}/mica${opts.close_pane ? "?close_pane=1" : ""}`,
       { method: "DELETE" },
     ),
-  focusMica: (threadId: string) =>
-    request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, { method: "POST" }),
+  focusMica: (threadId: string, opts?: { attach_gui?: boolean }) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, {
+      method: "POST",
+      ...(opts ? { body: JSON.stringify(opts) } : {}),
+    }),
   sendMicaText: (threadId: string, body: { text: string; submit?: boolean; literal?: boolean }) =>
     request<{ ok: boolean }>(`/threads/${threadId}/mica/send`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  signalMica: (threadId: string, signal: MicaPaneSignal = "SIGINT") =>
+    request<{ ok: boolean; signal: MicaPaneSignal }>(`/threads/${threadId}/mica/signal`, {
+      method: "POST",
+      body: JSON.stringify({ signal }),
+    }),
+  micaScreenStreamUrl: (
+    threadId: string,
+    opts: { throttle_ms?: number; scrollback_lines?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.throttle_ms) qs.set("throttle_ms", String(opts.throttle_ms));
+    if (opts.scrollback_lines !== undefined) qs.set("scrollback_lines", String(opts.scrollback_lines));
+    return `/threads/${threadId}/mica/screen/stream${qs.toString() ? `?${qs.toString()}` : ""}`;
+  },
   readMicaSnapshot: (threadId: string, opts: { scrollback?: boolean; lines?: number } = {}) => {
     const qs = new URLSearchParams();
     if (opts.scrollback) qs.set("scrollback", "1");
