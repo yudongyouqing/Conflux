@@ -14,6 +14,7 @@ import { api } from "./api";
 import {
   useGraph,
   useMeshCalls,
+  useMicaDomains,
   useNetworkInfo,
   useThreadGitStatus,
   useThreadPrDetail,
@@ -231,6 +232,10 @@ export default function App() {
     () => threads.find((t) => t.id === activeThreadId) ?? null,
     [threads, activeThreadId],
   );
+  const activeIsRemote = Boolean(
+    activeThread && (activeThread.remote_node_id != null || activeThread.id.startsWith("remote::")),
+  );
+  const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
   const gitStatus = useThreadGitStatus(activeThread?.id ?? null);
   const prDetail = useThreadPrDetail(activeThread?.id ?? null);
@@ -628,6 +633,7 @@ export default function App() {
                         thread={activeThread}
                         tool={leftTab}
                         layout="full"
+                        micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
                     )}
@@ -706,6 +712,7 @@ export default function App() {
                         thread={activeThread}
                         tool={rightTool}
                         layout="split"
+                        micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
                     )}

@@ -24,6 +24,7 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type MicaDomainInfo,
   type MicaOpenMode,
   type MicaPaneInfo,
   type MicaPaneSignal,
@@ -422,6 +423,25 @@ export const api = {
   // Mica external terminal bridge
   getMicaStatus: () => request<MicaStatusResponse>("/mica/status"),
   listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
+  listMicaDomains: () => request<{ running: boolean; domains: MicaDomainInfo[] }>("/mica/domains"),
+  reconnectMicaDomain: (domain_id: string) =>
+    request<{ domain: MicaDomainInfo }>("/mica/domains/reconnect", {
+      method: "POST",
+      body: JSON.stringify({ domain_id }),
+    }),
+  openMicaDomain: (body: {
+    domain_id: string;
+    cwd?: string;
+    mode?: MicaOpenMode;
+    direction?: MicaSplitDirection;
+    command?: string;
+    argv?: string[];
+    title?: string;
+  }) =>
+    request<{ pane: MicaPaneInfo }>("/mica/domains/open", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   openInMica: (
     threadId: string,
     body: {
@@ -429,6 +449,8 @@ export const api = {
       direction?: MicaSplitDirection;
       command?: string;
       argv?: string[];
+      domain_id?: string;
+      cwd?: string;
       force_new?: boolean;
     } = {},
   ) =>

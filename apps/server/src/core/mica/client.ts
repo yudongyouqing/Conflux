@@ -244,6 +244,7 @@ export interface MicaClient {
   setBadge(paneId: number, badge: MicaBadgeOptions): Promise<void>;
   setMetadata(paneId: number, patch: Record<string, string | null>): Promise<void>;
   listDomains(): Promise<MicaDomainInfo[]>;
+  reconnectDomain(domainId: string): Promise<MicaDomainInfo>;
 }
 
 /**
@@ -411,6 +412,13 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
 
     async listDomains() {
       return [];
+    },
+
+    async reconnectDomain(domainId) {
+      throw new MicaCliError(
+        "cli_error",
+        `当前 Mica 版本不支持远程 Domain 重连（${domainId}），请升级到支持 mica-mux v2 的版本`,
+      );
     },
   };
 }
