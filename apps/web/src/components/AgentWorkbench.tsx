@@ -1174,6 +1174,7 @@ export function AgentWorkbench({
   const [sending, setSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [takeoverOverride, setTakeoverOverride] = useState<TakeoverMode | null>(null);
 
   // @ project file search autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
@@ -1227,6 +1228,10 @@ export function AgentWorkbench({
   const transcriptQuery = useThreadTranscript(threadId, showTranscript);
   const transcriptItems = transcriptQuery.data?.items ?? [];
   const sessionLocked = thread?.lock?.locked === true;
+  const isObservedExternal = thread?.kind === "external" && thread?.origin === "observed";
+  const effectiveTakeoverMode: TakeoverMode =
+    takeoverOverride ?? takeoverSettings.data?.takeover_mode ?? "resume_wait";
+  const composerLocked = sessionLocked && !(isObservedExternal && takeoverOverride === "worktree_fork");
 
   const timeline = useMemo(() => buildTimeline(events), [events]);
   const timelineSegments = useMemo(() => buildTimelineSegments(timeline), [timeline]);
@@ -1244,6 +1249,7 @@ export function AgentWorkbench({
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
+    setTakeoverOverride(null);
     initialScrollDoneRef.current = false;
   }, [threadId]);
 
@@ -1490,8 +1496,10 @@ export function AgentWorkbench({
         if (thread.origin === "observed") {
           // Locally discovered sessions are driven through the takeover path
           // (unified lock + original-cwd resume / worktree fork).
-          const defaultMode: TakeoverMode = takeoverSettings.data?.takeover_mode ?? "resume_wait";
-          const res = await api.takeoverThread(threadId, { prompt: trimmed, mode: defaultMode });
+          const res = await api.takeoverThread(threadId, {
+            prompt: trimmed,
+            mode: effectiveTakeoverMode,
+          });
           setActionNotice(
             res.mode === "worktree_fork"
               ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
@@ -2075,7 +2083,7 @@ export function AgentWorkbench({
               data-testid="workbench-composer-input"
               rows={2}
               value={prompt}
-              disabled={sessionLocked}
+              disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onKeyDown={(e) => {
                 if (slashQuery !== null && slashMatches.length > 0) {
@@ -2127,11 +2135,13 @@ export function AgentWorkbench({
                 }
               }}
               placeholder={
-                sessionLocked
+                composerLocked
                   ? "会话运行中已锁定，等待本轮结束..."
                   : thread.kind === "external"
                     ? thread.origin === "observed"
-                      ? "解锁后按接管模式发送（Resume 原会话 / Worktree 新开）..."
+                      ? effectiveTakeoverMode === "worktree_fork"
+                        ? "将在独立 Worktree 分支创建新会话执行（不干扰原会话）..."
+                        : "在原目录恢复原会话执行（也可切到 Worktree 分叉）..."
                       : "发送消息到外部终端 MCP 收件箱..."
                     : isBusy
                       ? "输入 Steer 纠偏指令或排队消息..."
@@ -2197,9 +2207,42 @@ export function AgentWorkbench({
                   </div>
                 )}
 
-                {thread.kind === "external" && (
+                {isObservedExternal ? (
+                  <div
+                    data-testid="takeover-mode-toggle"
+                    className="inline-flex rounded-md bg-tile p-0.5"
+                  >
+                    <button
+                      type="button"
+                      data-testid="takeover-mode-resume"
+                      aria-pressed={effectiveTakeoverMode === "resume_wait"}
+                      onClick={() => setTakeoverOverride("resume_wait")}
+                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
+                        effectiveTakeoverMode === "resume_wait"
+                          ? "bg-surface font-medium text-ink shadow-card"
+                          : "text-ink-faint hover:text-ink"
+                      }`}
+                    >
+                      Resume 原会话
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="takeover-mode-worktree"
+                      aria-pressed={effectiveTakeoverMode === "worktree_fork"}
+                      onClick={() => setTakeoverOverride("worktree_fork")}
+                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
+                        effectiveTakeoverMode === "worktree_fork"
+                          ? "bg-surface font-medium text-ink shadow-card"
+                          : "text-ink-faint hover:text-ink"
+                      }`}
+                    >
+                      <GitBranch className="h-2.5 w-2.5" />
+                      Worktree 分叉
+                    </button>
+                  </div>
+                ) : thread.kind === "external" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
-                )}
+                ) : null}
               </div>
 
               {/* Action buttons */}
@@ -2230,13 +2273,19 @@ export function AgentWorkbench({
                 )}
                 <button
                   type="button"
-                  disabled={sessionLocked || sending || !prompt.trim()}
+                  disabled={composerLocked || sending || !prompt.trim()}
                   data-testid="composer-send-btn"
                   onClick={() => void handleSend("queue")}
                   className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
                 >
                   <Send className="h-3 w-3" />
-                  {sessionLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                  {composerLocked
+                    ? "已锁定"
+                    : isObservedExternal && effectiveTakeoverMode === "worktree_fork"
+                      ? "Worktree 发送"
+                      : isBusy
+                        ? "排队"
+                        : "发送"}
                 </button>
               </div>
             </div>

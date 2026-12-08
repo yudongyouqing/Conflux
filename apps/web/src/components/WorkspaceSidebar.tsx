@@ -1,8 +1,14 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import type { AgentThread, Message, Project } from "@conflux/shared";
+import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
 import { Download, Lock, MoreVertical, Plus, X } from "lucide-react";
 import { useFederationNodes } from "../hooks";
-import { ConfluxLogo, RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
+import {
+  ConfluxLogo,
+  RuntimeBadge,
+  RuntimeGlyph,
+  runtimeBaseLabel,
+  sourceVariantTag,
+} from "./brand-icons";
 
 type SidebarFilter = "all" | "calling" | "approval" | "locked";
 
@@ -19,6 +25,12 @@ interface WorkspaceSidebarProps {
   onOpenAddProject?: () => void;
   onRemoveProject?: (projectId: number) => void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
+  /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
+  onDismissThread?: (threadId: string) => void;
+  /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
+  onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
+  /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
+  cliProbes?: CliProbeEntry[];
 }
 
 const PROJECT_BADGE_TONES = [
@@ -100,8 +112,11 @@ function extractPreviewPort(url: string | null | undefined): string | null {
   }
 }
 
-/** Default recent sessions shown per directory before "Show more". */
-const DEFAULT_VISIBLE_PER_DIR = 3;
+const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string }> = [
+  { id: "claude", slug: "claude", label: "Claude Code" },
+  { id: "codex", slug: "codex", label: "Codex" },
+  { id: "antigravity", slug: "agy", label: "Antigravity" },
+];
 
 function isServerOnline(thread: AgentThread): boolean {
   return thread.live === true || (thread.live !== false && Boolean(thread.remote_node_id));
@@ -201,26 +216,40 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onOpenAddProject,
   onRemoveProject,
   onOpenImportSessions,
+  onDismissThread,
+  onQuickCreateSession,
+  cliProbes = [],
 }: WorkspaceSidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>("all");
   const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [showOtherDirs, setShowOtherDirs] = useState<Record<string, boolean>>({});
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
+  const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
+  const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
   // Node scoping: all machines, this machine only, or one federation node.
   const [nodeFilter, setNodeFilter] = useState<string>("all");
   const federationQuery = useFederationNodes();
   const federationNodes = federationQuery.data?.nodes ?? [];
 
+  const probeByRuntime = useMemo(() => {
+    const map = new Map<RuntimeId, CliProbeEntry>();
+    for (const p of cliProbes) map.set(p.runtime, p);
+    return map;
+  }, [cliProbes]);
+
   useEffect(() => {
-    if (!openMenuDirKey) return;
+    if (!openMenuDirKey && !openQuickLaunchDirKey) return;
     const onPointerDown = (e: Event) => {
       const target = e.target as Element | null;
       if (target?.closest?.("[data-dir-menu-root]")) return;
       setOpenMenuDirKey(null);
+      setOpenQuickLaunchDirKey(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenuDirKey(null);
+      if (e.key === "Escape") {
+        setOpenMenuDirKey(null);
+        setOpenQuickLaunchDirKey(null);
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -228,7 +257,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [openMenuDirKey]);
+  }, [openMenuDirKey, openQuickLaunchDirKey]);
 
   const projectsById = useMemo(() => {
     const m = new Map<number, Project>();
@@ -465,10 +494,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         projectsByPath.get(rawDirPath) ??
         projectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
-      // In curated mode, local Zone 2 only lists explicitly selected project directories.
-      // Live/active threads from unpinned directories still surface in Zone 1 untouched.
-      if (curatedProjectsOnly && !hostEntry.isRemote && !matchedProj) {
-        continue;
+      // In curated mode, local Zone 2 only lists explicitly selected project directories,
+      // and newly added directories start clean (passive offline observed CLI history
+      // stays in the archive modal until explicitly imported, created, or actively running).
+      if (curatedProjectsOnly && !hostEntry.isRemote) {
+        if (!matchedProj) continue;
+        const isPassiveOfflineObserved =
+          thread.kind === "external" &&
+          thread.origin === "observed" &&
+          !thread.imported_at &&
+          !isThreadLocked(thread) &&
+          !isServerOnline(thread) &&
+          thread.id !== activeThreadId;
+        if (isPassiveOfflineObserved) continue;
       }
       const dirPath = matchedProj?.root_path ?? rawDirPath;
       let dirEntry = hostEntry.dirs.get(dirPath);
@@ -810,18 +848,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               const dirKey = `dir:${hostGroup.host}:${dirGroup.dirPath}`;
               const hasThreads = dirGroup.threads.length > 0;
               const dirOpen = hasThreads && !closedGroups[dirKey];
-              const isExpanded = Boolean(expandedDirs[dirKey]);
-              // Always keep all live/locked/selected threads visible; cap offline
-              // history at DEFAULT_VISIBLE_PER_DIR until the user clicks "Show more".
-              const pinnedCount = dirGroup.threads.filter(
-                (t) => isThreadLocked(t) || isServerOnline(t) || t.id === activeThreadId,
-              ).length;
-              const cap = Math.max(DEFAULT_VISIBLE_PER_DIR, pinnedCount);
-              const visibleRows =
-                filter !== "all" || isExpanded
-                  ? dirGroup.threads
-                  : dirGroup.threads.slice(0, cap);
-              const hiddenCount = dirGroup.threads.length - visibleRows.length;
 
               const canImport = Boolean(!hostGroup.isRemote && onOpenImportSessions);
               const canRemove = Boolean(
@@ -829,6 +855,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               );
               const hasOverflowMenu = canImport || canRemove;
               const menuOpen = openMenuDirKey === dirKey;
+              const quickLaunchOpen = openQuickLaunchDirKey === dirKey;
+              const anyPopoverOpen = menuOpen || quickLaunchOpen;
 
               return (
                 <div
@@ -840,17 +868,26 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   }`}
                 >
                   <div
-                    data-dir-menu-root={menuOpen ? "true" : undefined}
+                    data-dir-menu-root={anyPopoverOpen ? "true" : undefined}
                     className="cfx-acc-head group/dir relative flex items-center rounded-md transition-colors hover:bg-tile-hover"
                     title={dirGroup.dirPath}
                   >
                     <button
                       type="button"
                       aria-expanded={hasThreads ? dirOpen : undefined}
-                      onClick={() => (hasThreads ? toggleGroup(dirKey) : onOpenNewWorkspace(dirGroup.dirPath))}
+                      onClick={() => {
+                        if (hasThreads) {
+                          toggleGroup(dirKey);
+                        } else if (onQuickCreateSession) {
+                          setOpenMenuDirKey(null);
+                          setOpenQuickLaunchDirKey((prev) => (prev === dirKey ? null : dirKey));
+                        } else {
+                          onOpenNewWorkspace(dirGroup.dirPath);
+                        }
+                      }}
                       className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] font-medium text-ink transition-colors ${
                         !hostGroup.isRemote
-                          ? menuOpen
+                          ? anyPopoverOpen
                             ? "pr-14"
                             : "group-hover/dir:pr-14 group-focus-within/dir:pr-14"
                           : ""
@@ -862,7 +899,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <span
                           className={`ml-auto font-mono text-2xs text-ink-faint tabular-nums transition-opacity duration-150 ${
                             !hostGroup.isRemote
-                              ? menuOpen
+                              ? anyPopoverOpen
                                 ? "opacity-0"
                                 : "group-hover/dir:opacity-0 group-focus-within/dir:opacity-0"
                               : ""
@@ -875,7 +912,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     {!hostGroup.isRemote && (
                       <div
                         className={`absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity duration-150 ${
-                          menuOpen
+                          anyPopoverOpen
                             ? "pointer-events-auto opacity-100"
                             : "pointer-events-none opacity-0 group-hover/dir:pointer-events-auto group-hover/dir:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100"
                         }`}
@@ -883,13 +920,23 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <button
                           type="button"
                           data-testid={`sidebar-dir-new-${dirGroup.dirName}`}
-                          title={`在 ${dirGroup.dirName} 新建会话`}
+                          title={`在 ${dirGroup.dirName} 快速新建会话`}
+                          aria-haspopup={onQuickCreateSession ? "menu" : undefined}
+                          aria-expanded={onQuickCreateSession ? quickLaunchOpen : undefined}
                           onClick={(e) => {
                             e.stopPropagation();
                             setOpenMenuDirKey(null);
-                            onOpenNewWorkspace(dirGroup.dirPath);
+                            if (onQuickCreateSession) {
+                              setOpenQuickLaunchDirKey((prev) => (prev === dirKey ? null : dirKey));
+                            } else {
+                              onOpenNewWorkspace(dirGroup.dirPath);
+                            }
                           }}
-                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-tile-active hover:text-ink transition-colors"
+                          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
+                            quickLaunchOpen
+                              ? "bg-tile-active text-ink"
+                              : "text-ink-muted hover:bg-tile-active hover:text-ink"
+                          }`}
                         >
                           <Plus className="h-3.5 w-3.5" />
                         </button>
@@ -902,6 +949,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             aria-expanded={menuOpen}
                             onClick={(e) => {
                               e.stopPropagation();
+                              setOpenQuickLaunchDirKey(null);
                               setOpenMenuDirKey((prev) => (prev === dirKey ? null : dirKey));
                             }}
                             className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors ${
@@ -913,6 +961,77 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             <MoreVertical className="h-3.5 w-3.5" />
                           </button>
                         )}
+                      </div>
+                    )}
+                    {quickLaunchOpen && onQuickCreateSession && (
+                      <div
+                        role="menu"
+                        data-testid={`sidebar-dir-quick-launch-${dirGroup.dirName}`}
+                        className="cfx-popover-menu absolute right-1 top-full z-30 mt-1 min-w-[176px] rounded-md border border-line-strong bg-elev p-1 shadow-overlay"
+                      >
+                        <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">
+                          快速新建会话
+                        </div>
+                        {QUICK_LAUNCH_RUNTIMES.map((rt) => {
+                          const probe = probeByRuntime.get(rt.id);
+                          const unavailable = probe !== undefined && probe.available === false;
+                          const itemBusyKey = `${dirKey}:${rt.id}`;
+                          const isBusyItem = quickLaunchBusyKey === itemBusyKey;
+                          return (
+                            <button
+                              key={rt.id}
+                              type="button"
+                              role="menuitem"
+                              disabled={unavailable || quickLaunchBusyKey !== null}
+                              data-testid={`quick-launch-${rt.slug}-${dirGroup.dirName}`}
+                              onClick={() => {
+                                setOpenQuickLaunchDirKey(null);
+                                setQuickLaunchBusyKey(itemBusyKey);
+                                Promise.resolve(onQuickCreateSession(dirGroup.dirPath, rt.id)).finally(
+                                  () => setQuickLaunchBusyKey(null),
+                                );
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs text-ink hover:bg-tile-hover disabled:opacity-45 transition-colors"
+                            >
+                              <span className="inline-flex items-center gap-2">
+                                <RuntimeGlyph runtime={rt.id} size={13} />
+                                <span>{isBusyItem ? "启动中…" : rt.label}</span>
+                              </span>
+                              {unavailable && (
+                                <span className="text-2xs text-ink-faint">未检测到</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                        <div className="my-1 border-t border-line" />
+                        {canImport && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid={`quick-launch-import-${dirGroup.dirName}`}
+                            onClick={() => {
+                              setOpenQuickLaunchDirKey(null);
+                              onOpenImportSessions!(dirGroup.dirPath);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                          >
+                            <Download className="h-3.5 w-3.5 text-ink-faint" />
+                            <span>导入已有 CLI 会话…</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid={`quick-launch-advanced-${dirGroup.dirName}`}
+                          onClick={() => {
+                            setOpenQuickLaunchDirKey(null);
+                            onOpenNewWorkspace(dirGroup.dirPath);
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                        >
+                          <Plus className="h-3.5 w-3.5 text-ink-faint" />
+                          <span>高级新建 / Worktree…</span>
+                        </button>
                       </div>
                     )}
                     {menuOpen && hasOverflowMenu && (
@@ -959,7 +1078,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     <div className="cfx-acc-body">
                       <div className="cfx-acc-inner">
                         <div className="space-y-0.5 pt-0.5">
-                          {visibleRows.map((thread) => {
+                          {dirGroup.threads.map((thread) => {
                             const active = thread.id === activeThreadId;
                             const callInfo = callPartnerByThread.get(thread.id);
                             const hasPendingCall = pendingCallThreadIds.has(thread.id);
@@ -969,6 +1088,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             const previewPort = extractPreviewPort(thread.preview_url);
                             const isLocked = isThreadLocked(thread);
                             const isOnline = isServerOnline(thread);
+                            const canDismiss = Boolean(!hostGroup.isRemote && onDismissThread);
                             const dotCls =
                               pendingTotal > 0 || thread.state === "waiting_approval"
                                 ? "bg-warning animate-pulse"
@@ -981,143 +1101,148 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                       : "bg-neutral/50";
 
                             return (
-                              <button
-                                key={thread.id}
-                                type="button"
-                                data-testid={`sidebar-thread-${thread.id}`}
-                                onClick={() => onSelectThread(thread.id)}
-                                className={`flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
-                                  active
-                                    ? "border-line-strong bg-tile-active text-ink"
-                                    : isOnline || isLocked || thread.kind === "managed"
-                                      ? "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-                                      : "border-transparent bg-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
-                                }`}
-                              >
-                                <div className="flex items-center justify-between gap-1.5">
-                                  <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-                                    <span className="relative inline-flex shrink-0">
-                                      <RuntimeBadge
-                                        runtime={thread.runtime}
-                                        sourceVariant={thread.source_variant}
-                                        size="sm"
-                                        className={!isOnline && !isLocked && !active ? "opacity-75" : ""}
-                                      />
+                              <div key={thread.id} className="group/row relative">
+                                <button
+                                  type="button"
+                                  data-testid={`sidebar-thread-${thread.id}`}
+                                  onClick={() => onSelectThread(thread.id)}
+                                  className={`flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
+                                    canDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""
+                                  } ${
+                                    active
+                                      ? "border-line-strong bg-tile-active text-ink"
+                                      : isOnline || isLocked || thread.kind === "managed"
+                                        ? "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                                        : "border-transparent bg-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
+                                      <span className="relative inline-flex shrink-0">
+                                        <RuntimeBadge
+                                          runtime={thread.runtime}
+                                          sourceVariant={thread.source_variant}
+                                          size="sm"
+                                          className={!isOnline && !isLocked && !active ? "opacity-75" : ""}
+                                        />
+                                        <span
+                                          className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-rail ${dotCls}`}
+                                        />
+                                      </span>
                                       <span
-                                        className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-rail ${dotCls}`}
-                                      />
-                                    </span>
-                                    <span
-                                      className={`truncate ${
-                                        active ? "font-semibold text-ink" : ""
-                                      }`}
-                                    >
-                                      {thread.name}
-                                    </span>
-                                  </span>
-
-                                  {pendingTotal > 0 ? (
-                                    <span
-                                      data-testid={`sidebar-approval-badge-${thread.id}`}
-                                      className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                                    >
-                                      待批 {pendingTotal}
-                                    </span>
-                                  ) : isLocked ? (
-                                    <span
-                                      data-testid={`sidebar-lock-badge-${thread.id}`}
-                                      title={
-                                        thread.lock?.reason === "waiting_user_input"
-                                          ? "会话正在等待用户选择/输入，输入区已锁定"
-                                          : "会话运行中，输入区已锁定"
-                                      }
-                                      className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                                    >
-                                      <Lock className="h-2.5 w-2.5 animate-pulse" />
-                                      {thread.lock?.reason === "waiting_user_input"
-                                        ? "等待选择"
-                                        : "运行"}
-                                    </span>
-                                  ) : hostGroup.isRemote ? (
-                                    <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
-                                      远程
-                                    </span>
-                                  ) : thread.kind === "external" && isOnline ? (
-                                    <span
-                                      data-testid={`external-badge-${thread.id}`}
-                                      className="shrink-0 rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint"
-                                    >
-                                      Hook
-                                    </span>
-                                  ) : null}
-                                </div>
-
-                                <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
-                                  <span className="shrink-0">
-                                    {runtimeBaseLabel(thread.runtime)}
-                                  </span>
-                                  {(() => {
-                                    const tag = sourceVariantTag(thread.source_variant);
-                                    if (!tag) return null;
-                                    return (
-                                      <span
-                                        data-testid={`sidebar-source-variant-${thread.id}`}
-                                        className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
-                                          tag === "App" || tag === "IDE"
-                                            ? "bg-info-soft text-info"
-                                            : "bg-tile text-ink-faint"
+                                        className={`truncate ${
+                                          active ? "font-semibold text-ink" : ""
                                         }`}
                                       >
-                                        {tag}
+                                        {thread.name}
                                       </span>
-                                    );
-                                  })()}
-                                  {(thread.worktree_branch || thread.base_branch) && (
-                                    <>
-                                      <span>·</span>
-                                      <span className="truncate">
-                                        {thread.worktree_branch || thread.base_branch}
-                                      </span>
-                                    </>
-                                  )}
-                                  {prNum && (
-                                    <>
-                                      <span>·</span>
-                                      <span className="text-warning">PR {prNum}</span>
-                                    </>
-                                  )}
-                                  {previewPort && (
-                                    <>
-                                      <span>·</span>
-                                      <span>{previewPort}</span>
-                                    </>
-                                  )}
-                                </div>
-
-                                {callInfo && (
-                                  <div className="flex items-center justify-between gap-1 pl-6 text-2xs text-info">
-                                    <span className="truncate">⇄ {callInfo.partnerName}</span>
-                                    <span className="shrink-0 font-mono">
-                                      hop {callInfo.hop}/5
                                     </span>
+
+                                    {pendingTotal > 0 ? (
+                                      <span
+                                        data-testid={`sidebar-approval-badge-${thread.id}`}
+                                        className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
+                                      >
+                                        待批 {pendingTotal}
+                                      </span>
+                                    ) : isLocked ? (
+                                      <span
+                                        data-testid={`sidebar-lock-badge-${thread.id}`}
+                                        title={
+                                          thread.lock?.reason === "waiting_user_input"
+                                            ? "会话正在等待用户选择/输入，输入区已锁定"
+                                            : "会话运行中，输入区已锁定"
+                                        }
+                                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
+                                      >
+                                        <Lock className="h-2.5 w-2.5 animate-pulse" />
+                                        {thread.lock?.reason === "waiting_user_input"
+                                          ? "等待选择"
+                                          : "运行"}
+                                      </span>
+                                    ) : hostGroup.isRemote ? (
+                                      <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
+                                        远程
+                                      </span>
+                                    ) : thread.kind === "external" && isOnline ? (
+                                      <span
+                                        data-testid={`external-badge-${thread.id}`}
+                                        className="shrink-0 rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint"
+                                      >
+                                        Hook
+                                      </span>
+                                    ) : null}
                                   </div>
+
+                                  <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
+                                    <span className="shrink-0">
+                                      {runtimeBaseLabel(thread.runtime)}
+                                    </span>
+                                    {(() => {
+                                      const tag = sourceVariantTag(thread.source_variant);
+                                      if (!tag) return null;
+                                      return (
+                                        <span
+                                          data-testid={`sidebar-source-variant-${thread.id}`}
+                                          className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
+                                            tag === "App" || tag === "IDE"
+                                              ? "bg-info-soft text-info"
+                                              : "bg-tile text-ink-faint"
+                                          }`}
+                                        >
+                                          {tag}
+                                        </span>
+                                      );
+                                    })()}
+                                    {(thread.worktree_branch || thread.base_branch) && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="truncate">
+                                          {thread.worktree_branch || thread.base_branch}
+                                        </span>
+                                      </>
+                                    )}
+                                    {prNum && (
+                                      <>
+                                        <span>·</span>
+                                        <span className="text-warning">PR {prNum}</span>
+                                      </>
+                                    )}
+                                    {previewPort && (
+                                      <>
+                                        <span>·</span>
+                                        <span>{previewPort}</span>
+                                      </>
+                                    )}
+                                  </div>
+
+                                  {callInfo && (
+                                    <div className="flex items-center justify-between gap-1 pl-6 text-2xs text-info">
+                                      <span className="truncate">⇄ {callInfo.partnerName}</span>
+                                      <span className="shrink-0 font-mono">
+                                        hop {callInfo.hop}/5
+                                      </span>
+                                    </div>
+                                  )}
+                                </button>
+                                {canDismiss && (
+                                  <button
+                                    type="button"
+                                    data-testid={`sidebar-dismiss-thread-${thread.id}`}
+                                    aria-label="从列表移除会话"
+                                    title="从侧边栏移除（不删除本机记录文件，可随时重新导入）"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onDismissThread!(thread.id);
+                                    }}
+                                    className="pointer-events-none absolute right-1.5 top-2 inline-flex h-5 w-5 items-center justify-center rounded text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+                                  >
+                                    <X aria-hidden="true" className="h-3 w-3" />
+                                  </button>
                                 )}
-                              </button>
+                              </div>
                             );
                           })}
-
-                          {filter === "all" && (hiddenCount > 0 || (isExpanded && dirGroup.threads.length > cap)) && (
-                            <button
-                              type="button"
-                              data-testid={`dir-expand-more-${dirGroup.dirName}`}
-                              onClick={() =>
-                                setExpandedDirs((prev) => ({ ...prev, [dirKey]: !prev[dirKey] }))
-                              }
-                              className="w-full rounded px-2 py-1 text-left font-mono text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-                            >
-                              {isExpanded ? "收起历史会话" : `展开其余 ${hiddenCount} 条历史`}
-                            </button>
-                          )}
                         </div>
                       </div>
                     </div>
@@ -1131,7 +1256,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 key={hostKey}
                 data-testid={`sidebar-host-${hostGroup.host}`}
                 data-open={hostOpen ? "true" : "false"}
-                data-menu-open={openMenuDirKey?.startsWith(`dir:${hostGroup.host}:`) ? "true" : undefined}
+                data-menu-open={
+                  openMenuDirKey?.startsWith(`dir:${hostGroup.host}:`) ||
+                  openQuickLaunchDirKey?.startsWith(`dir:${hostGroup.host}:`)
+                    ? "true"
+                    : undefined
+                }
                 className="cfx-acc-group"
               >
                 <div className="cfx-acc-head flex items-center gap-1">

@@ -224,6 +224,8 @@ export const api = {
     request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
       method: "DELETE",
     }),
+  dismissThread: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
   listThreadEvents: (id: string, after = 0) =>
     request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
   sendPrompt: (
