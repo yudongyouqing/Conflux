@@ -7,6 +7,7 @@ import type {
   TakeoverMode,
 } from "@conflux/shared";
 import {
+  ArrowLeft,
   Check,
   Folder,
   FolderOpen,
@@ -98,6 +99,7 @@ export function SettingsView({
   localHostname,
   projects,
   onRefreshWorkspace,
+  onDoneProjects,
 }: SettingsViewProps) {
   const qc = useQueryClient();
   const settingsQuery = useSettings();
@@ -436,58 +438,29 @@ export function SettingsView({
   return (
     <div
       data-testid="settings-view"
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface md:flex-row"
     >
-      {/* Top 40px Breadcrumb Header */}
-      <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-line bg-paper px-4">
-        <div className="flex min-w-0 items-center gap-2 text-xs">
-          <strong className="font-semibold text-ink">系统设置</strong>
-          <span className="text-ink-faint">/</span>
-          <span className="truncate text-ink-muted">{TAB_LABELS[activeTab]}</span>
-        </div>
-        {notice && (
-          <span
-            role="status"
-            data-testid="settings-notice"
-            className="shrink-0 rounded-md bg-success-soft px-2.5 py-0.5 text-2xs font-medium text-success"
-          >
-            {notice}
-          </span>
-        )}
-      </header>
-
-      {/* Narrow-viewport horizontal tab strip (< md) so 390px never overflows */}
-      <nav
-        aria-label="设置分类"
-        className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-paper/70 px-3 py-1.5 md:hidden"
+      {/* Contextual Left Sidebar (md+): directly replaces WorkspaceSidebar next to ActivityRail */}
+      <aside
+        aria-label="设置分组导航"
+        className="hidden w-[272px] shrink-0 flex-col border-r border-line bg-paper md:flex"
       >
-        {allTabs.map((item) => {
-          const Icon = item.icon;
-          const active = activeTab === item.id;
-          return (
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
+          <span className="text-xs font-semibold text-ink-muted">系统设置</span>
+          {onDoneProjects && (
             <button
-              key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
-                active
-                  ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                  : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-              }`}
+              data-testid="settings-back-workspace-btn"
+              onClick={onDoneProjects}
+              className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
             >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{item.label}</span>
+              <ArrowLeft className="h-3 w-3" />
+              <span>工作区</span>
             </button>
-          );
-        })}
-      </nav>
+          )}
+        </div>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Categorized Navigation (md+) */}
-        <nav
-          aria-label="设置分组导航"
-          className="hidden w-52 shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-line bg-paper/55 px-2.5 py-4 md:flex"
-        >
+        <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-3">
           <div className="px-2.5 pb-1 text-2xs font-semibold text-ink-faint">通用</div>
           {generalTabs.map((item) => {
             const Icon = item.icon;
@@ -529,6 +502,53 @@ export function SettingsView({
                 <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
                 <span className="truncate">{item.label}</span>
                 {item.dot && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-success" />}
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* Right Main Column */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Top 40px Header aligned with left sidebar header */}
+        <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-line bg-paper px-4">
+          <div className="flex min-w-0 items-center gap-2 text-xs">
+            <strong className="font-semibold text-ink md:hidden">系统设置</strong>
+            <span className="text-ink-faint md:hidden">/</span>
+            <span className="truncate font-semibold text-ink">{TAB_LABELS[activeTab]}</span>
+          </div>
+          {notice && (
+            <span
+              role="status"
+              data-testid="settings-notice"
+              className="shrink-0 rounded-md bg-success-soft px-2.5 py-0.5 text-2xs font-medium text-success"
+            >
+              {notice}
+            </span>
+          )}
+        </header>
+
+        {/* Narrow-viewport horizontal tab strip (< md) so 390px never overflows */}
+        <nav
+          aria-label="设置分类"
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-paper/70 px-3 py-1.5 md:hidden"
+        >
+          {allTabs.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+                  active
+                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
+                    : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{item.label}</span>
               </button>
             );
           })}
@@ -1355,39 +1375,39 @@ export function SettingsView({
             )}
           </div>
         </div>
-      </div>
 
-      {/* Unified Floating Frosted Unsaved-Changes Bar */}
-      {isDirty && form && (
-        <div
-          data-testid="settings-save-bar"
-          className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-4 md:left-52"
-        >
-          <div className="cfx-glass pointer-events-auto flex items-center gap-3 rounded-xl border border-line-strong px-3.5 py-2 text-xs">
-            <span className="text-ink-muted">有未保存的配置更改</span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="settings-reset-btn"
-                onClick={handleResetForm}
-                className="h-7 rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
-              >
-                还原
-              </button>
-              <button
-                type="button"
-                data-testid="settings-save-btn"
-                disabled={saving}
-                onClick={() => void handleSaveSettings()}
-                className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
-              >
-                <Save className="h-3 w-3" />
-                <span>{saving ? "保存中..." : "保存更改"}</span>
-              </button>
+        {/* Unified Floating Frosted Unsaved-Changes Bar */}
+        {isDirty && form && (
+          <div
+            data-testid="settings-save-bar"
+            className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-4"
+          >
+            <div className="cfx-glass pointer-events-auto flex items-center gap-3 rounded-xl border border-line-strong px-3.5 py-2 text-xs">
+              <span className="text-ink-muted">有未保存的配置更改</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="settings-reset-btn"
+                  onClick={handleResetForm}
+                  className="h-7 rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                >
+                  还原
+                </button>
+                <button
+                  type="button"
+                  data-testid="settings-save-btn"
+                  disabled={saving}
+                  onClick={() => void handleSaveSettings()}
+                  className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+                >
+                  <Save className="h-3 w-3" />
+                  <span>{saving ? "保存中..." : "保存更改"}</span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

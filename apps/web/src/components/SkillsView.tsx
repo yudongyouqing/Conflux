@@ -7,6 +7,7 @@ import type {
   SkillScope,
 } from "@conflux/shared";
 import {
+  ArrowLeft,
   Check,
   Copy,
   Edit3,
@@ -59,7 +60,11 @@ function syncStateBadge(dep: SkillDeployment): { label: string; cls: string } {
   return { label: "已本地定制", cls: "bg-warning-soft text-warning" };
 }
 
-export function SkillsView() {
+interface SkillsViewProps {
+  onBackToWorkspace?: () => void;
+}
+
+export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
   const qc = useQueryClient();
   const inventoryQuery = useSkillsInventory(true);
   const skills = useMemo(() => inventoryQuery.data?.skills ?? [], [inventoryQuery.data]);
@@ -94,19 +99,6 @@ export function SkillsView() {
       setDeployProjectId(projects[0].id);
     }
   }, [projects, deployProjectId]);
-
-  const agentCounts = useMemo(() => {
-    const counts: Record<SkillAgent, number> = {
-      shared: 0,
-      claude: 0,
-      codex: 0,
-      antigravity: 0,
-    };
-    for (const s of skills) {
-      for (const a of s.agents) counts[a] += 1;
-    }
-    return counts;
-  }, [skills]);
 
   const filteredSkills = useMemo<SkillInventoryEntry[]>(() => {
     const needle = search.trim().toLowerCase();
@@ -266,30 +258,37 @@ export function SkillsView() {
   return (
     <div
       data-testid="skills-view"
-      className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface text-ink"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row"
     >
-      {/* Left Column: Agent x Scope Filter & Skill Inventory List */}
-      <aside className="flex w-80 shrink-0 flex-col border-r border-line bg-paper lg:w-96">
-        <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-3.5">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-accent" />
-            <span className="text-xs font-semibold text-ink">本机 Skills 管理</span>
-            <span
-              data-testid="skills-total-count"
-              className="rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-muted"
-            >
-              {filteredSkills.length}/{skills.length}
-            </span>
+      {/* Contextual Left Sidebar: directly replaces WorkspaceSidebar next to ActivityRail */}
+      <aside className="flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+            <span className="truncate text-xs font-semibold text-ink-muted">Skills 管理</span>
           </div>
-          <button
-            type="button"
-            data-testid="skills-refresh-btn"
-            onClick={() => void refreshInventory()}
-            title="重新扫描本机 Skills"
-            className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${inventoryQuery.isFetching ? "animate-spin" : ""}`} />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {onBackToWorkspace && (
+              <button
+                type="button"
+                data-testid="skills-back-workspace-btn"
+                onClick={onBackToWorkspace}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+              >
+                <ArrowLeft className="h-3 w-3" />
+                <span>工作区</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="skills-refresh-btn"
+              onClick={() => void refreshInventory()}
+              title="重新扫描本机 Skills"
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${inventoryQuery.isFetching ? "animate-spin" : ""}`} />
+            </button>
+          </div>
         </div>
 
         {/* Search Input */}
@@ -321,7 +320,7 @@ export function SkillsView() {
                   : "border-transparent bg-elev text-ink-muted hover:text-ink"
               }`}
             >
-              全部 ({skills.length})
+              全部
             </button>
             {ALL_AGENTS.map((a) => (
               <button
@@ -335,7 +334,7 @@ export function SkillsView() {
                     : "border-transparent bg-elev text-ink-muted hover:text-ink"
                 }`}
               >
-                {AGENT_META[a].short} ({agentCounts[a]})
+                {AGENT_META[a].short}
               </button>
             ))}
           </div>
@@ -423,10 +422,11 @@ export function SkillsView() {
                     <span className="truncate font-mono text-xs font-semibold text-ink">
                       {entry.skill_name}
                     </span>
-                    <span className="shrink-0 font-mono text-2xs text-ink-faint">
-                      {entry.enabled_count} 启用
-                      {entry.disabled_count > 0 ? ` · ${entry.disabled_count} 禁用` : ""}
-                    </span>
+                    {entry.disabled_count > 0 && (
+                      <span className="shrink-0 rounded bg-warning-soft px-1.5 py-0.2 text-2xs text-warning">
+                        含禁用
+                      </span>
+                    )}
                   </div>
                   {entry.description && (
                     <p className="line-clamp-2 text-2xs text-ink-faint">{entry.description}</p>
@@ -449,7 +449,7 @@ export function SkillsView() {
                     {projCount > 0 && (
                       <span className="inline-flex items-center gap-0.5 rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
                         <Folder className="h-2.5 w-2.5" />
-                        {projCount} 项目
+                        项目
                       </span>
                     )}
                   </div>
@@ -499,9 +499,6 @@ export function SkillsView() {
                 <h1 className="font-mono text-base font-semibold text-ink">
                   {selectedSkill.skill_name}
                 </h1>
-                <span className="rounded bg-elev px-2 py-0.5 font-mono text-2xs text-ink-muted">
-                  共 {selectedSkill.deployments.length} 处部署
-                </span>
               </div>
               {selectedSkill.description && (
                 <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">

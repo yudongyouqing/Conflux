@@ -832,5 +832,20 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       false,
       `expected header not to duplicate provenance as "AGY IDE" + "IDE": ${headerText}`,
     );
+
+    // Switching to Settings collapses WorkspaceSidebar so Settings owns the left sidebar slot cleanly.
+    const wsSidebar = view.getByTestId("workspace-sidebar");
+    assert.equal(wsSidebar.className.includes("is-collapsed"), false);
+    fireEvent.click(view.getByTestId("rail-settings-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-view"));
+      assert.ok(wsSidebar.className.includes("is-collapsed"));
+    });
+
+    // Returning from Settings restores WorkspaceSidebar.
+    fireEvent.click(view.getByTestId("settings-back-workspace-btn"));
+    await waitFor(() => {
+      assert.equal(wsSidebar.className.includes("is-collapsed"), false);
+    });
   });
 });

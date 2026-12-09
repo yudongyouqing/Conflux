@@ -346,7 +346,14 @@ export default function App() {
   );
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenConnect = useCallback(() => setConnectOpen(true), []);
-  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((v) => !v), []);
+  const handleToggleSidebar = useCallback(() => {
+    if (screen !== "workspace") {
+      setScreen("workspace");
+      setSidebarCollapsed(false);
+      return;
+    }
+    setSidebarCollapsed((v) => !v);
+  }, [screen]);
   const handleOpenNewWorkspace = useCallback(
     (prefillDir?: string) => setNewWsModal({ open: true, prefillDir }),
     [],
@@ -422,6 +429,7 @@ export default function App() {
   }, [prDetail.data]);
 
   const isMacDesktop = isMacDesktopShell();
+  const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
   return (
     <div
@@ -434,7 +442,7 @@ export default function App() {
         <ActivityRail
           screen={screen}
           activeCallCount={activeCalls.length}
-          sidebarCollapsed={sidebarCollapsed}
+          sidebarCollapsed={workspaceSidebarCollapsed}
           onSelectScreen={setScreen}
           onOpenCommandPalette={handleOpenCommandPalette}
           onOpenConnect={handleOpenConnect}
@@ -442,9 +450,10 @@ export default function App() {
           onToggleSidebar={handleToggleSidebar}
         />
 
-        {/* 2. Smooth Collapsible 272px Host -> Dir -> Workspace Sidebar */}
+        {/* 2. Contextual Left Sidebar: Workspace tree stays active on Workspace screen;
+            Settings / Skills / Graph take over the full left-to-right canvas cleanly. */}
         <WorkspaceSidebar
-          collapsed={sidebarCollapsed}
+          collapsed={workspaceSidebarCollapsed}
           projects={projects}
           threads={threads}
           activeCalls={activeCalls}
@@ -768,7 +777,7 @@ export default function App() {
           {/* SCREEN B2: LOCAL SKILL MANAGER */}
           {screen === "skills" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载 Skills 管理台...</div>}>
-              <SkillsView />
+              <SkillsView onBackToWorkspace={() => setScreen("workspace")} />
             </Suspense>
           )}
 
