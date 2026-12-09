@@ -12,3 +12,4 @@
 
 - `npm run test:process-e2e -w apps/server` 需串行运行（并发套件负载会超出 2 秒进程探测超时）。
 - 跨机 HTTP 访问需显式传 `-H 0.0.0.0`。
+- 每个本地仓库执行一次 `npm run hooks:install` 即可在 `dev`/`main` 合并后自动清理旧残留并替换最新本地桌面包（`npm run refresh:desktop`；临时跳过可设 `CONFLUX_SKIP_POST_MERGE_REFRESH=1`）。
