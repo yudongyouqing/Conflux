@@ -19,6 +19,8 @@ export function useWorkspaceTree() {
   return useQuery({
     queryKey: ["workspace-tree"],
     queryFn: api.getWorkspaceTree,
+    // SSE invalidations keep this fresh; remounts within the window reuse cache.
+    staleTime: 5_000,
     refetchInterval,
   });
 }
@@ -56,6 +58,7 @@ export function useThreadDetail(threadId: string | null) {
     queryKey: ["thread-detail", threadId],
     queryFn: () => api.getThreadDetail(threadId!),
     enabled: Boolean(threadId),
+    staleTime: 10_000,
     refetchInterval,
   });
 }
@@ -66,6 +69,7 @@ export function useThreadEvents(threadId: string | null) {
     queryKey: ["thread-events", threadId],
     queryFn: () => api.listThreadEvents(threadId!),
     enabled: Boolean(threadId),
+    staleTime: 5_000,
     refetchInterval,
   });
 }
@@ -76,6 +80,7 @@ export function useThreadGitStatus(threadId: string | null) {
     queryKey: ["thread-git-status", threadId],
     queryFn: () => api.getGitStatus(threadId!),
     enabled: Boolean(threadId),
+    staleTime: 10_000,
     refetchInterval,
   });
 }
@@ -93,6 +98,7 @@ export function useThreadPrDetail(threadId: string | null) {
     queryKey: ["thread-pr-detail", threadId],
     queryFn: () => api.getPrDetail(threadId!),
     enabled: Boolean(threadId),
+    staleTime: 30_000,
     refetchInterval: 30_000,
   });
 }
@@ -337,6 +343,7 @@ export function useTemplates() {
   return useQuery({
     queryKey: ["templates"],
     queryFn: api.listTemplates,
+    staleTime: 30_000,
   });
 }
 
@@ -344,6 +351,7 @@ export function useSettings() {
   return useQuery({
     queryKey: ["settings"],
     queryFn: api.getSettings,
+    staleTime: 30_000,
   });
 }
 
@@ -380,6 +388,7 @@ export function useFederationNodes(enabled = true) {
     queryKey: ["federation-nodes"],
     queryFn: api.getFederationNodes,
     enabled,
+    staleTime: 15_000,
     refetchInterval,
   });
 }
