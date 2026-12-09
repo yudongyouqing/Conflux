@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentThread,
   ApprovalMode,
@@ -785,6 +785,53 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
   return segments;
 }
 
+/** First-frame segment budget for large transcripts before the next-frame expansion. */
+const INITIAL_VISIBLE_SEGMENTS = 24;
+
+/**
+ * Off-screen transcript segments skip markdown layout/paint entirely in
+ * Chromium/WebView2; the intrinsic-size hint reserves a plausible row height
+ * so scrollbar geometry stays stable while content is skipped.
+ */
+const SEGMENT_CONTAINMENT_STYLE = {
+  contentVisibility: "auto",
+  containIntrinsicSize: "auto 120px",
+} as const;
+
+/** True when any text surface of a block matches the lowercased needle. */
+function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean {
+  if (block.type === "tool_pair") {
+    return [
+      block.use.text,
+      block.use.tool_name ?? "",
+      block.use.tool_input ?? "",
+      block.result?.text ?? "",
+    ].some((hay) => hay.toLowerCase().includes(needle));
+  }
+  return (
+    block.item.text.toLowerCase().includes(needle) ||
+    (block.item.tool_name ?? "").toLowerCase().includes(needle) ||
+    (block.item.tool_input ?? "").toLowerCase().includes(needle)
+  );
+}
+
+/** A process group matches when any of its inner blocks does. */
+function segmentMatchesNeedle(segment: TranscriptSegment, needle: string): boolean {
+  if (segment.type === "process") {
+    return segment.blocks.some((b) => transcriptBlockMatches(b, needle));
+  }
+  return transcriptBlockMatches(segment.block, needle);
+}
+
+function transcriptSegmentKey(segment: TranscriptSegment): string {
+  if (segment.type === "process") {
+    const first = segment.blocks[0];
+    return `process-${first.type === "item" ? first.item.id : first.use.id}`;
+  }
+  const block = segment.block;
+  return block.type === "tool_pair" ? block.use.id : block.item.id;
+}
+
 /** Collapsed disclosure covering a run of transcript thinking + tool steps. */
 function ThinkingProcessGroup({
   blocks,
@@ -877,8 +924,13 @@ function CopyableTextRow({
   );
 }
 
-/** Read-only stream of an externally observed session's on-disk transcript. */
-function TranscriptView({
+/**
+ * Read-only stream of an externally observed session's on-disk transcript.
+ * Memoized with derived-state memos so composer typing never re-runs the
+ * grouping/filtering pipeline, plus progressive first-frame rendering for
+ * large transcripts.
+ */
+const TranscriptView = memo(function TranscriptView({
   items,
   runtime,
   filterText,
@@ -897,27 +949,38 @@ function TranscriptView({
   // tool pair keeps the whole card (with its status badge) intact, and a hit
   // anywhere inside a process group keeps — and expands — the whole run.
   const needle = filterText.trim().toLowerCase();
-  const blockMatches = (block: TranscriptBlock): boolean => {
-    if (!needle) return true;
-    if (block.type === "tool_pair") {
-      return [block.use.text, block.use.tool_name ?? "", block.use.tool_input ?? "", block.result?.text ?? ""].some(
-        (hay) => hay.toLowerCase().includes(needle),
-      );
-    }
-    return (
-      block.item.text.toLowerCase().includes(needle) ||
-      (block.item.tool_name ?? "").toLowerCase().includes(needle) ||
-      (block.item.tool_input ?? "").toLowerCase().includes(needle)
-    );
-  };
-  const segmentMatches = (segment: TranscriptSegment): boolean => {
-    if (!needle) return true;
-    if (segment.type === "process") return segment.blocks.some(blockMatches);
-    return blockMatches(segment.block);
-  };
-  const visibleSegments = buildTranscriptSegments(groupTranscriptBlocks(items)).filter(
-    segmentMatches,
+  const groupedSegments = useMemo(
+    () => buildTranscriptSegments(groupTranscriptBlocks(items)),
+    [items],
   );
+  const visibleSegments = useMemo(
+    () => (needle ? groupedSegments.filter((s) => segmentMatchesNeedle(s, needle)) : groupedSegments),
+    [groupedSegments, needle],
+  );
+
+  // Progressive first frame: an unfiltered transcript longer than the initial
+  // budget renders only its newest slice, then expands to the full stream on
+  // the next animation frame so opening a thread paints immediately instead
+  // of paying full markdown layout up front. Filtering always renders every
+  // matching segment right away.
+  const progressive = !needle && visibleSegments.length > INITIAL_VISIBLE_SEGMENTS;
+  const [expanded, setExpanded] = useState(false);
+  const firstItemId = items[0]?.id ?? "";
+  useEffect(() => {
+    setExpanded(false);
+    if (!progressive) return;
+    if (typeof requestAnimationFrame === "function") {
+      const raf = requestAnimationFrame(() => setExpanded(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    const timer = setTimeout(() => setExpanded(true), 0);
+    return () => clearTimeout(timer);
+  }, [firstItemId, progressive]);
+  const renderedSegments =
+    progressive && !expanded
+      ? visibleSegments.slice(-INITIAL_VISIBLE_SEGMENTS)
+      : visibleSegments;
+
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
@@ -932,83 +995,81 @@ function TranscriptView({
       </div>
     );
   }
+  const renderSegment = (segment: TranscriptSegment) => {
+    if (segment.type === "process") {
+      return (
+        <ThinkingProcessGroup
+          blocks={segment.blocks}
+          autoExpand={Boolean(needle)}
+          toolsOpen={toolsOpen}
+          expandNonce={expandNonce}
+          onCopyItem={onCopyItem}
+        />
+      );
+    }
+    const block = segment.block;
+    if (block.type === "tool_pair") {
+      if (isTranscriptUserInputTool(block.use.tool_name)) {
+        return (
+          <TranscriptChoiceCard
+            use={block.use}
+            result={block.result}
+          />
+        );
+      }
+      return (
+        <TranscriptToolPairCard
+          key={`${block.use.id}-${expandNonce}`}
+          use={block.use}
+          result={block.result}
+          defaultOpen={toolsOpen}
+          onCopy={onCopyItem}
+        />
+      );
+    }
+    const item = block.item;
+    if (item.kind === "thinking") {
+      return <ThinkingRow text={item.text} />;
+    }
+    if (item.kind === "tool_use" || item.kind === "tool_result") {
+      return <TranscriptToolRow item={item} />;
+    }
+    if (item.kind === "summary") {
+      return <div className="font-mono text-2xs text-ink-faint">{item.text}</div>;
+    }
+    if (item.role === "user") {
+      return (
+        <CopyableTextRow text={item.text} onCopy={onCopyItem}>
+          <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
+            <MarkdownText>{item.text}</MarkdownText>
+          </div>
+        </CopyableTextRow>
+      );
+    }
+    return (
+      <CopyableTextRow text={item.text} onCopy={onCopyItem}>
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
+            <RuntimeGlyph runtime={runtime} size={12} />
+            <span className="font-medium text-ink-muted">外部会话</span>
+          </div>
+          <div className="text-[13.5px] leading-relaxed text-ink">
+            <MarkdownText>{item.text}</MarkdownText>
+          </div>
+        </div>
+      </CopyableTextRow>
+    );
+  };
   return (
     <div data-testid="thread-transcript-view" className="space-y-4">
-      {visibleSegments.map((segment) => {
-        if (segment.type === "process") {
-          const first = segment.blocks[0];
-          return (
-            <ThinkingProcessGroup
-              key={`process-${first.type === "item" ? first.item.id : first.use.id}`}
-              blocks={segment.blocks}
-              autoExpand={Boolean(needle)}
-              toolsOpen={toolsOpen}
-              expandNonce={expandNonce}
-              onCopyItem={onCopyItem}
-            />
-          );
-        }
-        const block = segment.block;
-        if (block.type === "tool_pair") {
-          if (isTranscriptUserInputTool(block.use.tool_name)) {
-            return (
-              <TranscriptChoiceCard
-                key={block.use.id}
-                use={block.use}
-                result={block.result}
-              />
-            );
-          }
-          return (
-            <TranscriptToolPairCard
-              key={`${block.use.id}-${expandNonce}`}
-              use={block.use}
-              result={block.result}
-              defaultOpen={toolsOpen}
-              onCopy={onCopyItem}
-            />
-          );
-        }
-        const item = block.item;
-        if (item.kind === "thinking") {
-          return <ThinkingRow key={item.id} text={item.text} />;
-        }
-        if (item.kind === "tool_use" || item.kind === "tool_result") {
-          return <TranscriptToolRow key={item.id} item={item} />;
-        }
-        if (item.kind === "summary") {
-          return (
-            <div key={item.id} className="font-mono text-2xs text-ink-faint">
-              {item.text}
-            </div>
-          );
-        }
-        if (item.role === "user") {
-          return (
-            <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
-              <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
-                <MarkdownText>{item.text}</MarkdownText>
-              </div>
-            </CopyableTextRow>
-          );
-        }
-        return (
-          <CopyableTextRow key={item.id} text={item.text} onCopy={onCopyItem}>
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-                <RuntimeGlyph runtime={runtime} size={12} />
-                <span className="font-medium text-ink-muted">外部会话</span>
-              </div>
-              <div className="text-[13.5px] leading-relaxed text-ink">
-                <MarkdownText>{item.text}</MarkdownText>
-              </div>
-            </div>
-          </CopyableTextRow>
-        );
-      })}
+      {renderedSegments.map((segment) => (
+        <div key={transcriptSegmentKey(segment)} style={SEGMENT_CONTAINMENT_STYLE}>
+          {renderSegment(segment)}
+        </div>
+      ))}
     </div>
   );
-}
+});
 
 function PeerCallCard({
   call,
@@ -1201,12 +1262,14 @@ export function AgentWorkbench({
   const [expandNonce, setExpandNonce] = useState(0);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
-  const copyTranscriptText = (text: string) => {
+  // Stable identity so the memoized TranscriptView skips re-rendering on
+  // unrelated parent state changes (e.g. composer typing).
+  const copyTranscriptText = useCallback((text: string) => {
     void navigator.clipboard?.writeText(text).then(() => {
       setCopiedNotice(true);
       setTimeout(() => setCopiedNotice(false), 1400);
     });
-  };
+  }, []);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const initialScrollDoneRef = useRef(false);
