@@ -1,5 +1,5 @@
 use std::env;
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -18,6 +18,7 @@ use tauri::{
 };
 
 const DEFAULT_PORT: u16 = 9527;
+const FALLBACK_PORTS: &[u16] = &[19527, 29527, 39527];
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
 #[cfg(any(target_os = "macos", test))]
 const MACOS_TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
@@ -72,6 +73,67 @@ pub fn build_app_url(port: u16) -> String {
 pub fn check_port_listening(port: u16, timeout_ms: u64) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
+}
+
+pub fn can_bind_port(bind_host: &str, port: u16) -> bool {
+    TcpListener::bind((bind_host, port)).is_ok()
+}
+
+pub fn pick_ephemeral_port(bind_host: &str) -> Option<u16> {
+    TcpListener::bind((bind_host, 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|addr| addr.port())
+}
+
+/// Choose the port for launching or reusing the local Conflux server.
+///
+/// Honors explicit `CONFLUX_PORT` verbatim; otherwise prefers `DEFAULT_PORT`
+/// and automatically falls back when `DEFAULT_PORT` is neither listening nor
+/// bindable (for example when Windows Hyper-V/WinNAT excludes port 9527).
+pub fn select_launch_port_with<L, B, E>(
+    explicit_raw: Option<&str>,
+    is_listening: L,
+    is_bindable: B,
+    ephemeral: E,
+) -> u16
+where
+    L: Fn(u16) -> bool,
+    B: Fn(u16) -> bool,
+    E: Fn() -> Option<u16>,
+{
+    let explicit = explicit_raw
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    if let Some(p) = explicit {
+        return p;
+    }
+
+    if is_listening(DEFAULT_PORT) || is_bindable(DEFAULT_PORT) {
+        return DEFAULT_PORT;
+    }
+
+    for &candidate in FALLBACK_PORTS {
+        if is_listening(candidate) {
+            return candidate;
+        }
+    }
+    for &candidate in FALLBACK_PORTS {
+        if is_bindable(candidate) {
+            return candidate;
+        }
+    }
+
+    ephemeral().unwrap_or(DEFAULT_PORT)
+}
+
+fn select_launch_port(explicit_raw: Option<&str>, bind_host: &str) -> u16 {
+    select_launch_port_with(
+        explicit_raw,
+        |p| check_port_listening(p, 120),
+        |p| can_bind_port(bind_host, p),
+        || pick_ephemeral_port(bind_host),
+    )
 }
 
 /// Classify WebView navigation targets: only the local Conflux origin stays inside
@@ -159,12 +221,37 @@ pub fn resolve_web_dist_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
+/// so child processes like Node.js receive standard paths (Node.js fails
+/// `realpathSync` with `EISDIR` when passed `\\?\C:\...` as an entry script).
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    raw.to_string()
+}
+
+fn normalize_host_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        return PathBuf::from(strip_windows_verbatim_prefix(&path.to_string_lossy()));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        path
+    }
+}
+
 fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(res_dir) = app.path().resource_dir() {
-        roots.push(res_dir);
+        roots.push(normalize_host_path(res_dir));
     }
     if let Ok(exe) = env::current_exe() {
+        let exe = normalize_host_path(exe);
         if let Some(parent) = exe.parent() {
             roots.push(parent.to_path_buf());
             for ancestor in parent.ancestors().take(5) {
@@ -173,6 +260,7 @@ fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
         }
     }
     if let Ok(cwd) = env::current_dir() {
+        let cwd = normalize_host_path(cwd);
         roots.push(cwd.clone());
         for ancestor in cwd.ancestors().take(4) {
             roots.push(ancestor.to_path_buf());
@@ -185,29 +273,29 @@ fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
     {
-        roots.push(repo_root.to_path_buf());
+        roots.push(normalize_host_path(repo_root.to_path_buf()));
     }
     roots
 }
 
 fn discover_server_entry(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("CONFLUX_SERVER_ENTRY") {
-        let p = PathBuf::from(explicit.trim());
+        let p = normalize_host_path(PathBuf::from(explicit.trim()));
         if p.is_file() {
             return Some(p);
         }
     }
-    resolve_server_entry_from_roots(&candidate_roots(app))
+    resolve_server_entry_from_roots(&candidate_roots(app)).map(normalize_host_path)
 }
 
 fn discover_web_dist(app: &AppHandle) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("CONFLUX_WEB_DIST") {
-        let p = PathBuf::from(explicit.trim());
+        let p = normalize_host_path(PathBuf::from(explicit.trim()));
         if p.join("index.html").is_file() {
             return Some(p);
         }
     }
-    resolve_web_dist_from_roots(&candidate_roots(app))
+    resolve_web_dist_from_roots(&candidate_roots(app)).map(normalize_host_path)
 }
 
 /// Locate a usable Node.js binary: checks explicit override, PATH entries, and
@@ -416,11 +504,12 @@ fn set_native_theme(app: AppHandle, mode: String) {
 }
 
 pub fn run() {
-    let port = resolve_port(env::var("CONFLUX_PORT").ok().as_deref());
     let bind_host = env::var("CONFLUX_HOST")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BIND_HOST.to_string());
+    let explicit_port = env::var("CONFLUX_PORT").ok();
+    let port = select_launch_port(explicit_port.as_deref(), &bind_host);
 
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -583,7 +672,6 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::fs;
-    use std::net::TcpListener;
 
     #[test]
     fn resolves_default_and_custom_ports() {
@@ -593,6 +681,40 @@ mod tests {
         assert_eq!(resolve_port(Some("invalid")), 9527);
         assert_eq!(resolve_port(Some("19527")), 19527);
         assert_eq!(build_app_url(9527), "http://127.0.0.1:9527/");
+    }
+
+    #[test]
+    fn selects_fallback_port_when_default_port_is_excluded_or_unusable() {
+        // Explicit override always wins.
+        assert_eq!(
+            select_launch_port_with(Some("28888"), |_| false, |_| false, || Some(40000)),
+            28888
+        );
+        // Reuse default port when already listening.
+        assert_eq!(
+            select_launch_port_with(None, |p| p == 9527, |_| false, || Some(40000)),
+            9527
+        );
+        // Use default port when bindable.
+        assert_eq!(
+            select_launch_port_with(None, |_| false, |p| p == 9527, || Some(40000)),
+            9527
+        );
+        // When default port is excluded/unusable, reuse a listening fallback before binding a new one.
+        assert_eq!(
+            select_launch_port_with(None, |p| p == 29527, |p| p == 19527, || Some(40000)),
+            29527
+        );
+        // When default port is excluded/unusable and none are listening, pick the first bindable fallback.
+        assert_eq!(
+            select_launch_port_with(None, |_| false, |p| p == 19527 || p == 29527, || Some(40000)),
+            19527
+        );
+        // When all fixed fallbacks are unavailable, fall back to OS ephemeral port.
+        assert_eq!(
+            select_launch_port_with(None, |_| false, |_| false, || Some(45678)),
+            45678
+        );
     }
 
     #[test]
@@ -716,5 +838,21 @@ mod tests {
         let img = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG).expect("valid PNG tray template");
         assert_eq!(img.width(), 44);
         assert_eq!(img.height(), 44);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_path_prefixes_for_node_entrypoints() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\alice\Programs\Conflux\resources\server\dist\index.js"),
+            r"C:\Users\alice\Programs\Conflux\resources\server\dist\index.js"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\Conflux\index.js"),
+            r"\\server\share\Conflux\index.js"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/Applications/Conflux.app/Contents/Resources/server/dist/index.js"),
+            "/Applications/Conflux.app/Contents/Resources/server/dist/index.js"
+        );
     }
 }
