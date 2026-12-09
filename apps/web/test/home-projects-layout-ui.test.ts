@@ -659,4 +659,66 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     const newBtn = view.getByTestId("sidebar-new-workspace-btn");
     assert.ok(newBtn.className.includes("cfx-tactile-primary"));
   });
+
+  it("App top header deduplicates runtime provenance when a branchless thread has source_variant", async () => {
+    const project = makeProject();
+    const thread = makeThread({
+      id: "thr-agy-ide",
+      name: "AGY Session",
+      runtime: "antigravity",
+      source_variant: "antigravity-ide",
+      worktree_branch: null,
+      base_branch: null,
+    });
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) return jsonRes({ branch: "", files: [], is_git_repo: false });
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/threads/thr-agy-ide/events")) return jsonRes({ events: [] });
+      if (url.includes("/threads/thr-agy-ide")) {
+        return jsonRes({ thread, runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+
+    await waitFor(() => {
+      const strip = view.getByTestId("workspace-top-tabstrip");
+      assert.ok(strip.textContent?.includes("AGY Session"));
+    });
+
+    const headerText = view.getByTestId("workspace-top-tabstrip").textContent ?? "";
+    assert.ok(headerText.includes("AGY"), `expected base runtime label in header: ${headerText}`);
+    assert.ok(headerText.includes("IDE"), `expected provenance tag in header: ${headerText}`);
+    assert.equal(
+      headerText.includes("AGY IDE"),
+      false,
+      `expected header not to duplicate provenance as "AGY IDE" + "IDE": ${headerText}`,
+    );
+  });
 });
