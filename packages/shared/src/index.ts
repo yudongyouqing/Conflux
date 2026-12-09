@@ -166,6 +166,8 @@ export interface AgentThread {
   mica_pane_id?: number | null;
   /** How this thread became known to Conflux. */
   origin?: ThreadOrigin;
+  /** When the user explicitly imported this session via the archive import flow. */
+  imported_at?: string | null;
   /** Absolute path of the on-disk transcript for observed external sessions. */
   transcript_path?: string | null;
   /** Distinguishes variants of one runtime (e.g. antigravity-cli vs antigravity-ide). */

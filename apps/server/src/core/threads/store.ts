@@ -21,6 +21,7 @@ import type {
   ThreadState,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
+import { publishLiveEvent } from "../event-bus.js";
 import { normalizePathKey } from "../git-worktree.js";
 import { findExistingProjectForDir, invalidateProjectCache } from "../projects.js";
 import type { ApprovalResponseExtra } from "../managed-codex/approvals.js";
@@ -61,6 +62,8 @@ interface ThreadRow {
   preview_url: string | null;
   external_session_id: string | null;
   origin: string | null;
+  dismissed_at: string | null;
+  imported_at: string | null;
   transcript_path: string | null;
   source_variant: string | null;
   model: string | null;
@@ -174,6 +177,7 @@ function rowToThread(
     preview_url: row.preview_url ?? null,
     external_session_id: row.external_session_id ?? null,
     origin: toThreadOrigin(row.origin),
+    imported_at: row.imported_at ?? null,
     transcript_path: row.transcript_path ?? null,
     source_variant: row.source_variant ?? null,
     model: row.model,
@@ -235,6 +239,7 @@ function getStoreStmts(db: DB): StoreStatements {
         `SELECT t.*, p.name AS project_name
          FROM agent_threads t
          LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.dismissed_at IS NULL
          ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
       ),
     };
@@ -368,6 +373,9 @@ export function listThreads(
   }
   const clauses: string[] = [];
   const params: unknown[] = [];
+  // Soft-dismissed rows stay on disk (transcript + tombstone) but never show
+  // up in list endpoints again until the user re-imports them.
+  clauses.push("t.dismissed_at IS NULL");
   if (opts.project_id !== undefined) {
     clauses.push("t.project_id = ?");
     params.push(opts.project_id);
@@ -404,6 +412,8 @@ export interface ExternalThreadSnapshot {
   workdir: string;
   external_session_id: string | null;
   origin: ThreadOrigin;
+  dismissed_at: string | null;
+  imported_at: string | null;
   transcript_path: string | null;
   source_variant: string | null;
   pid: number | null;
@@ -416,7 +426,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
   const rows = db
     .prepare(
       `SELECT id, project_id, name, kind, runtime, state, host, workdir,
-              external_session_id, origin, transcript_path, source_variant,
+              external_session_id, origin, dismissed_at, imported_at,
+              transcript_path, source_variant,
               pid, mica_pane_id, last_seen_at, heartbeat_at
        FROM agent_threads
        WHERE kind = 'external' OR origin IN ('observed', 'hook_mcp')`,
@@ -432,6 +443,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
     workdir: string;
     external_session_id: string | null;
     origin: string | null;
+    dismissed_at: string | null;
+    imported_at: string | null;
     transcript_path: string | null;
     source_variant: string | null;
     pid: number | null;
@@ -450,6 +463,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
     workdir: row.workdir,
     external_session_id: row.external_session_id ?? null,
     origin: toThreadOrigin(row.origin),
+    dismissed_at: row.dismissed_at ?? null,
+    imported_at: row.imported_at ?? null,
     transcript_path: row.transcript_path ?? null,
     source_variant: row.source_variant ?? null,
     pid: row.pid,
@@ -682,9 +697,16 @@ export function upsertObservedThread(
     pid?: number | null;
     state?: ThreadState;
     last_seen_at?: string;
+    /**
+     * True only on the explicit archive-import path: clears any dismiss
+     * tombstone and stamps `imported_at` (once). Passive scans never
+     * un-dismiss a row and never fabricate import provenance.
+     */
+    explicitImport?: boolean;
   },
 ): AgentThread {
   const resolvedWorkdir = input.workdir?.trim() ? resolve(input.workdir.trim()) : "";
+  const explicitImport = input.explicitImport === true;
   const existing = findByRuntimeExternalSession(db, input.runtime, input.external_session_id);
   if (existing) {
     const patch: Parameters<typeof updateThread>[2] = {
@@ -722,8 +744,9 @@ export function upsertObservedThread(
     const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
     // Zero-write fast path: when neither metadata nor last_seen_at advanced,
     // leave the row untouched so periodic scans never churn SQLite WAL or
-    // scramble `updated_at` recency ordering.
-    if (patchEntries.length === 0 && !lastSeenAdvances) {
+    // scramble `updated_at` recency ordering. Explicit imports always write
+    // so they can clear the dismiss tombstone and stamp imported_at.
+    if (patchEntries.length === 0 && !lastSeenAdvances && !explicitImport) {
       return existing;
     }
     const sets: string[] = [];
@@ -731,6 +754,10 @@ export function upsertObservedThread(
     for (const [key, val] of patchEntries) {
       sets.push(`${key} = ?`);
       params.push(val);
+    }
+    if (explicitImport) {
+      sets.push("dismissed_at = NULL", "imported_at = COALESCE(imported_at, ?)");
+      params.push(nowIso());
     }
     // Transcript activity only ever advances history ordering, atomically:
     // it must not rewind a heartbeat that arrived first, and it never
@@ -765,6 +792,15 @@ export function upsertObservedThread(
     pid: input.pid ?? null,
     last_seen_at: input.last_seen_at ?? nowIso(),
   });
+  if (explicitImport) {
+    // Fresh row carries no tombstone; only stamp the import provenance once.
+    db.prepare(`UPDATE agent_threads SET imported_at = ?, updated_at = ? WHERE id = ?`).run(
+      nowIso(),
+      nowIso(),
+      created.id,
+    );
+    return getThread(db, created.id) ?? created;
+  }
   return created;
 }
 
@@ -794,6 +830,30 @@ export function listMicaBoundThreads(db: DB): AgentThread[] {
 
 export function deleteThreadRow(db: DB, id: string): boolean {
   return db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run(id).changes > 0;
+}
+
+/**
+ * Non-destructive soft dismiss: hides the session from all list endpoints
+ * while keeping the DB row, the on-disk `.jsonl` transcript, and any git
+ * worktree fully intact. The `dismissed_at` tombstone also stops the
+ * discovery coordinator's passive polls from resurrecting the session, and
+ * `searchArchivedSessions` reports it as not-imported so the archive import
+ * flow can bring it back at any time.
+ */
+export function dismissThread(db: DB, id: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE agent_threads SET dismissed_at = ?, updated_at = ?
+       WHERE id = ? AND dismissed_at IS NULL`,
+    )
+    .run(nowIso(), nowIso(), id);
+  if (res.changes === 0) return false;
+  publishLiveEvent({
+    type: "thread.updated",
+    thread_id: id,
+    payload: { action: "dismissed" },
+  });
+  return true;
 }
 
 /**

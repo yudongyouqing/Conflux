@@ -41,6 +41,7 @@ import {
   readWorkspaceFile,
 } from "../../core/workspace-tools.js";
 import {
+  dismissThread,
   getThread,
   listPendingThreadApprovals,
   listThreadEvents,
@@ -161,6 +162,14 @@ export function registerThreadRoutes(
       return reply.send({ events });
     },
   );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/dismiss", async (req, reply) => {
+    // Soft dismiss only: the row, transcript file, and any worktree survive so
+    // the session can come back through the archive import flow at any time.
+    const ok = dismissThread(db, req.params.id);
+    if (!ok) return sendHttpError(reply, 404, "thread not found or already dismissed");
+    return reply.send({ ok: true, id: req.params.id });
+  });
 
   app.post<{
     Params: { id: string };

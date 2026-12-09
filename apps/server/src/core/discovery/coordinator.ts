@@ -368,6 +368,10 @@ export class DiscoveryCoordinator {
           if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
 
           const existing = byRuntimeExt.get(key) ?? byRuntimeId.get(key) ?? null;
+          // Soft-dismissed sessions stay hidden: passive polling must never
+          // resurrect them. A session that is genuinely running again (lock
+          // held or scanner-verified live process) still refreshes normally.
+          if (existing?.dismissed_at && !session.lock.locked && !pidVerifiedAlive) continue;
           this.promoteSession(
             session,
             existing,
@@ -472,6 +476,10 @@ export class DiscoveryCoordinator {
           workdir: fullThread.workdir,
           external_session_id: fullThread.external_session_id ?? null,
           origin: fullThread.origin ?? "observed",
+          // Passive upserts never touch the tombstone; carry it through from
+          // the pre-scan row so an active dismissed session stays marked.
+          dismissed_at: existing?.dismissed_at ?? null,
+          imported_at: fullThread.imported_at ?? null,
           transcript_path: fullThread.transcript_path ?? null,
           source_variant: fullThread.source_variant ?? null,
           pid: fullThread.pid,
@@ -776,6 +784,9 @@ export class DiscoveryCoordinator {
     const now = Date.now();
     const existingKeys = new Set<string>();
     for (const snap of listExternalThreadSnapshots(this.db)) {
+      // Soft-dismissed sessions count as not-imported so the archive modal
+      // offers them again — dismissal only hides, it never destroys.
+      if (snap.dismissed_at) continue;
       if (snap.external_session_id) {
         existingKeys.add(sessionKey(snap.runtime, snap.external_session_id));
       }
@@ -885,7 +896,7 @@ export class DiscoveryCoordinator {
     if (input.ensure_project) {
       ensureProjectForDir(this.db, session.cwd);
     }
-    return upsertObservedThread(this.db, {
+    const imported = upsertObservedThread(this.db, {
       runtime: session.runtime,
       external_session_id: session.external_session_id,
       workdir: session.cwd,
@@ -894,7 +905,20 @@ export class DiscoveryCoordinator {
       source_variant: session.source_variant,
       pid: session.pid,
       last_seen_at: session.last_activity_at,
+      // Explicit user import: clears any dismiss tombstone and stamps
+      // imported_at so the curated sidebar keeps showing this session.
+      explicitImport: true,
     });
+    // Sidebar refresh signal: the curated tree only lists imported sessions,
+    // so the import must echo back to every open console immediately.
+    const manager = this.resolveManager();
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: imported.project_id,
+      thread_id: imported.id,
+      payload: { action: "imported", thread: manager ? manager.decorateThread(imported) : imported },
+    });
+    return imported;
   }
 
   getTakeoverMode(): "resume_wait" | "worktree_fork" {
