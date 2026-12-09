@@ -11,6 +11,21 @@
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <style>
+      html, body, #root {
+        margin: 0;
+        height: 100%;
+        background-color: #09090b;
+        color: #f4f4f5;
+      }
+      html[data-theme="light"],
+      html[data-theme="light"] body,
+      html[data-theme="light"] #root {
+        background-color: #eceef2;
+        color: #09090b;
+      }
+    </style>
+    <script src="/theme-preload.js"></script>
   </head>
   <body class="h-full">
     <div id="root" class="h-full"></div>

@@ -87,11 +87,52 @@ pub fn pick_ephemeral_port(bind_host: &str) -> Option<u16> {
         .map(|addr| addr.port())
 }
 
-/// Choose the port for launching or reusing the local Conflux server.
+/// Choose the port for launching or reusing the local Conflux server and
+/// report whether a healthy server is already listening on it.
 ///
 /// Honors explicit `CONFLUX_PORT` verbatim; otherwise prefers `DEFAULT_PORT`
 /// and automatically falls back when `DEFAULT_PORT` is neither listening nor
 /// bindable (for example when Windows Hyper-V/WinNAT excludes port 9527).
+pub fn select_launch_port_status_with<L, B, E>(
+    explicit_raw: Option<&str>,
+    is_listening: L,
+    is_bindable: B,
+    ephemeral: E,
+) -> (u16, bool)
+where
+    L: Fn(u16) -> bool,
+    B: Fn(u16) -> bool,
+    E: Fn() -> Option<u16>,
+{
+    let explicit = explicit_raw
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    if let Some(p) = explicit {
+        return (p, is_listening(p));
+    }
+
+    if is_listening(DEFAULT_PORT) {
+        return (DEFAULT_PORT, true);
+    }
+    if is_bindable(DEFAULT_PORT) {
+        return (DEFAULT_PORT, false);
+    }
+
+    for &candidate in FALLBACK_PORTS {
+        if is_listening(candidate) {
+            return (candidate, true);
+        }
+    }
+    for &candidate in FALLBACK_PORTS {
+        if is_bindable(candidate) {
+            return (candidate, false);
+        }
+    }
+
+    (ephemeral().unwrap_or(DEFAULT_PORT), false)
+}
+
+/// Choose the port for launching or reusing the local Conflux server.
 pub fn select_launch_port_with<L, B, E>(
     explicit_raw: Option<&str>,
     is_listening: L,
@@ -103,38 +144,138 @@ where
     B: Fn(u16) -> bool,
     E: Fn() -> Option<u16>,
 {
-    let explicit = explicit_raw
-        .and_then(|s| s.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0);
-    if let Some(p) = explicit {
-        return p;
-    }
-
-    if is_listening(DEFAULT_PORT) || is_bindable(DEFAULT_PORT) {
-        return DEFAULT_PORT;
-    }
-
-    for &candidate in FALLBACK_PORTS {
-        if is_listening(candidate) {
-            return candidate;
-        }
-    }
-    for &candidate in FALLBACK_PORTS {
-        if is_bindable(candidate) {
-            return candidate;
-        }
-    }
-
-    ephemeral().unwrap_or(DEFAULT_PORT)
+    select_launch_port_status_with(explicit_raw, is_listening, is_bindable, ephemeral).0
 }
 
-fn select_launch_port(explicit_raw: Option<&str>, bind_host: &str) -> u16 {
-    select_launch_port_with(
+/// Resolve the launch port plus whether a server already listens on it, so
+/// `setup()` can reuse the probe result instead of checking the port twice.
+fn select_launch_port_status(explicit_raw: Option<&str>, bind_host: &str) -> (u16, bool) {
+    select_launch_port_status_with(
         explicit_raw,
-        |p| check_port_listening(p, 120),
+        |p| check_port_listening(p, 25),
         |p| can_bind_port(bind_host, p),
         || pick_ephemeral_port(bind_host),
     )
+}
+
+/// Native window backdrop color matching the web UI's startup palette, so the
+/// very first frame is already themed instead of flashing the WebView2
+/// default white before any CSS loads.
+pub fn window_background_color_for_theme(light: bool) -> tauri::window::Color {
+    if light {
+        // #eceef2 — light app background
+        tauri::window::Color(236, 238, 242, 255)
+    } else {
+        // #09090b — dark app background / rail tone
+        tauri::window::Color(9, 9, 11, 255)
+    }
+}
+
+/// Strict `#rrggbb` normalization for persisted startup theme colors.
+fn normalize_hex_color(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
+/// Parse a strict `#rrggbb` hex string into an opaque native window color.
+pub fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
+    let normalized = normalize_hex_color(hex)?;
+    let r = u8::from_str_radix(&normalized[1..3], 16).ok()?;
+    let g = u8::from_str_radix(&normalized[3..5], 16).ok()?;
+    let b = u8::from_str_radix(&normalized[5..7], 16).ok()?;
+    Some(tauri::window::Color(r, g, b, 255))
+}
+
+/// Persisted Frame-0 appearance (light/dark `mode` + paper `bg`) so the native
+/// window and webview already match the user's active theme on first paint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartupTheme {
+    mode: String,
+    bg: String,
+}
+
+impl StartupTheme {
+    fn fallback(is_light: bool) -> Self {
+        Self {
+            mode: if is_light { "light" } else { "dark" }.to_string(),
+            bg: if is_light { "#eceef2" } else { "#09090b" }.to_string(),
+        }
+    }
+
+    fn dark_default() -> Self {
+        Self::fallback(false)
+    }
+
+    fn is_light(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("light")
+    }
+
+    fn native_theme(&self) -> Theme {
+        if self.is_light() {
+            Theme::Light
+        } else {
+            Theme::Dark
+        }
+    }
+
+    fn color(&self) -> tauri::window::Color {
+        parse_hex_color(&self.bg)
+            .unwrap_or_else(|| window_background_color_for_theme(self.is_light()))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct StartupThemeFile {
+    mode: String,
+    #[serde(default)]
+    bg: Option<String>,
+}
+
+fn parse_startup_theme(content: &str) -> Option<StartupTheme> {
+    let parsed: StartupThemeFile = serde_json::from_str(content).ok()?;
+    let mode = parsed.mode.trim().to_ascii_lowercase();
+    if mode != "dark" && mode != "light" {
+        return None;
+    }
+    let is_light = mode == "light";
+    let bg = parsed
+        .bg
+        .as_deref()
+        .and_then(normalize_hex_color)
+        .unwrap_or_else(|| StartupTheme::fallback(is_light).bg);
+    Some(StartupTheme { mode, bg })
+}
+
+/// Where the startup theme preference lives inside the app config dir.
+pub fn startup_theme_preference_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("startup-theme.json")
+}
+
+/// Load the persisted startup theme as `(native Theme, window Color, mode, bg)`
+/// for the webview builder; any missing/invalid file falls back to dark.
+fn load_startup_theme(path: &Path) -> (Theme, tauri::window::Color, String, String) {
+    let theme = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_startup_theme(&content))
+        .unwrap_or_else(StartupTheme::dark_default);
+    (theme.native_theme(), theme.color(), theme.mode, theme.bg)
+}
+
+/// Persist the sanitized startup theme; I/O errors are ignored gracefully.
+fn save_startup_theme(path: &Path, mode: &str, bg: Option<&str>) {
+    let is_light = mode.trim().eq_ignore_ascii_case("light");
+    let mode = if is_light { "light" } else { "dark" };
+    let bg = bg
+        .and_then(normalize_hex_color)
+        .unwrap_or_else(|| StartupTheme::fallback(is_light).bg);
+    let json = serde_json::json!({ "mode": mode, "bg": bg });
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, json.to_string());
 }
 
 /// Classify WebView navigation targets: only the local Conflux origin stays inside
@@ -154,6 +295,15 @@ pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecisi
         return NavigationDecision::Deny;
     }
 
+    // The embedded zero-network boot page is the only allowed page on the
+    // WebView's own asset origin; every other embedded-origin path is denied.
+    if is_embedded_boot_page(&parsed) {
+        return NavigationDecision::AllowLocal;
+    }
+    if is_tauri_asset_origin(&parsed) {
+        return NavigationDecision::Deny;
+    }
+
     match parsed.scheme() {
         "http" => {
             let is_local_host = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
@@ -166,6 +316,23 @@ pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecisi
         "https" | "mailto" => NavigationDecision::OpenExternal(parsed.to_string()),
         _ => NavigationDecision::Deny,
     }
+}
+
+/// The WebView's own embedded asset origin used by `frontendDist`: custom
+/// protocol (`tauri://localhost`) on macOS/Linux and `http(s)://tauri.localhost`
+/// when served through the WebView2 local HTTP bridge on Windows.
+fn is_tauri_asset_origin(parsed: &Url) -> bool {
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str() == Some("tauri.localhost"),
+        "tauri" => parsed.host_str() == Some("localhost"),
+        _ => false,
+    }
+}
+
+/// The dark boot page shown while the local server boots in parallel on cold
+/// launches; it is embedded by Tauri and never touches the network.
+fn is_embedded_boot_page(parsed: &Url) -> bool {
+    is_tauri_asset_origin(parsed) && parsed.port().is_none() && parsed.path() == "/boot.html"
 }
 
 fn open_external_url(url: &str) {
@@ -596,21 +763,27 @@ fn spawn_local_node_server(
         .map_err(|e| format!("无法启动 Node.js 服务（{}）：{e}", node_bin.display()))
 }
 
-fn wait_until_server_ready(child: &mut Child, port: u16, timeout: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if check_port_listening(port, 120) {
-            return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("后端进程提前退出（{status}）"));
-        }
-        thread::sleep(Duration::from_millis(80));
-    }
-    Err(format!("等待后端监听 127.0.0.1:{port} 超时（{} 秒）", timeout.as_secs()))
+/// Bridge script with the default dark startup appearance.
+pub fn build_desktop_bridge_script() -> String {
+    build_desktop_bridge_script_inner("dark", "#09090b")
 }
 
-pub fn build_desktop_bridge_script() -> String {
+/// Bridge script carrying the persisted startup theme: applies data-theme,
+/// `--boot-bg` and the html background at document-start (before first paint,
+/// boot page included) and exposes the themed `setNativeTheme(mode, bg)`
+/// bridge. Inputs are sanitized so only `dark`/`light` and strict `#rrggbb`
+/// ever reach the injected JavaScript.
+pub fn build_desktop_bridge_script_with_theme(mode: &str, bg_hex: &str) -> String {
+    let mode = if mode.trim().eq_ignore_ascii_case("light") {
+        "light"
+    } else {
+        "dark"
+    };
+    let bg = normalize_hex_color(bg_hex).unwrap_or_else(|| "#09090b".to_string());
+    build_desktop_bridge_script_inner(mode, &bg)
+}
+
+fn build_desktop_bridge_script_inner(mode: &str, bg_hex: &str) -> String {
     let platform = if cfg!(target_os = "macos") {
         "darwin"
     } else if cfg!(target_os = "windows") {
@@ -621,6 +794,22 @@ pub fn build_desktop_bridge_script() -> String {
 
     format!(
         r#"(function () {{
+  window.__CONFLUX_BOOT_THEME__ = {{ mode: "{mode}", bg: "{bg_hex}" }};
+  const apply = () => {{
+    try {{
+      const root = document.documentElement;
+      if (!root) return false;
+      root.dataset.theme = "{mode}";
+      root.style.setProperty("--boot-bg", "{bg_hex}");
+      root.style.backgroundColor = "{bg_hex}";
+      return true;
+    }} catch {{
+      return true;
+    }}
+  }};
+  if (!apply()) document.addEventListener("DOMContentLoaded", apply, {{ once: true }});
+}})();
+(function () {{
   if (window.confluxDesktop) return;
   const invoke = (cmd, args) => window.__TAURI__?.core?.invoke(cmd, args);
   const pickDirectory = async () => {{
@@ -638,7 +827,7 @@ pub fn build_desktop_bridge_script() -> String {
     showWindow: () => {{ void invoke("show_window"); }},
     pickDirectory,
     pickProjectDirectory: pickDirectory,
-    setNativeTheme: (mode) => {{ void invoke("set_native_theme", {{ mode: String(mode || "dark") }}); }},
+    setNativeTheme: (mode, bg) => {{ void invoke("set_native_theme", {{ mode: String(mode || "dark"), bg: typeof bg === "string" ? bg : null }}); }},
   }});
 }})();"#
     )
@@ -665,14 +854,24 @@ fn show_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn set_native_theme(app: AppHandle, mode: String) {
+fn set_native_theme(app: AppHandle, mode: String, bg: Option<String>) {
+    let is_light = mode.eq_ignore_ascii_case("light");
+    let theme = if is_light {
+        Theme::Light
+    } else {
+        Theme::Dark
+    };
+    let color = bg
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| window_background_color_for_theme(is_light));
     if let Some(win) = app.get_webview_window("main") {
-        let theme = if mode.eq_ignore_ascii_case("light") {
-            Theme::Light
-        } else {
-            Theme::Dark
-        };
         let _ = win.set_theme(Some(theme));
+        let _ = win.set_background_color(Some(color));
+    }
+    // Persist the appearance so the next launch paints Frame-0 in this theme.
+    if let Ok(config_dir) = app.path().app_config_dir() {
+        save_startup_theme(&startup_theme_preference_path(&config_dir), &mode, bg.as_deref());
     }
 }
 
@@ -682,7 +881,7 @@ pub fn run() {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BIND_HOST.to_string());
     let explicit_port = env::var("CONFLUX_PORT").ok();
-    let port = select_launch_port(explicit_port.as_deref(), &bind_host);
+    let (port, already_listening) = select_launch_port_status(explicit_port.as_deref(), &bind_host);
 
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -693,9 +892,12 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle();
 
-            // Reuse existing healthy local Conflux server if already listening;
-            // otherwise launch and own the local Node server process cleanly.
-            let owned_child = if check_port_listening(port, 150) {
+            // Reuse an existing healthy local Conflux server when already
+            // listening; on cold launch spawn and own the local Node server
+            // immediately — the boot page + readiness thread below overlap the
+            // server boot with window creation instead of blocking setup().
+            let cold_start: Option<(PathBuf, PathBuf, PathBuf)> = if already_listening {
+                app.manage(ManagedServer::new(None));
                 None
             } else {
                 let Some(entry) = discover_server_entry(handle) else {
@@ -733,20 +935,9 @@ pub fn run() {
                     port,
                     &log_path,
                 ) {
-                    Ok(mut child) => {
-                        if let Err(reason) =
-                            wait_until_server_ready(&mut child, port, Duration::from_secs(15))
-                        {
-                            let detail = read_log_tail(&log_path, 8)
-                                .map(|tail| format!("\n\n后端日志（{}）：\n{tail}", log_path.display()))
-                                .unwrap_or_else(|| format!("\n\n日志文件：{}", log_path.display()));
-                            show_startup_error_dialog(&format!(
-                                "Conflux 本地后端启动失败：{reason}\nNode: {}\n入口: {}{detail}",
-                                node_bin.display(),
-                                entry.display()
-                            ));
-                        }
-                        Some(child)
+                    Ok(child) => {
+                        app.manage(ManagedServer::new(Some(child)));
+                        Some((node_bin, entry, log_path))
                     }
                     Err(err) => {
                         show_startup_error_dialog(&err);
@@ -755,8 +946,6 @@ pub fn run() {
                     }
                 }
             };
-
-            app.manage(ManagedServer::new(owned_child));
 
             // Native system tray with Show / Quit actions
             let show_item = MenuItem::with_id(app, "show", "显示 Conflux", true, None::<&str>)?;
@@ -805,18 +994,41 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Build main dark WebView window pointing at the local Conflux server
-            let url = build_app_url(port)
-                .parse()
-                .expect("valid local Conflux server URL");
+            // Frame-0 theme: reuse the persisted appearance so the window and
+            // boot page already match the user's active light/dark/custom
+            // palette before any web CSS loads; fall back to a temp dir (never
+            // panic) when the app config dir is unavailable.
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| env::temp_dir());
+            let (initial_theme, initial_bg, theme_mode, theme_bg) =
+                load_startup_theme(&startup_theme_preference_path(&config_dir));
+
+            // Build main WebView window: warm starts point straight at the
+            // local Conflux server; cold starts show the embedded zero-network
+            // boot page (already themed) while the server boots in parallel.
+            let initial_url = if already_listening {
+                WebviewUrl::External(
+                    build_app_url(port)
+                        .parse()
+                        .expect("valid local Conflux server URL"),
+                )
+            } else {
+                WebviewUrl::App("boot.html".into())
+            };
 
             #[allow(unused_mut)]
-            let mut win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+            let mut win_builder = WebviewWindowBuilder::new(app, "main", initial_url)
                 .title("Conflux")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(960.0, 640.0)
-                .theme(Some(Theme::Dark))
-                .initialization_script(&build_desktop_bridge_script())
+                .theme(Some(initial_theme))
+                .background_color(initial_bg)
+                .initialization_script(&build_desktop_bridge_script_with_theme(
+                    &theme_mode,
+                    &theme_bg,
+                ))
                 .on_navigation(move |nav_url| match classify_navigation(nav_url.as_str(), port) {
                     NavigationDecision::AllowLocal => true,
                     NavigationDecision::OpenExternal(target) => {
@@ -852,6 +1064,61 @@ pub fn run() {
                     }
                 }
             });
+
+            // Cold launch: poll server readiness off the UI thread and swap the
+            // boot page for the real app the moment the port answers.
+            if let Some((node_bin, entry, log_path)) = cold_start {
+                let app_handle = handle.clone();
+                let target_url = build_app_url(port);
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let failure = loop {
+                        if check_port_listening(port, 25) {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                if let Ok(url) = target_url.parse::<Url>() {
+                                    let _ = win.navigate(url);
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(srv) = app_handle.try_state::<ManagedServer>() {
+                            if srv.quitting.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            if let Some(reason) = srv
+                                .child
+                                .lock()
+                                .ok()
+                                .and_then(|mut guard| guard.as_mut().map(|c| c.try_wait()))
+                                .and_then(|waited| waited.ok().flatten())
+                                .map(|status| format!("后端进程提前退出（{status}）"))
+                            {
+                                break reason;
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            break format!("等待后端监听 127.0.0.1:{port} 超时（15 秒）");
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    };
+
+                    let quitting = app_handle
+                        .try_state::<ManagedServer>()
+                        .map(|s| s.quitting.load(Ordering::SeqCst))
+                        .unwrap_or(false);
+                    if quitting {
+                        return;
+                    }
+                    let detail = read_log_tail(&log_path, 8)
+                        .map(|tail| format!("\n\n后端日志（{}）：\n{tail}", log_path.display()))
+                        .unwrap_or_else(|| format!("\n\n日志文件：{}", log_path.display()));
+                    show_startup_error_dialog(&format!(
+                        "Conflux 本地后端启动失败：{failure}\nNode: {}\n入口: {}{detail}",
+                        node_bin.display(),
+                        entry.display()
+                    ));
+                });
+            }
 
             Ok(())
         })
@@ -914,6 +1181,159 @@ mod tests {
             select_launch_port_with(None, |_| false, |_| false, || Some(45678)),
             45678
         );
+    }
+
+    #[test]
+    fn selects_launch_port_status_reporting_reuse_vs_cold_bind() {
+        // Explicit override reports the live listening state verbatim.
+        assert_eq!(
+            select_launch_port_status_with(Some("28888"), |p| p == 28888, |_| false, || Some(40000)),
+            (28888, true)
+        );
+        assert_eq!(
+            select_launch_port_status_with(Some("28888"), |_| false, |p| p == 28888, || Some(40000)),
+            (28888, false)
+        );
+        // Reuse the default port when a server is already listening.
+        assert_eq!(
+            select_launch_port_status_with(None, |p| p == 9527, |_| false, || Some(40000)),
+            (9527, true)
+        );
+        // Cold-bind the default port when it is free.
+        assert_eq!(
+            select_launch_port_status_with(None, |_| false, |p| p == 9527, || Some(40000)),
+            (9527, false)
+        );
+        // Prefer a listening fallback over a bindable one, then ephemeral.
+        assert_eq!(
+            select_launch_port_status_with(None, |p| p == 29527, |p| p == 19527, || Some(40000)),
+            (29527, true)
+        );
+        assert_eq!(
+            select_launch_port_status_with(None, |_| false, |p| p == 19527 || p == 29527, || Some(40000)),
+            (19527, false)
+        );
+        assert_eq!(
+            select_launch_port_status_with(None, |_| false, |_| false, || Some(45678)),
+            (45678, false)
+        );
+    }
+
+    #[test]
+    fn allows_only_the_embedded_boot_page_on_the_tauri_asset_origin() {
+        assert_eq!(
+            classify_navigation("http://tauri.localhost/boot.html", 9527),
+            NavigationDecision::AllowLocal
+        );
+        assert_eq!(
+            classify_navigation("https://tauri.localhost/boot.html", 9527),
+            NavigationDecision::AllowLocal
+        );
+        assert_eq!(
+            classify_navigation("tauri://localhost/boot.html", 9527),
+            NavigationDecision::AllowLocal
+        );
+        assert_eq!(
+            classify_navigation("http://tauri.localhost/other.html", 9527),
+            NavigationDecision::Deny
+        );
+        assert_eq!(
+            classify_navigation("tauri://localhost/index.html", 9527),
+            NavigationDecision::Deny
+        );
+    }
+
+    #[test]
+    fn computes_native_window_background_colors_per_theme() {
+        assert_eq!(
+            window_background_color_for_theme(false),
+            tauri::window::Color(9, 9, 11, 255)
+        );
+        assert_eq!(
+            window_background_color_for_theme(true),
+            tauri::window::Color(236, 238, 242, 255)
+        );
+    }
+
+    #[test]
+    fn parses_strict_hex_colors_into_opaque_window_colors() {
+        assert_eq!(
+            parse_hex_color("#eef4f8"),
+            Some(tauri::window::Color(238, 244, 248, 255))
+        );
+        assert_eq!(
+            parse_hex_color("#09090b"),
+            Some(tauri::window::Color(9, 9, 11, 255))
+        );
+        assert_eq!(
+            parse_hex_color("#EEF4F8"),
+            Some(tauri::window::Color(238, 244, 248, 255))
+        );
+        assert_eq!(parse_hex_color("09090b"), None);
+        assert_eq!(parse_hex_color("#9090"), None);
+        assert_eq!(parse_hex_color("#zzzzzz"), None);
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn persists_and_reloads_startup_theme_preference() {
+        let dir = env::temp_dir().join(format!("conflux-tauri-startup-theme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = startup_theme_preference_path(&dir);
+        assert_eq!(path, dir.join("startup-theme.json"));
+
+        // Light custom paper roundtrips verbatim.
+        save_startup_theme(&path, "light", Some("#eef4f8"));
+        let (theme, color, mode, bg) = load_startup_theme(&path);
+        assert_eq!(theme, Theme::Light);
+        assert_eq!(color, tauri::window::Color(238, 244, 248, 255));
+        assert_eq!(mode, "light");
+        assert_eq!(bg, "#eef4f8");
+
+        // Invalid bg for light mode is sanitized to the light fallback.
+        save_startup_theme(&path, "light", Some("not-hex"));
+        let (theme, color, mode, bg) = load_startup_theme(&path);
+        assert_eq!(theme, Theme::Light);
+        assert_eq!(color, tauri::window::Color(236, 238, 242, 255));
+        assert_eq!(mode, "light");
+        assert_eq!(bg, "#eceef2");
+
+        // Raw invalid bg on disk also falls back to the light default.
+        fs::write(&path, "{\"mode\":\"light\",\"bg\":\"#xyz123\"}").unwrap();
+        let (theme, color, _, bg) = load_startup_theme(&path);
+        assert_eq!(theme, Theme::Light);
+        assert_eq!(color, tauri::window::Color(236, 238, 242, 255));
+        assert_eq!(bg, "#eceef2");
+
+        // Missing file falls back to the dark default.
+        let _ = fs::remove_file(&path);
+        let (theme, color, mode, bg) = load_startup_theme(&path);
+        assert_eq!(theme, Theme::Dark);
+        assert_eq!(color, tauri::window::Color(9, 9, 11, 255));
+        assert_eq!(mode, "dark");
+        assert_eq!(bg, "#09090b");
+
+        // Corrupt file falls back to the dark default as well.
+        fs::write(&path, "not json").unwrap();
+        let (theme, _, mode, _) = load_startup_theme(&path);
+        assert_eq!(theme, Theme::Dark);
+        assert_eq!(mode, "dark");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn themed_bridge_script_carries_sanitized_startup_theme() {
+        let script = build_desktop_bridge_script_with_theme("light", "#eef4f8");
+        assert!(script.contains("window.__CONFLUX_BOOT_THEME__ = { mode: \"light\", bg: \"#eef4f8\" };"));
+        assert!(script.contains("root.dataset.theme = \"light\";"));
+        assert!(script.contains("root.style.setProperty(\"--boot-bg\", \"#eef4f8\");"));
+        assert!(script.contains("bg: typeof bg === \"string\" ? bg : null"));
+
+        // Bogus mode/bg are sanitized to the dark defaults before injection.
+        let script = build_desktop_bridge_script_with_theme("bogus", "not-hex");
+        assert!(script.contains("window.__CONFLUX_BOOT_THEME__ = { mode: \"dark\", bg: \"#09090b\" };"));
+        assert!(script.contains("root.dataset.theme = \"dark\";"));
     }
 
     #[test]
