@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 27;
+export const SCHEMA_VERSION = 28;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -422,6 +422,29 @@ CREATE INDEX IF NOT EXISTS idx_transcript_entries_thread_offset
 
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_entries_fts
   USING fts5(thread_id UNINDEXED, entry_id UNINDEXED, text, tokenize='unicode61');
+
+CREATE TABLE IF NOT EXISTS delegations (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id            TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+  run_id               INTEGER REFERENCES thread_runs(id) ON DELETE SET NULL,
+  parent_thread_id     TEXT NOT NULL,
+  runtime              TEXT NOT NULL,
+  cwd                  TEXT NOT NULL,
+  mode                 TEXT NOT NULL DEFAULT 'implement',
+  approval_mode        TEXT NOT NULL DEFAULT 'ask',
+  use_worktree         INTEGER NOT NULL DEFAULT 0,
+  brief                TEXT NOT NULL,
+  baseline_fingerprint TEXT,
+  baseline_files       TEXT,
+  status               TEXT NOT NULL DEFAULT 'queued',
+  read_only_violation  INTEGER,
+  unexpected_files     TEXT,
+  message_id           INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  created_at           TEXT NOT NULL,
+  finished_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_delegations_thread_run ON delegations(thread_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_delegations_parent_created ON delegations(parent_thread_id, created_at DESC);
 `;
 
 export function openDb(config: Config): DB {

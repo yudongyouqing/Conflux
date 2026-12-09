@@ -26,7 +26,13 @@ import { findExistingProjectForDir, invalidateProjectCache } from "../projects.j
 import type { ApprovalResponseExtra } from "../managed-codex/approvals.js";
 
 const VALID_RUNTIMES = new Set<RuntimeId>(["claude", "codex", "antigravity", "acp"]);
-const VALID_ORIGINS = new Set<ThreadOrigin>(["managed", "observed", "hook_mcp", "remote"]);
+const VALID_ORIGINS = new Set<ThreadOrigin>([
+  "managed",
+  "observed",
+  "hook_mcp",
+  "remote",
+  "delegated",
+]);
 const LOCAL_HOST = hostname() || "localhost";
 
 export function isValidIncomingCallMode(v: unknown): v is IncomingCallMode {
@@ -791,9 +797,32 @@ export function deleteThreadRow(db: DB, id: string): boolean {
 }
 
 /**
+ * Latest delegation row's mode for a thread (null when never delegated). Delta
+ * rework can flip a worker between read_only and implement, so only the newest
+ * row decides its current writer posture.
+ */
+export function getLatestDelegationMode(db: DB, threadId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT mode FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(threadId) as { mode: string } | undefined;
+  return row?.mode ?? null;
+}
+
+/** True only for delegated workers whose LATEST delegation is strictly read-only. */
+export function isReadOnlyDelegatedThread(db: DB, thread: {
+  id: string;
+  origin?: string | null;
+}): boolean {
+  return thread.origin === "delegated" && getLatestDelegationMode(db, thread.id) === "read_only";
+}
+
+/**
  * Single-writer directory lock: when a managed thread does NOT use its own isolated
  * worktree, strictly refuse launching or activating a second live managed writer
- * targeting the exact same working directory.
+ * targeting the exact same working directory. Read-only delegated workers never
+ * hold the write lock — an orchestrator (or another writer) may share their cwd.
  */
 export function findConflictingDirectoryWriter(
   db: DB,
@@ -813,6 +842,11 @@ export function findConflictingDirectoryWriter(
   for (const row of rows) {
     if (opts.excludeThreadId && row.id === opts.excludeThreadId) continue;
     if (normalizePathKey(row.workdir) !== targetKey) continue;
+    // A strictly read-only delegated audit worker cannot corrupt the directory,
+    // so it must not block a real writer (the orchestrator) from the same cwd.
+    if (row.origin === "delegated" && getLatestDelegationMode(db, row.id) === "read_only") {
+      continue;
+    }
     // If liveThreadIds is provided, check whether it's actually held live or actively running in DB.
     if (opts.liveThreadIds && !opts.liveThreadIds.has(row.id) && row.state === "idle") {
       continue;
@@ -1141,6 +1175,125 @@ export function listThreadCheckpoints(db: DB, threadId: string, limit = 50): Thr
     .prepare(`SELECT * FROM thread_checkpoints WHERE thread_id = ? ORDER BY id DESC LIMIT ?`)
     .all(threadId, Math.max(1, Math.min(limit, 200))) as CheckpointRow[];
   return rows.map(toCheckpoint);
+}
+
+// ---- Delegations (orchestrator -> worker task records) ----
+
+export interface DelegationRow {
+  id: number;
+  thread_id: string;
+  run_id: number | null;
+  parent_thread_id: string;
+  runtime: string;
+  cwd: string;
+  mode: string;
+  approval_mode: string;
+  use_worktree: number;
+  brief: string;
+  baseline_fingerprint: string | null;
+  baseline_files: string | null;
+  status: string;
+  read_only_violation: number | null;
+  unexpected_files: string | null;
+  message_id: number | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export function insertDelegation(
+  db: DB,
+  input: {
+    thread_id: string;
+    run_id: number | null;
+    parent_thread_id: string;
+    runtime: string;
+    cwd: string;
+    mode: string;
+    approval_mode: string;
+    use_worktree: boolean;
+    brief: string;
+    baseline_fingerprint?: string | null;
+    baseline_files?: string | null;
+    status?: string;
+    message_id?: number | null;
+  },
+): DelegationRow {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      `INSERT INTO delegations (
+         thread_id, run_id, parent_thread_id, runtime, cwd, mode, approval_mode, use_worktree,
+         brief, baseline_fingerprint, baseline_files, status, message_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.thread_id,
+      input.run_id,
+      input.parent_thread_id,
+      input.runtime,
+      input.cwd,
+      input.mode,
+      input.approval_mode,
+      input.use_worktree ? 1 : 0,
+      input.brief,
+      input.baseline_fingerprint ?? null,
+      input.baseline_files ?? null,
+      input.status ?? "queued",
+      input.message_id ?? null,
+      now,
+    );
+  return getDelegationRow(db, Number(res.lastInsertRowid))!;
+}
+
+export function getDelegationRow(db: DB, id: number): DelegationRow | null {
+  return (db.prepare(`SELECT * FROM delegations WHERE id = ?`).get(id) as DelegationRow | undefined) ?? null;
+}
+
+export function getDelegationByRun(
+  db: DB,
+  threadId: string,
+  runId: number,
+): DelegationRow | null {
+  const byRun = db
+    .prepare(`SELECT * FROM delegations WHERE thread_id = ? AND run_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(threadId, runId) as DelegationRow | undefined;
+  if (byRun) return byRun;
+  return getLatestDelegationForThread(db, threadId);
+}
+
+export function getLatestDelegationForThread(db: DB, threadId: string): DelegationRow | null {
+  return (db
+    .prepare(`SELECT * FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(threadId) as DelegationRow | undefined) ?? null;
+}
+
+export function updateDelegationRow(
+  db: DB,
+  id: number,
+  patch: Partial<{
+    run_id: number | null;
+    status: string;
+    read_only_violation: boolean;
+    unexpected_files: string[];
+    finished_at: string | null;
+  }>,
+): DelegationRow | null {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  const add = (col: string, val: unknown) => {
+    sets.push(`${col} = ?`);
+    params.push(val);
+  };
+  if (patch.run_id !== undefined) add("run_id", patch.run_id);
+  if (patch.status !== undefined) add("status", patch.status);
+  if (patch.read_only_violation !== undefined) add("read_only_violation", patch.read_only_violation ? 1 : 0);
+  if (patch.unexpected_files !== undefined)
+    add("unexpected_files", JSON.stringify(patch.unexpected_files));
+  if (patch.finished_at !== undefined) add("finished_at", patch.finished_at);
+  if (sets.length === 0) return getDelegationRow(db, id);
+  params.push(id);
+  db.prepare(`UPDATE delegations SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+  return getDelegationRow(db, id);
 }
 
 /**

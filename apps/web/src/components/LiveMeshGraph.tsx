@@ -395,13 +395,29 @@ export function LiveMeshGraph({
                                   : "bg-elev text-ink-faint"
                             }`}
                           >
-                            {isRemote ? "远程 Hook" : node.kind === "external" ? "外部 Hook" : "本机托管"}
+                            {isRemote
+                              ? "远程 Hook"
+                              : node.origin === "delegated"
+                                ? "委派 Worker"
+                                : node.kind === "external"
+                                  ? "外部 Hook"
+                                  : "本机托管"}
                           </span>
                         </div>
 
-                        <div className="mt-1 truncate pl-6 font-mono text-2xs text-ink-faint">
-                          {runtimeDisplayLabel(node.runtime)} ·{" "}
-                          {node.worktree_branch || (node.external_session_id || node.id).slice(0, 12)}
+                        <div className="mt-1 flex items-center gap-1.5 truncate pl-6 font-mono text-2xs text-ink-faint">
+                          <span className="shrink-0">{runtimeDisplayLabel(node.runtime)}</span>
+                          {node.origin === "delegated" && (
+                            <span
+                              data-testid={`mesh-delegated-badge-${node.id}`}
+                              className="shrink-0 rounded bg-info-soft px-1 py-0.5 text-2xs text-info"
+                            >
+                              委派
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {node.worktree_branch || (node.external_session_id || node.id).slice(0, 12)}
+                          </span>
                         </div>
 
                         <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-2">

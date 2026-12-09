@@ -8,6 +8,8 @@
 
 const readline = require("node:readline");
 const { randomUUID } = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
 
 function argValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -147,6 +149,34 @@ rl.on("line", (line) => {
         finishTurn(`slow-done:${text}`);
       }, 30_000);
       activeSlow = { timer };
+      return;
+    }
+
+    // Delegation E2E hooks: hold the turn open for a configurable delay, and
+    // materialize a real working-tree edit (single-line content, \n escapes).
+    if (text.includes("[WAIT_MS]")) {
+      const m = text.match(/\[WAIT_MS\](\d+)/);
+      const delayMs = m ? Math.min(Number(m[1]) || 100, 60_000) : 100;
+      const timer = setTimeout(() => {
+        activeSlow = null;
+        finishTurn(`waited:${delayMs}`);
+      }, delayMs);
+      activeSlow = { timer };
+      return;
+    }
+
+    if (text.includes("[WRITE_FILE]")) {
+      const writes = [...text.matchAll(/\[WRITE_FILE\]([^\s:]+)::([^\n]*)/g)];
+      const written = [];
+      for (const w of writes) {
+        const rel = w[1];
+        const content = w[2].replace(/\\n/g, "\n");
+        const full = path.resolve(process.cwd(), rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, "utf8");
+        written.push(rel);
+      }
+      finishTurn(`wrote:${written.join(",")}`);
       return;
     }
 

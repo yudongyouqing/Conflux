@@ -19,6 +19,10 @@ import {
   stopThreadIfPresenceOwner,
   updateThread,
 } from "../core/threads/store.js";
+import {
+  getThreadManager,
+  ThreadManager,
+} from "../core/threads/executor.js";
 import { isThreadCurrentlyLive } from "../core/graph.js";
 import {
   askThread,
@@ -28,6 +32,11 @@ import {
 } from "../core/messages.js";
 import { onWorkflowStepMessageCompleted } from "../core/workflows.js";
 import { publishLiveEvent } from "../core/event-bus.js";
+import {
+  cancelDelegation,
+  delegateTask,
+  getDelegationResult,
+} from "../core/delegation.js";
 import { resolveMicaExecutable } from "../core/runtime-env.js";
 import {
   createDefaultMicaRunner,
@@ -219,6 +228,7 @@ export function createMcpServer(
     name?: string;
     allowMicaEnv?: boolean;
   } = {},
+  opts: { threadManager?: ThreadManager | null } = {},
 ): McpServer {
   let currentThreadId =
     defaultThreadId ||
@@ -239,6 +249,19 @@ export function createMcpServer(
   // self-beat policy stays uniform across tools.
   const touchHeartbeat = () => {
     heartbeatThread(db, currentThreadId);
+  };
+
+  // Delegation tools drive the local ThreadManager: prefer the explicitly
+  // injected owner (multi-instance HTTP tests / production), else the global.
+  const resolveThreadManager = (): ThreadManager => {
+    const manager = opts.threadManager ?? getThreadManager();
+    if (!manager) {
+      throw Object.assign(
+        new Error("ThreadManager 不可用：Conflux 执行器未运行，无法委派任务"),
+        { statusCode: 503 },
+      );
+    }
+    return manager;
   };
 
   // ---- 4 Golden Inter-Agent Mesh Tools ----
@@ -463,6 +486,110 @@ export function createMcpServer(
     },
   );
 
+  // ---- Native Delegation Tools (orchestrator -> managed worker threads) ----
+
+  server.tool(
+    "delegate_task",
+    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework.",
+    {
+      runtime: z.enum(["claude", "codex", "antigravity", "acp"]).describe("Worker engine runtime"),
+      cwd: z.string().min(1).describe("Absolute working directory for the worker"),
+      brief: z.string().min(1).describe("Task brief handed to the worker (wrapped in delegation guardrails)"),
+      mode: z
+        .enum(["implement", "read_only"])
+        .optional()
+        .describe("implement = may edit files (uncommitted); read_only = strict audit, no mutations (default: implement)"),
+      use_worktree: z
+        .boolean()
+        .optional()
+        .describe("Create an isolated git worktree for same-repo parallel writes (default: false; requires a git repo)"),
+      approval_mode: z
+        .enum(["ask", "auto"])
+        .optional()
+        .describe("Worker approval mode (default: inherit this caller thread's mode, else ask)"),
+      thread_id: z
+        .string()
+        .optional()
+        .describe("Existing delegated worker thread id to send a delta rework prompt to"),
+      name: z.string().max(120).optional().describe("Optional display name for the worker thread"),
+      model: z.string().max(200).optional().describe("Optional model override for the worker"),
+      wait_seconds: z
+        .number()
+        .int()
+        .min(0)
+        .max(300)
+        .optional()
+        .describe("Seconds to wait synchronously for completion / waiting_approval / failure (0 = fire-and-forget)"),
+    },
+    async (args) => {
+      try {
+        touchHeartbeat();
+        const manager = resolveThreadManager();
+        const res = await delegateTask(db, manager, currentThreadId, {
+          runtime: args.runtime,
+          cwd: args.cwd,
+          brief: args.brief,
+          ...(args.mode ? { mode: args.mode } : {}),
+          ...(args.use_worktree !== undefined ? { use_worktree: args.use_worktree } : {}),
+          ...(args.approval_mode ? { approval_mode: args.approval_mode } : {}),
+          ...(args.thread_id ? { thread_id: args.thread_id } : {}),
+          ...(args.name ? { name: args.name } : {}),
+          ...(args.model ? { model: args.model } : {}),
+          ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
+        });
+        return ok(res);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.tool(
+    "get_delegation_result",
+    "Inspect a delegated task's live outcome: status, final message, touched files, diff stat, unified diff, and read-only violations.",
+    {
+      thread_id: z.string().min(1).describe("Delegated worker thread id"),
+      run_id: z.number().int().positive().optional().describe("Specific run id (defaults to the latest run)"),
+      include_diff: z.boolean().optional().describe("Include the unified diff payload (default: true)"),
+    },
+    async (args) => {
+      try {
+        touchHeartbeat();
+        const manager = resolveThreadManager();
+        const res = getDelegationResult(db, manager, {
+          thread_id: args.thread_id,
+          ...(args.run_id !== undefined ? { run_id: args.run_id } : {}),
+          ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+        });
+        return ok(res);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.tool(
+    "cancel_delegation",
+    "Abort an active delegated task. Never deletes files or reverts the git working tree — the orchestrator keeps review ownership.",
+    {
+      thread_id: z.string().min(1).describe("Delegated worker thread id"),
+      run_id: z.number().int().positive().optional().describe("Specific run id to abort (defaults to the latest run)"),
+    },
+    async (args) => {
+      try {
+        touchHeartbeat();
+        const manager = resolveThreadManager();
+        const res = await cancelDelegation(db, manager, {
+          thread_id: args.thread_id,
+          ...(args.run_id !== undefined ? { run_id: args.run_id } : {}),
+        });
+        return ok(res);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
   return server;
 }
 
@@ -474,7 +601,16 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   // late close into an atomic conditional no-op.
   const presenceOwner = randomUUID();
   const threadId = ensureMcpThread(db, { presence_owner: presenceOwner });
-  const server = createMcpServer(db, threadId);
+  // stdio runs in its own process: when no shared executor exists, own a local
+  // ThreadManager so delegation tools still work; tear it down with the transport.
+  const sharedManager = getThreadManager();
+  const localManager = sharedManager ?? new ThreadManager(db);
+  if (!sharedManager) {
+    // Keep stdio-spawned workers heartbeating (graph liveness in the HTTP
+    // server process depends on it) and re-pump after transient failures.
+    localManager.startQueuePolling();
+  }
+  const server = createMcpServer(db, threadId, {}, { threadManager: localManager });
   const transport = new StdioServerTransport();
 
   const beat = setInterval(() => {
@@ -487,7 +623,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   beat.unref();
 
   let cleaned = false;
-  const cleanup = () => {
+  const cleanup = async () => {
     if (cleaned) return;
     cleaned = true;
     clearInterval(beat);
@@ -495,6 +631,13 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
       if (db.open) stopThreadIfPresenceOwner(db, threadId, presenceOwner);
     } catch {
       // ignore on exit
+    }
+    if (!sharedManager) {
+      try {
+        await localManager.shutdown();
+      } catch {
+        // ignore teardown races on exit
+      }
     }
     stopWalCheckpoint(db);
     if (db.open) db.close();
