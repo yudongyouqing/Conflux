@@ -41,6 +41,7 @@ import {
 } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
+import { getMicaBridge } from "../mica/watcher.js";
 import { computeThreadLive } from "./live.js";
 import {
   appendThreadEvent,
@@ -183,13 +184,16 @@ export class ThreadManager {
   decorateThread(thread: AgentThread): AgentThread {
     const adapter = this.adapters[thread.runtime];
     const coordinator = getDiscoveryCoordinator(this.db);
+    const micaDomainLock = getMicaBridge()?.getDomainDisconnectLock(thread.mica_pane_id) ?? null;
+    const baseLock = coordinator ? coordinator.computeEffectiveLock(thread) : undefined;
+    const effectiveLock = micaDomainLock ?? baseLock;
     return {
       ...thread,
       live: computeThreadLive(thread, { manager: this }),
       supports_steer: thread.kind === "managed" && typeof adapter?.steerTurn === "function",
+      ...(effectiveLock ? { lock: effectiveLock } : {}),
       ...(coordinator
         ? {
-            lock: coordinator.computeEffectiveLock(thread),
             transcript_available: coordinator.isTranscriptAvailable(thread),
           }
         : {}),

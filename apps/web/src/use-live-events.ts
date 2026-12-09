@@ -271,6 +271,7 @@ export function applyLiveEventToCache(
 
     case "mica.updated":
       scheduleInvalidate(["mica-status"]);
+      scheduleInvalidate(["mica-domains"]);
       scheduleInvalidate(["workspace-tree"]);
       if (parsed.thread_id) {
         scheduleInvalidate(["thread-detail", parsed.thread_id]);

@@ -135,6 +135,18 @@ export function useMicaStatus(enabled = true) {
   });
 }
 
+export function useMicaDomains(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(60_000, 20_000);
+  return useQuery({
+    queryKey: ["mica-domains"],
+    queryFn: api.listMicaDomains,
+    enabled,
+    staleTime: 15_000,
+    refetchInterval,
+    retry: false,
+  });
+}
+
 const MAX_LIVE_SCREEN_CHARS = 256 * 1024;
 
 /**

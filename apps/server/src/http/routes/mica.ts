@@ -145,6 +145,97 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     }
   });
 
+  app.get("/mica/domains", async (_req, reply) => {
+    try {
+      const { running, domains } = await client().list();
+      return reply.send({ running, domains: domains ?? [] });
+    } catch (err) {
+      if (isMicaCliError(err) && err.code === "spawn_failed") {
+        return reply.send({ running: false, domains: [] });
+      }
+      throw isMicaCliError(err) ? Object.assign(new Error(err.message), micaHttpError(err)) : err;
+    }
+  });
+
+  app.post<{ Body: { domain_id?: string } }>("/mica/domains/reconnect", async (req, reply) => {
+    const domainId = req.body?.domain_id?.trim();
+    if (!domainId) {
+      return sendHttpError(reply, 400, "domain_id is required");
+    }
+    try {
+      const domain = await client().reconnectDomain(domainId);
+      return reply.send({ domain });
+    } catch (err) {
+      if (isMicaCliError(err) && err.code === "bad_target") {
+        return sendHttpError(reply, 404, `未知的 Mica Domain：${domainId}`);
+      }
+      if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
+      throw err;
+    }
+  });
+
+  /**
+   * Open a Mica terminal pane directly on a specified WSL / SSH domain (used
+   * both for lightweight remote sessions and Federation-to-Mica SSH jump without
+   * creating local SQLite thread bindings for remote federated threads).
+   */
+  app.post<{
+    Body: {
+      domain_id?: string;
+      cwd?: string;
+      mode?: MicaOpenMode;
+      direction?: MicaSplitDirection;
+      command?: string;
+      argv?: string[];
+      title?: string;
+    };
+  }>("/mica/domains/open", async (req, reply) => {
+    const domainId = req.body?.domain_id?.trim();
+    if (!domainId) {
+      return sendHttpError(reply, 400, "domain_id is required");
+    }
+    const mode = VALID_OPEN_MODES.has(req.body?.mode as MicaOpenMode)
+      ? (req.body!.mode as MicaOpenMode)
+      : "tab";
+    const direction =
+      mode === "split" && VALID_SPLIT_DIRECTIONS.has(req.body?.direction as MicaSplitDirection)
+        ? (req.body!.direction as MicaSplitDirection)
+        : "right";
+    const cwd = req.body?.cwd?.trim() || "";
+    const command = req.body?.command?.trim();
+    const argv = Array.isArray(req.body?.argv)
+      ? req.body.argv.filter((s): s is string => typeof s === "string" && s.length > 0)
+      : undefined;
+    try {
+      const common = {
+        cwd,
+        domainId,
+        ...(command ? { command } : {}),
+        ...(argv && argv.length > 0 ? { argv } : {}),
+        owner: "conflux" as const,
+      };
+      const pane =
+        mode === "split"
+          ? await client().splitPane({ direction, ...common })
+          : await client().openPane({ mode, ...common });
+      const title = req.body?.title?.trim().slice(0, 64);
+      if (title) {
+        try {
+          await client().setTitle(pane.pane_id, { set: title });
+        } catch (err) {
+          logger.debug({ err, paneId: pane.pane_id }, "mica domain open title sync failed");
+        }
+      }
+      return reply.send({ pane });
+    } catch (err) {
+      if (isMicaCliError(err) && err.code === "bad_target") {
+        return sendHttpError(reply, 404, `Mica Domain 不可用：${domainId}`);
+      }
+      if (isMicaCliError(err)) throw Object.assign(new Error(err.message), micaHttpError(err));
+      throw err;
+    }
+  });
+
   app.post<{
     Params: { id: string };
     Body: {
@@ -152,6 +243,8 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
       direction?: MicaSplitDirection;
       command?: string;
       argv?: string[];
+      domain_id?: string;
+      cwd?: string;
       force_new?: boolean;
     };
   }>("/threads/:id/mica/open", async (req, reply) => {
@@ -165,12 +258,14 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         ? (req.body!.direction as MicaSplitDirection)
         : "right";
     const forceNew = Boolean(req.body?.force_new);
+    const domainId = req.body?.domain_id?.trim() || undefined;
+    const effectiveCwd = req.body?.cwd?.trim() || (domainId && domainId !== "local" ? "" : thread.workdir);
     const argv = Array.isArray(req.body?.argv)
       ? req.body.argv.filter((s): s is string => typeof s === "string" && s.length > 0)
       : undefined;
 
     try {
-      if (mode !== "split" && !forceNew && thread.mica_pane_id != null) {
+      if (mode !== "split" && !forceNew && !domainId && thread.mica_pane_id != null) {
         const { running, panes } = await client().list();
         const existing = panes.find((p) => p.pane_id === thread.mica_pane_id);
         if (running && existing) {
@@ -194,7 +289,8 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
           "conflux.thread_id": thread.id,
         };
         const common = {
-          cwd: thread.workdir,
+          cwd: effectiveCwd,
+          ...(domainId ? { domainId } : {}),
           ...(command ? { command } : {}),
           ...(argv && argv.length > 0 ? { argv } : {}),
           env,

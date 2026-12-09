@@ -14,6 +14,7 @@ import { api } from "./api";
 import {
   useGraph,
   useMeshCalls,
+  useMicaDomains,
   useNetworkInfo,
   useThreadGitStatus,
   useThreadPrDetail,
@@ -26,7 +27,7 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
-import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./components/brand-icons";
+import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
 const AddProjectModal = lazy(() =>
@@ -231,6 +232,10 @@ export default function App() {
     () => threads.find((t) => t.id === activeThreadId) ?? null,
     [threads, activeThreadId],
   );
+  const activeIsRemote = Boolean(
+    activeThread && (activeThread.remote_node_id != null || activeThread.id.startsWith("remote::")),
+  );
+  const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
   const gitStatus = useThreadGitStatus(activeThread?.id ?? null);
   const prDetail = useThreadPrDetail(activeThread?.id ?? null);
@@ -482,7 +487,7 @@ export default function App() {
                       {shortDirName(activeThread.workdir)} /{" "}
                       {activeThread.worktree_branch ||
                         activeThread.base_branch ||
-                        runtimeDisplayLabel(activeThread.runtime, activeThread.source_variant)}
+                        runtimeBaseLabel(activeThread.runtime)}
                     </span>
                   )}
                   {activeThread &&
@@ -657,6 +662,7 @@ export default function App() {
                         thread={activeThread}
                         tool={leftTab}
                         layout="full"
+                        micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
                     )}
@@ -735,6 +741,7 @@ export default function App() {
                         thread={activeThread}
                         tool={rightTool}
                         layout="split"
+                        micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
                     )}
