@@ -298,6 +298,82 @@ describe("Unified execution lock & transcript workbench UI", () => {
     });
     assert.equal(view2.queryByTestId("session-lock-banner"), null);
   });
+
+  it("lets observed external sessions switch inline between Resume and Worktree takeover modes", async () => {
+    const extLocked = makeThread({
+      id: "obs-toggle-1",
+      state: "running",
+      lock: { locked: true, source: "claude_pid", host: "dev-mac", updated_at: "2026-12-06T10:00:00Z" },
+    });
+    const sentModes: Array<{ prompt: string; mode?: string }> = [];
+    let switchedTo = "";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/threads/${extLocked.id}`)) {
+        return jsonRes({
+          thread: extLocked,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      if (url.includes(`/threads/${extLocked.id}/events`)) return jsonRes({ events: [] });
+      if (url.includes(`/threads/${extLocked.id}/transcript`)) {
+        return jsonRes({ available: true, items: [], next_cursor: 0, has_more_before: false });
+      }
+      if (url.includes(`/threads/${extLocked.id}/takeover`) && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { prompt: string; mode?: string };
+        sentModes.push(body);
+        return jsonRes({
+          ok: true,
+          mode: body.mode ?? "worktree_fork",
+          thread: makeThread({ id: "forked-wt-2", kind: "managed", name: "wt-fork-2" }),
+        });
+      }
+      if (url.includes("/settings/takeover")) return jsonRes({ takeover_mode: "resume_wait" });
+      if (url.includes("/commands")) return jsonRes({ commands: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: extLocked.id,
+          cliProbes: PROBES,
+          allThreads: [extLocked],
+          onResolveApproval: () => {},
+          onSelectThread: (id) => {
+            switchedTo = id;
+          },
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("takeover-mode-toggle"));
+    });
+    assert.equal(view.getByTestId("takeover-mode-resume").getAttribute("aria-pressed"), "true");
+    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
+
+    fireEvent.click(view.getByTestId("takeover-mode-worktree"));
+    assert.equal(view.getByTestId("takeover-mode-worktree").getAttribute("aria-pressed"), "true");
+    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, false);
+
+    fireEvent.change(view.getByTestId("workbench-composer-input"), {
+      target: { value: "在新分支修复测试" },
+    });
+    fireEvent.click(view.getByTestId("composer-send-btn"));
+
+    await waitFor(() => {
+      assert.equal(sentModes.length, 1);
+    });
+    assert.deepEqual(sentModes[0], { prompt: "在新分支修复测试", mode: "worktree_fork" });
+    assert.equal(switchedTo, "forked-wt-2");
+  });
 });
 
 describe("Takeover policy settings & archive search UI", () => {
@@ -746,15 +822,13 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.ok(view.getByTestId("sidebar-live-inbox"));
     assert.ok(view.getByTestId("inbox-thread-live-home-1"));
 
-    // Zone 2: Real repo shows default 3 most recent historical sessions + Show More (2 hidden).
+    // Zone 2: Real repo renders all sessions directly with no 3-row truncation or expand-more button.
     assert.ok(view.getByTestId("sidebar-thread-hist-5"));
     assert.ok(view.getByTestId("sidebar-thread-hist-4"));
     assert.ok(view.getByTestId("sidebar-thread-hist-3"));
-    assert.equal(view.queryByTestId("sidebar-thread-hist-2"), null);
-
-    fireEvent.click(view.getByTestId("dir-expand-more-muiltchat"));
     assert.ok(view.getByTestId("sidebar-thread-hist-2"));
     assert.ok(view.getByTestId("sidebar-thread-hist-1"));
+    assert.equal(view.queryByTestId("dir-expand-more-muiltchat"), null);
 
     // Empty Git repo stays as a compact launcher (no "暂无工作区"), while empty non-Git dirs disappear completely.
     assert.ok(view.getByTestId("sidebar-dir-empty-repo"));

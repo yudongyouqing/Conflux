@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { IncomingCallMode } from "@conflux/shared";
+import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
   useGraph,
@@ -313,6 +313,32 @@ export default function App() {
     [handleRefreshWorkspace],
   );
 
+  const handleDismissThread = useCallback(
+    async (threadId: string) => {
+      await api.dismissThread(threadId);
+      setActiveThreadId((prev) => (prev === threadId ? null : prev));
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["archive-sessions"] }),
+      ]);
+    },
+    [qc],
+  );
+
+  const handleQuickCreateSession = useCallback(
+    async (workdir: string, runtime: RuntimeId) => {
+      const res = await api.createThread({
+        runtime,
+        workdir,
+        approval_mode: "ask",
+        use_worktree: false,
+      });
+      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      handleEnterWorkspace(res.thread.id);
+    },
+    [handleEnterWorkspace, qc],
+  );
+
   const handleOpenAddProject = useCallback(() => setAddProjectOpen(true), []);
   const handleOpenImportSessions = useCallback(
     (dirPath?: string | null) => setImportModal({ open: true, initialDir: dirPath ?? null }),
@@ -425,11 +451,14 @@ export default function App() {
           activeThreadId={activeThreadId}
           localHostname={localHostname}
           curatedProjectsOnly
+          cliProbes={cliProbes}
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
           onOpenAddProject={handleOpenAddProject}
           onRemoveProject={(id) => void handleRemoveProject(id)}
           onOpenImportSessions={handleOpenImportSessions}
+          onDismissThread={(id) => void handleDismissThread(id)}
+          onQuickCreateSession={handleQuickCreateSession}
         />
 
         {/* 3. Main Area */}

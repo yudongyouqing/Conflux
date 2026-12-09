@@ -660,6 +660,110 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.ok(newBtn.className.includes("cfx-tactile-primary"));
   });
 
+  it("WorkspaceSidebar quick pick-runtime launcher starts a session in 2 clicks, starts curated projects clean, and supports non-destructive soft-dismiss", async () => {
+    const project = makeProject({ id: 1, name: "Conflux", root_path: "/Users/dev/code/Conflux" });
+    const managedThread = makeThread({
+      id: "thr-managed-1",
+      project_id: 1,
+      workdir: "/Users/dev/code/Conflux",
+      name: "managed-chat",
+      kind: "managed",
+      live: false,
+    });
+    const passiveObservedOffline = makeThread({
+      id: "thr-passive-old",
+      project_id: 1,
+      workdir: "/Users/dev/code/Conflux",
+      name: "passive-old-cli",
+      kind: "external",
+      origin: "observed",
+      imported_at: null,
+      live: false,
+      transcript_available: true,
+    });
+    const explicitImported = makeThread({
+      id: "thr-imported-1",
+      project_id: 1,
+      workdir: "/Users/dev/code/Conflux",
+      name: "explicit-imported-cli",
+      kind: "external",
+      origin: "observed",
+      imported_at: "2026-12-08T01:00:00Z",
+      live: false,
+      transcript_available: true,
+    });
+
+    globalThis.fetch = (async () => jsonRes({ nodes: [] })) as typeof fetch;
+
+    const launched: Array<{ dir: string; runtime: string }> = [];
+    const importedDirs: Array<string | null | undefined> = [];
+    const advancedDirs: Array<string | undefined> = [];
+    const dismissedIds: string[] = [];
+    const selectedIds: string[] = [];
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [project],
+          threads: [managedThread, passiveObservedOffline, explicitImported],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "mac-local",
+          curatedProjectsOnly: true,
+          cliProbes: [
+            { runtime: "claude", available: true, binary: "claude", models: [] },
+            { runtime: "codex", available: false, binary: "codex", models: [] },
+            { runtime: "antigravity", available: true, binary: "agy", models: [] },
+          ],
+          onSelectThread: (id) => selectedIds.push(id),
+          onOpenNewWorkspace: (dir) => advancedDirs.push(dir),
+          onOpenImportSessions: (dir) => importedDirs.push(dir),
+          onDismissThread: (id) => dismissedIds.push(id),
+          onQuickCreateSession: (dir, runtime) => {
+            launched.push({ dir, runtime });
+          },
+        }),
+      ),
+    );
+
+    // Clean curated start: passive offline observed history is hidden; managed + explicitly imported show up.
+    assert.ok(view.getByTestId("sidebar-thread-thr-managed-1"));
+    assert.ok(view.getByTestId("sidebar-thread-thr-imported-1"));
+    assert.equal(view.queryByTestId("sidebar-thread-thr-passive-old"), null);
+    assert.equal(
+      view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
+      2,
+      "dismiss buttons must not collide with sidebar-thread-* selector",
+    );
+
+    // Non-destructive soft-dismiss fires without selecting the session row.
+    fireEvent.click(view.getByTestId("sidebar-dismiss-thread-thr-imported-1"));
+    assert.deepEqual(dismissedIds, ["thr-imported-1"]);
+    assert.deepEqual(selectedIds, []);
+
+    // 2-click quick pick-runtime launcher: click + then click Claude Code.
+    fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
+    assert.ok(view.getByTestId("sidebar-dir-quick-launch-Conflux"));
+    assert.equal(
+      (view.getByTestId("quick-launch-codex-Conflux") as HTMLButtonElement).disabled,
+      true,
+      "unavailable probed runtime should be disabled",
+    );
+    fireEvent.click(view.getByTestId("quick-launch-claude-Conflux"));
+    assert.deepEqual(launched, [{ dir: "/Users/dev/code/Conflux", runtime: "claude" }]);
+    assert.equal(view.queryByTestId("sidebar-dir-quick-launch-Conflux"), null);
+
+    // Unified import & advanced Worktree entry points live in the same quick-launch menu.
+    fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
+    fireEvent.click(view.getByTestId("quick-launch-import-Conflux"));
+    assert.deepEqual(importedDirs, ["/Users/dev/code/Conflux"]);
+
+    fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
+    fireEvent.click(view.getByTestId("quick-launch-advanced-Conflux"));
+    assert.deepEqual(advancedDirs, ["/Users/dev/code/Conflux"]);
+  });
+
   it("App top header deduplicates runtime provenance when a branchless thread has source_variant", async () => {
     const project = makeProject();
     const thread = makeThread({
