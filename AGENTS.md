@@ -12,3 +12,4 @@
 
 - Run `npm run test:process-e2e -w apps/server` serially (parallel suite load exceeds the 2s process-inspection timeout).
 - Cross-machine HTTP access requires starting with `-H 0.0.0.0`.
+- Run `npm run hooks:install` once per clone to auto-refresh the local desktop bundle (`npm run refresh:desktop`) after merging into `dev` or `main` (set `CONFLUX_SKIP_POST_MERGE_REFRESH=1` to skip).
