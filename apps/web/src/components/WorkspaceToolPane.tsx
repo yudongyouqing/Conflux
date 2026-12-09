@@ -1,7 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import type { AgentThread, MicaReadResult, WorkspaceTerminalRunResult } from "@conflux/shared";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AgentThread,
+  MicaDomainInfo,
+  MicaReadResult,
+  WorkspaceTerminalRunResult,
+} from "@conflux/shared";
 import {
   AppWindow,
+  ArrowDown,
   Check,
   ChevronLeft,
   Columns2,
@@ -20,6 +26,7 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   Unlink2,
@@ -30,6 +37,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   useDetectPreview,
+  useMicaScreenStream,
   useMicaSnapshot,
   useMicaStatus,
   useThreadGitDiff,
@@ -39,12 +47,13 @@ import {
   useWorkspaceFiles,
 } from "../hooks";
 
-export type WorkspaceToolTab = "git" | "term" | "files" | "preview" | "peer";
+export type WorkspaceToolTab = "git" | "term" | "files" | "preview";
 
 interface WorkspaceToolPaneProps {
   thread: AgentThread;
-  tool: Exclude<WorkspaceToolTab, "peer">;
+  tool: WorkspaceToolTab;
   layout: "split" | "full";
+  micaDomains?: MicaDomainInfo[];
   onSendPromptToAgent: (promptText: string) => Promise<void> | void;
 }
 
@@ -218,20 +227,80 @@ export function isRemoteFederatedThread(thread: AgentThread): boolean {
   );
 }
 
+function normalizeHostToken(raw: string | null | undefined): string {
+  return (raw ?? "").trim().toLowerCase().replace(/\.$/, "");
+}
+
+function shortHostToken(normalized: string): string {
+  const dot = normalized.indexOf(".");
+  return dot > 0 ? normalized.slice(0, dot) : normalized;
+}
+
+/**
+ * Match a federated node's hostname against configured Mica SSH domains
+ * (`ssh_mux` preferred over `ssh_raw`). Matches exact FQDN, short host label
+ * (e.g. `prod-gpu-01.tail123.ts.net` -> `prod-gpu-01`), or SSH config alias.
+ */
+export function matchMicaSshDomainForHost(
+  host: string | null | undefined,
+  domains: MicaDomainInfo[] | undefined,
+): MicaDomainInfo | null {
+  const wanted = normalizeHostToken(host);
+  if (!wanted || !domains || domains.length === 0) return null;
+  const wantedShort = shortHostToken(wanted);
+
+  const sshDomains = domains.filter(
+    (d) => d.kind === "ssh_mux" || d.kind === "ssh_raw" || d.domain_id.startsWith("ssh:"),
+  );
+  if (sshDomains.length === 0) return null;
+
+  const score = (d: MicaDomainInfo): number => {
+    const alias = d.domain_id.startsWith("ssh:") ? normalizeHostToken(d.domain_id.slice(4)) : "";
+    const hn = normalizeHostToken(d.hostname);
+    const hnShort = shortHostToken(hn);
+    let matchTier = 0;
+    if (hn && hn === wanted) matchTier = 4;
+    else if (alias && alias === wanted) matchTier = 3;
+    else if (hnShort && hnShort === wantedShort) matchTier = 2;
+    else if (alias && shortHostToken(alias) === wantedShort) matchTier = 1;
+    if (matchTier === 0) return 0;
+    return matchTier * 10 + (d.kind === "ssh_mux" ? 2 : 1);
+  };
+
+  let best: MicaDomainInfo | null = null;
+  let bestScore = 0;
+  for (const d of sshDomains) {
+    const s = score(d);
+    if (s > bestScore) {
+      best = d;
+      bestScore = s;
+    }
+  }
+  return best;
+}
+
 export function WorkspaceToolPane({
   thread,
   tool,
   layout,
+  micaDomains,
   onSendPromptToAgent,
 }: WorkspaceToolPaneProps) {
   const qc = useQueryClient();
 
   // Federated threads live on another machine: local Mica binding, the local
   // embedded shell and every workspace query are meaningless for them — the
-  // pane degrades into a cross-machine summary card with an SSH one-liner.
+  // pane degrades into a cross-machine summary card with either a one-click
+  // Mica SSH Domain launch (when matched) or an SSH copy one-liner.
   const remoteFederated = isRemoteFederatedThread(thread);
   const remoteSshCommand = useMemo(() => buildRemoteSshCommand(thread), [thread]);
   const [sshCopied, setSshCopied] = useState(false);
+  const [remoteMicaBusy, setRemoteMicaBusy] = useState(false);
+  const [remoteMicaNotice, setRemoteMicaNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const matchedRemoteSshDomain = useMemo(
+    () => (remoteFederated ? matchMicaSshDomainForHost(thread.host, micaDomains) : null),
+    [remoteFederated, thread.host, micaDomains],
+  );
   const copyRemoteSsh = async () => {
     try {
       await navigator.clipboard?.writeText(remoteSshCommand);
@@ -240,6 +309,30 @@ export function WorkspaceToolPane({
     } catch {
       // Clipboard unavailable (permissions/embedded webview): the title attr
       // still exposes the full command for manual copy.
+    }
+  };
+  const openRemoteInMicaSsh = async () => {
+    if (!matchedRemoteSshDomain || remoteMicaBusy) return;
+    setRemoteMicaBusy(true);
+    setRemoteMicaNotice(null);
+    try {
+      const res = await api.openMicaDomain({
+        domain_id: matchedRemoteSshDomain.domain_id,
+        cwd: thread.workdir,
+        mode: "tab",
+        title: thread.name,
+      });
+      setRemoteMicaNotice({
+        ok: true,
+        text: `已在 Mica (${matchedRemoteSshDomain.domain_id}) 打开远端终端 pane #${res.pane.pane_id}`,
+      });
+    } catch (err) {
+      setRemoteMicaNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRemoteMicaBusy(false);
     }
   };
 
@@ -280,6 +373,7 @@ export function WorkspaceToolPane({
   const [micaInput, setMicaInput] = useState("");
   const [micaBusy, setMicaBusy] = useState(false);
   const [micaNotice, setMicaNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [selectedMicaDomain, setSelectedMicaDomain] = useState<string>("local");
   const micaStatus = useMicaStatus(tool === "term" && !remoteFederated);
   const boundPaneId = remoteFederated ? null : (thread.mica_pane_id ?? null);
   const boundPane = micaStatus.data?.panes?.find((pane) => pane.pane_id === boundPaneId) ?? null;
@@ -292,10 +386,46 @@ export function WorkspaceToolPane({
   useEffect(() => {
     setDismissedExitAlert((dismissed) => (dismissed === exitAlertKey ? dismissed : null));
   }, [exitAlertKey]);
+  const micaPeekActive = tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null;
+  const micaLiveStream = useMicaScreenStream(
+    remoteFederated ? null : thread.id,
+    boundPaneId,
+    micaPeekActive,
+    micaStatus.data?.transport,
+  );
   const micaSnapshot = useMicaSnapshot(
     remoteFederated ? null : thread.id,
-    tool === "term" && !remoteFederated && micaView === "mica" && boundPaneId != null,
+    micaPeekActive && !micaLiveStream.streaming,
   );
+  const micaScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const displayedMicaText = micaLiveStream.streaming
+    ? micaLiveStream.text
+    : (micaSnapshot.data?.text ?? "");
+  const displayedMicaCols = micaLiveStream.streaming
+    ? micaLiveStream.cols
+    : (micaSnapshot.data?.cols ?? null);
+  const displayedMicaRows = micaLiveStream.streaming
+    ? micaLiveStream.rows
+    : (micaSnapshot.data?.rows ?? null);
+  const displayedMicaTruncated = micaLiveStream.streaming
+    ? micaLiveStream.truncated
+    : Boolean(micaSnapshot.data?.truncated);
+
+  useEffect(() => {
+    if (!micaPeekActive) {
+      stickToBottomRef.current = true;
+      setShowScrollBottom(false);
+      return;
+    }
+    const el = micaScrollRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [micaPeekActive, displayedMicaText, micaLiveStream.screenRev]);
 
   // ---- File Explorer State ----
   const [currentDir, setCurrentDir] = useState("");
@@ -322,6 +452,8 @@ export function WorkspaceToolPane({
     setMicaView("embedded");
     setMicaInput("");
     setMicaNotice(null);
+    setSelectedMicaDomain("local");
+    setRemoteMicaNotice(null);
     const saved = thread.preview_url || "";
     setPreviewInput(saved);
     setPreviewUrl(saved);
@@ -380,16 +512,57 @@ export function WorkspaceToolPane({
             </span>
           </div>
         </div>
-        <button
-          type="button"
-          data-testid="remote-ssh-copy-btn"
-          onClick={() => void copyRemoteSsh()}
-          title={remoteSshCommand}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep"
-        >
-          {sshCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          <span>{sshCopied ? "已复制 SSH 命令" : "复制 SSH 命令"}</span>
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {matchedRemoteSshDomain && (
+            <button
+              type="button"
+              data-testid="remote-mica-ssh-open-btn"
+              disabled={remoteMicaBusy}
+              onClick={() => void openRemoteInMicaSsh()}
+              title={`${matchedRemoteSshDomain.domain_id} · ${
+                matchedRemoteSshDomain.kind === "ssh_mux" ? "mica-mux 无损重连" : "raw ssh 零安装回退"
+              }`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
+            >
+              <AppWindow className="h-3.5 w-3.5" />
+              <span>
+                {remoteMicaBusy
+                  ? "正在打开 Mica SSH…"
+                  : `在 Mica SSH 终端中打开 (${matchedRemoteSshDomain.domain_id})`}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="remote-ssh-copy-btn"
+            onClick={() => void copyRemoteSsh()}
+            title={remoteSshCommand}
+            className={
+              matchedRemoteSshDomain
+                ? "inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-elev px-3 text-xs font-medium text-ink hover:bg-tile-hover"
+                : "inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+            }
+          >
+            {sshCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{sshCopied ? "已复制 SSH 命令" : "复制 SSH 命令"}</span>
+          </button>
+        </div>
+        {matchedRemoteSshDomain && (
+          <div data-testid="remote-mica-ssh-meta" className="font-mono text-2xs text-ink-faint">
+            {matchedRemoteSshDomain.kind === "ssh_mux" ? "ssh+mica-mux · 无损重连" : "raw ssh · 零安装回退"}
+            {matchedRemoteSshDomain.rtt_ms != null ? ` · RTT ${matchedRemoteSshDomain.rtt_ms}ms` : ""}
+          </div>
+        )}
+        {remoteMicaNotice && (
+          <div
+            data-testid="remote-mica-ssh-notice"
+            className={`max-w-md rounded-md px-3 py-1.5 text-2xs ${
+              remoteMicaNotice.ok ? "bg-success-soft text-success" : "bg-danger-soft text-danger"
+            }`}
+          >
+            {remoteMicaNotice.text}
+          </div>
+        )}
         <div className="max-w-md break-all font-mono text-2xs text-ink-faint">{remoteSshCommand}</div>
       </div>
     );
@@ -1130,6 +1303,15 @@ export function WorkspaceToolPane({
 
     const micaAvailable = micaStatus.data?.available === true;
     const micaRunning = micaStatus.data?.running === true;
+    const availableDomains = micaStatus.data?.domains ?? [];
+    const remoteDomains = availableDomains.filter((d) => d.domain_id !== "local");
+    const boundDomainInfo = boundPane?.domain_id
+      ? availableDomains.find((d) => d.domain_id === boundPane.domain_id) ?? null
+      : null;
+    const boundDomainState = boundPane?.domain_state ?? boundDomainInfo?.state ?? null;
+    const boundDomainDisconnected =
+      Boolean(boundPane?.domain_id && boundPane.domain_id !== "local") &&
+      (boundDomainState === "disconnected" || boundDomainState === "reconnecting");
     const attachablePanes = (micaStatus.data?.panes ?? []).filter(
       (p) => p.pane_id !== boundPaneId,
     );
@@ -1140,15 +1322,22 @@ export function WorkspaceToolPane({
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       void qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
+      void qc.invalidateQueries({ queryKey: ["mica-domains"] });
     };
 
     const handleMicaOpen = async (mode: "tab" | "split" = "tab") => {
       setMicaBusy(true);
       setMicaNotice(null);
       try {
+        const domainArg =
+          selectedMicaDomain && selectedMicaDomain !== "local"
+            ? { domain_id: selectedMicaDomain }
+            : {};
         const res = await api.openInMica(
           thread.id,
-          mode === "split" ? { mode: "split", direction: "right" } : { mode: "tab" },
+          mode === "split"
+            ? { mode: "split", direction: "right", ...domainArg }
+            : { mode: "tab", ...domainArg },
         );
         setMicaNotice({
           ok: true,
@@ -1161,6 +1350,24 @@ export function WorkspaceToolPane({
         invalidateMica();
       } catch (err) {
         setMicaNotice({ ok: false, text: micaErrMsg(err) });
+      } finally {
+        setMicaBusy(false);
+      }
+    };
+
+    const handleReconnectDomain = async (domainId: string) => {
+      setMicaBusy(true);
+      setMicaNotice(null);
+      try {
+        const res = await api.reconnectMicaDomain(domainId);
+        setMicaNotice({
+          ok: true,
+          text: `已重连 ${res.domain.domain_id}（${res.domain.state}）`,
+        });
+        invalidateMica();
+      } catch (err) {
+        setMicaNotice({ ok: false, text: micaErrMsg(err) });
+        invalidateMica();
       } finally {
         setMicaBusy(false);
       }
@@ -1199,8 +1406,26 @@ export function WorkspaceToolPane({
       setMicaBusy(true);
       setMicaNotice(null);
       try {
-        await api.focusMica(thread.id);
+        await api.focusMica(thread.id, { attach_gui: true });
         invalidateMica();
+      } catch (err) {
+        setMicaNotice({ ok: false, text: micaErrMsg(err) });
+        invalidateMica();
+      } finally {
+        setMicaBusy(false);
+      }
+    };
+
+    const handleMicaSignal = async () => {
+      if (boundPaneId == null || micaBusy) return;
+      setMicaBusy(true);
+      setMicaNotice(null);
+      try {
+        await api.signalMica(thread.id, "SIGINT");
+        setMicaNotice({ ok: true, text: "已向 Mica 终端发送 Ctrl+C (SIGINT)" });
+        if (!micaLiveStream.streaming) {
+          window.setTimeout(() => void micaSnapshot.refetch(), 300);
+        }
       } catch (err) {
         setMicaNotice({ ok: false, text: micaErrMsg(err) });
         invalidateMica();
@@ -1214,7 +1439,18 @@ export function WorkspaceToolPane({
       setMicaBusy(true);
       setMicaNotice(null);
       try {
+        const liveSnap: MicaReadResult | undefined =
+          failureCode === null && micaLiveStream.streaming && micaLiveStream.paneId === boundPaneId
+            ? {
+                pane_id: boundPaneId,
+                cols: micaLiveStream.cols ?? 100,
+                rows: micaLiveStream.rows ?? 30,
+                text: micaLiveStream.text,
+                truncated: micaLiveStream.truncated,
+              }
+            : undefined;
         const snap =
+          liveSnap ??
           (failureCode === null ? micaSnapshot.data : undefined) ??
           (await api.readMicaSnapshot(thread.id, { scrollback: true, lines: 200 }));
         if (snap.pane_id !== boundPaneId) {
@@ -1238,8 +1474,10 @@ export function WorkspaceToolPane({
         // Literal mode keeps Windows paths intact (C:\repo\test); the server
         // appends Enter as a separate escaped \r keystroke.
         await api.sendMicaText(thread.id, { text: raw, submit: true, literal: true });
-        // Give the terminal a beat to render before pulling a fresh snapshot.
-        window.setTimeout(() => void micaSnapshot.refetch(), 400);
+        if (!micaLiveStream.streaming) {
+          // Give the terminal a beat to render before pulling a fresh snapshot.
+          window.setTimeout(() => void micaSnapshot.refetch(), 400);
+        }
       } catch (err) {
         setMicaNotice({ ok: false, text: micaErrMsg(err) });
         invalidateMica();
@@ -1295,16 +1533,63 @@ export function WorkspaceToolPane({
                 />
                 <span className="font-mono">Mica #{boundPaneId}</span>
                 {!boundPane && <span className="text-ink-faint">离线</span>}
+                {boundPane && boundPane.gui_attached === false && (
+                  <span data-testid="mica-detached-tag" className="text-info">
+                    后台保活
+                  </span>
+                )}
               </span>
+              {boundPane?.domain_id && boundPane.domain_id !== "local" && (
+                <span
+                  data-testid="mica-domain-capsule"
+                  title={boundPane.host_mapped_cwd ?? boundPane.cwd ?? boundPane.domain_id}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-elev px-2 py-0.5 font-mono text-2xs text-ink-muted"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      boundDomainState === "disconnected"
+                        ? "bg-danger"
+                        : boundDomainState === "reconnecting"
+                          ? "bg-warning animate-pulse"
+                          : "bg-success"
+                    }`}
+                  />
+                  <span>{boundPane.domain_id}</span>
+                  <span className="text-ink-faint">
+                    {boundPane.domain_kind === "ssh_raw" ? "raw" : "mux"}
+                  </span>
+                </span>
+              )}
+              {boundPane?.progress && boundPane.progress.state !== "none" && (
+                <span
+                  data-testid="mica-progress-badge"
+                  className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 font-mono text-2xs ${
+                    boundPane.progress.state === "error"
+                      ? "bg-danger-soft text-danger"
+                      : "bg-info-soft text-info"
+                  }`}
+                >
+                  {boundPane.progress.value != null
+                    ? `${boundPane.progress.value}%`
+                    : boundPane.progress.state === "error"
+                      ? "进度异常"
+                      : "运行中"}
+                </span>
+              )}
               <button
                 type="button"
                 disabled={micaBusy}
                 data-testid="mica-focus-btn"
+                title={
+                  boundPane?.gui_attached === false
+                    ? "拉起原生 Mica 窗口并聚焦此会话"
+                    : "聚焦到原生 Mica 终端窗口"
+                }
                 onClick={() => void handleMicaFocus()}
                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40"
               >
                 <LocateFixed className="h-3 w-3" />
-                <span>聚焦</span>
+                <span>{boundPane?.gui_attached === false ? "唤起 Mica" : "聚焦"}</span>
               </button>
               <button
                 type="button"
@@ -1364,12 +1649,28 @@ export function WorkspaceToolPane({
                       : "text-ink-muted hover:text-ink"
                   }`}
                 >
-                  Mica 快照
+                  {micaStatus.data?.transport === "mux_v2" ? "Mica 实时" : "Mica 快照"}
                 </button>
               </div>
             </>
           ) : micaAvailable ? (
             <>
+              {remoteDomains.length > 0 && (
+                <select
+                  data-testid="mica-domain-select"
+                  value={selectedMicaDomain}
+                  disabled={micaBusy}
+                  onChange={(e) => setSelectedMicaDomain(e.target.value)}
+                  className="h-6 max-w-[190px] cursor-pointer truncate rounded-md border border-line bg-elev px-2 font-mono text-2xs text-ink focus:outline-none"
+                >
+                  <option value="local">本机 (local)</option>
+                  {remoteDomains.map((d) => (
+                    <option key={d.domain_id} value={d.domain_id}>
+                      {d.domain_id} ({d.kind === "ssh_raw" ? "raw ssh" : "mux"})
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 disabled={micaBusy}
@@ -1426,6 +1727,28 @@ export function WorkspaceToolPane({
           )}
         </div>
 
+        {boundDomainDisconnected && boundPane?.domain_id && (
+          <div
+            data-testid="mica-domain-disconnect-banner"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-warning-soft px-3 py-1 font-sans text-2xs text-warning"
+          >
+            <span role="status">
+              远程 Domain ({boundPane.domain_id})
+              {boundDomainState === "reconnecting" ? "正在自动重连…" : "已断线，输入已保护性锁定"}
+            </span>
+            <button
+              type="button"
+              data-testid="mica-domain-reconnect-btn"
+              disabled={micaBusy}
+              onClick={() => void handleReconnectDomain(boundPane.domain_id!)}
+              className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 font-semibold text-ink hover:bg-tile-hover disabled:opacity-40"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>重连 Domain</span>
+            </button>
+          </div>
+        )}
+
         {exitAlertKey !== null && exitAlertKey !== dismissedExitAlert && (
           <div
             data-testid="mica-exit-alert"
@@ -1466,31 +1789,71 @@ export function WorkspaceToolPane({
         )}
 
         {micaView === "mica" && boundPaneId != null ? (
-          <div data-testid="mica-snapshot-view" className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center justify-between border-b border-line bg-elev px-3 py-1 font-sans text-2xs text-ink-faint">
-              <span>
-                mica read --scrollback · pane #{boundPaneId}
-                {micaSnapshot.data?.truncated ? " · 已截断" : ""}
+          <div data-testid="mica-snapshot-view" className="relative flex min-h-0 flex-1 flex-col">
+            <div className="flex items-center justify-between gap-2 border-b border-line bg-elev px-3 py-1 font-sans text-2xs text-ink-faint">
+              <span className="inline-flex items-center gap-1.5">
+                {micaLiveStream.streaming ? (
+                  <span
+                    data-testid="mica-live-indicator"
+                    className="inline-flex items-center gap-1 font-semibold text-success"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-success animate-pulse" />
+                    <span>实时流</span>
+                  </span>
+                ) : (
+                  <span data-testid="mica-live-indicator">快照</span>
+                )}
+                <span>
+                  · pane #{boundPaneId}
+                  {displayedMicaTruncated ? " · 已截断" : ""}
+                </span>
               </span>
-              {micaSnapshot.data && (
+              {displayedMicaCols != null && displayedMicaRows != null && (
                 <span className="font-mono">
-                  {micaSnapshot.data.cols}×{micaSnapshot.data.rows}
+                  {displayedMicaCols}×{displayedMicaRows}
                 </span>
               )}
             </div>
-            <div className="flex-1 overflow-auto p-3.5 leading-relaxed">
-              {micaSnapshot.isLoading ? (
+            <div
+              ref={micaScrollRef}
+              onScroll={() => {
+                const el = micaScrollRef.current;
+                if (!el) return;
+                const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+                stickToBottomRef.current = atBottom;
+                setShowScrollBottom(!atBottom);
+              }}
+              className="flex-1 overflow-auto p-3.5 leading-relaxed"
+            >
+              {!micaLiveStream.streaming && micaSnapshot.isLoading ? (
                 <div className="text-2xs text-ink-faint">读取快照中…</div>
-              ) : micaSnapshot.isError ? (
+              ) : !micaLiveStream.streaming && micaSnapshot.isError ? (
                 <div className="text-2xs text-danger">
                   {micaErrMsg(micaSnapshot.error)}
                 </div>
               ) : (
                 <pre className="whitespace-pre-wrap break-words text-ink">
-                  {micaSnapshot.data?.text?.trimEnd() || "（当前屏幕为空）"}
+                  {displayedMicaText.trimEnd() || "（当前屏幕为空）"}
                 </pre>
               )}
             </div>
+            {showScrollBottom && (
+              <button
+                type="button"
+                data-testid="mica-scroll-bottom-btn"
+                onClick={() => {
+                  stickToBottomRef.current = true;
+                  setShowScrollBottom(false);
+                  if (micaScrollRef.current) {
+                    micaScrollRef.current.scrollTop = micaScrollRef.current.scrollHeight;
+                  }
+                }}
+                className="absolute bottom-12 right-4 inline-flex h-6 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 font-sans text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+              >
+                <ArrowDown className="h-3 w-3" />
+                <span>跳到最新</span>
+              </button>
+            )}
             <div className="flex items-center gap-2 border-t border-line bg-paper px-3.5 py-2">
               <span className="text-success">❯</span>
               <input
@@ -1505,6 +1868,17 @@ export function WorkspaceToolPane({
                 placeholder={micaBusy ? "发送中…" : "输入命令回车发送到 Mica…"}
                 className="flex-1 bg-transparent font-mono text-xs text-ink placeholder:text-ink-faint focus:outline-none"
               />
+              <button
+                type="button"
+                data-testid="mica-signal-btn"
+                title="向 Mica 终端发送 Ctrl+C (SIGINT)"
+                disabled={micaBusy}
+                onClick={() => void handleMicaSignal()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-line bg-elev px-2 font-sans text-2xs text-ink-muted hover:bg-tile-hover hover:text-danger disabled:opacity-40"
+              >
+                <Square className="h-2.5 w-2.5" />
+                <span>Ctrl+C</span>
+              </button>
               <button
                 type="button"
                 disabled={micaBusy || !micaInput.trim()}

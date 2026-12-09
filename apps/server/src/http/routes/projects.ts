@@ -4,10 +4,12 @@ import { APP_VERSION } from "../../version.js";
 import {
   createProject,
   deleteProject,
+  discoverProjectCandidates,
   getProject,
   listProjects,
   searchProjectFiles,
 } from "../../core/projects.js";
+import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { createTemplate, deleteTemplate, listTemplates } from "../../core/templates.js";
 import { clearCliProbeCache, probeLocalClisAsync } from "../../core/cli-probe.js";
 import { getLiveEventSeq } from "../../core/event-bus.js";
@@ -166,6 +168,12 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   // ---- Projects ----
 
   app.get("/projects", async (_req, reply) => reply.send({ projects: listProjects(db) }));
+
+  app.get("/projects/discovered", async (_req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    const sessions = coordinator ? coordinator.listKnownLocalSessions(300) : [];
+    return reply.send({ projects: discoverProjectCandidates(db, sessions) });
+  });
 
   app.post<{ Body: { root_path: string; name?: string } }>("/projects", async (req, reply) => {
     const project = await write(() => createProject(db, req.body));

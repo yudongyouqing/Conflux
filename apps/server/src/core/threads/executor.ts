@@ -7,16 +7,23 @@ import type {
   ManagedDeliveryMode,
   RuntimeId,
   ThreadDetailResponse,
+  ThreadOrigin,
   ThreadRun,
   WorkspaceCreateMode,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
 import { logger } from "../../log.js";
-import { spawnAppServer, type AppServerProcess } from "../managed-codex/process.js";
+import { spawnAppServer } from "../managed-codex/process.js";
 import { isApprovalDecision, type ApprovalResponseExtra } from "../managed-codex/approvals.js";
 import { mergeFinalText } from "../managed-codex/events.js";
 import type { RpcHandlers, RpcOptions } from "../managed-codex/rpc.js";
-import type { ManagedLaunchConfig, ManagedLaunchOptions, RuntimeAdapter } from "../managed/adapter.js";
+import type {
+  CanonicalApprovalKind,
+  ManagedLaunchConfig,
+  ManagedLaunchOptions,
+  ManagedProcessLike,
+  RuntimeAdapter,
+} from "../managed/adapter.js";
 import { codexAdapter } from "../managed-codex/adapter.js";
 import { claudeAdapter } from "../managed-claude/adapter.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
@@ -35,6 +42,7 @@ import {
 } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
+import { getMicaBridge } from "../mica/watcher.js";
 import { computeThreadLive } from "./live.js";
 import {
   appendThreadEvent,
@@ -48,6 +56,7 @@ import {
   getThreadCheckpoint,
   heartbeatThread,
   insertThread,
+  isReadOnlyDelegatedThread,
   isValidRuntime,
   listPendingThreadApprovals,
   listQueuedRunIds,
@@ -94,7 +103,7 @@ interface LiveThreadProcess {
   adapter: RuntimeAdapter;
   ownerToken: string;
   providerThreadId: string;
-  proc: AppServerProcess;
+  proc: ManagedProcessLike;
   activeTurn: { runId: number; turnId: string } | null;
   submitting: boolean;
   submittingRunId: number | null;
@@ -177,13 +186,16 @@ export class ThreadManager {
   decorateThread(thread: AgentThread): AgentThread {
     const adapter = this.adapters[thread.runtime];
     const coordinator = getDiscoveryCoordinator(this.db);
+    const micaDomainLock = getMicaBridge()?.getDomainDisconnectLock(thread.mica_pane_id) ?? null;
+    const baseLock = coordinator ? coordinator.computeEffectiveLock(thread) : undefined;
+    const effectiveLock = micaDomainLock ?? baseLock;
     return {
       ...thread,
       live: computeThreadLive(thread, { manager: this }),
       supports_steer: thread.kind === "managed" && typeof adapter?.steerTurn === "function",
+      ...(effectiveLock ? { lock: effectiveLock } : {}),
       ...(coordinator
         ? {
-            lock: coordinator.computeEffectiveLock(thread),
             transcript_available: coordinator.isTranscriptAvailable(thread),
           }
         : {}),
@@ -226,6 +238,14 @@ export class ThreadManager {
     pr_number?: number | string | null;
     parent_thread_id?: string | null;
     initial_prompt?: string | null;
+    /** Provenance tag for the new thread row (defaults to `managed`). */
+    origin?: ThreadOrigin;
+    /**
+     * Read-only delegated workers skip the single-writer directory lock in
+     * direct mode: they cannot write, so they may share cwd with the
+     * orchestrator that spawned them.
+     */
+    read_only?: boolean;
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
       throw Object.assign(new Error(`unsupported runtime: ${input.runtime}`), { statusCode: 400 });
@@ -268,7 +288,11 @@ export class ThreadManager {
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
     } else {
-      assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
+      // Direct mode: read-only delegated audit workers may share the caller's
+      // cwd; every other writer still takes the single-writer lock.
+      if (input.read_only !== true) {
+        assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
+      }
     }
 
     const thread = insertThread(this.db, {
@@ -287,6 +311,7 @@ export class ThreadManager {
       instructions: input.instructions ?? null,
       extra_env: input.extra_env ?? null,
       parent_thread_id: input.parent_thread_id ?? null,
+      origin: input.origin ?? "managed",
     });
 
     try {
@@ -367,7 +392,7 @@ export class ThreadManager {
     if (this.live.has(threadId)) {
       return this.decorateThread(thread);
     }
-    if (!thread.worktree_path) {
+    if (!thread.worktree_path && !isReadOnlyDelegatedThread(this.db, thread)) {
       assertDirectoryWritable(this.db, thread.workdir, {
         excludeThreadId: thread.id,
         liveThreadIds: this.getLiveThreadIds(),
@@ -551,6 +576,93 @@ export class ThreadManager {
     return { accepted: true };
   }
 
+  /** Query live SDK-reported slash commands when the active connection supports `commands/list`. */
+  async listLiveRuntimeCommands(
+    threadId: string,
+  ): Promise<Array<{ name: string; description?: string; argumentHint?: string }>> {
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "claude") return [];
+    try {
+      const res = (await live.proc.conn.request("commands/list")) as {
+        commands?: Array<{ name?: string; description?: string; argumentHint?: string }>;
+      } | null;
+      return (res?.commands ?? [])
+        .filter((c): c is { name: string; description?: string; argumentHint?: string } =>
+          typeof c?.name === "string" && c.name.trim().length > 0,
+        );
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Execute a native runtime RPC slash command on a live managed thread
+   * (e.g. Codex `thread/compact/start` for `/compact`, `review/start` for `/review`).
+   * Returns `handled: false` when the command should instead be sent as a normal turn prompt.
+   */
+  async executeNativeSlashCommand(
+    threadId: string,
+    rawCommand: string,
+    rawArgs = "",
+  ): Promise<{ handled: boolean; mode: "native_rpc" | "prompt"; message?: string }> {
+    const command = rawCommand.replace(/^\/+/, "").trim().toLowerCase();
+    const args = rawArgs.trim();
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex") {
+      return { handled: false, mode: "prompt" };
+    }
+
+    if (command === "compact") {
+      await live.proc.conn.request("thread/compact/start", {
+        threadId: live.providerThreadId,
+      });
+      const ev = appendThreadEvent(this.db, {
+        threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: { phase: "compact", text: "已触发 Codex 原生上下文压缩 (/compact)" },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: threadId,
+        payload: { event: ev },
+      });
+      return {
+        handled: true,
+        mode: "native_rpc",
+        message: "已触发 Codex 原生上下文压缩 (/compact)",
+      };
+    }
+
+    if (command === "review") {
+      await live.proc.conn.request("review/start", {
+        threadId: live.providerThreadId,
+        ...(args ? { instructions: args } : {}),
+      });
+      const ev = appendThreadEvent(this.db, {
+        threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: {
+          phase: "review",
+          text: args ? `已触发 Codex 原生 Review: ${args}` : "已触发 Codex 原生 Review (/review)",
+        },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: threadId,
+        payload: { event: ev },
+      });
+      return {
+        handled: true,
+        mode: "native_rpc",
+        message: "已触发 Codex 原生 Review (/review)",
+      };
+    }
+
+    return { handled: false, mode: "prompt" };
+  }
+
   async resolveApproval(
     threadId: string,
     approvalId: number,
@@ -574,8 +686,9 @@ export class ThreadManager {
       return { ok: false, status: 409, reason: "approval is not answerable on this connection" };
     }
 
+    const approvalKind = existing.kind as CanonicalApprovalKind;
     const wireResponse = live.adapter.formatApprovalResponse
-      ? live.adapter.formatApprovalResponse(decision, extra)
+      ? live.adapter.formatApprovalResponse(decision, extra, approvalKind)
       : {
           decision,
           ...(extra?.optionId ? { optionId: extra.optionId } : {}),
@@ -587,7 +700,40 @@ export class ThreadManager {
       return { ok: false, status: 409, reason: "thread connection closed" };
     }
 
-    const outcome = resolveThreadApprovalRow(this.db, { approvalId, decision, extra });
+    // Redact answers to `isSecret` questions before persisting to SQLite/events.
+    const secretIds = new Set<string>();
+    const rawQuestions = Array.isArray(existing.payload?.questions)
+      ? existing.payload.questions
+      : [];
+    for (const q of rawQuestions) {
+      if (q && typeof q === "object") {
+        const rec = q as Record<string, unknown>;
+        if (rec.isSecret === true && typeof rec.id === "string") {
+          secretIds.add(rec.id);
+        }
+      }
+    }
+    const persistedExtra: ApprovalResponseExtra | undefined = extra
+      ? {
+          ...extra,
+          ...(extra.answers && secretIds.size > 0
+            ? {
+                answers: Object.fromEntries(
+                  Object.entries(extra.answers).map(([k, v]) => [
+                    k,
+                    secretIds.has(k) ? "[REDACTED]" : v,
+                  ]),
+                ),
+              }
+            : {}),
+        }
+      : undefined;
+
+    const outcome = resolveThreadApprovalRow(this.db, {
+      approvalId,
+      decision,
+      extra: persistedExtra,
+    });
     if (!outcome.ok) return outcome;
     live.liveApprovals.delete(approvalId);
 
@@ -606,8 +752,8 @@ export class ThreadManager {
         phase: "resolved",
         approvalId,
         decision,
-        ...(extra?.optionId ? { optionId: extra.optionId } : {}),
-        ...(extra?.answers ? { answers: extra.answers } : {}),
+        ...(persistedExtra?.optionId ? { optionId: persistedExtra.optionId } : {}),
+        ...(persistedExtra?.answers ? { answers: persistedExtra.answers } : {}),
       },
     });
     publishLiveEvent({
@@ -949,15 +1095,19 @@ export class ThreadManager {
       : adapter.defaultLaunch(this.db, spec, launchOpts);
 
     const { router, handlers } = this.makeRouter();
-    const proc = spawnAppServer({
-      executable: launch.executable,
-      args: launch.args,
-      cwd: launch.cwd,
-      env: launch.env,
-      handlers,
-      rpcOptions: this.opts.rpcOptions ?? { requestTimeoutMs: 30_000 },
-      createConnection: adapter.createConnection,
-    });
+    const rpcOptions = this.opts.rpcOptions ?? { requestTimeoutMs: 30_000 };
+    const useCustomLauncher = !this.opts.resolveLaunch && typeof adapter.spawnProcess === "function";
+    const proc: ManagedProcessLike = useCustomLauncher
+      ? adapter.spawnProcess!(launch, handlers, rpcOptions)
+      : spawnAppServer({
+          executable: launch.executable,
+          args: launch.args,
+          cwd: launch.cwd,
+          env: launch.env,
+          handlers,
+          rpcOptions,
+          createConnection: adapter.createConnection,
+        });
 
     const ownerToken = randomUUID();
     const live: LiveThreadProcess = {

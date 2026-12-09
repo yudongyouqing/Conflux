@@ -3,8 +3,10 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
   CODEX_RECENT_ACTIVITY_MS,
+  isUserInputToolName,
   makeLock,
   TAIL_READ_BYTES,
+  WAITING_INPUT_NO_PID_TIMEOUT_MS,
   type DiscoveredSession,
   type RuntimeSessionScanner,
   type ScanOptions,
@@ -17,11 +19,19 @@ const MAX_TRACKED_ROLLOUTS = 400;
 const FULL_REFRESH_INTERVAL_MS = 60_000;
 const INDEX_TAIL_BYTES = 128 * 1024;
 
+interface CodexSessionMeta {
+  cwd: string;
+  sessionId: string;
+  sourceVariant: string | null;
+  isSubagent: boolean;
+}
+
 interface FileProbeFacts {
   mtimeMs: number;
   size: number;
   unclosedTurn: boolean;
-  meta: { cwd: string; sessionId: string } | null;
+  waitingUserInput: boolean;
+  meta: CodexSessionMeta | null;
   fallbackTitle: string | null;
 }
 
@@ -105,7 +115,34 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
   return out;
 }
 
-function parseSessionMetaFromLines(lines: string[]): { cwd: string; sessionId: string } | null {
+export function isCodexSubagentSource(source: unknown): boolean {
+  if (typeof source === "string") {
+    return source.trim().toLowerCase().includes("subagent");
+  }
+  if (isRecord(source)) {
+    if ("subagent" in source) return true;
+    for (const key of Object.keys(source)) {
+      if (key.toLowerCase().includes("subagent")) return true;
+    }
+  }
+  return false;
+}
+
+function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
+  const orig = typeof originator === "string" ? originator.trim().toLowerCase() : "";
+  const src = typeof source === "string" ? source.trim().toLowerCase() : "";
+  if (orig === "conflux") return "conflux";
+  if (orig.includes("desktop") || orig.includes("app")) return "codex-app";
+  if (orig.includes("vscode") || orig.includes("ide") || orig.includes("cursor") || orig.includes("windsurf")) {
+    return "codex-ide";
+  }
+  if (orig.includes("tui") || orig.includes("cli") || orig.includes("exec")) return "codex-cli";
+  if (src === "vscode") return "codex-ide";
+  if (src === "cli" || src === "exec") return "codex-cli";
+  return null;
+}
+
+function parseSessionMetaFromLines(lines: string[]): CodexSessionMeta | null {
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line);
@@ -113,7 +150,14 @@ function parseSessionMetaFromLines(lines: string[]): { cwd: string; sessionId: s
       const payload = isRecord(parsed.payload) ? parsed.payload : {};
       const cwd = typeof payload.cwd === "string" ? payload.cwd : "";
       const id = typeof payload.id === "string" ? payload.id : "";
-      if (cwd && id) return { cwd, sessionId: id };
+      if (cwd && id) {
+        return {
+          cwd,
+          sessionId: id,
+          sourceVariant: normalizeCodexVariant(payload.originator, payload.source),
+          isSubagent: isCodexSubagentSource(payload.source),
+        };
+      }
       return null;
     } catch {
       continue;
@@ -127,23 +171,35 @@ function parseSessionMetaFromLines(lines: string[]): { cwd: string; sessionId: s
  * line 1 of a rollout file; long sessions push it far outside any tail window,
  * so it must be read from the head explicitly.
  */
-function readHeadSessionMeta(path: string): { cwd: string; sessionId: string } | null {
+function readHeadSessionMeta(path: string): CodexSessionMeta | null {
   return parseSessionMetaFromLines(readHeadLines(path, TAIL_READ_BYTES, 20));
 }
 
 /**
  * A Codex turn is open when the tail contains `turn_context` / `user_message` /
  * tool call records after the last `task_complete` / `turn_aborted` /
- * final `agent_message`. The freshness window doubles as the stale guard, so a
- * crashed writer unlocks itself after two silent minutes.
+ * final `agent_message`. Interactive user-input tool calls (`request_user_input`)
+ * are tracked separately so the lock stays engaged while waiting on user choice.
  */
-function turnOpenInTail(records: Record<string, unknown>[]): boolean {
+function inspectCodexTailTurn(records: Record<string, unknown>[]): {
+  unclosedTurn: boolean;
+  waitingUserInput: boolean;
+} {
   let open = false;
+  let waitingUserInput = false;
   for (const rec of records) {
     const payload = isRecord(rec.payload) ? rec.payload : {};
     const msgType = rec.type === "event_msg" ? payload.type : null;
-    if (rec.type === "turn_context" || msgType === "user_message") {
+    if (
+      msgType === "request_user_input" ||
+      msgType === "user_input_request" ||
+      msgType === "elicitation_request"
+    ) {
       open = true;
+      waitingUserInput = true;
+    } else if (rec.type === "turn_context" || msgType === "user_message") {
+      open = true;
+      waitingUserInput = false;
     } else if (
       rec.type === "response_item" &&
       (payload.type === "function_call" ||
@@ -151,19 +207,29 @@ function turnOpenInTail(records: Record<string, unknown>[]): boolean {
         payload.type === "custom_tool_call")
     ) {
       open = true;
+      if (isUserInputToolName(payload.name)) {
+        waitingUserInput = true;
+      }
     } else if (
-      msgType === "task_complete" ||
-      msgType === "turn_aborted" ||
-      msgType === "agent_message" ||
-      (rec.type === "response_item" &&
-        payload.type === "message" &&
-        payload.role === "assistant" &&
-        payload.phase === "final_answer")
+      rec.type === "response_item" &&
+      (payload.type === "function_call_output" || payload.type === "custom_tool_call_output")
+    ) {
+      waitingUserInput = false;
+    } else if (msgType === "task_complete" || msgType === "turn_aborted") {
+      open = false;
+      waitingUserInput = false;
+    } else if (
+      !waitingUserInput &&
+      (msgType === "agent_message" ||
+        (rec.type === "response_item" &&
+          payload.type === "message" &&
+          payload.role === "assistant" &&
+          payload.phase === "final_answer"))
     ) {
       open = false;
     }
   }
-  return open;
+  return { unclosedTurn: open, waitingUserInput };
 }
 
 function fallbackTitleFromRecords(records: Record<string, unknown>[]): string | null {
@@ -233,10 +299,12 @@ export function createCodexScanner(
       cached?.meta ??
       (tail.fullFile ? parseSessionMetaFromLines(tail.lines) : null) ??
       readHeadSessionMeta(file.path);
+    const turnState = inspectCodexTailTurn(records);
     const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
       size: file.size,
-      unclosedTurn: turnOpenInTail(records),
+      unclosedTurn: turnState.unclosedTurn,
+      waitingUserInput: turnState.waitingUserInput,
       meta,
       fallbackTitle: cached?.fallbackTitle ?? fallbackTitleFromRecords(records),
     };
@@ -256,12 +324,42 @@ export function createCodexScanner(
     return base.replace(/\.jsonl$/, "");
   }
 
+  function evaluateCodexLock(
+    facts: FileProbeFacts,
+    mtimeMs: number,
+    pid: number | null,
+    now: number,
+  ) {
+    if (facts.waitingUserInput) {
+      // Live matched CLI process waiting for choice never times out; desktop/app
+      // sessions without a CLI PID use an extended waiting-input grace window.
+      const keepLocked =
+        pid !== null || now - mtimeMs < WAITING_INPUT_NO_PID_TIMEOUT_MS;
+      return makeLock({
+        locked: keepLocked,
+        reason: "waiting_user_input",
+        host: HOST,
+      });
+    }
+    const fresh = now - mtimeMs < CODEX_RECENT_ACTIVITY_MS;
+    return makeLock({
+      locked: facts.unclosedTurn && fresh,
+      reason: "external_busy",
+      host: HOST,
+    });
+  }
+
   function buildSession(
     file: RolloutFile,
     threadNames: Map<string, string>,
     now: number,
-  ): DiscoveredSession | null {
+  ): { session: DiscoveredSession; facts: FileProbeFacts } | null {
     const facts = probeFacts(file);
+    if (facts.meta?.isSubagent) {
+      // Spawned Codex subagent rollouts belong to their parent conversation,
+      // not as top-level workspace threads.
+      return null;
+    }
     const sessionId = facts.meta?.sessionId ?? sessionIdFromFilename(file.path);
     const cwd = facts.meta?.cwd;
     if (!cwd) {
@@ -269,22 +367,19 @@ export function createCodexScanner(
       // archive search results.
       return null;
     }
-    const fresh = now - file.mtimeMs < CODEX_RECENT_ACTIVITY_MS;
-    const lock = makeLock({
-      locked: facts.unclosedTurn && fresh,
-      reason: "external_busy",
-      host: HOST,
-    });
     return {
-      runtime: "codex",
-      external_session_id: sessionId,
-      cwd,
-      title: threadNames.get(sessionId) ?? facts.fallbackTitle,
-      transcript_path: file.path,
-      source_variant: null,
-      pid: null,
-      lock,
-      last_activity_at: new Date(file.mtimeMs).toISOString(),
+      facts,
+      session: {
+        runtime: "codex",
+        external_session_id: sessionId,
+        cwd,
+        title: threadNames.get(sessionId) ?? facts.fallbackTitle,
+        transcript_path: file.path,
+        source_variant: facts.meta?.sourceVariant ?? null,
+        pid: null,
+        lock: evaluateCodexLock(facts, file.mtimeMs, null, now),
+        last_activity_at: new Date(file.mtimeMs).toISOString(),
+      },
     };
   }
 
@@ -359,10 +454,10 @@ export function createCodexScanner(
         for (const f of selected) hotPaths.add(f.path);
       }
 
-      const built: Array<{ session: DiscoveredSession; mtimeMs: number }> = [];
+      const built: Array<{ session: DiscoveredSession; facts: FileProbeFacts; mtimeMs: number }> = [];
       for (const f of selected) {
-        const s = buildSession(f, threadNames, now);
-        if (s) built.push({ session: s, mtimeMs: f.mtimeMs });
+        const entry = buildSession(f, threadNames, now);
+        if (entry) built.push({ session: entry.session, facts: entry.facts, mtimeMs: f.mtimeMs });
       }
 
       if (liveProcs.length > 0 && built.length > 0) {
@@ -374,10 +469,11 @@ export function createCodexScanner(
           })),
           liveProcs,
         );
-        for (const { session } of built) {
-          const matchedPid = pidBySession.get(session.external_session_id);
+        for (const item of built) {
+          const matchedPid = pidBySession.get(item.session.external_session_id);
           if (matchedPid !== undefined) {
-            session.pid = matchedPid;
+            item.session.pid = matchedPid;
+            item.session.lock = evaluateCodexLock(item.facts, item.mtimeMs, matchedPid, now);
           }
         }
       }
@@ -390,8 +486,9 @@ export function createCodexScanner(
       const out: DiscoveredSession[] = [];
       for (const file of listRollouts(allDayDirs(sessionsRoot)).sort((a, b) => b.mtimeMs - a.mtimeMs)) {
         if (out.length >= limit) break;
-        const session = buildSession(file, threadNames, now);
-        if (!session) continue;
+        const entry = buildSession(file, threadNames, now);
+        if (!entry) continue;
+        const { session } = entry;
         const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
         if (needle && !hay.includes(needle)) continue;
         out.push(session);

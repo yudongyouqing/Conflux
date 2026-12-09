@@ -1,7 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import type {
   MicaBadgeState,
+  MicaDomainInfo,
   MicaPaneInfo,
+  MicaPaneOwner,
+  MicaPaneSignal,
   MicaReadResult,
   MicaSplitDirection,
 } from "@conflux/shared";
@@ -152,13 +155,22 @@ export function createDefaultMicaRunner(executable: string): MicaRunner {
 export interface MicaListResult {
   running: boolean;
   panes: MicaPaneInfo[];
+  transport?: "mux_v2" | "cli_v1";
+  protocol_version?: number;
+  gui_attached?: boolean;
+  domains?: MicaDomainInfo[];
 }
 
 export interface MicaOpenPaneOptions {
-  mode: "tab" | "window";
+  mode: "tab" | "window" | "headless";
   cwd: string;
   command?: string;
+  argv?: string[];
   env?: Record<string, string>;
+  domainId?: string;
+  owner?: MicaPaneOwner;
+  metadata?: Record<string, string>;
+  workspaceGroup?: string;
 }
 
 export interface MicaSplitPaneOptions {
@@ -167,7 +179,12 @@ export interface MicaSplitPaneOptions {
   direction?: MicaSplitDirection;
   cwd: string;
   command?: string;
+  argv?: string[];
   env?: Record<string, string>;
+  domainId?: string;
+  owner?: MicaPaneOwner;
+  metadata?: Record<string, string>;
+  workspaceGroup?: string;
 }
 
 export interface MicaTitleOptions {
@@ -220,10 +237,53 @@ export interface MicaClient {
   splitPane(opts: MicaSplitPaneOptions): Promise<MicaPaneInfo>;
   closePane(paneId: number): Promise<void>;
   setTitle(paneId: number, opts: MicaTitleOptions): Promise<MicaTitleResult>;
-  focus(paneId: number): Promise<void>;
+  focus(paneId: number, opts?: { attachGui?: boolean }): Promise<void>;
   send(paneId: number, text: string, opts?: { literal?: boolean }): Promise<void>;
+  signal(paneId: number, sig: MicaPaneSignal): Promise<void>;
   read(paneId: number, opts?: { scrollback?: boolean; lines?: number }): Promise<MicaReadResult>;
   setBadge(paneId: number, badge: MicaBadgeOptions): Promise<void>;
+  setMetadata(paneId: number, patch: Record<string, string | null>): Promise<void>;
+  listDomains(): Promise<MicaDomainInfo[]>;
+  reconnectDomain(domainId: string): Promise<MicaDomainInfo>;
+}
+
+/**
+ * Tokenize a legacy command string into an argv array without invoking a shell.
+ * Preserves double/single quoted spans so paths with spaces survive intact.
+ */
+export function splitCommandToArgv(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
 }
 
 /** Mica injects MICA_PANE_ID itself and rejects external overrides; Windows
@@ -241,18 +301,21 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
       const res = await runner.exec(["list", "--json"], { timeoutMs: MICA_TIMEOUTS.list });
       if (res.code !== 0) {
         // No running Mica instance: `mica list` exits 1 without spawning the GUI.
-        return { running: false, panes: [] };
+        return { running: false, panes: [], transport: "cli_v1" };
       }
       const panes = parseJsonOutput<MicaPaneInfo[]>("list", res.stdout);
       if (!Array.isArray(panes)) {
         throw new MicaCliError("invalid_output", "mica list 返回了非数组输出", res.stdout);
       }
-      return { running: true, panes };
+      return { running: true, panes, transport: "cli_v1" };
     },
 
     async openPane(opts) {
-      const args = [opts.mode === "window" ? "new-window" : "new-tab", "--cwd", opts.cwd];
-      if (opts.command) args.push("--command", opts.command);
+      const modeArg = opts.mode === "window" ? "new-window" : "new-tab";
+      const args = [modeArg, "--cwd", opts.cwd];
+      const cmdStr =
+        opts.command ?? (opts.argv && opts.argv.length > 0 ? opts.argv.join(" ") : undefined);
+      if (cmdStr) args.push("--command", cmdStr);
       pushEnvArgs(args, opts.env);
       args.push("--json");
       const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.spawnPane });
@@ -268,7 +331,9 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
       const args = ["split"];
       if (typeof opts.targetPaneId === "number") args.push("--target", String(opts.targetPaneId));
       args.push("--direction", opts.direction ?? "right", "--cwd", opts.cwd);
-      if (opts.command) args.push("--command", opts.command);
+      const cmdStr =
+        opts.command ?? (opts.argv && opts.argv.length > 0 ? opts.argv.join(" ") : undefined);
+      if (cmdStr) args.push("--command", cmdStr);
       pushEnvArgs(args, opts.env);
       args.push("--json");
       const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.spawnPane });
@@ -312,6 +377,12 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
       throwForExit("send", res);
     },
 
+    async signal(paneId, sig) {
+      const seq = sig === "EOF" ? "\\x04" : "\\x03";
+      const res = await runner.exec(["send", `--pane=${paneId}`, "--", seq], { timeoutMs: MICA_TIMEOUTS.send });
+      throwForExit("send", res);
+    },
+
     async read(paneId, readOpts = {}) {
       const args = ["read", `--pane=${paneId}`, "--json"];
       if (readOpts.scrollback) args.push("--scrollback");
@@ -333,6 +404,21 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
       if (badge.sticky) args.push("--sticky");
       const res = await runner.exec(args, { timeoutMs: MICA_TIMEOUTS.badge });
       throwForExit("badge", res);
+    },
+
+    async setMetadata() {
+      // Legacy v1 CLI does not persist arbitrary pane metadata.
+    },
+
+    async listDomains() {
+      return [];
+    },
+
+    async reconnectDomain(domainId) {
+      throw new MicaCliError(
+        "cli_error",
+        `当前 Mica 版本不支持远程 Domain 重连（${domainId}），请升级到支持 mica-mux v2 的版本`,
+      );
     },
   };
 }

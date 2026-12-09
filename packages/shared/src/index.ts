@@ -90,6 +90,7 @@ export type LiveEventType =
   | "context.updated"
   | "git.dirty"
   | "mica.updated"
+  | "mica.screen_frame"
   | "session.lock_changed"
   | "transcript.delta"
   | "federation.updated";
@@ -102,6 +103,18 @@ export interface Project {
   is_git_repo: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface DiscoveredProjectCandidate {
+  root_path: string;
+  name: string;
+  is_git_repo: boolean;
+  default_branch: string | null;
+  project_id: number | null;
+  runtimes: RuntimeId[];
+  session_count: number;
+  recent_session_count: number;
+  last_activity_at: string | null;
 }
 
 export interface ProjectFileMatch {
@@ -153,6 +166,8 @@ export interface AgentThread {
   mica_pane_id?: number | null;
   /** How this thread became known to Conflux. */
   origin?: ThreadOrigin;
+  /** When the user explicitly imported this session via the archive import flow. */
+  imported_at?: string | null;
   /** Absolute path of the on-disk transcript for observed external sessions. */
   transcript_path?: string | null;
   /** Distinguishes variants of one runtime (e.g. antigravity-cli vs antigravity-ide). */
@@ -176,12 +191,50 @@ export interface AgentThread {
 
 export type TakeoverMode = "resume_wait" | "worktree_fork";
 
-export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote";
+export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote" | "delegated";
+
+// ---- Native multi-agent delegation (orchestrator -> worker threads) ----
+
+export type DelegationMode = "implement" | "read_only";
+
+export type DelegationStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** Full outcome snapshot of one delegated run, returned by `get_delegation_result`. */
+export interface DelegationResult {
+  thread_id: string;
+  run_id: number | null;
+  parent_thread_id: string | null;
+  runtime: RuntimeId;
+  cwd: string;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  mode: DelegationMode;
+  approval_mode: ApprovalMode;
+  use_worktree: boolean;
+  status: DelegationStatus;
+  final_message: string | null;
+  touched_files: string[];
+  diff_stat: string | null;
+  diff: string | null;
+  diff_truncated: boolean;
+  read_only_violation: boolean;
+  unexpected_files: string[];
+  error_code: string | null;
+  created_at: string | null;
+  finished_at: string | null;
+}
 
 export type SessionLockReason =
   | "running_turn"
   | "managed_executing"
   | "external_busy"
+  | "waiting_user_input"
   | "remote_running"
   | "remote_disconnected";
 
@@ -230,6 +283,62 @@ export interface ThreadTranscriptResponse {
   /** Byte offset for incremental polling / SSE sync. */
   next_cursor: number;
   has_more_before: boolean;
+  /** Earliest byte offset among returned items (pass to `?before=` to paginate backward). */
+  oldest_offset?: number;
+}
+
+export type CanonicalEventKind =
+  | "user"
+  | "text"
+  | "thinking"
+  | "tool_use"
+  | "tool_result"
+  | "approval"
+  | "summary"
+  | "status"
+  | "error";
+
+/** Unified event model bridging managed `ThreadEvent`s and external `TranscriptItem`s. */
+export interface CanonicalSessionEvent {
+  id: string;
+  source: "managed" | "transcript";
+  role: TranscriptRole;
+  kind: CanonicalEventKind;
+  text: string;
+  tool_name?: string | null;
+  tool_input?: string | null;
+  is_error?: boolean;
+  timestamp: string;
+  raw_offset?: number;
+  seq?: number;
+  run_id?: number | null;
+}
+
+export interface TranscriptSearchHit {
+  thread_id: string;
+  thread_name: string;
+  runtime: RuntimeId;
+  source_variant?: string | null;
+  workdir: string;
+  role: TranscriptRole;
+  kind: TranscriptItemKind;
+  snippet: string;
+  timestamp: string;
+  raw_offset: number;
+}
+
+export interface TranscriptSearchResponse {
+  query: string;
+  hits: TranscriptSearchHit[];
+}
+
+export interface ThreadExportResponse {
+  thread_id: string;
+  title: string;
+  runtime: RuntimeId;
+  format: "markdown";
+  markdown: string;
+  item_count: number;
 }
 
 export interface ArchivedSessionSummary {
@@ -240,6 +349,7 @@ export interface ArchivedSessionSummary {
   transcript_path: string | null;
   last_activity_at: string;
   source_variant?: string | null;
+  already_imported?: boolean;
 }
 
 export interface AgentTemplate {
@@ -660,6 +770,10 @@ export interface GraphNode {
    * local threads and on payloads from older versions.
    */
   remote_node_id?: string | null;
+  /** How the thread became known to Conflux (delegated = spawned by another local thread). */
+  origin?: ThreadOrigin;
+  /** Delegating orchestrator thread id; present on delegated worker threads. */
+  parent_thread_id?: string | null;
 }
 
 export interface GraphEdge {
@@ -700,17 +814,90 @@ export interface WorkspaceTreeResponse {
   cli_probes: CliProbeEntry[];
 }
 
-// ---- Mica external terminal bridge (L1 control-plane) ----
+// ---- Mica external terminal bridge (L1 CLI + v2 mica-mux control-plane) ----
 
 export type MicaBadgeState = "none" | "idle" | "running" | "attention";
 
 /** How `POST /threads/:id/mica/open` materializes the terminal surface. */
-export type MicaOpenMode = "tab" | "window" | "split";
+export type MicaOpenMode = "tab" | "window" | "split" | "headless";
 
 /** Split anchor direction; Mica also accepts vertical/horizontal aliases. */
 export type MicaSplitDirection = "right" | "down";
 
 export type MicaPromptState = "unknown" | "idle" | "running";
+
+export type MicaDomainKind = "local" | "wsl" | "ssh_mux" | "ssh_raw";
+
+export type MicaDomainState = "connected" | "reconnecting" | "disconnected";
+
+export type MicaPathStyle = "windows" | "posix";
+
+export type MicaPaneOwner = "user" | "conflux";
+
+export type MicaProgressKind = "none" | "normal" | "error" | "indeterminate" | "paused";
+
+export type MicaPaneSignal = "SIGINT" | "SIGTERM" | "EOF";
+
+export type MicaPaneCloseReason =
+  | "user_closed"
+  | "process_exit"
+  | "server_shutdown"
+  | "domain_lost";
+
+export type MicaScreenFrameMode = "full" | "append";
+
+export interface MicaDomainCapabilities {
+  env_injection: boolean;
+  lossless_reconnect: boolean;
+  kitty_graphics: boolean;
+  process_inspect: boolean;
+}
+
+export interface MicaDomainInfo {
+  domain_id: string;
+  kind: MicaDomainKind;
+  state: MicaDomainState;
+  os: string;
+  path_style: MicaPathStyle;
+  hostname: string | null;
+  rtt_ms: number | null;
+  capabilities: MicaDomainCapabilities;
+}
+
+export interface MicaProgressState {
+  state: MicaProgressKind;
+  value: number | null;
+}
+
+export interface MicaForegroundProcess {
+  pid: number | null;
+  name: string | null;
+}
+
+export interface MicaEndpointInfo {
+  ctl_endpoint: string;
+  running: boolean;
+  protocol_version: number;
+}
+
+export interface MicaScreenCursor {
+  row: number;
+  col: number;
+  visible: boolean;
+}
+
+export interface MicaScreenFrame {
+  pane_id: number;
+  seq: number;
+  screen_rev: number;
+  mode: MicaScreenFrameMode;
+  cols: number;
+  rows: number;
+  cursor: MicaScreenCursor;
+  text: string;
+  total_lines: number;
+  truncated: boolean;
+}
 
 export interface MicaPaneBadge {
   state: MicaBadgeState;
@@ -719,8 +906,8 @@ export interface MicaPaneBadge {
 }
 
 export interface MicaPaneInfo {
-  window_id: number;
-  tab_index: number;
+  window_id: number | null;
+  tab_index: number | null;
   pane_id: number;
   pid: number | null;
   cwd: string | null;
@@ -731,6 +918,18 @@ export interface MicaPaneInfo {
   prompt_state: MicaPromptState;
   last_exit_code: number | null;
   badge: MicaPaneBadge | null;
+  /** v2 mux fields (omitted when connected via legacy v1 CLI). */
+  domain_id?: string;
+  domain_kind?: MicaDomainKind;
+  domain_state?: MicaDomainState;
+  path_style?: MicaPathStyle;
+  gui_attached?: boolean;
+  workspace_group?: string | null;
+  owner?: MicaPaneOwner;
+  metadata?: Record<string, string>;
+  foreground_process?: MicaForegroundProcess | null;
+  host_mapped_cwd?: string | null;
+  progress?: MicaProgressState | null;
 }
 
 export interface MicaReadResult {
@@ -746,6 +945,10 @@ export interface MicaStatusResponse {
   running: boolean;
   executable: string;
   panes: MicaPaneInfo[];
+  protocol_version?: number;
+  transport?: "mux_v2" | "cli_v1";
+  gui_attached?: boolean;
+  domains?: MicaDomainInfo[];
 }
 
 export type MicaWatchEventType =
@@ -755,17 +958,135 @@ export type MicaWatchEventType =
   | "cwd_changed"
   | "title_changed"
   | "prompt_state_changed"
-  | "badge_changed";
+  | "badge_changed"
+  | "progress_changed"
+  | "osc_notification"
+  | "domain_state_changed"
+  | "gui_attach_changed"
+  | "resync_required";
 
 export interface MicaWatchEvent {
   type: MicaWatchEventType;
-  window_id?: number;
-  tab_index?: number;
+  seq?: number;
+  window_id?: number | null;
+  tab_index?: number | null;
   pane_id?: number;
   pid?: number | null;
   cwd?: string | null;
+  path_style?: MicaPathStyle;
+  host_mapped_cwd?: string | null;
   exit_code?: number | null;
+  reason?: MicaPaneCloseReason;
   title?: string;
+  body?: string;
+  source?: "osc9" | "osc777" | string;
   prompt_state?: MicaPromptState;
   badge?: MicaPaneBadge | null;
+  progress?: MicaProgressState | null;
+  domain_id?: string;
+  state?: MicaDomainState;
+  affected_pane_ids?: number[];
+  gui_attached?: boolean;
+  window_count?: number;
+  current_seq?: number;
+  pane?: MicaPaneInfo;
+}
+
+// ---- Local Skill Manager (Agent x Global/Project taxonomy) ----
+
+export type SkillAgent = "shared" | "claude" | "codex" | "antigravity";
+
+export type SkillScope = "global" | "project";
+
+export type SkillSyncState = "canonical" | "synced" | "customized";
+
+export interface SkillDeployment {
+  id: string;
+  skill_name: string;
+  dir_name: string;
+  agent: SkillAgent;
+  scope: SkillScope;
+  project_id: number | null;
+  project_name: string | null;
+  project_root: string | null;
+  skill_dir: string;
+  skill_file: string;
+  enabled: boolean;
+  is_symlink: boolean;
+  content_hash: string;
+  sync_state: SkillSyncState;
+  updated_at: string;
+}
+
+export interface SkillInventoryEntry {
+  skill_name: string;
+  description: string;
+  agents: SkillAgent[];
+  scopes: SkillScope[];
+  enabled_count: number;
+  disabled_count: number;
+  deployments: SkillDeployment[];
+}
+
+export interface SkillProjectTarget {
+  id: number;
+  name: string;
+  root_path: string;
+}
+
+export interface SkillInventoryResponse {
+  skills: SkillInventoryEntry[];
+  projects: SkillProjectTarget[];
+  scanned_at: string;
+}
+
+export interface SkillContentResponse {
+  skill_file: string;
+  content: string;
+  content_hash: string;
+  updated_at: string;
+}
+
+export interface DeploySkillRequest {
+  source_dir: string;
+  target_agent: SkillAgent;
+  target_scope: SkillScope;
+  project_id?: number | null;
+  overwrite?: boolean;
+}
+
+export interface ToggleSkillRequest {
+  skill_dir: string;
+  agent: SkillAgent;
+  enabled: boolean;
+}
+
+// ---- Native `/` Slash Commands & Skills Autocomplete ----
+
+export type SlashCommandSource = "runtime" | "skill" | "host";
+
+export interface SlashCommandItem {
+  name: string;
+  description: string;
+  argument_hint?: string;
+  source: SlashCommandSource;
+  scope?: SkillScope | null;
+  native_rpc?: boolean;
+}
+
+export interface ThreadCommandsResponse {
+  thread_id: string;
+  runtime: RuntimeId;
+  commands: SlashCommandItem[];
+}
+
+export interface ThreadCommandExecuteRequest {
+  command: string;
+  args?: string;
+}
+
+export interface ThreadCommandExecuteResponse {
+  handled: boolean;
+  mode: "native_rpc" | "prompt";
+  message?: string;
 }

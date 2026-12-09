@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isPidAlive,
+  isUserInputToolName,
   makeLock,
   STALE_LOCK_TIMEOUT_MS,
   TAIL_READ_BYTES,
@@ -34,6 +35,7 @@ interface CachedPresenceFile {
 interface SummaryMeta {
   cwd: string | null;
   title: string | null;
+  isSubagent: boolean;
 }
 
 interface CachedSummaryDb {
@@ -48,6 +50,7 @@ interface FileProbeFacts {
   mtimeMs: number;
   size: number;
   unclosedTurn: boolean;
+  waitingUserInput: boolean;
   title: string | null;
 }
 
@@ -120,7 +123,17 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
 
 const AGY_TERMINAL_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "ABORTED"]);
 
-function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
+function agyToolCallIsUserInput(toolCall: unknown): boolean {
+  if (!isRecord(toolCall)) return false;
+  if (isUserInputToolName(toolCall.name)) return true;
+  if (isRecord(toolCall.function) && isUserInputToolName(toolCall.function.name)) return true;
+  return false;
+}
+
+function inspectAgyTailTurn(records: Record<string, unknown>[]): {
+  unclosedTurn: boolean;
+  waitingUserInput: boolean;
+} {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const rawType = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
@@ -130,20 +143,34 @@ function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
     if (rawType === "SYSTEM_MESSAGE" || rawType === "CHECKPOINT") continue;
 
     // Terminal error records end the turn rather than leaving it locked.
-    if (rawType === "ERROR_MESSAGE") return false;
+    if (rawType === "ERROR_MESSAGE") {
+      return { unclosedTurn: false, waitingUserInput: false };
+    }
 
     // Native Antigravity step schema: a PLANNER_RESPONSE with pending tool_calls
-    // is mid-turn; a PLANNER_RESPONSE without tool_calls (or errored/cancelled)
-    // closes the turn immediately.
+    // is mid-turn; ask_question / WAITING_FOR_USER holds the waiting_user_input lock.
     if (rawType === "PLANNER_RESPONSE") {
-      if (AGY_TERMINAL_STATUSES.has(rawStatus)) return false;
-      return Array.isArray(rec.tool_calls) && rec.tool_calls.length > 0;
+      if (AGY_TERMINAL_STATUSES.has(rawStatus)) {
+        return { unclosedTurn: false, waitingUserInput: false };
+      }
+      const toolCalls = Array.isArray(rec.tool_calls) ? rec.tool_calls : [];
+      const waitingUserInput =
+        rawStatus === "WAITING_FOR_USER" ||
+        rec.waiting_for_user === true ||
+        toolCalls.some(agyToolCallIsUserInput);
+      return {
+        unclosedTurn: toolCalls.length > 0 || waitingUserInput,
+        waitingUserInput,
+      };
     }
     if (rawType === "USER_INPUT" || rawType === "GENERIC") {
       if (rawStatus === "CANCELLED" || rawStatus === "CANCELED" || rawStatus === "ABORTED") {
-        return false;
+        return { unclosedTurn: false, waitingUserInput: false };
       }
-      return true;
+      if (rawStatus === "WAITING_FOR_USER" || rec.waiting_for_user === true) {
+        return { unclosedTurn: true, waitingUserInput: true };
+      }
+      return { unclosedTurn: true, waitingUserInput: false };
     }
 
     const kindHint = String(
@@ -151,13 +178,13 @@ function lastRecordUnclosed(records: Record<string, unknown>[]): boolean {
     ).toLowerCase();
     if (/assistant|model|agent|response|answer/.test(kindHint) && !/tool|function/.test(kindHint)) {
       // A final assistant text reply closes the turn.
-      return false;
+      return { unclosedTurn: false, waitingUserInput: false };
     }
     if (/user|human|prompt|tool|function/.test(kindHint)) {
-      return true;
+      return { unclosedTurn: true, waitingUserInput: false };
     }
   }
-  return false;
+  return { unclosedTurn: false, waitingUserInput: false };
 }
 
 function extractUserTitle(rec: Record<string, unknown>): string | null {
@@ -189,6 +216,66 @@ function titleFromRecords(records: Record<string, unknown>[]): string | null {
     if (title) return title;
   }
   return null;
+}
+
+/**
+ * Read Antigravity subagent conversation IDs from `<root>/conversation_summaries.db`
+ * (read-only). Tolerates older/minimal schemas lacking hierarchy columns or tables.
+ */
+export function readAgySubagentIds(root: string): Set<string> {
+  const ids = new Set<string>();
+  const dbPath = join(root, "conversation_summaries.db");
+  if (!existsSync(dbPath)) return ids;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 50 });
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    const hasParentCol = cols.has("parent_conversation_id");
+    const hasDepthCol = cols.has("nesting_depth");
+    const hasAgentNameCol = cols.has("agent_name");
+    if (hasParentCol || hasDepthCol || hasAgentNameCol) {
+      const predicates: string[] = [];
+      if (hasParentCol) predicates.push(`TRIM(COALESCE(parent_conversation_id, '')) != ''`);
+      if (hasDepthCol) predicates.push(`COALESCE(nesting_depth, 0) > 0`);
+      if (hasAgentNameCol) predicates.push(`TRIM(COALESCE(agent_name, '')) != ''`);
+      const rows = db
+        .prepare(`SELECT conversation_id FROM conversation_summaries WHERE ${predicates.join(" OR ")}`)
+        .all() as Array<{ conversation_id?: unknown }>;
+      for (const row of rows) {
+        if (typeof row.conversation_id === "string" && row.conversation_id) {
+          ids.add(row.conversation_id);
+        }
+      }
+    }
+    const hasParentsTable = Boolean(
+      db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`)
+        .get(),
+    );
+    if (hasParentsTable) {
+      const parentRows = db
+        .prepare(`SELECT conversation_id FROM conversation_parents`)
+        .all() as Array<{ conversation_id?: unknown }>;
+      for (const row of parentRows) {
+        if (typeof row.conversation_id === "string" && row.conversation_id) {
+          ids.add(row.conversation_id);
+        }
+      }
+    }
+  } catch {
+    // Ignore locked/missing/incompatible DBs
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close error
+    }
+  }
+  return ids;
 }
 
 /**
@@ -254,13 +341,50 @@ export function createAgyScanner(
     let db: Database.Database | null = null;
     try {
       db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 50 });
+      const cols = new Set(
+        (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        ),
+      );
+      const hasParentCol = cols.has("parent_conversation_id");
+      const hasDepthCol = cols.has("nesting_depth");
+      const hasAgentNameCol = cols.has("agent_name");
+      const selectCols = [
+        "conversation_id",
+        "title",
+        "workspace_uris",
+        ...(hasParentCol ? ["parent_conversation_id"] : []),
+        ...(hasDepthCol ? ["nesting_depth"] : []),
+        ...(hasAgentNameCol ? ["agent_name"] : []),
+      ];
       const rows = db
-        .prepare(`SELECT conversation_id, title, workspace_uris FROM conversation_summaries`)
+        .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
         .all() as Array<{
         conversation_id: string;
         title?: string | null;
         workspace_uris?: string | null;
+        parent_conversation_id?: string | null;
+        nesting_depth?: number | null;
+        agent_name?: string | null;
       }>;
+
+      const childIds = new Set<string>();
+      const hasParentsTable = Boolean(
+        db
+          .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'`)
+          .get(),
+      );
+      if (hasParentsTable) {
+        const parentRows = db
+          .prepare(`SELECT conversation_id FROM conversation_parents`)
+          .all() as Array<{ conversation_id?: unknown }>;
+        for (const r of parentRows) {
+          if (typeof r.conversation_id === "string" && r.conversation_id) {
+            childIds.add(r.conversation_id);
+          }
+        }
+      }
+
       for (const row of rows) {
         if (typeof row.conversation_id !== "string" || !row.conversation_id) continue;
         const cwd = parseAgyWorkspaceUris(row.workspace_uris);
@@ -268,7 +392,17 @@ export function createAgyScanner(
           typeof row.title === "string" && row.title.trim()
             ? row.title.trim().replace(/\s+/g, " ").slice(0, 80)
             : null;
-        byId.set(row.conversation_id, { cwd, title });
+        const isSubagent =
+          (typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim().length > 0) ||
+          Number(row.nesting_depth ?? 0) > 0 ||
+          (typeof row.agent_name === "string" && row.agent_name.trim().length > 0) ||
+          childIds.has(row.conversation_id);
+        byId.set(row.conversation_id, { cwd, title, isSubagent });
+      }
+      for (const childId of childIds) {
+        if (!byId.has(childId)) {
+          byId.set(childId, { cwd: null, title: null, isSubagent: true });
+        }
       }
       summaryDbCache.set(root, {
         dbMtimeMs: dbSt.mtimeMs,
@@ -408,10 +542,12 @@ export function createAgyScanner(
         title = titleFromLines(readHeadLines(file.path, TAIL_READ_BYTES, 40)) ?? titleFromRecords(records);
       }
     }
+    const turnState = inspectAgyTailTurn(records);
     const facts: FileProbeFacts = {
       mtimeMs: file.mtimeMs,
       size: file.size,
-      unclosedTurn: lastRecordUnclosed(records),
+      unclosedTurn: turnState.unclosedTurn,
+      waitingUserInput: turnState.waitingUserInput,
       title,
     };
     probeCache.set(file.path, facts);
@@ -430,10 +566,12 @@ export function createAgyScanner(
     const files = useHotOnly ? statHotTranscripts(root, presence) : listAllTranscripts(root);
 
     const windowMs = scanOpts?.windowMs;
-    const candidates =
-      windowMs !== undefined
-        ? files.filter((f) => now - f.mtimeMs < windowMs || presence.has(f.conversationId))
-        : files;
+    // Exclude spawned Antigravity subagent conversations before capping so
+    // background helper agents never clutter the sidebar or evict user sessions.
+    const candidates = files.filter((f) => {
+      if (summaries.get(f.conversationId)?.isSubagent) return false;
+      return windowMs === undefined || now - f.mtimeMs < windowMs || presence.has(f.conversationId);
+    });
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const selected = candidates.slice(0, MAX_TRACKED_CONVERSATIONS);
@@ -453,12 +591,20 @@ export function createAgyScanner(
       const facts = probeFacts(file);
       const summary = summaries.get(file.conversationId);
       let locked = false;
+      let reason: "external_busy" | "waiting_user_input" = "external_busy";
       if (lockSeen && pidAlive !== false) {
-        // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
-        // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
-        // merely because the CLI or IDE holds presence/<id>.lock while idle.
-        const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
-        locked = !stale && facts.unclosedTurn;
+        if (facts.waitingUserInput) {
+          // Presence lock + live PID blocked on an interactive choice tool must
+          // stay locked until answered or closed (never expire on silence).
+          locked = true;
+          reason = "waiting_user_input";
+        } else {
+          // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
+          // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
+          // merely because the CLI or IDE holds presence/<id>.lock while idle.
+          const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
+          locked = !stale && facts.unclosedTurn;
+        }
       }
       return {
         runtime: "antigravity" as DiscoveredRuntime,
@@ -469,7 +615,7 @@ export function createAgyScanner(
         source_variant: variant,
         pid: presencePid,
         presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
-        lock: makeLock({ locked, reason: "external_busy", host: HOST }),
+        lock: makeLock({ locked, reason, host: HOST }),
         last_activity_at: new Date(file.mtimeMs).toISOString(),
       };
     });

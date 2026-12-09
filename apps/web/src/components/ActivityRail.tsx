@@ -1,7 +1,6 @@
 import { memo } from "react";
 import {
   Contrast,
-  History,
   Link2,
   Network,
   PanelLeft,
@@ -9,10 +8,11 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
+  Sparkles,
 } from "lucide-react";
 import { ConfluxLogo } from "./brand-icons";
 
-export type MainScreen = "workspace" | "graph" | "settings";
+export type MainScreen = "workspace" | "graph" | "skills" | "settings";
 
 interface ActivityRailProps {
   screen: MainScreen;
@@ -20,7 +20,8 @@ interface ActivityRailProps {
   sidebarCollapsed: boolean;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenCommandPalette?: () => void;
-  onOpenHistory: () => void;
+  /** Legacy call-history launcher kept optional for older embedders; the rail no longer renders it. */
+  onOpenHistory?: () => void;
   onOpenConnect: () => void;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
@@ -32,7 +33,6 @@ export const ActivityRail = memo(function ActivityRail({
   sidebarCollapsed,
   onSelectScreen,
   onOpenCommandPalette,
-  onOpenHistory,
   onOpenConnect,
   onToggleTheme,
   onToggleSidebar,
@@ -40,7 +40,7 @@ export const ActivityRail = memo(function ActivityRail({
   const btnCls = (active: boolean) =>
     `relative flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
       active
-        ? "bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
+        ? "cfx-tactile bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
         : "text-ink-faint hover:bg-tile-hover hover:text-ink"
     }`;
 
@@ -50,13 +50,15 @@ export const ActivityRail = memo(function ActivityRail({
       aria-label="主功能导航"
       className="flex w-12 shrink-0 select-none flex-col items-center gap-2 border-r border-line bg-rail py-3"
     >
-      <div
-        title="Conflux"
+      <button
+        type="button"
+        title="Conflux · 返回工作区"
         data-testid="rail-brand-logo"
-        className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-on-accent"
+        onClick={() => onSelectScreen("workspace")}
+        className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-on-accent hover:bg-accent-deep transition-colors"
       >
         <ConfluxLogo size={18} />
-      </div>
+      </button>
 
       <button
         type="button"
@@ -90,13 +92,13 @@ export const ActivityRail = memo(function ActivityRail({
 
       <button
         type="button"
-        data-testid="rail-history-btn"
-        title="通话历史"
-        aria-label="通话历史"
-        onClick={onOpenHistory}
-        className={btnCls(false)}
+        data-testid="rail-skills-btn"
+        title="本机 Skills 管理"
+        aria-label="本机 Skills 管理"
+        onClick={() => onSelectScreen("skills")}
+        className={btnCls(screen === "skills")}
       >
-        <History className="h-4 w-4" />
+        <Sparkles className="h-4 w-4" />
       </button>
 
       {onOpenCommandPalette && (

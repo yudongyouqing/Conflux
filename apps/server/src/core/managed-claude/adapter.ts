@@ -23,6 +23,7 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { ClaudeStreamConnection } from "./stream-connection.js";
+import { spawnClaudeSdkProcess } from "./sdk-connection.js";
 
 /**
  * The Claude Code managed adapter: translates Claude Code's native NDJSON
@@ -144,10 +145,12 @@ export function defaultClaudeLaunch(
   if (spec.instructions?.trim()) {
     args.push("--append-system-prompt", spec.instructions.trim());
   }
+  let mcpConfigPath: string | null = null;
   if (db.name && db.name !== ":memory:") {
     try {
       const dataDir = dirname(db.name);
-      args.push("--mcp-config", ensureClaudeMcpConfig(dataDir, spec.id, pinnedMcpLaunch(dataDir)));
+      mcpConfigPath = ensureClaudeMcpConfig(dataDir, spec.id, pinnedMcpLaunch(dataDir));
+      args.push("--mcp-config", mcpConfigPath);
     } catch (err) {
       logger.warn(
         { err: err instanceof Error ? err.message : String(err) },
@@ -161,6 +164,12 @@ export function defaultClaudeLaunch(
     args,
     env,
     cwd: spec.workdir || process.cwd(),
+    sdkOptions: {
+      model: spec.model?.trim() || null,
+      appendSystemPrompt: spec.instructions?.trim() || null,
+      resumeSessionId: opts?.resumeThreadId ?? null,
+      mcpConfigPath,
+    },
   };
 }
 
@@ -174,6 +183,19 @@ export const claudeAdapter: RuntimeAdapter = {
 
   createConnection(transport, handlers, options) {
     return new ClaudeStreamConnection(transport, handlers, options);
+  },
+
+  spawnProcess(launch, handlers) {
+    return spawnClaudeSdkProcess(launch, handlers);
+  },
+
+  async setModel(conn, _providerThreadId, model) {
+    try {
+      const res = (await conn.request("session/setModel", { model })) as { ok?: boolean };
+      return res?.ok === true;
+    } catch {
+      return false;
+    }
   },
 
   async initialize(conn) {

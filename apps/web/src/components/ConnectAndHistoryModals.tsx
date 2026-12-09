@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Message, SystemNetworkInfo } from "@conflux/shared";
 import { Check, Copy, History, Link2, X } from "lucide-react";
 
@@ -13,6 +13,18 @@ interface ConnectRemoteModalProps {
 export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModalProps) {
   const [cli, setCli] = useState<CliTab>("claude");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -46,9 +58,14 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="接入本机 / 远程终端 Agent"
+        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl"
+      >
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
@@ -61,14 +78,15 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
           </div>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-4 overflow-y-auto p-4">
+        <div className="space-y-4 overflow-y-auto overscroll-contain p-4">
           <div className="flex gap-1.5">
             {(
               [
@@ -195,6 +213,18 @@ interface CallHistoryModalProps {
 }
 
 export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   return (
@@ -203,9 +233,14 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4 backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
-      <div className="flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="历史通话归档"
+        className="cfx-glass-overlay flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-xl"
+      >
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
             <History className="h-4 w-4 text-ink-muted" />
@@ -213,14 +248,15 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
           </h2>
           <button
             type="button"
+            aria-label="关闭"
             onClick={onClose}
             className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
-            <X className="h-4 w-4" />
+            <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-2.5 overflow-y-auto p-4">
+        <div className="space-y-2.5 overflow-y-auto overscroll-contain p-4">
           {calls.length === 0 && (
             <div className="py-10 text-center text-xs text-ink-faint">
               暂无历史通话记录。跨 Agent 完成的 MCP 互调将自动归档在这里。

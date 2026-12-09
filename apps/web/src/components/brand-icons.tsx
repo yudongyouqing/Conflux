@@ -64,9 +64,29 @@ export function RuntimeGlyph({ runtime, size = 14, className }: { runtime: strin
   return <AcpIcon size={size} className={className} />;
 }
 
-export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | null): string {
+export function runtimeBaseLabel(runtime: string): string {
   if (runtime === "claude") return "Claude Code";
   if (runtime === "codex") return "Codex";
+  if (runtime === "antigravity") return "AGY";
+  if (runtime === "acp") return "ACP";
+  return runtime;
+}
+
+export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | null): string {
+  if (runtime === "claude") {
+    if (sourceVariant === "claude-app") return "Claude App";
+    if (sourceVariant === "claude-ide") return "Claude IDE";
+    if (sourceVariant === "claude-sdk") return "Claude SDK";
+    if (sourceVariant === "claude-cli") return "Claude CLI";
+    return "Claude Code";
+  }
+  if (runtime === "codex") {
+    if (sourceVariant === "codex-app") return "Codex App";
+    if (sourceVariant === "codex-ide") return "Codex IDE";
+    if (sourceVariant === "codex-cli") return "Codex CLI";
+    if (sourceVariant === "conflux") return "Codex · Conflux";
+    return "Codex";
+  }
   if (runtime === "antigravity") {
     if (sourceVariant === "antigravity-ide") return "AGY IDE";
     if (sourceVariant === "antigravity-cli") return "AGY CLI";
@@ -74,6 +94,16 @@ export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | nu
   }
   if (runtime === "acp") return "ACP";
   return runtime;
+}
+
+export function sourceVariantTag(sourceVariant?: string | null): "CLI" | "App" | "IDE" | "SDK" | null {
+  if (!sourceVariant) return null;
+  const lower = sourceVariant.toLowerCase();
+  if (lower.endsWith("-app") || lower.includes("desktop")) return "App";
+  if (lower.endsWith("-ide") || lower.includes("vscode")) return "IDE";
+  if (lower.endsWith("-sdk")) return "SDK";
+  if (lower.endsWith("-cli")) return "CLI";
+  return null;
 }
 
 export function runtimeToneClass(runtime: string): string {

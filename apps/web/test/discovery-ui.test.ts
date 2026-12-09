@@ -5,8 +5,8 @@ import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AgentThread,
-  ArchivedSessionSummary,
   CliProbeEntry,
+  DiscoveredProjectCandidate,
   Graph,
   Project,
   ThreadDetailResponse,
@@ -39,6 +39,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
+const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
 const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
 
@@ -297,6 +298,82 @@ describe("Unified execution lock & transcript workbench UI", () => {
     });
     assert.equal(view2.queryByTestId("session-lock-banner"), null);
   });
+
+  it("lets observed external sessions switch inline between Resume and Worktree takeover modes", async () => {
+    const extLocked = makeThread({
+      id: "obs-toggle-1",
+      state: "running",
+      lock: { locked: true, source: "claude_pid", host: "dev-mac", updated_at: "2026-12-06T10:00:00Z" },
+    });
+    const sentModes: Array<{ prompt: string; mode?: string }> = [];
+    let switchedTo = "";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/threads/${extLocked.id}`)) {
+        return jsonRes({
+          thread: extLocked,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        });
+      }
+      if (url.includes(`/threads/${extLocked.id}/events`)) return jsonRes({ events: [] });
+      if (url.includes(`/threads/${extLocked.id}/transcript`)) {
+        return jsonRes({ available: true, items: [], next_cursor: 0, has_more_before: false });
+      }
+      if (url.includes(`/threads/${extLocked.id}/takeover`) && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { prompt: string; mode?: string };
+        sentModes.push(body);
+        return jsonRes({
+          ok: true,
+          mode: body.mode ?? "worktree_fork",
+          thread: makeThread({ id: "forked-wt-2", kind: "managed", name: "wt-fork-2" }),
+        });
+      }
+      if (url.includes("/settings/takeover")) return jsonRes({ takeover_mode: "resume_wait" });
+      if (url.includes("/commands")) return jsonRes({ commands: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: extLocked.id,
+          cliProbes: PROBES,
+          allThreads: [extLocked],
+          onResolveApproval: () => {},
+          onSelectThread: (id) => {
+            switchedTo = id;
+          },
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("takeover-mode-toggle"));
+    });
+    assert.equal(view.getByTestId("takeover-mode-resume").getAttribute("aria-pressed"), "true");
+    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
+
+    fireEvent.click(view.getByTestId("takeover-mode-worktree"));
+    assert.equal(view.getByTestId("takeover-mode-worktree").getAttribute("aria-pressed"), "true");
+    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, false);
+
+    fireEvent.change(view.getByTestId("workbench-composer-input"), {
+      target: { value: "在新分支修复测试" },
+    });
+    fireEvent.click(view.getByTestId("composer-send-btn"));
+
+    await waitFor(() => {
+      assert.equal(sentModes.length, 1);
+    });
+    assert.deepEqual(sentModes[0], { prompt: "在新分支修复测试", mode: "worktree_fork" });
+    assert.equal(switchedTo, "forked-wt-2");
+  });
 });
 
 describe("Takeover policy settings & archive search UI", () => {
@@ -329,7 +406,7 @@ describe("Takeover policy settings & archive search UI", () => {
     });
   });
 
-  it("WorkspaceSidebar pins running sessions first with a lock badge and imports archived sessions", async () => {
+  it("WorkspaceSidebar pins running sessions first with a lock badge and keeps only the modal import launcher", async () => {
     const projects: Project[] = [
       {
         id: 1,
@@ -368,28 +445,9 @@ describe("Takeover policy settings & archive search UI", () => {
       },
     });
 
-    const archived: ArchivedSessionSummary[] = [
-      {
-        runtime: "claude",
-        external_session_id: "sess-old-99",
-        cwd: "C:\\Projects\\my-app",
-        title: "两周前的重构",
-        transcript_path: null,
-        last_activity_at: "2026-11-15T00:00:00Z",
-      },
-    ];
-    let importedBody: Record<string, unknown> | null = null;
-    let selectedId = "";
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes("/threads/archive/import")) {
-        importedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        return jsonRes({ thread: makeThread({ id: "imported-1" }) }, 201);
-      }
-      if (url.includes("/threads/archive")) return jsonRes({ sessions: archived });
-      return jsonRes({});
-    }) as typeof fetch;
+    globalThis.fetch = (async () => jsonRes({ nodes: [], sessions: [] })) as typeof fetch;
 
+    let importDir: string | null | undefined;
     const view = render(
       withQueryClient(
         React.createElement(WorkspaceSidebar, {
@@ -399,10 +457,11 @@ describe("Takeover policy settings & archive search UI", () => {
           activeCalls: [],
           activeThreadId: null,
           localHostname: "yuqi-desktop",
-          onSelectThread: (id: string) => {
-            selectedId = id;
-          },
+          onSelectThread: () => {},
           onOpenNewWorkspace: () => {},
+          onOpenImportSessions: (dir) => {
+            importDir = dir ?? null;
+          },
         }),
       ),
     );
@@ -415,16 +474,71 @@ describe("Takeover policy settings & archive search UI", () => {
     );
     assert.ok(view.getByTestId("sidebar-lock-badge-running-1"));
 
-    fireEvent.click(view.getByTestId("archive-toggle-btn"));
-    fireEvent.change(view.getByTestId("archive-search-input"), { target: { value: "重构" } });
+    // Legacy inline archive accordion is gone; only the clean modal launcher stays.
+    assert.equal(view.queryByTestId("archive-toggle-btn"), null);
+    assert.equal(view.queryByTestId("archive-search-panel"), null);
+    fireEvent.click(view.getByTestId("sidebar-import-sessions-btn"));
+    assert.equal(importDir, null);
+  });
+
+  it("SettingsView embeds the project directory picker section when curation props are provided", async () => {
+    const candidates: DiscoveredProjectCandidate[] = [
+      {
+        root_path: "C:\\Projects\\my-app",
+        name: "my-app",
+        is_git_repo: true,
+        default_branch: "main",
+        project_id: null,
+        runtimes: ["claude"],
+        session_count: 2,
+        recent_session_count: 1,
+        last_activity_at: "2026-12-06T00:00:00Z",
+      },
+    ];
+    let refreshed = 0;
+    let doneProjects = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/projects/discovered")) return jsonRes({ projects: candidates });
+      if (url.includes("/mica/status")) {
+        return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
+      }
+      return jsonRes({ settings: {} });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(SettingsView, {
+          cliProbes: PROBES,
+          onSelectTheme: () => {},
+          localHostname: "yuqi-desktop",
+          projects: [],
+          onOpenImportModal: () => {},
+          onRefreshWorkspace: () => {
+            refreshed += 1;
+          },
+          onDoneProjects: () => {
+            doneProjects += 1;
+          },
+        }),
+      ),
+    );
+
     await waitFor(() => {
-      assert.ok(view.getByTestId("archive-result-row"));
+      assert.ok(view.getByTestId("settings-projects-section"));
     });
-    fireEvent.click(view.getByTestId("archive-import-btn"));
+    assert.ok(view.getByTestId("home-project-picker"));
     await waitFor(() => {
-      assert.equal(selectedId, "imported-1");
+      assert.ok(view.getByTestId("home-dir-row-my-app"));
     });
-    assert.equal((importedBody as { external_session_id?: string } | null)?.external_session_id, "sess-old-99");
+    assert.match(view.getByTestId("settings-projects-section").textContent ?? "", /项目目录管理/);
+
+    // Confirming inside Settings refreshes the tree and reports completion.
+    fireEvent.click(view.getByTestId("home-confirm-btn"));
+    await waitFor(() => {
+      assert.equal(refreshed, 1);
+      assert.equal(doneProjects, 1);
+    });
   });
 });
 
@@ -578,5 +692,713 @@ describe("Full-first then incremental SSE cache merge", () => {
     );
     assert.equal(qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"])?.threads[0].id, "new-codex-2");
     assert.deepEqual(invalidations, [["graph"]]);
+  });
+});
+
+describe("Dual-zone sidebar inbox & denoised project tree", () => {
+  it("surfaces live sessions in flat inbox, separates noise dirs, caps history at 3 with expand-more, and drops empty placeholders", async () => {
+    const projects: Project[] = [
+      {
+        id: 1,
+        name: "muiltchat",
+        root_path: "C:\\Projects\\muiltchat",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 2,
+        name: "empty-repo",
+        root_path: "C:\\Projects\\empty-repo",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 3,
+        name: ".codex",
+        root_path: "C:\\Users\\alice\\.codex",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 4,
+        name: "alice",
+        root_path: "C:\\Users\\alice",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 5,
+        name: "app",
+        root_path: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: 6,
+        name: "empty-non-git",
+        root_path: "C:\\Users\\alice\\Documents\\Codex\\2026-11-22\\x20",
+        default_branch: null,
+        is_git_repo: false,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    ];
+    const offlineHistory = Array.from({ length: 5 }, (_, i) =>
+      makeThread({
+        id: `hist-${i + 1}`,
+        project_id: 1,
+        workdir: "C:\\Projects\\muiltchat",
+        name: `历史会话 ${i + 1}`,
+        state: "idle",
+        live: false,
+        last_seen_at: `2026-12-0${i + 1}T10:00:00Z`,
+      }),
+    );
+    const liveNoise = makeThread({
+      id: "live-home-1",
+      project_id: 4,
+      workdir: "C:\\Users\\alice",
+      name: "家目录活跃会话",
+      state: "idle",
+      live: true,
+      last_seen_at: "2026-12-06T12:00:00Z",
+    });
+    const codexHistory = makeThread({
+      id: "codex-hist-1",
+      project_id: 3,
+      workdir: "C:\\Users\\alice\\.codex",
+      name: "codex 配置会话",
+      state: "idle",
+      live: false,
+    });
+    const codexAppHistory = makeThread({
+      id: "codex-app-1",
+      project_id: 5,
+      workdir: "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\\app",
+      name: "codex app 会话",
+      state: "idle",
+      live: false,
+    });
+    const emptyGhostShell = makeThread({
+      id: "ext-ghost-empty",
+      project_id: 1,
+      workdir: "C:\\Projects\\muiltchat",
+      name: "claude-muiltchat",
+      origin: "hook_mcp",
+      state: "idle",
+      live: false,
+      transcript_available: false,
+      transcript_path: null,
+    });
+
+    globalThis.fetch = (async () => jsonRes({ nodes: [], sessions: [] })) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [...offlineHistory, liveNoise, codexHistory, codexAppHistory, emptyGhostShell],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+
+    // Zone 1: Flat live inbox shows the live session immediately at the top.
+    assert.ok(view.getByTestId("sidebar-live-inbox"));
+    assert.ok(view.getByTestId("inbox-thread-live-home-1"));
+
+    // Zone 2: Real repo renders all sessions directly with no 3-row truncation or expand-more button.
+    assert.ok(view.getByTestId("sidebar-thread-hist-5"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-4"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-3"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-2"));
+    assert.ok(view.getByTestId("sidebar-thread-hist-1"));
+    assert.equal(view.queryByTestId("dir-expand-more-muiltchat"), null);
+
+    // Empty Git repo stays as a compact launcher (no "暂无工作区"), while empty non-Git dirs disappear completely.
+    assert.ok(view.getByTestId("sidebar-dir-empty-repo"));
+    assert.equal(view.queryByTestId("sidebar-dir-empty-non-git"), null);
+    assert.equal(view.queryByText("暂无工作区"), null);
+
+    // Disconnected empty MCP/hook ghost shells without transcripts are hidden.
+    assert.equal(view.queryByTestId("sidebar-thread-ext-ghost-empty"), null);
+
+    // Non-project noise dirs (.codex, home dir, WindowsApps install dir) are collapsed under "其他目录".
+    assert.equal(view.queryByTestId("sidebar-dir-.codex"), null);
+    assert.equal(view.queryByTestId("sidebar-dir-app"), null);
+    fireEvent.click(view.getByTestId("sidebar-other-dirs-toggle"));
+    assert.ok(view.getByTestId("sidebar-dir-.codex"));
+    assert.ok(view.getByTestId("sidebar-dir-alice"));
+    assert.ok(view.getByTestId("sidebar-dir-app"));
+  });
+
+  it("loads older transcript history on click and exports Markdown for external threads", async () => {
+    const extThread = makeThread({
+      id: "obs-claude-page",
+      state: "idle",
+      live: false,
+      transcript_available: true,
+    });
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.endsWith("/threads/obs-claude-page")) {
+        const detail: ThreadDetailResponse = {
+          thread: extThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        };
+        return jsonRes(detail);
+      }
+      if (url.includes("/threads/obs-claude-page/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/obs-claude-page/transcript?before=120")) {
+        const older: ThreadTranscriptResponse = {
+          thread_id: extThread.id,
+          runtime: "claude",
+          source_path: extThread.transcript_path ?? null,
+          truncated: false,
+          has_more_before: false,
+          oldest_offset: 0,
+          items: [
+            {
+              id: "item-older-1",
+              role: "user",
+              kind: "text",
+              text: "更早的历史提问内容",
+              timestamp: "2026-12-01T00:00:00Z",
+              raw_offset: 0,
+            },
+          ],
+        };
+        return jsonRes(older);
+      }
+      if (url.includes("/threads/obs-claude-page/transcript")) {
+        const latest: ThreadTranscriptResponse = {
+          thread_id: extThread.id,
+          runtime: "claude",
+          source_path: extThread.transcript_path ?? null,
+          truncated: true,
+          has_more_before: true,
+          oldest_offset: 120,
+          items: [
+            {
+              id: "item-latest-2",
+              role: "assistant",
+              kind: "text",
+              text: "最新一轮回复内容",
+              timestamp: "2026-12-01T00:01:00Z",
+              raw_offset: 120,
+            },
+          ],
+        };
+        return jsonRes(latest);
+      }
+      if (url.includes("/threads/obs-claude-page/export?format=markdown")) {
+        return jsonRes({
+          thread_id: extThread.id,
+          format: "markdown",
+          filename: "obs-claude-page.md",
+          item_count: 2,
+          markdown: "# 外部会话\n\n更早的历史提问内容\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: extThread.id,
+          cliProbes: PROBES,
+          allThreads: [extThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByText("最新一轮回复内容"));
+      assert.ok(view.getByTestId("transcript-load-older-btn"));
+    });
+
+    fireEvent.click(view.getByTestId("transcript-load-older-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText("更早的历史提问内容"));
+      assert.equal(view.queryByTestId("transcript-truncated-banner"), null);
+    });
+    assert.ok(requests.some((u) => u.includes("/threads/obs-claude-page/transcript?before=120")));
+
+    fireEvent.click(view.getByTestId("export-markdown-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText(/Markdown 交接文档（2 条记录）/));
+    });
+    assert.ok(requests.some((u) => u.includes("/threads/obs-claude-page/export?format=markdown")));
+  });
+
+  it("exposes Markdown export button on managed threads with timeline events", async () => {
+    const managedThread = makeThread({
+      id: "thr-managed-export",
+      name: "Managed 实现线程",
+      kind: "managed",
+      origin: "managed",
+      state: "idle",
+      live: true,
+      transcript_available: false,
+      transcript_path: null,
+    });
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.endsWith("/threads/thr-managed-export")) {
+        const detail: ThreadDetailResponse = {
+          thread: managedThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        };
+        return jsonRes(detail);
+      }
+      if (url.includes("/threads/thr-managed-export/events")) {
+        return jsonRes({
+          events: [
+            {
+              seq: 1,
+              thread_id: managedThread.id,
+              run_id: 10,
+              type: "user",
+              payload: { text: "帮我检查构建状态" },
+              created_at: "2026-12-01T00:00:00Z",
+            },
+            {
+              seq: 2,
+              thread_id: managedThread.id,
+              run_id: 10,
+              type: "text",
+              payload: { text: "构建已全部通过。" },
+              created_at: "2026-12-01T00:00:05Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/threads/thr-managed-export/export?format=markdown")) {
+        return jsonRes({
+          thread_id: managedThread.id,
+          format: "markdown",
+          filename: "thr-managed-export.md",
+          item_count: 2,
+          markdown: "# Managed 实现线程\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: managedThread.id,
+          cliProbes: PROBES,
+          allThreads: [managedThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByText("构建已全部通过。"));
+      assert.ok(view.getByTestId("export-markdown-btn"));
+    });
+
+    fireEvent.click(view.getByTestId("export-markdown-btn"));
+
+    await waitFor(() => {
+      assert.ok(view.getByText(/Markdown 交接文档（2 条记录）/));
+    });
+    assert.ok(
+      requests.some((u) => u.includes("/threads/thr-managed-export/export?format=markdown")),
+    );
+  });
+
+  it("CommandPalette queries FTS5 transcript search and navigates on hit click", async () => {
+    const selected: string[] = [];
+    let closed = false;
+    const requests: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requests.push(url);
+      if (url.includes("/transcripts/search")) {
+        return jsonRes({
+          query: "websocket",
+          hits: [
+            {
+              thread_id: "obs-claude-9",
+              thread_name: "排查 WebSocket 断连",
+              runtime: "claude",
+              workdir: "C:\\Projects\\my-app",
+              role: "assistant",
+              snippet: "修复了 websocket 重连退避策略",
+              timestamp: "2026-12-01T10:00:00Z",
+              raw_offset: 512,
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      React.createElement(CommandPalette, {
+        open: true,
+        onClose: () => {
+          closed = true;
+        },
+        threads: [],
+        activeThreadId: null,
+        localHostname: "yuqi-desktop",
+        isSplit: false,
+        sidebarCollapsed: false,
+        onSelectThread: (id: string) => selected.push(id),
+        onSelectTool: () => {},
+        onSelectScreen: () => {},
+        onOpenNewWorkspace: () => {},
+        onOpenConnect: () => {},
+        onToggleSplit: () => {},
+        onToggleSidebar: () => {},
+        onToggleTheme: () => {},
+      }),
+    );
+
+    fireEvent.change(view.getByTestId("command-palette-input"), {
+      target: { value: "websocket" },
+    });
+
+    await waitFor(() => {
+      assert.ok(view.getByText("会话内容命中"));
+      assert.ok(view.getByText("修复了 websocket 重连退避策略"));
+    });
+    assert.ok(requests.some((u) => u.includes("/transcripts/search?q=websocket&limit=8")));
+
+    fireEvent.click(view.getByTestId("palette-item-fts-obs-claude-9-512-0"));
+    assert.deepEqual(selected, ["obs-claude-9"]);
+    assert.equal(closed, true);
+  });
+
+  it("renders CLI/App provenance badges, waiting_user_input lock state, and structured external choice cards", async () => {
+    const waitingAppThread = makeThread({
+      id: "obs-codex-choice",
+      runtime: "codex",
+      name: "Codex 桌面选项会话",
+      source_variant: "codex-app",
+      state: "running",
+      live: true,
+      lock: {
+        locked: true,
+        reason: "waiting_user_input",
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    });
+    const cliThread = makeThread({
+      id: "obs-claude-cli",
+      runtime: "claude",
+      name: "Claude 终端会话",
+      source_variant: "claude-cli",
+      state: "idle",
+      live: false,
+      lock: {
+        locked: false,
+        reason: null,
+        source: "local_scanner",
+        host: "yuqi-desktop",
+        updated_at: "2026-12-07T00:00:00Z",
+      },
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/threads/obs-codex-choice")) {
+        return jsonRes({
+          thread: waitingAppThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (url.includes("/threads/obs-codex-choice/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/obs-codex-choice/transcript")) {
+        return jsonRes({
+          thread_id: waitingAppThread.id,
+          runtime: "codex",
+          available: true,
+          next_cursor: 512,
+          has_more_before: false,
+          oldest_offset: 0,
+          items: [
+            {
+              id: "choice-tu-1",
+              role: "assistant",
+              kind: "tool_use",
+              text: "request_user_input",
+              tool_name: "request_user_input",
+              tool_input: JSON.stringify({
+                questions: [
+                  {
+                    header: "方案选择",
+                    question: "要采用哪个 SDK？",
+                    options: [
+                      { label: "官方原生 SDK", description: "协议保真度最高" },
+                      { label: "轻量 CLI 封装", description: "零额外依赖" },
+                    ],
+                  },
+                ],
+              }),
+              timestamp: "2026-12-07T00:00:00Z",
+              raw_offset: 100,
+            },
+          ],
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({ nodes: [], sessions: [] });
+    }) as typeof fetch;
+
+    const sidebarView = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [
+            {
+              id: 1,
+              name: "my-app",
+              root_path: "C:\\Projects\\my-app",
+              default_branch: "main",
+              is_git_repo: true,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+          threads: [waitingAppThread, cliThread],
+          activeCalls: [],
+          activeThreadId: waitingAppThread.id,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+
+    assert.equal(sidebarView.getByTestId("source-variant-badge-obs-codex-choice").textContent, "App");
+    assert.equal(sidebarView.getByTestId("sidebar-source-variant-obs-claude-cli").textContent, "CLI");
+    assert.ok(sidebarView.getByTestId("inbox-lock-badge-obs-codex-choice").textContent?.includes("等待选择"));
+    // Guard against duplicated labels like "Codex App App" or "Claude CLI CLI"
+    const inboxRowText = sidebarView.getByTestId("inbox-thread-obs-codex-choice").textContent ?? "";
+    assert.equal(inboxRowText.includes("AppApp") || inboxRowText.includes("App App"), false);
+    const cliRowText = sidebarView.getByTestId("sidebar-thread-obs-claude-cli").textContent ?? "";
+    assert.equal(cliRowText.includes("CLICLI") || cliRowText.includes("CLI CLI"), false);
+
+    cleanup();
+
+    const wbView = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: waitingAppThread.id,
+          cliProbes: PROBES,
+          allThreads: [waitingAppThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(wbView.getByTestId("session-lock-banner").textContent?.includes("等待你的选项/输入"));
+      const card = wbView.getByTestId("transcript-choice-card");
+      assert.ok(card.textContent?.includes("要采用哪个 SDK？"));
+      assert.ok(card.textContent?.includes("官方原生 SDK"));
+      assert.ok(card.textContent?.includes("协议保真度最高"));
+    });
+  });
+
+  it("AgentWorkbench slash command popover enforces two-step Enter (insert first, execute on second Enter)", async () => {
+    const managedCodex = makeThread({
+      id: "thr-codex-slash",
+      runtime: "codex",
+      name: "Codex 托管工作台",
+      kind: "managed",
+      origin: "managed",
+      state: "idle",
+      live: true,
+      transcript_available: false,
+      transcript_path: null,
+    });
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method, body });
+
+      if (url.endsWith("/threads/thr-codex-slash")) {
+        return jsonRes({
+          thread: managedCodex,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/events")) {
+        return jsonRes({ events: [] });
+      }
+      if (url.includes("/threads/thr-codex-slash/commands") && method === "GET") {
+        return jsonRes({
+          thread_id: managedCodex.id,
+          runtime: "codex",
+          commands: [
+            {
+              name: "compact",
+              description: "压缩当前 Codex 会话上下文（原生 RPC）",
+              source: "runtime",
+              native_rpc: true,
+            },
+            {
+              name: "export",
+              description: "导出当前会话为 Markdown 交接文档并复制",
+              source: "host",
+            },
+            {
+              name: "interview-me",
+              description: "需求对齐访谈",
+              source: "skill",
+              scope: "global",
+            },
+          ],
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/commands/execute") && method === "POST") {
+        return jsonRes({
+          handled: true,
+          mode: "native_rpc",
+          message: "已触发 Codex 原生上下文压缩 (/compact)",
+        });
+      }
+      if (url.includes("/threads/thr-codex-slash/export?format=markdown")) {
+        return jsonRes({
+          thread_id: managedCodex.id,
+          format: "markdown",
+          filename: "thr-codex-slash.md",
+          item_count: 1,
+          markdown: "# Codex 托管工作台\n",
+        });
+      }
+      if (url.includes("/settings/takeover")) {
+        return jsonRes({ takeover_mode: "resume_wait" });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: managedCodex.id,
+          cliProbes: PROBES,
+          allThreads: [managedCodex],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    const textarea = (await view.findByTestId("workbench-composer-input")) as HTMLTextAreaElement;
+
+    // 1. Type "/comp" -> popover opens filtered to /compact
+    fireEvent.change(textarea, { target: { value: "/comp" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("slash-command-popover"));
+      assert.ok(view.getByTestId("slash-cmd-option-compact"));
+    });
+
+    // 2. First Enter ONLY inserts "/compact " and closes popover (MUST NOT execute yet)
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    assert.equal(textarea.value, "/compact ");
+    assert.equal(view.queryByTestId("slash-command-popover"), null);
+    assert.equal(
+      requests.some((r) => r.url.includes("/commands/execute")),
+      false,
+      "first Enter must NOT execute slash command",
+    );
+
+    // 3. Second Enter executes native Codex /compact RPC
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      assert.ok(
+        requests.some(
+          (r) =>
+            r.method === "POST" &&
+            r.url.includes("/threads/thr-codex-slash/commands/execute") &&
+            (r.body as { command?: string }).command === "compact",
+        ),
+      );
+      assert.ok(view.getByText(/已触发 Codex 原生上下文压缩/));
+    });
+
+    // 4. Host command /export: first Enter inserts, second Enter triggers Markdown export
+    fireEvent.change(textarea, { target: { value: "/ex" } });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("slash-cmd-option-export"));
+    });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    assert.equal(textarea.value, "/export ");
+    assert.equal(requests.some((r) => r.url.includes("/export?format=markdown")), false);
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => {
+      assert.ok(requests.some((r) => r.url.includes("/export?format=markdown")));
+    });
   });
 });

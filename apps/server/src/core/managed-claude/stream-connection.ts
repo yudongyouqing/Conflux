@@ -172,9 +172,15 @@ export class ClaudeStreamConnection implements ManagedConnection {
     const originalInput = this.pendingToolInputs.get(requestId) ?? {};
     this.pendingToolInputs.delete(requestId);
 
+    const normalizedAnswers: Record<string, string> = {};
+    if (payload.answers) {
+      for (const [k, v] of Object.entries(payload.answers)) {
+        normalizedAnswers[k] = Array.isArray(v) ? v.map(String).filter(Boolean).join(", ") : v;
+      }
+    }
     const updatedInput =
-      payload.answers && Object.keys(payload.answers).length > 0
-        ? { ...originalInput, answers: payload.answers }
+      Object.keys(normalizedAnswers).length > 0
+        ? { ...originalInput, answers: normalizedAnswers }
         : originalInput;
 
     const responseBody =

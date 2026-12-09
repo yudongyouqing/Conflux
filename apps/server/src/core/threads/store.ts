@@ -21,12 +21,19 @@ import type {
   ThreadState,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
+import { publishLiveEvent } from "../event-bus.js";
 import { normalizePathKey } from "../git-worktree.js";
-import { findExistingProjectForDir } from "../projects.js";
+import { findExistingProjectForDir, invalidateProjectCache } from "../projects.js";
 import type { ApprovalResponseExtra } from "../managed-codex/approvals.js";
 
 const VALID_RUNTIMES = new Set<RuntimeId>(["claude", "codex", "antigravity", "acp"]);
-const VALID_ORIGINS = new Set<ThreadOrigin>(["managed", "observed", "hook_mcp", "remote"]);
+const VALID_ORIGINS = new Set<ThreadOrigin>([
+  "managed",
+  "observed",
+  "hook_mcp",
+  "remote",
+  "delegated",
+]);
 const LOCAL_HOST = hostname() || "localhost";
 
 export function isValidIncomingCallMode(v: unknown): v is IncomingCallMode {
@@ -55,6 +62,8 @@ interface ThreadRow {
   preview_url: string | null;
   external_session_id: string | null;
   origin: string | null;
+  dismissed_at: string | null;
+  imported_at: string | null;
   transcript_path: string | null;
   source_variant: string | null;
   model: string | null;
@@ -168,6 +177,7 @@ function rowToThread(
     preview_url: row.preview_url ?? null,
     external_session_id: row.external_session_id ?? null,
     origin: toThreadOrigin(row.origin),
+    imported_at: row.imported_at ?? null,
     transcript_path: row.transcript_path ?? null,
     source_variant: row.source_variant ?? null,
     model: row.model,
@@ -229,6 +239,7 @@ function getStoreStmts(db: DB): StoreStatements {
         `SELECT t.*, p.name AS project_name
          FROM agent_threads t
          LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.dismissed_at IS NULL
          ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
       ),
     };
@@ -362,6 +373,9 @@ export function listThreads(
   }
   const clauses: string[] = [];
   const params: unknown[] = [];
+  // Soft-dismissed rows stay on disk (transcript + tombstone) but never show
+  // up in list endpoints again until the user re-imports them.
+  clauses.push("t.dismissed_at IS NULL");
   if (opts.project_id !== undefined) {
     clauses.push("t.project_id = ?");
     params.push(opts.project_id);
@@ -398,6 +412,8 @@ export interface ExternalThreadSnapshot {
   workdir: string;
   external_session_id: string | null;
   origin: ThreadOrigin;
+  dismissed_at: string | null;
+  imported_at: string | null;
   transcript_path: string | null;
   source_variant: string | null;
   pid: number | null;
@@ -410,7 +426,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
   const rows = db
     .prepare(
       `SELECT id, project_id, name, kind, runtime, state, host, workdir,
-              external_session_id, origin, transcript_path, source_variant,
+              external_session_id, origin, dismissed_at, imported_at,
+              transcript_path, source_variant,
               pid, mica_pane_id, last_seen_at, heartbeat_at
        FROM agent_threads
        WHERE kind = 'external' OR origin IN ('observed', 'hook_mcp')`,
@@ -426,6 +443,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
     workdir: string;
     external_session_id: string | null;
     origin: string | null;
+    dismissed_at: string | null;
+    imported_at: string | null;
     transcript_path: string | null;
     source_variant: string | null;
     pid: number | null;
@@ -444,6 +463,8 @@ export function listExternalThreadSnapshots(db: DB): ExternalThreadSnapshot[] {
     workdir: row.workdir,
     external_session_id: row.external_session_id ?? null,
     origin: toThreadOrigin(row.origin),
+    dismissed_at: row.dismissed_at ?? null,
+    imported_at: row.imported_at ?? null,
     transcript_path: row.transcript_path ?? null,
     source_variant: row.source_variant ?? null,
     pid: row.pid,
@@ -676,9 +697,16 @@ export function upsertObservedThread(
     pid?: number | null;
     state?: ThreadState;
     last_seen_at?: string;
+    /**
+     * True only on the explicit archive-import path: clears any dismiss
+     * tombstone and stamps `imported_at` (once). Passive scans never
+     * un-dismiss a row and never fabricate import provenance.
+     */
+    explicitImport?: boolean;
   },
 ): AgentThread {
   const resolvedWorkdir = input.workdir?.trim() ? resolve(input.workdir.trim()) : "";
+  const explicitImport = input.explicitImport === true;
   const existing = findByRuntimeExternalSession(db, input.runtime, input.external_session_id);
   if (existing) {
     const patch: Parameters<typeof updateThread>[2] = {
@@ -716,8 +744,9 @@ export function upsertObservedThread(
     const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
     // Zero-write fast path: when neither metadata nor last_seen_at advanced,
     // leave the row untouched so periodic scans never churn SQLite WAL or
-    // scramble `updated_at` recency ordering.
-    if (patchEntries.length === 0 && !lastSeenAdvances) {
+    // scramble `updated_at` recency ordering. Explicit imports always write
+    // so they can clear the dismiss tombstone and stamp imported_at.
+    if (patchEntries.length === 0 && !lastSeenAdvances && !explicitImport) {
       return existing;
     }
     const sets: string[] = [];
@@ -725,6 +754,10 @@ export function upsertObservedThread(
     for (const [key, val] of patchEntries) {
       sets.push(`${key} = ?`);
       params.push(val);
+    }
+    if (explicitImport) {
+      sets.push("dismissed_at = NULL", "imported_at = COALESCE(imported_at, ?)");
+      params.push(nowIso());
     }
     // Transcript activity only ever advances history ordering, atomically:
     // it must not rewind a heartbeat that arrived first, and it never
@@ -759,6 +792,15 @@ export function upsertObservedThread(
     pid: input.pid ?? null,
     last_seen_at: input.last_seen_at ?? nowIso(),
   });
+  if (explicitImport) {
+    // Fresh row carries no tombstone; only stamp the import provenance once.
+    db.prepare(`UPDATE agent_threads SET imported_at = ?, updated_at = ? WHERE id = ?`).run(
+      nowIso(),
+      nowIso(),
+      created.id,
+    );
+    return getThread(db, created.id) ?? created;
+  }
   return created;
 }
 
@@ -791,9 +833,56 @@ export function deleteThreadRow(db: DB, id: string): boolean {
 }
 
 /**
+ * Non-destructive soft dismiss: hides the session from all list endpoints
+ * while keeping the DB row, the on-disk `.jsonl` transcript, and any git
+ * worktree fully intact. The `dismissed_at` tombstone also stops the
+ * discovery coordinator's passive polls from resurrecting the session, and
+ * `searchArchivedSessions` reports it as not-imported so the archive import
+ * flow can bring it back at any time.
+ */
+export function dismissThread(db: DB, id: string): boolean {
+  const res = db
+    .prepare(
+      `UPDATE agent_threads SET dismissed_at = ?, updated_at = ?
+       WHERE id = ? AND dismissed_at IS NULL`,
+    )
+    .run(nowIso(), nowIso(), id);
+  if (res.changes === 0) return false;
+  publishLiveEvent({
+    type: "thread.updated",
+    thread_id: id,
+    payload: { action: "dismissed" },
+  });
+  return true;
+}
+
+/**
+ * Latest delegation row's mode for a thread (null when never delegated). Delta
+ * rework can flip a worker between read_only and implement, so only the newest
+ * row decides its current writer posture.
+ */
+export function getLatestDelegationMode(db: DB, threadId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT mode FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1`,
+    )
+    .get(threadId) as { mode: string } | undefined;
+  return row?.mode ?? null;
+}
+
+/** True only for delegated workers whose LATEST delegation is strictly read-only. */
+export function isReadOnlyDelegatedThread(db: DB, thread: {
+  id: string;
+  origin?: string | null;
+}): boolean {
+  return thread.origin === "delegated" && getLatestDelegationMode(db, thread.id) === "read_only";
+}
+
+/**
  * Single-writer directory lock: when a managed thread does NOT use its own isolated
  * worktree, strictly refuse launching or activating a second live managed writer
- * targeting the exact same working directory.
+ * targeting the exact same working directory. Read-only delegated workers never
+ * hold the write lock — an orchestrator (or another writer) may share their cwd.
  */
 export function findConflictingDirectoryWriter(
   db: DB,
@@ -813,6 +902,11 @@ export function findConflictingDirectoryWriter(
   for (const row of rows) {
     if (opts.excludeThreadId && row.id === opts.excludeThreadId) continue;
     if (normalizePathKey(row.workdir) !== targetKey) continue;
+    // A strictly read-only delegated audit worker cannot corrupt the directory,
+    // so it must not block a real writer (the orchestrator) from the same cwd.
+    if (row.origin === "delegated" && getLatestDelegationMode(db, row.id) === "read_only") {
+      continue;
+    }
     // If liveThreadIds is provided, check whether it's actually held live or actively running in DB.
     if (opts.liveThreadIds && !opts.liveThreadIds.has(row.id) && row.state === "idle") {
       continue;
@@ -1141,4 +1235,177 @@ export function listThreadCheckpoints(db: DB, threadId: string, limit = 50): Thr
     .prepare(`SELECT * FROM thread_checkpoints WHERE thread_id = ? ORDER BY id DESC LIMIT ?`)
     .all(threadId, Math.max(1, Math.min(limit, 200))) as CheckpointRow[];
   return rows.map(toCheckpoint);
+}
+
+// ---- Delegations (orchestrator -> worker task records) ----
+
+export interface DelegationRow {
+  id: number;
+  thread_id: string;
+  run_id: number | null;
+  parent_thread_id: string;
+  runtime: string;
+  cwd: string;
+  mode: string;
+  approval_mode: string;
+  use_worktree: number;
+  brief: string;
+  baseline_fingerprint: string | null;
+  baseline_files: string | null;
+  status: string;
+  read_only_violation: number | null;
+  unexpected_files: string | null;
+  message_id: number | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+export function insertDelegation(
+  db: DB,
+  input: {
+    thread_id: string;
+    run_id: number | null;
+    parent_thread_id: string;
+    runtime: string;
+    cwd: string;
+    mode: string;
+    approval_mode: string;
+    use_worktree: boolean;
+    brief: string;
+    baseline_fingerprint?: string | null;
+    baseline_files?: string | null;
+    status?: string;
+    message_id?: number | null;
+  },
+): DelegationRow {
+  const now = nowIso();
+  const res = db
+    .prepare(
+      `INSERT INTO delegations (
+         thread_id, run_id, parent_thread_id, runtime, cwd, mode, approval_mode, use_worktree,
+         brief, baseline_fingerprint, baseline_files, status, message_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.thread_id,
+      input.run_id,
+      input.parent_thread_id,
+      input.runtime,
+      input.cwd,
+      input.mode,
+      input.approval_mode,
+      input.use_worktree ? 1 : 0,
+      input.brief,
+      input.baseline_fingerprint ?? null,
+      input.baseline_files ?? null,
+      input.status ?? "queued",
+      input.message_id ?? null,
+      now,
+    );
+  return getDelegationRow(db, Number(res.lastInsertRowid))!;
+}
+
+export function getDelegationRow(db: DB, id: number): DelegationRow | null {
+  return (db.prepare(`SELECT * FROM delegations WHERE id = ?`).get(id) as DelegationRow | undefined) ?? null;
+}
+
+export function getDelegationByRun(
+  db: DB,
+  threadId: string,
+  runId: number,
+): DelegationRow | null {
+  const byRun = db
+    .prepare(`SELECT * FROM delegations WHERE thread_id = ? AND run_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(threadId, runId) as DelegationRow | undefined;
+  if (byRun) return byRun;
+  return getLatestDelegationForThread(db, threadId);
+}
+
+export function getLatestDelegationForThread(db: DB, threadId: string): DelegationRow | null {
+  return (db
+    .prepare(`SELECT * FROM delegations WHERE thread_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(threadId) as DelegationRow | undefined) ?? null;
+}
+
+export function updateDelegationRow(
+  db: DB,
+  id: number,
+  patch: Partial<{
+    run_id: number | null;
+    status: string;
+    read_only_violation: boolean;
+    unexpected_files: string[];
+    finished_at: string | null;
+  }>,
+): DelegationRow | null {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  const add = (col: string, val: unknown) => {
+    sets.push(`${col} = ?`);
+    params.push(val);
+  };
+  if (patch.run_id !== undefined) add("run_id", patch.run_id);
+  if (patch.status !== undefined) add("status", patch.status);
+  if (patch.read_only_violation !== undefined) add("read_only_violation", patch.read_only_violation ? 1 : 0);
+  if (patch.unexpected_files !== undefined)
+    add("unexpected_files", JSON.stringify(patch.unexpected_files));
+  if (patch.finished_at !== undefined) add("finished_at", patch.finished_at);
+  if (sets.length === 0) return getDelegationRow(db, id);
+  params.push(id);
+  db.prepare(`UPDATE delegations SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+  return getDelegationRow(db, id);
+}
+
+/**
+ * Safely garbage-collect stale (>24h inactive) disconnected external MCP/hook
+ * ghost shells that cannot be resumed in any CLI (no transcript_path and zero
+ * events, runs, messages, approvals, context entries, or room memberships),
+ * plus orphan non-Git auto-registered projects left with zero references.
+ * Never touches real Git projects, managed threads, live/recent sessions, or
+ * any session carrying real history.
+ */
+export function pruneStaleEmptyExternalShells(
+  db: DB,
+  olderThanMs = 24 * 3600 * 1000,
+): { prunedThreads: number; prunedProjects: number } {
+  const cutoffIso = new Date(Date.now() - Math.max(0, olderThanMs)).toISOString();
+  const tx = db.transaction(() => {
+    const delThreads = db
+      .prepare(
+        `DELETE FROM agent_threads
+         WHERE kind = 'external'
+           AND (transcript_path IS NULL OR transcript_path = '')
+           AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+           AND last_seen_at < ?
+           AND state NOT IN ('running', 'waiting_approval')
+           AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM thread_runs r WHERE r.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM thread_approvals a WHERE a.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_thread = agent_threads.id OR m.to_thread = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.thread_id = agent_threads.id)
+           AND NOT EXISTS (SELECT 1 FROM room_members rm WHERE rm.thread_id = agent_threads.id)`,
+      )
+      .run(cutoffIso, cutoffIso);
+
+    const delProjects = db
+      .prepare(
+        `DELETE FROM projects
+         WHERE is_git_repo = 0
+           AND NOT EXISTS (SELECT 1 FROM agent_threads t WHERE t.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.project_id = projects.id)
+           AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = projects.id)`,
+      )
+      .run();
+
+    return {
+      prunedThreads: delThreads.changes,
+      prunedProjects: delProjects.changes,
+    };
+  });
+  const result = tx();
+  if (result.prunedProjects > 0) {
+    invalidateProjectCache(db);
+  }
+  return result;
 }

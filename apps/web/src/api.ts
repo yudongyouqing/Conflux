@@ -8,6 +8,8 @@ import {
   type CliProbeEntry,
   type ContextEntry,
   type ContextKind,
+  type DeploySkillRequest,
+  type DiscoveredProjectCandidate,
   type FederationSettings,
   type ForkHandoffResult,
   type GitCommitResult,
@@ -22,8 +24,10 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type MicaDomainInfo,
   type MicaOpenMode,
   type MicaPaneInfo,
+  type MicaPaneSignal,
   type MicaReadResult,
   type MicaSplitDirection,
   type MicaStatusResponse,
@@ -35,13 +39,21 @@ import {
   type RoomTask,
   type RuntimeId,
   type RuntimeSettings,
+  type SkillContentResponse,
+  type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
   type ThreadApproval,
+  type ThreadCommandExecuteRequest,
+  type ThreadCommandExecuteResponse,
+  type ThreadCommandsResponse,
   type ThreadDetailResponse,
   type ThreadEvent,
+  type ThreadExportResponse,
   type ThreadRun,
   type ThreadTranscriptResponse,
+  type ToggleSkillRequest,
+  type TranscriptSearchResponse,
   type WorkflowDefinition,
   type WorkflowRun,
   type WorkflowStepDefinition,
@@ -180,6 +192,8 @@ export const api = {
 
   // Projects
   listProjects: () => request<{ projects: Project[] }>("/projects"),
+  listDiscoveredProjects: () =>
+    request<{ projects: DiscoveredProjectCandidate[] }>("/projects/discovered"),
   createProject: (body: { root_path: string; name?: string }) =>
     request<{ project: Project }>("/projects", { method: "POST", body: JSON.stringify(body) }),
   deleteProject: (id: number) => request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
@@ -212,6 +226,8 @@ export const api = {
     request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
       method: "DELETE",
     }),
+  dismissThread: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
   listThreadEvents: (id: string, after = 0) =>
     request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
   sendPrompt: (
@@ -280,19 +296,51 @@ export const api = {
       `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
     ),
 
-  // Local session discovery: transcript sync, archive & unified-lock takeover
+  // Local session discovery: transcript sync, backward pagination, FTS5 search, export & takeover
   getThreadTranscript: (threadId: string, cursor = 0, limit = 400) =>
     request<ThreadTranscriptResponse>(
       `/threads/${threadId}/transcript?cursor=${cursor}&limit=${limit}`,
     ),
-  searchArchiveSessions: (q: string, runtime?: string, limit = 50) => {
+  getThreadTranscriptBefore: (threadId: string, before: number, limit = 200) =>
+    request<ThreadTranscriptResponse>(
+      `/threads/${threadId}/transcript?before=${before}&limit=${limit}`,
+    ),
+  searchTranscripts: (q: string, opts: { thread_id?: string; limit?: number } = {}) => {
+    const qs = new URLSearchParams({ q });
+    if (opts.thread_id) qs.set("thread_id", opts.thread_id);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`);
+  },
+  exportThreadMarkdown: (
+    threadId: string,
+    opts: { includeTools?: boolean; includeThinking?: boolean; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams({ format: "markdown" });
+    if (opts.includeTools === false) qs.set("include_tools", "0");
+    if (opts.includeThinking) qs.set("include_thinking", "1");
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    return request<ThreadExportResponse>(`/threads/${threadId}/export?${qs.toString()}`);
+  },
+  searchArchiveSessions: (
+    q: string,
+    runtime?: string,
+    limit = 50,
+    opts?: { dir?: string; includeRecent?: boolean; days?: number },
+  ) => {
     const qs = new URLSearchParams();
     if (q) qs.set("q", q);
     if (runtime) qs.set("runtime", runtime);
+    if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.includeRecent) qs.set("include_recent", "1");
+    if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
     return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
   },
-  importArchiveSession: (body: { runtime: RuntimeId; external_session_id: string }) =>
+  importArchiveSession: (body: {
+    runtime: RuntimeId;
+    external_session_id: string;
+    ensure_project?: boolean;
+  }) =>
     request<{ thread: AgentThread }>("/threads/archive/import", {
       method: "POST",
       body: JSON.stringify(body),
@@ -377,9 +425,36 @@ export const api = {
   // Mica external terminal bridge
   getMicaStatus: () => request<MicaStatusResponse>("/mica/status"),
   listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
+  listMicaDomains: () => request<{ running: boolean; domains: MicaDomainInfo[] }>("/mica/domains"),
+  reconnectMicaDomain: (domain_id: string) =>
+    request<{ domain: MicaDomainInfo }>("/mica/domains/reconnect", {
+      method: "POST",
+      body: JSON.stringify({ domain_id }),
+    }),
+  openMicaDomain: (body: {
+    domain_id: string;
+    cwd?: string;
+    mode?: MicaOpenMode;
+    direction?: MicaSplitDirection;
+    command?: string;
+    argv?: string[];
+    title?: string;
+  }) =>
+    request<{ pane: MicaPaneInfo }>("/mica/domains/open", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   openInMica: (
     threadId: string,
-    body: { mode?: MicaOpenMode; direction?: MicaSplitDirection; command?: string; force_new?: boolean } = {},
+    body: {
+      mode?: MicaOpenMode;
+      direction?: MicaSplitDirection;
+      command?: string;
+      argv?: string[];
+      domain_id?: string;
+      cwd?: string;
+      force_new?: boolean;
+    } = {},
   ) =>
     request<{ pane: MicaPaneInfo; thread: AgentThread; reused: boolean }>(
       `/threads/${threadId}/mica/open`,
@@ -395,13 +470,30 @@ export const api = {
       `/threads/${threadId}/mica${opts.close_pane ? "?close_pane=1" : ""}`,
       { method: "DELETE" },
     ),
-  focusMica: (threadId: string) =>
-    request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, { method: "POST" }),
+  focusMica: (threadId: string, opts?: { attach_gui?: boolean }) =>
+    request<{ ok: boolean }>(`/threads/${threadId}/mica/focus`, {
+      method: "POST",
+      ...(opts ? { body: JSON.stringify(opts) } : {}),
+    }),
   sendMicaText: (threadId: string, body: { text: string; submit?: boolean; literal?: boolean }) =>
     request<{ ok: boolean }>(`/threads/${threadId}/mica/send`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  signalMica: (threadId: string, signal: MicaPaneSignal = "SIGINT") =>
+    request<{ ok: boolean; signal: MicaPaneSignal }>(`/threads/${threadId}/mica/signal`, {
+      method: "POST",
+      body: JSON.stringify({ signal }),
+    }),
+  micaScreenStreamUrl: (
+    threadId: string,
+    opts: { throttle_ms?: number; scrollback_lines?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.throttle_ms) qs.set("throttle_ms", String(opts.throttle_ms));
+    if (opts.scrollback_lines !== undefined) qs.set("scrollback_lines", String(opts.scrollback_lines));
+    return `/threads/${threadId}/mica/screen/stream${qs.toString() ? `?${qs.toString()}` : ""}`;
+  },
   readMicaSnapshot: (threadId: string, opts: { scrollback?: boolean; lines?: number } = {}) => {
     const qs = new URLSearchParams();
     if (opts.scrollback) qs.set("scrollback", "1");
@@ -488,4 +580,38 @@ export const api = {
     prompt?: string;
     delivery_mode?: ManagedDeliveryMode;
   }) => request<HandoffResult>("/handoff", { method: "POST", body: JSON.stringify(body) }),
+
+  // Local Skill Manager (Agent x Global/Project taxonomy)
+  listSkills: () => request<SkillInventoryResponse>("/skills"),
+  getSkillContent: (path: string) =>
+    request<SkillContentResponse>(`/skills/content?path=${encodeURIComponent(path)}`),
+  saveSkillContent: (skill_file: string, content: string) =>
+    request<SkillContentResponse>("/skills/content", {
+      method: "PUT",
+      body: JSON.stringify({ skill_file, content }),
+    }),
+  deploySkill: (body: DeploySkillRequest) =>
+    request<{ target_dir: string; target_file: string; overwritten: boolean }>("/skills/deploy", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  toggleSkill: (body: ToggleSkillRequest) =>
+    request<{ skill_dir: string; enabled: boolean }>("/skills/toggle", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteSkillDeployment: (skill_dir: string) =>
+    request<{ deleted: string }>("/skills/deployment", {
+      method: "DELETE",
+      body: JSON.stringify({ skill_dir }),
+    }),
+
+  // Native `/` Slash Commands & Skills discovery / execution
+  getThreadCommands: (threadId: string) =>
+    request<ThreadCommandsResponse>(`/threads/${threadId}/commands`),
+  executeThreadCommand: (threadId: string, body: ThreadCommandExecuteRequest) =>
+    request<ThreadCommandExecuteResponse>(`/threads/${threadId}/commands/execute`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

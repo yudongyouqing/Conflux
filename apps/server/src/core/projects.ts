@@ -1,6 +1,11 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
-import type { Project, ProjectFileMatch } from "@conflux/shared";
+import type {
+  DiscoveredProjectCandidate,
+  Project,
+  ProjectFileMatch,
+  RuntimeId,
+} from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
 import { getDefaultBranch, isGitRepo, normalizePathKey } from "./git-worktree.js";
 import { publishLiveEvent } from "./event-bus.js";
@@ -48,7 +53,7 @@ interface NormalizedProjectEntry {
 
 const projectIndexCache = new WeakMap<DB, NormalizedProjectEntry[]>();
 
-function invalidateProjectCache(db: DB): void {
+export function invalidateProjectCache(db: DB): void {
   projectIndexCache.delete(db);
 }
 
@@ -290,4 +295,202 @@ export function searchProjectFiles(
 
   scored.sort((a, b) => b.score - a.score || a.match.path.localeCompare(b.match.path));
   return scored.slice(0, Math.max(1, Math.min(limit, 100))).map((s) => s.match);
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
+
+function stripConfluxWorktreeSuffix(dirPath: string): string {
+  const idx = dirPath.indexOf(".conflux-worktrees");
+  if (idx > 0) {
+    return dirPath.slice(0, idx).replace(/[\\/]+$/, "");
+  }
+  return dirPath;
+}
+
+/** Identify non-project system / dot / temp directories to keep discovery clean. */
+export function isNoiseProjectDir(dirPath: string, isGit: boolean): boolean {
+  if (isGit) return false;
+  const normalized = dirPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized) return true;
+  const lower = normalized.toLowerCase();
+  if (/^[a-z]:\/users\/[^/]+$/i.test(normalized)) return true;
+  if (/^\/(?:users|home)\/[^/]+$/i.test(normalized)) return true;
+  if (lower === "/root") return true;
+  const leaf = lower.split("/").pop() ?? "";
+  if (
+    leaf === ".codex" ||
+    leaf === ".claude" ||
+    leaf === ".gemini" ||
+    leaf === ".cursor" ||
+    leaf === ".config" ||
+    leaf === ".muiltchat" ||
+    leaf === ".conflux"
+  ) {
+    return true;
+  }
+  if (
+    lower === "/tmp" ||
+    lower === "/var/tmp" ||
+    lower.includes("/appdata/local/temp") ||
+    lower.includes("/appdata/local/programs/") ||
+    lower.includes("/appdata/roaming/") ||
+    lower.includes("/program files/windowsapps/") ||
+    lower.includes("/program files/") ||
+    lower.includes("/program files (x86)/") ||
+    lower.startsWith("/applications/") ||
+    lower.includes(".app/contents/") ||
+    lower.includes("/.gemini/antigravity")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface ProjectDiscoverySessionSource {
+  runtime: RuntimeId;
+  cwd: string;
+  last_activity_at: string;
+}
+
+/**
+ * Aggregate candidate local project directories from registered projects,
+ * observed/managed threads in SQLite, and scanner-discovered local sessions.
+ * Noise and non-existent directories are omitted unless already registered.
+ */
+export function discoverProjectCandidates(
+  db: DB,
+  discoveredSessions: ProjectDiscoverySessionSource[] = [],
+): DiscoveredProjectCandidate[] {
+  const now = Date.now();
+  const byKey = new Map<
+    string,
+    {
+      root_path: string;
+      name: string;
+      is_git_repo: boolean;
+      default_branch: string | null;
+      project_id: number | null;
+      runtimes: Set<RuntimeId>;
+      session_count: number;
+      recent_session_count: number;
+      last_activity_ts: number;
+      last_activity_at: string | null;
+    }
+  >();
+
+  const ensureEntry = (
+    rawPath: string,
+    registered?: Project | null,
+  ): ReturnType<typeof byKey.get> => {
+    const cleaned = stripConfluxWorktreeSuffix(rawPath.trim());
+    if (!cleaned) return undefined;
+    const absPath = resolve(cleaned);
+    const key = normalizePathKey(absPath);
+    const existing = byKey.get(key);
+    if (existing) {
+      if (registered && existing.project_id === null) {
+        existing.project_id = registered.id;
+        existing.name = registered.name;
+      }
+      return existing;
+    }
+
+    if (!registered) {
+      try {
+        if (!existsSync(absPath) || !statSync(absPath).isDirectory()) return undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    const isGit = registered ? registered.is_git_repo : isGitRepo(absPath);
+    if (!registered && isNoiseProjectDir(absPath, isGit)) {
+      return undefined;
+    }
+    const defaultBranch = registered
+      ? registered.default_branch
+      : isGit
+        ? getDefaultBranch(absPath)
+        : null;
+    const entry = {
+      root_path: registered?.root_path ?? absPath,
+      name: registered?.name || basename(absPath) || absPath,
+      is_git_repo: isGit,
+      default_branch: defaultBranch,
+      project_id: registered?.id ?? null,
+      runtimes: new Set<RuntimeId>(),
+      session_count: 0,
+      recent_session_count: 0,
+      last_activity_ts: registered ? Date.parse(registered.updated_at) || 0 : 0,
+      last_activity_at: registered?.updated_at ?? null,
+    };
+    byKey.set(key, entry);
+    return entry;
+  };
+
+  for (const project of listProjects(db)) {
+    ensureEntry(project.root_path, project);
+  }
+
+  // Pull existing local threads from DB for runtime + recency signals.
+  const threadRows = db
+    .prepare(
+      `SELECT workdir, runtime, COALESCE(last_seen_at, updated_at) AS ts
+       FROM agent_threads
+       WHERE workdir IS NOT NULL AND workdir != ''`,
+    )
+    .all() as Array<{ workdir: string; runtime: RuntimeId; ts: string }>;
+
+  for (const row of threadRows) {
+    const entry = ensureEntry(row.workdir);
+    if (!entry) continue;
+    entry.runtimes.add(row.runtime);
+    const ts = Date.parse(row.ts) || 0;
+    if (ts > entry.last_activity_ts) {
+      entry.last_activity_ts = ts;
+      entry.last_activity_at = row.ts;
+    }
+  }
+
+  // Aggregate scanner-discovered local sessions (importable session counts).
+  for (const session of discoveredSessions) {
+    if (!session.cwd?.trim()) continue;
+    const entry = ensureEntry(session.cwd);
+    if (!entry) continue;
+    entry.runtimes.add(session.runtime);
+    entry.session_count += 1;
+    const ts = Date.parse(session.last_activity_at) || 0;
+    if (ts > 0 && now - ts <= SEVEN_DAYS_MS) {
+      entry.recent_session_count += 1;
+    }
+    if (ts > entry.last_activity_ts) {
+      entry.last_activity_ts = ts;
+      entry.last_activity_at = session.last_activity_at;
+    }
+  }
+
+  const out: DiscoveredProjectCandidate[] = Array.from(byKey.values()).map((e) => ({
+    root_path: e.root_path,
+    name: e.name,
+    is_git_repo: e.is_git_repo,
+    default_branch: e.default_branch,
+    project_id: e.project_id,
+    runtimes: Array.from(e.runtimes),
+    session_count: e.session_count,
+    recent_session_count: e.recent_session_count,
+    last_activity_at: e.last_activity_at,
+  }));
+
+  out.sort((a, b) => {
+    const aPinned = a.project_id !== null ? 0 : 1;
+    const bPinned = b.project_id !== null ? 0 : 1;
+    if (aPinned !== bPinned) return aPinned - bPinned;
+    const aTs = Date.parse(a.last_activity_at ?? "") || 0;
+    const bTs = Date.parse(b.last_activity_at ?? "") || 0;
+    if (aTs !== bTs) return bTs - aTs;
+    if (a.session_count !== b.session_count) return b.session_count - a.session_count;
+    return a.name.localeCompare(b.name);
+  });
+
+  return out;
 }

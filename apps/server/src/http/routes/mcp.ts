@@ -10,6 +10,7 @@ import {
   isValidRuntime,
   stopThreadIfPresenceOwner,
 } from "../../core/threads/store.js";
+import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { logger } from "../../log.js";
 import type { ServerContext } from "../context.js";
@@ -119,7 +120,12 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
       presence_owner: presenceOwner,
     });
 
-    const server = createMcpServer(db, peerId, { allowMicaEnv: false });
+    // Streamable HTTP /mcp always shares THIS server's ThreadManager so
+    // delegation tools spawn workers on the owning executor — critical when
+    // several servers live in one process (tests, tooling).
+    const server = createMcpServer(db, peerId, { allowMicaEnv: false }, {
+      threadManager: ctx.threadManager ?? getThreadManager(),
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {

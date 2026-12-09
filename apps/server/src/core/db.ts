@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 29;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   preview_url            TEXT,
   external_session_id    TEXT,
   origin                 TEXT NOT NULL DEFAULT 'managed',
+  dismissed_at           TEXT,
+  imported_at            TEXT,
   transcript_path        TEXT,
   source_variant         TEXT,
   model                  TEXT,
@@ -392,6 +394,59 @@ CREATE TABLE IF NOT EXISTS audit_log (
   result         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+
+CREATE TABLE IF NOT EXISTS transcript_index_state (
+  thread_id       TEXT PRIMARY KEY REFERENCES agent_threads(id) ON DELETE CASCADE,
+  transcript_path TEXT NOT NULL,
+  runtime         TEXT NOT NULL,
+  file_size       INTEGER NOT NULL DEFAULT 0,
+  file_mtime_ms   REAL NOT NULL DEFAULT 0,
+  indexed_offset  INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transcript_entries (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id  TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+  item_id    TEXT NOT NULL,
+  role       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  tool_name  TEXT,
+  tool_input TEXT,
+  is_error   INTEGER NOT NULL DEFAULT 0,
+  timestamp  TEXT NOT NULL,
+  raw_offset INTEGER NOT NULL,
+  UNIQUE(thread_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_entries_thread_offset
+  ON transcript_entries(thread_id, raw_offset DESC, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_entries_fts
+  USING fts5(thread_id UNINDEXED, entry_id UNINDEXED, text, tokenize='unicode61');
+
+CREATE TABLE IF NOT EXISTS delegations (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id            TEXT NOT NULL REFERENCES agent_threads(id) ON DELETE CASCADE,
+  run_id               INTEGER REFERENCES thread_runs(id) ON DELETE SET NULL,
+  parent_thread_id     TEXT NOT NULL,
+  runtime              TEXT NOT NULL,
+  cwd                  TEXT NOT NULL,
+  mode                 TEXT NOT NULL DEFAULT 'implement',
+  approval_mode        TEXT NOT NULL DEFAULT 'ask',
+  use_worktree         INTEGER NOT NULL DEFAULT 0,
+  brief                TEXT NOT NULL,
+  baseline_fingerprint TEXT,
+  baseline_files       TEXT,
+  status               TEXT NOT NULL DEFAULT 'queued',
+  read_only_violation  INTEGER,
+  unexpected_files     TEXT,
+  message_id           INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  created_at           TEXT NOT NULL,
+  finished_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_delegations_thread_run ON delegations(thread_id, run_id);
+CREATE INDEX IF NOT EXISTS idx_delegations_parent_created ON delegations(parent_thread_id, created_at DESC);
 `;
 
 export function openDb(config: Config): DB {
@@ -443,6 +498,16 @@ export function openDb(config: Config): DB {
     // so a late close from a superseded connection is a conditional no-op.
     if (!threadCols.has("presence_owner")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN presence_owner TEXT`);
+    }
+    // Soft-dismiss tombstone: keeps the row (and the transcript on disk) while
+    // hiding the session from lists so passive polling cannot resurrect it.
+    if (!threadCols.has("dismissed_at")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN dismissed_at TEXT`);
+    }
+    // Explicit user import timestamp distinguishing curated imports from
+    // passive observations in the curated sidebar.
+    if (!threadCols.has("imported_at")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
     }
     const msgCols = new Set(
       (db.pragma("table_info(messages)") as Array<{ name: string }>).map((c) => c.name),

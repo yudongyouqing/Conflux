@@ -14,7 +14,7 @@ import { logger } from "../../log.js";
 import { getSetting, resolveRuntimeExecutable, setSetting } from "../runtime-env.js";
 import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo, normalizePathKey } from "../git-worktree.js";
-import { listProjects } from "../projects.js";
+import { ensureProjectForDir, listProjects } from "../projects.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
 import {
@@ -153,6 +153,7 @@ export class DiscoveryCoordinator {
   private readonly paneMatchInFlight = new Set<string>();
   private readonly paneMatchAttempted = new Map<string, { at: number; pid: number | null }>();
   private readonly paneMatchPromises = new Set<Promise<void>>();
+  private readonly pendingTimers = new Set<NodeJS.Timeout>();
   private readonly transcriptExistsCache = new Map<string, { exists: boolean; at: number }>();
 
   constructor(db: DB, opts: Partial<DiscoveryOptions> = {}) {
@@ -240,6 +241,10 @@ export class DiscoveryCoordinator {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    for (const timer of this.pendingTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingTimers.clear();
     this.dirtyScanners.clear();
     this.codexProcessProbe?.stop?.();
     this.paneMatchInFlight.clear();
@@ -363,6 +368,10 @@ export class DiscoveryCoordinator {
           if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
 
           const existing = byRuntimeExt.get(key) ?? byRuntimeId.get(key) ?? null;
+          // Soft-dismissed sessions stay hidden: passive polling must never
+          // resurrect them. A session that is genuinely running again (lock
+          // held or scanner-verified live process) still refreshes normally.
+          if (existing?.dismissed_at && !session.lock.locked && !pidVerifiedAlive) continue;
           this.promoteSession(
             session,
             existing,
@@ -467,6 +476,10 @@ export class DiscoveryCoordinator {
           workdir: fullThread.workdir,
           external_session_id: fullThread.external_session_id ?? null,
           origin: fullThread.origin ?? "observed",
+          // Passive upserts never touch the tombstone; carry it through from
+          // the pre-scan row so an active dismissed session stays marked.
+          dismissed_at: existing?.dismissed_at ?? null,
+          imported_at: fullThread.imported_at ?? null,
           transcript_path: fullThread.transcript_path ?? null,
           source_variant: fullThread.source_variant ?? null,
           pid: fullThread.pid,
@@ -718,6 +731,7 @@ export class DiscoveryCoordinator {
   }
 
   private tailThreadTranscript(threadId: string): void {
+    if (this.stopped || !this.db.open) return;
     const thread = getThread(this.db, threadId);
     if (!thread?.transcript_path || !existsSync(thread.transcript_path)) return;
     let size: number;
@@ -753,10 +767,39 @@ export class DiscoveryCoordinator {
     }
   }
 
-  searchArchivedSessions(q: string, runtime?: string, limit = 50): ArchivedSessionSummary[] {
+  searchArchivedSessions(
+    q: string,
+    runtime?: string,
+    limit = 50,
+    opts: { dir?: string; includeRecent?: boolean; days?: number } = {},
+  ): ArchivedSessionSummary[] {
     const capped = Math.max(1, Math.min(limit, 200));
     const needle = q.trim().toLowerCase();
+    const dirFilter = opts.dir?.trim() ? normalizePathKey(resolve(opts.dir.trim())) : null;
+    const includeRecent = Boolean(opts.includeRecent);
+    const maxAgeMs =
+      typeof opts.days === "number" && Number.isFinite(opts.days) && opts.days > 0
+        ? opts.days * 24 * 3600 * 1000
+        : null;
     const now = Date.now();
+    const existingKeys = new Set<string>();
+    for (const snap of listExternalThreadSnapshots(this.db)) {
+      // Soft-dismissed sessions count as not-imported so the archive modal
+      // offers them again — dismissal only hides, it never destroys.
+      if (snap.dismissed_at) continue;
+      if (snap.external_session_id) {
+        existingKeys.add(sessionKey(snap.runtime, snap.external_session_id));
+      }
+    }
+    const matchesDir = (cwd: string): boolean => {
+      if (!dirFilter) return true;
+      const normCwd = normalizePathKey(resolve(cwd));
+      return (
+        normCwd === dirFilter ||
+        normCwd.startsWith(`${dirFilter}/`) ||
+        normCwd.startsWith(`${dirFilter}\\`)
+      );
+    };
     const summarize = (s: DiscoveredSession): ArchivedSessionSummary => ({
       runtime: s.runtime,
       external_session_id: s.external_session_id,
@@ -765,6 +808,7 @@ export class DiscoveryCoordinator {
       transcript_path: s.transcript_path,
       last_activity_at: s.last_activity_at,
       ...(s.source_variant ? { source_variant: s.source_variant } : {}),
+      already_imported: existingKeys.has(sessionKey(s.runtime, s.external_session_id)),
     });
 
     const out: ArchivedSessionSummary[] = [];
@@ -772,7 +816,10 @@ export class DiscoveryCoordinator {
     const consider = (session: DiscoveredSession): void => {
       if (out.length >= capped) return;
       if (runtime && session.runtime !== runtime) return;
-      if (now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs) return;
+      const ageMs = now - Date.parse(session.last_activity_at);
+      if (!includeRecent && ageMs < this.opts.archiveWindowMs) return;
+      if (maxAgeMs !== null && (!Number.isFinite(ageMs) || ageMs > maxAgeMs)) return;
+      if (!matchesDir(session.cwd)) return;
       const key = sessionKey(session.runtime, session.external_session_id);
       if (seen.has(key)) return;
       const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
@@ -786,18 +833,49 @@ export class DiscoveryCoordinator {
       for (const scanner of this.scanners) {
         if (runtime && scanner.runtime !== runtime) continue;
         try {
-          for (const session of scanner.searchArchive(needle, capped * 2)) consider(session);
+          // When dirFilter is active and needle is empty, fetch a wider slice so
+          // matching directory sessions are not squeezed out by unrelated recent dirs.
+          const scanLimit = dirFilter ? Math.max(capped * 6, 300) : capped * 2;
+          for (const session of scanner.searchArchive(needle, scanLimit)) consider(session);
         } catch (err) {
           logger.warn({ err, runtime: scanner.runtime }, "archive search failed");
         }
       }
     }
+    out.sort(
+      (a, b) => (Date.parse(b.last_activity_at) || 0) - (Date.parse(a.last_activity_at) || 0),
+    );
     return out.slice(0, capped);
+  }
+
+  /**
+   * Collect known local sessions across live memory and scanner archives so
+   * project-directory discovery can surface real candidate repositories.
+   */
+  listKnownLocalSessions(limit = 300): DiscoveredSession[] {
+    const out: DiscoveredSession[] = [];
+    const seen = new Set<string>();
+    const push = (session: DiscoveredSession): void => {
+      const key = sessionKey(session.runtime, session.external_session_id);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(session);
+    };
+    for (const session of this.sessionsByKey.values()) push(session);
+    for (const scanner of this.scanners) {
+      try {
+        for (const session of scanner.searchArchive("", limit)) push(session);
+      } catch (err) {
+        logger.warn({ err, runtime: scanner.runtime }, "candidate session archive scan failed");
+      }
+    }
+    return out;
   }
 
   importArchivedSession(input: {
     runtime: RuntimeId;
     external_session_id: string;
+    ensure_project?: boolean;
   }): AgentThread | null {
     const key = sessionKey(input.runtime, input.external_session_id);
     let session = this.sessionsByKey.get(key) ?? null;
@@ -815,7 +893,10 @@ export class DiscoveryCoordinator {
     }
     if (!session) return null;
     this.sessionsByKey.set(key, session);
-    return upsertObservedThread(this.db, {
+    if (input.ensure_project) {
+      ensureProjectForDir(this.db, session.cwd);
+    }
+    const imported = upsertObservedThread(this.db, {
       runtime: session.runtime,
       external_session_id: session.external_session_id,
       workdir: session.cwd,
@@ -824,7 +905,20 @@ export class DiscoveryCoordinator {
       source_variant: session.source_variant,
       pid: session.pid,
       last_seen_at: session.last_activity_at,
+      // Explicit user import: clears any dismiss tombstone and stamps
+      // imported_at so the curated sidebar keeps showing this session.
+      explicitImport: true,
     });
+    // Sidebar refresh signal: the curated tree only lists imported sessions,
+    // so the import must echo back to every open console immediately.
+    const manager = this.resolveManager();
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: imported.project_id,
+      thread_id: imported.id,
+      payload: { action: "imported", thread: manager ? manager.decorateThread(imported) : imported },
+    });
+    return imported;
   }
 
   getTakeoverMode(): "resume_wait" | "worktree_fork" {
@@ -943,10 +1037,16 @@ export class DiscoveryCoordinator {
     if (entry) entry.pid = child.pid ?? null;
     const finish = () => {
       this.takeovers.delete(threadId);
+      if (this.stopped || !this.db.open) return;
       this.markThreadActive(threadId);
       this.syncLockStates();
       // Give the CLI a moment to flush its final transcript records, then push.
-      setTimeout(() => this.tailThreadTranscript(threadId), 400).unref?.();
+      const timer = setTimeout(() => {
+        this.pendingTimers.delete(timer);
+        this.tailThreadTranscript(threadId);
+      }, 400);
+      timer.unref?.();
+      this.pendingTimers.add(timer);
     };
     child.once("exit", finish);
     child.once("error", (err) => {

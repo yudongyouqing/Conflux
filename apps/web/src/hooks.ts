@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { MicaScreenFrame } from "@conflux/shared";
 import { api } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
 
@@ -18,6 +20,15 @@ export function useWorkspaceTree() {
     queryKey: ["workspace-tree"],
     queryFn: api.getWorkspaceTree,
     refetchInterval,
+  });
+}
+
+export function useDiscoveredProjects(enabled = true) {
+  return useQuery({
+    queryKey: ["discovered-projects"],
+    queryFn: api.listDiscoveredProjects,
+    enabled,
+    staleTime: 15_000,
   });
 }
 
@@ -124,6 +135,158 @@ export function useMicaStatus(enabled = true) {
   });
 }
 
+export function useMicaDomains(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(60_000, 20_000);
+  return useQuery({
+    queryKey: ["mica-domains"],
+    queryFn: api.listMicaDomains,
+    enabled,
+    staleTime: 15_000,
+    refetchInterval,
+    retry: false,
+  });
+}
+
+const MAX_LIVE_SCREEN_CHARS = 256 * 1024;
+
+/**
+ * Pure frame reducer for `mica-mux` v2 screen frames:
+ * - `full` replaces the visible buffer (initial frame, TUI redraw, clear screen),
+ * - `append` appends line-aligned log output while bounding total display memory.
+ */
+export function applyMicaScreenFrame(prevText: string, frame: MicaScreenFrame): string {
+  if (frame.mode === "full") {
+    return frame.text.length > MAX_LIVE_SCREEN_CHARS
+      ? frame.text.slice(frame.text.length - MAX_LIVE_SCREEN_CHARS)
+      : frame.text;
+  }
+  const base = prevText.replace(/\n+$/, "");
+  const addition = frame.text.replace(/^\n+/, "");
+  const combined = base ? `${base}\n${addition}` : addition;
+  return combined.length > MAX_LIVE_SCREEN_CHARS
+    ? combined.slice(combined.length - MAX_LIVE_SCREEN_CHARS)
+    : combined;
+}
+
+export interface MicaLiveScreenState {
+  paneId: number | null;
+  text: string;
+  cols: number | null;
+  rows: number | null;
+  truncated: boolean;
+  screenRev: number;
+  streaming: boolean;
+  connected: boolean;
+}
+
+const INITIAL_LIVE_SCREEN: MicaLiveScreenState = {
+  paneId: null,
+  text: "",
+  cols: null,
+  rows: null,
+  truncated: false,
+  screenRev: 0,
+  streaming: false,
+  connected: false,
+};
+
+/**
+ * Visibility-scoped SSE hook for live plain-text Mica screen streaming.
+ * Opens `/threads/:id/mica/screen/stream` ONLY when the Mica peek tab is active,
+ * the document is visible, and the server reports `mux_v2` transport; closing
+ * the EventSource immediately triggers `pane.unsubscribe_screen` upstream.
+ */
+export function useMicaScreenStream(
+  threadId: string | null,
+  paneId: number | null,
+  active: boolean,
+  transport?: "mux_v2" | "cli_v1",
+): MicaLiveScreenState {
+  const [state, setState] = useState<MicaLiveScreenState>(INITIAL_LIVE_SCREEN);
+  const [docVisible, setDocVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setDocVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const shouldStream =
+    active &&
+    docVisible &&
+    Boolean(threadId) &&
+    paneId != null &&
+    transport === "mux_v2" &&
+    typeof EventSource !== "undefined";
+
+  useEffect(() => {
+    if (!shouldStream || !threadId || paneId == null) {
+      setState((prev) =>
+        prev.streaming || prev.connected || prev.paneId !== paneId
+          ? {
+              ...(prev.paneId === paneId ? prev : INITIAL_LIVE_SCREEN),
+              paneId,
+              streaming: false,
+              connected: false,
+            }
+          : prev,
+      );
+      return;
+    }
+
+    let closed = false;
+    const url = api.micaScreenStreamUrl(threadId, { throttle_ms: 250, scrollback_lines: 200 });
+    const es = new EventSource(url);
+
+    setState((prev) => ({
+      ...(prev.paneId === paneId ? prev : INITIAL_LIVE_SCREEN),
+      paneId,
+      streaming: false,
+      connected: true,
+    }));
+
+    const onFrame = (ev: MessageEvent<string>) => {
+      if (closed) return;
+      let frame: MicaScreenFrame;
+      try {
+        frame = JSON.parse(ev.data) as MicaScreenFrame;
+      } catch {
+        return;
+      }
+      if (frame.pane_id !== paneId || typeof frame.text !== "string") return;
+      setState((prev) => ({
+        paneId,
+        text: applyMicaScreenFrame(prev.paneId === paneId ? prev.text : "", frame),
+        cols: frame.cols,
+        rows: frame.rows,
+        truncated: frame.truncated,
+        screenRev: frame.screen_rev,
+        streaming: true,
+        connected: true,
+      }));
+    };
+
+    const onError = () => {
+      if (closed) return;
+      setState((prev) => (prev.streaming ? { ...prev, streaming: false } : prev));
+    };
+
+    es.addEventListener("screen_frame", onFrame as EventListener);
+    es.onerror = onError;
+
+    return () => {
+      closed = true;
+      es.removeEventListener("screen_frame", onFrame as EventListener);
+      es.close();
+    };
+  }, [shouldStream, threadId, paneId]);
+
+  return state;
+}
+
 export function useMicaSnapshot(threadId: string | null, active: boolean) {
   return useQuery({
     queryKey: ["mica-snapshot", threadId],
@@ -218,6 +381,24 @@ export function useFederationNodes(enabled = true) {
     queryFn: api.getFederationNodes,
     enabled,
     refetchInterval,
+  });
+}
+
+export function useSkillsInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["skills-inventory"],
+    queryFn: api.listSkills,
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
+export function useThreadCommands(threadId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["thread-commands", threadId],
+    queryFn: () => api.getThreadCommands(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 15_000,
   });
 }
 

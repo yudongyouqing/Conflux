@@ -117,6 +117,36 @@ export function applyLiveEventToCache(
         break;
       }
 
+      if (action === "dismissed" && tid) {
+        // Soft dismiss mirrors delete on the client: drop the row from the
+        // tree/graph caches immediately; the server keeps the transcript.
+        qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
+          prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
+        );
+        qc.setQueryData<Graph>(["graph"], (prev) => removeThreadFromGraph(prev, tid));
+        scheduleInvalidate(["archive-sessions"]);
+        break;
+      }
+
+      if (action === "imported") {
+        // Re-import resurrects a soft-dismissed session: refresh the curated
+        // tree and the archive modal (already_imported flips back to true).
+        if (incoming) {
+          const hasTree = qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"]) !== undefined;
+          if (hasTree) {
+            qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
+              mergeThreadInTree(prev, incoming),
+            );
+          } else {
+            scheduleInvalidate(["workspace-tree"]);
+          }
+        } else {
+          scheduleInvalidate(["workspace-tree"]);
+        }
+        scheduleInvalidate(["archive-sessions"]);
+        break;
+      }
+
       if (action === "presence_offline" && tid) {
         qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) => {
           if (!prev) return prev;
@@ -241,6 +271,7 @@ export function applyLiveEventToCache(
 
     case "mica.updated":
       scheduleInvalidate(["mica-status"]);
+      scheduleInvalidate(["mica-domains"]);
       scheduleInvalidate(["workspace-tree"]);
       if (parsed.thread_id) {
         scheduleInvalidate(["thread-detail", parsed.thread_id]);

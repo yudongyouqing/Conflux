@@ -1,20 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AgentThread } from "@conflux/shared";
+import type { AgentThread, TranscriptSearchHit } from "@conflux/shared";
+import { api } from "../api";
 import {
   Columns2,
   Contrast,
   Folder,
   GitBranch,
   Globe,
-  History,
   Link2,
   Network,
   PanelLeft,
   Plus,
   Search,
   Settings,
+  Sparkles,
   Terminal,
-  Users,
 } from "lucide-react";
 import type { MainScreen } from "./ActivityRail";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
@@ -29,12 +29,10 @@ export interface CommandPaletteProps {
   isSplit: boolean;
   sidebarCollapsed: boolean;
   onSelectThread: (threadId: string) => void;
-  onOpenCompanion: (threadId: string) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenNewWorkspace: () => void;
   onOpenConnect: () => void;
-  onOpenHistory: () => void;
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
@@ -42,7 +40,7 @@ export interface CommandPaletteProps {
 
 interface PaletteItem {
   id: string;
-  group: "工作区与同伴" | "当前工作区工具" | "快捷操作";
+  group: "工作区与会话" | "会话内容命中" | "当前工作区工具" | "快捷操作";
   title: string;
   subtitle?: string;
   keywords: string;
@@ -50,10 +48,6 @@ interface PaletteItem {
   shortcut?: string;
   runtime?: AgentThread["runtime"];
   icon?: typeof Search;
-  secondaryAction?: {
-    label: string;
-    onClick: () => void;
-  };
   onRun: () => void;
 }
 
@@ -77,17 +71,16 @@ export function CommandPalette({
   isSplit,
   sidebarCollapsed,
   onSelectThread,
-  onOpenCompanion,
   onSelectTool,
   onSelectScreen,
   onOpenNewWorkspace,
   onOpenConnect,
-  onOpenHistory,
   onToggleSplit,
   onToggleSidebar,
   onToggleTheme,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const [ftsHits, setFtsHits] = useState<TranscriptSearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -97,10 +90,35 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     setQuery("");
+    setFtsHits([]);
     setSelectedIndex(0);
     const id = window.setTimeout(() => inputRef.current?.focus(), 0);
     return () => window.clearTimeout(id);
   }, [open]);
+
+  // Cross-session SQLite FTS5 content search when query >= 2 chars.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || trimmed.length < 2) {
+      setFtsHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .searchTranscripts(trimmed, { limit: 8 })
+        .then((res) => {
+          if (!cancelled) setFtsHits(res.hits ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setFtsHits([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
     const items: PaletteItem[] = [];
@@ -111,21 +129,12 @@ export function CommandPalette({
       const isActive = t.id === activeThreadId;
       items.push({
         id: `thread-${t.id}`,
-        group: "工作区与同伴",
+        group: "工作区与会话",
         title: t.name,
         subtitle: `${host} · ${dir}${t.worktree_branch ? ` (${t.worktree_branch})` : ""}`,
         keywords: `${t.name} ${host} ${t.workdir} ${t.runtime} ${t.worktree_branch ?? ""} ${t.id}`,
         badge: isActive ? "当前" : t.kind === "external" ? "外部" : undefined,
         runtime: t.runtime,
-        secondaryAction: !isActive
-          ? {
-              label: "右侧对比",
-              onClick: () => {
-                onOpenCompanion(t.id);
-                onClose();
-              },
-            }
-          : undefined,
         onRun: () => {
           onSelectThread(t.id);
           onClose();
@@ -139,7 +148,6 @@ export function CommandPalette({
         { id: "term", title: "打开嵌入式终端", subtitle: "在当前工作区目录运行命令", icon: Terminal },
         { id: "files", title: "打开文件浏览器", subtitle: "浏览与查看工作区源码文件", icon: Folder },
         { id: "preview", title: "打开本地预览", subtitle: "自动检测并预览本机开发服务", icon: Globe },
-        { id: "peer", title: "右侧并排同伴对比", subtitle: "双 Agent 分屏同屏查看与协作", icon: Users },
       ];
       for (const tool of toolEntries) {
         items.push({
@@ -195,22 +203,10 @@ export function CommandPalette({
         },
       },
       {
-        id: "action-history",
-        group: "快捷操作",
-        title: "通话历史记录",
-        subtitle: "查看所有跨 Agent 互调历史",
-        keywords: "history calls 通话 历史",
-        icon: History,
-        onRun: () => {
-          onOpenHistory();
-          onClose();
-        },
-      },
-      {
         id: "action-split",
         group: "快捷操作",
         title: isSplit ? "关闭分屏" : "开启双栏分屏",
-        subtitle: "切换对话与工具/同伴的并排视图",
+        subtitle: "切换对话与工具的并排视图",
         keywords: "split 分屏",
         icon: Columns2,
         onRun: () => {
@@ -244,6 +240,18 @@ export function CommandPalette({
         },
       },
       {
+        id: "action-skills",
+        group: "快捷操作",
+        title: "本机 Skills 管理",
+        subtitle: "按 Agent × 全局/项目分类查看、部署、开关与编辑 Skills",
+        keywords: "skills skill 技能 管理 部署 分类",
+        icon: Sparkles,
+        onRun: () => {
+          onSelectScreen("skills");
+          onClose();
+        },
+      },
+      {
         id: "action-settings",
         group: "快捷操作",
         title: "打开系统设置",
@@ -266,12 +274,10 @@ export function CommandPalette({
     sidebarCollapsed,
     modKey,
     onSelectThread,
-    onOpenCompanion,
     onSelectTool,
     onSelectScreen,
     onOpenNewWorkspace,
     onOpenConnect,
-    onOpenHistory,
     onToggleSplit,
     onToggleSidebar,
     onToggleTheme,
@@ -282,11 +288,25 @@ export function CommandPalette({
     const q = query.trim().toLowerCase();
     if (!q) return allItems;
     const tokens = q.split(/\s+/).filter(Boolean);
-    return allItems.filter((item) => {
+    const localMatches = allItems.filter((item) => {
       const hay = `${item.title} ${item.subtitle ?? ""} ${item.keywords}`.toLowerCase();
       return tokens.every((tok) => hay.includes(tok));
     });
-  }, [allItems, query]);
+    const ftsItems: PaletteItem[] = ftsHits.map((hit, idx) => ({
+      id: `fts-${hit.thread_id}-${hit.raw_offset}-${idx}`,
+      group: "会话内容命中",
+      title: hit.thread_name,
+      subtitle: hit.snippet,
+      keywords: hit.snippet,
+      badge: hit.role === "user" ? "用户" : hit.role === "tool" ? "工具" : "回复",
+      runtime: hit.runtime,
+      onRun: () => {
+        onSelectThread(hit.thread_id);
+        onClose();
+      },
+    }));
+    return [...localMatches, ...ftsItems];
+  }, [allItems, ftsHits, query, onSelectThread, onClose]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -349,11 +369,16 @@ export function CommandPalette({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-ink/40 px-4 pt-[12vh] backdrop-blur-[2px]"
+      className="cfx-scrim fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
     >
-      <div className="flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl border border-line-strong bg-surface shadow-overlay">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        className="cfx-glass-overlay flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
+      >
         {/* Search Input */}
-        <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+        <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
           <Search className="h-4 w-4 shrink-0 text-ink-faint" />
           <input
             ref={inputRef}
@@ -370,7 +395,7 @@ export function CommandPalette({
         </div>
 
         {/* Results */}
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto py-1.5">
+        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5">
           {groups.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-ink-faint">
               没有匹配「{query}」的工作区或命令
@@ -423,19 +448,6 @@ export function CommandPalette({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
-                        {item.secondaryAction && (
-                          <button
-                            type="button"
-                            data-testid={`palette-companion-${item.id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              item.secondaryAction?.onClick();
-                            }}
-                            className="rounded border border-line-strong bg-elev px-1.5 py-0.5 text-2xs text-ink-muted hover:bg-surface hover:text-ink"
-                          >
-                            {item.secondaryAction.label}
-                          </button>
-                        )}
                         {item.shortcut && (
                           <kbd className="rounded border border-line bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint">
                             {item.shortcut}
@@ -451,7 +463,7 @@ export function CommandPalette({
         </div>
 
         {/* Footer Hints */}
-        <div className="flex items-center justify-between border-t border-line bg-paper px-3.5 py-1.5 text-2xs text-ink-faint">
+        <div className="flex items-center justify-between border-t border-line bg-paper/70 px-3.5 py-1.5 text-2xs text-ink-faint">
           <div className="flex items-center gap-3">
             <span>↑↓ 选择</span>
             <span>↵ 执行</span>

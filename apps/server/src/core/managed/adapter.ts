@@ -32,6 +32,21 @@ export interface ManagedLaunchConfig {
   args: string[];
   env: NodeJS.ProcessEnv;
   cwd: string;
+  /** Optional metadata for SDK-backed adapters (e.g. Claude Agent SDK). */
+  sdkOptions?: {
+    model?: string | null;
+    appendSystemPrompt?: string | null;
+    resumeSessionId?: string | null;
+    mcpConfigPath?: string | null;
+  };
+}
+
+export interface ManagedProcessLike {
+  child: { pid?: number };
+  conn: ManagedConnection;
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  stderrTail: () => string;
+  kill: () => void;
 }
 
 export interface NormalizedHistoryTurn {
@@ -84,6 +99,13 @@ export interface RuntimeAdapter {
     options?: RpcOptions,
   ): ManagedConnection;
 
+  /** Optional custom process/SDK launcher (used by Claude Agent SDK when not overridden by a mock). */
+  spawnProcess?(
+    launch: ManagedLaunchConfig,
+    handlers: RpcHandlers,
+    rpcOptions?: RpcOptions,
+  ): ManagedProcessLike;
+
   initialize(conn: AdapterConnection): Promise<void>;
 
   startThread(
@@ -118,7 +140,11 @@ export interface RuntimeAdapter {
 
   interrupt(conn: AdapterConnection, providerThreadId: string, turnId: string): Promise<void>;
 
-  formatApprovalResponse?(decision: ApprovalDecision, extra?: ApprovalResponseExtra): unknown;
+  formatApprovalResponse?(
+    decision: ApprovalDecision,
+    extra?: ApprovalResponseExtra,
+    kind?: CanonicalApprovalKind,
+  ): unknown;
 
   respond(conn: AdapterConnection, rpcId: number | string, result: unknown): void;
 

@@ -47,11 +47,14 @@ await withWorkspaceFixture(async ({ web, request }) => {
       await page.reload();
       await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
 
-      await byId("rail-history-btn").click();
-      const history = byId("call-history-modal");
-      await history.getByText("M1-B 冒烟清单在哪台机器跑？", { exact: true }).waitFor();
-      await history.getByText("Windows 真机，13 条清单已过 9 条。", { exact: true }).waitFor();
-      await history.getByRole("button").click();
+      // Noise-reduced chrome: rail-history-btn and rail-home-btn are removed,
+      // while the backend call-history API remains intact and Settings hosts projects.
+      assert.equal(await byId("rail-history-btn").count(), 0);
+      assert.equal(await byId("rail-home-btn").count(), 0);
+      const historyApi = (await request("/mesh/calls?status=history")).calls;
+      assert.ok(historyApi.some((c) => c.question === "M1-B 冒烟清单在哪台机器跑？"));
+      await byId("rail-settings-btn").click();
+      await byId("settings-projects-section").waitFor();
 
       await byId("rail-graph-btn").click();
       await byId("node-enter-" + peerId).click();
@@ -94,11 +97,12 @@ await withWorkspaceFixture(async ({ web, request }) => {
         if (!el.classList.contains("is-collapsed")) throw Error("sidebar did not collapse");
       });
       await assertFits();
-      await byId("rail-history-btn").click();
-      await history.getByText("E2E smoke message", { exact: true }).waitFor();
-      const panel = await history.locator(":scope > div").boundingBox();
+      await byId("rail-connect-btn").click();
+      const connectModal = byId("connect-remote-modal");
+      await connectModal.waitFor();
+      const panel = await connectModal.locator(":scope > div").boundingBox();
       assert.ok(panel && panel.x >= 0 && panel.x + panel.width <= 390);
-      await shot("history-narrow");
+      await shot("connect-narrow");
       assert.deepEqual(errors, []);
     } catch (error) {
       console.error({ errors });

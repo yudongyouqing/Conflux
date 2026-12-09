@@ -55,6 +55,7 @@ body,
  * Light Zinc baseline (:root) + Dark Zinc-Obsidian (data-theme="dark"). */
 :root {
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.2, 0, 0, 1);
   --tk-ink: 9 9 11;
   --tk-rail: 236 238 242;
   --tk-paper: 244 245 247;
@@ -76,6 +77,13 @@ body,
   --tk-info-soft: 238 242 255;
   --tk-neutral: 113 113 122;
   --tk-neutral-soft: 244 244 245;
+  /* 专用模态遮罩：两个主题都是近黑，不随 ink 翻转（旧 bg-ink/40 在暗色
+   * 下因 --tk-ink 变近白而糊成乳白雾）。 */
+  --tk-scrim: 9 9 11;
+  /* 主题感知海拔阴影：浅色柔和中性，深色更深并给浮层加顶部高光边。 */
+  --shadow-card: 0 1px 2px rgb(23 24 39 / 0.07);
+  --shadow-raised: 0 6px 20px rgb(23 24 39 / 0.1), 0 1px 3px rgb(23 24 39 / 0.06);
+  --shadow-overlay: 0 16px 40px rgb(23 24 39 / 0.2), 0 2px 6px rgb(23 24 39 / 0.1);
   color-scheme: light;
 }
 
@@ -96,12 +104,19 @@ html[data-theme="dark"] {
   --tk-success-soft: 20 44 30;
   --tk-warning: 245 158 11;
   --tk-warning-soft: 54 39 16;
-  --tk-danger: 239 68 68;
+  /* danger 提亮一档：239 68 68 在 danger-soft 深底上仅 4.27:1，248 113 113 满足 AA。 */
+  --tk-danger: 248 113 113;
   --tk-danger-soft: 56 23 26;
   --tk-info: 129 140 248;
   --tk-info-soft: 30 33 62;
   --tk-neutral: 161 161 170;
   --tk-neutral-soft: 32 32 39;
+  --tk-scrim: 0 0 0;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.45);
+  --shadow-raised: 0 6px 20px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.4);
+  --shadow-overlay:
+    0 16px 40px rgb(0 0 0 / 0.62), 0 2px 6px rgb(0 0 0 / 0.45),
+    inset 0 1px 0 rgb(255 255 255 / 0.06);
 }
 
 body {
@@ -120,8 +135,30 @@ body {
   color: rgb(var(--tk-ink));
 }
 
-button:active:not(:disabled) {
-  transform: scale(0.98);
+@layer base {
+  /* 按钮按压样式放 base 层：原先未分层的 `transition: transform …`
+   * 级联优先级高于 @layer utilities，把全站按钮的 transition-colors /
+   * transition-opacity 全部覆盖失效了。 */
+  button {
+    transition-property:
+      transform, background-color, border-color, color, box-shadow, opacity;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
+  }
+  button:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  /* 键盘焦点永远有清晰焦点环（鼠标点击不受 :focus-visible 影响）。 */
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2px solid rgb(var(--tk-ink) / 0.38);
+    outline-offset: 1px;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -177,22 +214,29 @@ button:active:not(:disabled) {
   grid-template-rows: 1fr;
   opacity: 1;
   transition:
-    grid-template-rows 260ms var(--ease-expo),
-    opacity 200ms ease;
+    grid-template-rows 190ms var(--ease-spring),
+    opacity 150ms ease-out;
 }
 .cfx-acc-group[data-open="false"] > .cfx-acc-body {
   grid-template-rows: 0fr;
   opacity: 0;
   pointer-events: none;
+  transition:
+    grid-template-rows 140ms var(--ease-spring),
+    opacity 110ms ease-out;
 }
 .cfx-acc-inner {
   overflow: hidden;
   min-height: 0;
   transform: translateY(0);
-  transition: transform 260ms var(--ease-expo);
+  transition: transform 190ms var(--ease-spring);
 }
 .cfx-acc-group[data-open="false"] > .cfx-acc-body > .cfx-acc-inner {
-  transform: translateY(-5px);
+  transform: translateY(-4px);
+  transition: transform 140ms var(--ease-spring);
+}
+.cfx-acc-group[data-menu-open="true"] > .cfx-acc-body > .cfx-acc-inner {
+  overflow: visible;
 }
 
 .cfx-split-right {
@@ -201,18 +245,85 @@ button:active:not(:disabled) {
   overflow: hidden;
   border-left: 1px solid transparent;
   transition:
-    width 280ms var(--ease-expo),
-    opacity 220ms ease,
-    border-color 220ms ease;
+    width 160ms var(--ease-spring),
+    opacity 120ms ease-out,
+    border-color 140ms ease-out;
   will-change: width;
 }
 .cfx-split-right[data-open="true"] {
   width: var(--split-w, 49%);
   opacity: 1;
   border-left-color: rgb(var(--tk-line));
+  transition:
+    width 220ms var(--ease-spring),
+    opacity 180ms ease-out,
+    border-color 180ms ease-out;
 }
-.cfx-split-right.is-resizing {
+.cfx-split-right-inner {
+  min-width: 300px;
+  transform: translateX(14px);
+  opacity: 0;
+  transition:
+    transform 160ms var(--ease-spring),
+    opacity 120ms ease-out;
+}
+.cfx-split-right[data-open="true"] > .cfx-split-right-inner {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform 220ms var(--ease-spring),
+    opacity 180ms ease-out;
+}
+.cfx-split-right.is-resizing,
+.cfx-split-right.is-resizing > .cfx-split-right-inner {
   transition: none !important;
+}
+
+.cfx-tool-row-wrap {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  border-bottom: 1px solid rgb(var(--tk-line));
+  background: rgb(var(--tk-rail));
+  transition:
+    grid-template-rows 200ms var(--ease-spring),
+    opacity 160ms ease-out,
+    border-color 160ms ease-out;
+}
+.cfx-tool-row-wrap[data-docked="side"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  border-bottom-color: transparent;
+  pointer-events: none;
+  transition:
+    grid-template-rows 150ms var(--ease-spring),
+    opacity 110ms ease-out,
+    border-color 120ms ease-out;
+}
+.cfx-tool-row-inner {
+  overflow: hidden;
+  min-height: 0;
+  transform: translateY(0);
+  transition: transform 200ms var(--ease-spring);
+}
+.cfx-tool-row-wrap[data-docked="side"] > .cfx-tool-row-inner {
+  transform: translateY(-6px);
+  transition: transform 150ms var(--ease-spring);
+}
+
+@keyframes cfx-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.cfx-popover-menu {
+  transform-origin: top right;
+  animation: cfx-menu-in 140ms var(--ease-spring) both;
 }
 
 .cfx-audit-drawer {
@@ -288,6 +399,79 @@ button:active:not(:disabled) {
   vertical-align: -0.15em;
   background: rgb(var(--tk-ink) / 0.7);
   animation: smooth-caret-blink 1s steps(2, start) infinite;
+}
+
+/* ---- 模态遮罩 / 磨砂玻璃 / 软触觉浮雕（只用于浮动 chrome）----
+ * 玻璃与浮雕永远不出现在正文/代码阅读面（transcript、Git Diff、终端），
+ * 那些表面保持纯色以获得最大可读性与零滚动性能损耗。 */
+
+/* 模态专用遮罩：浅色 rgb(9 9 11 / 0.38)，深色 rgb(0 0 0 / 0.62)。 */
+.cfx-scrim {
+  background: rgb(var(--tk-scrim) / 0.38);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+html[data-theme="dark"] .cfx-scrim {
+  background: rgb(var(--tk-scrim) / 0.62);
+}
+
+/* 模态面板级磨砂浮起面。 */
+.cfx-glass-overlay {
+  background: rgb(var(--tk-elev) / 0.86);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  border: 1px solid rgb(var(--tk-ink) / 0.1);
+  box-shadow: var(--shadow-overlay);
+}
+
+/* 更轻的磨砂：popover / 底部停靠 banner。 */
+.cfx-glass {
+  background: rgb(var(--tk-elev) / 0.88);
+  backdrop-filter: blur(12px) saturate(125%);
+  -webkit-backdrop-filter: blur(12px) saturate(125%);
+  box-shadow: var(--shadow-raised);
+}
+
+/* 软触觉浮雕：顶部高光内嵌 + 双层柔投影，按压时切换为内凹。
+ * 刻意不进 @layer，保证对 token 工具类可组合；只用于关键控件，
+ * 不给普通列表行或 transcript 消息加重浮雕。 */
+.cfx-tactile {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.8),
+    0 1px 2px rgb(30 32 44 / 0.14),
+    0 3px 8px rgb(30 32 44 / 0.1);
+}
+.cfx-tactile:active:not(:disabled) {
+  box-shadow: inset 0 1px 2px rgb(30 32 44 / 0.12);
+}
+html[data-theme="dark"] .cfx-tactile {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 1px 2px rgb(0 0 0 / 0.35),
+    0 3px 8px rgb(0 0 0 / 0.18);
+}
+html[data-theme="dark"] .cfx-tactile:active:not(:disabled) {
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.35);
+}
+
+/* 主 CTA（bg-accent text-on-accent）配套触觉深度。 */
+.cfx-tactile-primary {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.32),
+    0 1px 2px rgb(9 9 11 / 0.22),
+    0 3px 8px rgb(9 9 11 / 0.16);
+}
+.cfx-tactile-primary:active:not(:disabled) {
+  box-shadow: inset 0 1px 2px rgb(9 9 11 / 0.28);
+}
+html[data-theme="dark"] .cfx-tactile-primary {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.14),
+    0 1px 2px rgb(0 0 0 / 0.4),
+    0 3px 8px rgb(0 0 0 / 0.22);
+}
+html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.4);
 }
 
 @media (prefers-reduced-motion: reduce) {

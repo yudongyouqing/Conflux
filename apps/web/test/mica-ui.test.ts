@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { AgentThread, MicaPaneInfo } from "@conflux/shared";
+import type { AgentThread, MicaDomainInfo, MicaPaneInfo, MicaScreenFrame } from "@conflux/shared";
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
   url: "http://localhost:3121/",
@@ -27,9 +27,12 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 }
 
 const { act, cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
-const { WorkspaceToolPane } = await import("../src/components/WorkspaceToolPane.tsx");
+const { WorkspaceToolPane, matchMicaSshDomainForHost } = await import(
+  "../src/components/WorkspaceToolPane.tsx"
+);
 
 const { useLiveEvents } = await import("../src/use-live-events.ts");
+const { applyMicaScreenFrame } = await import("../src/hooks.ts");
 
 function withQueryClient(node: React.ReactElement) {
   const qc = new QueryClient({
@@ -589,6 +592,386 @@ describe("Mica split open and remote-session guard", () => {
     assert.ok(
       !calls.some((c) => c.url.includes("/mica/")),
       "remote threads must not query local Mica status or snapshots",
+    );
+  });
+
+  it("applyMicaScreenFrame handles full, append, and redraw frames cleanly", () => {
+    const f1: MicaScreenFrame = {
+      pane_id: 7,
+      seq: 1,
+      screen_rev: 1,
+      mode: "full",
+      cols: 100,
+      rows: 30,
+      cursor: { row: 1, col: 0, visible: true },
+      text: "line 1\nline 2\n",
+      total_lines: 2,
+      truncated: false,
+    };
+    const t1 = applyMicaScreenFrame("", f1);
+    assert.equal(t1, "line 1\nline 2\n");
+
+    const f2: MicaScreenFrame = { ...f1, seq: 2, screen_rev: 2, mode: "append", text: "line 3\n" };
+    const t2 = applyMicaScreenFrame(t1, f2);
+    assert.equal(t2, "line 1\nline 2\nline 3\n");
+
+    const f3: MicaScreenFrame = { ...f1, seq: 3, screen_rev: 3, mode: "full", text: "cleared\n" };
+    assert.equal(applyMicaScreenFrame(t2, f3), "cleared\n");
+  });
+
+  it("mux_v2 streams live plain-text frames, sends SIGINT, surfaces Mode 2 detached state, and closes EventSource on mode switch", async () => {
+    const thread = makeThread({ mica_pane_id: 14 });
+    const calls: CapturedCall[] = [];
+    const sentPrompts: string[] = [];
+
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+      readonly url: string;
+      closed = false;
+      onerror: (() => void) | null = null;
+      private listeners = new Map<string, Set<(ev: { data: string }) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        FakeEventSource.instances.push(this);
+      }
+      addEventListener(type: string, fn: (ev: { data: string }) => void) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type)!.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: { data: string }) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      emit(type: string, payload: unknown) {
+        const data = JSON.stringify(payload);
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ data });
+        }
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    const prevEventSource = g.EventSource;
+    g.EventSource = FakeEventSource;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        if (url.endsWith("/mica/status")) {
+          return Response.json({
+            available: true,
+            running: true,
+            executable: "mica",
+            transport: "mux_v2",
+            protocol_version: 2,
+            gui_attached: false,
+            panes: [makePane(14, { gui_attached: false, window_id: null })],
+          });
+        }
+        if (url.endsWith(`/threads/${thread.id}/mica/signal`)) {
+          return Response.json({ ok: true, signal: "SIGINT" });
+        }
+        if (url.endsWith(`/threads/${thread.id}/mica/focus`)) {
+          return Response.json({ ok: true });
+        }
+        if (url.includes(`/threads/${thread.id}/mica/read`)) {
+          return Response.json({ pane_id: 14, cols: 80, rows: 24, text: "fallback", truncated: false });
+        }
+        return Response.json({});
+      }) as typeof fetch;
+
+      const view = render(
+        withQueryClient(
+          React.createElement(WorkspaceToolPane, {
+            thread,
+            tool: "term",
+            layout: "split",
+            onSendPromptToAgent: (p) => {
+              sentPrompts.push(p);
+            },
+          }),
+        ),
+      );
+
+      // Mode 2 detached pane surfaces "后台保活" and "唤起 Mica".
+      await waitFor(() => assert.ok(view.getByTestId("mica-detached-tag")));
+      assert.equal(view.getByTestId("mica-focus-btn").textContent, "唤起 Mica");
+      assert.equal(FakeEventSource.instances.length, 0, "embedded shell mode must not open screen stream");
+
+      // Switch to live Mica view: EventSource opens immediately.
+      fireEvent.click(view.getByTestId("mica-mode-mica"));
+      await waitFor(() => assert.equal(FakeEventSource.instances.length, 1));
+      const es = FakeEventSource.instances[0];
+      assert.match(es.url, /\/threads\/claude-yuqi\/mica\/screen\/stream\?/);
+
+      // Emit initial full frame + incremental append frame.
+      await act(async () => {
+        es.emit("screen_frame", {
+          pane_id: 14,
+          seq: 10,
+          screen_rev: 1,
+          mode: "full",
+          cols: 120,
+          rows: 36,
+          cursor: { row: 1, col: 0, visible: true },
+          text: "Compiling conflux v0.5.0\n",
+          total_lines: 1,
+          truncated: false,
+        } satisfies MicaScreenFrame);
+      });
+      await waitFor(() =>
+        assert.match(view.getByTestId("mica-snapshot-view").textContent ?? "", /Compiling conflux v0\.5\.0/),
+      );
+      assert.match(view.getByTestId("mica-live-indicator").textContent ?? "", /实时流/);
+
+      await act(async () => {
+        es.emit("screen_frame", {
+          pane_id: 14,
+          seq: 11,
+          screen_rev: 2,
+          mode: "append",
+          cols: 120,
+          rows: 36,
+          cursor: { row: 2, col: 0, visible: true },
+          text: "Finished dev target\n",
+          total_lines: 2,
+          truncated: false,
+        } satisfies MicaScreenFrame);
+      });
+      await waitFor(() =>
+        assert.match(view.getByTestId("mica-snapshot-view").textContent ?? "", /Finished dev target/),
+      );
+
+      // One-click Ctrl+C sends native SIGINT.
+      fireEvent.click(view.getByTestId("mica-signal-btn"));
+      await waitFor(() =>
+        assert.ok(
+          calls.some(
+            (c) =>
+              c.url.endsWith(`/threads/${thread.id}/mica/signal`) &&
+              (c.body as { signal?: string } | null)?.signal === "SIGINT",
+          ),
+        ),
+      );
+
+      // Send snapshot to agent reuses the live screen buffer.
+      fireEvent.click(view.getByTestId("mica-send-snapshot-btn"));
+      await waitFor(() => assert.equal(sentPrompts.length, 1));
+      assert.match(sentPrompts[0], /Finished dev target/);
+
+      // Focus sends attach_gui: true to wake up native Mica GUI.
+      fireEvent.click(view.getByTestId("mica-focus-btn"));
+      await waitFor(() =>
+        assert.ok(
+          calls.some(
+            (c) =>
+              c.url.endsWith(`/threads/${thread.id}/mica/focus`) &&
+              (c.body as { attach_gui?: boolean } | null)?.attach_gui === true,
+          ),
+        ),
+      );
+
+      // Switching back to embedded shell immediately closes EventSource (triggers unsubscribe_screen).
+      fireEvent.click(view.getByTestId("mica-mode-embedded"));
+      await waitFor(() => assert.equal(es.closed, true));
+    } finally {
+      if (prevEventSource === undefined) delete g.EventSource;
+      else g.EventSource = prevEventSource;
+    }
+  });
+
+  it("matchMicaSshDomainForHost matches Tailscale FQDN/short host/alias and prefers ssh_mux over ssh_raw", () => {
+    const domains: MicaDomainInfo[] = [
+      {
+        domain_id: "local",
+        kind: "local",
+        state: "connected",
+        os: "windows",
+        path_style: "windows",
+        hostname: "prod-gpu-01",
+        rtt_ms: 0,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: false, process_inspect: true },
+      },
+      {
+        domain_id: "ssh:prod-gpu-raw",
+        kind: "ssh_raw",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 30,
+        capabilities: { env_injection: false, lossless_reconnect: false, kitty_graphics: false, process_inspect: false },
+      },
+      {
+        domain_id: "ssh:prod-gpu-01",
+        kind: "ssh_mux",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 18,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+      },
+    ];
+    assert.equal(matchMicaSshDomainForHost("prod-gpu-01.tail123.ts.net", domains)?.domain_id, "ssh:prod-gpu-01");
+    assert.equal(matchMicaSshDomainForHost("unmatched-host", domains), null);
+  });
+
+  it("federated remote thread offers one-click Mica SSH jump when a matching SSH domain exists", async () => {
+    const thread = makeThread({
+      id: "remote::node-gpu::thread-4",
+      host: "prod-gpu-01.tail123.ts.net",
+      workdir: "/home/ubuntu/train",
+      name: "Train v4",
+    }) as AgentThread & { remote_node_id?: string | null };
+    thread.remote_node_id = "node-gpu";
+
+    const domains: MicaDomainInfo[] = [
+      {
+        domain_id: "ssh:prod-gpu-01",
+        kind: "ssh_mux",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 18,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+      },
+    ];
+    const calls: CapturedCall[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/domains/open")) {
+        return Response.json({ pane: makePane(42, { domain_id: "ssh:prod-gpu-01" }) });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          micaDomains: domains,
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    const jumpBtn = await waitFor(() => view.getByTestId("remote-mica-ssh-open-btn"));
+    assert.match(jumpBtn.textContent ?? "", /ssh:prod-gpu-01/);
+    assert.match(view.getByTestId("remote-mica-ssh-meta").textContent ?? "", /RTT 18ms/);
+
+    fireEvent.click(jumpBtn);
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/mica/domains/open") &&
+            (c.body as { domain_id?: string; cwd?: string } | null)?.domain_id === "ssh:prod-gpu-01" &&
+            (c.body as { cwd?: string } | null)?.cwd === "/home/ubuntu/train",
+        ),
+      ),
+    );
+    await waitFor(() =>
+      assert.match(view.getByTestId("remote-mica-ssh-notice").textContent ?? "", /pane #42/),
+    );
+  });
+
+  it("bound SSH pane renders domain capsule, OSC 9;4 progress, disconnect banner, and triggers reconnect", async () => {
+    const thread = makeThread({ mica_pane_id: 21 });
+    const calls: CapturedCall[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/status")) {
+        return Response.json({
+          available: true,
+          running: true,
+          executable: "mica",
+          transport: "mux_v2",
+          protocol_version: 2,
+          domains: [
+            {
+              domain_id: "ssh:prod-gpu-01",
+              kind: "ssh_mux",
+              state: "disconnected",
+              os: "linux",
+              path_style: "posix",
+              hostname: "prod-gpu-01",
+              rtt_ms: 24,
+              capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+            },
+          ],
+          panes: [
+            makePane(21, {
+              domain_id: "ssh:prod-gpu-01",
+              domain_kind: "ssh_mux",
+              domain_state: "disconnected",
+              path_style: "posix",
+              progress: { state: "normal", value: 68 },
+            }),
+          ],
+        });
+      }
+      if (url.endsWith("/mica/domains/reconnect")) {
+        return Response.json({
+          domain: {
+            domain_id: "ssh:prod-gpu-01",
+            kind: "ssh_mux",
+            state: "connected",
+            os: "linux",
+            path_style: "posix",
+            hostname: "prod-gpu-01",
+            rtt_ms: 20,
+            capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+          },
+        });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-domain-capsule")));
+    assert.match(view.getByTestId("mica-domain-capsule").textContent ?? "", /ssh:prod-gpu-01/);
+    assert.equal(view.getByTestId("mica-progress-badge").textContent, "68%");
+    assert.ok(view.getByTestId("mica-domain-disconnect-banner"));
+
+    fireEvent.click(view.getByTestId("mica-domain-reconnect-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/mica/domains/reconnect") &&
+            (c.body as { domain_id?: string } | null)?.domain_id === "ssh:prod-gpu-01",
+        ),
+      ),
     );
   });
 });
