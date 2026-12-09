@@ -113,6 +113,7 @@ describe("Tailscale & federation settings UI", () => {
         React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} }),
       ),
     );
+    fireEvent.click(view.getByTestId("settings-nav-network"));
     await waitFor(() => {
       assert.match(view.getByTestId("tailscale-status-panel").textContent ?? "", /已连接/);
     });
@@ -169,6 +170,7 @@ describe("Tailscale & federation settings UI", () => {
         React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} }),
       ),
     );
+    fireEvent.click(view.getByTestId("settings-nav-network"));
     await waitFor(() => {
       assert.match(view.getByTestId("tailscale-status-panel").textContent ?? "", /未安装/);
     });

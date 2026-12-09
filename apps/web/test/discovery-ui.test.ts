@@ -397,6 +397,7 @@ describe("Takeover policy settings & archive search UI", () => {
     const view = render(
       withQueryClient(React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} })),
     );
+    fireEvent.click(view.getByTestId("settings-nav-sessions"));
     await waitFor(() => {
       assert.ok(view.getByTestId("takeover-mode-resume-wait"));
     });
@@ -474,14 +475,17 @@ describe("Takeover policy settings & archive search UI", () => {
     );
     assert.ok(view.getByTestId("sidebar-lock-badge-running-1"));
 
-    // Legacy inline archive accordion is gone; only the clean modal launcher stays.
+    // Legacy inline archive accordion and duplicate footer import button are gone;
+    // import lives solely inside each project workspace row overflow menu.
     assert.equal(view.queryByTestId("archive-toggle-btn"), null);
     assert.equal(view.queryByTestId("archive-search-panel"), null);
-    fireEvent.click(view.getByTestId("sidebar-import-sessions-btn"));
-    assert.equal(importDir, null);
+    assert.equal(view.queryByTestId("sidebar-import-sessions-btn"), null);
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-my-app"));
+    fireEvent.click(view.getByTestId("sidebar-dir-import-my-app"));
+    assert.equal(importDir, "C:\\Projects\\my-app");
   });
 
-  it("SettingsView embeds the project directory picker section when curation props are provided", async () => {
+  it("SettingsView hosts flat project curation switches in the Projects tab and floating save bar for runtime paths", async () => {
     const candidates: DiscoveredProjectCandidate[] = [
       {
         root_path: "C:\\Projects\\my-app",
@@ -496,14 +500,44 @@ describe("Takeover policy settings & archive search UI", () => {
       },
     ];
     let refreshed = 0;
-    let doneProjects = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    let createdPath: string | null = null;
+    let savedSettings: Record<string, unknown> | null = null;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/projects/discovered")) return jsonRes({ projects: candidates });
-      if (url.includes("/mica/status")) {
-        return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
+      if (url.endsWith("/projects") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { root_path: string };
+        createdPath = body.root_path;
+        return jsonRes({
+          project: {
+            id: 7,
+            name: "my-app",
+            root_path: body.root_path,
+            default_branch: "main",
+            is_git_repo: true,
+            created_at: "2026-12-06T00:00:00Z",
+            updated_at: "2026-12-06T00:00:00Z",
+          },
+        }, 201);
       }
-      return jsonRes({ settings: {} });
+      if (url.includes("/mica/status")) {
+        return jsonRes({ available: true, running: false, executable: "mica", panes: [] });
+      }
+      if (url.endsWith("/settings") && init?.method === "PUT") {
+        savedSettings = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonRes({ settings: savedSettings });
+      }
+      return jsonRes({
+        settings: {
+          antigravity_path: "agy",
+          claude_path: "claude",
+          codex_path: "codex",
+          acp_path: "",
+          mica_path: "mica",
+          max_autonomous_hops: 5,
+          pair_cooldown_ms: 3000,
+        },
+      });
     }) as typeof fetch;
 
     const view = render(
@@ -517,27 +551,46 @@ describe("Takeover policy settings & archive search UI", () => {
           onRefreshWorkspace: () => {
             refreshed += 1;
           },
-          onDoneProjects: () => {
-            doneProjects += 1;
-          },
+          onDoneProjects: () => {},
         }),
       ),
     );
 
+    // Default tab is Appearance with visual theme cards.
+    assert.ok(view.getByTestId("settings-appearance-section"));
+
+    // Navigate to Projects tab: flat list with instant switches, no nested HomeProjectPicker chrome or session counts.
+    fireEvent.click(view.getByTestId("settings-nav-projects"));
     await waitFor(() => {
       assert.ok(view.getByTestId("settings-projects-section"));
     });
-    assert.ok(view.getByTestId("home-project-picker"));
+    assert.equal(view.queryByTestId("home-project-picker"), null);
     await waitFor(() => {
-      assert.ok(view.getByTestId("home-dir-row-my-app"));
+      assert.ok(view.getByTestId("settings-project-row-my-app"));
     });
-    assert.match(view.getByTestId("settings-projects-section").textContent ?? "", /项目目录管理/);
+    assert.equal((view.getByTestId("settings-projects-section").textContent ?? "").includes("条会话"), false);
 
-    // Confirming inside Settings refreshes the tree and reports completion.
-    fireEvent.click(view.getByTestId("home-confirm-btn"));
+    fireEvent.click(view.getByTestId("settings-project-toggle-my-app"));
     await waitFor(() => {
+      assert.equal(createdPath, "C:\\Projects\\my-app");
       assert.equal(refreshed, 1);
-      assert.equal(doneProjects, 1);
+    });
+
+    // Navigate to Runtimes tab: expand inline path editor and confirm floating save bar persists edits.
+    fireEvent.click(view.getByTestId("settings-nav-runtimes"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-mica-probe"));
+    });
+    fireEvent.click(view.getByTestId("runtime-path-toggle-mica"));
+    fireEvent.change(view.getByTestId("runtime-path-input-mica"), {
+      target: { value: "F:\\mica\\bin\\mica.exe" },
+    });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-save-bar"));
+    });
+    fireEvent.click(view.getByTestId("settings-save-btn"));
+    await waitFor(() => {
+      assert.equal(savedSettings?.mica_path, "F:\\mica\\bin\\mica.exe");
     });
   });
 });
