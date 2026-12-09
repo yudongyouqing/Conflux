@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
   DiscoveredProjectCandidate,
   Project,
@@ -299,6 +299,104 @@ export function searchProjectFiles(
 
 const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
 
+// ---- Pure-filesystem git inspection for discovery hot paths ----
+// Every unregistered candidate used to cost two `git.exe` subprocesses
+// (isGitRepo + getDefaultBranch); these helpers answer both from plain fs
+// reads so scanning dozens of workdirs stays well under a millisecond each.
+
+const GIT_INSPECT_TTL_MS = 60_000;
+const GIT_INSPECT_MAX_ENTRIES = 512;
+
+export interface GitRepoInspectResult {
+  isGit: boolean;
+  defaultBranch: string | null;
+}
+
+const gitInspectCache = new Map<string, { at: number } & GitRepoInspectResult>();
+
+function readUtf8Safe(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** Parse the branch out of a symbolic-ref file (`ref: refs/heads/x` / `ref: refs/remotes/origin/x`). */
+function parseSymbolicRefBranch(content: string | null): string | null {
+  if (!content) return null;
+  const m = content.match(/^ref:\s*refs\/(?:remotes\/origin|heads)\/(\S+)\s*$/m);
+  return m ? m[1] : null;
+}
+
+/**
+ * Resolve the `.git` entry for `dir` itself (not ancestors): a real directory
+ * for plain clones, or the `gitdir:` target for worktree/submodule gitfile
+ * links. Returns null when `dir` carries no `.git` entry at all.
+ */
+function resolveLocalGitDir(dir: string): string | null {
+  const dotGit = join(dir, ".git");
+  let st;
+  try {
+    st = statSync(dotGit);
+  } catch {
+    return null;
+  }
+  if (st.isDirectory()) return dotGit;
+  if (st.isFile()) {
+    const link = readUtf8Safe(dotGit)?.match(/^gitdir:\s*(\S+)/m);
+    return link ? resolve(dir, link[1]) : null;
+  }
+  return null;
+}
+
+function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
+  let dir = resolve(absPath);
+  for (;;) {
+    const gitDir = resolveLocalGitDir(dir);
+    if (gitDir) {
+      // Linked worktrees keep shared refs (origin/HEAD) in the common dir.
+      let refDir = gitDir;
+      const common = readUtf8Safe(join(gitDir, "commondir"))?.trim();
+      if (common) refDir = resolve(gitDir, common);
+      const originHead = readUtf8Safe(join(refDir, "refs", "remotes", "origin", "HEAD"));
+      const defaultBranch =
+        parseSymbolicRefBranch(originHead) ??
+        parseSymbolicRefBranch(readUtf8Safe(join(refDir, "HEAD")));
+      return { isGit: true, defaultBranch };
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return { isGit: false, defaultBranch: null };
+    dir = parent;
+  }
+}
+
+/**
+ * Fast git repo probe behind a short TTL cache: pure filesystem reads (walk up
+ * to `.git`, parse symbolic refs) answer both `isGit` and `defaultBranch`
+ * without spawning `git`; only an unparseable HEAD layout in a real repo falls
+ * back to one bounded `getDefaultBranch` subprocess, whose result is cached too.
+ */
+export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
+  const key = normalizePathKey(absPath);
+  const now = Date.now();
+  const cached = gitInspectCache.get(key);
+  if (cached && now - cached.at < GIT_INSPECT_TTL_MS) {
+    return { isGit: cached.isGit, defaultBranch: cached.defaultBranch };
+  }
+  let result = inspectGitRepoFs(absPath);
+  if (result.isGit && result.defaultBranch === null) {
+    const fallback = getDefaultBranch(absPath);
+    if (fallback) result = { isGit: true, defaultBranch: fallback };
+  }
+  if (gitInspectCache.size >= GIT_INSPECT_MAX_ENTRIES && !gitInspectCache.has(key)) {
+    const oldestKey = gitInspectCache.keys().next().value;
+    if (oldestKey !== undefined) gitInspectCache.delete(oldestKey);
+  }
+  gitInspectCache.set(key, { at: now, ...result });
+  return result;
+}
+
 function stripConfluxWorktreeSuffix(dirPath: string): string {
   const idx = dirPath.indexOf(".conflux-worktrees");
   if (idx > 0) {
@@ -403,15 +501,19 @@ export function discoverProjectCandidates(
       }
     }
 
-    const isGit = registered ? registered.is_git_repo : isGitRepo(absPath);
+    let isGit: boolean;
+    let defaultBranch: string | null;
+    if (registered) {
+      isGit = registered.is_git_repo;
+      defaultBranch = registered.default_branch;
+    } else {
+      const inspected = inspectGitRepoFast(absPath);
+      isGit = inspected.isGit;
+      defaultBranch = inspected.defaultBranch;
+    }
     if (!registered && isNoiseProjectDir(absPath, isGit)) {
       return undefined;
     }
-    const defaultBranch = registered
-      ? registered.default_branch
-      : isGit
-        ? getDefaultBranch(absPath)
-        : null;
     const entry = {
       root_path: registered?.root_path ?? absPath,
       name: registered?.name || basename(absPath) || absPath,

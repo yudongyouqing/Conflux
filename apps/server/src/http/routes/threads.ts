@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type {
   ApprovalMode,
+  GitStatusResponse,
   ManagedDeliveryMode,
   RuntimeId,
   TakeoverMode,
@@ -31,6 +32,7 @@ import {
   getPrDetail,
   mergeGitPr,
   mergeWorktreeBack,
+  normalizePathKey,
   pushGitBranch,
   stageGitFiles,
 } from "../../core/git-worktree.js";
@@ -51,6 +53,13 @@ import {
 import { publishLiveEvent } from "../../core/event-bus.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
+/**
+ * Pending deferred FTS index syncs, keyed by thread id: transcript reads must
+ * never block the HTTP response on SQLite indexing, and one queued sync per
+ * thread coalesces rapid cursor polls into a single indexing pass.
+ */
+const pendingTranscriptIndexSyncs = new Set<string>();
+
 export function registerThreadRoutes(
   app: FastifyInstance,
   ctx: ServerContext,
@@ -65,6 +74,32 @@ export function registerThreadRoutes(
     }
     return manager;
   };
+
+  // ---- Git status short-TTL cache (per workdir + base branch) ----
+  // `git status` shells out several times per call; within a few seconds the
+  // answer cannot meaningfully change, so reads are served from memory while
+  // every git mutation route invalidates its workdir immediately.
+  const GIT_STATUS_CACHE_TTL_MS = 3_000;
+  const GIT_STATUS_CACHE_MAX_ENTRIES = 64;
+  interface GitStatusCacheEntry {
+    at: number;
+    payload: GitStatusResponse;
+  }
+  const gitStatusCache = new Map<string, GitStatusCacheEntry>();
+
+  function invalidateGitStatusCache(workdir?: string): void {
+    if (workdir === undefined) {
+      gitStatusCache.clear();
+      return;
+    }
+    const prefix = `${normalizePathKey(workdir)}\0`;
+    for (const key of gitStatusCache.keys()) {
+      if (key.startsWith(prefix)) gitStatusCache.delete(key);
+    }
+  }
+
+  const gitStatusCacheKey = (workdir: string, baseBranch: string | null): string =>
+    `${normalizePathKey(workdir)}\0${baseBranch ?? ""}`;
 
   app.get<{ Querystring: { project_id?: string; kind?: "managed" | "external" } }>(
     "/threads",
@@ -278,11 +313,31 @@ export function registerThreadRoutes(
     },
   );
 
-  app.get<{ Params: { id: string } }>("/threads/:id/git/status", async (req, reply) => {
-    const thread = getThread(db, req.params.id);
-    if (!thread) return sendHttpError(reply, 404, "thread not found");
-    return reply.send(getGitStatus(thread.workdir, thread.base_branch));
-  });
+  app.get<{ Params: { id: string }; Querystring: { refresh?: string } }>(
+    "/threads/:id/git/status",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const force = req.query.refresh === "1" || req.query.refresh === "true";
+      const cacheKey = gitStatusCacheKey(thread.workdir, thread.base_branch);
+      const now = Date.now();
+      if (force) {
+        invalidateGitStatusCache(thread.workdir);
+      } else {
+        const cached = gitStatusCache.get(cacheKey);
+        if (cached && now - cached.at < GIT_STATUS_CACHE_TTL_MS) {
+          return reply.send(cached.payload);
+        }
+      }
+      const payload = getGitStatus(thread.workdir, thread.base_branch);
+      if (gitStatusCache.size >= GIT_STATUS_CACHE_MAX_ENTRIES && !gitStatusCache.has(cacheKey)) {
+        const oldestKey = gitStatusCache.keys().next().value;
+        if (oldestKey !== undefined) gitStatusCache.delete(oldestKey);
+      }
+      gitStatusCache.set(cacheKey, { at: now, payload });
+      return reply.send(payload);
+    },
+  );
 
   app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
     "/threads/:id/git/diff",
@@ -309,6 +364,8 @@ export function registerThreadRoutes(
       targetBranch,
     );
     if (result.ok) {
+      invalidateGitStatusCache(thread.workdir);
+      invalidateGitStatusCache(project.root_path);
       publishLiveEvent({
         type: "git.dirty",
         project_id: project.id,
@@ -325,6 +382,7 @@ export function registerThreadRoutes(
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const status = stageGitFiles(thread.workdir, req.body?.paths ?? null, Boolean(req.body?.staged));
+      invalidateGitStatusCache(thread.workdir);
       publishLiveEvent({
         type: "git.dirty",
         project_id: thread.project_id,
@@ -341,6 +399,7 @@ export function registerThreadRoutes(
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const result = commitGitChanges(thread.workdir, req.body?.message ?? "");
+      invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
           type: "git.dirty",
@@ -356,7 +415,9 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string } }>("/threads/:id/git/push", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    return reply.send(pushGitBranch(thread.workdir));
+    const result = pushGitBranch(thread.workdir);
+    invalidateGitStatusCache(thread.workdir);
+    return reply.send(result);
   });
 
   app.get<{ Params: { id: string } }>("/threads/:id/git/pr-detail", async (req, reply) => {
@@ -406,6 +467,7 @@ export function registerThreadRoutes(
       method: req.body?.method ?? "squash",
       deleteBranch: Boolean(thread.worktree_path),
     });
+    invalidateGitStatusCache(thread.workdir);
     if (result.ok) {
       if (req.body?.cleanup_worktree && thread.worktree_path) {
         await requireManager().cleanupThreadWorktree(thread.id);
@@ -531,17 +593,25 @@ export function registerThreadRoutes(
         limit: safeLimit,
       },
     );
-    // Keep SQLite FTS5 index warm incrementally for opened transcripts.
-    if (thread.transcript_path) {
-      try {
-        syncThreadTranscriptIndex(db, {
-          thread_id: thread.id,
-          runtime: thread.runtime,
-          transcript_path: thread.transcript_path,
-        });
-      } catch (err) {
-        logger.debug({ err, threadId: thread.id }, "transcript index sync skipped");
-      }
+    // Keep SQLite FTS5 index warm incrementally for opened transcripts —
+    // deferred off the response hot path (deduplicated per thread) so the
+    // first byte tracks only the JSONL read, never indexing.
+    if (thread.transcript_path && !pendingTranscriptIndexSyncs.has(thread.id)) {
+      pendingTranscriptIndexSyncs.add(thread.id);
+      const syncInput = {
+        thread_id: thread.id,
+        runtime: thread.runtime,
+        transcript_path: thread.transcript_path,
+      };
+      setImmediate(() => {
+        try {
+          syncThreadTranscriptIndex(db, syncInput);
+        } catch (err) {
+          logger.debug({ err, threadId: syncInput.thread_id }, "transcript index sync skipped");
+        } finally {
+          pendingTranscriptIndexSyncs.delete(syncInput.thread_id);
+        }
+      });
     }
     return reply.send(res);
   });
