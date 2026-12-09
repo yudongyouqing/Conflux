@@ -107,7 +107,19 @@ export default function App() {
   useLiveEvents(true);
   const qc = useQueryClient();
 
-  const [screen, setScreen] = useState<MainScreen>("workspace");
+  const [screen, setScreenState] = useState<MainScreen>("workspace");
+  const hasSwitchedScreenRef = useRef(false);
+  const setScreen = useCallback((next: MainScreen) => {
+    setScreenState((prev) => {
+      if (prev !== next) {
+        hasSwitchedScreenRef.current = true;
+      }
+      return next;
+    });
+    if (next === "workspace") {
+      setSidebarCollapsed(false);
+    }
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [toolDockMode, setToolDockModeState] = useState<ToolDockMode>(() =>
@@ -258,18 +270,34 @@ export default function App() {
     return m ? ` :${m[1]}` : "";
   }, [activeThread?.preview_url]);
 
+  const suppressThemeTransitionFrame = useCallback(() => {
+    const root = document.documentElement;
+    root.classList.add("cfx-theme-switching");
+    void root.offsetHeight;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove("cfx-theme-switching");
+      });
+    });
+  }, []);
+
   const handleToggleTheme = useCallback(() => {
+    suppressThemeTransitionFrame();
     setIsDark((prev) => {
       const nextDark = !prev;
       setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
       return nextDark;
     });
-  }, []);
+  }, [suppressThemeTransitionFrame]);
 
-  const handleApplyThemeChoice = useCallback((themeName: string | null) => {
-    setActiveCustomTheme(themeName);
-    setIsDark(document.documentElement.dataset.theme !== "light");
-  }, []);
+  const handleApplyThemeChoice = useCallback(
+    (themeName: string | null) => {
+      suppressThemeTransitionFrame();
+      setActiveCustomTheme(themeName);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    },
+    [suppressThemeTransitionFrame],
+  );
 
   const setToolDockMode = useCallback(
     (nextMode: ToolDockMode) => {
@@ -470,8 +498,14 @@ export default function App() {
           onQuickCreateSession={handleQuickCreateSession}
         />
 
-        {/* 3. Main Area */}
+        {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+          <div
+            key={screen}
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
+            }`}
+          >
           {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -795,6 +829,7 @@ export default function App() {
               />
             </Suspense>
           )}
+          </div>
         </main>
       </div>
 

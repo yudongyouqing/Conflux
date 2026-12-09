@@ -93,7 +93,7 @@ await withWorkspaceFixture(async ({ web, request }) => {
       await modal.getByTestId("new-workspace-cancel-btn").click();
 
       await page.setViewportSize({ width: 390, height: 844 });
-      await byId("rail-sidebar-toggle-btn").click();
+      await byId("rail-workspace-btn").click();
       await byId("workspace-sidebar").evaluate((el) => {
         if (!el.classList.contains("is-collapsed")) throw Error("sidebar did not collapse");
       });

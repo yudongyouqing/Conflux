@@ -113,7 +113,7 @@ try {
     await p.getByTestId("agent-workbench").waitFor({ timeout: 20000 });
     await p.getByTestId("workbench-timeline").waitFor({ timeout: 20000 });
     if ((p.viewportSize()?.width ?? 0) < 700) {
-      await p.getByTestId("rail-sidebar-toggle-btn").click();
+      await p.getByTestId("rail-workspace-btn").click();
       await p.getByTestId("split-toggle-btn").click();
       await sleep(400);
     }

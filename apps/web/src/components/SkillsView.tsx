@@ -261,7 +261,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row"
     >
       {/* Contextual Left Sidebar: directly replaces WorkspaceSidebar next to ActivityRail */}
-      <aside className="flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
+      <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
           <div className="flex min-w-0 items-center gap-2">
             <Sparkles className="h-3.5 w-3.5 shrink-0 text-ink-muted" />

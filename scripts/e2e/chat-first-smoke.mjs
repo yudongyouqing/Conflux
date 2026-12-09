@@ -112,7 +112,7 @@ async function main() {
 
         for (const width of [1024, 390, 320]) {
           await page.setViewportSize({ width, height: 844 });
-          if (width === 390) await byId("rail-sidebar-toggle-btn").click();
+          if (width === 390) await byId("rail-workspace-btn").click();
           await composer.waitFor();
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
           const send = await workbench.getByTestId("composer-send-btn").boundingBox();

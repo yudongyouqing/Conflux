@@ -143,14 +143,36 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     );
 
     assert.equal(view.getByTestId("rail-active-calls-badge").textContent, "2");
-    // Noise-reduced rail: no home / call-history buttons; the brand logo goes to workspace.
+    // Noise-reduced rail: no home, call-history, theme toggle, or standalone sidebar toggle buttons.
     assert.equal(view.queryByTestId("rail-home-btn"), null);
     assert.equal(view.queryByTestId("rail-history-btn"), null);
+    assert.equal(view.queryByTestId("theme-toggle-btn"), null);
+    assert.equal(view.queryByTestId("rail-sidebar-toggle-btn"), null);
     fireEvent.click(view.getByTestId("rail-brand-logo"));
     assert.equal(selectedScreen, "workspace");
+    // On workspace, clicking rail-workspace-btn toggles the sidebar directly.
+    fireEvent.click(view.getByTestId("rail-workspace-btn"));
+    assert.equal(toggledSidebar, 1);
     fireEvent.click(view.getByTestId("rail-graph-btn"));
     assert.equal(selectedScreen, "graph");
-    fireEvent.click(view.getByTestId("rail-sidebar-toggle-btn"));
+
+    // Off workspace (e.g. on settings), clicking rail-workspace-btn returns to workspace instead of toggling.
+    view.rerender(
+      React.createElement(ActivityRail, {
+        screen: "settings",
+        activeCallCount: 2,
+        sidebarCollapsed: true,
+        onSelectScreen: (s) => {
+          selectedScreen = s;
+        },
+        onOpenConnect: () => {},
+        onToggleSidebar: () => {
+          toggledSidebar += 1;
+        },
+      }),
+    );
+    fireEvent.click(view.getByTestId("rail-workspace-btn"));
+    assert.equal(selectedScreen, "workspace");
     assert.equal(toggledSidebar, 1);
   });
 

@@ -1,6 +1,5 @@
 import { memo } from "react";
 import {
-  Contrast,
   Link2,
   Network,
   PanelLeft,
@@ -23,7 +22,8 @@ interface ActivityRailProps {
   /** Legacy call-history launcher kept optional for older embedders; the rail no longer renders it. */
   onOpenHistory?: () => void;
   onOpenConnect: () => void;
-  onToggleTheme: () => void;
+  /** Theme switching moved into Settings -> 外观; prop kept optional for backwards compatibility. */
+  onToggleTheme?: () => void;
   onToggleSidebar: () => void;
 }
 
@@ -34,7 +34,6 @@ export const ActivityRail = memo(function ActivityRail({
   onSelectScreen,
   onOpenCommandPalette,
   onOpenConnect,
-  onToggleTheme,
   onToggleSidebar,
 }: ActivityRailProps) {
   const btnCls = (active: boolean) =>
@@ -43,6 +42,21 @@ export const ActivityRail = memo(function ActivityRail({
         ? "cfx-tactile bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
         : "text-ink-faint hover:bg-tile-hover hover:text-ink"
     }`;
+
+  const onWorkspace = screen === "workspace";
+  const workspaceTitle = onWorkspace
+    ? sidebarCollapsed
+      ? "展开工作区侧边栏 (⌘B)"
+      : "收起工作区侧边栏 (⌘B)"
+    : "返回工作区";
+
+  const handleWorkspaceClick = () => {
+    if (onWorkspace) {
+      onToggleSidebar();
+    } else {
+      onSelectScreen("workspace");
+    }
+  };
 
   return (
     <nav
@@ -60,15 +74,33 @@ export const ActivityRail = memo(function ActivityRail({
         <ConfluxLogo size={18} />
       </button>
 
+      {/* Merged Workspace + Sidebar Toggle with contextual icon cross-fade */}
       <button
         type="button"
         data-testid="rail-workspace-btn"
-        title="工作区"
-        aria-label="工作区"
-        onClick={() => onSelectScreen("workspace")}
-        className={btnCls(screen === "workspace")}
+        title={workspaceTitle}
+        aria-label={workspaceTitle}
+        aria-expanded={onWorkspace ? !sidebarCollapsed : undefined}
+        onClick={handleWorkspaceClick}
+        className={btnCls(onWorkspace)}
       >
-        <PanelLeft className="h-4 w-4" />
+        <span className="relative flex h-4 w-4 items-center justify-center">
+          <PanelLeftClose
+            className="cfx-icon-swap absolute h-4 w-4"
+            data-visible={onWorkspace && !sidebarCollapsed ? "true" : "false"}
+            aria-hidden="true"
+          />
+          <PanelLeftOpen
+            className="cfx-icon-swap absolute h-4 w-4"
+            data-visible={onWorkspace && sidebarCollapsed ? "true" : "false"}
+            aria-hidden="true"
+          />
+          <PanelLeft
+            className="cfx-icon-swap absolute h-4 w-4"
+            data-visible={!onWorkspace ? "true" : "false"}
+            aria-hidden="true"
+          />
+        </span>
       </button>
 
       <button
@@ -136,32 +168,6 @@ export const ActivityRail = memo(function ActivityRail({
         className={btnCls(screen === "settings")}
       >
         <Settings className="h-4 w-4" />
-      </button>
-
-      <button
-        type="button"
-        data-testid="theme-toggle-btn"
-        title="切换明 / 暗色主题"
-        aria-label="切换明暗主题"
-        onClick={onToggleTheme}
-        className={btnCls(false)}
-      >
-        <Contrast className="h-4 w-4" />
-      </button>
-
-      <button
-        type="button"
-        data-testid="rail-sidebar-toggle-btn"
-        title="展开 / 收起侧边栏 (⌘B)"
-        aria-label="展开或收起侧边栏"
-        onClick={onToggleSidebar}
-        className={btnCls(false)}
-      >
-        {sidebarCollapsed ? (
-          <PanelLeftOpen className="h-4 w-4" />
-        ) : (
-          <PanelLeftClose className="h-4 w-4" />
-        )}
       </button>
     </nav>
   );
