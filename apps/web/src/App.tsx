@@ -813,16 +813,11 @@ export default function App() {
         </div>
 
         <div className="hidden items-center gap-3 sm:flex">
-          {cliProbes
-            .filter((p) => p.available && p.runtime !== "acp")
-            .slice(0, 3)
-            .map((p) => (
-              <span key={p.runtime}>
-                {p.label.split(" ")[0]} {p.version || "ok"}
-              </span>
-            ))}
-          <span className="text-success">
-            ● MCP {network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
+          <span
+            className="text-success"
+            title={network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
+          >
+            ● MCP 已就绪
           </span>
         </div>
       </footer>

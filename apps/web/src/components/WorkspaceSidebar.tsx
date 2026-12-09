@@ -379,30 +379,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     });
   }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
 
-  // Server-driven verdict only: a session is online when the server says so
-  // (fresh heartbeat / live executor). Single pass over threads avoids 4
-  // throwaway array allocations per render.
-  const { totalOnlineCount, totalCallingCount, totalLockedCount, totalApprovalCount } =
-    useMemo(() => {
-      let online = 0;
-      let calling = 0;
-      let locked = 0;
-      let approval = 0;
-      for (const t of threads) {
-        if (t.live === true || (t.live !== false && t.remote_node_id)) online++;
-        if (callPartnerByThread.has(t.id)) calling++;
-        if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
-          locked++;
-        }
-        if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
+  // Server-driven verdict only: the filter bar keeps its clean labels and only
+  // needs to know whether locked / pending-approval states exist at all.
+  const { totalLockedCount, totalApprovalCount } = useMemo(() => {
+    let locked = 0;
+    let approval = 0;
+    for (const t of threads) {
+      if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
+        locked++;
       }
-      return {
-        totalOnlineCount: online,
-        totalCallingCount: calling,
-        totalLockedCount: locked,
-        totalApprovalCount: approval,
-      };
-    }, [threads, callPartnerByThread, pendingCallThreadIds]);
+      if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
+    }
+    return { totalLockedCount: locked, totalApprovalCount: approval };
+  }, [threads, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
@@ -616,10 +605,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         <div className="grid grid-cols-4 gap-1 border-b border-line px-2 py-1.5">
           {(
             [
-              { id: "all", label: `在线 ${totalOnlineCount}`, accent: false },
-              { id: "locked", label: `已锁 ${totalLockedCount}`, accent: totalLockedCount > 0 },
-              { id: "calling", label: `通话 ${totalCallingCount}`, accent: false },
-              { id: "approval", label: `待批 ${totalApprovalCount}`, accent: totalApprovalCount > 0 },
+              { id: "all", label: "在线", accent: false, dot: false },
+              { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
+              { id: "calling", label: "通话", accent: false, dot: false },
+              { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
             ] as const
           ).map((item) => {
             const active = filter === item.id;
@@ -629,7 +618,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 type="button"
                 data-testid={`sidebar-filter-${item.id}`}
                 onClick={() => setFilter(item.id)}
-                className={`h-6 rounded-[5px] border text-2xs transition-colors ${
+                className={`inline-flex h-6 items-center justify-center gap-1 rounded-[5px] border text-2xs transition-colors ${
                   active
                     ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
                     : item.accent
@@ -637,7 +626,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
                 }`}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {item.dot && <span className="h-1.5 w-1.5 rounded-full bg-warning" />}
               </button>
             );
           })}
@@ -697,12 +687,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               aria-label="活跃与待处理会话"
               className="space-y-1 border-b border-line pb-2"
             >
-              <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
+              <div className="flex items-center px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-1.5 w-1.5 rounded-full bg-success" />
                   <span>活跃与待处理</span>
                 </span>
-                <span className="font-mono tabular-nums">{liveInboxThreads.length}</span>
               </div>
               <div className="space-y-0.5">
                 {liveInboxThreads.map((thread) => {
@@ -838,7 +827,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             const allDirs = Array.from(hostGroup.dirs.values());
             const primaryDirs = allDirs.filter((d) => !d.isNoise);
             const noiseDirs = allDirs.filter((d) => d.isNoise);
-            const hostCount = allDirs.reduce((sum, d) => sum + d.threads.length, 0);
             const otherOpen =
               filter !== "all" || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
 
@@ -893,19 +881,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     >
                       <ProjectDirBadge name={dirGroup.dirName} />
                       <span className="truncate">{dirGroup.dirName}</span>
-                      {hasThreads && (
-                        <span
-                          className={`ml-auto font-mono text-2xs text-ink-faint tabular-nums transition-opacity duration-150 ${
-                            !hostGroup.isRemote
-                              ? anyPopoverOpen
-                                ? "opacity-0"
-                                : "group-hover/dir:opacity-0 group-focus-within/dir:opacity-0"
-                              : ""
-                          }`}
-                        >
-                          {dirGroup.threads.length}
-                        </span>
-                      )}
                     </button>
                     {!hostGroup.isRemote && (
                       <div
@@ -1002,21 +977,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           );
                         })}
                         <div className="my-1 border-t border-line" />
-                        {canImport && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            data-testid={`quick-launch-import-${dirGroup.dirName}`}
-                            onClick={() => {
-                              setOpenQuickLaunchDirKey(null);
-                              onOpenImportSessions!(dirGroup.dirPath);
-                            }}
-                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
-                          >
-                            <Download className="h-3.5 w-3.5 text-ink-faint" />
-                            <span>导入已有 CLI 会话…</span>
-                          </button>
-                        )}
                         <button
                           type="button"
                           role="menuitem"
@@ -1162,13 +1122,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                       <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
                                         远程
                                       </span>
-                                    ) : thread.kind === "external" && isOnline ? (
-                                      <span
-                                        data-testid={`external-badge-${thread.id}`}
-                                        className="shrink-0 rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint"
-                                      >
-                                        Hook
-                                      </span>
                                     ) : null}
                                   </div>
 
@@ -1289,7 +1242,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       )}
                       <span className="truncate">
                         {singleLocalHost
-                          ? `项目工作区 · ${hostGroup.host}`
+                          ? "项目工作区"
                           : `${hostGroup.host} · ${hostGroup.isRemote ? "远程" : "本机"}`}
                       </span>
                       {hostGroup.isRemote &&
@@ -1302,9 +1255,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             已断线 · 只读锁定
                           </span>
                         )}
-                    </span>
-                    <span className="font-mono text-2xs text-ink-faint tabular-nums">
-                      {hostCount}
                     </span>
                   </button>
                   {!hostGroup.isRemote && onOpenAddProject && (
@@ -1339,10 +1289,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                                   [hostKey]: !prev[hostKey],
                                 }))
                               }
-                              className="flex w-full items-center justify-between gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                              className="flex w-full items-center gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
                             >
                               <span>其他目录</span>
-                              <span className="font-mono tabular-nums">{noiseDirs.length}</span>
                             </button>
                           )}
                           {otherOpen && (
@@ -1359,23 +1308,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             );
           })}
         </div>
-
-        {/* Session import footer: clean modal launcher when provided */}
-        {onOpenImportSessions && (
-          <div className="shrink-0 border-t border-line p-2">
-            <button
-              type="button"
-              data-testid="sidebar-import-sessions-btn"
-              onClick={() => onOpenImportSessions(null)}
-              className="flex h-7 w-full items-center justify-between gap-1.5 rounded-md border border-line bg-elev px-2.5 text-2xs font-medium text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink transition-colors"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Download className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-                <span>导入会话</span>
-              </span>
-            </button>
-          </div>
-        )}
       </div>
     </aside>
   );
