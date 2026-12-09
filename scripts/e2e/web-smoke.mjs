@@ -54,6 +54,7 @@ await withWorkspaceFixture(async ({ web, request }) => {
       const historyApi = (await request("/mesh/calls?status=history")).calls;
       assert.ok(historyApi.some((c) => c.question === "M1-B 冒烟清单在哪台机器跑？"));
       await byId("rail-settings-btn").click();
+      await byId("settings-nav-projects").click();
       await byId("settings-projects-section").waitFor();
 
       await byId("rail-graph-btn").click();
