@@ -1,9 +1,11 @@
 import type {
   AgentThread,
   MicaDomainInfo,
+  MicaDomainState,
   MicaPaneInfo,
   MicaScreenFrame,
   MicaWatchEvent,
+  SessionLockState,
 } from "@conflux/shared";
 import { publishLiveEvent, subscribeLiveEvents } from "../event-bus.js";
 import { logger } from "../../log.js";
@@ -187,6 +189,8 @@ export class MicaBridgeService {
   private readonly badgeLockHints = new Map<number, boolean>();
   private readonly manualBadgeHold = new Map<number, number>();
   private readonly screenStreams = new Map<number, ScreenStreamBucket>();
+  private readonly paneDomains = new Map<number, string>();
+  private readonly domainStates = new Map<string, { state: MicaDomainState; updatedAt: string }>();
 
   constructor(db: DB, opts: MicaBridgeOptions = {}) {
     this.db = db;
@@ -235,6 +239,15 @@ export class MicaBridgeService {
         ...(opts.metadata ? { metadata: opts.metadata } : {}),
         ...(opts.workspaceGroup ? { workspace_group: opts.workspaceGroup } : {}),
       });
+      if (pane.domain_id) {
+        this.paneDomains.set(pane.pane_id, pane.domain_id);
+        if (pane.domain_state) {
+          this.domainStates.set(pane.domain_id, {
+            state: pane.domain_state,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
       // Mode 2 semantics: visible opens ensure a Mica GUI window attaches to the new pane.
       if (mode !== "headless" && pane.gui_attached === false) {
         try {
@@ -251,15 +264,19 @@ export class MicaBridgeService {
     return {
       list: async () => {
         if (this.muxConn?.isOpen()) {
-          const panes = await this.muxConn.listPanes();
+          const [panes, domains] = await Promise.all([
+            this.muxConn.listPanes(),
+            this.muxConn.listDomains().catch(() => this.muxConn?.getHelloInfo()?.domains ?? []),
+          ]);
           const hello = this.muxConn.getHelloInfo();
+          this.syncDomainTracking(panes, domains);
           return {
             running: true,
             panes,
             transport: "mux_v2",
             protocol_version: hello?.protocol_version ?? 2,
             gui_attached: panes.some((p) => p.gui_attached === true),
-            domains: hello?.domains ?? [],
+            domains,
           };
         }
         const endpoint = await probeMicaMuxEndpoint(this.createRunner(), {
@@ -279,8 +296,12 @@ export class MicaBridgeService {
           };
         }
         const conn = await this.connectMux(endpoint.ctl_endpoint);
-        const panes = await conn.listPanes();
+        const [panes, domains] = await Promise.all([
+          conn.listPanes(),
+          conn.listDomains().catch(() => conn.getHelloInfo()?.domains ?? []),
+        ]);
         const hello = conn.getHelloInfo();
+        this.syncDomainTracking(panes, domains);
         this.reconcilePanesFromMux(panes);
         return {
           running: true,
@@ -288,7 +309,7 @@ export class MicaBridgeService {
           transport: "mux_v2",
           protocol_version: hello?.protocol_version ?? endpoint.protocol_version,
           gui_attached: panes.some((p) => p.gui_attached === true),
-          domains: hello?.domains ?? [],
+          domains,
         };
       },
 
@@ -354,10 +375,61 @@ export class MicaBridgeService {
 
       listDomains: async (): Promise<MicaDomainInfo[]> => {
         const conn = await this.acquireMuxIfRunning();
-        if (conn) return conn.listDomains();
+        if (conn) {
+          const domains = await conn.listDomains();
+          this.syncDomainTracking([], domains);
+          return domains;
+        }
         return legacy().listDomains();
       },
+
+      reconnectDomain: async (domainId: string): Promise<MicaDomainInfo> => {
+        const conn = await this.acquireMuxIfRunning();
+        if (conn) {
+          const info = await conn.reconnectDomain(domainId);
+          this.domainStates.set(info.domain_id, {
+            state: info.state,
+            updatedAt: new Date().toISOString(),
+          });
+          return info;
+        }
+        return legacy().reconnectDomain(domainId);
+      },
     };
+  }
+
+  /**
+   * Protective disconnect lock for threads bound to a non-local Mica domain
+   * whose SSH/WSL transport is currently disconnected or reconnecting.
+   */
+  getDomainDisconnectLock(paneId: number | null | undefined): SessionLockState | null {
+    if (paneId == null) return null;
+    const domainId = this.paneDomains.get(paneId);
+    if (!domainId || domainId === "local") return null;
+    const entry = this.domainStates.get(domainId);
+    if (!entry || entry.state === "connected") return null;
+    return {
+      locked: true,
+      reason: "remote_disconnected",
+      source: "local_scanner",
+      host: domainId,
+      updated_at: entry.updatedAt,
+    };
+  }
+
+  private syncDomainTracking(panes: MicaPaneInfo[], domains: MicaDomainInfo[]): void {
+    const now = new Date().toISOString();
+    for (const dom of domains) {
+      this.domainStates.set(dom.domain_id, { state: dom.state, updatedAt: now });
+    }
+    for (const pane of panes) {
+      if (pane.domain_id) {
+        this.paneDomains.set(pane.pane_id, pane.domain_id);
+        if (pane.domain_state && !this.domainStates.has(pane.domain_id)) {
+          this.domainStates.set(pane.domain_id, { state: pane.domain_state, updatedAt: now });
+        }
+      }
+    }
   }
 
   /**
@@ -759,7 +831,58 @@ export class MicaBridgeService {
       return;
     }
 
-    if (ev.type === "gui_attach_changed" || ev.type === "domain_state_changed") {
+    if (ev.type === "gui_attach_changed") {
+      publishLiveEvent({
+        type: "mica.updated",
+        payload: { event: ev },
+      });
+      return;
+    }
+
+    if (ev.type === "domain_state_changed") {
+      const domainId = ev.domain_id;
+      const state = ev.state;
+      const now = new Date().toISOString();
+      if (domainId && state) {
+        this.domainStates.set(domainId, { state, updatedAt: now });
+        const affectedPaneIds = new Set<number>(ev.affected_pane_ids ?? []);
+        for (const [paneId, dom] of this.paneDomains.entries()) {
+          if (dom === domainId) affectedPaneIds.add(paneId);
+        }
+        for (const paneId of affectedPaneIds) {
+          this.paneDomains.set(paneId, domainId);
+          for (const thread of listThreadsByMicaPane(this.db, paneId)) {
+            const lock: SessionLockState =
+              state === "connected"
+                ? {
+                    locked: false,
+                    reason: null,
+                    source: "local_scanner",
+                    host: domainId,
+                    updated_at: now,
+                  }
+                : {
+                    locked: true,
+                    reason: "remote_disconnected",
+                    source: "local_scanner",
+                    host: domainId,
+                    updated_at: now,
+                  };
+            publishLiveEvent({
+              type: "session.lock_changed",
+              project_id: thread.project_id,
+              thread_id: thread.id,
+              payload: { lock, domain_id: domainId, pane_id: paneId },
+            });
+            publishLiveEvent({
+              type: "mica.updated",
+              project_id: thread.project_id,
+              thread_id: thread.id,
+              payload: { event: ev, pane_id: paneId },
+            });
+          }
+        }
+      }
       publishLiveEvent({
         type: "mica.updated",
         payload: { event: ev },
@@ -768,6 +891,15 @@ export class MicaBridgeService {
     }
 
     if (ev.type === "pane_created" && ev.pane) {
+      if (ev.pane.domain_id) {
+        this.paneDomains.set(ev.pane.pane_id, ev.pane.domain_id);
+        if (ev.pane.domain_state) {
+          this.domainStates.set(ev.pane.domain_id, {
+            state: ev.pane.domain_state,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
       this.rebindPaneFromMetadata(ev.pane);
     }
 
@@ -779,6 +911,7 @@ export class MicaBridgeService {
       this.badgeLockHints.delete(ev.pane_id);
       this.manualBadgeHold.delete(ev.pane_id);
       this.screenStreams.delete(ev.pane_id);
+      this.paneDomains.delete(ev.pane_id);
       unbindMicaPane(this.db, ev.pane_id, ev.reason ?? "pane_closed");
       if (listMicaBoundThreads(this.db).length === 0 && this.screenStreams.size === 0) {
         this.watchHandle?.kill();
@@ -870,6 +1003,8 @@ export class MicaBridgeService {
     this.badgeLockHints.clear();
     this.manualBadgeHold.clear();
     this.screenStreams.clear();
+    this.paneDomains.clear();
+    this.domainStates.clear();
     this.reconnectTimer = null;
     this.probeTimer = null;
 

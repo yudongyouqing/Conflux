@@ -62,6 +62,7 @@ class MockMicaMuxServer {
   private server: Server | null = null;
   private readonly clients = new Set<Socket>();
   readonly panes = new Map<number, MicaPaneInfo>();
+  readonly domains = new Map<string, MicaDomainInfo>([["local", makeLocalDomain()]]);
   readonly calls: RecordedRpc[] = [];
   nextPaneId = 100;
   seq = 10;
@@ -139,27 +140,65 @@ class MockMicaMuxServer {
             protocol_version: 2,
             server_version: "1.6.0-test",
             current_seq: this.seq,
-            domains: [makeLocalDomain()],
+            domains: [...this.domains.values()],
           },
         });
         return;
 
       case "domain.list":
-        this.writeResponse(socket, { id: req.id, ok: true, result: [makeLocalDomain()] });
+        this.writeResponse(socket, { id: req.id, ok: true, result: [...this.domains.values()] });
         return;
+
+      case "domain.reconnect": {
+        const domainId = typeof params.domain_id === "string" ? params.domain_id : "";
+        const dom = this.domains.get(domainId);
+        if (!dom) {
+          this.writeResponse(socket, {
+            id: req.id,
+            ok: false,
+            error: { code: "bad_target", message: `unknown domain ${domainId}` },
+          });
+          return;
+        }
+        dom.state = "connected";
+        const affected: number[] = [];
+        for (const p of this.panes.values()) {
+          if (p.domain_id === domainId) {
+            p.domain_state = "connected";
+            affected.push(p.pane_id);
+          }
+        }
+        this.writeResponse(socket, { id: req.id, ok: true, result: dom });
+        this.pushEvent("domain_state_changed", {
+          domain_id: domainId,
+          state: "connected",
+          affected_pane_ids: affected,
+        });
+        return;
+      }
 
       case "pane.list":
         this.writeResponse(socket, { id: req.id, ok: true, result: [...this.panes.values()] });
         return;
 
       case "pane.spawn": {
+        const domainId = typeof params.domain_id === "string" ? params.domain_id : "local";
+        const dom = this.domains.get(domainId);
+        if (!dom) {
+          this.writeResponse(socket, {
+            id: req.id,
+            ok: false,
+            error: { code: "domain_unsupported", message: `unknown domain ${domainId}` },
+          });
+          return;
+        }
         const paneId = this.nextPaneId++;
         const pane: MicaPaneInfo = {
           pane_id: paneId,
-          domain_id: typeof params.domain_id === "string" ? params.domain_id : "local",
-          domain_kind: "local",
-          domain_state: "connected",
-          path_style: process.platform === "win32" ? "windows" : "posix",
+          domain_id: dom.domain_id,
+          domain_kind: dom.kind,
+          domain_state: dom.state,
+          path_style: dom.path_style,
           gui_attached: false,
           window_id: null,
           tab_index: null,
@@ -169,8 +208,11 @@ class MockMicaMuxServer {
           pid: 50000 + paneId,
           foreground_process: null,
           cwd: typeof params.cwd === "string" ? params.cwd : null,
-          host_mapped_cwd: null,
-          title: "PowerShell",
+          host_mapped_cwd:
+            dom.kind === "wsl" && typeof params.cwd === "string"
+              ? `\\\\wsl.localhost\\Ubuntu-24.04${params.cwd.replace(/\//g, "\\")}`
+              : null,
+          title: dom.kind === "local" ? "PowerShell" : "bash",
           is_active: true,
           is_focused: false,
           is_quick_terminal: false,
@@ -649,6 +691,175 @@ test("pane-matcher prioritizes metadata over PID ancestry and isolates non-local
   } finally {
     stopWalCheckpoint(db);
     db.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("mica-mux SSH/WSL domains: list, reconnect, protective disconnect lock, and direct domain open", async () => {
+  resetLiveEventBusForTest();
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-mica-domains-"));
+  const mux = new MockMicaMuxServer();
+  mux.domains.set("wsl:Ubuntu-24.04", {
+    domain_id: "wsl:Ubuntu-24.04",
+    kind: "wsl",
+    state: "connected",
+    os: "linux",
+    path_style: "posix",
+    hostname: "ubuntu-wsl",
+    rtt_ms: 1,
+    capabilities: {
+      env_injection: true,
+      lossless_reconnect: true,
+      kitty_graphics: true,
+      process_inspect: true,
+    },
+  });
+  mux.domains.set("ssh:prod-gpu-01", {
+    domain_id: "ssh:prod-gpu-01",
+    kind: "ssh_mux",
+    state: "connected",
+    os: "linux",
+    path_style: "posix",
+    hostname: "prod-gpu-01",
+    rtt_ms: 22,
+    capabilities: {
+      env_injection: true,
+      lossless_reconnect: true,
+      kitty_graphics: true,
+      process_inspect: true,
+    },
+  });
+
+  const runnerState = { running: true, startedDaemonCount: 0 };
+  let app: FastifyInstance | null = null;
+
+  try {
+    await mux.start();
+    const port = await getFreePort();
+    app = await startHttpServer({
+      host: "127.0.0.1",
+      port,
+      overrideDataDir: dataDir,
+      micaBridgeOptions: {
+        createRunner: () => createEndpointRunner(mux.endpoint, runnerState),
+        badgeDebounceMs: 20,
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. GET /mica/domains returns all registered local/WSL/SSH domains.
+    const domainsRes = (await fetch(`${baseUrl}/mica/domains`).then((r) => r.json())) as {
+      running: boolean;
+      domains: MicaDomainInfo[];
+    };
+    assert.equal(domainsRes.running, true);
+    assert.deepEqual(
+      domainsRes.domains.map((d) => d.domain_id),
+      ["local", "wsl:Ubuntu-24.04", "ssh:prod-gpu-01"],
+    );
+
+    // 2. Local thread spawns into ssh:prod-gpu-01 domain.
+    const db = openDb({ dataDir, dbPath: join(dataDir, "conflux-v2.db") });
+    const thread = insertThread(db, {
+      name: "gpu-trainer",
+      kind: "managed",
+      runtime: "claude",
+      workdir: dataDir,
+    });
+    const openRes = await fetch(`${baseUrl}/threads/${thread.id}/mica/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "headless", domain_id: "ssh:prod-gpu-01", cwd: "/home/ubuntu/train" }),
+    });
+    assert.equal(openRes.status, 200);
+    const openBody = (await openRes.json()) as { pane: MicaPaneInfo };
+    assert.equal(openBody.pane.domain_id, "ssh:prod-gpu-01");
+    assert.equal(openBody.pane.path_style, "posix");
+    assert.equal(openBody.pane.cwd, "/home/ubuntu/train");
+
+    // 3. domain_state_changed("disconnected") engages protective remote_disconnected lock on the thread.
+    const gpuDomain = mux.domains.get("ssh:prod-gpu-01")!;
+    gpuDomain.state = "disconnected";
+    mux.pushEvent("domain_state_changed", {
+      domain_id: "ssh:prod-gpu-01",
+      state: "disconnected",
+      affected_pane_ids: [openBody.pane.pane_id],
+    });
+    let detailLocked: { thread: { lock?: { locked: boolean; reason: string | null; host: string } } } | null = null;
+    const lockDeadline = Date.now() + 2_000;
+    while (Date.now() < lockDeadline) {
+      const candidate = (await fetch(`${baseUrl}/threads/${thread.id}`).then((r) => r.json())) as {
+        thread: { lock?: { locked: boolean; reason: string | null; host: string } };
+      };
+      if (candidate.thread.lock?.locked === true) {
+        detailLocked = candidate;
+        break;
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 25);
+        t.unref?.();
+      });
+    }
+    assert.ok(detailLocked, "expected protective disconnect lock to engage");
+    assert.equal(detailLocked.thread.lock?.locked, true);
+    assert.equal(detailLocked.thread.lock?.reason, "remote_disconnected");
+    assert.equal(detailLocked.thread.lock?.host, "ssh:prod-gpu-01");
+
+    // 4. POST /mica/domains/reconnect brings domain back to connected and clears the protective lock.
+    const reconnectRes = await fetch(`${baseUrl}/mica/domains/reconnect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain_id: "ssh:prod-gpu-01" }),
+    });
+    assert.equal(reconnectRes.status, 200);
+    const reconnectBody = (await reconnectRes.json()) as { domain: MicaDomainInfo };
+    assert.equal(reconnectBody.domain.state, "connected");
+
+    await waitForCondition(() => mux.calls.some((c) => c.method === "domain.reconnect"));
+    const detailUnlocked = (await fetch(`${baseUrl}/threads/${thread.id}`).then((r) => r.json())) as {
+      thread: { lock?: { locked: boolean } };
+    };
+    assert.notEqual(detailUnlocked.thread.lock?.locked, true);
+
+    // 5. POST /mica/domains/open supports direct Federation-to-Mica SSH jump at POSIX workdir.
+    const jumpRes = await fetch(`${baseUrl}/mica/domains/open`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        domain_id: "ssh:prod-gpu-01",
+        cwd: "/srv/remote-app",
+        mode: "tab",
+        title: "Remote Claude",
+      }),
+    });
+    assert.equal(jumpRes.status, 200);
+    const jumpBody = (await jumpRes.json()) as { pane: MicaPaneInfo };
+    assert.equal(jumpBody.pane.domain_id, "ssh:prod-gpu-01");
+    assert.equal(jumpBody.pane.cwd, "/srv/remote-app");
+    assert.ok(
+      mux.calls.some(
+        (c) => c.method === "pane.set_title" && c.params.pane_id === jumpBody.pane.pane_id && c.params.set === "Remote Claude",
+      ),
+    );
+
+    // 6. Unknown domain reconnect returns 404 via standard error envelope.
+    const missingDomRes = await fetch(`${baseUrl}/mica/domains/reconnect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain_id: "ssh:does-not-exist" }),
+    });
+    assert.equal(missingDomRes.status, 404);
+
+    // 7. pane_closed(reason="domain_lost") unbinds cleanly.
+    mux.panes.delete(openBody.pane.pane_id);
+    mux.pushEvent("pane_closed", { pane_id: openBody.pane.pane_id, reason: "domain_lost" });
+    await waitForCondition(() => getThread(db, thread.id)?.mica_pane_id === null);
+
+    stopWalCheckpoint(db);
+    db.close();
+  } finally {
+    if (app) await app.close();
+    await mux.stop();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

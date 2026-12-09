@@ -432,13 +432,23 @@ export class MicaMuxConnection {
     return this.request<MicaDomainInfo[]>("domain.list", {}, MICA_TIMEOUTS.list);
   }
 
+  reconnectDomain(domainId: string): Promise<MicaDomainInfo> {
+    return this.request<MicaDomainInfo>(
+      "domain.reconnect",
+      { domain_id: domainId },
+      MICA_TIMEOUTS.spawnPane,
+    );
+  }
+
   listPanes(filter: { domain_id?: string; owner?: MicaPaneOwner } = {}): Promise<MicaPaneInfo[]> {
     return this.request<MicaPaneInfo[]>("pane.list", filter as Record<string, unknown>, MICA_TIMEOUTS.list);
   }
 
   spawnPane(params: MicaMuxSpawnParams): Promise<MicaPaneInfo> {
+    const { cwd, ...rest } = params;
     const cleanParams: Record<string, unknown> = {
-      ...params,
+      ...rest,
+      ...(cwd && cwd.trim() ? { cwd: cwd.trim() } : {}),
       env: filterMuxEnv(params.env),
     };
     return this.request<MicaPaneInfo>("pane.spawn", cleanParams, MICA_TIMEOUTS.spawnPane);

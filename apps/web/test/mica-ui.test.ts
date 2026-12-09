@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { AgentThread, MicaPaneInfo, MicaScreenFrame } from "@conflux/shared";
+import type { AgentThread, MicaDomainInfo, MicaPaneInfo, MicaScreenFrame } from "@conflux/shared";
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
   url: "http://localhost:3121/",
@@ -27,7 +27,9 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 }
 
 const { act, cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
-const { WorkspaceToolPane } = await import("../src/components/WorkspaceToolPane.tsx");
+const { WorkspaceToolPane, matchMicaSshDomainForHost } = await import(
+  "../src/components/WorkspaceToolPane.tsx"
+);
 
 const { useLiveEvents } = await import("../src/use-live-events.ts");
 const { applyMicaScreenFrame } = await import("../src/hooks.ts");
@@ -782,5 +784,194 @@ describe("Mica split open and remote-session guard", () => {
       if (prevEventSource === undefined) delete g.EventSource;
       else g.EventSource = prevEventSource;
     }
+  });
+
+  it("matchMicaSshDomainForHost matches Tailscale FQDN/short host/alias and prefers ssh_mux over ssh_raw", () => {
+    const domains: MicaDomainInfo[] = [
+      {
+        domain_id: "local",
+        kind: "local",
+        state: "connected",
+        os: "windows",
+        path_style: "windows",
+        hostname: "prod-gpu-01",
+        rtt_ms: 0,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: false, process_inspect: true },
+      },
+      {
+        domain_id: "ssh:prod-gpu-raw",
+        kind: "ssh_raw",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 30,
+        capabilities: { env_injection: false, lossless_reconnect: false, kitty_graphics: false, process_inspect: false },
+      },
+      {
+        domain_id: "ssh:prod-gpu-01",
+        kind: "ssh_mux",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 18,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+      },
+    ];
+    assert.equal(matchMicaSshDomainForHost("prod-gpu-01.tail123.ts.net", domains)?.domain_id, "ssh:prod-gpu-01");
+    assert.equal(matchMicaSshDomainForHost("unmatched-host", domains), null);
+  });
+
+  it("federated remote thread offers one-click Mica SSH jump when a matching SSH domain exists", async () => {
+    const thread = makeThread({
+      id: "remote::node-gpu::thread-4",
+      host: "prod-gpu-01.tail123.ts.net",
+      workdir: "/home/ubuntu/train",
+      name: "Train v4",
+    }) as AgentThread & { remote_node_id?: string | null };
+    thread.remote_node_id = "node-gpu";
+
+    const domains: MicaDomainInfo[] = [
+      {
+        domain_id: "ssh:prod-gpu-01",
+        kind: "ssh_mux",
+        state: "connected",
+        os: "linux",
+        path_style: "posix",
+        hostname: "prod-gpu-01",
+        rtt_ms: 18,
+        capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+      },
+    ];
+    const calls: CapturedCall[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/domains/open")) {
+        return Response.json({ pane: makePane(42, { domain_id: "ssh:prod-gpu-01" }) });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          micaDomains: domains,
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    const jumpBtn = await waitFor(() => view.getByTestId("remote-mica-ssh-open-btn"));
+    assert.match(jumpBtn.textContent ?? "", /ssh:prod-gpu-01/);
+    assert.match(view.getByTestId("remote-mica-ssh-meta").textContent ?? "", /RTT 18ms/);
+
+    fireEvent.click(jumpBtn);
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/mica/domains/open") &&
+            (c.body as { domain_id?: string; cwd?: string } | null)?.domain_id === "ssh:prod-gpu-01" &&
+            (c.body as { cwd?: string } | null)?.cwd === "/home/ubuntu/train",
+        ),
+      ),
+    );
+    await waitFor(() =>
+      assert.match(view.getByTestId("remote-mica-ssh-notice").textContent ?? "", /pane #42/),
+    );
+  });
+
+  it("bound SSH pane renders domain capsule, OSC 9;4 progress, disconnect banner, and triggers reconnect", async () => {
+    const thread = makeThread({ mica_pane_id: 21 });
+    const calls: CapturedCall[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/mica/status")) {
+        return Response.json({
+          available: true,
+          running: true,
+          executable: "mica",
+          transport: "mux_v2",
+          protocol_version: 2,
+          domains: [
+            {
+              domain_id: "ssh:prod-gpu-01",
+              kind: "ssh_mux",
+              state: "disconnected",
+              os: "linux",
+              path_style: "posix",
+              hostname: "prod-gpu-01",
+              rtt_ms: 24,
+              capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+            },
+          ],
+          panes: [
+            makePane(21, {
+              domain_id: "ssh:prod-gpu-01",
+              domain_kind: "ssh_mux",
+              domain_state: "disconnected",
+              path_style: "posix",
+              progress: { state: "normal", value: 68 },
+            }),
+          ],
+        });
+      }
+      if (url.endsWith("/mica/domains/reconnect")) {
+        return Response.json({
+          domain: {
+            domain_id: "ssh:prod-gpu-01",
+            kind: "ssh_mux",
+            state: "connected",
+            os: "linux",
+            path_style: "posix",
+            hostname: "prod-gpu-01",
+            rtt_ms: 20,
+            capabilities: { env_injection: true, lossless_reconnect: true, kitty_graphics: true, process_inspect: true },
+          },
+        });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("mica-domain-capsule")));
+    assert.match(view.getByTestId("mica-domain-capsule").textContent ?? "", /ssh:prod-gpu-01/);
+    assert.equal(view.getByTestId("mica-progress-badge").textContent, "68%");
+    assert.ok(view.getByTestId("mica-domain-disconnect-banner"));
+
+    fireEvent.click(view.getByTestId("mica-domain-reconnect-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/mica/domains/reconnect") &&
+            (c.body as { domain_id?: string } | null)?.domain_id === "ssh:prod-gpu-01",
+        ),
+      ),
+    );
   });
 });
