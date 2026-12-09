@@ -27,7 +27,7 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
-import { RuntimeBadge, runtimeDisplayLabel, sourceVariantTag } from "./components/brand-icons";
+import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
 const AddProjectModal = lazy(() =>
@@ -458,7 +458,7 @@ export default function App() {
                       {shortDirName(activeThread.workdir)} /{" "}
                       {activeThread.worktree_branch ||
                         activeThread.base_branch ||
-                        runtimeDisplayLabel(activeThread.runtime, activeThread.source_variant)}
+                        runtimeBaseLabel(activeThread.runtime)}
                     </span>
                   )}
                   {activeThread &&
