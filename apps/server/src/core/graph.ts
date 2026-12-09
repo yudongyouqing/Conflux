@@ -77,9 +77,19 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
   const manager = getThreadManager();
   const allThreads = manager ? manager.listDecoratedThreads() : listThreads(db);
   const nowMs = Date.now();
+  const liveIds = new Set(
+    allThreads.filter((t) => isThreadCurrentlyLive(t, nowMs)).map((t) => t.id),
+  );
+  // Delegated workers stay inspectable in the graph while live OR while their
+  // orchestrator parent is live, so completed delegations remain visible right
+  // next to the thread that spawned them.
   const threads = opts.includeOffline
     ? allThreads
-    : allThreads.filter((t) => isThreadCurrentlyLive(t, nowMs));
+    : allThreads.filter(
+        (t) =>
+          liveIds.has(t.id) ||
+          (t.origin === "delegated" && t.parent_thread_id ? liveIds.has(t.parent_thread_id) : false),
+      );
 
   const stmts = getGraphStmts(db);
   const ctxCounts = new Map<string, number>();
@@ -104,6 +114,8 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
     context_count: ctxCounts.get(t.id) ?? 0,
     room_ids: t.room_ids ?? [],
     live: isThreadCurrentlyLive(t, nowMs),
+    origin: t.origin ?? "managed",
+    parent_thread_id: t.parent_thread_id ?? null,
   }));
 
   const rawEdges = stmts.edgesWithLastMessage.all() as RawGraphEdgeRow[];

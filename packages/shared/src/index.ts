@@ -191,7 +191,44 @@ export interface AgentThread {
 
 export type TakeoverMode = "resume_wait" | "worktree_fork";
 
-export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote";
+export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote" | "delegated";
+
+// ---- Native multi-agent delegation (orchestrator -> worker threads) ----
+
+export type DelegationMode = "implement" | "read_only";
+
+export type DelegationStatus =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+/** Full outcome snapshot of one delegated run, returned by `get_delegation_result`. */
+export interface DelegationResult {
+  thread_id: string;
+  run_id: number | null;
+  parent_thread_id: string | null;
+  runtime: RuntimeId;
+  cwd: string;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  mode: DelegationMode;
+  approval_mode: ApprovalMode;
+  use_worktree: boolean;
+  status: DelegationStatus;
+  final_message: string | null;
+  touched_files: string[];
+  diff_stat: string | null;
+  diff: string | null;
+  diff_truncated: boolean;
+  read_only_violation: boolean;
+  unexpected_files: string[];
+  error_code: string | null;
+  created_at: string | null;
+  finished_at: string | null;
+}
 
 export type SessionLockReason =
   | "running_turn"
@@ -733,6 +770,10 @@ export interface GraphNode {
    * local threads and on payloads from older versions.
    */
   remote_node_id?: string | null;
+  /** How the thread became known to Conflux (delegated = spawned by another local thread). */
+  origin?: ThreadOrigin;
+  /** Delegating orchestrator thread id; present on delegated worker threads. */
+  parent_thread_id?: string | null;
 }
 
 export interface GraphEdge {

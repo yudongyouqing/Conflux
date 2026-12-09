@@ -7,6 +7,7 @@ import type {
   ManagedDeliveryMode,
   RuntimeId,
   ThreadDetailResponse,
+  ThreadOrigin,
   ThreadRun,
   WorkspaceCreateMode,
 } from "@conflux/shared";
@@ -55,6 +56,7 @@ import {
   getThreadCheckpoint,
   heartbeatThread,
   insertThread,
+  isReadOnlyDelegatedThread,
   isValidRuntime,
   listPendingThreadApprovals,
   listQueuedRunIds,
@@ -236,6 +238,14 @@ export class ThreadManager {
     pr_number?: number | string | null;
     parent_thread_id?: string | null;
     initial_prompt?: string | null;
+    /** Provenance tag for the new thread row (defaults to `managed`). */
+    origin?: ThreadOrigin;
+    /**
+     * Read-only delegated workers skip the single-writer directory lock in
+     * direct mode: they cannot write, so they may share cwd with the
+     * orchestrator that spawned them.
+     */
+    read_only?: boolean;
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
       throw Object.assign(new Error(`unsupported runtime: ${input.runtime}`), { statusCode: 400 });
@@ -278,7 +288,11 @@ export class ThreadManager {
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
     } else {
-      assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
+      // Direct mode: read-only delegated audit workers may share the caller's
+      // cwd; every other writer still takes the single-writer lock.
+      if (input.read_only !== true) {
+        assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
+      }
     }
 
     const thread = insertThread(this.db, {
@@ -297,6 +311,7 @@ export class ThreadManager {
       instructions: input.instructions ?? null,
       extra_env: input.extra_env ?? null,
       parent_thread_id: input.parent_thread_id ?? null,
+      origin: input.origin ?? "managed",
     });
 
     try {
@@ -377,7 +392,7 @@ export class ThreadManager {
     if (this.live.has(threadId)) {
       return this.decorateThread(thread);
     }
-    if (!thread.worktree_path) {
+    if (!thread.worktree_path && !isReadOnlyDelegatedThread(this.db, thread)) {
       assertDirectoryWritable(this.db, thread.workdir, {
         excludeThreadId: thread.id,
         liveThreadIds: this.getLiveThreadIds(),

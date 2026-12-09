@@ -659,4 +659,164 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     assert.equal(closed, 1);
   });
+
+  it("WorkspaceSidebar keeps delegated workers out of Zone 2 folders and Zone 1 inbox unless they need a human", () => {
+    const projects: Project[] = [
+      {
+        id: 1,
+        name: "my-app",
+        root_path: "C:\\Projects\\my-app",
+        default_branch: "main",
+        is_git_repo: true,
+        created_at: "2026-11-26T00:00:00Z",
+        updated_at: "2026-11-26T00:00:00Z",
+      },
+    ];
+    const orchestrator = makeThread();
+    const delegatedWorker = makeThread({
+      id: "delegated-worker-1",
+      name: "[委派] claude-my-app",
+      origin: "delegated",
+      parent_thread_id: orchestrator.id,
+      state: "running",
+      pending_approvals: 0,
+    });
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ nodes: [] }), { status: 200 })) as typeof fetch;
+
+    // Quiet auto-mode worker: invisible in Zone 2 project folders AND Zone 1 inbox.
+    const quiet = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [orchestrator, delegatedWorker],
+          activeCalls: [],
+          activeThreadId: orchestrator.id,
+          localHostname: "yuqi",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+    assert.ok(quiet.getByTestId("sidebar-thread-claude-yuqi"));
+    assert.equal(quiet.queryByTestId("sidebar-thread-delegated-worker-1"), null);
+    assert.equal(quiet.queryByTestId("inbox-thread-delegated-worker-1"), null);
+    quiet.unmount();
+
+    // ask-mode worker with a pending approval pops into Zone 1 for 1-click review.
+    const waiting = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [
+            orchestrator,
+            makeThread({
+              id: "delegated-worker-1",
+              name: "[委派] claude-my-app",
+              origin: "delegated",
+              parent_thread_id: orchestrator.id,
+              state: "waiting_approval",
+              pending_approvals: 1,
+            }),
+          ],
+          activeCalls: [],
+          activeThreadId: orchestrator.id,
+          localHostname: "yuqi",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+    assert.ok(waiting.getByTestId("inbox-thread-delegated-worker-1"));
+    assert.ok(waiting.getByTestId("inbox-approval-badge-delegated-worker-1"));
+    // ...but still never clutters the curated Zone 2 project folder.
+    assert.equal(waiting.queryByTestId("sidebar-thread-delegated-worker-1"), null);
+    waiting.unmount();
+
+    // Opening the worker makes it reachable in Zone 2 while active.
+    const opened = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects,
+          threads: [orchestrator, delegatedWorker],
+          activeCalls: [],
+          activeThreadId: "delegated-worker-1",
+          localHostname: "yuqi",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+        }),
+      ),
+    );
+    assert.ok(opened.getByTestId("sidebar-thread-delegated-worker-1"));
+  });
+
+  it("LiveMeshGraph renders delegated worker nodes with the 委派 badge", () => {
+    const graph: Graph = {
+      nodes: [
+        {
+          id: "claude-yuqi",
+          name: "Claude · 后端",
+          kind: "managed",
+          runtime: "claude",
+          state: "idle",
+          host: "yuqi",
+          incoming_call_mode: "auto",
+          project_id: 1,
+          project_name: "my-app",
+          workdir: "C:\\Projects\\my-app",
+          worktree_branch: "feat/auth",
+          pending_approvals: 0,
+          context_count: 0,
+          room_ids: [],
+          live: true,
+          origin: "managed",
+          parent_thread_id: null,
+        },
+        {
+          id: "delegated-worker-1",
+          name: "[委派] claude-my-app",
+          kind: "managed",
+          runtime: "claude",
+          state: "running",
+          host: "yuqi",
+          incoming_call_mode: "auto",
+          project_id: 1,
+          project_name: "my-app",
+          workdir: "C:\\Projects\\my-app",
+          worktree_branch: "conflux/delegated-abc123",
+          pending_approvals: 0,
+          context_count: 0,
+          room_ids: [],
+          live: true,
+          origin: "delegated",
+          parent_thread_id: "claude-yuqi",
+        },
+      ],
+      edges: [],
+    };
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ calls: [] }), { status: 200 })) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(LiveMeshGraph, {
+          graph,
+          activeCalls: [],
+          allCalls: [],
+          localHostname: "yuqi",
+          onEnterWorkspace: () => {},
+        }),
+      ),
+    );
+
+    assert.ok(view.getByTestId("mesh-node-delegated-worker-1"));
+    const badge = view.getByTestId("mesh-delegated-badge-delegated-worker-1");
+    assert.match(badge.textContent ?? "", /委派/);
+    // The orchestrator node carries no delegation marker.
+    assert.equal(view.queryByTestId("mesh-delegated-badge-claude-yuqi"), null);
+    assert.match(view.getByTestId("mesh-node-delegated-worker-1").textContent ?? "", /委派 Worker/);
+  });
 });

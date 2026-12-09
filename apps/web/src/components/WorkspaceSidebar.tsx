@@ -343,16 +343,21 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
-  // that need attention or are currently open/live right at the top.
+  // that need attention or are currently open/live right at the top. Delegated
+  // workers stay quiet here unless they genuinely need a human (pending
+  // approval / awaiting call) — monitoring lives in the Live Mesh Graph.
   const liveInboxThreads = useMemo(() => {
     if (filter !== "all") return [];
     const items = scopedThreads.filter(
       (t) =>
-        (t.pending_approvals ?? 0) > 0 ||
-        pendingCallThreadIds.has(t.id) ||
-        callPartnerByThread.has(t.id) ||
-        isThreadLocked(t) ||
-        isServerOnline(t),
+        (t.origin === "delegated"
+          ? (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)
+          : true) &&
+        ((t.pending_approvals ?? 0) > 0 ||
+          pendingCallThreadIds.has(t.id) ||
+          callPartnerByThread.has(t.id) ||
+          isThreadLocked(t) ||
+          isServerOnline(t)),
     );
     return items.sort((a, b) => {
       const aUrgent =
@@ -487,6 +492,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
 
     for (const thread of visibleThreads) {
+      // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
+      // project folders — they are monitored in the Live Mesh Graph and only
+      // become reachable here when the user explicitly opens one.
+      if (thread.origin === "delegated" && thread.id !== activeThreadId) {
+        continue;
+      }
       const hostEntry = entryFor(thread);
       const rawDirPath = baseWorkdirKey(thread, projectsById);
       const matchedProj =
@@ -755,7 +766,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           </span>
                         </span>
                         {pendingTotal > 0 ? (
-                          <span className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning">
+                          <span
+                            data-testid={`inbox-approval-badge-${thread.id}`}
+                            className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
+                          >
                             待批 {pendingTotal}
                           </span>
                         ) : isLocked ? (
