@@ -5,6 +5,7 @@ export default defineConfig({
   base: '/Conflux/',
   cleanUrls: true,
   lastUpdated: true,
+  ignoreDeadLinks: [/CHAT-FIRST-WORKSPACE/],
   srcExclude: [
     'issue-drafts/**',
     'intent/**',
@@ -65,6 +66,7 @@ export default defineConfig({
               { text: '性能基线', link: '/PERFORMANCE' },
             ],
           },
+          { text: '更新日志', link: '/changelog' },
           { text: 'Releases', link: 'https://github.com/yudongyouqing/Conflux/releases' },
         ],
         sidebar: [
@@ -84,6 +86,7 @@ export default defineConfig({
               { text: '迁移指南', link: '/MIGRATION' },
               { text: '故障排查', link: '/TROUBLESHOOTING' },
               { text: '性能基线', link: '/PERFORMANCE' },
+              { text: '更新日志', link: '/changelog' },
             ],
           },
         ],
@@ -128,6 +131,7 @@ export default defineConfig({
               { text: 'Performance Baseline', link: '/PERFORMANCE' },
             ],
           },
+          { text: 'Changelog', link: '/changelog' },
           { text: 'Releases', link: 'https://github.com/yudongyouqing/Conflux/releases' },
         ],
         sidebar: [
@@ -147,6 +151,7 @@ export default defineConfig({
               { text: 'Migration Guide', link: '/MIGRATION' },
               { text: 'Troubleshooting', link: '/TROUBLESHOOTING' },
               { text: 'Performance Baseline', link: '/PERFORMANCE' },
+              { text: 'Changelog', link: '/changelog' },
             ],
           },
         ],

@@ -1,0 +1,33 @@
+# Conflux
+
+> Local-first multi-agent coding workspace unifying Claude Code, Codex CLI, and Antigravity sessions via MCP Peer Mesh, Mica external terminal bridge, and LAN/Tailscale federation. Zero external database, message broker, or hosted control plane.
+
+## Website & Documentation (Chinese / Default)
+
+- [Home](https://yudongyouqing.github.io/Conflux/): Overview, visual tour, OS-aware downloads, and FAQ
+- [Quick Start](https://yudongyouqing.github.io/Conflux/guide/getting-started): Prerequisites, installation, local endpoints, and environment variables
+- [Core Capabilities & Architecture](https://yudongyouqing.github.io/Conflux/guide/architecture): Tauri v2 shell, Fastify server, SQLite WAL, and system layers
+- [MCP & CLI Integration](https://yudongyouqing.github.io/Conflux/guide/mcp-and-cli): Claude Code `.mcp.json`, Codex CLI `.codex/config.toml`, 6 MCP tools, and CLI commands
+- [Federation & Mica Bridge](https://yudongyouqing.github.io/Conflux/guide/federation-and-mica): LAN/Tailscale peer-to-peer federation, SSRF guard, and Mica terminal integration
+
+## Website & Documentation (English)
+
+- [English Home](https://yudongyouqing.github.io/Conflux/en/): English product landing page
+- [Quick Start (EN)](https://yudongyouqing.github.io/Conflux/en/guide/getting-started): Installation and local endpoints
+- [Architecture (EN)](https://yudongyouqing.github.io/Conflux/en/guide/architecture): System architecture and core capabilities
+- [MCP & CLI (EN)](https://yudongyouqing.github.io/Conflux/en/guide/mcp-and-cli): MCP Peer Mesh tools and CLI usage
+- [Federation & Mica (EN)](https://yudongyouqing.github.io/Conflux/en/guide/federation-and-mica): Tailscale federation and Mica bridge
+
+## Reference & Operations
+
+- [New Machine Setup](https://yudongyouqing.github.io/Conflux/SETUP): Bilingual developer environment checklist
+- [Migration Guide](https://yudongyouqing.github.io/Conflux/MIGRATION): Upgrading from legacy `muiltchat` CLI and `MUILTCHAT_*` env vars
+- [Troubleshooting](https://yudongyouqing.github.io/Conflux/TROUBLESHOOTING): Ports, SQLite locks, Tailscale federation, Mica bridge, and recovery
+- [Performance Baseline](https://yudongyouqing.github.io/Conflux/PERFORMANCE): Graph and SQLite performance benchmarks
+- [Changelog](https://yudongyouqing.github.io/Conflux/changelog): Release history
+
+## Repository
+
+- [GitHub Repository](https://github.com/yudongyouqing/Conflux)
+- [GitHub Releases](https://github.com/yudongyouqing/Conflux/releases)
+- [Security Policy](https://github.com/yudongyouqing/Conflux/blob/main/SECURITY.md)

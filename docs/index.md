@@ -47,6 +47,8 @@ features:
     <img class="cfx-dark-only" src="./assets/screenshots/workbench-dark.png" alt="Conflux 多智能体工作台（深色）" />
   </div>
 
+  <DownloadBar locale="zh" />
+
   <div class="cfx-section-head">
     <h2>从拓扑总览到逐行审阅</h2>
     <p>所有截图均由仓库内置 capture rig 在隔离环境中实时渲染生成，支持随主题自动切换明暗双色。</p>
@@ -72,12 +74,27 @@ features:
     </div>
   </div>
 
-  <div class="cfx-cta-band">
-    <h2>一分钟在本地跑起 Conflux</h2>
-    <p>需要 Node.js 22 LTS；构建或打包 Tauri v2 桌面端需要 Rust 工具链。</p>
-    <pre class="cfx-cta-code">git clone https://github.com/yudongyouqing/Conflux.git
-cd Conflux
-npm ci
-npm run dev:desktop</pre>
+  <div class="cfx-section-head">
+    <h2>常见问题</h2>
+    <p>关于本地隐私、多运行时支持与跨机协作的快速解答。</p>
+  </div>
+
+  <div class="cfx-faq-list">
+    <details class="cfx-faq-item">
+      <summary>Conflux 会把我的代码或对话上传到云端吗？</summary>
+      <p>不会。Conflux 是严格的本地优先应用：默认仅监听 <code>127.0.0.1</code>，所有会话索引与通话归档都保存在本机 SQLite WAL（默认 <code>~/.muiltchat/conflux-v2.db</code>），零外部数据库、零遥测上报。</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>支持哪些 AI 编程助手？需要改造现有工具吗？</summary>
+      <p>开箱支持 Claude Code、Codex CLI 与 Antigravity（AGY）的本机实时发现与只读 transcript 同步；配置项目根目录的 <code>.mcp.json</code> 或 <code>.codex/config.toml</code> 后，即可通过 MCP Peer Mesh 让不同运行时的会话互相提问与协作。</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>没有安装 Mica 终端或 Tailscale 也能使用吗？</summary>
+      <p>完全可以。Mica 终端桥接和 LAN / Tailscale 多机联邦都是可选增强能力，未安装时自动优雅降级，单机工作台、拓扑图、Git Diff 审阅与 MCP Peer Mesh 均不受任何影响。</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>开启跨机联邦时如何保证安全性？</summary>
+      <p>跨机监听需显式传入 <code>-H 0.0.0.0</code>；节点探测内置 SSRF 护栏（拒绝公网目标，仅允许本机、私网段与 Tailscale 地址），并支持在两端配置 <code>federation_secret</code> 共享密钥鉴权。</p>
+    </details>
   </div>
 </div>

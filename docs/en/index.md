@@ -47,6 +47,8 @@ features:
     <img class="cfx-dark-only" src="../assets/screenshots/workbench-dark.png" alt="Conflux Multi-Agent Workbench (Dark)" />
   </div>
 
+  <DownloadBar locale="en" />
+
   <div class="cfx-section-head">
     <h2>From Live Topology to Inline Code Review</h2>
     <p>Screenshots are rendered live by the repository's isolated capture rig and automatically follow your light or dark theme.</p>
@@ -72,12 +74,27 @@ features:
     </div>
   </div>
 
-  <div class="cfx-cta-band">
-    <h2>Run Conflux Locally in One Minute</h2>
-    <p>Requires Node.js 22 LTS; building or packaging the Tauri v2 desktop app requires the Rust toolchain.</p>
-    <pre class="cfx-cta-code">git clone https://github.com/yudongyouqing/Conflux.git
-cd Conflux
-npm ci
-npm run dev:desktop</pre>
+  <div class="cfx-section-head">
+    <h2>Frequently Asked Questions</h2>
+    <p>Quick answers about local privacy, supported runtimes, and cross-machine collaboration.</p>
+  </div>
+
+  <div class="cfx-faq-list">
+    <details class="cfx-faq-item">
+      <summary>Does Conflux upload my code or transcripts to any cloud?</summary>
+      <p>No. Conflux is strictly local-first: the server binds to <code>127.0.0.1</code> by default, stores all session indexes and call archives in local SQLite WAL (<code>~/.muiltchat/conflux-v2.db</code>), and ships with zero telemetry or hosted control plane.</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>Which AI coding agents are supported out of the box?</summary>
+      <p>Conflux automatically discovers local Claude Code, Codex CLI, and Antigravity (AGY) sessions and streams read-only transcripts. Adding Conflux to <code>.mcp.json</code> or <code>.codex/config.toml</code> unlocks cross-session Q&amp;A over the MCP Peer Mesh.</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>Are Mica terminal or Tailscale required?</summary>
+      <p>No. Both the Mica terminal bridge and LAN/Tailscale federation are optional integrations that degrade gracefully when absent — the local workbench, mesh graph, Git diff review, and MCP Peer Mesh work standalone.</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>How is cross-machine federation secured?</summary>
+      <p>Cross-machine access requires explicitly binding <code>-H 0.0.0.0</code>. Peer probing enforces an SSRF guard (allowing only loopback, private LAN, and Tailscale addresses) and supports optional shared-secret authentication via <code>federation_secret</code>.</p>
+    </details>
   </div>
 </div>

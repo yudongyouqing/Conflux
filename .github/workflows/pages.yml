@@ -4,10 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - "CHANGELOG.md"
       - "docs/**"
       - ".github/workflows/pages.yml"
       - "package.json"
       - "package-lock.json"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +24,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft) }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
