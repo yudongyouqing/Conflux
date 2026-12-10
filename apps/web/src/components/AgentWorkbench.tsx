@@ -615,15 +615,13 @@ function TranscriptChoiceCard({
 function TranscriptToolPairCard({
   use,
   result,
-  defaultOpen,
   onCopy,
 }: {
   use: TranscriptItem;
   result: TranscriptItem | null;
-  defaultOpen: boolean;
   onCopy: (text: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(defaultOpen);
+  const [expanded, setExpanded] = useState(false);
   const errored = result?.is_error === true;
   return (
     <div
@@ -632,6 +630,7 @@ function TranscriptToolPairCard({
     >
       <button
         type="button"
+        aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
         className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
       >
@@ -836,20 +835,13 @@ function transcriptSegmentKey(segment: TranscriptSegment): string {
 function ThinkingProcessGroup({
   blocks,
   autoExpand,
-  toolsOpen,
-  expandNonce,
   onCopyItem,
 }: {
   blocks: TranscriptBlock[];
   autoExpand: boolean;
-  toolsOpen: boolean;
-  expandNonce: number;
   onCopyItem: (text: string) => void;
 }) {
-  const [open, setOpen] = useState(toolsOpen);
-  useEffect(() => {
-    if (expandNonce > 0) setOpen(toolsOpen);
-  }, [expandNonce, toolsOpen]);
+  const [open, setOpen] = useState(false);
   const expanded = open || autoExpand;
   const thinkingCount = blocks.filter(
     (b) => b.type === "item" && b.item.kind === "thinking",
@@ -880,10 +872,9 @@ function ThinkingProcessGroup({
             if (block.type === "tool_pair") {
               return (
                 <TranscriptToolPairCard
-                  key={`${block.use.id}-${expandNonce}`}
+                  key={block.use.id}
                   use={block.use}
                   result={block.result}
-                  defaultOpen={toolsOpen}
                   onCopy={onCopyItem}
                 />
               );
@@ -934,15 +925,11 @@ const TranscriptView = memo(function TranscriptView({
   items,
   runtime,
   filterText,
-  toolsOpen,
-  expandNonce,
   onCopyItem,
 }: {
   items: TranscriptItem[];
   runtime: RuntimeId;
   filterText: string;
-  toolsOpen: boolean;
-  expandNonce: number;
   onCopyItem: (text: string) => void;
 }) {
   // Group first, then filter the grouped segments: a hit on either side of a
@@ -1001,8 +988,6 @@ const TranscriptView = memo(function TranscriptView({
         <ThinkingProcessGroup
           blocks={segment.blocks}
           autoExpand={Boolean(needle)}
-          toolsOpen={toolsOpen}
-          expandNonce={expandNonce}
           onCopyItem={onCopyItem}
         />
       );
@@ -1019,10 +1004,9 @@ const TranscriptView = memo(function TranscriptView({
       }
       return (
         <TranscriptToolPairCard
-          key={`${block.use.id}-${expandNonce}`}
+          key={block.use.id}
           use={block.use}
           result={block.result}
-          defaultOpen={toolsOpen}
           onCopy={onCopyItem}
         />
       );
@@ -1256,10 +1240,6 @@ export function AgentWorkbench({
   // Transcript keyword filter + scroll-follow state
   const [transcriptFilter, setTranscriptFilter] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
-  // Tool-card bulk expansion; the nonce remounts cards so the new default
-  // applies to already-rendered ones too.
-  const [toolsOpen, setToolsOpen] = useState(false);
-  const [expandNonce, setExpandNonce] = useState(0);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
   // Stable identity so the memoized TranscriptView skips re-rendering on
@@ -1773,17 +1753,6 @@ export function AgentWorkbench({
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
                 <button
                   type="button"
-                  data-testid="transcript-toggle-tools-btn"
-                  onClick={() => {
-                    setToolsOpen((v) => !v);
-                    setExpandNonce((n) => n + 1);
-                  }}
-                  className="rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink"
-                >
-                  {toolsOpen ? "全部折叠工具调用" : "全部展开工具调用"}
-                </button>
-                <button
-                  type="button"
                   data-testid="export-markdown-btn"
                   disabled={exportingMd}
                   onClick={() => void handleExportMarkdown()}
@@ -1806,8 +1775,6 @@ export function AgentWorkbench({
                 items={transcriptItems}
                 runtime={thread.runtime}
                 filterText={transcriptFilter}
-                toolsOpen={toolsOpen}
-                expandNonce={expandNonce}
                 onCopyItem={copyTranscriptText}
               />
             </>

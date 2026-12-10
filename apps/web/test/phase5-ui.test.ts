@@ -266,8 +266,9 @@ describe("Phase 5: transcript pair cards, filter, truncation & smart scroll", ()
     assert.match(pairCards[0].textContent ?? "", /Bash/);
     assert.match(pairCards[0].textContent ?? "", /出错/, "errored tool results highlight");
 
-    // Expand-all reveals the input/output bodies.
-    fireEvent.click(view.getByTestId("transcript-toggle-tools-btn"));
+    const tool = view.getByRole("button", { name: /Bash.*出错/ });
+    assert.equal(tool.getAttribute("aria-expanded"), "false");
+    fireEvent.click(tool);
     await waitFor(() => {
       assert.match(view.container.textContent ?? "", /npm test/);
       assert.match(view.container.textContent ?? "", /exit 1 失败/);
@@ -687,7 +688,7 @@ describe("Workbench noise reduction: collapsible thinking process groups", () =>
     assert.ok(view.getByText(/先看现有支付代码结构/));
   });
 
-  it("auto-expands the process group when filtering or expanding all tools", async () => {
+  it("auto-expands the process group when filtering", async () => {
     const view = renderNoiseWorkbench();
     await waitFor(() => {
       assert.ok(view.getByTestId("thread-transcript-view"));
@@ -703,19 +704,12 @@ describe("Workbench noise reduction: collapsible thinking process groups", () =>
     });
     assert.equal(view.getAllByTestId("transcript-tool-pair-card").length, 2);
 
-    // Clearing the filter collapses back; the expand-all toggle re-opens the group.
+    // Clearing the filter restores the collapsed group.
     fireEvent.change(view.getByTestId("transcript-filter-input"), { target: { value: "" } });
     await waitFor(() => {
       assert.equal(
         view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
         "false",
-      );
-    });
-    fireEvent.click(view.getByTestId("transcript-toggle-tools-btn"));
-    await waitFor(() => {
-      assert.equal(
-        view.getByTestId("thinking-process-group-toggle").getAttribute("aria-expanded"),
-        "true",
       );
     });
   });
