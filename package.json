@@ -43,7 +43,10 @@
     "check:tokens": "node scripts/check-style-tokens.mjs",
     "check:invariants": "node scripts/check-repo-invariants.mjs",
     "capture:screens": "node scripts/capture/capture.mjs",
-    "generate:icons": "node scripts/generate-icons.mjs"
+    "generate:icons": "node scripts/generate-icons.mjs",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
   },
   "dependencies": {
     "conflux": "file:apps/server"
@@ -55,6 +58,7 @@
     "node-gyp": "^13.1.0",
     "playwright": "^1.65.2",
     "prettier": "^3.10.1",
-    "typescript-eslint": "^8.74.0"
+    "typescript-eslint": "^8.74.0",
+    "vitepress": "^1.6.4"
   }
 }

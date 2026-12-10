@@ -1,0 +1,66 @@
+# Quick Start
+
+Conflux is a local-first multi-agent coding workspace that unifies local and remote Claude Code, Codex CLI, and Antigravity sessions in one live topology and workbench.
+
+## Prerequisites
+
+- **Node.js 22 LTS** and **npm ≥ 9**
+- [Rust toolchain](https://www.rust-lang.org/tools/install) when building or packaging the Tauri v2 desktop app
+- Zero external database, message broker, or hosted control plane — state lives in local SQLite WAL
+
+::: tip Windows Path Note
+If you plan to package the desktop installer locally on Windows, clone the repo into a path **without spaces** (such as `C:\dev\Conflux`) so `node-gyp` can rebuild native modules cleanly. See [New Machine Setup](/SETUP).
+:::
+
+## Install & Run
+
+```bash
+git clone https://github.com/yudongyouqing/Conflux.git
+cd Conflux
+npm ci
+
+# Launch the Tauri v2 desktop app (builds and starts/reuses the local server)
+npm run dev:desktop
+```
+
+### Browser-Only Dev or Local Production
+
+| Mode | Command | Description |
+| --- | --- | --- |
+| Tauri v2 Desktop (dev) | `npm run dev:desktop` | Launches native desktop window with local server |
+| Web Stack (dev) | `npm run dev:web-stack` | Runs Fastify API (9527) and Vite frontend (5173) |
+| Local Production | `npm start` | Builds and serves the web bundle directly from Fastify (9527) |
+
+::: warning Do not run `dev:desktop` and `dev:web-stack` together
+Both modes share ports `5173`/`9527` and the local SQLite data directory. Stop one before switching to the other.
+:::
+
+## Local Endpoints
+
+| Endpoint | URL |
+| --- | --- |
+| Web workspace (dev) | `http://127.0.0.1:5173` |
+| HTTP API server | `http://127.0.0.1:9527` |
+| Health check | `http://127.0.0.1:9527/healthz` |
+| OpenAPI / Swagger UI | `http://127.0.0.1:9527/docs` |
+| Streamable HTTP MCP | `http://127.0.0.1:9527/mcp` |
+
+## Data Directory & Environment Variables
+
+Data directory precedence: `--data-dir` → `CONFLUX_HOME` → project `.muiltchat` (`--scope project` + `CLAUDE_PROJECT_DIR`) → `~/.muiltchat`. Database file: `conflux-v2.db` (SQLite WAL).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CONFLUX_HOME` | `~/.muiltchat` | Data and SQLite directory |
+| `CONFLUX_HOST` | `127.0.0.1` | HTTP bind host (set `0.0.0.0` for cross-machine access) |
+| `CONFLUX_PORT` | `9527` | HTTP / SSE / `/mcp` port |
+
+::: info Upgrading from legacy `muiltchat`?
+Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` variables have been removed, while `~/.muiltchat` remains the default data directory. See the [Migration Guide](/MIGRATION).
+:::
+
+## Next Steps
+
+- Explore [Core Capabilities & Architecture](/en/guide/architecture)
+- Connect agents via [MCP & CLI Integration](/en/guide/mcp-and-cli)
+- Set up [Federation & Mica Bridge](/en/guide/federation-and-mica)
