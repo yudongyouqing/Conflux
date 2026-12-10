@@ -1771,8 +1771,6 @@ export function AgentWorkbench({
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
-                <FileCode2 className="h-3 w-3" />
-                <span>外部会话只读同步（本地 transcript 实时追加）</span>
                 <button
                   type="button"
                   data-testid="transcript-toggle-tools-btn"
