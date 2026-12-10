@@ -1,11 +1,23 @@
 /** 可注入的主题根：真实 HTMLElement 或测试用的结构化替身 */
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
-/** 深浅同步到 Electron 原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观）；
- *  纯浏览器环境没有该桥，静默跳过 */
-function syncNativeChrome(mode: "dark" | "light"): void {
-  const bridge = (globalThis as { confluxDesktop?: { setNativeTheme?: (mode: string) => void } })
+/** 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
+ *  纸面底色供桌面端同步原生窗口 Frame-0 底色；纯浏览器环境没有该桥，静默跳过 */
+function syncNativeChrome(mode: "dark" | "light", bgHex?: string): void {
+  const bridge = (globalThis as { confluxDesktop?: { setNativeTheme?: (mode: string, bg?: string | null) => void } })
     .confluxDesktop;
-  bridge?.setNativeTheme?.(mode);
+  bridge?.setNativeTheme?.(mode, bgHex);
+}
+
+/** 启动外观缓存键：首帧预载脚本（public/theme-preload.js）在页面解析前读取 */
+export const BOOT_THEME_KEY = "conflux.boot-theme";
+
+/** 把「明暗 + 纸面底色」落到 localStorage，供下次启动的首帧预载同步取用 */
+function persistBootTheme(storage: Storage, mode: "dark" | "light", bg: string): void {
+  try {
+    storage.setItem(BOOT_THEME_KEY, JSON.stringify({ mode, bg }));
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 /** 启动即按激活色板落令牌（幂等）。 */
@@ -97,6 +109,8 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
   }
   if (colors) root.style.setProperty("--tk-on-accent", accentForeground(colors));
   else root.style.removeProperty("--tk-on-accent");
+  // Clear the temporary Frame-0 preload inline background once full CSS tokens are active.
+  root.style.removeProperty("background-color");
 }
 
 // 内置预设：默认采用炭黑深色与浅色黑白单色主操作体系
@@ -175,7 +189,8 @@ export function setActiveCustomTheme(name: string | null, storage: Storage = win
     }
     const mode = isDarkPaper(theme.colors) ? "dark" : "light";
     root.dataset.theme = mode;
-    syncNativeChrome(mode);
+    persistBootTheme(storage, mode, theme.colors.paper);
+    syncNativeChrome(mode, theme.colors.paper);
     applyThemeColors(root, theme.colors);
     return;
   }
@@ -196,7 +211,8 @@ export function applySavedCustomTheme(storage: Storage = window.localStorage, ro
  * 令牌应用的唯一入口：色板是明暗的唯一真相源。
  * - 激活深色色板 → 内联令牌 + data-theme=dark（原生控件跟随）
  * - 激活浅色色板 → 内联令牌 + data-theme=light
- * - 无激活色板 → 清内联走默认浅色；旧 conflux.theme 偏好不再读取
+ * - 无激活色板 → 清内联走默认深色（暗黑（默认））；旧 conflux.theme 偏好不再读取
+ * 同时把启动外观（明暗 + 纸面底色）写入 conflux.boot-theme，供下次启动首帧预载取用。
  */
 export function refreshTokenApplication(storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
   const name = getActiveCustomThemeName(storage);
@@ -206,11 +222,13 @@ export function refreshTokenApplication(storage: Storage = window.localStorage, 
   if (theme) {
     const mode = isDarkPaper(theme.colors) ? "dark" : "light";
     root.dataset.theme = mode;
-    syncNativeChrome(mode);
+    persistBootTheme(storage, mode, theme.colors.paper);
+    syncNativeChrome(mode, theme.colors.paper);
     applyThemeColors(root, theme.colors);
     return;
   }
   root.dataset.theme = "dark";
-  syncNativeChrome("dark");
+  persistBootTheme(storage, "dark", "#09090b");
+  syncNativeChrome("dark", "#09090b");
   applyThemeColors(root, null);
 }

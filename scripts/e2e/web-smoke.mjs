@@ -54,6 +54,7 @@ await withWorkspaceFixture(async ({ web, request }) => {
       const historyApi = (await request("/mesh/calls?status=history")).calls;
       assert.ok(historyApi.some((c) => c.question === "M1-B 冒烟清单在哪台机器跑？"));
       await byId("rail-settings-btn").click();
+      await byId("settings-nav-projects").click();
       await byId("settings-projects-section").waitFor();
 
       await byId("rail-graph-btn").click();
@@ -92,7 +93,7 @@ await withWorkspaceFixture(async ({ web, request }) => {
       await modal.getByTestId("new-workspace-cancel-btn").click();
 
       await page.setViewportSize({ width: 390, height: 844 });
-      await byId("rail-sidebar-toggle-btn").click();
+      await byId("rail-workspace-btn").click();
       await byId("workspace-sidebar").evaluate((el) => {
         if (!el.classList.contains("is-collapsed")) throw Error("sidebar did not collapse");
       });

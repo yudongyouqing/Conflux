@@ -385,8 +385,14 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     fireEvent.click(view.getByTestId("sidebar-dir-remove-Conflux"));
     assert.equal(removedId, 1);
 
-    // Bottom modal launcher replaces inline archive accordion
-    assert.ok(view.getByTestId("sidebar-import-sessions-btn"));
+    // Duplicate footer import button is removed; project overflow menu is the single import entry.
+    assert.equal(view.queryByTestId("sidebar-import-sessions-btn"), null);
+
+    // Filter pills stay clean text without noisy counters.
+    assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "在线");
+    assert.equal(view.getByTestId("sidebar-filter-locked").textContent?.trim(), "已锁");
+    assert.equal(view.getByTestId("sidebar-filter-calling").textContent?.trim(), "通话");
+    assert.equal(view.getByTestId("sidebar-filter-approval").textContent?.trim(), "待批");
   });
 
   it("App defaults to Two-Row header with single [两行 | 分屏] switch and docks tools cleanly to side split", async () => {
@@ -754,14 +760,16 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.deepEqual(launched, [{ dir: "/Users/dev/code/Conflux", runtime: "claude" }]);
     assert.equal(view.queryByTestId("sidebar-dir-quick-launch-Conflux"), null);
 
-    // Unified import & advanced Worktree entry points live in the same quick-launch menu.
+    // Quick-launch menu keeps advanced Worktree entry without duplicating the overflow menu's import item.
     fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
-    fireEvent.click(view.getByTestId("quick-launch-import-Conflux"));
-    assert.deepEqual(importedDirs, ["/Users/dev/code/Conflux"]);
-
-    fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
+    assert.equal(view.queryByTestId("quick-launch-import-Conflux"), null);
     fireEvent.click(view.getByTestId("quick-launch-advanced-Conflux"));
     assert.deepEqual(advancedDirs, ["/Users/dev/code/Conflux"]);
+
+    // Import stays solely in the project overflow menu (⋮).
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));
+    fireEvent.click(view.getByTestId("sidebar-dir-import-Conflux"));
+    assert.deepEqual(importedDirs, ["/Users/dev/code/Conflux"]);
   });
 
   it("App top header deduplicates runtime provenance when a branchless thread has source_variant", async () => {
@@ -824,5 +832,20 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       false,
       `expected header not to duplicate provenance as "AGY IDE" + "IDE": ${headerText}`,
     );
+
+    // Switching to Settings collapses WorkspaceSidebar so Settings owns the left sidebar slot cleanly.
+    const wsSidebar = view.getByTestId("workspace-sidebar");
+    assert.equal(wsSidebar.className.includes("is-collapsed"), false);
+    fireEvent.click(view.getByTestId("rail-settings-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-view"));
+      assert.ok(wsSidebar.className.includes("is-collapsed"));
+    });
+
+    // Returning from Settings restores WorkspaceSidebar.
+    fireEvent.click(view.getByTestId("settings-back-workspace-btn"));
+    await waitFor(() => {
+      assert.equal(wsSidebar.className.includes("is-collapsed"), false);
+    });
   });
 });

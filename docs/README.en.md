@@ -2,7 +2,7 @@
   <img src="../apps/web/public/favicon.svg" alt="Conflux logo" width="68" height="68">
   <h1>Conflux</h1>
   <p><b>Every AI coding session, flowing into one local-first workspace.</b></p>
-  <p><a href="../README.md">简体中文</a> ｜ English</p>
+  <p><a href="../README.md">简体中文</a> ｜ English ｜ <a href="https://yudongyouqing.github.io/Conflux/en/">Website &amp; Docs</a></p>
   <p>
     <a href="https://github.com/yudongyouqing/Conflux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yudongyouqing/Conflux/ci.yml?branch=dev&label=CI" alt="CI Status"></a>
     <img src="https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2">

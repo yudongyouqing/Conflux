@@ -1,5 +1,11 @@
 import type { FastifyInstance } from "fastify";
-import type { ApprovalMode, RuntimeId, RuntimeSettings, WorkspaceTreeResponse } from "@conflux/shared";
+import type {
+  ApprovalMode,
+  DiscoveredProjectCandidate,
+  RuntimeId,
+  RuntimeSettings,
+  WorkspaceTreeResponse,
+} from "@conflux/shared";
 import { APP_VERSION } from "../../version.js";
 import {
   createProject,
@@ -62,6 +68,13 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   let cacheRevision = 0;
   let treeCache: SerializedCacheEntry | null = null;
   let graphCache: SerializedCacheEntry | null = null;
+
+  // Short-TTL snapshot cache for /projects/discovered: candidate scanning
+  // probes every observed workdir, so unchanged results are served from
+  // memory while project mutations (create/delete/settings) invalidate
+  // immediately and ?refresh=1 forces a rescan.
+  const DISCOVERED_CACHE_TTL_MS = 20_000;
+  let discoveredProjectsCache: { at: number; projects: DiscoveredProjectCandidate[] } | null = null;
 
   app.get("/healthz", async (_req, reply) =>
     reply.send({ ok: true, version: APP_VERSION, schema: "v2" }),
@@ -162,6 +175,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
     clearCliProbeCache();
     treeCache = null;
+    discoveredProjectsCache = null;
     return reply.send({ settings });
   });
 
@@ -169,20 +183,33 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
 
   app.get("/projects", async (_req, reply) => reply.send({ projects: listProjects(db) }));
 
-  app.get("/projects/discovered", async (_req, reply) => {
+  app.get<{ Querystring: { refresh?: string } }>("/projects/discovered", async (req, reply) => {
+    const force = req.query.refresh === "1" || req.query.refresh === "true";
+    const now = Date.now();
+    if (
+      !force &&
+      discoveredProjectsCache &&
+      now - discoveredProjectsCache.at < DISCOVERED_CACHE_TTL_MS
+    ) {
+      return reply.send({ projects: discoveredProjectsCache.projects });
+    }
     const coordinator = getDiscoveryCoordinator(db);
     const sessions = coordinator ? coordinator.listKnownLocalSessions(300) : [];
-    return reply.send({ projects: discoverProjectCandidates(db, sessions) });
+    const projects = discoverProjectCandidates(db, sessions);
+    discoveredProjectsCache = { at: now, projects };
+    return reply.send({ projects });
   });
 
   app.post<{ Body: { root_path: string; name?: string } }>("/projects", async (req, reply) => {
     const project = await write(() => createProject(db, req.body));
+    discoveredProjectsCache = null;
     return reply.code(201).send({ project });
   });
 
   app.delete<{ Params: { id: string } }>("/projects/:id", async (req, reply) => {
     const ok = await write(() => deleteProject(db, resourceId(req.params.id)));
     if (!ok) return sendHttpError(reply, 404, "project not found");
+    discoveredProjectsCache = null;
     return reply.send({ ok: true });
   });
 

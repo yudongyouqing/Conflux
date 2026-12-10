@@ -107,7 +107,19 @@ export default function App() {
   useLiveEvents(true);
   const qc = useQueryClient();
 
-  const [screen, setScreen] = useState<MainScreen>("workspace");
+  const [screen, setScreenState] = useState<MainScreen>("workspace");
+  const hasSwitchedScreenRef = useRef(false);
+  const setScreen = useCallback((next: MainScreen) => {
+    setScreenState((prev) => {
+      if (prev !== next) {
+        hasSwitchedScreenRef.current = true;
+      }
+      return next;
+    });
+    if (next === "workspace") {
+      setSidebarCollapsed(false);
+    }
+  }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [toolDockMode, setToolDockModeState] = useState<ToolDockMode>(() =>
@@ -258,18 +270,34 @@ export default function App() {
     return m ? ` :${m[1]}` : "";
   }, [activeThread?.preview_url]);
 
+  const suppressThemeTransitionFrame = useCallback(() => {
+    const root = document.documentElement;
+    root.classList.add("cfx-theme-switching");
+    void root.offsetHeight;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        root.classList.remove("cfx-theme-switching");
+      });
+    });
+  }, []);
+
   const handleToggleTheme = useCallback(() => {
+    suppressThemeTransitionFrame();
     setIsDark((prev) => {
       const nextDark = !prev;
       setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
       return nextDark;
     });
-  }, []);
+  }, [suppressThemeTransitionFrame]);
 
-  const handleApplyThemeChoice = useCallback((themeName: string | null) => {
-    setActiveCustomTheme(themeName);
-    setIsDark(document.documentElement.dataset.theme !== "light");
-  }, []);
+  const handleApplyThemeChoice = useCallback(
+    (themeName: string | null) => {
+      suppressThemeTransitionFrame();
+      setActiveCustomTheme(themeName);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    },
+    [suppressThemeTransitionFrame],
+  );
 
   const setToolDockMode = useCallback(
     (nextMode: ToolDockMode) => {
@@ -346,7 +374,14 @@ export default function App() {
   );
   const handleOpenCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenConnect = useCallback(() => setConnectOpen(true), []);
-  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((v) => !v), []);
+  const handleToggleSidebar = useCallback(() => {
+    if (screen !== "workspace") {
+      setScreen("workspace");
+      setSidebarCollapsed(false);
+      return;
+    }
+    setSidebarCollapsed((v) => !v);
+  }, [screen]);
   const handleOpenNewWorkspace = useCallback(
     (prefillDir?: string) => setNewWsModal({ open: true, prefillDir }),
     [],
@@ -422,6 +457,7 @@ export default function App() {
   }, [prDetail.data]);
 
   const isMacDesktop = isMacDesktopShell();
+  const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
   return (
     <div
@@ -434,7 +470,7 @@ export default function App() {
         <ActivityRail
           screen={screen}
           activeCallCount={activeCalls.length}
-          sidebarCollapsed={sidebarCollapsed}
+          sidebarCollapsed={workspaceSidebarCollapsed}
           onSelectScreen={setScreen}
           onOpenCommandPalette={handleOpenCommandPalette}
           onOpenConnect={handleOpenConnect}
@@ -442,9 +478,10 @@ export default function App() {
           onToggleSidebar={handleToggleSidebar}
         />
 
-        {/* 2. Smooth Collapsible 272px Host -> Dir -> Workspace Sidebar */}
+        {/* 2. Contextual Left Sidebar: Workspace tree stays active on Workspace screen;
+            Settings / Skills / Graph take over the full left-to-right canvas cleanly. */}
         <WorkspaceSidebar
-          collapsed={sidebarCollapsed}
+          collapsed={workspaceSidebarCollapsed}
           projects={projects}
           threads={threads}
           activeCalls={activeCalls}
@@ -461,8 +498,14 @@ export default function App() {
           onQuickCreateSession={handleQuickCreateSession}
         />
 
-        {/* 3. Main Area */}
+        {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+          <div
+            key={screen}
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
+            }`}
+          >
           {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -768,7 +811,7 @@ export default function App() {
           {/* SCREEN B2: LOCAL SKILL MANAGER */}
           {screen === "skills" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载 Skills 管理台...</div>}>
-              <SkillsView />
+              <SkillsView onBackToWorkspace={() => setScreen("workspace")} />
             </Suspense>
           )}
 
@@ -786,6 +829,7 @@ export default function App() {
               />
             </Suspense>
           )}
+          </div>
         </main>
       </div>
 
@@ -813,16 +857,11 @@ export default function App() {
         </div>
 
         <div className="hidden items-center gap-3 sm:flex">
-          {cliProbes
-            .filter((p) => p.available && p.runtime !== "acp")
-            .slice(0, 3)
-            .map((p) => (
-              <span key={p.runtime}>
-                {p.label.split(" ")[0]} {p.version || "ok"}
-              </span>
-            ))}
-          <span className="text-success">
-            ● MCP {network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
+          <span
+            className="text-success"
+            title={network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
+          >
+            ● MCP 已就绪
           </span>
         </div>
       </footer>

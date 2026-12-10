@@ -326,6 +326,88 @@ body {
   animation: cfx-menu-in 140ms var(--ease-spring) both;
 }
 
+/* ---- Screen, Contextual Sidebar & Panel Transition Primitives ---- */
+@keyframes cfx-screen-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.cfx-screen-enter {
+  animation: cfx-screen-in 220ms var(--ease-expo) both;
+}
+
+@keyframes cfx-sidebar-swap-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+.cfx-sidebar-swap {
+  animation: cfx-sidebar-swap-in 240ms var(--ease-expo) both;
+}
+
+@keyframes cfx-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.cfx-panel-enter {
+  animation: cfx-panel-in 180ms var(--ease-expo) both;
+}
+
+@keyframes cfx-savebar-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.cfx-savebar-enter {
+  animation: cfx-savebar-in 200ms var(--ease-spring) both;
+}
+
+/* Contextual icon cross-fade (scale 0.25 -> 1, opacity 0 -> 1, blur 4px -> 0) */
+.cfx-icon-swap {
+  transition-property: transform, opacity, filter;
+  transition-duration: 280ms;
+  transition-timing-function: var(--ease-spring);
+}
+.cfx-icon-swap[data-visible="true"] {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0px);
+}
+.cfx-icon-swap[data-visible="false"] {
+  opacity: 0;
+  transform: scale(0.25);
+  filter: blur(4px);
+  pointer-events: none;
+}
+
+/* Suppress color transitions for 1 frame during theme swap to prevent smearing */
+.cfx-theme-switching *,
+.cfx-theme-switching *::before,
+.cfx-theme-switching *::after {
+  transition: none !important;
+}
+
 .cfx-audit-drawer {
   width: 368px;
   flex-shrink: 0;

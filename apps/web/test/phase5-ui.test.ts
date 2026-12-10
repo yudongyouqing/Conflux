@@ -478,15 +478,17 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
     );
   }
 
-  it("counts only server-verified online sessions and folds legacy localhost rows into this machine", async () => {
+  it("surfaces only server-verified online sessions in Live Inbox and folds legacy localhost rows into this machine", async () => {
     const view = renderSidebar([offlineManaged, onlineExternal]);
     await waitFor(() => {
-      assert.match(
-        view.getByTestId("sidebar-filter-all").textContent ?? "",
-        /在线 1/,
-        "offline managed workspaces must not inflate the online count",
-      );
+      assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "在线");
+      assert.ok(view.getByTestId("inbox-thread-thr-ext-on"));
     });
+    assert.equal(
+      view.queryByTestId("inbox-thread-thr-managed-off"),
+      null,
+      "offline managed workspaces must not appear in the live inbox",
+    );
     // The offline managed workspace stays reachable in the tree.
     assert.ok(view.getByTestId("sidebar-thread-thr-managed-off"));
     // Legacy `localhost` labels group under this machine, not a ghost remote.
@@ -553,6 +555,7 @@ describe("Phase 5: settings node connectivity probe", () => {
     const view = render(
       withQueryClient(React.createElement(SettingsView, { cliProbes: PROBES, onSelectTheme: () => {} })),
     );
+    fireEvent.click(view.getByTestId("settings-nav-network"));
     await waitFor(() => {
       fireEvent.click(view.getByTestId("federation-test-btn"));
     });
