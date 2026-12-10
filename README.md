@@ -2,7 +2,7 @@
   <img src="apps/web/public/favicon.svg" alt="Conflux logo" width="68" height="68">
   <h1>Conflux</h1>
   <p><b>让每一个 AI 编程会话，汇入同一个本地优先工作空间。</b></p>
-  <p>简体中文 ｜ <a href="./docs/README.en.md">English</a></p>
+  <p>简体中文 ｜ <a href="./docs/README.en.md">English</a> ｜ <a href="https://yudongyouqing.github.io/Conflux/">官网与文档</a></p>
   <p>
     <a href="https://github.com/yudongyouqing/Conflux/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yudongyouqing/Conflux/ci.yml?branch=dev&label=CI" alt="CI Status"></a>
     <img src="https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white" alt="Tauri v2">

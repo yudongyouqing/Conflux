@@ -1,0 +1,245 @@
+/* Conflux Design Language — Zinc Light / Zinc-Obsidian Dark
+ * Mirrors apps/web/src/index.css semantic tokens so the docs site
+ * and desktop workbench share one cohesive visual identity. */
+
+:root {
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #f4f5f7;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #f6f7f9;
+
+  --vp-c-border: #e4e5ea;
+  --vp-c-divider: #e4e5ea;
+  --vp-c-gutter: #e4e5ea;
+
+  --vp-c-text-1: #09090b;
+  --vp-c-text-2: #52525b;
+  --vp-c-text-3: #71717a;
+
+  --vp-c-brand-1: #4f46e5;
+  --vp-c-brand-2: #4338ca;
+  --vp-c-brand-3: #3730a3;
+  --vp-c-brand-soft: rgba(79, 70, 229, 0.1);
+
+  --vp-button-brand-bg: #18181b;
+  --vp-button-brand-border: #18181b;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-hover-bg: #27272a;
+  --vp-button-brand-hover-border: #27272a;
+  --vp-button-brand-active-bg: #09090b;
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(135deg, #09090b 0%, #4f46e5 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle at 50% 50%, rgba(79, 70, 229, 0.14), transparent 70%);
+  --vp-home-hero-image-filter: blur(48px);
+}
+
+.dark {
+  --vp-c-bg: #0d0d10;
+  --vp-c-bg-alt: #111115;
+  --vp-c-bg-elv: #17171c;
+  --vp-c-bg-soft: #17171c;
+
+  --vp-c-border: #202027;
+  --vp-c-divider: #202027;
+  --vp-c-gutter: #09090b;
+
+  --vp-c-text-1: #f4f4f5;
+  --vp-c-text-2: #a1a1aa;
+  --vp-c-text-3: #71717a;
+
+  --vp-c-brand-1: #818cf8;
+  --vp-c-brand-2: #6366f1;
+  --vp-c-brand-3: #4f46e5;
+  --vp-c-brand-soft: rgba(129, 140, 248, 0.14);
+
+  --vp-button-brand-bg: #f4f4f5;
+  --vp-button-brand-border: #f4f4f5;
+  --vp-button-brand-text: #09090b;
+  --vp-button-brand-hover-bg: #ffffff;
+  --vp-button-brand-hover-border: #ffffff;
+  --vp-button-brand-active-bg: #e4e4e7;
+
+  --vp-home-hero-name-background: linear-gradient(135deg, #ffffff 0%, #818cf8 100%);
+  --vp-home-hero-image-background-image: radial-gradient(circle at 50% 50%, rgba(129, 140, 248, 0.2), transparent 70%);
+}
+
+/* Theme-aware image helpers */
+.cfx-dark-only {
+  display: none;
+}
+
+.dark .cfx-dark-only {
+  display: block;
+}
+
+.dark .cfx-light-only {
+  display: none;
+}
+
+/* Landing page showcase sections */
+.cfx-showcase {
+  max-width: 1152px;
+  margin: 48px auto 0;
+  padding: 0 24px;
+}
+
+.cfx-hero-frame {
+  border-radius: 14px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg-soft);
+  overflow: hidden;
+  box-shadow: 0 20px 48px rgba(9, 9, 11, 0.14);
+}
+
+.dark .cfx-hero-frame {
+  box-shadow:
+    0 24px 56px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.cfx-hero-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.cfx-section-head {
+  margin: 64px 0 24px;
+  text-align: center;
+}
+
+.cfx-section-head h2 {
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 8px;
+  border: none;
+  padding: 0;
+}
+
+.cfx-section-head p {
+  font-size: 16px;
+  color: var(--vp-c-text-2);
+  margin: 0;
+}
+
+.cfx-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+@media (max-width: 768px) {
+  .cfx-gallery {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cfx-shot-card {
+  border-radius: 12px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg-soft);
+  overflow: hidden;
+  transition: border-color 0.2s ease, transform 0.2s ease;
+}
+
+.cfx-shot-card:hover {
+  border-color: var(--vp-c-brand-1);
+  transform: translateY(-2px);
+}
+
+.cfx-shot-card img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-bottom: 1px solid var(--vp-c-border);
+}
+
+.cfx-shot-caption {
+  padding: 14px 16px;
+}
+
+.cfx-shot-caption strong {
+  display: block;
+  font-size: 14px;
+  color: var(--vp-c-text-1);
+  margin-bottom: 4px;
+}
+
+.cfx-shot-caption span {
+  display: block;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--vp-c-text-2);
+}
+
+.cfx-pills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin: 28px 0 12px;
+}
+
+.cfx-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg-soft);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vp-c-text-2);
+}
+
+.cfx-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+}
+
+.cfx-dot-claude { background: #d97706; }
+.cfx-dot-codex { background: #52525b; }
+.cfx-dot-agy { background: #4f46e5; }
+.cfx-dot-local { background: #16a34a; }
+
+.cfx-cta-band {
+  margin: 64px 0 32px;
+  padding: 36px 28px;
+  border-radius: 14px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg-soft);
+  text-align: center;
+}
+
+.cfx-cta-band h2 {
+  font-size: 24px;
+  font-weight: 600;
+  margin: 0 0 10px;
+  border: none;
+  padding: 0;
+}
+
+.cfx-cta-band p {
+  color: var(--vp-c-text-2);
+  margin: 0 0 20px;
+  font-size: 15px;
+}
+
+.cfx-cta-code {
+  display: inline-block;
+  text-align: left;
+  padding: 14px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-border);
+  background: var(--vp-c-bg);
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--vp-c-text-1);
+  max-width: 100%;
+  overflow-x: auto;
+}
