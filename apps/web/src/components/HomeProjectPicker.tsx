@@ -1,3 +1,4 @@
+import { formatRelativeTime } from "../picker-utils";
 import { useEffect, useMemo, useState } from "react";
 import type { DiscoveredProjectCandidate, Project } from "@conflux/shared";
 import { ArrowRight, Check, FolderOpen, Plus, Search } from "lucide-react";
@@ -21,22 +22,6 @@ function shortDirName(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || cleaned;
-}
-
-function formatRelativeTime(iso: string | null): string {
-  if (!iso) return "";
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return "";
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return "刚刚";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins} 分钟前`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours} 小时前`;
-  const days = Math.floor(hours / 24);
-  if (days === 1) return "昨天";
-  if (days < 30) return `${days} 天前`;
-  return new Date(ts).toLocaleDateString();
 }
 
 export function HomeProjectPicker({

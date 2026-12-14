@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type {
   AgentThread,
   ArchivedSessionSummary,
@@ -771,9 +771,9 @@ export class DiscoveryCoordinator {
     q: string,
     runtime?: string,
     limit = 50,
-    opts: { dir?: string; includeRecent?: boolean; days?: number } = {},
+    opts: { dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean } = {},
   ): ArchivedSessionSummary[] {
-    const capped = Math.max(1, Math.min(limit, 200));
+    const capped = opts.catalog ? Infinity : Math.max(1, Math.min(limit, 200));
     const needle = q.trim().toLowerCase();
     const dirFilter = opts.dir?.trim() ? normalizePathKey(resolve(opts.dir.trim())) : null;
     const includeRecent = Boolean(opts.includeRecent);
@@ -786,7 +786,7 @@ export class DiscoveryCoordinator {
     for (const snap of listExternalThreadSnapshots(this.db)) {
       // Soft-dismissed sessions count as not-imported so the archive modal
       // offers them again — dismissal only hides, it never destroys.
-      if (snap.dismissed_at) continue;
+      if (snap.dismissed_at || (snap.origin === "observed" && !snap.imported_at)) continue;
       if (snap.external_session_id) {
         existingKeys.add(sessionKey(snap.runtime, snap.external_session_id));
       }
@@ -808,13 +808,15 @@ export class DiscoveryCoordinator {
       transcript_path: s.transcript_path,
       last_activity_at: s.last_activity_at,
       ...(s.source_variant ? { source_variant: s.source_variant } : {}),
+      online: s.lock.locked || s.presence_live === true || isPidAlive(s.pid),
       already_imported: existingKeys.has(sessionKey(s.runtime, s.external_session_id)),
     });
 
     const out: ArchivedSessionSummary[] = [];
     const seen = new Set<string>();
     const consider = (session: DiscoveredSession): void => {
-      if (out.length >= capped) return;
+      // Encoded Claude project directory names are not usable working directories.
+      if (opts.catalog && !isAbsolute(session.cwd)) return;
       if (runtime && session.runtime !== runtime) return;
       const ageMs = now - Date.parse(session.last_activity_at);
       if (!includeRecent && ageMs < this.opts.archiveWindowMs) return;
@@ -829,17 +831,14 @@ export class DiscoveryCoordinator {
     };
 
     for (const session of this.sessionsByKey.values()) consider(session);
-    if (out.length < capped) {
-      for (const scanner of this.scanners) {
-        if (runtime && scanner.runtime !== runtime) continue;
-        try {
-          // When dirFilter is active and needle is empty, fetch a wider slice so
-          // matching directory sessions are not squeezed out by unrelated recent dirs.
-          const scanLimit = dirFilter ? Math.max(capped * 6, 300) : capped * 2;
-          for (const session of scanner.searchArchive(needle, scanLimit)) consider(session);
-        } catch (err) {
-          logger.warn({ err, runtime: scanner.runtime }, "archive search failed");
-        }
+    for (const scanner of this.scanners) {
+      if (runtime && scanner.runtime !== runtime) continue;
+      try {
+        // Apply scope, de-duplication and global ordering before taking a page.
+        const scanLimit = opts.catalog || dirFilter ? Infinity : capped * 2;
+        for (const session of scanner.searchArchive(needle, scanLimit)) consider(session);
+      } catch (err) {
+        logger.warn({ err, runtime: scanner.runtime }, "archive search failed");
       }
     }
     out.sort(

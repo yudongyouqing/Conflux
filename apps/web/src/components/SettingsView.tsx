@@ -1,3 +1,4 @@
+import { orderedAgents } from "../picker-utils";
 import { useEffect, useMemo, useState } from "react";
 import type {
   CliProbeEntry,
@@ -958,7 +959,7 @@ export function SettingsView({
                 </div>
 
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                  {cliProbes.map((p) => {
+                  {orderedAgents(cliProbes).map((p) => {
                     const pathKey = RUNTIME_PATH_KEYS[p.runtime];
                     const isOpen = Boolean(expandedRuntime[p.runtime]);
                     return (
