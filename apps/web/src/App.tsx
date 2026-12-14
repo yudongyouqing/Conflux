@@ -488,12 +488,101 @@ export default function App() {
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
+  const workspaceHeaderInner = (
+    <>
+      <div
+        data-testid="workspace-top-tabstrip"
+        data-tauri-drag-region={isMacDesktop ? "" : undefined}
+        className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1"
+      >
+        <strong className="min-w-0 truncate text-sm font-semibold text-ink" title={activeThread?.name}>
+          {activeThread ? activeThread.name : "未选择工作区"}
+        </strong>
+        {activeThread && (
+          <div className="inline-flex shrink-0 items-center gap-1.5 text-xs text-ink-muted">
+            <RuntimeGlyph runtime={activeThread.runtime} size={16} />
+            {runtimeBaseLabel(activeThread.runtime)}
+            {headerSource && (
+              <span className="rounded bg-tile px-1.5 py-0.5 text-2xs font-medium">{headerSource}</span>
+            )}
+          </div>
+        )}
+        {activeThread && (
+          <button
+            type="button"
+            data-testid="header-branch"
+            disabled={!headerBranch}
+            title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
+            onClick={() => void copyBranch()}
+            className="cfx-titlebar-no-drag session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded px-1.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover"
+          >
+            <GitBranch className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
+            {headerBranch && (copyStatus === "已复制" ? <Check size={13} /> : <Copy size={13} />)}
+            <span role="status" className="shrink-0">{copyStatus}</span>
+          </button>
+        )}
+        {headerPr && !activeIsRemote && (
+          <button
+            type="button"
+            data-testid="header-open-pr"
+            title="打开 Git & PR 面板"
+            className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
+            onClick={() => {
+              if (window.innerWidth < 768) handleSelectToolFromPalette("git");
+              else handlePopToolToSide("git");
+            }}
+          >
+            <GitPullRequest size={14} />PR #{headerPr}
+          </button>
+        )}
+      </div>
+
+      {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
+      {activeThread && (
+        <div className="cfx-titlebar-no-drag flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
+          <button
+            type="button"
+            data-testid="topbar-call-mode-btn"
+            title="切换来电策略"
+            onClick={() => void handleCycleActiveCallMode()}
+            className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+              activeThread.incoming_call_mode ?? "auto",
+            )}`}
+          >
+            {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
+          </button>
+
+          <button
+            type="button"
+            data-testid="split-toggle-btn"
+            aria-pressed={isSplit}
+            title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
+            onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+            className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
+              isSplit
+                ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
+                : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Columns2 className="h-3.5 w-3.5" />
+            <span>分屏</span>
+          </button>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div
       data-mac-titlebar={isMacDesktop ? "true" : undefined}
       className="flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
     >
-      {isMacDesktop && <MacOsTitlebar activeTitle={activeThread?.name} />}
+      {isMacDesktop && (
+        <MacOsTitlebar activeTitle={activeThread?.name}>
+          {screen === "workspace" ? workspaceHeaderInner : undefined}
+        </MacOsTitlebar>
+      )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail
@@ -535,79 +624,14 @@ export default function App() {
               hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
             }`}
           >
-          {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
+          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5">
-                <div data-testid="workspace-top-tabstrip" className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1">
-                  <strong className="min-w-0 truncate text-sm font-semibold text-ink" title={activeThread?.name}>
-                    {activeThread ? activeThread.name : "未选择工作区"}
-                  </strong>
-                  {activeThread && (
-                    <div className="inline-flex shrink-0 items-center gap-1.5 text-xs text-ink-muted">
-                      <RuntimeGlyph runtime={activeThread.runtime} size={16} />
-                      {runtimeBaseLabel(activeThread.runtime)}
-                      {headerSource && (
-                        <span className="rounded bg-tile px-1.5 py-0.5 text-2xs font-medium">{headerSource}</span>
-                      )}
-                    </div>
-                  )}
-                  {activeThread && (
-                    <button type="button" data-testid="header-branch" disabled={!headerBranch}
-                      title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
-                      onClick={() => void copyBranch()}
-                      className="session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded px-1.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover">
-                      <GitBranch className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
-                      {headerBranch && (copyStatus === "已复制" ? <Check size={13} /> : <Copy size={13} />)}
-                      <span role="status" className="shrink-0">{copyStatus}</span>
-                    </button>
-                  )}
-                  {headerPr && !activeIsRemote && (
-                    <button type="button" data-testid="header-open-pr" title="打开 Git & PR 面板"
-                      className="session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-                      onClick={() => {
-                        if (window.innerWidth < 768) handleSelectToolFromPalette("git");
-                        else handlePopToolToSide("git");
-                      }}>
-                      <GitPullRequest size={14} />PR #{headerPr}
-                    </button>
-                  )}
-                </div>
-
-                {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
-                {activeThread && (
-                  <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
-                    <button
-                      type="button"
-                      data-testid="topbar-call-mode-btn"
-                      title="切换来电策略"
-                      onClick={() => void handleCycleActiveCallMode()}
-                      className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
-                        activeThread.incoming_call_mode ?? "auto",
-                      )}`}
-                    >
-                      {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="split-toggle-btn"
-                      aria-pressed={isSplit}
-                      title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
-                      onClick={() => setToolDockMode(isSplit ? "top" : "side")}
-                      className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
-                        isSplit
-                          ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                          : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
-                      }`}
-                    >
-                      <Columns2 className="h-3.5 w-3.5" />
-                      <span>分屏</span>
-                    </button>
-                  </div>
-                )}
-              </header>
+              {!isMacDesktop && (
+                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5">
+                  {workspaceHeaderInner}
+                </header>
+              )}
 
               {/* Row 2 (36px): Dedicated Tool Strip — smoothly collapses when docked to right split */}
               {activeThread && (

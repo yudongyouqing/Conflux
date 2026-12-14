@@ -206,6 +206,26 @@ export function createAcpAdapter(opts: {
       return res?.ok === true;
     },
 
+    async discoverModels(conn) {
+      try {
+        const res = (await conn.request("acp/models")) as {
+          models?: string[];
+          activeModel?: string | null;
+        };
+        const models = Array.isArray(res?.models)
+          ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : [];
+        const activeModel =
+          typeof res?.activeModel === "string" && res.activeModel.trim()
+            ? res.activeModel.trim()
+            : null;
+        if (models.length === 0 && !activeModel) return null;
+        return { models, activeModel };
+      } catch {
+        return null;
+      }
+    },
+
     async interrupt(conn, threadId, turnId) {
       await conn.request("acp/turn_cancel", { sessionId: threadId, turnId });
     },

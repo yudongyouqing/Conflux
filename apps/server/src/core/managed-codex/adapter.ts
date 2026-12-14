@@ -57,6 +57,28 @@ export const codexAdapter: RuntimeAdapter = {
     logger.info({ userAgent: init?.userAgent ?? null }, "managed codex app-server initialized");
   },
 
+  async discoverModels(conn) {
+    try {
+      const res = (await conn.request("model/list", {})) as {
+        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean }>;
+        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean }>;
+      };
+      const raw = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
+      const models: string[] = [];
+      let activeModel: string | null = null;
+      for (const item of raw) {
+        const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
+        if (!id) continue;
+        models.push(id);
+        if (item.isDefault && !activeModel) activeModel = id;
+      }
+      if (models.length === 0 && !activeModel) return null;
+      return { models, activeModel };
+    } catch {
+      return null;
+    }
+  },
+
   async startThread(conn, agent, cwd) {
     // Preset instructions ride the protocol's developer-instructions slot
     // (the analog of claude's --append-system-prompt); terminal codex has

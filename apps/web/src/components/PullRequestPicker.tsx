@@ -145,6 +145,7 @@ export function PullRequestPicker({
                     : e.currentTarget.previousElementSibling;
                 if (row instanceof HTMLElement) {
                   row.focus();
+                  row.scrollIntoView?.({ block: "nearest" });
                   row.click();
                 }
               }}

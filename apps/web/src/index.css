@@ -572,8 +572,13 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
   app-region: drag;
 }
 
+.cfx-titlebar-no-drag {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 [data-mac-titlebar="true"] {
-  --cfx-titlebar-h: 36px;
+  --cfx-titlebar-h: 40px;
 }
 
 /* Keep the task title readable when both the sidebar and right controls are visible. */

@@ -91,6 +91,8 @@ export class AcpStreamConnection implements ManagedConnection {
   private turnChunkBuffer = "";
   private turnTextSegments: string[] = [];
   private initInfo: AcpInitializeInfo | null = null;
+  private discoveredModels: string[] = [];
+  private activeModel: string | null = null;
   /** Remember native permission options per pending server request id so
    *  simple accept/decline decisions can pick the exact native optionId. */
   private pendingPermissionOptions = new Map<string, AcpPermissionOption[]>();
@@ -149,11 +151,25 @@ export class AcpStreamConnection implements ManagedConnection {
         cwd,
         mcpServers,
         ...(meta ? { _meta: meta } : {}),
-      })) as { sessionId?: string };
+      })) as {
+        sessionId?: string;
+        models?: {
+          currentModelId?: string;
+          availableModels?: Array<{ modelId?: string; id?: string }>;
+        };
+        configOptions?: Array<{
+          id?: string;
+          category?: string;
+          currentValue?: string;
+          options?: Array<{ value?: string }>;
+        }>;
+      };
       if (!res?.sessionId) throw new Error("ACP session/new returned no sessionId");
       this.sessionId = res.sessionId;
+      this.captureSessionModels(res);
       if (typeof p.model === "string" && p.model.trim()) {
-        await this.trySetSessionModel(res.sessionId, p.model.trim());
+        const ok = await this.trySetSessionModel(res.sessionId, p.model.trim());
+        if (ok) this.activeModel = p.model.trim();
       }
       return res;
     }
@@ -167,11 +183,17 @@ export class AcpStreamConnection implements ManagedConnection {
         (this.initInfo?.agentCapabilities as { loadSession?: unknown } | undefined)?.loadSession === true,
       );
       if (canLoad) {
-        await this.rpc.request("session/load", { sessionId: requested, cwd, mcpServers });
+        const loaded = (await this.rpc.request("session/load", { sessionId: requested, cwd, mcpServers })) as
+          | Record<string, unknown>
+          | undefined;
+        if (loaded) this.captureSessionModels(loaded);
       } else {
         // Agents without loadSession start a fresh runtime bound to the saved id
         // only when session/resume is supported; otherwise fail clearly.
-        await this.rpc.request("session/resume", { sessionId: requested, cwd, mcpServers });
+        const resumed = (await this.rpc.request("session/resume", { sessionId: requested, cwd, mcpServers })) as
+          | Record<string, unknown>
+          | undefined;
+        if (resumed) this.captureSessionModels(resumed);
       }
       this.sessionId = requested;
       return { sessionId: requested };
@@ -280,7 +302,15 @@ export class AcpStreamConnection implements ManagedConnection {
       const model = typeof p.model === "string" ? p.model.trim() : "";
       if (!sid || !model) return { ok: false };
       const ok = await this.trySetSessionModel(sid, model);
+      if (ok) this.activeModel = model;
       return { ok };
+    }
+
+    if (method === "acp/models") {
+      return {
+        models: this.discoveredModels,
+        activeModel: this.activeModel,
+      };
     }
 
     if (method === "acp/turn_cancel") {
@@ -351,6 +381,58 @@ export class AcpStreamConnection implements ManagedConnection {
   close(error?: Error): void {
     this.pendingPermissionOptions.clear();
     this.rpc.close(error);
+  }
+
+  private captureSessionModels(res: Record<string, unknown>): void {
+    const found: string[] = [];
+    let current: string | null = null;
+    const modelsObj = res.models as
+      | { currentModelId?: unknown; availableModels?: Array<{ modelId?: unknown; id?: unknown }> }
+      | undefined;
+    if (modelsObj && typeof modelsObj === "object") {
+      if (typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId.trim()) {
+        current = modelsObj.currentModelId.trim();
+      }
+      if (Array.isArray(modelsObj.availableModels)) {
+        for (const item of modelsObj.availableModels) {
+          const id =
+            typeof item?.modelId === "string"
+              ? item.modelId.trim()
+              : typeof item?.id === "string"
+                ? item.id.trim()
+                : "";
+          if (id) found.push(id);
+        }
+      }
+    }
+    const configOptions = res.configOptions as
+      | Array<{
+          id?: unknown;
+          category?: unknown;
+          currentValue?: unknown;
+          options?: Array<{ value?: unknown }>;
+        }>
+      | undefined;
+    if (Array.isArray(configOptions)) {
+      const modelOpt = configOptions.find(
+        (opt) => opt?.id === "model" || opt?.category === "model",
+      );
+      if (modelOpt) {
+        if (!current && typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()) {
+          current = modelOpt.currentValue.trim();
+        }
+        if (Array.isArray(modelOpt.options)) {
+          for (const option of modelOpt.options) {
+            if (typeof option?.value === "string" && option.value.trim()) {
+              found.push(option.value.trim());
+            }
+          }
+        }
+      }
+    }
+    const unique = [...new Set(found)];
+    if (unique.length > 0) this.discoveredModels = unique;
+    if (current) this.activeModel = current;
   }
 
   private async trySetSessionModel(sessionId: string, model: string): Promise<boolean> {

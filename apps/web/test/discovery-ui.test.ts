@@ -354,24 +354,17 @@ describe("Unified execution lock & transcript workbench UI", () => {
     );
 
     await waitFor(() => {
-      assert.ok(view.getByTestId("takeover-mode-toggle"));
+      assert.ok(view.getByTestId("session-lock-banner"));
     });
-    assert.equal(view.getByTestId("takeover-mode-resume").getAttribute("aria-pressed"), "true");
+    assert.equal(view.queryByTestId("takeover-mode-toggle"), null);
     assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
 
-    fireEvent.click(view.getByTestId("takeover-mode-worktree"));
-    assert.equal(view.getByTestId("takeover-mode-worktree").getAttribute("aria-pressed"), "true");
-    assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, false);
-
-    fireEvent.change(view.getByTestId("workbench-composer-input"), {
-      target: { value: "在新分支修复测试" },
-    });
-    fireEvent.click(view.getByTestId("composer-send-btn"));
+    fireEvent.click(view.getByTestId("lock-worktree-fork-btn"));
 
     await waitFor(() => {
       assert.equal(sentModes.length, 1);
     });
-    assert.deepEqual(sentModes[0], { prompt: "在新分支修复测试", mode: "worktree_fork" });
+    assert.equal(sentModes[0]?.mode, "worktree_fork");
     assert.equal(switchedTo, "forked-wt-2");
   });
 });
@@ -997,14 +990,15 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
 
     await waitFor(() => {
       assert.ok(view.getByText("最新一轮回复内容"));
-      assert.ok(view.getByTestId("transcript-load-older-btn"));
+      assert.equal(view.queryByTestId("transcript-truncated-banner"), null);
     });
 
-    fireEvent.click(view.getByTestId("transcript-load-older-btn"));
+    const timelineEl = view.getByTestId("workbench-timeline");
+    Object.defineProperty(timelineEl, "scrollTop", { value: 10, configurable: true });
+    fireEvent.scroll(timelineEl);
 
     await waitFor(() => {
       assert.ok(view.getByText("更早的历史提问内容"));
-      assert.equal(view.queryByTestId("transcript-truncated-banner"), null);
     });
     assert.ok(requests.some((u) => u.includes("/threads/obs-claude-page/transcript?before=120")));
 

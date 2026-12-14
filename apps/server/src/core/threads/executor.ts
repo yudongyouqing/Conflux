@@ -29,6 +29,7 @@ import { claudeAdapter } from "../managed-claude/adapter.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
+import { getDiscoveredDefaultModel, recordDiscoveredRuntimeModels } from "../cli-probe.js";
 import { ensureProjectForDir, getProject } from "../projects.js";
 import {
   checkoutPrWorktree,
@@ -110,6 +111,8 @@ interface LiveThreadProcess {
   deferred: RawFrame[];
   agentTexts: string[];
   liveApprovals: Map<number, number | string>;
+  discoveredModels?: string[];
+  activeModel?: string | null;
 }
 
 export interface ThreadManagerOptions {
@@ -209,12 +212,19 @@ export class ThreadManager {
   getThreadDetail(threadId: string): ThreadDetailResponse | null {
     const thread = getThread(this.db, threadId);
     if (!thread) return null;
+    const live = this.live.get(threadId);
+    const activeModel =
+      live?.activeModel ?? thread.model ?? getDiscoveredDefaultModel(thread.runtime);
     return {
       thread: this.decorateThread(thread),
       runs: listThreadRuns(this.db, threadId, 30),
       pending_approvals: listPendingThreadApprovals(this.db, { threadId }),
       checkpoints: listThreadCheckpoints(this.db, threadId, 30),
       queued_run_ids: listQueuedRunIds(this.db, threadId),
+      ...(live?.discoveredModels && live.discoveredModels.length > 0
+        ? { available_models: live.discoveredModels }
+        : {}),
+      ...(activeModel ? { active_model: activeModel } : {}),
     };
   }
 
@@ -436,6 +446,7 @@ export class ThreadManager {
       if (live.adapter.setModel) {
         try {
           hotSwitched = await live.adapter.setModel(live.proc.conn, live.providerThreadId, nextModel);
+          if (hotSwitched && nextModel) live.activeModel = nextModel;
         } catch {
           hotSwitched = false;
         }
@@ -1151,6 +1162,7 @@ export class ThreadManager {
 
       router.live = live;
       this.live.set(thread.id, live);
+      void this.refreshDiscoveredModels(live);
       void proc.exited.then(() => {
         if (this.live.get(thread.id) === live) {
           this.handleChildDeath(live);
@@ -1164,6 +1176,23 @@ export class ThreadManager {
       this.live.delete(thread.id);
       proc.kill();
       throw err;
+    }
+  }
+
+  private async refreshDiscoveredModels(live: LiveThreadProcess): Promise<void> {
+    if (!live.adapter.discoverModels) return;
+    try {
+      const discovered = await live.adapter.discoverModels(live.proc.conn, live.providerThreadId);
+      if (!discovered || this.live.get(live.threadId) !== live) return;
+      if (discovered.models.length > 0) {
+        live.discoveredModels = discovered.models;
+      }
+      if (discovered.activeModel) {
+        live.activeModel = discovered.activeModel;
+      }
+      recordDiscoveredRuntimeModels(live.runtime, discovered.models, discovered.activeModel);
+    } catch {
+      // Best-effort discovery; never interrupt live session startup.
     }
   }
 

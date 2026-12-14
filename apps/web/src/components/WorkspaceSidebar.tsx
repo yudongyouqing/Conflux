@@ -830,11 +830,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     >
                       <ProjectDirBadge name={dirGroup.dirName} />
                       <span className="truncate">{dirGroup.dirName}</span>
-                      {hasThreads && (
-                        <span className="ml-auto text-2xs font-normal tabular-nums text-ink-faint">
-                          {dirGroup.threads.length}
-                        </span>
-                      )}
                     </button>
                     {!hostGroup.isRemote && (
                       <div
@@ -930,20 +925,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             </button>
                           );
                         })}
-                        <div className="my-1 border-t border-line" />
-                        <button
-                          type="button"
-                          role="menuitem"
-                          data-testid={`quick-launch-advanced-${dirGroup.dirName}`}
-                          onClick={() => {
-                            setOpenQuickLaunchDirKey(null);
-                            onOpenNewWorkspace(dirGroup.dirPath);
-                          }}
-                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
-                        >
-                          <Plus className="h-3.5 w-3.5 text-ink-faint" />
-                          <span>高级新建 / Worktree…</span>
-                        </button>
                       </div>
                     )}
                     {menuOpen && hasOverflowMenu && (

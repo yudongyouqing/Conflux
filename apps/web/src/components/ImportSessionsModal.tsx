@@ -353,7 +353,10 @@ export function ImportSessionsModal({
                           e.key === "ArrowDown"
                             ? e.currentTarget.nextElementSibling
                             : e.currentTarget.previousElementSibling;
-                        (row as HTMLElement | null)?.focus();
+                        if (row instanceof HTMLElement) {
+                          row.focus();
+                          row.scrollIntoView?.({ block: "nearest" });
+                        }
                       } else if (e.key === " ") {
                         e.preventDefault();
                         toggle(key);

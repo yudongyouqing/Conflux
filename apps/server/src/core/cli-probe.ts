@@ -15,6 +15,37 @@ const MODEL_CATALOG: Record<RuntimeId, string[]> = {
   acp: [],
 };
 
+const discoveredRuntimeModels = new Map<RuntimeId, string[]>();
+const discoveredRuntimeDefaultModel = new Map<RuntimeId, string>();
+
+export function recordDiscoveredRuntimeModels(
+  runtime: RuntimeId,
+  models: string[],
+  defaultModel?: string | null,
+): void {
+  const cleaned = [...new Set(models.map((m) => m.trim()).filter(Boolean))];
+  if (cleaned.length > 0) {
+    discoveredRuntimeModels.set(runtime, cleaned);
+  }
+  if (defaultModel && defaultModel.trim()) {
+    discoveredRuntimeDefaultModel.set(runtime, defaultModel.trim());
+  }
+  if (cachedProbes) {
+    cachedProbes = {
+      ...cachedProbes,
+      entries: cachedProbes.entries.map((entry) =>
+        entry.runtime === runtime
+          ? { ...entry, models: getSameSeriesModels(runtime) }
+          : entry,
+      ),
+    };
+  }
+}
+
+export function getDiscoveredDefaultModel(runtime: RuntimeId): string | null {
+  return discoveredRuntimeDefaultModel.get(runtime) ?? null;
+}
+
 const LABELS: Record<RuntimeId, string> = {
   claude: "Claude Code",
   codex: "Codex",
@@ -173,7 +204,7 @@ export async function probeLocalClisAsync(
       resolved_path: resolved,
       available: resolved !== null,
       version: resolved ? (versions.get(resolved) ?? null) : null,
-      models: MODEL_CATALOG[runtime],
+      models: getSameSeriesModels(runtime),
       supports_steer: true,
     }));
 
@@ -224,7 +255,7 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
       available: resolved !== null,
       resolved_path: resolved,
       version,
-      models: MODEL_CATALOG[runtime],
+      models: getSameSeriesModels(runtime),
       supports_steer: true,
     };
   });
@@ -239,5 +270,7 @@ export function clearCliProbeCache(): void {
 }
 
 export function getSameSeriesModels(runtime: RuntimeId): string[] {
+  const live = discoveredRuntimeModels.get(runtime);
+  if (live && live.length > 0) return live;
   return MODEL_CATALOG[runtime] ?? [];
 }

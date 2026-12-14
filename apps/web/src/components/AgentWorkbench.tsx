@@ -7,7 +7,6 @@ import type {
   Message,
   ProjectFileMatch,
   RuntimeId,
-  TakeoverMode,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadEvent,
@@ -27,6 +26,7 @@ import {
   FileCode2,
   GitBranch,
   History,
+  Loader2,
   Lock,
   PhoneOff,
   RotateCcw,
@@ -40,7 +40,6 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
-  useTakeoverSettings,
   useThreadCommands,
   useThreadDetail,
   useThreadEvents,
@@ -1212,14 +1211,12 @@ export function AgentWorkbench({
   const qc = useQueryClient();
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
-  const takeoverSettings = useTakeoverSettings();
   const commandsQuery = useThreadCommands(threadId, !hidden);
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [takeoverOverride, setTakeoverOverride] = useState<TakeoverMode | null>(null);
 
   // @ project file search autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
@@ -1256,6 +1253,8 @@ export function AgentWorkbench({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const modelSelectRef = useRef<HTMLSelectElement>(null);
+  const slashPopoverRef = useRef<HTMLDivElement>(null);
+  const atPopoverRef = useRef<HTMLDivElement>(null);
 
   const thread = detailQuery.data?.thread;
   const runs = detailQuery.data?.runs ?? [];
@@ -1271,10 +1270,7 @@ export function AgentWorkbench({
   const transcriptQuery = useThreadTranscript(threadId, showTranscript);
   const transcriptItems = transcriptQuery.data?.items ?? [];
   const sessionLocked = thread?.lock?.locked === true;
-  const isObservedExternal = thread?.kind === "external" && thread?.origin === "observed";
-  const effectiveTakeoverMode: TakeoverMode =
-    takeoverOverride ?? takeoverSettings.data?.takeover_mode ?? "resume_wait";
-  const composerLocked = sessionLocked && !(isObservedExternal && takeoverOverride === "worktree_fork");
+  const composerLocked = sessionLocked;
 
   const timeline = useMemo(() => buildTimeline(events), [events]);
   const timelineSegments = useMemo(() => buildTimelineSegments(timeline), [timeline]);
@@ -1292,9 +1288,20 @@ export function AgentWorkbench({
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
-    setTakeoverOverride(null);
     initialScrollDoneRef.current = false;
   }, [threadId]);
+
+  useEffect(() => {
+    if (slashQuery === null) return;
+    const active = slashPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [slashQuery, slashActiveIdx]);
+
+  useEffect(() => {
+    if (atQuery === null) return;
+    const active = atPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [atQuery, atActiveIdx]);
 
   // Follow the stream only while the reader is at the bottom; jump instantly on
   // first content paint so threads open at the newest message, then smooth-scroll
@@ -1319,6 +1326,9 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
+    const el = timelineRef.current;
+    const prevScrollHeight = el?.scrollHeight ?? 0;
+    const prevScrollTop = el?.scrollTop ?? 0;
     setAutoScroll(false);
     setLoadingOlder(true);
     try {
@@ -1334,6 +1344,12 @@ export function AgentWorkbench({
           oldest_offset: older.oldest_offset ?? prev.oldest_offset,
         };
       });
+      if (el) {
+        requestAnimationFrame(() => {
+          const delta = el.scrollHeight - prevScrollHeight;
+          if (delta > 0) el.scrollTop = prevScrollTop + delta;
+        });
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1364,6 +1380,24 @@ export function AgentWorkbench({
     const el = timelineRef.current;
     if (!el) return;
     setAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 140);
+    if (
+      showTranscript &&
+      el.scrollTop < 120 &&
+      transcriptQuery.data?.has_more_before &&
+      !loadingOlder
+    ) {
+      void handleLoadOlderTranscript();
+    }
+  };
+
+  const scrollTimelineBy = (deltaY: number) => {
+    const el = timelineRef.current;
+    if (!el) return;
+    if (typeof el.scrollBy === "function") {
+      el.scrollBy({ top: deltaY, behavior: "smooth" });
+    } else {
+      el.scrollTop += deltaY;
+    }
   };
 
   const jumpToLatest = () => {
@@ -1537,11 +1571,10 @@ export function AgentWorkbench({
 
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
-          // Locally discovered sessions are driven through the takeover path
-          // (unified lock + original-cwd resume / worktree fork).
+          // Locally discovered sessions resume directly in-place on the original cwd.
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
-            mode: effectiveTakeoverMode,
+            mode: "resume_wait",
           });
           setActionNotice(
             res.mode === "worktree_fork"
@@ -1678,7 +1711,13 @@ export function AgentWorkbench({
   }
 
   const probe = cliProbes.find((p) => p.runtime === thread.runtime);
-  const models = probe?.models ?? [];
+  const liveModels = detailQuery.data?.available_models;
+  const baseModels = liveModels && liveModels.length > 0 ? liveModels : (probe?.models ?? []);
+  const models =
+    thread.model && !baseModels.includes(thread.model)
+      ? [thread.model, ...baseModels]
+      : baseModels;
+  const activeModel = detailQuery.data?.active_model ?? null;
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   const forkProbe = cliProbes.find((p) => p.runtime === forkRuntime);
 
@@ -1723,31 +1762,37 @@ export function AgentWorkbench({
       {/* Spacious 100%-wide execution stream */}
       <div
         ref={timelineRef}
+        tabIndex={0}
         onScroll={handleTimelineScroll}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            scrollTimelineBy(80);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            scrollTimelineBy(-80);
+          } else if (e.key === "PageDown") {
+            e.preventDefault();
+            scrollTimelineBy((timelineRef.current?.clientHeight ?? 400) * 0.85);
+          } else if (e.key === "PageUp") {
+            e.preventDefault();
+            scrollTimelineBy(-((timelineRef.current?.clientHeight ?? 400) * 0.85));
+          }
+        }}
         data-testid="workbench-timeline"
-        className="relative flex-1 overflow-y-auto px-5 py-6 lg:px-8"
+        className="relative flex-1 overflow-y-auto px-5 py-6 focus:outline-none lg:px-8"
       >
         <div className="mx-auto max-w-[840px] space-y-5">
           {showTranscript && (
             <>
-              {transcriptQuery.data?.has_more_before && (
+              {loadingOlder && (
                 <div
-                  data-testid="transcript-truncated-banner"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning-soft/25 px-3 py-1.5 text-2xs text-warning"
+                  data-testid="transcript-loading-older"
+                  className="flex items-center justify-center gap-1.5 py-2 text-2xs text-ink-faint"
                 >
-                  <span className="inline-flex items-center gap-2">
-                    <AlertTriangle className="h-3 w-3 shrink-0" />
-                    <span>该会话记录过长，当前展示最近一段，可按需向上加载更早历史。</span>
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="transcript-load-older-btn"
-                    disabled={loadingOlder}
-                    onClick={() => void handleLoadOlderTranscript()}
-                    className="rounded border border-warning/40 bg-surface px-2 py-0.5 font-medium text-warning hover:bg-warning-soft disabled:opacity-50"
-                  >
-                    {loadingOlder ? "加载中..." : "加载更早历史"}
-                  </button>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>正在加载更早历史...</span>
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-faint">
@@ -2035,6 +2080,7 @@ export function AgentWorkbench({
         <div className="mx-auto max-w-[840px]">
           {slashQuery !== null && slashMatches.length > 0 && (
             <div
+              ref={slashPopoverRef}
               data-testid="slash-command-popover"
               className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
@@ -2043,6 +2089,7 @@ export function AgentWorkbench({
                   key={`${cmd.source}-${cmd.name}`}
                   type="button"
                   data-testid={`slash-cmd-option-${cmd.name}`}
+                  data-active={idx === slashActiveIdx ? "true" : undefined}
                   onClick={() => insertSlashCommand(cmd.name)}
                   className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
                     idx === slashActiveIdx
@@ -2083,6 +2130,7 @@ export function AgentWorkbench({
 
           {atQuery !== null && atMatches.length > 0 && (
             <div
+              ref={atPopoverRef}
               data-testid="at-file-popover"
               className="cfx-glass mb-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
@@ -2091,6 +2139,7 @@ export function AgentWorkbench({
                   key={file.path}
                   type="button"
                   data-testid={`at-file-option-${idx}`}
+                  data-active={idx === atActiveIdx ? "true" : undefined}
                   onClick={() => insertAtFile(file.path)}
                   className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-xs transition-colors ${
                     idx === atActiveIdx
@@ -2157,6 +2206,11 @@ export function AgentWorkbench({
                     return;
                   }
                 }
+                if (!prompt && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  e.preventDefault();
+                  scrollTimelineBy(e.key === "ArrowDown" ? 80 : -80);
+                  return;
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleSend(isBusy && thread.supports_steer ? "steer" : "queue");
@@ -2165,12 +2219,8 @@ export function AgentWorkbench({
               placeholder={
                 composerLocked
                   ? "会话运行中已锁定，等待本轮结束..."
-                  : thread.kind === "external"
-                    ? thread.origin === "observed"
-                      ? effectiveTakeoverMode === "worktree_fork"
-                        ? "将在独立 Worktree 分支创建新会话执行（不干扰原会话）..."
-                        : "在原目录恢复原会话执行（也可切到 Worktree 分叉）..."
-                      : "发送消息到外部终端 MCP 收件箱..."
+                  : thread.kind === "external" && thread.origin !== "observed"
+                    ? "发送消息到外部终端 MCP 收件箱..."
                     : isBusy
                       ? "输入 Steer 纠偏指令或排队消息..."
                       : "输入编码指令... (@ 检索文件，Enter 发送)"
@@ -2191,7 +2241,9 @@ export function AgentWorkbench({
                       onChange={(e) => void handleModelSwitch(e.target.value)}
                       className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
                     >
-                      <option value="">默认模型</option>
+                      <option value="">
+                        {activeModel ? `默认 (${activeModel})` : "默认模型"}
+                      </option>
                       {models.map((m) => (
                         <option key={m} value={m}>
                           {m}
@@ -2235,40 +2287,7 @@ export function AgentWorkbench({
                   </div>
                 )}
 
-                {isObservedExternal ? (
-                  <div
-                    data-testid="takeover-mode-toggle"
-                    className="inline-flex rounded-md bg-tile p-0.5"
-                  >
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-resume"
-                      aria-pressed={effectiveTakeoverMode === "resume_wait"}
-                      onClick={() => setTakeoverOverride("resume_wait")}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
-                        effectiveTakeoverMode === "resume_wait"
-                          ? "bg-surface font-medium text-ink shadow-card"
-                          : "text-ink-faint hover:text-ink"
-                      }`}
-                    >
-                      Resume 原会话
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-worktree"
-                      aria-pressed={effectiveTakeoverMode === "worktree_fork"}
-                      onClick={() => setTakeoverOverride("worktree_fork")}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
-                        effectiveTakeoverMode === "worktree_fork"
-                          ? "bg-surface font-medium text-ink shadow-card"
-                          : "text-ink-faint hover:text-ink"
-                      }`}
-                    >
-                      <GitBranch className="h-2.5 w-2.5" />
-                      Worktree 分叉
-                    </button>
-                  </div>
-                ) : thread.kind === "external" ? (
+                {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
               </div>
@@ -2309,11 +2328,9 @@ export function AgentWorkbench({
                   <Send className="h-3 w-3" />
                   {composerLocked
                     ? "已锁定"
-                    : isObservedExternal && effectiveTakeoverMode === "worktree_fork"
-                      ? "Worktree 发送"
-                      : isBusy
-                        ? "排队"
-                        : "发送"}
+                    : isBusy
+                      ? "排队"
+                      : "发送"}
                 </button>
               </div>
             </div>

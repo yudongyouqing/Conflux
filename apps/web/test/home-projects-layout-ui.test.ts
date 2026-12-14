@@ -814,11 +814,11 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.deepEqual(launched, [{ dir: "/Users/dev/code/Conflux", runtime: "claude" }]);
     assert.equal(view.queryByTestId("sidebar-dir-quick-launch-Conflux"), null);
 
-    // Quick-launch menu keeps advanced Worktree entry without duplicating the overflow menu's import item.
+    // Quick-launch menu omits the removed advanced Worktree entry and keeps import in the overflow menu.
     fireEvent.click(view.getByTestId("sidebar-dir-new-Conflux"));
     assert.equal(view.queryByTestId("quick-launch-import-Conflux"), null);
-    fireEvent.click(view.getByTestId("quick-launch-advanced-Conflux"));
-    assert.deepEqual(advancedDirs, ["/Users/dev/code/Conflux"]);
+    assert.equal(view.queryByTestId("quick-launch-advanced-Conflux"), null);
+    assert.deepEqual(advancedDirs, []);
 
     // Import stays solely in the project overflow menu (⋮).
     fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));

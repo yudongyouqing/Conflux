@@ -9,7 +9,9 @@ import {
   AppWindow,
   ArrowDown,
   Check,
+  ChevronDown,
   ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   ExternalLink,
@@ -354,6 +356,7 @@ export function WorkspaceToolPane({
   const [annotatingRowIdx, setAnnotatingRowIdx] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [queuedNotes, setQueuedNotes] = useState<InlineDiffNote[]>([]);
+  const [ciChecksExpanded, setCiChecksExpanded] = useState(false);
 
   const queryableThreadId = remoteFederated ? null : thread.id;
   const gitStatus = useThreadGitStatus(tool === "git" ? queryableThreadId : null);
@@ -955,52 +958,88 @@ export function WorkspaceToolPane({
                 </div>
 
                 {checkout && <div>{checkout}</div>}
-                {pr.checks.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-2xs font-medium text-ink-faint">
-                      CI CHECKS (gh pr checks)
-                    </div>
-                    {pr.checks.map((c, idx) => (
-                      <div
-                        key={`${c.name}-${idx}`}
-                        className="flex items-center justify-between gap-2 rounded-md bg-surface px-3 py-1.5 text-2xs"
+                {pr.checks.length > 0 && (() => {
+                  const passedCount = pr.checks.filter((c) => c.status === "pass").length;
+                  const failedCount = pr.checks.filter((c) => c.status === "fail").length;
+                  const pendingCount = pr.checks.length - passedCount - failedCount;
+                  return (
+                    <div className="rounded-lg border border-line bg-surface/60">
+                      <button
+                        type="button"
+                        data-testid="pr-ci-checks-toggle"
+                        aria-expanded={ciChecksExpanded}
+                        onClick={() => setCiChecksExpanded((prev) => !prev)}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-2xs hover:bg-tile-hover transition-colors rounded-lg"
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className={`font-bold ${
-                              c.status === "pass"
-                                ? "text-success"
-                                : c.status === "fail"
-                                  ? "text-danger"
-                                  : "text-warning"
-                            }`}
-                          >
-                            {c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : "○"}
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-ink">
+                          {ciChecksExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                          )}
+                          <span>CI Checks</span>
+                          <span className="font-normal tabular-nums text-ink-faint">
+                            ({passedCount}/{pr.checks.length})
                           </span>
-                          <span className="truncate font-mono text-ink">{c.name}</span>
                         </span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {c.status === "fail" && (
-                            <button
-                              type="button"
-                              data-testid={`fix-check-btn-${idx}`}
-                              onClick={() =>
-                                void onSendPromptToAgent(
-                                  `请排查并修复 PR #${pr.number} 失败的 CI Check「${c.name}」${
-                                    c.description ? `：${c.description}` : ""
-                                  }`,
-                                )
-                              }
-                              className="h-5 rounded border border-line-strong bg-elev px-2 text-2xs text-ink hover:bg-tile-hover"
-                            >
-                              交给 Agent 修
-                            </button>
+                        <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                          {failedCount > 0 && (
+                            <span className="font-medium text-danger">{failedCount} 失败</span>
+                          )}
+                          {pendingCount > 0 && (
+                            <span className="font-medium text-warning">{pendingCount} 进行中</span>
+                          )}
+                          {failedCount === 0 && pendingCount === 0 && (
+                            <span className="font-medium text-success">全部通过</span>
                           )}
                         </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                      </button>
+                      {ciChecksExpanded && (
+                        <div className="space-y-1 border-t border-line p-2" data-testid="pr-ci-checks-list">
+                          {pr.checks.map((c, idx) => (
+                            <div
+                              key={`${c.name}-${idx}`}
+                              className="flex items-center justify-between gap-2 rounded-md bg-surface px-2.5 py-1.5 text-2xs"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`font-bold ${
+                                    c.status === "pass"
+                                      ? "text-success"
+                                      : c.status === "fail"
+                                        ? "text-danger"
+                                        : "text-warning"
+                                  }`}
+                                >
+                                  {c.status === "pass" ? "✓" : c.status === "fail" ? "✗" : "○"}
+                                </span>
+                                <span className="truncate font-mono text-ink">{c.name}</span>
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5">
+                                {c.status === "fail" && (
+                                  <button
+                                    type="button"
+                                    data-testid={`fix-check-btn-${idx}`}
+                                    onClick={() =>
+                                      void onSendPromptToAgent(
+                                        `请排查并修复 PR #${pr.number} 失败的 CI Check「${c.name}」${
+                                          c.description ? `：${c.description}` : ""
+                                        }`,
+                                      )
+                                    }
+                                    className="h-5 rounded border border-line-strong bg-elev px-2 text-2xs text-ink hover:bg-tile-hover"
+                                  >
+                                    交给 Agent 修
+                                  </button>
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {pr.comments.length > 0 && (
                   <div className="space-y-1.5">

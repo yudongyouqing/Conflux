@@ -424,6 +424,10 @@ export interface ThreadDetailResponse {
   pending_approvals: ThreadApproval[];
   checkpoints: ThreadCheckpoint[];
   queued_run_ids: number[];
+  /** Live model list reported by the runtime SDK (falls back to CLI probe catalog when absent). */
+  available_models?: string[];
+  /** Active/default model reported by the runtime SDK when thread.model is unset. */
+  active_model?: string | null;
 }
 
 export interface GitFileChange {

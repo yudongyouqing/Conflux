@@ -87,6 +87,11 @@ export interface ManagedSessionContext {
   threadId?: string;
 }
 
+export interface DiscoveredModels {
+  models: string[];
+  activeModel?: string | null;
+}
+
 export interface RuntimeAdapter {
   readonly runtime: RuntimeId;
   readonly label: string;
@@ -137,6 +142,12 @@ export interface RuntimeAdapter {
 
   /** Optional live same-engine model switch without restarting the child process. */
   setModel?(conn: AdapterConnection, providerThreadId: string, model: string): Promise<boolean>;
+
+  /** Optional live SDK model discovery (available models + active default model). */
+  discoverModels?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<DiscoveredModels | null>;
 
   interrupt(conn: AdapterConnection, providerThreadId: string, turnId: string): Promise<void>;
 

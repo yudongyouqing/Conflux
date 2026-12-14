@@ -112,9 +112,11 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private closed = false;
   private seq = 0;
   private observedSessionId: string | null;
+  private observedModel: string | null = null;
   private activeTurnId: string | null = null;
   private interruptRequested = false;
   private cachedCommands: SlashCommand[] = [];
+  private cachedModels: string[] = [];
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
 
@@ -239,14 +241,19 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (rec.type === "system") {
-      if (rec.subtype === "init" && Array.isArray(rec.slash_commands)) {
-        const names = rec.slash_commands.filter((v): v is string => typeof v === "string");
-        if (names.length > 0 && this.cachedCommands.length === 0) {
-          this.cachedCommands = names.map((name) => ({
-            name,
-            description: "",
-            argumentHint: "",
-          }));
+      if (rec.subtype === "init") {
+        if (typeof rec.model === "string" && rec.model.trim()) {
+          this.observedModel = rec.model.trim();
+        }
+        if (Array.isArray(rec.slash_commands)) {
+          const names = rec.slash_commands.filter((v): v is string => typeof v === "string");
+          if (names.length > 0 && this.cachedCommands.length === 0) {
+            this.cachedCommands = names.map((name) => ({
+              name,
+              description: "",
+              argumentHint: "",
+            }));
+          }
         }
       }
       this.handlers.onNotification?.("claude/system", {
@@ -371,9 +378,32 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const model = typeof p.model === "string" ? p.model : undefined;
       if (this.sdkQuery && typeof this.sdkQuery.setModel === "function") {
         await this.sdkQuery.setModel(model);
+        if (model?.trim()) this.observedModel = model.trim();
         return { ok: true };
       }
       return { ok: false };
+    }
+
+    if (method === "session/models") {
+      const q = this.sdkQuery as unknown as {
+        supportedModels?: () => Promise<Array<{ value?: string; id?: string; model?: string }>>;
+      } | null;
+      if (q && typeof q.supportedModels === "function") {
+        try {
+          const list = await q.supportedModels();
+          if (Array.isArray(list)) {
+            this.cachedModels = list
+              .map((m) => (m?.value ?? m?.id ?? m?.model ?? "").trim())
+              .filter(Boolean);
+          }
+        } catch {
+          // non-fatal: fall back to cached models
+        }
+      }
+      return {
+        models: this.cachedModels,
+        activeModel: this.observedModel,
+      };
     }
 
     if (method === "commands/list") {
