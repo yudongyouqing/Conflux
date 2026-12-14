@@ -24,7 +24,7 @@ export function MacOsTitlebar({ activeTitle, children }: MacOsTitlebarProps) {
     <header
       data-testid="macos-titlebar"
       data-tauri-drag-region
-      className="cfx-titlebar-drag flex min-h-10 shrink-0 select-none items-center justify-between gap-2 border-b border-line bg-paper pl-20 pr-3 py-1 text-xs text-ink-muted"
+      className="cfx-titlebar-drag flex min-h-11 shrink-0 select-none items-center justify-between gap-2 border-b border-line/60 bg-surface/95 pl-20 pr-3.5 py-1.5 text-xs text-ink-muted backdrop-blur-md"
     >
       {children ?? (
         <span

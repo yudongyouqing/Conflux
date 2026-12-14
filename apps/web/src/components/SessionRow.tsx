@@ -109,9 +109,9 @@ export function SessionRow({
           hide();
           onSelect(thread.id);
         }}
-        className={`flex min-h-[35px] w-full items-center gap-2 rounded-md border px-2 py-1 text-left text-[12.5px] transition-colors
+        className={`flex min-h-[36px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors
           ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
-          ${active ? "border-line-strong bg-tile-active font-semibold text-ink" : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
+          ${active ? "bg-tile-active font-medium text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
       >
         <span
           className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"

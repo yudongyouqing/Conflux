@@ -499,11 +499,11 @@ export default function App() {
           {activeThread ? activeThread.name : "未选择工作区"}
         </strong>
         {activeThread && (
-          <div className="inline-flex shrink-0 items-center gap-1.5 text-xs text-ink-muted">
-            <RuntimeGlyph runtime={activeThread.runtime} size={16} />
-            {runtimeBaseLabel(activeThread.runtime)}
+          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 py-0.5 text-2xs font-medium text-ink-muted">
+            <RuntimeGlyph runtime={activeThread.runtime} size={14} />
+            <span>{runtimeBaseLabel(activeThread.runtime)}</span>
             {headerSource && (
-              <span className="rounded bg-tile px-1.5 py-0.5 text-2xs font-medium">{headerSource}</span>
+              <span className="text-ink-faint">· {headerSource}</span>
             )}
           </div>
         )}
@@ -514,7 +514,7 @@ export default function App() {
             disabled={!headerBranch}
             title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
             onClick={() => void copyBranch()}
-            className="cfx-titlebar-no-drag session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded px-1.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover"
+            className="cfx-titlebar-no-drag session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover"
           >
             <GitBranch className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
@@ -559,10 +559,10 @@ export default function App() {
             aria-pressed={isSplit}
             title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
             onClick={() => setToolDockMode(isSplit ? "top" : "side")}
-            className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
+            className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
               isSplit
-                ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+                ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
             }`}
           >
             <Columns2 className="h-3.5 w-3.5" />
@@ -628,7 +628,7 @@ export default function App() {
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {!isMacDesktop && (
-                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5">
+                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
                   {workspaceHeaderInner}
                 </header>
               )}
@@ -641,22 +641,22 @@ export default function App() {
                   className="cfx-tool-row-wrap shrink-0"
                 >
                   <div className="cfx-tool-row-inner">
-                    <div className="flex h-9 items-center gap-1 overflow-x-auto px-2.5">
+                    <div className="flex h-10 items-center gap-1 overflow-x-auto px-3.5">
                       <button
                         type="button"
                         data-testid="top-tab-chat"
                         onClick={() => setLeftTab("chat")}
-                        className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs transition-colors ${
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs transition-colors ${
                           leftTab === "chat"
-                            ? "border-line-strong bg-surface font-semibold text-ink"
-                            : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                            ? "bg-elev font-medium text-ink shadow-card"
+                            : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                         }`}
                       >
                         <MessageSquare className="h-3.5 w-3.5" />
                         <span>对话</span>
                       </button>
 
-                      <span className="mx-1 h-4 w-px shrink-0 bg-line-strong" />
+                      <span className="mx-1 h-3.5 w-px shrink-0 bg-line" />
 
                       {toolTabDefs.map((tab) => {
                         const Icon = tab.icon;
@@ -664,10 +664,10 @@ export default function App() {
                         return (
                           <div
                             key={tab.id}
-                            className={`group inline-flex shrink-0 items-center rounded-md border transition-colors ${
+                            className={`group inline-flex shrink-0 items-center rounded-full transition-colors ${
                               active
-                                ? "border-line-strong bg-surface"
-                                : "border-transparent hover:bg-tile-hover"
+                                ? "bg-elev shadow-card"
+                                : "hover:bg-tile-hover"
                             }`}
                           >
                             <button
@@ -677,8 +677,8 @@ export default function App() {
                                 setLeftTab(tab.id);
                                 setRightTool(tab.id);
                               }}
-                              className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap px-2 text-2xs transition-colors ${
-                                active ? "font-semibold text-ink" : "text-ink-faint group-hover:text-ink"
+                              className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap px-2.5 text-xs transition-colors ${
+                                active ? "font-medium text-ink" : "text-ink-faint group-hover:text-ink"
                               }`}
                             >
                               <Icon className="h-3.5 w-3.5" />
@@ -890,7 +890,7 @@ export default function App() {
       {/* 4. Bottom 24px Status Bar */}
       <footer
         data-testid="workspace-statusbar"
-        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line bg-rail px-2.5 font-mono text-2xs text-ink-faint"
+        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
       >
         <div className="flex items-center gap-3 overflow-hidden">
           <span className="truncate">

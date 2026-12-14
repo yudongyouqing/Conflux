@@ -19,6 +19,7 @@ import {
 import {
   AlertTriangle,
   ArrowRightLeft,
+  ArrowUp,
   ArrowUpRight,
   Brain,
   Check,
@@ -33,7 +34,6 @@ import {
   Lock,
   PhoneOff,
   RotateCcw,
-  Send,
   Shield,
   Square,
   Wrench,
@@ -850,13 +850,13 @@ function ThinkingProcessGroup({
   ).length;
   const toolCount = blocks.length - thinkingCount;
   return (
-    <div data-testid="thinking-process-group" className="rounded-lg border border-line bg-paper/60">
+    <div data-testid="thinking-process-group" className="rounded-xl border border-line/60 bg-paper/70">
       <button
         type="button"
         data-testid="thinking-process-group-toggle"
         aria-expanded={expanded}
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-ink-muted hover:text-ink transition-colors"
       >
         {expanded ? (
           <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
@@ -1026,8 +1026,10 @@ const TranscriptView = memo(function TranscriptView({
     if (item.role === "user") {
       return (
         <CopyableTextRow text={item.text} onCopy={onCopyItem}>
-          <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
-            <MarkdownText>{item.text}</MarkdownText>
+          <div className="flex justify-end">
+            <div className="max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+              <MarkdownText>{item.text}</MarkdownText>
+            </div>
           </div>
         </CopyableTextRow>
       );
@@ -1809,9 +1811,9 @@ export function AgentWorkbench({
           }
         }}
         data-testid="workbench-timeline"
-        className="relative flex-1 overflow-y-auto px-5 py-6 focus:outline-none lg:px-8"
+        className="relative flex-1 overflow-y-auto px-4 py-6 focus:outline-none lg:px-8"
       >
-        <div className="mx-auto max-w-[840px] space-y-5">
+        <div className="mx-auto max-w-[760px] space-y-6">
           {showTranscript && (
             <>
               {loadingOlder && (
@@ -1875,14 +1877,14 @@ export function AgentWorkbench({
             pendingApprovals.length === 0 &&
             relatedPeerCalls.length === 0 &&
             !showTranscript && (
-            <div className="py-16 text-center">
-              <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-paper text-ink-muted">
-                <RuntimeGlyph runtime={thread.runtime} size={18} />
+            <div className="py-20 text-center">
+              <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-elev text-ink shadow-card">
+                <RuntimeGlyph runtime={thread.runtime} size={22} />
               </div>
-              <h2 className="mt-3 text-sm font-semibold text-ink">{thread.name}</h2>
+              <h2 className="mt-4 text-base font-semibold tracking-tight text-ink">{thread.name}</h2>
               <p className="mt-1 font-mono text-2xs text-ink-faint">{thread.workdir}</p>
-              <p className="mt-2 text-xs text-ink-muted">
-                输入指令开始编写代码；输入 <span className="font-mono text-ink">@</span> 引用项目文件。
+              <p className="mt-2.5 text-xs text-ink-muted">
+                有什么我可以帮你的？输入 <span className="font-mono text-ink">@</span> 引用项目文件，<span className="font-mono text-ink">/</span> 调用命令。
               </p>
             </div>
           )}
@@ -1936,11 +1938,13 @@ export function AgentWorkbench({
                       <div className="h-px flex-1 bg-line" />
                     </div>
                   )}
-                  <div className="rounded-[10px] border border-line bg-paper px-4 py-3 text-[13.5px] text-ink">
-                    {isSteer && (
-                      <div className="mb-1 text-2xs font-medium text-warning">Steer 实时纠偏</div>
-                    )}
-                    <MarkdownText>{item.text ?? ""}</MarkdownText>
+                  <div className="flex justify-end">
+                    <div className="max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                      {isSteer && (
+                        <div className="mb-1 text-2xs font-medium text-warning">Steer 实时纠偏</div>
+                      )}
+                      <MarkdownText>{item.text ?? ""}</MarkdownText>
+                    </div>
                   </div>
                 </div>
               );
@@ -1958,10 +1962,10 @@ export function AgentWorkbench({
               return (
                 <div key={item.key} className="space-y-1.5">
                   <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-                    <RuntimeGlyph runtime={thread.runtime} size={12} />
+                    <RuntimeGlyph runtime={thread.runtime} size={13} />
                     <span className="font-medium text-ink-muted">{thread.name}</span>
                   </div>
-                  <div className="text-[13.5px] leading-relaxed text-ink">
+                  <div className="text-[14.5px] leading-[1.7] text-ink">
                     <MarkdownText>{item.text ?? ""}</MarkdownText>
                   </div>
                 </div>
@@ -2103,9 +2107,9 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Conductor Bottom Composer */}
-      <div className="shrink-0 border-t border-line bg-surface px-5 py-3.5 lg:px-8">
-        <div className="mx-auto max-w-[840px]">
+      {/* Floating ChatGPT / Antigravity Bottom Composer */}
+      <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
+        <div className="mx-auto max-w-[760px]">
           {slashQuery !== null && slashMatches.length > 0 && (
             <div
               ref={slashPopoverRef}
@@ -2182,7 +2186,7 @@ export function AgentWorkbench({
             </div>
           )}
 
-          <div className="rounded-xl border border-line-strong bg-paper/50 transition-colors focus-within:border-line-strong focus-within:bg-surface focus-within:ring-1 focus-within:ring-ink/25">
+          <div className="rounded-[24px] border border-line-strong/75 bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10">
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -2253,14 +2257,14 @@ export function AgentWorkbench({
                       ? "输入 Steer 纠偏指令或排队消息..."
                       : "输入编码指令... (@ 检索文件，Enter 发送)"
               }
-              className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-ink placeholder:text-ink-faint focus:outline-none"
+              className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />
-            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
               {/* Inline composer controls: model + thinking effort + ask/auto */}
               <div className="flex flex-wrap items-center gap-1.5">
                 {supportsComposerControls && models.length > 0 && (
-                  <label className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ink-muted hover:bg-tile-hover transition-colors">
-                    <Cpu className="h-3 w-3 shrink-0 opacity-70" />
+                  <label className="inline-flex h-7 items-center gap-1.5 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors">
+                    <Cpu className="h-3.5 w-3.5 shrink-0 opacity-70" />
                     <select
                       ref={modelSelectRef}
                       data-testid="workbench-model-select"
@@ -2275,7 +2279,7 @@ export function AgentWorkbench({
                             : "";
                         void handleModelSwitch(joinModelEffort(nextBase, nextEffort));
                       }}
-                      className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
+                      className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
                     >
                       <option value="">
                         {activeModel
@@ -2292,8 +2296,8 @@ export function AgentWorkbench({
                 )}
 
                 {supportsComposerControls && effortLevels.length > 0 && (
-                  <label className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ink-muted hover:bg-tile-hover transition-colors">
-                    <Brain className="h-3 w-3 shrink-0 opacity-70" />
+                  <label className="inline-flex h-7 items-center gap-1.5 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors">
+                    <Brain className="h-3.5 w-3.5 shrink-0 opacity-70" />
                     <select
                       data-testid="workbench-effort-select"
                       aria-label="思考强度"
@@ -2301,14 +2305,14 @@ export function AgentWorkbench({
                       onChange={(e) =>
                         void handleModelSwitch(joinModelEffort(selectedBaseModel, e.target.value))
                       }
-                      className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
+                      className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
                     >
                       <option value="">
-                        {defaultEffort ? `思考: 默认 (${formatEffort(defaultEffort)})` : "思考: 默认"}
+                        {defaultEffort ? `思考: ${formatEffort(defaultEffort)}` : "思考: 默认"}
                       </option>
                       {effortLevels.map((lvl) => (
                         <option key={lvl} value={lvl}>
-                          思考: {formatEffort(lvl)}
+                          {formatEffort(lvl)}
                         </option>
                       ))}
                     </select>
@@ -2318,32 +2322,32 @@ export function AgentWorkbench({
                 {supportsComposerControls && (
                   <div
                     data-testid="approval-mode-toggle"
-                    className="inline-flex rounded-md bg-tile p-0.5"
+                    className="inline-flex h-7 items-center rounded-full bg-surface/75 p-0.5"
                   >
                     <button
                       type="button"
                       data-testid="approval-mode-ask"
                       onClick={() => void handleApprovalModeToggle("ask")}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
+                      className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-2xs transition-colors ${
                         thread.approval_mode === "ask"
-                          ? "bg-surface font-medium text-ink shadow-card"
+                          ? "bg-elev font-medium text-ink shadow-card"
                           : "text-ink-faint hover:text-ink"
                       }`}
                     >
-                      <Shield className="h-2.5 w-2.5" />
+                      <Shield className="h-3 w-3" />
                       Ask
                     </button>
                     <button
                       type="button"
                       data-testid="approval-mode-auto"
                       onClick={() => void handleApprovalModeToggle("auto")}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs transition-colors ${
+                      className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-2xs transition-colors ${
                         thread.approval_mode === "auto"
                           ? "bg-warning-soft font-medium text-warning"
                           : "text-ink-faint hover:text-ink"
                       }`}
                     >
-                      <Zap className="h-2.5 w-2.5" />
+                      <Zap className="h-3 w-3" />
                       Auto
                     </button>
                   </div>
@@ -2384,15 +2388,16 @@ export function AgentWorkbench({
                   type="button"
                   disabled={composerLocked || sending || !prompt.trim()}
                   data-testid="composer-send-btn"
+                  aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                  title={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                   onClick={() => void handleSend("queue")}
-                  className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-40 transition-colors"
+                  className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-on-accent hover:bg-accent-deep disabled:opacity-30 transition-all"
                 >
-                  <Send className="h-3 w-3" />
-                  {composerLocked
-                    ? "已锁定"
-                    : isBusy
-                      ? "排队"
-                      : "发送"}
+                  {composerLocked ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                  )}
                 </button>
               </div>
             </div>

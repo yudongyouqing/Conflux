@@ -616,32 +616,32 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   return (
     <aside
       data-testid="workspace-sidebar"
-      className={`cfx-sidebar border-r border-line bg-paper ${collapsed ? "is-collapsed" : ""}`}
+      className={`cfx-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
         {/* Top Header */}
-        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
-          <span className="text-xs font-semibold text-ink-muted">工作区</span>
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3.5">
+          <span className="text-[13px] font-semibold tracking-tight text-ink">工作区</span>
           <button
             type="button"
             data-testid="sidebar-new-workspace-btn"
             onClick={() => onOpenNewWorkspace()}
-            className="cfx-tactile-primary inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
+            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
           >
-            <Plus className="h-3 w-3" />
+            <Plus className="h-3.5 w-3.5" />
             <span>新建</span>
           </button>
         </div>
 
-        <label className="mx-3 mt-2 flex h-8 shrink-0 items-center gap-2 rounded-md border border-line-strong bg-surface px-2 text-ink-muted focus-within:ring-1 focus-within:ring-ink/25">
-          <Search size={14} />
+        <label className="mx-3 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-xl border border-transparent bg-elev/80 px-2.5 text-ink-muted transition-colors focus-within:border-line-strong focus-within:bg-surface">
+          <Search size={14} className="shrink-0 opacity-70" />
           <input type="search" aria-label="搜索会话或 PR" placeholder="搜索会话或 PR" value={query}
             onChange={event => { setQuery(event.target.value); setSearchClosed({}); }}
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
 
         {/* 4-Way Compact Filter */}
-        <div className="grid grid-cols-4 gap-1 border-b border-line px-2 py-1.5">
+        <div className="grid grid-cols-4 gap-1 px-3 pb-2">
           {(
             [
               { id: "all", label: "在线", accent: false, dot: false },
@@ -657,12 +657,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 type="button"
                 data-testid={`sidebar-filter-${item.id}`}
                 onClick={() => setFilter(item.id)}
-                className={`inline-flex h-6 items-center justify-center gap-1 rounded-[5px] border text-2xs transition-colors ${
+                className={`inline-flex h-6 items-center justify-center gap-1 rounded-lg text-2xs transition-colors ${
                   active
-                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
+                    ? "bg-elev font-semibold text-ink shadow-card"
                     : item.accent
-                      ? "border-transparent text-warning hover:bg-tile-hover"
-                      : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                      ? "text-warning hover:bg-tile-hover"
+                      : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                 }`}
               >
                 <span>{item.label}</span>
@@ -820,7 +820,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           onOpenNewWorkspace(dirGroup.dirPath);
                         }
                       }}
-                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[16px] font-semibold text-ink transition-colors ${
+                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[13px] font-semibold text-ink transition-colors ${
                         !hostGroup.isRemote
                           ? anyPopoverOpen
                             ? "pr-14"
@@ -1086,9 +1086,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             );
           })}
         </div>
-        <div className="flex shrink-0 items-center justify-between border-t border-line px-3 py-2 text-xs text-ink-muted">
+        <div className="flex shrink-0 items-center justify-between border-t border-line/50 px-3.5 py-2 text-2xs text-ink-faint">
           <span>会话布局</span>
-          <div className="flex gap-0.5 rounded-md border border-line bg-surface p-0.5">
+          <div className="flex gap-0.5 rounded-full bg-elev/80 p-0.5">
             {[false, true].map(double => (
               <button key={String(double)} type="button" aria-pressed={double === detailed}
                 onClick={() => {
@@ -1099,7 +1099,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     // The layout still applies for this session.
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded px-2 py-1 text-2xs hover:bg-tile-hover aria-pressed:bg-tile-active aria-pressed:text-ink">
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-2xs hover:bg-tile-hover aria-pressed:bg-surface aria-pressed:text-ink aria-pressed:shadow-card">
                 {double ? <Rows2 size={13} /> : <AlignJustify size={13} />}
                 {double ? "双行" : "单行"}
               </button>
