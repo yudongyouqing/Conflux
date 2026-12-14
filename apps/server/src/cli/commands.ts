@@ -59,6 +59,8 @@ export function buildCli(_argv?: string[]): Command {
         // Real CLI homes are only scanned by the user-facing serve entry.
         discoveryOptions: { enabled: true, enableMicaAutoMatch: true, enableProcessProbe: true },
         federationOptions: { enabled: true, useTailscaleDetector: true },
+        // Activate eligible executable plugins inside the Extension Host.
+        extensionHostOptions: { autoSync: true },
       });
       const shutdown = async () => {
         await app.close();

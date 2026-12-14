@@ -1142,6 +1142,37 @@ export interface PluginThemeContribution {
   cssFile?: string;
 }
 
+/** Declared plugin setting; `type: "secret"` values are encrypted at rest. */
+export interface PluginSettingDefinition {
+  key: string;
+  label?: string;
+  type: "string" | "number" | "boolean" | "secret";
+  description?: string;
+  required?: boolean;
+  default?: unknown;
+  /** Environment variable consulted when no stored value exists (secrets). */
+  envFallback?: string;
+  /**
+   * When true, the current string value extends the plugin's allowed network
+   * prefixes (e.g. a user-configured GitHub Enterprise `apiBaseUrl`).
+   */
+  extendsNetworkPermission?: boolean;
+}
+
+/** Tool contribution declared by an executable plugin manifest. */
+export interface PluginToolContribution {
+  /** Dotted namespaced identifier, e.g. "github.list_prs". */
+  name: string;
+  title: string;
+  description: string;
+  riskLevel: ToolRiskLevel;
+  exposeToMcp?: boolean;
+  /** JSON Schema (object) validated by the gateway before invocation. */
+  inputSchema: Record<string, unknown>;
+  /** Per-tool execution timeout override in milliseconds. */
+  timeoutMs?: number;
+}
+
 export interface PluginManifest {
   /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
   id: string;
@@ -1150,11 +1181,20 @@ export interface PluginManifest {
   description?: string;
   author?: string;
   kind: PluginKind;
-  /** Reserved for the extension host phase; validated as metadata only, never executed. */
+  /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
   main?: string;
+  /**
+   * Declared capabilities, e.g. "network:https://api.github.com",
+   * "secrets:read", "workspace:git-remote". Enforced by the Extension Host.
+   */
+  permissions?: string[];
+  /** Reserved activation triggers, e.g. "onStartup" (metadata in this phase). */
+  activationEvents?: string[];
   contributes?: {
     themes?: PluginThemeContribution[];
-    // tools / commands / views / hooks are reserved for later phases.
+    settings?: PluginSettingDefinition[];
+    tools?: PluginToolContribution[];
+    // commands / views / hooks are reserved for later phases.
   };
 }
 
@@ -1166,7 +1206,10 @@ export interface PluginValidationIssue {
     | "THEME_INVALID"
     | "CSS_FILE_INVALID"
     | "CSS_UNSAFE"
-    | "CSS_TOO_LARGE";
+    | "CSS_TOO_LARGE"
+    | "PERMISSIONS_INVALID"
+    | "SETTINGS_INVALID"
+    | "TOOLS_INVALID";
   message: string;
 }
 
@@ -1189,6 +1232,19 @@ export interface PluginInventoryEntry {
   valid: boolean;
   issues: PluginValidationIssue[];
   theme_count: number;
+  tool_count: number;
+  settings_count: number;
+  /** Declared manifest permissions (informational for the UI). */
+  permissions: string[];
+  /**
+   * Workspace trust flag. Project-local executable plugins default to false
+   * and never activate until the user explicitly trusts them.
+   */
+  trusted: boolean;
+  /** True when this plugin is gated behind the workspace trust approval. */
+  trust_required: boolean;
+  /** Last Extension Host activation/crash error, cleared on success. */
+  last_error: string | null;
   /** Theme palette + styles.css editing is allowed (global/project, never builtin). */
   writable: boolean;
 }
@@ -1220,6 +1276,51 @@ export interface TogglePluginRequest {
 
 export interface TogglePluginResponse {
   plugin: PluginInventoryEntry;
+}
+
+export interface TrustPluginRequest {
+  trusted: boolean;
+}
+
+export interface TrustPluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+/** Hot-reload outcome: deactivate + re-import the ESM entry with a cache buster. */
+export interface ReloadPluginResponse {
+  plugin: PluginInventoryEntry;
+  reloaded: boolean;
+  registered_tools: string[];
+}
+
+/**
+ * One declared setting as shown over HTTP. Secret keys NEVER carry a value —
+ * only `configured` and `source` ("stored" | "env" | "none").
+ */
+export interface PluginSettingView {
+  key: string;
+  label: string;
+  type: PluginSettingDefinition["type"];
+  description: string | null;
+  required: boolean;
+  default?: unknown;
+  env_fallback: string | null;
+  extends_network_permission: boolean;
+  /** Present for non-secret settings: current persisted or default value. */
+  value?: unknown;
+  /** Present for secret settings only. */
+  configured?: boolean;
+  source?: "stored" | "env" | "none";
+}
+
+export interface PluginSettingsResponse {
+  plugin_id: string;
+  settings: PluginSettingView[];
+}
+
+export interface UpdatePluginSettingsRequest {
+  /** Secret values are encrypted before storage; null/"" clears a key. */
+  values: Record<string, unknown>;
 }
 
 export interface CreatePluginThemeRequest {

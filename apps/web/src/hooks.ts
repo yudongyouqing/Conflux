@@ -412,6 +412,17 @@ export function usePluginInventory(enabled = true) {
   });
 }
 
+/** Masked settings view for one plugin (secret values never leave the server). */
+export function usePluginSettings(pluginId: string | null) {
+  return useQuery({
+    queryKey: ["plugin-settings", pluginId],
+    queryFn: () => api.getPluginSettings(pluginId as string),
+    enabled: pluginId !== null,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
 export function useToolInventory(enabled = true) {
   return useQuery({
     queryKey: ["tools-inventory"],
