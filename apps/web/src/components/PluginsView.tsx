@@ -20,10 +20,12 @@ import {
   Search,
   ShieldAlert,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import { api } from "../api";
-import { usePluginInventory } from "../hooks";
+import { usePluginInventory, useToolApprovals } from "../hooks";
 import { applyPluginTheme, type PluginThemeInput } from "../theme";
+import { ToolsSystemView } from "./ToolsSystemView";
 
 const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
   builtin: { label: "内置", tone: "border-line-strong bg-elev text-ink" },
@@ -117,7 +119,10 @@ export function PluginsView({
   const inventoryQuery = usePluginInventory(true);
   const plugins = useMemo(() => inventoryQuery.data?.plugins ?? [], [inventoryQuery.data]);
   const themes = useMemo(() => inventoryQuery.data?.themes ?? [], [inventoryQuery.data]);
+  const toolApprovalsQuery = useToolApprovals(true);
+  const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
 
+  const [sectionTab, setSectionTab] = useState<"plugins" | "tools">("plugins");
   const [scopeFilter, setScopeFilter] = useState<PluginScope | "all">("all");
   const [search, setSearch] = useState("");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
@@ -332,8 +337,63 @@ export function PluginsView({
   return (
     <div
       data-testid="plugins-view"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink"
     >
+      {/* Top section tabs: theme plugins manager | unified tool system */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-3">
+        <div className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="plugins-section-tab-plugins"
+            onClick={() => setSectionTab("plugins")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "plugins"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Puzzle className="h-3.5 w-3.5" />
+            主题插件
+          </button>
+          <button
+            type="button"
+            data-testid="plugins-section-tab-tools"
+            onClick={() => setSectionTab("tools")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "tools"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            工具系统
+            {pendingToolApprovals.length > 0 && (
+              <span
+                data-testid="plugins-tools-pending-badge"
+                className="rounded-full bg-warning-soft px-1.5 font-mono tabular-nums text-warning"
+              >
+                {pendingToolApprovals.length}
+              </span>
+            )}
+          </button>
+        </div>
+        {onBackToWorkspace && (
+          <button
+            type="button"
+            data-testid="plugins-back-workspace-btn"
+            onClick={onBackToWorkspace}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+          >
+            <ArrowLeft className="h-3 w-3" />
+            <span>工作区</span>
+          </button>
+        )}
+      </div>
+
+      {sectionTab === "tools" ? (
+        <ToolsSystemView initialTab="tools" />
+      ) : (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
       {/* Contextual Left Sidebar: scope filter + search + plugin list */}
       <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
@@ -342,17 +402,6 @@ export function PluginsView({
             <span className="truncate text-xs font-semibold text-ink-muted">插件管理</span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {onBackToWorkspace && (
-              <button
-                type="button"
-                data-testid="plugins-back-workspace-btn"
-                onClick={onBackToWorkspace}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-              >
-                <ArrowLeft className="h-3 w-3" />
-                <span>工作区</span>
-              </button>
-            )}
             <button
               type="button"
               data-testid="plugins-refresh-btn"
@@ -799,6 +848,8 @@ export function PluginsView({
           </div>
         )}
       </section>
+      </div>
+      )}
 
       {/* Create theme plugin modal */}
       {createOpen && (

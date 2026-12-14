@@ -46,6 +46,12 @@ import {
 import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 import { registerPluginRoutes } from "./routes/plugins.js";
+import { registerToolRoutes } from "./routes/tools.js";
+import {
+  createToolRegistry,
+  getToolRegistry,
+  setToolRegistry,
+} from "../core/tools.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -111,6 +117,11 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     : resolve(__dirname, "../../../web/dist");
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
+
+  // Tool System: the owning server mints the process-shared registry so /tools
+  // routes and /mcp Streamable HTTP sessions execute through one gateway.
+  const toolRegistry = createToolRegistry(db);
+  setToolRegistry(toolRegistry);
 
   const threadManager = new ThreadManager(db, opts.threadManagerOptions);
   setThreadManager(threadManager);
@@ -180,6 +191,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     discovery.stop();
     setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
+    if (getToolRegistry() === toolRegistry) setToolRegistry(null);
     await stopMicaBridge();
     await threadManager.shutdown();
     stopWalCheckpoint(db);
@@ -218,6 +230,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     // The owning manager travels with the context so every route file talks
     // to THIS server's executor even when several servers share a process.
     threadManager,
+    toolRegistry,
   });
   app.setNotFoundHandler((req, reply) =>
     ctx.sendError(reply, httpError(404, `route not found: ${req.method} ${req.url}`)),
@@ -241,6 +254,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
   const pluginsHomeDir = opts.pluginsHomeDir ?? opts.skillsHomeDir;
   registerPluginRoutes(app, ctx, pluginsHomeDir ? { homeDir: pluginsHomeDir } : {});
+  // The registry travels explicitly: two servers in one process (tests) must
+  // never route /tools through the other server's gateway.
+  registerToolRoutes(app, ctx, { toolRegistry });
 
   try {
     await app.listen({ host, port });

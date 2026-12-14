@@ -94,7 +94,11 @@ export type LiveEventType =
   | "session.lock_changed"
   | "transcript.delta"
   | "federation.updated"
-  | "plugin.updated";
+  | "plugin.updated"
+  | "tool.updated"
+  | "tool.approval.requested"
+  | "tool.approval.resolved"
+  | "tool.executed";
 
 export interface Project {
   id: number;
@@ -1246,4 +1250,140 @@ export interface UpdatePluginThemeResponse {
 
 export interface DeletePluginResponse {
   deleted: string;
+}
+
+// ---- Tool System: unified registry, 3-tier approval governance & MCP exposure ----
+
+export type ToolSource = "builtin" | "plugin" | "mcp_external";
+
+export type ToolRiskLevel = "read" | "write" | "destructive";
+
+export type ToolCallerKind = "mcp" | "workflow" | "ui" | "command" | "plugin";
+
+export type ToolApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";
+
+export type ToolInvocationStatus =
+  | "pending_approval"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "denied"
+  | "timed_out";
+
+/** Registry view of one tool: registration defaults merged with persisted policy overrides. */
+export interface ToolDescriptor {
+  /** Dotted namespaced name, e.g. "conflux.workspace.list_files". */
+  name: string;
+  /** Namespaced MCP identifier (`conflux_tool__<sanitized>`), stable across renames of external servers. */
+  mcp_name: string;
+  title: string;
+  description: string;
+  source: ToolSource;
+  plugin_id?: string | null;
+  risk_level: ToolRiskLevel;
+  /** JSON Schema (object) validated by the zero-dependency gateway validator. */
+  input_schema: Record<string, unknown>;
+  expose_to_mcp: boolean;
+  enabled: boolean;
+  always_trusted: boolean;
+}
+
+export interface ToolPolicyUpdateRequest {
+  enabled?: boolean;
+  expose_to_mcp?: boolean;
+  always_trusted?: boolean;
+}
+
+export interface ToolPolicyUpdateResponse {
+  tool: ToolDescriptor;
+}
+
+/** A tool invocation currently waiting for a human decision in the Approval Inbox. */
+export interface PendingToolApproval {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  title: string;
+  description: string;
+  risk_level: ToolRiskLevel | null;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  thread_name: string | null;
+  input_summary: string | null;
+  created_at: string;
+}
+
+/** One audited `tool_invocations` row. */
+export interface ToolInvocationRecord {
+  id: number;
+  tool_name: string;
+  mcp_name: string;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  status: ToolInvocationStatus;
+  decision: ToolApprovalDecision | null;
+  input_summary: string | null;
+  output_summary: string | null;
+  error_message: string | null;
+  error_code: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ToolInventoryResponse {
+  tools: ToolDescriptor[];
+  pending_approvals: PendingToolApproval[];
+  listed_at: string;
+}
+
+export interface ToolInvocationsResponse {
+  invocations: ToolInvocationRecord[];
+  more: boolean;
+}
+
+export interface ToolApprovalsResponse {
+  approvals: PendingToolApproval[];
+}
+
+export interface ToolInvokeRequest {
+  input?: Record<string, unknown>;
+  /** Calling thread whose workdir backs the built-in workspace tools and scopes session approvals. */
+  thread_id?: string | null;
+  /** Return immediately with the pending approval instead of blocking on the 3-tier wait. */
+  async_approval?: boolean;
+}
+
+/** Final gateway result envelope: succeeded/failed/denied/timed_out, or pending_approval in async mode. */
+export interface ToolInvokeResponse {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  status: ToolInvocationStatus;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  decision: ToolApprovalDecision | null;
+  /** Raw tool output (JSON value), or the truncated string when the 64 KB cap applied. */
+  output: unknown;
+  output_summary: string | null;
+  truncated: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  duration_ms: number;
+  created_at: string;
+  completed_at: string | null;
+  /** Present only in `async_approval` mode while waiting for a human decision. */
+  approval: PendingToolApproval | null;
+}
+
+export interface ToolApprovalDecideRequest {
+  decision: ToolApprovalDecision;
+}
+
+export interface ToolApprovalDecideResponse {
+  invocation_id: number;
+  tool_name: string;
+  decision: ToolApprovalDecision;
+  /** Current persisted status right after the decision (denied, or running→…). */
+  status: ToolInvocationStatus;
 }

@@ -53,6 +53,15 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type ToolApprovalDecision,
+  type ToolApprovalDecideResponse,
+  type ToolInvokeRequest,
+  type ToolInvokeResponse,
+  type ToolInvocationsResponse,
+  type ToolInventoryResponse,
+  type PendingToolApproval,
+  type ToolPolicyUpdateRequest,
+  type ToolPolicyUpdateResponse,
   type ThreadApproval,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
@@ -641,6 +650,34 @@ export const api = {
     }),
   deletePlugin: (id: string) =>
     request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Tool System: inventory, policy governance, invocation & 3-tier approvals
+  listTools: () => request<ToolInventoryResponse>("/tools"),
+  updateToolPolicy: (name: string, body: ToolPolicyUpdateRequest) =>
+    request<ToolPolicyUpdateResponse>(`/tools/${encodeURIComponent(name)}/policy`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  invokeTool: (name: string, body: ToolInvokeRequest) =>
+    request<ToolInvokeResponse>(`/tools/${encodeURIComponent(name)}/invoke`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listToolInvocations: (
+    opts: { tool_name?: string; status?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.tool_name !== undefined) qs.set("tool_name", opts.tool_name);
+    if (opts.status) qs.set("status", opts.status);
+    if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+    return request<ToolInvocationsResponse>(`/tools/invocations${qs.toString() ? `?${qs.toString()}` : ""}`);
+  },
+  listToolApprovals: () => request<{ approvals: PendingToolApproval[] }>("/tools/approvals"),
+  decideToolApproval: (id: number, decision: ToolApprovalDecision) =>
+    request<ToolApprovalDecideResponse>(`/tools/approvals/${id}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    }),
 
   // Native `/` Slash Commands & Skills discovery / execution
   getThreadCommands: (threadId: string) =>
