@@ -268,7 +268,9 @@ export function NewAgentModal({
                 onChange={(e) => setModel(e.target.value)}
                 className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
               >
-                <option value="">默认模型</option>
+                <option value="">
+                  {activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"}
+                </option>
                 {availableModels.map((m) => (
                   <option key={m} value={m}>
                     {m}

@@ -9,6 +9,7 @@ import type {
   SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import type { ManagedConnection, ManagedLaunchConfig, ManagedProcessLike } from "../managed/adapter.js";
+import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
 
 /**
@@ -386,15 +387,17 @@ export class ClaudeSdkConnection implements ManagedConnection {
 
     if (method === "session/models") {
       const q = this.sdkQuery as unknown as {
-        supportedModels?: () => Promise<Array<{ value?: string; id?: string; model?: string }>>;
+        supportedModels?: () => Promise<ClaudeSdkModelItem[]>;
       } | null;
       if (q && typeof q.supportedModels === "function") {
         try {
           const list = await q.supportedModels();
           if (Array.isArray(list)) {
-            this.cachedModels = list
-              .map((m) => (m?.value ?? m?.id ?? m?.model ?? "").trim())
-              .filter(Boolean);
+            const parsed = parseClaudeSdkModelList(list);
+            if (parsed.models.length > 0) this.cachedModels = parsed.models;
+            if (!this.observedModel && parsed.defaultModel) {
+              this.observedModel = parsed.defaultModel;
+            }
           }
         } catch {
           // non-fatal: fall back to cached models

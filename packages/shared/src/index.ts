@@ -629,6 +629,8 @@ export interface CliProbeEntry {
   resolved_path: string | null;
   version: string | null;
   models: string[];
+  /** Actual default model reported by the runtime SDK when no explicit model is chosen. */
+  default_model?: string | null;
   supports_steer: boolean;
 }
 

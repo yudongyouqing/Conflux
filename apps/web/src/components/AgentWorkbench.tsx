@@ -1717,7 +1717,7 @@ export function AgentWorkbench({
     thread.model && !baseModels.includes(thread.model)
       ? [thread.model, ...baseModels]
       : baseModels;
-  const activeModel = detailQuery.data?.active_model ?? null;
+  const activeModel = detailQuery.data?.active_model ?? probe?.default_model ?? null;
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   const forkProbe = cliProbes.find((p) => p.runtime === forkRuntime);
 
@@ -2396,7 +2396,9 @@ export function AgentWorkbench({
                   onChange={(e) => setForkModel(e.target.value)}
                   className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 font-mono text-xs text-ink"
                 >
-                  <option value="">默认模型</option>
+                  <option value="">
+                    {forkProbe?.default_model ? `默认 (${forkProbe.default_model})` : "默认模型"}
+                  </option>
                   {forkProbe?.models.map((m) => (
                     <option key={m} value={m}>
                       {m}

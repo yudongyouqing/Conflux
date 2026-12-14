@@ -60,13 +60,14 @@ export const codexAdapter: RuntimeAdapter = {
   async discoverModels(conn) {
     try {
       const res = (await conn.request("model/list", {})) as {
-        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean }>;
-        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean }>;
+        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
+        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
       };
       const raw = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
       const models: string[] = [];
       let activeModel: string | null = null;
       for (const item of raw) {
+        if (item?.hidden) continue;
         const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
         if (!id) continue;
         models.push(id);

@@ -366,7 +366,7 @@ export function NewWorkspaceModal({
               <span className="truncate font-mono text-2xs text-ink-faint">
                 {[
                   name.trim() || "自动命名",
-                  model || "默认模型",
+                  model || (activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"),
                   approvalMode === "auto" ? "Auto" : "Ask",
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
@@ -402,7 +402,9 @@ export function NewWorkspaceModal({
                           onChange={(e) => setModel(e.target.value)}
                           className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
                         >
-                          <option value="">默认模型</option>
+                          <option value="">
+                            {activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"}
+                          </option>
                           {(activeProbe?.models ?? []).map((m) => (
                             <option key={m} value={m}>
                               {m}

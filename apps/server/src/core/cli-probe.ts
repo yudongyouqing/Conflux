@@ -1,9 +1,10 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import type { CliProbeEntry, RuntimeId } from "@conflux/shared";
 import type { DB } from "./db.js";
+import { publishLiveEvent } from "./event-bus.js";
 import { getRuntimeSettings } from "./runtime-env.js";
 
 const execFileAsync = promisify(execFile);
@@ -17,6 +18,302 @@ const MODEL_CATALOG: Record<RuntimeId, string[]> = {
 
 const discoveredRuntimeModels = new Map<RuntimeId, string[]>();
 const discoveredRuntimeDefaultModel = new Map<RuntimeId, string>();
+const sdkModelProbeAt = new Map<RuntimeId, number>();
+const inFlightSdkModelProbes = new Map<RuntimeId, Promise<void>>();
+const SDK_MODEL_PROBE_TTL_MS = 10 * 60_000;
+const SDK_MODEL_PROBE_TIMEOUT_MS = 8_000;
+
+export interface ClaudeSdkModelItem {
+  value?: string;
+  id?: string;
+  model?: string;
+  resolvedModel?: string;
+}
+
+export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): {
+  models: string[];
+  defaultModel: string | null;
+} {
+  let defaultModel: string | null = null;
+  const models: string[] = [];
+  const seenLower = new Set<string>();
+  for (const item of list) {
+    const value = (item?.value ?? item?.id ?? item?.model ?? "").trim();
+    const resolved = (item?.resolvedModel ?? "").trim();
+    if (value.toLowerCase() === "default") {
+      if (resolved) defaultModel = resolved;
+      continue;
+    }
+    const label = resolved || value;
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (seenLower.has(key)) continue;
+    seenLower.add(key);
+    models.push(label);
+  }
+  return { models, defaultModel };
+}
+
+function shouldRunLiveSdkModelProbe(): boolean {
+  if (process.env.CONFLUX_SKIP_SDK_MODEL_PROBE === "1") return false;
+  if (process.env.NODE_ENV === "test") return false;
+  if (process.argv.some((a) => a === "--test" || a.includes(".test."))) return false;
+  return true;
+}
+
+function probeJsonRpcStdout(
+  executable: string,
+  args: string[],
+  requests: Array<Record<string, unknown>>,
+  targetId: number,
+  timeoutMs = SDK_MODEL_PROBE_TIMEOUT_MS,
+): Promise<Record<string, unknown> | null> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (val: Record<string, unknown> | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      resolvePromise(val);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable, args, {
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      });
+    } catch {
+      resolvePromise(null);
+      return;
+    }
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+    let buf = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (parsed.id === targetId) {
+            finish(parsed);
+            return;
+          }
+        } catch {
+          // ignore non-JSON output lines
+        }
+      }
+    });
+    child.on("error", () => finish(null));
+    child.on("exit", () => finish(null));
+    try {
+      for (const req of requests) {
+        child.stdin?.write(`${JSON.stringify(req)}\n`);
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+async function probeCodexSdkModels(
+  resolvedPath: string,
+): Promise<{ models: string[]; defaultModel: string | null } | null> {
+  const resp = await probeJsonRpcStdout(
+    resolvedPath,
+    ["app-server"],
+    [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "conflux", version: "0.4.0" }, capabilities: {} },
+      },
+      { jsonrpc: "2.0", id: 2, method: "model/list", params: {} },
+    ],
+    2,
+  );
+  const result = resp?.result as
+    | {
+        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
+        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
+      }
+    | undefined;
+  const raw = Array.isArray(result?.data) ? result.data : Array.isArray(result?.models) ? result.models : [];
+  const models: string[] = [];
+  let defaultModel: string | null = null;
+  for (const item of raw) {
+    if (item?.hidden) continue;
+    const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
+    if (!id) continue;
+    models.push(id);
+    if (item.isDefault && !defaultModel) defaultModel = id;
+  }
+  if (models.length === 0 && !defaultModel) return null;
+  return { models, defaultModel };
+}
+
+async function probeAcpSdkModels(
+  runtime: "antigravity" | "acp",
+  resolvedPath: string,
+): Promise<{ models: string[]; defaultModel: string | null } | null> {
+  const args = runtime === "antigravity" ? ["acp"] : [];
+  const resp = await probeJsonRpcStdout(
+    resolvedPath,
+    args,
+    [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: 1,
+          clientInfo: { name: "conflux", version: "0.4.0" },
+          clientCapabilities: {},
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/new",
+        params: { cwd: process.cwd(), mcpServers: [] },
+      },
+    ],
+    2,
+  );
+  const result = resp?.result as
+    | {
+        models?: {
+          currentModelId?: string;
+          availableModels?: Array<{ modelId?: string; id?: string }>;
+        };
+        configOptions?: Array<{
+          id?: string;
+          category?: string;
+          currentValue?: string;
+          options?: Array<{ value?: string }>;
+        }>;
+      }
+    | undefined;
+  if (!result) return null;
+  const models: string[] = [];
+  let defaultModel: string | null = null;
+  if (result.models) {
+    if (typeof result.models.currentModelId === "string" && result.models.currentModelId.trim()) {
+      defaultModel = result.models.currentModelId.trim();
+    }
+    if (Array.isArray(result.models.availableModels)) {
+      for (const item of result.models.availableModels) {
+        const id = (item?.modelId ?? item?.id ?? "").trim();
+        if (id) models.push(id);
+      }
+    }
+  }
+  if (Array.isArray(result.configOptions)) {
+    const modelOpt = result.configOptions.find((o) => o?.id === "model" || o?.category === "model");
+    if (modelOpt) {
+      if (!defaultModel && typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()) {
+        defaultModel = modelOpt.currentValue.trim();
+      }
+      if (Array.isArray(modelOpt.options)) {
+        for (const opt of modelOpt.options) {
+          if (typeof opt?.value === "string" && opt.value.trim()) models.push(opt.value.trim());
+        }
+      }
+    }
+  }
+  const unique = [...new Set(models)];
+  if (unique.length === 0 && !defaultModel) return null;
+  return { models: unique, defaultModel };
+}
+
+async function probeClaudeSdkModels(): Promise<{ models: string[]; defaultModel: string | null } | null> {
+  let q: { supportedModels?: () => Promise<ClaudeSdkModelItem[]>; close?: () => void } | null = null;
+  try {
+    const mod = await import("@anthropic-ai/claude-agent-sdk");
+    const queryFn = mod.query as unknown as (params: {
+      prompt: AsyncIterable<unknown>;
+      options: Record<string, unknown>;
+    }) => { supportedModels?: () => Promise<ClaudeSdkModelItem[]>; close?: () => void };
+    if (typeof queryFn !== "function") return null;
+    const neverPrompt = (async function* () {
+      await new Promise(() => {});
+    })();
+    q = queryFn({
+      prompt: neverPrompt,
+      options: {
+        cwd: process.cwd(),
+        settingSources: ["user", "project", "local"],
+      },
+    });
+    if (typeof q?.supportedModels !== "function") return null;
+    const list = await Promise.race([
+      q.supportedModels(),
+      new Promise<null>((resolvePromise) => {
+        const t = setTimeout(() => resolvePromise(null), SDK_MODEL_PROBE_TIMEOUT_MS);
+        t.unref?.();
+      }),
+    ]);
+    if (!Array.isArray(list)) return null;
+    const parsed = parseClaudeSdkModelList(list);
+    if (parsed.models.length === 0 && !parsed.defaultModel) return null;
+    return parsed;
+  } catch {
+    return null;
+  } finally {
+    try {
+      q?.close?.();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false): void {
+  if (!shouldRunLiveSdkModelProbe()) return;
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry.available || !entry.resolved_path) continue;
+    const runtime = entry.runtime;
+    if (!force && sdkModelProbeAt.has(runtime) && now - (sdkModelProbeAt.get(runtime) ?? 0) < SDK_MODEL_PROBE_TTL_MS) {
+      continue;
+    }
+    if (inFlightSdkModelProbes.has(runtime)) continue;
+    const resolvedPath = entry.resolved_path;
+    const task = (async () => {
+      try {
+        let result: { models: string[]; defaultModel: string | null } | null = null;
+        if (runtime === "codex") {
+          result = await probeCodexSdkModels(resolvedPath);
+        } else if (runtime === "antigravity" || runtime === "acp") {
+          result = await probeAcpSdkModels(runtime, resolvedPath);
+        } else if (runtime === "claude") {
+          result = await probeClaudeSdkModels();
+        }
+        sdkModelProbeAt.set(runtime, Date.now());
+        if (result && (result.models.length > 0 || result.defaultModel)) {
+          recordDiscoveredRuntimeModels(runtime, result.models, result.defaultModel);
+          publishLiveEvent({
+            type: "project.updated",
+            payload: { action: "cli_models_discovered", runtime },
+          });
+        }
+      } catch {
+        // Non-fatal: static fallback remains intact.
+      } finally {
+        inFlightSdkModelProbes.delete(runtime);
+      }
+    })();
+    inFlightSdkModelProbes.set(runtime, task);
+  }
+}
 
 export function recordDiscoveredRuntimeModels(
   runtime: RuntimeId,
@@ -35,7 +332,11 @@ export function recordDiscoveredRuntimeModels(
       ...cachedProbes,
       entries: cachedProbes.entries.map((entry) =>
         entry.runtime === runtime
-          ? { ...entry, models: getSameSeriesModels(runtime) }
+          ? {
+              ...entry,
+              models: getSameSeriesModels(runtime),
+              default_model: getDiscoveredDefaultModel(runtime),
+            }
           : entry,
       ),
     };
@@ -205,10 +506,12 @@ export async function probeLocalClisAsync(
       available: resolved !== null,
       version: resolved ? (versions.get(resolved) ?? null) : null,
       models: getSameSeriesModels(runtime),
+      default_model: getDiscoveredDefaultModel(runtime),
       supports_steer: true,
     }));
 
     cachedProbes = { at: Date.now(), entries };
+    triggerBackgroundSdkModelProbes(entries, opts.force);
     return entries;
   })();
 
@@ -256,6 +559,7 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
       resolved_path: resolved,
       version,
       models: getSameSeriesModels(runtime),
+      default_model: getDiscoveredDefaultModel(runtime),
       supports_steer: true,
     };
   });

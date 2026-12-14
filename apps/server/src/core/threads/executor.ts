@@ -1191,6 +1191,15 @@ export class ThreadManager {
         live.activeModel = discovered.activeModel;
       }
       recordDiscoveredRuntimeModels(live.runtime, discovered.models, discovered.activeModel);
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: live.threadId,
+        payload: { action: "models_discovered" },
+      });
+      publishLiveEvent({
+        type: "project.updated",
+        payload: { action: "cli_models_discovered", runtime: live.runtime },
+      });
     } catch {
       // Best-effort discovery; never interrupt live session startup.
     }
