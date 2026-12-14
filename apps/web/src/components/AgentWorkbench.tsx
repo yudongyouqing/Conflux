@@ -50,7 +50,7 @@ import {
 } from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { MarkdownText } from "./MarkdownText";
-import { RuntimeGlyph } from "./brand-icons";
+import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 
 interface AgentWorkbenchProps {
   threadId: string;
@@ -1038,10 +1038,10 @@ const TranscriptView = memo(function TranscriptView({
       <CopyableTextRow text={item.text} onCopy={onCopyItem}>
         <div className="space-y-1.5">
           <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-            <RuntimeGlyph runtime={runtime} size={12} />
-            <span className="font-medium text-ink-muted">外部会话</span>
+            <RuntimeGlyph runtime={runtime} size={13} />
+            <span className="font-medium text-ink-muted">{runtimeBaseLabel(runtime)}</span>
           </div>
-          <div className="text-[13.5px] leading-relaxed text-ink">
+          <div className="text-[14.5px] leading-[1.7] text-ink">
             <MarkdownText>{item.text}</MarkdownText>
           </div>
         </div>
@@ -1834,7 +1834,7 @@ export function AgentWorkbench({
                   data-testid="export-markdown-btn"
                   disabled={exportingMd}
                   onClick={() => void handleExportMarkdown()}
-                  className="inline-flex items-center gap-1 rounded border border-line bg-elev px-1.5 py-0.5 hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-full bg-elev/70 px-2.5 text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-50 transition-colors"
                 >
                   <Copy className="h-3 w-3" />
                   <span>{exportingMd ? "导出中..." : "导出 MD"}</span>
@@ -1846,7 +1846,7 @@ export function AgentWorkbench({
                   value={transcriptFilter}
                   onChange={(e) => setTranscriptFilter(e.target.value)}
                   placeholder="过滤关键字…"
-                  className="ml-auto w-36 rounded border border-line bg-elev px-1.5 py-0.5 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-ink-muted"
+                  className="ml-auto h-7 w-40 rounded-full border border-transparent bg-elev/70 px-3 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-line-strong focus:bg-elev focus:outline-none"
                 />
               </div>
               <TranscriptView
@@ -2322,39 +2322,56 @@ export function AgentWorkbench({
                   </label>
                 )}
 
-                {supportsComposerControls && (
-                  <div
-                    data-testid="approval-mode-toggle"
-                    className="inline-flex h-7 items-center rounded-full bg-surface/75 p-0.5"
-                  >
-                    <button
-                      type="button"
-                      data-testid="approval-mode-ask"
-                      onClick={() => void handleApprovalModeToggle("ask")}
-                      className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-2xs transition-colors ${
-                        thread.approval_mode === "ask"
-                          ? "bg-elev font-medium text-ink shadow-card"
-                          : "text-ink-faint hover:text-ink"
+                {supportsComposerControls && (() => {
+                  const runtimeModes =
+                    probe?.modes && probe.modes.length > 0
+                      ? probe.modes
+                      : [
+                          { id: "ask", name: "Ask" },
+                          { id: "auto", name: "Auto" },
+                        ];
+                  const fallbackMode = probe?.default_mode ?? runtimeModes[0]?.id ?? "ask";
+                  const currentMode =
+                    runtimeModes.some((m) => m.id === thread.approval_mode)
+                      ? thread.approval_mode
+                      : thread.approval_mode === "ask" && runtimeModes.some((m) => m.id === "default")
+                        ? "default"
+                        : fallbackMode;
+                  const isElevatedMode =
+                    currentMode === "auto" ||
+                    currentMode === "bypassPermissions" ||
+                    currentMode === "full-access";
+                  return (
+                    <label
+                      data-testid="approval-mode-toggle"
+                      title={runtimeModes.find((m) => m.id === currentMode)?.description ?? "执行权限模式"}
+                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors ${
+                        isElevatedMode
+                          ? "bg-warning-soft text-warning"
+                          : "bg-surface/75 text-ink-muted hover:bg-tile-hover"
                       }`}
                     >
-                      <Shield className="h-3 w-3" />
-                      Ask
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="approval-mode-auto"
-                      onClick={() => void handleApprovalModeToggle("auto")}
-                      className={`inline-flex h-6 items-center gap-1 rounded-full px-2.5 text-2xs transition-colors ${
-                        thread.approval_mode === "auto"
-                          ? "bg-warning-soft font-medium text-warning"
-                          : "text-ink-faint hover:text-ink"
-                      }`}
-                    >
-                      <Zap className="h-3 w-3" />
-                      Auto
-                    </button>
-                  </div>
-                )}
+                      {isElevatedMode ? (
+                        <Zap className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <Shield className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                      )}
+                      <select
+                        data-testid="workbench-mode-select"
+                        aria-label="执行权限模式"
+                        value={currentMode}
+                        onChange={(e) => void handleApprovalModeToggle(e.target.value as ApprovalMode)}
+                        className="cursor-pointer bg-transparent text-xs font-medium text-current focus:outline-none"
+                      >
+                        {runtimeModes.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                })()}
 
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>

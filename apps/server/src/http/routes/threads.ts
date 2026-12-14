@@ -250,7 +250,9 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string }; Body: { approval_mode: ApprovalMode } }>(
     "/threads/:id/approval-mode",
     async (req, reply) => {
-      const mode = req.body?.approval_mode === "auto" ? "auto" : "ask";
+      const mode = (typeof req.body?.approval_mode === "string" && req.body.approval_mode.trim()
+        ? req.body.approval_mode.trim()
+        : "ask") as ApprovalMode;
       return reply.send({ thread: requireManager().setApprovalMode(req.params.id, mode) });
     },
   );

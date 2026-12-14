@@ -314,6 +314,27 @@ export class AcpStreamConnection implements ManagedConnection {
       return { ok };
     }
 
+    if (method === "acp/set_mode") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      const mode = typeof p.mode === "string" ? p.mode.trim() : "";
+      if (!sid || !mode) return { ok: false };
+      try {
+        await this.rpc.request("session/set_config_option", {
+          sessionId: sid,
+          configId: "mode",
+          value: mode,
+        });
+        return { ok: true };
+      } catch {
+        try {
+          await this.rpc.request("session/set_mode", { sessionId: sid, modeId: mode });
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+    }
+
     if (method === "acp/models") {
       return {
         models: this.discoveredModels,

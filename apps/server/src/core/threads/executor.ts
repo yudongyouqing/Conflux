@@ -497,8 +497,13 @@ export class ThreadManager {
   setApprovalMode(threadId: string, mode: ApprovalMode): AgentThread {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
-    const next: ApprovalMode = mode === "auto" ? "auto" : "ask";
+    const next: ApprovalMode = (typeof mode === "string" && mode.trim() ? mode.trim() : "ask") as ApprovalMode;
     const updated = this.decorateThread(updateThread(this.db, threadId, { approval_mode: next })!);
+    const live = this.live.get(threadId);
+    if (live?.adapter.setMode) {
+      const wireMode = next === "ask" ? "default" : next;
+      void live.adapter.setMode(live.proc.conn, live.providerThreadId, wireMode).catch(() => {});
+    }
     publishLiveEvent({
       type: "thread.updated",
       project_id: updated.project_id,
@@ -1370,9 +1375,14 @@ export class ThreadManager {
       | { room_id: number | null }
       | undefined;
 
-    // Per-agent `approval_mode: 'auto'` auto-approves tool/command/file requests
-    // into auditable `auto_approved` state, reserving `userInput` for humans.
-    if (thread?.approval_mode === "auto" && cls.approvalKind !== "userInput") {
+    // Auto-approve non-userInput requests when the session is in an auto/bypass mode,
+    // or file edits when in accept-edits / acceptEdits mode.
+    const mode = thread?.approval_mode ?? "ask";
+    const autoApproveAll =
+      mode === "auto" || mode === "bypassPermissions" || mode === "full-access";
+    const autoApproveEdits =
+      (mode === "accept-edits" || mode === "acceptEdits") && cls.approvalKind === "fileChange";
+    if (thread && (autoApproveAll || autoApproveEdits) && cls.approvalKind !== "userInput") {
       const options = Array.isArray(cls.sanitized.options)
         ? (cls.sanitized.options as Array<{ optionId?: string; kind?: string }>)
         : [];

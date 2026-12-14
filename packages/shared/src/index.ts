@@ -14,7 +14,23 @@ export type ThreadKind = "managed" | "external";
 
 export type ThreadState = "idle" | "running" | "waiting_approval" | "stopped" | "error";
 
-export type ApprovalMode = "ask" | "auto";
+export type ApprovalMode =
+  | "ask"
+  | "auto"
+  | "default"
+  | "accept-edits"
+  | "acceptEdits"
+  | "plan"
+  | "bypassPermissions"
+  | "read-only"
+  | "full-access"
+  | (string & {});
+
+export interface CliModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
 
 export type IncomingCallMode = "auto" | "ask" | "dnd";
 
@@ -676,6 +692,10 @@ export interface CliProbeEntry {
   default_model?: string | null;
   /** Actual default reasoning/thinking effort reported by the runtime SDK. */
   default_effort?: string | null;
+  /** Native execution/permission modes supported by this runtime (e.g. Default / Accept Edits / Plan / Auto). */
+  modes?: CliModeOption[];
+  /** Default execution/permission mode reported by the runtime SDK. */
+  default_mode?: string | null;
   supports_steer: boolean;
 }
 

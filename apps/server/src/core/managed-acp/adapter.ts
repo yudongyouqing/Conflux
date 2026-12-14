@@ -206,6 +206,13 @@ export function createAcpAdapter(opts: {
       return res?.ok === true;
     },
 
+    async setMode(conn, threadId, mode) {
+      const res = (await conn.request("acp/set_mode", { sessionId: threadId, mode })) as {
+        ok?: boolean;
+      };
+      return res?.ok === true;
+    },
+
     async discoverModels(conn) {
       try {
         const res = (await conn.request("acp/models")) as {

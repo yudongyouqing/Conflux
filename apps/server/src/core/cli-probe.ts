@@ -2,7 +2,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import type { CliModelOption, CliProbeEntry, RuntimeId } from "@conflux/shared";
+import type { CliModeOption, CliModelOption, CliProbeEntry, RuntimeId } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { getRuntimeSettings } from "./runtime-env.js";
@@ -16,10 +16,50 @@ const MODEL_CATALOG: Record<RuntimeId, string[]> = {
   acp: [],
 };
 
+const DEFAULT_RUNTIME_MODES: Record<RuntimeId, { defaultMode: string; modes: CliModeOption[] }> = {
+  antigravity: {
+    defaultMode: "default",
+    modes: [
+      { id: "default", name: "Default", description: "编辑和执行命令前询问" },
+      { id: "accept-edits", name: "Accept Edits", description: "自动允许文件编辑" },
+      { id: "auto", name: "Auto", description: "自动允许编辑与安全命令" },
+      { id: "plan", name: "Plan", description: "先规划方案再执行" },
+    ],
+  },
+  claude: {
+    defaultMode: "default",
+    modes: [
+      { id: "default", name: "Default", description: "默认权限模式，敏感操作前询问" },
+      { id: "acceptEdits", name: "Accept Edits", description: "自动允许文件编辑" },
+      { id: "plan", name: "Plan", description: "只读规划模式，不直接修改代码" },
+      { id: "auto", name: "Auto", description: "自动放行安全操作" },
+      { id: "bypassPermissions", name: "Bypass", description: "跳过全部权限确认" },
+    ],
+  },
+  codex: {
+    defaultMode: "ask",
+    modes: [
+      { id: "ask", name: "Ask", description: "工作区写入，敏感操作询问" },
+      { id: "auto", name: "Full Auto", description: "工作区沙箱内自动放行" },
+      { id: "read-only", name: "Read-only", description: "只读分析 / 规划模式" },
+      { id: "full-access", name: "Full Access", description: "完全访问权限，跳过审批" },
+    ],
+  },
+  acp: {
+    defaultMode: "default",
+    modes: [
+      { id: "default", name: "Default", description: "默认权限模式" },
+      { id: "auto", name: "Auto", description: "自动放行" },
+    ],
+  },
+};
+
 const discoveredRuntimeModels = new Map<RuntimeId, string[]>();
 const discoveredRuntimeModelOptions = new Map<RuntimeId, CliModelOption[]>();
 const discoveredRuntimeDefaultModel = new Map<RuntimeId, string>();
 const discoveredRuntimeDefaultEffort = new Map<RuntimeId, string>();
+const discoveredRuntimeModes = new Map<RuntimeId, CliModeOption[]>();
+const discoveredRuntimeDefaultMode = new Map<RuntimeId, string>();
 const sdkModelProbeAt = new Map<RuntimeId, number>();
 const inFlightSdkModelProbes = new Map<RuntimeId, Promise<void>>();
 const SDK_MODEL_PROBE_TTL_MS = 10 * 60_000;
@@ -40,6 +80,8 @@ export interface ParsedSdkModels {
   modelOptions: CliModelOption[];
   defaultModel: string | null;
   defaultEffort: string | null;
+  modes?: CliModeOption[];
+  defaultMode?: string | null;
 }
 
 export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): ParsedSdkModels {
@@ -213,8 +255,14 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         id?: string;
         category?: string;
         currentValue?: string;
-        options?: Array<{ value?: string; name?: string }>;
+        options?: Array<{ value?: string; name?: string; description?: string }>;
       }>
+    | undefined;
+  const modesField = result.modes as
+    | {
+        currentModeId?: string;
+        availableModes?: Array<{ id?: string; name?: string; description?: string }>;
+      }
     | undefined;
   const modelsField = result.models as
     | {
@@ -222,6 +270,39 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         availableModels?: Array<{ modelId?: string; id?: string; name?: string }>;
       }
     | undefined;
+
+  const modeOpt = Array.isArray(configOptions)
+    ? configOptions.find((o) => o?.id === "mode" || o?.category === "mode")
+    : undefined;
+  const parsedModes: CliModeOption[] = [];
+  let parsedDefaultMode: string | null = null;
+  if (modeOpt && Array.isArray(modeOpt.options) && modeOpt.options.length > 0) {
+    if (typeof modeOpt.currentValue === "string" && modeOpt.currentValue.trim()) {
+      parsedDefaultMode = modeOpt.currentValue.trim();
+    }
+    for (const opt of modeOpt.options) {
+      const id = (opt?.value ?? "").trim();
+      if (!id) continue;
+      parsedModes.push({
+        id,
+        name: opt?.name?.trim() || id,
+        ...(opt?.description?.trim() ? { description: opt.description.trim() } : {}),
+      });
+    }
+  } else if (modesField && Array.isArray(modesField.availableModes) && modesField.availableModes.length > 0) {
+    if (typeof modesField.currentModeId === "string" && modesField.currentModeId.trim()) {
+      parsedDefaultMode = modesField.currentModeId.trim();
+    }
+    for (const m of modesField.availableModes) {
+      const id = (m?.id ?? "").trim();
+      if (!id) continue;
+      parsedModes.push({
+        id,
+        name: m?.name?.trim() || id,
+        ...(m?.description?.trim() ? { description: m.description.trim() } : {}),
+      });
+    }
+  }
 
   const thoughtOpt = Array.isArray(configOptions)
     ? configOptions.find((o) => o?.id === "thought_level" || o?.category === "thought_level")
@@ -279,7 +360,14 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         ? modelOpt.currentValue.trim()
         : null;
     if (models.length > 0 || defaultModel) {
-      return { models, modelOptions, defaultModel, defaultEffort };
+      return {
+        models,
+        modelOptions,
+        defaultModel,
+        defaultEffort,
+        ...(parsedModes.length > 0 ? { modes: parsedModes } : {}),
+        ...(parsedDefaultMode ? { defaultMode: parsedDefaultMode } : {}),
+      };
     }
   }
 
@@ -306,7 +394,14 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
     }
   }
   if (models.length === 0 && !defaultModel) return null;
-  return { models, modelOptions, defaultModel, defaultEffort };
+  return {
+    models,
+    modelOptions,
+    defaultModel,
+    defaultEffort,
+    ...(parsedModes.length > 0 ? { modes: parsedModes } : {}),
+    ...(parsedDefaultMode ? { defaultMode: parsedDefaultMode } : {}),
+  };
 }
 
 async function probeAcpSdkModels(
@@ -406,13 +501,15 @@ function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false
           result = await probeClaudeSdkModels();
         }
         sdkModelProbeAt.set(runtime, Date.now());
-        if (result && (result.models.length > 0 || result.defaultModel || result.defaultEffort)) {
+        if (result && (result.models.length > 0 || result.defaultModel || result.defaultEffort || (result.modes?.length ?? 0) > 0)) {
           recordDiscoveredRuntimeModels(
             runtime,
             result.models,
             result.defaultModel,
             result.modelOptions,
             result.defaultEffort,
+            result.modes,
+            result.defaultMode,
           );
           publishLiveEvent({
             type: "project.updated",
@@ -435,6 +532,8 @@ export function recordDiscoveredRuntimeModels(
   defaultModel?: string | null,
   modelOptions?: CliModelOption[],
   defaultEffort?: string | null,
+  modes?: CliModeOption[],
+  defaultMode?: string | null,
 ): void {
   const cleaned = [...new Set(models.map((m) => m.trim()).filter(Boolean))];
   if (cleaned.length > 0) {
@@ -449,6 +548,12 @@ export function recordDiscoveredRuntimeModels(
   if (defaultEffort && defaultEffort.trim()) {
     discoveredRuntimeDefaultEffort.set(runtime, defaultEffort.trim());
   }
+  if (Array.isArray(modes) && modes.length > 0) {
+    discoveredRuntimeModes.set(runtime, modes);
+  }
+  if (defaultMode && defaultMode.trim()) {
+    discoveredRuntimeDefaultMode.set(runtime, defaultMode.trim());
+  }
   if (cachedProbes) {
     cachedProbes = {
       ...cachedProbes,
@@ -460,6 +565,8 @@ export function recordDiscoveredRuntimeModels(
               model_options: getDiscoveredModelOptions(runtime),
               default_model: getDiscoveredDefaultModel(runtime),
               default_effort: getDiscoveredDefaultEffort(runtime),
+              modes: getRuntimeModes(runtime),
+              default_mode: getRuntimeDefaultMode(runtime),
             }
           : entry,
       ),
@@ -477,6 +584,20 @@ export function getDiscoveredDefaultEffort(runtime: RuntimeId): string | null {
 
 export function getDiscoveredModelOptions(runtime: RuntimeId): CliModelOption[] | undefined {
   return discoveredRuntimeModelOptions.get(runtime);
+}
+
+export function getRuntimeModes(runtime: RuntimeId): CliModeOption[] {
+  const live = discoveredRuntimeModes.get(runtime);
+  if (live && live.length > 0) return live;
+  return DEFAULT_RUNTIME_MODES[runtime]?.modes ?? DEFAULT_RUNTIME_MODES.acp.modes;
+}
+
+export function getRuntimeDefaultMode(runtime: RuntimeId): string {
+  return (
+    discoveredRuntimeDefaultMode.get(runtime) ??
+    DEFAULT_RUNTIME_MODES[runtime]?.defaultMode ??
+    "default"
+  );
 }
 
 const LABELS: Record<RuntimeId, string> = {
@@ -641,6 +762,8 @@ export async function probeLocalClisAsync(
       model_options: getDiscoveredModelOptions(runtime),
       default_model: getDiscoveredDefaultModel(runtime),
       default_effort: getDiscoveredDefaultEffort(runtime),
+      modes: getRuntimeModes(runtime),
+      default_mode: getRuntimeDefaultMode(runtime),
       supports_steer: true,
     }));
 
@@ -696,6 +819,8 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
       model_options: getDiscoveredModelOptions(runtime),
       default_model: getDiscoveredDefaultModel(runtime),
       default_effort: getDiscoveredDefaultEffort(runtime),
+      modes: getRuntimeModes(runtime),
+      default_mode: getRuntimeDefaultMode(runtime),
       supports_steer: true,
     };
   });

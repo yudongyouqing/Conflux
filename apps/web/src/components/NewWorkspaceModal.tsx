@@ -9,7 +9,7 @@ import {
   type RuntimeId,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
-import { Brain, ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
+import { Brain, ChevronRight, FolderOpen, GitBranch, GitPullRequest, Shield, X } from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
 import { RuntimeGlyph } from "./brand-icons";
@@ -79,6 +79,8 @@ export function NewWorkspaceModal({
     setRuntime(pickedRuntime);
     setModel("");
     setEffort("");
+    const pickedProbe = cliProbes.find((p) => p.runtime === pickedRuntime);
+    setApprovalMode((pickedProbe?.default_mode as ApprovalMode | undefined) ?? "ask");
   }, [open, defaultDir, defaultPrNumber, projects, cliProbes]);
 
   useEffect(() => {
@@ -219,6 +221,7 @@ export function NewWorkspaceModal({
                       setRuntime(item.id);
                       setModel("");
                       setEffort("");
+                      setApprovalMode((probe?.default_mode as ApprovalMode | undefined) ?? "ask");
                     }}
                     className={`flex flex-col items-center justify-center gap-0.5 rounded-lg border py-2 text-xs transition-colors ${
                       selected
@@ -371,7 +374,7 @@ export function NewWorkspaceModal({
                   name.trim() || "自动命名",
                   model || activeProbe?.default_model || activeProbe?.models[0] || "默认模型",
                   effort ? (effort === "xhigh" ? "XHigh" : effort.charAt(0).toUpperCase() + effort.slice(1)) : null,
-                  approvalMode === "auto" ? "Auto" : "Ask",
+                  activeProbe?.modes?.find((m) => m.id === approvalMode)?.name ?? (approvalMode === "auto" ? "Auto" : "Ask"),
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
                   .filter(Boolean)
@@ -455,14 +458,38 @@ export function NewWorkspaceModal({
                                 </select>
                               </label>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => setApprovalMode((m) => (m === "ask" ? "auto" : "ask"))}
-                              className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink-muted hover:text-ink"
-                              title="切换命令/写文件审批模式"
-                            >
-                              {approvalMode === "auto" ? "Auto" : "Ask"}
-                            </button>
+                            {(() => {
+                              const runtimeModes =
+                                activeProbe?.modes && activeProbe.modes.length > 0
+                                  ? activeProbe.modes
+                                  : [
+                                      { id: "ask", name: "Ask" },
+                                      { id: "auto", name: "Auto" },
+                                    ];
+                              const currentMode = runtimeModes.some((m) => m.id === approvalMode)
+                                ? approvalMode
+                                : (activeProbe?.default_mode ?? runtimeModes[0]?.id ?? "ask");
+                              return (
+                                <label
+                                  title="执行权限模式"
+                                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-ink-muted"
+                                >
+                                  <Shield className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                                  <select
+                                    aria-label="执行权限模式"
+                                    value={currentMode}
+                                    onChange={(e) => setApprovalMode(e.target.value as ApprovalMode)}
+                                    className="cursor-pointer bg-transparent text-xs text-ink focus:outline-none"
+                                  >
+                                    {runtimeModes.map((m) => (
+                                      <option key={m.id} value={m.id}>
+                                        {m.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              );
+                            })()}
                           </div>
                         );
                       })()}

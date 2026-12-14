@@ -146,6 +146,9 @@ export interface RuntimeAdapter {
   /** Optional live same-engine model switch without restarting the child process. */
   setModel?(conn: AdapterConnection, providerThreadId: string, model: string): Promise<boolean>;
 
+  /** Optional live execution/permission mode switch without restarting the child process. */
+  setMode?(conn: AdapterConnection, providerThreadId: string, mode: string): Promise<boolean>;
+
   /** Optional live SDK model discovery (available models + active default model). */
   discoverModels?(
     conn: AdapterConnection,

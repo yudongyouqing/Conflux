@@ -204,6 +204,15 @@ export const claudeAdapter: RuntimeAdapter = {
     }
   },
 
+  async setMode(conn, _providerThreadId, mode) {
+    try {
+      const res = (await conn.request("session/setMode", { mode })) as { ok?: boolean };
+      return res?.ok === true;
+    } catch {
+      return false;
+    }
+  },
+
   async discoverModels(conn) {
     try {
       const res = (await conn.request("session/models")) as {

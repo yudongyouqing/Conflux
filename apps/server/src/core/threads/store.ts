@@ -164,7 +164,7 @@ function rowToThread(
     kind: (row.kind === "external" ? "external" : "managed") as ThreadKind,
     runtime: (isValidRuntime(row.runtime) ? row.runtime : "claude") as RuntimeId,
     state: row.state as ThreadState,
-    approval_mode: (row.approval_mode === "auto" ? "auto" : "ask") as ApprovalMode,
+    approval_mode: (row.approval_mode?.trim() || "ask") as ApprovalMode,
     incoming_call_mode: isValidIncomingCallMode(row.incoming_call_mode)
       ? row.incoming_call_mode
       : "auto",

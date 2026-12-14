@@ -394,6 +394,22 @@ export class ClaudeSdkConnection implements ManagedConnection {
       return { ok: false };
     }
 
+    if (method === "session/setMode") {
+      const mode = typeof p.mode === "string" ? p.mode.trim() : "";
+      const q = this.sdkQuery as unknown as {
+        setPermissionMode?: (mode: string) => Promise<unknown>;
+      } | null;
+      if (mode && q && typeof q.setPermissionMode === "function") {
+        try {
+          await q.setPermissionMode(mode);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+      return { ok: false };
+    }
+
     if (method === "session/models") {
       const q = this.sdkQuery as unknown as {
         supportedModels?: () => Promise<ClaudeSdkModelItem[]>;
