@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   joinModelEffort,
   splitModelEffort,
@@ -49,6 +49,7 @@ import {
   useThreadTranscript,
 } from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
+import { LiveActivityDock } from "./LiveActivityDock";
 import { MarkdownText } from "./MarkdownText";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
@@ -929,11 +930,13 @@ const TranscriptView = memo(function TranscriptView({
   runtime,
   filterText,
   onCopyItem,
+  scrollContainerRef,
 }: {
   items: TranscriptItem[];
   runtime: RuntimeId;
   filterText: string;
   onCopyItem: (text: string) => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   // Group first, then filter the grouped segments: a hit on either side of a
   // tool pair keeps the whole card (with its status badge) intact, and a hit
@@ -948,27 +951,56 @@ const TranscriptView = memo(function TranscriptView({
     [groupedSegments, needle],
   );
 
-  // Progressive first frame: an unfiltered transcript longer than the initial
-  // budget renders only its newest slice, then expands to the full stream on
-  // the next animation frame so opening a thread paints immediately instead
-  // of paying full markdown layout up front. Filtering always renders every
-  // matching segment right away.
-  const progressive = !needle && visibleSegments.length > INITIAL_VISIBLE_SEGMENTS;
-  const [expanded, setExpanded] = useState(false);
+  // Progressive chunked mounting: paint the newest slice immediately so
+  // switching sessions feels instant, then hydrate older in-memory segments in
+  // small idle batches via startTransition instead of blocking the main thread
+  // with 100+ Markdown + highlight.js parses on the very next frame.
+  const totalSegments = visibleSegments.length;
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_SEGMENTS);
+  const scrollAnchorRef = useRef<{ height: number; top: number } | null>(null);
   const firstItemId = items[0]?.id ?? "";
   useEffect(() => {
-    setExpanded(false);
-    if (!progressive) return;
-    if (typeof requestAnimationFrame === "function") {
-      const raf = requestAnimationFrame(() => setExpanded(true));
-      return () => cancelAnimationFrame(raf);
+    scrollAnchorRef.current = null;
+    setVisibleCount(INITIAL_VISIBLE_SEGMENTS);
+  }, [firstItemId, needle]);
+  useEffect(() => {
+    if (needle || visibleCount >= totalSegments) return;
+    const step = () => {
+      const container = scrollContainerRef?.current;
+      if (container) {
+        scrollAnchorRef.current = {
+          height: container.scrollHeight,
+          top: container.scrollTop,
+        };
+      }
+      startTransition(() => {
+        setVisibleCount((prev) => Math.min(totalSegments, prev + 16));
+      });
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const id = w.requestIdleCallback(step, { timeout: 220 });
+      return () => w.cancelIdleCallback?.(id);
     }
-    const timer = setTimeout(() => setExpanded(true), 0);
-    return () => clearTimeout(timer);
-  }, [firstItemId, progressive]);
+    const timer = window.setTimeout(step, 32);
+    return () => window.clearTimeout(timer);
+  }, [needle, visibleCount, totalSegments, scrollContainerRef]);
+  useLayoutEffect(() => {
+    const snap = scrollAnchorRef.current;
+    const container = scrollContainerRef?.current;
+    if (!snap || !container) return;
+    scrollAnchorRef.current = null;
+    const delta = container.scrollHeight - snap.height;
+    if (delta > 0) {
+      container.scrollTop = snap.top + delta;
+    }
+  }, [visibleCount, scrollContainerRef]);
   const renderedSegments =
-    progressive && !expanded
-      ? visibleSegments.slice(-INITIAL_VISIBLE_SEGMENTS)
+    !needle && visibleCount < totalSegments
+      ? visibleSegments.slice(-visibleCount)
       : visibleSegments;
 
   if (items.length === 0) {
@@ -1262,7 +1294,14 @@ export function AgentWorkbench({
   const slashPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
-  const thread = detailQuery.data?.thread;
+  // Use the already-loaded thread entry from `allThreads` immediately on switch
+  // so the workbench shell never unmounts/flashes and transcript fetching starts
+  // in parallel with detail fetching (zero request waterfall).
+  const fallbackThread = useMemo(
+    () => allThreads.find((t) => t.id === threadId) ?? null,
+    [allThreads, threadId],
+  );
+  const thread = detailQuery.data?.thread ?? fallbackThread;
   const runs = detailQuery.data?.runs ?? [];
   const pendingApprovals: ThreadApproval[] = detailQuery.data?.pending_approvals ?? [];
   const pendingActionApprovals = pendingApprovals.filter((ap) => ap.kind !== "userInput");
@@ -1708,7 +1747,7 @@ export function AgentWorkbench({
     [peerCalls, threadId],
   );
 
-  if (detailQuery.isLoading) {
+  if (!thread && detailQuery.isLoading) {
     return hidden ? null : (
       <div className="flex flex-1 items-center justify-center bg-surface text-xs text-ink-faint">
         加载工作台...
@@ -1850,12 +1889,23 @@ export function AgentWorkbench({
                   className="ml-auto h-7 w-40 rounded-full border border-transparent bg-elev/70 px-3 font-sans text-2xs text-ink placeholder:text-ink-faint focus:border-line-strong focus:bg-elev focus:outline-none"
                 />
               </div>
-              <TranscriptView
-                items={transcriptItems}
-                runtime={thread.runtime}
-                filterText={transcriptFilter}
-                onCopyItem={copyTranscriptText}
-              />
+              {transcriptQuery.isLoading && transcriptItems.length === 0 ? (
+                <div
+                  data-testid="transcript-initial-loading"
+                  className="flex items-center justify-center gap-2 py-12 text-xs text-ink-faint"
+                >
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在加载对话记录...</span>
+                </div>
+              ) : (
+                <TranscriptView
+                  items={transcriptItems}
+                  runtime={thread.runtime}
+                  filterText={transcriptFilter}
+                  onCopyItem={copyTranscriptText}
+                  scrollContainerRef={timelineRef}
+                />
+              )}
             </>
           )}
           {relatedPeerCalls.length > 0 && (
@@ -2003,7 +2053,11 @@ export function AgentWorkbench({
             }
 
             if (item.kind === "status") {
-              if (item.payload.phase === "checkpoint" || item.payload.status === "completed") {
+              if (
+                item.payload.phase === "checkpoint" ||
+                item.payload.phase === "plan" ||
+                item.payload.status === "completed"
+              ) {
                 return null;
               }
               const label =
@@ -2110,6 +2164,16 @@ export function AgentWorkbench({
           </div>
         </div>
       )}
+
+      {/* Live Plan Checklist + Active Running Command / Timer */}
+      <LiveActivityDock
+        threadId={thread.id}
+        events={events}
+        transcriptItems={transcriptItems}
+        runs={runs}
+        isBusy={isBusy}
+        sessionLocked={sessionLocked}
+      />
 
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
       <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">

@@ -28,6 +28,8 @@ interface WorkspaceSidebarProps {
   onDismissThread?: (threadId: string) => void;
   /** Inline double-click rename of a local session. */
   onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
+  /** Prefetch thread detail + transcript/events on hover/pointerdown for instant switching. */
+  onPrefetchThread?: (thread: AgentThread) => void;
   /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
@@ -202,6 +204,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onOpenImportSessions,
   onDismissThread,
   onRenameThread,
+  onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
 }: WorkspaceSidebarProps) {
@@ -602,6 +605,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         onSelect={onSelectThread}
         onDismiss={inbox || isRemote ? undefined : onDismissThread}
         onRename={isRemote ? undefined : onRenameThread}
+        onPrefetch={onPrefetchThread}
       />
     );
   }

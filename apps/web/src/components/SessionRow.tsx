@@ -17,6 +17,7 @@ interface SessionRowProps {
   onSelect: (id: string) => void;
   onDismiss?: (id: string) => void;
   onRename?: (id: string, name: string) => Promise<void> | void;
+  onPrefetch?: (thread: AgentThread) => void;
 }
 
 export function sessionPr(thread: AgentThread) {
@@ -38,6 +39,7 @@ export function SessionRow({
   onSelect,
   onDismiss,
   onRename,
+  onPrefetch,
 }: SessionRowProps) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [editing, setEditing] = useState(false);
@@ -45,16 +47,28 @@ export function SessionRow({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const committedRef = useRef(false);
   const timer = useRef<number>();
+  const prefetchTimer = useRef<number>();
   const hide = () => {
     window.clearTimeout(timer.current);
+    window.clearTimeout(prefetchTimer.current);
     setAnchor(null);
   };
   const show = (target: HTMLButtonElement) => {
     if (editing) return;
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setAnchor(target.getBoundingClientRect()), 400);
+    if (onPrefetch && !active) {
+      window.clearTimeout(prefetchTimer.current);
+      prefetchTimer.current = window.setTimeout(() => onPrefetch(thread), 50);
+    }
   };
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+      window.clearTimeout(prefetchTimer.current);
+    },
+    [],
+  );
   useEffect(() => {
     if (!editing) setDraftName(thread.name);
   }, [editing, thread.name]);
@@ -179,6 +193,9 @@ export function SessionRow({
         data-testid={region + "-thread-" + thread.id}
         onMouseEnter={(e) => show(e.currentTarget)}
         onMouseLeave={hide}
+        onPointerDown={() => {
+          if (onPrefetch && !active) onPrefetch(thread);
+        }}
         onFocus={(e) => {
           if (e.currentTarget.matches(":focus-visible")) show(e.currentTarget);
         }}

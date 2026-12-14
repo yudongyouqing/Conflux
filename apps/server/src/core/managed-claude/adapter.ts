@@ -333,6 +333,7 @@ export const claudeAdapter: RuntimeAdapter = {
       const texts: string[] = [];
       const thoughts: string[] = [];
       const tools: Array<Record<string, unknown>> = [];
+      let planEntries: Array<{ content: string; status: string }> | null = null;
       for (const b of blocks) {
         if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
           texts.push(b.text);
@@ -343,13 +344,30 @@ export const claudeAdapter: RuntimeAdapter = {
             b.input && typeof b.input === "object" && !Array.isArray(b.input)
               ? (b.input as Record<string, unknown>)
               : {};
+          if (b.name === "TodoWrite" && Array.isArray(inp.todos)) {
+            const parsed = inp.todos
+              .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+              .map((t) => ({
+                content:
+                  typeof t.activeForm === "string" && t.status === "in_progress" && t.activeForm.trim()
+                    ? t.activeForm.trim()
+                    : typeof t.content === "string"
+                      ? t.content.trim()
+                      : "",
+                status: typeof t.status === "string" ? t.status : "pending",
+              }))
+              .filter((t) => t.content.length > 0);
+            if (parsed.length > 0) planEntries = parsed;
+          }
           const filePath =
             trimCap(inp.file_path, 400) ?? trimCap(inp.path, 400);
+          const description = trimCap(inp.description, 200);
           const oldStr = trimCap(inp.old_string, 4000);
           const newStr = trimCap(inp.new_string, 4000) ?? trimCap(inp.content, 4000);
           tools.push({
             name: b.name,
             ...(typeof b.id === "string" ? { id: b.id } : {}),
+            ...(description ? { description } : {}),
             ...(trimCap(inp.command, 500) ? { command: trimCap(inp.command, 500) } : {}),
             ...(filePath ? { filePath } : {}),
             ...(oldStr !== undefined || newStr !== undefined
@@ -362,16 +380,32 @@ export const claudeAdapter: RuntimeAdapter = {
         const merged = texts.join("\n");
         return {
           type: "text",
-          payload: { text: merged },
+          payload: {
+            text: merged,
+            ...(planEntries ? { planEntries } : {}),
+          },
           turnId,
           agentText: merged,
+          turnCompleted: null,
+        };
+      }
+      if (planEntries && tools.length === 1 && tools[0].name === "TodoWrite") {
+        return {
+          type: "status",
+          payload: { phase: "plan", entries: planEntries },
+          turnId,
+          agentText: null,
           turnCompleted: null,
         };
       }
       if (tools.length > 0) {
         return {
           type: "tool",
-          payload: { phase: "start", tools },
+          payload: {
+            phase: "start",
+            tools,
+            ...(planEntries ? { planEntries } : {}),
+          },
           turnId,
           agentText: null,
           turnCompleted: null,
@@ -392,11 +426,18 @@ export const claudeAdapter: RuntimeAdapter = {
     if (method === "claude/user") {
       const message = p.message as { content?: Array<Record<string, unknown>> } | undefined;
       const blocks = Array.isArray(message?.content) ? message.content : [];
-      const hasToolResult = blocks.some((b) => b?.type === "tool_result");
-      if (!hasToolResult) return null;
+      const resultBlocks = blocks.filter((b) => b?.type === "tool_result");
+      if (resultBlocks.length === 0) return null;
+      const toolUseIds = resultBlocks
+        .map((b) => (typeof b.tool_use_id === "string" ? b.tool_use_id : null))
+        .filter((id): id is string => id !== null);
       return {
         type: "tool",
-        payload: { phase: "result", count: blocks.filter((b) => b?.type === "tool_result").length },
+        payload: {
+          phase: "result",
+          count: resultBlocks.length,
+          ...(toolUseIds.length > 0 ? { toolUseIds } : {}),
+        },
         turnId,
         agentText: null,
         turnCompleted: null,
@@ -444,6 +485,30 @@ export const claudeAdapter: RuntimeAdapter = {
             attempt,
             maxRetries,
             errorStatus: errStatus,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+        };
+      }
+      if (subtype === "status" && typeof p.status === "string" && p.status.trim()) {
+        return {
+          type: "status",
+          payload: {
+            phase: p.status.trim(),
+            text: p.status === "compacting" ? "正在压缩上下文..." : p.status.trim(),
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+        };
+      }
+      if (subtype === "compact_boundary") {
+        return {
+          type: "status",
+          payload: {
+            phase: "compacted",
+            text: "上下文已完成压缩",
           },
           turnId,
           agentText: null,

@@ -1,8 +1,33 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { MicaScreenFrame } from "@conflux/shared";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { AgentThread, MicaScreenFrame } from "@conflux/shared";
 import { api } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
+
+/**
+ * Warm React Query caches for a thread before the user finishes clicking it
+ * (triggered on sidebar hover / pointerdown and background warm-up).
+ */
+export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
+  void qc.prefetchQuery({
+    queryKey: ["thread-detail", thread.id],
+    queryFn: () => api.getThreadDetail(thread.id),
+    staleTime: 30_000,
+  });
+  if (thread.kind === "external" && thread.transcript_available) {
+    void qc.prefetchQuery({
+      queryKey: ["thread-transcript", thread.id],
+      queryFn: () => api.getThreadTranscript(thread.id),
+      staleTime: Infinity,
+    });
+  } else {
+    void qc.prefetchQuery({
+      queryKey: ["thread-events", thread.id],
+      queryFn: () => api.listThreadEvents(thread.id),
+      staleTime: 15_000,
+    });
+  }
+}
 
 /**
  * Use slow safety-net polling while `/live/events` SSE is connected (updates
@@ -58,7 +83,7 @@ export function useThreadDetail(threadId: string | null) {
     queryKey: ["thread-detail", threadId],
     queryFn: () => api.getThreadDetail(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 10_000,
+    staleTime: 30_000,
     refetchInterval,
   });
 }
@@ -69,7 +94,7 @@ export function useThreadEvents(threadId: string | null) {
     queryKey: ["thread-events", threadId],
     queryFn: () => api.listThreadEvents(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 5_000,
+    staleTime: 15_000,
     refetchInterval,
   });
 }
@@ -80,7 +105,7 @@ export function useThreadGitStatus(threadId: string | null) {
     queryKey: ["thread-git-status", threadId],
     queryFn: () => api.getGitStatus(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 10_000,
+    staleTime: 30_000,
     refetchInterval,
   });
 }
@@ -98,8 +123,8 @@ export function useThreadPrDetail(threadId: string | null) {
     queryKey: ["thread-pr-detail", threadId],
     queryFn: () => api.getPrDetail(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 30_000,
-    refetchInterval: 30_000,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
   });
 }
 
@@ -407,7 +432,7 @@ export function useThreadCommands(threadId: string | null, enabled = true) {
     queryKey: ["thread-commands", threadId],
     queryFn: () => api.getThreadCommands(threadId!),
     enabled: Boolean(threadId) && enabled,
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 }
 

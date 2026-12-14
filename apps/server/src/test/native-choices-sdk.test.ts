@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { PermissionResult, Query as ClaudeSdkQuery, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import { codexAdapter } from "../core/managed-codex/adapter.js";
+import { claudeAdapter } from "../core/managed-claude/adapter.js";
+import { normalizeNotification as normalizeCodexNotification } from "../core/managed-codex/events.js";
 import { ClaudeSdkConnection, type ClaudeSdkQueryFn } from "../core/managed-claude/sdk-connection.js";
 import { ThreadManager } from "../core/threads/executor.js";
 import { listPendingThreadApprovals, listThreadEvents } from "../core/threads/store.js";
@@ -284,4 +286,67 @@ test("ThreadManager redacts isSecret userInput answers in persisted events while
   } finally {
     cleanup();
   }
+});
+
+test("Codex turn/plan/updated and Claude TodoWrite/tool_result normalize into unified live plan and tool events", () => {
+  const codexPlan = normalizeCodexNotification("turn/plan/updated", {
+    explanation: "Migrating composer",
+    plan: [
+      { step: "Add PillSelect", status: "completed" },
+      { step: "Wire inline rename", status: "inProgress" },
+      { step: "Run tests", status: "pending" },
+    ],
+  });
+  assert.deepEqual(codexPlan, {
+    type: "status",
+    payload: {
+      phase: "plan",
+      explanation: "Migrating composer",
+      entries: [
+        { content: "Add PillSelect", status: "completed" },
+        { content: "Wire inline rename", status: "in_progress" },
+        { content: "Run tests", status: "pending" },
+      ],
+    },
+  });
+
+  const claudeTodoOnly = claudeAdapter.normalizeNotification("claude/assistant", {
+    turnId: "t1",
+    message: {
+      content: [
+        {
+          type: "tool_use",
+          id: "tu-todo",
+          name: "TodoWrite",
+          input: {
+            todos: [
+              { content: "Inspect SDK", status: "completed" },
+              { content: "Implement dock", activeForm: "Implementing dock", status: "in_progress" },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(claudeTodoOnly?.type, "status");
+  assert.deepEqual(claudeTodoOnly?.payload, {
+    phase: "plan",
+    entries: [
+      { content: "Inspect SDK", status: "completed" },
+      { content: "Implementing dock", status: "in_progress" },
+    ],
+  });
+
+  const claudeResult = claudeAdapter.normalizeNotification("claude/user", {
+    turnId: "t1",
+    message: {
+      content: [{ type: "tool_result", tool_use_id: "tu-bash-1", content: "ok" }],
+    },
+  });
+  assert.equal(claudeResult?.type, "tool");
+  assert.deepEqual(claudeResult?.payload, {
+    phase: "result",
+    count: 1,
+    toolUseIds: ["tu-bash-1"],
+  });
 });

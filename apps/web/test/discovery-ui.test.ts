@@ -40,6 +40,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
+const { LiveActivityDock, deriveLiveActivity, formatElapsedDuration } = await import("../src/components/LiveActivityDock.tsx");
 const { PillSelect } = await import("../src/components/PillSelect.tsx");
 const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
@@ -1542,5 +1543,172 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     fireEvent.change(input2, { target: { value: "  新会话标题  " } });
     fireEvent.keyDown(input2, { key: "Enter" });
     assert.deepEqual(renamed, [{ id: "thr-rename-1", name: "新会话标题" }]);
+  });
+
+  it("LiveActivityDock renders unified plan checklist and active running command across managed and external sessions", () => {
+    assert.equal(formatElapsedDuration(115_000), "1m 55s");
+    assert.equal(formatElapsedDuration(9_400), "9s");
+
+    const nowIso = new Date().toISOString();
+    // 1. Managed events (plan + running command)
+    const managedDerived = deriveLiveActivity({
+      events: [
+        {
+          seq: 1,
+          thread_id: "t1",
+          run_id: 1,
+          type: "status",
+          payload: {
+            phase: "plan",
+            entries: [
+              { content: "Add PillSelect", status: "completed" },
+              { content: "Declutter topbar", status: "in_progress" },
+              { content: "Run tests", status: "pending" },
+            ],
+          },
+          created_at: nowIso,
+        },
+        {
+          seq: 2,
+          thread_id: "t1",
+          run_id: 1,
+          type: "tool",
+          payload: {
+            phase: "started",
+            itemId: "cmd-1",
+            tool: "commandExecution",
+            command: "npm test -w apps/web",
+          },
+          created_at: nowIso,
+        },
+      ],
+      transcriptItems: [],
+      isBusy: true,
+      sessionLocked: false,
+      runs: [],
+    });
+    assert.equal(managedDerived.steps.length, 3);
+    assert.equal(managedDerived.steps[1]?.status, "in_progress");
+    assert.ok(managedDerived.activeTool?.label.includes("npm test -w apps/web"));
+
+    // 2. External transcript (update_steps + unpaired run_command)
+    const externalDerived = deriveLiveActivity({
+      events: [],
+      transcriptItems: [
+        {
+          id: "tr-1",
+          role: "assistant",
+          kind: "tool_use",
+          text: "",
+          tool_name: "update_steps",
+          tool_input: JSON.stringify({
+            steps: [
+              { title: "Step A", status: "done" },
+              { title: "Step B", status: "in_progress" },
+            ],
+          }),
+          timestamp: nowIso,
+          raw_offset: 0,
+        },
+        {
+          id: "tr-2",
+          role: "assistant",
+          kind: "tool_use",
+          text: "",
+          tool_name: "run_command",
+          tool_input: JSON.stringify({
+            CommandLine: "cargo check",
+            toolSummary: "Verify Rust desktop crate",
+          }),
+          timestamp: nowIso,
+          raw_offset: 100,
+        },
+      ],
+      isBusy: false,
+      sessionLocked: true,
+      runs: [],
+    });
+    assert.equal(externalDerived.steps.length, 2);
+    assert.equal(externalDerived.steps[0]?.status, "completed");
+    assert.equal(externalDerived.activeTool?.label, "Verify Rust desktop crate");
+
+    // 3. Component renders checklist card, running label, timer, and toggles collapse
+    const view = render(
+      React.createElement(LiveActivityDock, {
+        threadId: "t1",
+        events: [
+          {
+            seq: 1,
+            thread_id: "t1",
+            run_id: 1,
+            type: "status",
+            payload: {
+              phase: "plan",
+              entries: [
+                { content: "Add PillSelect", status: "completed" },
+                { content: "Declutter topbar", status: "in_progress" },
+              ],
+            },
+            created_at: nowIso,
+          },
+          {
+            seq: 2,
+            thread_id: "t1",
+            run_id: 1,
+            type: "tool",
+            payload: {
+              phase: "started",
+              itemId: "cmd-1",
+              tool: "commandExecution",
+              command: "npm test -w apps/web",
+            },
+            created_at: nowIso,
+          },
+        ],
+        transcriptItems: [],
+        runs: [],
+        isBusy: true,
+        sessionLocked: false,
+      }),
+    );
+    assert.ok(view.getByTestId("live-plan-card"));
+    assert.ok(view.getByText("Declutter topbar"));
+    assert.ok(view.getByText(/npm test -w apps\/web/));
+    assert.ok(view.getByTestId("live-activity-elapsed"));
+    fireEvent.click(view.getByTestId("live-activity-toggle"));
+    assert.equal(view.queryByTestId("live-plan-card"), null);
+  });
+
+  it("WorkspaceSidebar invokes onPrefetchThread on pointerDown for instant session switching", () => {
+    const prefetched: string[] = [];
+    const t1 = makeThread({ id: "thr-active", name: "当前会话", kind: "managed", live: true });
+    const t2 = makeThread({ id: "thr-hover", name: "目标会话", kind: "external", transcript_available: true, live: true });
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [
+            {
+              id: 1,
+              name: "my-app",
+              root_path: "C:\\Projects\\my-app",
+              default_branch: "main",
+              is_git_repo: true,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+          threads: [t1, t2],
+          activeCalls: [],
+          activeThreadId: t1.id,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onPrefetchThread: (th) => prefetched.push(th.id),
+        }),
+      ),
+    );
+    fireEvent.pointerDown(view.getByTestId("sidebar-thread-thr-hover"));
+    assert.deepEqual(prefetched, ["thr-hover"]);
   });
 });

@@ -12,9 +12,10 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
+import type { AgentThread, IncomingCallMode, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
+  prefetchThreadData,
   useFederationNodes,
   useGraph,
   useMeshCalls,
@@ -255,8 +256,58 @@ export default function App() {
   );
   const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
-  const gitStatus = useThreadGitStatus(activeThread?.id ?? null);
-  const prDetail = useThreadPrDetail(activeThread?.id ?? null);
+  // Debounce secondary Git/PR subprocess queries when rapidly switching chats
+  // with the Git panel closed so they never contend with first-frame paint.
+  const gitPaneVisible = isSplit ? rightTool === "git" : leftTab === "git";
+  const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
+    activeThread?.id ?? null,
+  );
+  useEffect(() => {
+    const targetId = activeThread?.id ?? null;
+    if (!targetId || gitPaneVisible || deferredMetaThreadId === null) {
+      setDeferredMetaThreadId(targetId);
+      return;
+    }
+    const timer = window.setTimeout(() => setDeferredMetaThreadId(targetId), 150);
+    return () => window.clearTimeout(timer);
+  }, [activeThread?.id, gitPaneVisible, deferredMetaThreadId]);
+
+  const gitStatus = useThreadGitStatus(deferredMetaThreadId);
+  const prDetail = useThreadPrDetail(deferredMetaThreadId);
+
+  // Background-warm the top 3 live/recent threads once workspace-tree lands so
+  // the user's first clicks open from memory with 0ms wait.
+  const prewarmedRef = useRef(false);
+  useEffect(() => {
+    if (prewarmedRef.current || threads.length <= 1) return;
+    prewarmedRef.current = true;
+    const candidates = threads
+      .filter((t) => t.id !== activeThreadId && !t.remote_node_id && !t.id.startsWith("remote::"))
+      .slice(0, 3);
+    if (candidates.length === 0) return;
+    const run = () => {
+      for (const candidate of candidates) {
+        prefetchThreadData(qc, candidate);
+      }
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const id = w.requestIdleCallback(run, { timeout: 800 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(run, 350);
+    return () => window.clearTimeout(timer);
+  }, [threads, activeThreadId, qc]);
+
+  const handlePrefetchThread = useCallback(
+    (thread: AgentThread) => {
+      prefetchThreadData(qc, thread);
+    },
+    [qc],
+  );
 
   const changedCount = gitStatus.data?.files.length ?? 0;
   const diffTotals = useMemo(() => {
@@ -698,6 +749,7 @@ export default function App() {
           onOpenImportSessions={handleOpenImportSessions}
           onDismissThread={(id) => void handleDismissThread(id)}
           onRenameThread={handleRenameThread}
+          onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
         />
 

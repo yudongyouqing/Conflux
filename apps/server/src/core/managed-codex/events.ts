@@ -59,6 +59,29 @@ export function normalizeNotification(method: string, params: unknown): EventBod
       }
       return { type: "status", payload: { phase, itemId: item.id, itemType: item.type } };
     }
+    case "turn/plan/updated": {
+      const p = (params ?? {}) as {
+        explanation?: unknown;
+        plan?: Array<{ step?: unknown; status?: unknown }>;
+      };
+      const rawPlan = Array.isArray(p.plan) ? p.plan : [];
+      const entries = rawPlan
+        .filter((item): item is { step: string; status?: unknown } => typeof item?.step === "string" && item.step.trim().length > 0)
+        .map((item) => ({
+          content: item.step.trim(),
+          status: normalizeCodexPlanStatus(item.status),
+        }));
+      return {
+        type: "status",
+        payload: {
+          phase: "plan",
+          entries,
+          ...(typeof p.explanation === "string" && p.explanation.trim()
+            ? { explanation: p.explanation.trim() }
+            : {}),
+        },
+      };
+    }
     case "item/agentMessage/delta": {
       const p = params as { delta?: unknown } | null;
       return {
@@ -84,6 +107,13 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     default:
       return null;
   }
+}
+
+function normalizeCodexPlanStatus(raw: unknown): "pending" | "in_progress" | "completed" {
+  const s = typeof raw === "string" ? raw.toLowerCase().replace(/[^a-z]/g, "") : "";
+  if (s === "completed" || s === "done") return "completed";
+  if (s === "inprogress" || s === "running" || s === "active") return "in_progress";
+  return "pending";
 }
 
 function terminalEvent(params: unknown): EventBody {
