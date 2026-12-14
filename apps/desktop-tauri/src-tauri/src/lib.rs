@@ -463,6 +463,20 @@ fn discover_web_dist(app: &AppHandle) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // When CONFLUX_SERVER_ENTRY points to an explicit workspace/worktree build,
+    // prefer the sibling web dist from that same workspace before falling back
+    // to candidate_roots (which starts at current_exe() and may point to another
+    // checkout when sharing CARGO_TARGET_DIR).
+    if let Ok(server_entry) = env::var("CONFLUX_SERVER_ENTRY") {
+        let entry_path = normalize_host_path(PathBuf::from(server_entry.trim()));
+        let mut entry_roots = Vec::new();
+        for ancestor in entry_path.ancestors().skip(1).take(5) {
+            entry_roots.push(ancestor.to_path_buf());
+        }
+        if let Some(found) = resolve_web_dist_from_roots(&entry_roots) {
+            return Some(normalize_host_path(found));
+        }
+    }
     resolve_web_dist_from_roots(&candidate_roots(app)).map(normalize_host_path)
 }
 

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as http from "node:http";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { TailscalePeerInfo, TailscaleStatusSnapshot } from "@conflux/shared";
@@ -11,7 +12,37 @@ const httpRequest = http.request;
 
 const PROBE_TIMEOUT_MS = 2000;
 const CACHE_TTL_MS = 5000;
+/** macOS `.app/Contents/MacOS/Tailscale` CLI probes can bounce the Dock icon; avoid polling it aggressively. */
+const MACOS_APP_CACHE_TTL_MS = 60_000;
 const LOCALAPI_SOCKET = "/var/run/tailscale/tailscaled.sock";
+
+/**
+ * Detect whether the OS currently has an active Tailscale tunnel interface
+ * (CGNAT 100.64.0.0/10 IPv4 or Tailscale ULA fd7a:115c:a1e0::/48 IPv6)
+ * without spawning any subprocesses or waking macOS GUI app bundles.
+ */
+export function hasActiveTailscaleInterface(
+  ifaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+): boolean {
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.internal) continue;
+      const addr = entry.address.toLowerCase();
+      if (addr.startsWith("fd7a:115c:a1e0:")) return true;
+      const match = /^100\.(\d+)\.\d+\.\d+$/.exec(addr);
+      if (match) {
+        const secondOctet = Number(match[1]);
+        if (secondOctet >= 64 && secondOctet <= 127) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isMacAppBundleCandidate(bin: string): boolean {
+  return bin.includes(".app/Contents/MacOS/");
+}
 
 export type TailscaleExec = (
   bin: string,
@@ -26,6 +57,10 @@ export interface TailscaleDetectorOptions {
   exec?: TailscaleExec;
   /** Injectable LocalAPI status fetch for tests. */
   localApiStatus?: (() => Promise<Record<string, unknown> | null>) | null;
+  /** Injectable active-interface probe for tests. */
+  hasActiveInterface?: () => boolean;
+  /** Platform override for tests (defaults to process.platform). */
+  platform?: string;
   cacheTtlMs?: number;
 }
 
@@ -169,8 +204,10 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
   const exec = opts.exec ?? defaultExec;
   const localApi =
     opts.localApiStatus === null ? null : (opts.localApiStatus ?? defaultLocalApiStatus);
-  const ttl = opts.cacheTtlMs ?? CACHE_TTL_MS;
-  let cached: { at: number; snapshot: TailscaleStatusSnapshot } | null = null;
+  const platform = opts.platform ?? process.platform;
+  const hasActiveIface = opts.hasActiveInterface ?? hasActiveTailscaleInterface;
+  const baseTtl = opts.cacheTtlMs ?? CACHE_TTL_MS;
+  let cached: { at: number; ifaceActive: boolean; snapshot: TailscaleStatusSnapshot } | null = null;
 
   async function run(bin: string): Promise<TailscaleStatusSnapshot | null> {
     try {
@@ -185,7 +222,20 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
 
   return {
     async status(refresh = false): Promise<TailscaleStatusSnapshot> {
-      if (!refresh && cached && Date.now() - cached.at < ttl) return cached.snapshot;
+      const explicit = Boolean(opts.candidateBinaries);
+      const ifaceActive = platform === "darwin" ? hasActiveIface() : true;
+      const effectiveTtl =
+        platform === "darwin" && !opts.cacheTtlMs && cached?.snapshot.binary_path && isMacAppBundleCandidate(cached.snapshot.binary_path)
+          ? MACOS_APP_CACHE_TTL_MS
+          : baseTtl;
+      if (
+        !refresh &&
+        cached &&
+        cached.ifaceActive === ifaceActive &&
+        Date.now() - cached.at < effectiveTtl
+      ) {
+        return cached.snapshot;
+      }
       let snapshot: TailscaleStatusSnapshot | null = null;
 
       if (localApi) {
@@ -203,14 +253,34 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
       if (!snapshot) {
         // Explicitly injected candidates are trusted as-is (tests); the default
         // platform list is filtered down to paths that actually exist.
-        const explicit = Boolean(opts.candidateBinaries);
-        const candidates = opts.candidateBinaries ?? candidateBinaryPaths();
-        for (const bin of candidates) {
-          if (!explicit && bin !== "tailscale" && bin !== "tailscale.exe" && !existsSync(bin)) {
-            continue;
+        const candidates = opts.candidateBinaries ?? candidateBinaryPaths(platform);
+        // On macOS, spawning `/Applications/Tailscale.app/Contents/MacOS/Tailscale`
+        // (or the `/usr/local/bin/tailscale` wrapper pointing to it) wakes LaunchServices
+        // and bounces the Tailscale Dock icon. When no Tailscale tunnel interface is up,
+        // report `Stopped` directly without spawning the `.app` executable.
+        if (platform === "darwin" && !ifaceActive && (!explicit || opts.hasActiveInterface)) {
+          const appBin = candidates.find((bin) => isMacAppBundleCandidate(bin) && (explicit || existsSync(bin)));
+          if (appBin) {
+            snapshot = {
+              installed: true,
+              running: false,
+              backend_state: "Stopped",
+              binary_path: appBin,
+              self_ip: null,
+              magic_dns: null,
+              https_url: null,
+              peers: [],
+            };
           }
-          snapshot = await run(bin);
-          if (snapshot) break;
+        }
+        if (!snapshot) {
+          for (const bin of candidates) {
+            if (!explicit && bin !== "tailscale" && bin !== "tailscale.exe" && !existsSync(bin)) {
+              continue;
+            }
+            snapshot = await run(bin);
+            if (snapshot) break;
+          }
         }
       }
 
@@ -218,7 +288,7 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
       if (!final.installed) {
         logger.debug({ final }, "tailscale not detected");
       }
-      cached = { at: Date.now(), snapshot: final };
+      cached = { at: Date.now(), ifaceActive, snapshot: final };
       return final;
     },
   };
