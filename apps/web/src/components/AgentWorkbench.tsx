@@ -50,6 +50,7 @@ import {
 } from "../hooks";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { MarkdownText } from "./MarkdownText";
+import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 
 interface AgentWorkbenchProps {
@@ -1257,7 +1258,7 @@ export function AgentWorkbench({
   const initialScrollDoneRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
-  const modelSelectRef = useRef<HTMLSelectElement>(null);
+  const modelSelectRef = useRef<HTMLButtonElement>(null);
   const slashPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
@@ -2265,16 +2266,30 @@ export function AgentWorkbench({
             <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
               {/* Inline composer controls: model + thinking effort + ask/auto */}
               <div className="flex flex-wrap items-center gap-1.5">
-                {supportsComposerControls && models.length > 0 && (
-                  <label className="inline-flex h-7 items-center gap-1.5 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors">
-                    <Cpu className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                    <select
-                      ref={modelSelectRef}
-                      data-testid="workbench-model-select"
-                      aria-label="切换同系模型"
+                {supportsComposerControls && models.length > 0 && (() => {
+                  const items = [
+                    ...(!models.includes(effectiveModelId) && effectiveModelId
+                      ? [
+                          {
+                            value: effectiveModelId,
+                            label: modelOptionById.get(effectiveModelId)?.name ?? effectiveModelId,
+                          },
+                        ]
+                      : []),
+                    ...models.map((m) => ({
+                      value: m,
+                      label: modelOptionById.get(m)?.name ?? m,
+                    })),
+                  ];
+                  return (
+                    <PillSelect
+                      buttonRef={modelSelectRef}
+                      testId="workbench-model-select"
+                      ariaLabel="切换同系模型"
+                      icon={<Cpu className="h-3.5 w-3.5" />}
+                      options={items}
                       value={effectiveModelId}
-                      onChange={(e) => {
-                        const nextBase = e.target.value;
+                      onChange={(nextBase) => {
                         const nextOpt = nextBase ? modelOptionById.get(nextBase) : undefined;
                         const nextEffort =
                           selectedEffort && (!nextOpt?.efforts || nextOpt.efforts.includes(selectedEffort))
@@ -2282,44 +2297,25 @@ export function AgentWorkbench({
                             : "";
                         void handleModelSwitch(joinModelEffort(nextBase, nextEffort));
                       }}
-                      className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
-                    >
-                      {!models.includes(effectiveModelId) && effectiveModelId && (
-                        <option value={effectiveModelId}>
-                          {modelOptionById.get(effectiveModelId)?.name ?? effectiveModelId}
-                        </option>
-                      )}
-                      {models.map((m) => (
-                        <option key={m} value={m}>
-                          {modelOptionById.get(m)?.name ?? m}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
+                    />
+                  );
+                })()}
 
                 {supportsComposerControls && effortLevels.length > 0 && (
-                  <label
+                  <PillSelect
+                    testId="workbench-effort-select"
+                    ariaLabel="思考强度"
                     title="思考强度"
-                    className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors"
-                  >
-                    <Brain className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                    <select
-                      data-testid="workbench-effort-select"
-                      aria-label="思考强度"
-                      value={effectiveEffort}
-                      onChange={(e) =>
-                        void handleModelSwitch(joinModelEffort(selectedBaseModel, e.target.value))
-                      }
-                      className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
-                    >
-                      {effortLevels.map((lvl) => (
-                        <option key={lvl} value={lvl}>
-                          {formatEffort(lvl)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                    icon={<Brain className="h-3.5 w-3.5" />}
+                    options={effortLevels.map((lvl) => ({
+                      value: lvl,
+                      label: formatEffort(lvl),
+                    }))}
+                    value={effectiveEffort}
+                    onChange={(nextEffort) =>
+                      void handleModelSwitch(joinModelEffort(selectedBaseModel, nextEffort))
+                    }
+                  />
                 )}
 
                 {supportsComposerControls && (() => {
@@ -2342,34 +2338,27 @@ export function AgentWorkbench({
                     currentMode === "bypassPermissions" ||
                     currentMode === "full-access";
                   return (
-                    <label
-                      data-testid="approval-mode-toggle"
-                      title={runtimeModes.find((m) => m.id === currentMode)?.description ?? "执行权限模式"}
-                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 transition-colors ${
-                        isElevatedMode
-                          ? "bg-warning-soft text-warning"
-                          : "bg-surface/75 text-ink-muted hover:bg-tile-hover"
-                      }`}
-                    >
-                      {isElevatedMode ? (
-                        <Zap className="h-3.5 w-3.5 shrink-0" />
-                      ) : (
-                        <Shield className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                      )}
-                      <select
-                        data-testid="workbench-mode-select"
-                        aria-label="执行权限模式"
+                    <span data-testid="approval-mode-toggle" className="inline-flex">
+                      <PillSelect
+                        testId="workbench-mode-select"
+                        ariaLabel="执行权限模式"
+                        tone={isElevatedMode ? "warning" : "default"}
+                        icon={
+                          isElevatedMode ? (
+                            <Zap className="h-3.5 w-3.5" />
+                          ) : (
+                            <Shield className="h-3.5 w-3.5" />
+                          )
+                        }
+                        options={runtimeModes.map((m) => ({
+                          value: m.id,
+                          label: m.name,
+                          description: m.description,
+                        }))}
                         value={currentMode}
-                        onChange={(e) => void handleApprovalModeToggle(e.target.value as ApprovalMode)}
-                        className="cursor-pointer bg-transparent text-xs font-medium text-current focus:outline-none"
-                      >
-                        {runtimeModes.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        onChange={(nextMode) => void handleApprovalModeToggle(nextMode as ApprovalMode)}
+                      />
+                    </span>
                   );
                 })()}
 
@@ -2481,17 +2470,18 @@ export function AgentWorkbench({
                 const forkOpts = new Map((forkProbe?.model_options ?? []).map((o) => [o.id, o]));
                 const forkValue = forkModel || forkProbe?.default_model || forkProbe?.models[0] || "";
                 return (
-                  <select
+                  <PillSelect
+                    ariaLabel="目标引擎模型"
+                    placement="bottom"
+                    fullWidth
+                    icon={<Cpu className="h-3.5 w-3.5" />}
+                    options={(forkProbe?.models ?? []).map((m) => ({
+                      value: m,
+                      label: forkOpts.get(m)?.name ?? m,
+                    }))}
                     value={forkValue}
-                    onChange={(e) => setForkModel(e.target.value)}
-                    className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
-                  >
-                    {forkProbe?.models.map((m) => (
-                      <option key={m} value={m}>
-                        {forkOpts.get(m)?.name ?? m}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(nextModel) => setForkModel(nextModel)}
+                  />
                 );
               })()}
 

@@ -513,6 +513,21 @@ export class ThreadManager {
     return updated;
   }
 
+  renameThread(threadId: string, name: string): AgentThread {
+    const trimmed = name.trim().slice(0, 120);
+    if (!trimmed) throw Object.assign(new Error("name is required"), { statusCode: 400 });
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
+    const updated = this.decorateThread(updateThread(this.db, threadId, { name: trimmed })!);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: { action: "renamed", thread: updated },
+    });
+    return updated;
+  }
+
   /**
    * Deliver a user or room/workflow prompt to a managed thread with delivery mode:
    *  - `steer`: inject into active turn if running (falls back to queue if idle)

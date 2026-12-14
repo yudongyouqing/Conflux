@@ -40,6 +40,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
+const { PillSelect } = await import("../src/components/PillSelect.tsx");
 const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
 
@@ -369,22 +370,24 @@ describe("Unified execution lock & transcript workbench UI", () => {
   });
 });
 
-describe("Takeover policy settings & archive search UI", () => {
-  it("SettingsView persists the takeover mode via PUT /settings/takeover", async () => {
-    let putBody: Record<string, unknown> | null = null;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+describe("Guardrail settings & archive search UI", () => {
+  it("SettingsView shows autonomous loop guardrails and omits redundant takeover strategy cards", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.includes("/settings/takeover")) {
-        if (init?.method === "PUT") {
-          putBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-          return jsonRes(putBody);
-        }
-        return jsonRes({ takeover_mode: "resume_wait" });
-      }
       if (url.includes("/mica/status")) {
         return jsonRes({ available: false, running: false, executable: "mica", panes: [] });
       }
-      return jsonRes({ settings: {} });
+      return jsonRes({
+        settings: {
+          antigravity_path: "agy",
+          claude_path: "claude",
+          codex_path: "codex",
+          acp_path: "",
+          mica_path: "mica",
+          max_autonomous_hops: 5,
+          pair_cooldown_ms: 10000,
+        },
+      });
     }) as typeof fetch;
 
     const view = render(
@@ -392,12 +395,10 @@ describe("Takeover policy settings & archive search UI", () => {
     );
     fireEvent.click(view.getByTestId("settings-nav-sessions"));
     await waitFor(() => {
-      assert.ok(view.getByTestId("takeover-mode-resume-wait"));
+      assert.ok(view.getByText("自主互调防循环护栏"));
     });
-    fireEvent.click(view.getByTestId("takeover-mode-worktree-fork"));
-    await waitFor(() => {
-      assert.equal((putBody as { takeover_mode?: string } | null)?.takeover_mode, "worktree_fork");
-    });
+    assert.equal(view.queryByTestId("takeover-mode-resume-wait"), null);
+    assert.equal(view.queryByTestId("takeover-mode-worktree-fork"), null);
   });
 
   it("WorkspaceSidebar pins running sessions first with a lock badge and keeps only the modal import launcher", async () => {
@@ -1280,10 +1281,8 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.ok(sidebarView.getByTestId("inbox-lock-badge-obs-codex-choice").textContent?.includes("等待选择"));
     assert.doesNotMatch(inboxRow.textContent ?? "", / · App/);
     assert.doesNotMatch(cliRow.textContent ?? "", / · CLI/);
-    fireEvent.click(sidebarView.getByText("双行"));
-    assert.match(inboxRow.textContent ?? "", /Codex · App/);
-    assert.match(cliRow.textContent ?? "", /Claude Code · CLI/);
-    fireEvent.click(sidebarView.getByText("单行"));
+    assert.equal(sidebarView.queryByText("双行"), null);
+    assert.equal(sidebarView.queryByText("单行"), null);
 
     cleanup();
 
@@ -1448,5 +1447,100 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     await waitFor(() => {
       assert.ok(requests.some((r) => r.url.includes("/export?format=markdown")));
     });
+  });
+
+  it("PillSelect opens a custom popover with descriptions and supports click + keyboard selection", async () => {
+    const selected: string[] = [];
+    const view = render(
+      React.createElement(PillSelect, {
+        value: "ask",
+        onChange: (v: string) => selected.push(v),
+        testId: "test-pill-select",
+        ariaLabel: "执行模式",
+        options: [
+          { value: "ask", label: "Default", description: "敏感操作前征求确认" },
+          { value: "auto", label: "Auto", description: "自动批准大多数操作" },
+          { value: "plan", label: "Plan", description: "仅规划不修改文件" },
+        ],
+      }),
+    );
+
+    const trigger = view.getByTestId("test-pill-select");
+    fireEvent.click(trigger);
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("test-pill-select-menu"));
+      assert.ok(view.getByText("自动批准大多数操作"));
+    });
+
+    fireEvent.click(view.getByTestId("test-pill-select-option-auto"));
+    assert.deepEqual(selected, ["auto"]);
+    assert.equal(view.queryByTestId("test-pill-select-menu"), null);
+
+    // Keyboard open + ArrowDown + Enter
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("test-pill-select-menu"));
+    });
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(document, { key: "Enter" });
+    assert.equal(selected.length, 2);
+    assert.equal(selected[1], "auto");
+  });
+
+  it("WorkspaceSidebar supports double-clicking a session row to rename inline", async () => {
+    const renamed: Array<{ id: string; name: string }> = [];
+    const thread = makeThread({
+      id: "thr-rename-1",
+      name: "原始会话名",
+      kind: "managed",
+      live: true,
+    });
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [
+            {
+              id: 1,
+              name: "my-app",
+              root_path: "C:\\Projects\\my-app",
+              default_branch: "main",
+              is_git_repo: true,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+          threads: [thread],
+          activeCalls: [],
+          activeThreadId: thread.id,
+          localHostname: "yuqi-desktop",
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onRenameThread: (id, name) => {
+            renamed.push({ id, name });
+          },
+        }),
+      ),
+    );
+
+    const rowBtn = view.getByTestId("sidebar-thread-thr-rename-1");
+    fireEvent.doubleClick(rowBtn);
+
+    const input = view.getByTestId("sidebar-rename-input-thr-rename-1") as HTMLInputElement;
+    assert.equal(input.value, "原始会话名");
+
+    // Escape cancels without calling onRenameThread
+    fireEvent.change(input, { target: { value: "取消的名字" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    assert.equal(renamed.length, 0);
+    assert.equal(view.queryByTestId("sidebar-rename-input-thr-rename-1"), null);
+
+    // Double-click again and commit with Enter
+    fireEvent.doubleClick(view.getByTestId("sidebar-thread-thr-rename-1"));
+    const input2 = view.getByTestId("sidebar-rename-input-thr-rename-1") as HTMLInputElement;
+    fireEvent.change(input2, { target: { value: "  新会话标题  " } });
+    fireEvent.keyDown(input2, { key: "Enter" });
+    assert.deepEqual(renamed, [{ id: "thr-rename-1", name: "新会话标题" }]);
   });
 });

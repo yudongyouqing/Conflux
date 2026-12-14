@@ -257,6 +257,12 @@ export function registerThreadRoutes(
     },
   );
 
+  app.post<{ Params: { id: string }; Body: { name?: string } }>(
+    "/threads/:id/name",
+    async (req, reply) =>
+      reply.send({ thread: requireManager().renameThread(req.params.id, req.body?.name ?? "") }),
+  );
+
   app.post<{
     Params: { id: string };
     Body: {

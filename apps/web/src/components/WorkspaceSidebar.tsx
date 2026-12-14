@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
-import { AlignJustify, Download, MoreVertical, Plus, Rows2, Search, X } from "lucide-react";
+import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
 import { useFederationNodes } from "../hooks";
 import {
   ConfluxLogo,
@@ -26,6 +26,8 @@ interface WorkspaceSidebarProps {
   onOpenImportSessions?: (dirPath?: string | null) => void;
   /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
   onDismissThread?: (threadId: string) => void;
+  /** Inline double-click rename of a local session. */
+  onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
   /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
@@ -199,19 +201,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onRemoveProject,
   onOpenImportSessions,
   onDismissThread,
+  onRenameThread,
   onQuickCreateSession,
   cliProbes = [],
 }: WorkspaceSidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>("all");
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const [detailed, setDetailed] = useState(() => {
-    try {
-      return window.localStorage.getItem("conflux.sessionLayout") === "double";
-    } catch {
-      return false;
-    }
-  });
   const [searchClosed, setSearchClosed] = useState<Record<string, boolean>>({});
   const [normalClosed, setNormalClosed] = useState<Record<string, boolean>>({});
   const closedGroups = needle ? searchClosed : normalClosed;
@@ -598,13 +594,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         project={project}
         inbox={inbox}
         active={thread.id === activeThreadId}
-        detailed={detailed}
+        detailed={false}
         online={isServerOnline(thread)}
         locked={isThreadLocked(thread)}
         pending={(thread.pending_approvals ?? 0) + Number(pendingCallThreadIds.has(thread.id))}
         call={callPartnerByThread.get(thread.id)}
         onSelect={onSelectThread}
         onDismiss={inbox || isRemote ? undefined : onDismissThread}
+        onRename={isRemote ? undefined : onRenameThread}
       />
     );
   }
@@ -1085,26 +1082,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               </div>
             );
           })}
-        </div>
-        <div className="flex shrink-0 items-center justify-between border-t border-line/50 px-3.5 py-2 text-2xs text-ink-faint">
-          <span>会话布局</span>
-          <div className="flex gap-0.5 rounded-full bg-elev/80 p-0.5">
-            {[false, true].map(double => (
-              <button key={String(double)} type="button" aria-pressed={double === detailed}
-                onClick={() => {
-                  setDetailed(double);
-                  try {
-                    window.localStorage.setItem("conflux.sessionLayout", double ? "double" : "single");
-                  } catch {
-                    // The layout still applies for this session.
-                  }
-                }}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-2xs hover:bg-tile-hover aria-pressed:bg-surface aria-pressed:text-ink aria-pressed:shadow-card">
-                {double ? <Rows2 size={13} /> : <AlignJustify size={13} />}
-                {double ? "双行" : "单行"}
-              </button>
-            ))}
-          </div>
         </div>
       </div>
     </aside>

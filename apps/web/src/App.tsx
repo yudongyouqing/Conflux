@@ -15,6 +15,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
+  useFederationNodes,
   useGraph,
   useMeshCalls,
   useMicaDomains,
@@ -151,16 +152,19 @@ export default function App() {
   const treeQuery = useWorkspaceTree();
   const graphQuery = useGraph(screen === "graph");
   const networkQuery = useNetworkInfo();
+  const federationNodesQuery = useFederationNodes();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
 
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
+  const federationNodes = federationNodesQuery.data?.nodes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
   const network = networkQuery.data;
   const localHostname = network?.hostname ?? "localhost";
+  const showCallModeBtn = federationNodes.length > 0 || activeCalls.length > 0;
 
   const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
@@ -360,6 +364,17 @@ export default function App() {
     [qc],
   );
 
+  const handleRenameThread = useCallback(
+    async (threadId: string, name: string) => {
+      await api.renameThread(threadId, name);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+      ]);
+    },
+    [qc],
+  );
+
   const handleQuickCreateSession = useCallback(
     async (workdir: string, runtime: RuntimeId) => {
       const res = await api.createThread({
@@ -469,6 +484,37 @@ export default function App() {
   const headerSource = activeThread?.kind === "external" ? sourceVariantTag(activeThread.source_variant) : null;
   const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [headerNameDraft, setHeaderNameDraft] = useState("");
+  const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRenameCommittedRef = useRef(false);
+  useEffect(() => {
+    setHeaderRenaming(false);
+  }, [activeThreadId]);
+  useEffect(() => {
+    if (!headerRenaming) return;
+    headerRenameInputRef.current?.focus();
+    headerRenameInputRef.current?.select();
+  }, [headerRenaming]);
+  const startHeaderRename = () => {
+    if (!activeThread || activeIsRemote) return;
+    headerRenameCommittedRef.current = false;
+    setHeaderNameDraft(activeThread.name);
+    setHeaderRenaming(true);
+  };
+  const commitHeaderRename = () => {
+    if (headerRenameCommittedRef.current) return;
+    headerRenameCommittedRef.current = true;
+    setHeaderRenaming(false);
+    const trimmed = headerNameDraft.trim();
+    if (activeThread && trimmed && trimmed !== activeThread.name) {
+      void handleRenameThread(activeThread.id, trimmed);
+    }
+  };
+  const cancelHeaderRename = () => {
+    headerRenameCommittedRef.current = true;
+    setHeaderRenaming(false);
+  };
   useEffect(() => {
     if (!copyStatus) return;
     const timer = window.setTimeout(() => setCopyStatus(""), 1800);
@@ -495,9 +541,45 @@ export default function App() {
         data-tauri-drag-region={isMacDesktop ? "" : undefined}
         className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1"
       >
-        <strong className="min-w-0 truncate text-sm font-semibold text-ink" title={activeThread?.name}>
-          {activeThread ? activeThread.name : "未选择工作区"}
-        </strong>
+        {headerRenaming && activeThread && !activeIsRemote ? (
+          <input
+            ref={headerRenameInputRef}
+            type="text"
+            maxLength={120}
+            aria-label="重命名当前会话"
+            data-testid="header-rename-input"
+            value={headerNameDraft}
+            onChange={(e) => setHeaderNameDraft(e.target.value)}
+            onBlur={commitHeaderRename}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitHeaderRename();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelHeaderRename();
+              }
+            }}
+            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus:outline-none"
+          />
+        ) : (
+          <strong
+            data-testid="header-thread-title"
+            onDoubleClick={activeThread && !activeIsRemote ? startHeaderRename : undefined}
+            className={`min-w-0 truncate text-sm font-semibold text-ink ${
+              activeThread && !activeIsRemote ? "cfx-titlebar-no-drag cursor-text" : ""
+            }`}
+            title={
+              activeThread
+                ? activeIsRemote
+                  ? activeThread.name
+                  : `${activeThread.name}（双击重命名）`
+                : undefined
+            }
+          >
+            {activeThread ? activeThread.name : "未选择工作区"}
+          </strong>
+        )}
         {activeThread && (
           <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 py-0.5 text-2xs font-medium text-ink-muted">
             <RuntimeGlyph runtime={activeThread.runtime} size={14} />
@@ -538,20 +620,22 @@ export default function App() {
         )}
       </div>
 
-      {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
+      {/* Right Controls: Incoming Call Mode (when mesh/calls active) + Single Split Toggle */}
       {activeThread && (
         <div className="cfx-titlebar-no-drag flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
-          <button
-            type="button"
-            data-testid="topbar-call-mode-btn"
-            title="切换来电策略"
-            onClick={() => void handleCycleActiveCallMode()}
-            className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
-              activeThread.incoming_call_mode ?? "auto",
-            )}`}
-          >
-            {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
-          </button>
+          {showCallModeBtn && (
+            <button
+              type="button"
+              data-testid="topbar-call-mode-btn"
+              title="切换来电策略"
+              onClick={() => void handleCycleActiveCallMode()}
+              className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+                activeThread.incoming_call_mode ?? "auto",
+              )}`}
+            >
+              {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
+            </button>
+          )}
 
           <button
             type="button"
@@ -613,6 +697,7 @@ export default function App() {
           onRemoveProject={(id) => void handleRemoveProject(id)}
           onOpenImportSessions={handleOpenImportSessions}
           onDismissThread={(id) => void handleDismissThread(id)}
+          onRenameThread={handleRenameThread}
           onQuickCreateSession={handleQuickCreateSession}
         />
 

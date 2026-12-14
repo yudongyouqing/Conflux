@@ -261,6 +261,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ approval_mode }),
     }),
+  renameThread: (id: string, name: string) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/name`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
   forkAndHandoff: (
     id: string,
     body: {
