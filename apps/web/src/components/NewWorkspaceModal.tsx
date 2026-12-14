@@ -9,7 +9,7 @@ import {
   type RuntimeId,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
-import { ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
+import { Brain, ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
 import { RuntimeGlyph } from "./brand-icons";
@@ -369,8 +369,8 @@ export function NewWorkspaceModal({
               <span className="truncate font-mono text-2xs text-ink-faint">
                 {[
                   name.trim() || "自动命名",
-                  model || (activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"),
-                  effort ? `思考 ${effort}` : null,
+                  model || activeProbe?.default_model || activeProbe?.models[0] || "默认模型",
+                  effort ? (effort === "xhigh" ? "XHigh" : effort.charAt(0).toUpperCase() + effort.slice(1)) : null,
                   approvalMode === "auto" ? "Auto" : "Ask",
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
@@ -403,14 +403,20 @@ export function NewWorkspaceModal({
                       {(() => {
                         const opts = activeProbe?.model_options ?? [];
                         const optById = new Map(opts.map((o) => [o.id, o]));
-                        const effModelId = model || activeProbe?.default_model || "";
+                        const probeModels = activeProbe?.models ?? [];
+                        const effModelId = model || activeProbe?.default_model || probeModels[0] || "";
                         const effOpt = effModelId ? optById.get(effModelId) : undefined;
                         const effortLevels = effOpt?.efforts ?? [];
                         const defaultEffort = effOpt?.default_effort ?? activeProbe?.default_effort ?? null;
+                        const displayedEffort =
+                          effort ||
+                          (defaultEffort && effortLevels.includes(defaultEffort)
+                            ? defaultEffort
+                            : (effortLevels[0] ?? ""));
                         return (
                           <div className="flex flex-wrap gap-1.5">
                             <select
-                              value={model}
+                              value={effModelId}
                               onChange={(e) => {
                                 const nextBase = e.target.value;
                                 setModel(nextBase);
@@ -419,36 +425,35 @@ export function NewWorkspaceModal({
                                   setEffort("");
                                 }
                               }}
-                              className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
+                              className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink"
                             >
-                              <option value="">
-                                {activeProbe?.default_model
-                                  ? `默认 (${optById.get(activeProbe.default_model)?.name ?? activeProbe.default_model})`
-                                  : "默认模型"}
-                              </option>
-                              {(activeProbe?.models ?? []).map((m) => (
+                              {probeModels.length === 0 && <option value="">默认模型</option>}
+                              {probeModels.map((m) => (
                                 <option key={m} value={m}>
                                   {optById.get(m)?.name ?? m}
                                 </option>
                               ))}
                             </select>
                             {effortLevels.length > 0 && (
-                              <select
-                                data-testid="new-workspace-effort-select"
-                                aria-label="思考强度"
-                                value={effort}
-                                onChange={(e) => setEffort(e.target.value)}
-                                className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
+                              <label
+                                title="思考强度"
+                                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-ink-muted"
                               >
-                                <option value="">
-                                  {defaultEffort ? `思考: 默认 (${defaultEffort})` : "思考: 默认"}
-                                </option>
-                                {effortLevels.map((lvl) => (
-                                  <option key={lvl} value={lvl}>
-                                    {lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1)}
-                                  </option>
-                                ))}
-                              </select>
+                                <Brain className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                                <select
+                                  data-testid="new-workspace-effort-select"
+                                  aria-label="思考强度"
+                                  value={displayedEffort}
+                                  onChange={(e) => setEffort(e.target.value)}
+                                  className="cursor-pointer bg-transparent text-xs text-ink focus:outline-none"
+                                >
+                                  {effortLevels.map((lvl) => (
+                                    <option key={lvl} value={lvl}>
+                                      {lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
                             )}
                             <button
                               type="button"

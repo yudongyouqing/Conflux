@@ -68,7 +68,7 @@ export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): ParsedSdkMo
     models.push(label);
     modelOptions.push({
       id: label,
-      ...(item?.displayName?.trim() ? { name: item.displayName.trim() } : {}),
+      ...(!resolved && item?.displayName?.trim() ? { name: item.displayName.trim() } : {}),
       ...(efforts.length > 0 ? { efforts } : defaultEffortLevels.length > 0 ? { efforts: defaultEffortLevels } : {}),
     });
   }

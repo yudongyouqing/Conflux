@@ -1737,7 +1737,7 @@ export function AgentWorkbench({
       : (probe?.model_options ?? []);
   const modelOptionById = new Map(modelOptions.map((o) => [o.id, o]));
   const activeModel = detailQuery.data?.active_model ?? probe?.default_model ?? null;
-  const effectiveModelId = selectedBaseModel || activeModel || "";
+  const effectiveModelId = selectedBaseModel || activeModel || models[0] || "";
   const effectiveModelOption = effectiveModelId ? modelOptionById.get(effectiveModelId) : undefined;
   const effortLevels = effectiveModelOption?.efforts ?? [];
   const defaultEffort =
@@ -1745,6 +1745,9 @@ export function AgentWorkbench({
     detailQuery.data?.active_effort ??
     probe?.default_effort ??
     null;
+  const effectiveEffort =
+    selectedEffort ||
+    (defaultEffort && effortLevels.includes(defaultEffort) ? defaultEffort : (effortLevels[0] ?? ""));
   const formatEffort = (lvl: string) =>
     lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1);
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
@@ -2269,7 +2272,7 @@ export function AgentWorkbench({
                       ref={modelSelectRef}
                       data-testid="workbench-model-select"
                       aria-label="切换同系模型"
-                      value={selectedBaseModel}
+                      value={effectiveModelId}
                       onChange={(e) => {
                         const nextBase = e.target.value;
                         const nextOpt = nextBase ? modelOptionById.get(nextBase) : undefined;
@@ -2281,11 +2284,11 @@ export function AgentWorkbench({
                       }}
                       className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
                     >
-                      <option value="">
-                        {activeModel
-                          ? `默认 (${modelOptionById.get(activeModel)?.name ?? activeModel})`
-                          : "默认模型"}
-                      </option>
+                      {!models.includes(effectiveModelId) && effectiveModelId && (
+                        <option value={effectiveModelId}>
+                          {modelOptionById.get(effectiveModelId)?.name ?? effectiveModelId}
+                        </option>
+                      )}
                       {models.map((m) => (
                         <option key={m} value={m}>
                           {modelOptionById.get(m)?.name ?? m}
@@ -2296,20 +2299,20 @@ export function AgentWorkbench({
                 )}
 
                 {supportsComposerControls && effortLevels.length > 0 && (
-                  <label className="inline-flex h-7 items-center gap-1.5 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors">
+                  <label
+                    title="思考强度"
+                    className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/75 px-2.5 text-ink-muted hover:bg-tile-hover transition-colors"
+                  >
                     <Brain className="h-3.5 w-3.5 shrink-0 opacity-70" />
                     <select
                       data-testid="workbench-effort-select"
                       aria-label="思考强度"
-                      value={selectedEffort}
+                      value={effectiveEffort}
                       onChange={(e) =>
                         void handleModelSwitch(joinModelEffort(selectedBaseModel, e.target.value))
                       }
                       className="cursor-pointer bg-transparent text-xs font-medium text-ink-muted focus:text-ink focus:outline-none"
                     >
-                      <option value="">
-                        {defaultEffort ? `思考: ${formatEffort(defaultEffort)}` : "思考: 默认"}
-                      </option>
                       {effortLevels.map((lvl) => (
                         <option key={lvl} value={lvl}>
                           {formatEffort(lvl)}
@@ -2457,22 +2460,23 @@ export function AgentWorkbench({
                 ))}
               </div>
 
-              {(forkProbe?.models?.length ?? 0) > 0 && (
-                <select
-                  value={forkModel}
-                  onChange={(e) => setForkModel(e.target.value)}
-                  className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 font-mono text-xs text-ink"
-                >
-                  <option value="">
-                    {forkProbe?.default_model ? `默认 (${forkProbe.default_model})` : "默认模型"}
-                  </option>
-                  {forkProbe?.models.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-              )}
+              {(forkProbe?.models?.length ?? 0) > 0 && (() => {
+                const forkOpts = new Map((forkProbe?.model_options ?? []).map((o) => [o.id, o]));
+                const forkValue = forkModel || forkProbe?.default_model || forkProbe?.models[0] || "";
+                return (
+                  <select
+                    value={forkValue}
+                    onChange={(e) => setForkModel(e.target.value)}
+                    className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
+                  >
+                    {forkProbe?.models.map((m) => (
+                      <option key={m} value={m}>
+                        {forkOpts.get(m)?.name ?? m}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
 
               <input
                 type="text"

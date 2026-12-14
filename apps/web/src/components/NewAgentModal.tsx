@@ -264,16 +264,14 @@ export function NewAgentModal({
               <label className="mb-1 block text-xs font-medium text-ink-muted">模型</label>
               <select
                 data-testid="new-agent-model-select"
-                value={model}
+                value={model || activeProbe?.default_model || availableModels[0] || ""}
                 onChange={(e) => setModel(e.target.value)}
-                className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:outline-none"
               >
-                <option value="">
-                  {activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"}
-                </option>
+                {availableModels.length === 0 && <option value="">默认模型</option>}
                 {availableModels.map((m) => (
                   <option key={m} value={m}>
-                    {m}
+                    {activeProbe?.model_options?.find((o) => o.id === m)?.name ?? m}
                   </option>
                 ))}
               </select>
