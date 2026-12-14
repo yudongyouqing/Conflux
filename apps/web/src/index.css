@@ -576,6 +576,35 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
   --cfx-titlebar-h: 36px;
 }
 
+/* Keep the task title readable when both the sidebar and right controls are visible. */
+@media (max-width: 1000px) {
+  .session-header-info {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 6px;
+  }
+  .session-header-info > strong {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .session-header-info > div {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .session-pr {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .session-branch {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: start;
+    max-width: 100%;
+    margin-left: 0;
+    padding: 0;
+  }
+}
+
 /* Responsive mobile sidebar slide-over */
 @media (max-width: 767px) {
   .cfx-sidebar {

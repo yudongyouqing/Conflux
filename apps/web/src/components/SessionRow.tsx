@@ -1,0 +1,210 @@
+import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import type { AgentThread } from "@conflux/shared";
+import { Lock, ShieldAlert, X } from "lucide-react";
+import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
+
+interface SessionRowProps {
+  thread: AgentThread;
+  project: string;
+  inbox: boolean;
+  active: boolean;
+  detailed: boolean;
+  online: boolean;
+  locked: boolean;
+  pending: number;
+  call?: { partnerName: string; hop: number };
+  onSelect: (id: string) => void;
+  onDismiss?: (id: string) => void;
+}
+
+export function sessionPr(thread: AgentThread) {
+  const fromUrl = thread.pr_url?.match(/\/pull\/(\d+)/);
+  const checkout = thread.worktree_path?.match(/[\\/]\.conflux-worktrees[\\/]pr-(\d+)-/);
+  return fromUrl?.[1] ?? checkout?.[1];
+}
+
+export function SessionRow({
+  thread,
+  project,
+  inbox,
+  active,
+  detailed,
+  online,
+  locked,
+  pending,
+  call,
+  onSelect,
+  onDismiss,
+}: SessionRowProps) {
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const timer = useRef<number>();
+  const hide = () => {
+    window.clearTimeout(timer.current);
+    setAnchor(null);
+  };
+  const show = (target: HTMLButtonElement) => {
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setAnchor(target.getBoundingClientRect()), 400);
+  };
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => {
+    if (!anchor) return;
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => {
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+    };
+  }, [anchor]);
+
+  const region = inbox ? "inbox" : "sidebar";
+  const remote = thread.remote_node_id || thread.id.startsWith("remote::");
+  const waiting = thread.lock?.reason === "waiting_user_input";
+  const pr = sessionPr(thread);
+  const agent = runtimeBaseLabel(thread.runtime);
+  const source = thread.kind === "external" ? sourceVariantTag(thread.source_variant) : null;
+  const branch = thread.worktree_branch || thread.base_branch;
+  const metadata = [agent, source, inbox && project, branch, remote && thread.host]
+    .filter(Boolean)
+    .join(" · ");
+  const port = thread.preview_url?.match(/:(\d{2,5})/)?.[1];
+  const needsAttention = pending > 0 || thread.state === "waiting_approval" || waiting;
+  const dot = needsAttention
+    ? "bg-warning"
+    : call
+      ? "bg-info"
+      : thread.state === "error"
+        ? "bg-danger"
+        : online || locked
+          ? "bg-success"
+          : "";
+  const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop + "/5";
+  return (
+    <div className="group/row relative min-w-0">
+      <button
+        type="button"
+        aria-current={active ? "true" : undefined}
+        aria-label={[
+          thread.name,
+          agent,
+          source,
+          online ? "在线" : "离线",
+          pr && "PR #" + pr,
+          pending ? "待批 " + pending : waiting ? "等待选择" : locked ? "运行中" : activeCall,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+        data-testid={region + "-thread-" + thread.id}
+        onMouseEnter={(e) => show(e.currentTarget)}
+        onMouseLeave={hide}
+        onFocus={(e) => {
+          if (e.currentTarget.matches(":focus-visible")) show(e.currentTarget);
+        }}
+        onBlur={hide}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") hide();
+        }}
+        onClick={() => {
+          hide();
+          onSelect(thread.id);
+        }}
+        className={`flex min-h-[35px] w-full items-center gap-2 rounded-md border px-2 py-1 text-left text-[12.5px] transition-colors
+          ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
+          ${active ? "border-line-strong bg-tile-active font-semibold text-ink" : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
+      >
+        <span
+          className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"
+          data-runtime-badge={thread.runtime}
+        >
+          <RuntimeGlyph
+            runtime={thread.runtime}
+            size={16}
+            className={
+              thread.runtime === "claude"
+                ? "text-orange-500"
+                : thread.runtime === "acp"
+                  ? "text-violet-400"
+                  : "text-ink"
+            }
+          />
+          {dot && (
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ring-2 ring-paper ${dot}`}
+            />
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{thread.name}</span>
+          {detailed && <span className="block truncate text-2xs font-normal text-ink-faint">{metadata}</span>}
+        </span>
+        <span className="inline-flex shrink-0 items-center text-2xs font-medium tabular-nums">
+          {pending > 0 || thread.state === "waiting_approval" ? (
+            <span
+              className="inline-flex items-center gap-1 text-warning"
+              data-testid={region + "-approval-badge-" + thread.id}
+            >
+              <ShieldAlert size={12} />
+              待批 {pending || 1}
+            </span>
+          ) : locked ? (
+            <span
+              className={`inline-flex items-center gap-1 ${waiting ? "text-warning" : "text-success"}`}
+              data-testid={region + "-lock-badge-" + thread.id}
+            >
+              <Lock size={11} />
+              {waiting ? "等待选择" : "运行中"}
+            </span>
+          ) : call ? (
+            <span className="text-info">互调</span>
+          ) : pr ? (
+            <span>PR #{pr}</span>
+          ) : remote ? (
+            <span className="text-info">远程</span>
+          ) : null}
+        </span>
+      </button>
+      {onDismiss && (
+        <button
+          type="button"
+          data-testid={"sidebar-dismiss-thread-" + thread.id}
+          aria-label="从列表移除会话"
+          title="从侧边栏移除（不删除本机记录文件，可随时重新导入）"
+          onClick={() => onDismiss(thread.id)}
+          className="pointer-events-none absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-ink-faint opacity-0 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+        >
+          <X size={12} />
+        </button>
+      )}
+      {anchor &&
+        createPortal(
+          <div
+            role="tooltip"
+            className="pointer-events-none fixed z-50 max-h-[42vh] w-72 max-w-[88vw] overflow-hidden break-words rounded-lg border border-line-strong bg-elev px-3 py-2 text-xs leading-relaxed text-ink-muted shadow-raised"
+            style={{
+              left: Math.max(8, Math.min(anchor.right + 12, window.innerWidth - 300)),
+              ...(anchor.top > window.innerHeight / 2
+                ? { bottom: window.innerHeight - anchor.bottom }
+                : { top: anchor.top }),
+            }}
+          >
+            <div className="font-semibold text-ink">{thread.name}</div>
+            <div>
+              {agent} · {source || (thread.kind === "managed" ? "Conflux 新建" : "外部会话")} ·{" "}
+              {online ? "在线" : "离线"}
+            </div>
+            <div>
+              {project}
+              {branch && " / " + branch}
+            </div>
+            <div className="break-all text-ink-faint">{thread.workdir}</div>
+            <div>
+              {[pr && "PR #" + pr, port && ":" + port, remote && thread.host].filter(Boolean).join(" · ")}
+            </div>
+            {activeCall && <div>{activeCall}</div>}
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+}

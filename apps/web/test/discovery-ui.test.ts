@@ -1281,14 +1281,15 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
       ),
     );
 
-    assert.equal(sidebarView.getByTestId("source-variant-badge-obs-codex-choice").textContent, "App");
-    assert.equal(sidebarView.getByTestId("sidebar-source-variant-obs-claude-cli").textContent, "CLI");
+    const inboxRow = sidebarView.getByTestId("inbox-thread-obs-codex-choice");
+    const cliRow = sidebarView.getByTestId("sidebar-thread-obs-claude-cli");
     assert.ok(sidebarView.getByTestId("inbox-lock-badge-obs-codex-choice").textContent?.includes("等待选择"));
-    // Guard against duplicated labels like "Codex App App" or "Claude CLI CLI"
-    const inboxRowText = sidebarView.getByTestId("inbox-thread-obs-codex-choice").textContent ?? "";
-    assert.equal(inboxRowText.includes("AppApp") || inboxRowText.includes("App App"), false);
-    const cliRowText = sidebarView.getByTestId("sidebar-thread-obs-claude-cli").textContent ?? "";
-    assert.equal(cliRowText.includes("CLICLI") || cliRowText.includes("CLI CLI"), false);
+    assert.doesNotMatch(inboxRow.textContent ?? "", / · App/);
+    assert.doesNotMatch(cliRow.textContent ?? "", / · CLI/);
+    fireEvent.click(sidebarView.getByText("双行"));
+    assert.match(inboxRow.textContent ?? "", /Codex · App/);
+    assert.match(cliRow.textContent ?? "", /Claude Code · CLI/);
+    fireEvent.click(sidebarView.getByText("单行"));
 
     cleanup();
 

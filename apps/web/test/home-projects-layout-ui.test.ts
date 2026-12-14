@@ -716,6 +716,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       project_id: 1,
       workdir: "/Users/dev/code/Conflux",
       name: "managed-chat",
+      pr_url: "https://github.com/demo/Conflux/pull/123",
       kind: "managed",
       live: false,
     });
@@ -786,6 +787,16 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       "dismiss buttons must not collide with sidebar-thread-* selector",
     );
 
+    const search = view.getByLabelText("搜索会话或 PR");
+    fireEvent.change(search, { target: { value: "#123" } });
+    assert.match(view.getByTestId("sidebar-thread-thr-managed-1").textContent ?? "", /PR #123/);
+    assert.equal(view.queryByTestId("sidebar-thread-thr-imported-1"), null);
+    const group = view.getByTestId("sidebar-dir-Conflux");
+    fireEvent.click(group.querySelector("button[aria-expanded]")!);
+    assert.equal(group.getAttribute("data-open"), "false");
+    fireEvent.change(search, { target: { value: "" } });
+    assert.equal(view.getByTestId("sidebar-dir-Conflux").getAttribute("data-open"), "true");
+
     // Non-destructive soft-dismiss fires without selecting the session row.
     fireEvent.click(view.getByTestId("sidebar-dismiss-thread-thr-imported-1"));
     assert.deepEqual(dismissedIds, ["thr-imported-1"]);
@@ -820,6 +831,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     const thread = makeThread({
       id: "thr-agy-ide",
       name: "AGY Session",
+      kind: "external",
       runtime: "antigravity",
       source_variant: "antigravity-ide",
       worktree_branch: null,
@@ -868,7 +880,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     });
 
     const headerText = view.getByTestId("workspace-top-tabstrip").textContent ?? "";
-    assert.ok(headerText.includes("AGY"), `expected base runtime label in header: ${headerText}`);
+    assert.ok(headerText.includes("Antigravity"), `expected base runtime label in header: ${headerText}`);
     assert.ok(headerText.includes("IDE"), `expected provenance tag in header: ${headerText}`);
     assert.equal(
       headerText.includes("AGY IDE"),
