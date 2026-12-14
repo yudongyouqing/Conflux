@@ -41,8 +41,13 @@ import {
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
   type PluginInventoryResponse,
+  type PluginSettingsResponse,
+  type ReloadPluginResponse,
   type TogglePluginRequest,
   type TogglePluginResponse,
+  type TrustPluginRequest,
+  type TrustPluginResponse,
+  type UpdatePluginSettingsRequest,
   type UpdatePluginThemeRequest,
   type UpdatePluginThemeResponse,
   type Room,
@@ -650,6 +655,20 @@ export const api = {
     }),
   deletePlugin: (id: string) =>
     request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  trustPlugin: (id: string, body: TrustPluginRequest) =>
+    request<TrustPluginResponse>(`/plugins/${encodeURIComponent(id)}/trust`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  reloadPlugin: (id: string) =>
+    request<ReloadPluginResponse>(`/plugins/${encodeURIComponent(id)}/reload`, { method: "POST" }),
+  getPluginSettings: (id: string) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`),
+  updatePluginSettings: (id: string, body: UpdatePluginSettingsRequest) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
 
   // Tool System: inventory, policy governance, invocation & 3-tier approvals
   listTools: () => request<ToolInventoryResponse>("/tools"),
