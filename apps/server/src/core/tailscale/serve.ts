@@ -2,8 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import type { TailscaleDetector, TailscaleExec } from "./detector.js";
-import { candidateBinaryPaths } from "./detector.js";
-import { getSharedTailscaleDetector } from "./detector.js";
+import {
+  candidateBinaryPaths,
+  getSharedTailscaleDetector,
+  hasActiveTailscaleInterface,
+} from "./detector.js";
 
 const execFileAsync = promisify(execFile);
 const PROBE_TIMEOUT_MS = 2000;
@@ -67,6 +70,9 @@ export async function getTailscaleServeStatus(
   opts: TailscaleServeOptions = {},
 ): Promise<{ enabled: boolean; https_url: string | null }> {
   const useCache = !opts.exec && !opts.candidates;
+  if (useCache && process.platform === "darwin" && !hasActiveTailscaleInterface()) {
+    return { enabled: false, https_url: null };
+  }
   if (useCache && !opts.force) {
     const cached = serveStatusCache.get(port);
     if (cached && Date.now() - cached.at < SERVE_STATUS_TTL_MS) {
