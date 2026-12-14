@@ -11,8 +11,10 @@ import {
   Network,
   PanelLeft,
   Plus,
+  Puzzle,
   Search,
   Settings,
+  ShieldAlert,
   Sparkles,
   Terminal,
 } from "lucide-react";
@@ -36,6 +38,8 @@ export interface CommandPaletteProps {
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
+  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
+  onResetThemeSafeMode: () => void;
 }
 
 interface PaletteItem {
@@ -78,6 +82,7 @@ export function CommandPalette({
   onToggleSplit,
   onToggleSidebar,
   onToggleTheme,
+  onResetThemeSafeMode,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<TranscriptSearchHit[]>([]);
@@ -252,6 +257,30 @@ export function CommandPalette({
         },
       },
       {
+        id: "action-plugins",
+        group: "快捷操作",
+        title: "打开插件管理",
+        subtitle: "发现、启用/禁用插件并在线创建、编辑 UI 主题",
+        keywords: "plugins plugin 插件 主题 theme 管理",
+        icon: Puzzle,
+        onRun: () => {
+          onSelectScreen("plugins");
+          onClose();
+        },
+      },
+      {
+        id: "action-theme-safe-mode",
+        group: "快捷操作",
+        title: "重置默认主题（安全模式）",
+        subtitle: "立即卸载插件主题 CSS 并恢复内置默认主题",
+        keywords: "safe mode reset theme safe 恢复 默认 主题 安全模式 重置",
+        icon: ShieldAlert,
+        onRun: () => {
+          onResetThemeSafeMode();
+          onClose();
+        },
+      },
+      {
         id: "action-settings",
         group: "快捷操作",
         title: "打开系统设置",
@@ -281,6 +310,7 @@ export function CommandPalette({
     onToggleSplit,
     onToggleSidebar,
     onToggleTheme,
+    onResetThemeSafeMode,
     onClose,
   ]);
 

@@ -71,6 +71,7 @@ export default defineConfig({
       "/runtimes": API_TARGET,
       "/mica": API_TARGET,
       "/skills": API_TARGET,
+      "/plugins": API_TARGET,
     },
   },
 });

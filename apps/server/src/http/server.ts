@@ -45,6 +45,7 @@ import {
 } from "../core/discovery/source-backfill.js";
 import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
+import { registerPluginRoutes } from "./routes/plugins.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -74,6 +75,8 @@ export interface HttpServerOptions {
   };
   /** Override user home directory for local skill discovery/management (used by tests). */
   skillsHomeDir?: string;
+  /** Override user home directory for global plugin discovery; falls back to skillsHomeDir. */
+  pluginsHomeDir?: string;
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
@@ -236,6 +239,8 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // cannot disambiguate two servers living in one process (tests, tooling).
   registerFederationRoutes(app, ctx, { threadManager });
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
+  const pluginsHomeDir = opts.pluginsHomeDir ?? opts.skillsHomeDir;
+  registerPluginRoutes(app, ctx, pluginsHomeDir ? { homeDir: pluginsHomeDir } : {});
 
   try {
     await app.listen({ host, port });

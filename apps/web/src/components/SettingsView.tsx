@@ -4,6 +4,7 @@ import type {
   CliProbeEntry,
   DiscoveredProjectCandidate,
   Project,
+  ResolvedPluginTheme,
   RuntimeSettings,
   TakeoverMode,
 } from "@conflux/shared";
@@ -16,9 +17,11 @@ import {
   Globe,
   Palette,
   Plus,
+  Puzzle,
   RefreshCw,
   Save,
   Search,
+  ShieldAlert,
   Terminal,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -39,6 +42,12 @@ type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "networ
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
   onSelectTheme: (themeName: string | null) => void;
+  /** Enabled plugin themes shown alongside built-ins; omit to hide the section. */
+  pluginThemes?: ResolvedPluginTheme[];
+  activePluginThemeId?: string | null;
+  onSelectPluginTheme?: (theme: ResolvedPluginTheme | null) => void;
+  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
+  onResetThemeSafeMode?: () => void;
   /** Project-directory curation props — provide all three to enable the Projects tab. */
   localHostname?: string;
   projects?: Project[];
@@ -97,6 +106,10 @@ function settingsEqual(a: RuntimeSettings | null, b: RuntimeSettings | null): bo
 export function SettingsView({
   cliProbes,
   onSelectTheme,
+  pluginThemes,
+  activePluginThemeId = null,
+  onSelectPluginTheme,
+  onResetThemeSafeMode,
   localHostname,
   projects,
   onRefreshWorkspace,
@@ -654,6 +667,125 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
+
+                {/* Plugin themes contributed by enabled plugins */}
+                {pluginThemes && pluginThemes.length > 0 && (
+                  <div data-testid="settings-plugin-themes" className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
+                        插件主题
+                      </div>
+                      <span className="text-2xs text-ink-faint">来自已启用插件的 themes 贡献</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                      {pluginThemes.map((theme) => {
+                        const selected = activePluginThemeId === theme.id;
+                        const c = theme.colors;
+                        return (
+                          <button
+                            key={theme.id}
+                            type="button"
+                            data-testid={`plugin-theme-preset-${theme.theme_id}`}
+                            onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
+                            className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                              selected
+                                ? "cfx-tactile border-accent bg-elev"
+                                : "border-line bg-paper hover:border-line-strong"
+                            }`}
+                          >
+                            <div
+                              aria-hidden="true"
+                              className="flex h-14 overflow-hidden rounded-md border border-line"
+                              style={{ background: c.surface }}
+                            >
+                              <div
+                                className="flex w-3 flex-col items-center gap-1 pt-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                                <span
+                                  className="h-1 w-1 rounded-full opacity-30"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div
+                                className="flex w-1/3 flex-col gap-1 p-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1 w-3/4 rounded-full opacity-45"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="h-1 w-full rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="h-1 w-2/3 rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div className="flex flex-1 flex-col justify-between p-1.5">
+                                <div className="space-y-1">
+                                  <span
+                                    className="block h-1 w-1/2 rounded-full opacity-50"
+                                    style={{ background: c.ink }}
+                                  />
+                                  <span
+                                    className="block h-1 w-5/6 rounded-full opacity-25"
+                                    style={{ background: c.ink }}
+                                  />
+                                </div>
+                                <span
+                                  className="h-1.5 w-6 self-end rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-1 px-0.5">
+                              <span className="truncate text-xs font-medium text-ink">
+                                {theme.label}
+                              </span>
+                              {selected && (
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                                  <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* One-click Safe Mode Reset for plugin theme recovery */}
+                {onResetThemeSafeMode && (
+                  <div
+                    data-testid="settings-theme-safe-mode"
+                    className="flex items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-ink">安全模式重置</div>
+                      <div className="mt-0.5 text-2xs text-ink-faint">
+                        插件自定义 CSS 破坏布局时，一键卸载并恢复内置默认主题。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="settings-theme-safe-mode-btn"
+                      onClick={onResetThemeSafeMode}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 text-2xs font-medium text-warning hover:bg-warning-soft/80"
+                    >
+                      <ShieldAlert className="h-3 w-3" />
+                      <span>重置默认主题</span>
+                    </button>
+                  </div>
+                )}
               </section>
             )}
 

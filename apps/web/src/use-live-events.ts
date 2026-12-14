@@ -329,6 +329,10 @@ export function applyLiveEventToCache(
       scheduleInvalidate(["graph"]);
       scheduleInvalidate(["federation-nodes"]);
       break;
+
+    case "plugin.updated":
+      scheduleInvalidate(["plugins-inventory"]);
+      break;
   }
 }
 

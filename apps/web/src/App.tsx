@@ -12,19 +12,27 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
+import type { IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
   useGraph,
   useMeshCalls,
   useMicaDomains,
   useNetworkInfo,
+  usePluginInventory,
   useThreadGitStatus,
   useThreadPrDetail,
   useWorkspaceTree,
 } from "./hooks";
 import { useLiveEvents } from "./use-live-events";
-import { BUILTIN_THEMES, setActiveCustomTheme } from "./theme";
+import {
+  BUILTIN_THEMES,
+  getActivePluginThemeId,
+  reconcilePersistedPluginTheme,
+  resetThemeSafeMode,
+  setActiveCustomTheme,
+  setActivePluginTheme,
+} from "./theme";
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
@@ -46,6 +54,9 @@ const LiveMeshGraph = lazy(() =>
 );
 const SkillsView = lazy(() =>
   import("./components/SkillsView").then((m) => ({ default: m.SkillsView })),
+);
+const PluginsView = lazy(() =>
+  import("./components/PluginsView").then((m) => ({ default: m.PluginsView })),
 );
 const SettingsView = lazy(() =>
   import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
@@ -153,6 +164,8 @@ export default function App() {
   const networkQuery = useNetworkInfo();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
+  const pluginsQuery = usePluginInventory(true);
+  const pluginThemes = useMemo(() => pluginsQuery.data?.themes ?? [], [pluginsQuery.data]);
 
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
@@ -164,6 +177,12 @@ export default function App() {
 
   const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
+  );
+
+  // Plugin theme state: id persisted via the theme engine, reconciled against
+  // the live inventory so a disabled/removed plugin gracefully falls back.
+  const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
+    typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
 
   // Auto-select first live session, falling back to managed or readable history
@@ -288,6 +307,7 @@ export default function App() {
     setIsDark((prev) => {
       const nextDark = !prev;
       setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
+      setActivePluginThemeId(null);
       return nextDark;
     });
   }, [suppressThemeTransitionFrame]);
@@ -296,10 +316,42 @@ export default function App() {
     (themeName: string | null) => {
       suppressThemeTransitionFrame();
       setActiveCustomTheme(themeName);
+      setActivePluginThemeId(null);
       setIsDark(document.documentElement.dataset.theme !== "light");
     },
     [suppressThemeTransitionFrame],
   );
+
+  // Plugin theme reconcile-once: re-apply the persisted plugin theme id when the
+  // inventory arrives, or gracefully clear it if the plugin no longer contributes.
+  const hasReconciledRef = useRef(false);
+  useEffect(() => {
+    if (hasReconciledRef.current) return;
+    if (pluginsQuery.isLoading) return;
+    hasReconciledRef.current = true;
+    const applied = reconcilePersistedPluginTheme(pluginThemes);
+    if (applied) {
+      setActivePluginThemeId(applied.id);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    }
+  }, [pluginsQuery.isLoading, pluginThemes]);
+
+  const handleApplyPluginTheme = useCallback(
+    (theme: ResolvedPluginTheme | null) => {
+      suppressThemeTransitionFrame();
+      setActivePluginTheme(theme);
+      setActivePluginThemeId(theme ? theme.id : null);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    },
+    [suppressThemeTransitionFrame],
+  );
+
+  const handleResetThemeSafeMode = useCallback(() => {
+    suppressThemeTransitionFrame();
+    resetThemeSafeMode();
+    setActivePluginThemeId(null);
+    setIsDark(true);
+  }, [suppressThemeTransitionFrame]);
 
   const setToolDockMode = useCallback(
     (nextMode: ToolDockMode) => {
@@ -845,12 +897,28 @@ export default function App() {
             </Suspense>
           )}
 
+          {/* SCREEN B3: PLUGIN & THEME MANAGER */}
+          {screen === "plugins" && (
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载插件管理台...</div>}>
+              <PluginsView
+                onBackToWorkspace={() => setScreen("workspace")}
+                onApplyPluginTheme={handleApplyPluginTheme}
+                onResetThemeSafeMode={handleResetThemeSafeMode}
+                activePluginThemeId={activePluginThemeId}
+              />
+            </Suspense>
+          )}
+
           {/* SCREEN C: SETTINGS (incl. project directory curation) */}
           {screen === "settings" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载设置...</div>}>
               <SettingsView
                 cliProbes={cliProbes}
                 onSelectTheme={handleApplyThemeChoice}
+                pluginThemes={pluginThemes}
+                activePluginThemeId={activePluginThemeId}
+                onSelectPluginTheme={handleApplyPluginTheme}
+                onResetThemeSafeMode={handleResetThemeSafeMode}
                 localHostname={localHostname}
                 projects={projects}
                 onOpenImportModal={handleOpenImportSessions}
@@ -963,6 +1031,7 @@ export default function App() {
             onToggleSplit={() => handleToggleSplit()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleTheme={handleToggleTheme}
+            onResetThemeSafeMode={handleResetThemeSafeMode}
           />
         )}
       </Suspense>

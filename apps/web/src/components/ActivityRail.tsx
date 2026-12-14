@@ -5,13 +5,14 @@ import {
   PanelLeft,
   PanelLeftClose,
   PanelLeftOpen,
+  Puzzle,
   Search,
   Settings,
   Sparkles,
 } from "lucide-react";
 import { ConfluxLogo } from "./brand-icons";
 
-export type MainScreen = "workspace" | "graph" | "skills" | "settings";
+export type MainScreen = "workspace" | "graph" | "skills" | "plugins" | "settings";
 
 interface ActivityRailProps {
   screen: MainScreen;
@@ -131,6 +132,17 @@ export const ActivityRail = memo(function ActivityRail({
         className={btnCls(screen === "skills")}
       >
         <Sparkles className="h-4 w-4" />
+      </button>
+
+      <button
+        type="button"
+        data-testid="rail-plugins-btn"
+        title="插件与主题管理"
+        aria-label="插件与主题管理"
+        onClick={() => onSelectScreen("plugins")}
+        className={btnCls(screen === "plugins")}
+      >
+        <Puzzle className="h-4 w-4" />
       </button>
 
       {onOpenCommandPalette && (

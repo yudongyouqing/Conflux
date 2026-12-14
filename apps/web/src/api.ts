@@ -37,6 +37,14 @@ import {
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
+  type CreatePluginThemeRequest,
+  type CreatePluginThemeResponse,
+  type DeletePluginResponse,
+  type PluginInventoryResponse,
+  type TogglePluginRequest,
+  type TogglePluginResponse,
+  type UpdatePluginThemeRequest,
+  type UpdatePluginThemeResponse,
   type Room,
   type RoomTask,
   type RuntimeId,
@@ -612,6 +620,27 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ skill_dir }),
     }),
+
+  // Plugin System: discovery, enable/disable, UI theme create/edit/delete
+  listPlugins: () => request<PluginInventoryResponse>("/plugins"),
+  rescanPlugins: () => request<PluginInventoryResponse>("/plugins/rescan", { method: "POST" }),
+  togglePlugin: (id: string, body: TogglePluginRequest) =>
+    request<TogglePluginResponse>(`/plugins/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createPluginTheme: (body: CreatePluginThemeRequest) =>
+    request<CreatePluginThemeResponse>("/plugins/themes/create", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updatePluginTheme: (id: string, body: UpdatePluginThemeRequest) =>
+    request<UpdatePluginThemeResponse>(`/plugins/${encodeURIComponent(id)}/theme`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deletePlugin: (id: string) =>
+    request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // Native `/` Slash Commands & Skills discovery / execution
   getThreadCommands: (threadId: string) =>
