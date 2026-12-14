@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AgentThread,
-  ApprovalMode,
-  CliProbeEntry,
-  Project,
-  PrSummary,
-  RuntimeId,
-  WorkspaceCreateMode,
+import {
+  joinModelEffort,
+  type AgentThread,
+  type ApprovalMode,
+  type CliProbeEntry,
+  type Project,
+  type PrSummary,
+  type RuntimeId,
+  type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
 import { pathKey } from "../picker-utils";
@@ -48,6 +49,7 @@ export function NewWorkspaceModal({
   const [branchName, setBranchName] = useState("");
   const [prNumber, setPrNumber] = useState("");
   const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -75,8 +77,8 @@ export function NewWorkspaceModal({
     );
     const pickedRuntime = available?.id ?? "claude";
     setRuntime(pickedRuntime);
-    const probe = cliProbes.find((p) => p.runtime === pickedRuntime);
-    setModel(probe?.models[0] ?? "");
+    setModel("");
+    setEffort("");
   }, [open, defaultDir, defaultPrNumber, projects, cliProbes]);
 
   useEffect(() => {
@@ -152,7 +154,7 @@ export function NewWorkspaceModal({
         workdir: workdir.trim(),
         name: name.trim() || undefined,
         runtime,
-        model: model.trim() || null,
+        model: joinModelEffort(model, effort) || null,
         approval_mode: approvalMode,
         workspace_mode: mode,
         use_worktree: mode === "worktree",
@@ -215,7 +217,8 @@ export function NewWorkspaceModal({
                     data-testid={`engine-card-${item.id}`}
                     onClick={() => {
                       setRuntime(item.id);
-                      setModel(probe?.models[0] ?? "");
+                      setModel("");
+                      setEffort("");
                     }}
                     className={`flex flex-col items-center justify-center gap-0.5 rounded-lg border py-2 text-xs transition-colors ${
                       selected
@@ -367,6 +370,7 @@ export function NewWorkspaceModal({
                 {[
                   name.trim() || "自动命名",
                   model || (activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"),
+                  effort ? `思考 ${effort}` : null,
                   approvalMode === "auto" ? "Auto" : "Ask",
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
@@ -394,32 +398,69 @@ export function NewWorkspaceModal({
                     </div>
                     <div>
                       <label className="mb-1 block text-2xs font-medium text-ink-muted">
-                        模型 / 权限
+                        模型 / 思考强度 / 权限
                       </label>
-                      <div className="flex gap-1.5">
-                        <select
-                          value={model}
-                          onChange={(e) => setModel(e.target.value)}
-                          className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
-                        >
-                          <option value="">
-                            {activeProbe?.default_model ? `默认 (${activeProbe.default_model})` : "默认模型"}
-                          </option>
-                          {(activeProbe?.models ?? []).map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => setApprovalMode((m) => (m === "ask" ? "auto" : "ask"))}
-                          className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink-muted hover:text-ink"
-                          title="切换命令/写文件审批模式"
-                        >
-                          {approvalMode === "auto" ? "Auto" : "Ask"}
-                        </button>
-                      </div>
+                      {(() => {
+                        const opts = activeProbe?.model_options ?? [];
+                        const optById = new Map(opts.map((o) => [o.id, o]));
+                        const effModelId = model || activeProbe?.default_model || "";
+                        const effOpt = effModelId ? optById.get(effModelId) : undefined;
+                        const effortLevels = effOpt?.efforts ?? [];
+                        const defaultEffort = effOpt?.default_effort ?? activeProbe?.default_effort ?? null;
+                        return (
+                          <div className="flex flex-wrap gap-1.5">
+                            <select
+                              value={model}
+                              onChange={(e) => {
+                                const nextBase = e.target.value;
+                                setModel(nextBase);
+                                const nextOpt = nextBase ? optById.get(nextBase) : undefined;
+                                if (effort && nextOpt?.efforts && !nextOpt.efforts.includes(effort)) {
+                                  setEffort("");
+                                }
+                              }}
+                              className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
+                            >
+                              <option value="">
+                                {activeProbe?.default_model
+                                  ? `默认 (${optById.get(activeProbe.default_model)?.name ?? activeProbe.default_model})`
+                                  : "默认模型"}
+                              </option>
+                              {(activeProbe?.models ?? []).map((m) => (
+                                <option key={m} value={m}>
+                                  {optById.get(m)?.name ?? m}
+                                </option>
+                              ))}
+                            </select>
+                            {effortLevels.length > 0 && (
+                              <select
+                                data-testid="new-workspace-effort-select"
+                                aria-label="思考强度"
+                                value={effort}
+                                onChange={(e) => setEffort(e.target.value)}
+                                className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
+                              >
+                                <option value="">
+                                  {defaultEffort ? `思考: 默认 (${defaultEffort})` : "思考: 默认"}
+                                </option>
+                                {effortLevels.map((lvl) => (
+                                  <option key={lvl} value={lvl}>
+                                    {lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1)}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setApprovalMode((m) => (m === "ask" ? "auto" : "ask"))}
+                              className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink-muted hover:text-ink"
+                              title="切换命令/写文件审批模式"
+                            >
+                              {approvalMode === "auto" ? "Auto" : "Ask"}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 

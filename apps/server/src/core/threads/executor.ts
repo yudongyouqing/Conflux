@@ -1,15 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
-import type {
-  AgentThread,
-  ApprovalMode,
-  ForkHandoffResult,
-  ManagedDeliveryMode,
-  RuntimeId,
-  ThreadDetailResponse,
-  ThreadOrigin,
-  ThreadRun,
-  WorkspaceCreateMode,
+import {
+  splitModelEffort,
+  type AgentThread,
+  type ApprovalMode,
+  type CliModelOption,
+  type ForkHandoffResult,
+  type ManagedDeliveryMode,
+  type RuntimeId,
+  type ThreadDetailResponse,
+  type ThreadOrigin,
+  type ThreadRun,
+  type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
 import { logger } from "../../log.js";
@@ -29,7 +31,12 @@ import { claudeAdapter } from "../managed-claude/adapter.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
-import { getDiscoveredDefaultModel, recordDiscoveredRuntimeModels } from "../cli-probe.js";
+import {
+  getDiscoveredDefaultEffort,
+  getDiscoveredDefaultModel,
+  getDiscoveredModelOptions,
+  recordDiscoveredRuntimeModels,
+} from "../cli-probe.js";
 import { ensureProjectForDir, getProject } from "../projects.js";
 import {
   checkoutPrWorktree,
@@ -112,7 +119,9 @@ interface LiveThreadProcess {
   agentTexts: string[];
   liveApprovals: Map<number, number | string>;
   discoveredModels?: string[];
+  discoveredModelOptions?: CliModelOption[];
   activeModel?: string | null;
+  activeEffort?: string | null;
 }
 
 export interface ThreadManagerOptions {
@@ -213,8 +222,15 @@ export class ThreadManager {
     const thread = getThread(this.db, threadId);
     if (!thread) return null;
     const live = this.live.get(threadId);
+    const parsed = splitModelEffort(thread.model);
     const activeModel =
-      live?.activeModel ?? thread.model ?? getDiscoveredDefaultModel(thread.runtime);
+      live?.activeModel ?? (parsed.model || getDiscoveredDefaultModel(thread.runtime));
+    const activeEffort =
+      live?.activeEffort ?? (parsed.effort || getDiscoveredDefaultEffort(thread.runtime));
+    const modelOptions =
+      live?.discoveredModelOptions && live.discoveredModelOptions.length > 0
+        ? live.discoveredModelOptions
+        : getDiscoveredModelOptions(thread.runtime);
     return {
       thread: this.decorateThread(thread),
       runs: listThreadRuns(this.db, threadId, 30),
@@ -224,7 +240,9 @@ export class ThreadManager {
       ...(live?.discoveredModels && live.discoveredModels.length > 0
         ? { available_models: live.discoveredModels }
         : {}),
+      ...(modelOptions && modelOptions.length > 0 ? { model_options: modelOptions } : {}),
       ...(activeModel ? { active_model: activeModel } : {}),
+      ...(activeEffort ? { active_effort: activeEffort } : {}),
     };
   }
 
@@ -427,10 +445,9 @@ export class ThreadManager {
    */
   async switchModel(threadId: string, model: string): Promise<{ thread: AgentThread; hotSwitched: boolean }> {
     const nextModel = model.trim();
-    if (!nextModel) throw Object.assign(new Error("model is required"), { statusCode: 400 });
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
-    if (thread.kind !== "managed") {
+    if (thread.kind !== "managed" && thread.origin !== "observed") {
       throw Object.assign(new Error("外部终端会话不支持切换模型"), { statusCode: 400 });
     }
     const live = this.live.get(threadId);
@@ -440,13 +457,17 @@ export class ThreadManager {
       });
     }
 
-    updateThread(this.db, threadId, { model: nextModel });
+    updateThread(this.db, threadId, { model: nextModel || null });
     let hotSwitched = false;
-    if (live) {
-      if (live.adapter.setModel) {
+    if (live && thread.kind === "managed") {
+      if (live.adapter.setModel && nextModel) {
         try {
           hotSwitched = await live.adapter.setModel(live.proc.conn, live.providerThreadId, nextModel);
-          if (hotSwitched && nextModel) live.activeModel = nextModel;
+          if (hotSwitched) {
+            const parsed = splitModelEffort(nextModel);
+            if (parsed.model) live.activeModel = parsed.model;
+            if (parsed.effort) live.activeEffort = parsed.effort;
+          }
         } catch {
           hotSwitched = false;
         }
@@ -461,7 +482,7 @@ export class ThreadManager {
     appendThreadEvent(this.db, {
       threadId,
       type: "status",
-      payload: { phase: "model_switched", model: nextModel, hotSwitched },
+      payload: { phase: "model_switched", model: nextModel || "default", hotSwitched },
     });
     publishLiveEvent({
       type: "thread.updated",
@@ -1187,10 +1208,22 @@ export class ThreadManager {
       if (discovered.models.length > 0) {
         live.discoveredModels = discovered.models;
       }
+      if (discovered.modelOptions && discovered.modelOptions.length > 0) {
+        live.discoveredModelOptions = discovered.modelOptions;
+      }
       if (discovered.activeModel) {
         live.activeModel = discovered.activeModel;
       }
-      recordDiscoveredRuntimeModels(live.runtime, discovered.models, discovered.activeModel);
+      if (discovered.activeEffort) {
+        live.activeEffort = discovered.activeEffort;
+      }
+      recordDiscoveredRuntimeModels(
+        live.runtime,
+        discovered.models,
+        discovered.activeModel,
+        discovered.modelOptions,
+        discovered.activeEffort,
+      );
       publishLiveEvent({
         type: "thread.updated",
         thread_id: live.threadId,

@@ -1,17 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AgentThread,
-  ApprovalMode,
-  CliProbeEntry,
-  ManagedDeliveryMode,
-  Message,
-  ProjectFileMatch,
-  RuntimeId,
-  ThreadApproval,
-  ThreadCheckpoint,
-  ThreadEvent,
-  ThreadTranscriptResponse,
-  TranscriptItem,
+import {
+  joinModelEffort,
+  splitModelEffort,
+  type AgentThread,
+  type ApprovalMode,
+  type CliModelOption,
+  type CliProbeEntry,
+  type ManagedDeliveryMode,
+  type Message,
+  type ProjectFileMatch,
+  type RuntimeId,
+  type ThreadApproval,
+  type ThreadCheckpoint,
+  type ThreadEvent,
+  type ThreadTranscriptResponse,
+  type TranscriptItem,
 } from "@conflux/shared";
 import {
   AlertTriangle,
@@ -1628,13 +1631,21 @@ export function AgentWorkbench({
     }
   };
 
-  const handleModelSwitch = async (nextModel: string) => {
-    if (!thread || !nextModel) return;
+  const handleModelSwitch = async (nextCombined: string) => {
+    if (!thread) return;
     setActionError(null);
     try {
-      const res = await api.switchThreadModel(thread.id, nextModel);
+      const res = await api.switchThreadModel(thread.id, nextCombined);
+      const parsed = splitModelEffort(nextCombined);
+      const desc = parsed.model
+        ? parsed.effort
+          ? `${parsed.model} (${parsed.effort})`
+          : parsed.model
+        : parsed.effort
+          ? `默认模型 (${parsed.effort})`
+          : "默认模型";
       setActionNotice(
-        res.hotSwitched ? `已切换模型为 ${nextModel}` : `模型已更新为 ${nextModel}（下一轮生效）`,
+        res.hotSwitched ? `已切换为 ${desc}` : `已更新为 ${desc}（下一轮生效）`,
       );
       invalidateThread();
     } catch (err) {
@@ -1711,13 +1722,30 @@ export function AgentWorkbench({
   }
 
   const probe = cliProbes.find((p) => p.runtime === thread.runtime);
+  const { model: selectedBaseModel, effort: selectedEffort } = splitModelEffort(thread.model);
   const liveModels = detailQuery.data?.available_models;
   const baseModels = liveModels && liveModels.length > 0 ? liveModels : (probe?.models ?? []);
   const models =
-    thread.model && !baseModels.includes(thread.model)
-      ? [thread.model, ...baseModels]
+    selectedBaseModel && !baseModels.includes(selectedBaseModel)
+      ? [selectedBaseModel, ...baseModels]
       : baseModels;
+  const modelOptions: CliModelOption[] =
+    detailQuery.data?.model_options && detailQuery.data.model_options.length > 0
+      ? detailQuery.data.model_options
+      : (probe?.model_options ?? []);
+  const modelOptionById = new Map(modelOptions.map((o) => [o.id, o]));
   const activeModel = detailQuery.data?.active_model ?? probe?.default_model ?? null;
+  const effectiveModelId = selectedBaseModel || activeModel || "";
+  const effectiveModelOption = effectiveModelId ? modelOptionById.get(effectiveModelId) : undefined;
+  const effortLevels = effectiveModelOption?.efforts ?? [];
+  const defaultEffort =
+    effectiveModelOption?.default_effort ??
+    detailQuery.data?.active_effort ??
+    probe?.default_effort ??
+    null;
+  const formatEffort = (lvl: string) =>
+    lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1);
+  const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   const forkProbe = cliProbes.find((p) => p.runtime === forkRuntime);
 
@@ -2228,32 +2256,66 @@ export function AgentWorkbench({
               className="w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13px] text-ink placeholder:text-ink-faint focus:outline-none"
             />
             <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pb-2 pt-1">
-              {/* Inline composer controls: model + ask/auto */}
+              {/* Inline composer controls: model + thinking effort + ask/auto */}
               <div className="flex flex-wrap items-center gap-1.5">
-                {thread.kind === "managed" && models.length > 0 && (
+                {supportsComposerControls && models.length > 0 && (
                   <label className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ink-muted hover:bg-tile-hover transition-colors">
                     <Cpu className="h-3 w-3 shrink-0 opacity-70" />
                     <select
                       ref={modelSelectRef}
                       data-testid="workbench-model-select"
                       aria-label="切换同系模型"
-                      value={thread.model ?? ""}
-                      onChange={(e) => void handleModelSwitch(e.target.value)}
+                      value={selectedBaseModel}
+                      onChange={(e) => {
+                        const nextBase = e.target.value;
+                        const nextOpt = nextBase ? modelOptionById.get(nextBase) : undefined;
+                        const nextEffort =
+                          selectedEffort && (!nextOpt?.efforts || nextOpt.efforts.includes(selectedEffort))
+                            ? selectedEffort
+                            : "";
+                        void handleModelSwitch(joinModelEffort(nextBase, nextEffort));
+                      }}
                       className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
                     >
                       <option value="">
-                        {activeModel ? `默认 (${activeModel})` : "默认模型"}
+                        {activeModel
+                          ? `默认 (${modelOptionById.get(activeModel)?.name ?? activeModel})`
+                          : "默认模型"}
                       </option>
                       {models.map((m) => (
                         <option key={m} value={m}>
-                          {m}
+                          {modelOptionById.get(m)?.name ?? m}
                         </option>
                       ))}
                     </select>
                   </label>
                 )}
 
-                {thread.kind === "managed" && (
+                {supportsComposerControls && effortLevels.length > 0 && (
+                  <label className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ink-muted hover:bg-tile-hover transition-colors">
+                    <Brain className="h-3 w-3 shrink-0 opacity-70" />
+                    <select
+                      data-testid="workbench-effort-select"
+                      aria-label="思考强度"
+                      value={selectedEffort}
+                      onChange={(e) =>
+                        void handleModelSwitch(joinModelEffort(selectedBaseModel, e.target.value))
+                      }
+                      className="cursor-pointer bg-transparent font-mono text-2xs text-ink-muted focus:text-ink"
+                    >
+                      <option value="">
+                        {defaultEffort ? `思考: 默认 (${formatEffort(defaultEffort)})` : "思考: 默认"}
+                      </option>
+                      {effortLevels.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          思考: {formatEffort(lvl)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {supportsComposerControls && (
                   <div
                     data-testid="approval-mode-toggle"
                     className="inline-flex rounded-md bg-tile p-0.5"

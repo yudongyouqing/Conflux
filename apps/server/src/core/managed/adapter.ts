@@ -1,4 +1,4 @@
-import type { RuntimeId } from "@conflux/shared";
+import type { CliModelOption, RuntimeId } from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import type { RpcHandlers, RpcOptions, RpcTransport } from "../managed-codex/rpc.js";
 import type { ApprovalDecision, ApprovalKind, ApprovalResponseExtra } from "../managed-codex/approvals.js";
@@ -35,6 +35,7 @@ export interface ManagedLaunchConfig {
   /** Optional metadata for SDK-backed adapters (e.g. Claude Agent SDK). */
   sdkOptions?: {
     model?: string | null;
+    effort?: string | null;
     appendSystemPrompt?: string | null;
     resumeSessionId?: string | null;
     mcpConfigPath?: string | null;
@@ -89,7 +90,9 @@ export interface ManagedSessionContext {
 
 export interface DiscoveredModels {
   models: string[];
+  modelOptions?: CliModelOption[];
   activeModel?: string | null;
+  activeEffort?: string | null;
 }
 
 export interface RuntimeAdapter {

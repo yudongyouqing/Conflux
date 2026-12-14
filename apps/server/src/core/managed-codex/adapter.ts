@@ -1,5 +1,6 @@
 import type { DB } from "../db.js";
 import { dirname } from "node:path";
+import { splitModelEffort } from "@conflux/shared";
 import { logger } from "../../log.js";
 import {
   buildCodexManagedMcpArgs,
@@ -85,9 +86,11 @@ export const codexAdapter: RuntimeAdapter = {
     // (the analog of claude's --append-system-prompt); terminal codex has
     // no CLI flag for this, managed mode must not lose it.
     const instructions = developerInstructions(agent);
+    const { model: baseModel, effort } = splitModelEffort(agent.model);
     const started = (await conn.request("thread/start", {
       cwd,
-      ...(agent.model ? { model: agent.model } : {}),
+      ...(baseModel ? { model: baseModel } : {}),
+      ...(effort ? { reasoningEffort: effort } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
     })) as { thread?: { id?: string } };
     const threadId = started?.thread?.id;

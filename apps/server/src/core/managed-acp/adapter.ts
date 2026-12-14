@@ -210,17 +210,24 @@ export function createAcpAdapter(opts: {
       try {
         const res = (await conn.request("acp/models")) as {
           models?: string[];
+          modelOptions?: Array<{ id: string; name?: string; efforts?: string[]; default_effort?: string | null }>;
           activeModel?: string | null;
+          activeEffort?: string | null;
         };
         const models = Array.isArray(res?.models)
           ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
           : [];
+        const modelOptions = Array.isArray(res?.modelOptions) ? res.modelOptions : undefined;
         const activeModel =
           typeof res?.activeModel === "string" && res.activeModel.trim()
             ? res.activeModel.trim()
             : null;
-        if (models.length === 0 && !activeModel) return null;
-        return { models, activeModel };
+        const activeEffort =
+          typeof res?.activeEffort === "string" && res.activeEffort.trim()
+            ? res.activeEffort.trim()
+            : null;
+        if (models.length === 0 && !activeModel && !activeEffort) return null;
+        return { models, modelOptions, activeModel, activeEffort };
       } catch {
         return null;
       }

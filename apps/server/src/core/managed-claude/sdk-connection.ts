@@ -8,6 +8,7 @@ import type {
   SDKUserMessage,
   SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
+import { splitModelEffort } from "@conflux/shared";
 import type { ManagedConnection, ManagedLaunchConfig, ManagedProcessLike } from "../managed/adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
@@ -158,6 +159,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
       settingSources: ["user", "project", "local"],
       ...(this.launch.executable ? { pathToClaudeCodeExecutable: this.launch.executable } : {}),
       ...(this.launch.sdkOptions?.model ? { model: this.launch.sdkOptions.model } : {}),
+      ...(this.launch.sdkOptions?.effort
+        ? { effort: this.launch.sdkOptions.effort as ClaudeSdkOptions["effort"] }
+        : {}),
       ...(this.launch.sdkOptions?.resumeSessionId
         ? { resume: this.launch.sdkOptions.resumeSessionId }
         : {}),
@@ -376,10 +380,15 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (method === "session/setModel") {
-      const model = typeof p.model === "string" ? p.model : undefined;
+      const raw = typeof p.model === "string" ? p.model : "";
+      const { model, effort } = splitModelEffort(raw);
+      // Effort changes require restarting the SDK query with the new `effort` option.
+      if (effort && effort !== (this.launch.sdkOptions?.effort ?? "")) {
+        return { ok: false };
+      }
       if (this.sdkQuery && typeof this.sdkQuery.setModel === "function") {
-        await this.sdkQuery.setModel(model);
-        if (model?.trim()) this.observedModel = model.trim();
+        await this.sdkQuery.setModel(model || undefined);
+        if (model) this.observedModel = model;
         return { ok: true };
       }
       return { ok: false };

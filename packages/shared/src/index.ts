@@ -418,6 +418,43 @@ export interface ThreadCheckpoint {
   created_at: string;
 }
 
+export interface CliModelOption {
+  id: string;
+  name?: string;
+  efforts?: string[];
+  default_effort?: string | null;
+}
+
+/**
+ * Split a persisted `model` string (`"gemini-4-neon@high"` or `"@high"` or `"gpt-6.3-astra"`)
+ * into its base model id and optional reasoning/thinking effort level.
+ */
+export function splitModelEffort(raw: string | null | undefined): {
+  model: string;
+  effort: string;
+} {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { model: "", effort: "" };
+  const idx = trimmed.lastIndexOf("@");
+  if (idx < 0) return { model: trimmed, effort: "" };
+  return {
+    model: trimmed.slice(0, idx).trim(),
+    effort: trimmed.slice(idx + 1).trim(),
+  };
+}
+
+/**
+ * Combine an optional base model id and optional reasoning/thinking effort into
+ * the single persisted `thread.model` string (empty string means runtime default).
+ */
+export function joinModelEffort(model: string | null | undefined, effort: string | null | undefined): string {
+  const m = (model ?? "").trim();
+  const e = (effort ?? "").trim();
+  if (!m && !e) return "";
+  if (!e) return m;
+  return `${m}@${e}`;
+}
+
 export interface ThreadDetailResponse {
   thread: AgentThread;
   runs: ThreadRun[];
@@ -426,8 +463,12 @@ export interface ThreadDetailResponse {
   queued_run_ids: number[];
   /** Live model list reported by the runtime SDK (falls back to CLI probe catalog when absent). */
   available_models?: string[];
+  /** Per-model metadata including supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
   /** Active/default model reported by the runtime SDK when thread.model is unset. */
   active_model?: string | null;
+  /** Active/default reasoning/thinking effort reported by the runtime SDK. */
+  active_effort?: string | null;
 }
 
 export interface GitFileChange {
@@ -629,8 +670,12 @@ export interface CliProbeEntry {
   resolved_path: string | null;
   version: string | null;
   models: string[];
+  /** Per-model metadata including display name and supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
   /** Actual default model reported by the runtime SDK when no explicit model is chosen. */
   default_model?: string | null;
+  /** Actual default reasoning/thinking effort reported by the runtime SDK. */
+  default_effort?: string | null;
   supports_steer: boolean;
 }
 

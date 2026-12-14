@@ -172,10 +172,16 @@ export function buildOriginalDirectoryWakePlan(input: {
   cwd: string;
   prompt: string;
   executableOverride?: string;
+  model?: string | null;
+  effort?: string | null;
+  approvalMode?: "ask" | "auto";
 }): OriginalDirectoryWakeSpec {
   const sessionId = input.sessionId.trim();
   const prompt = input.prompt.trim();
   const cwd = resolve(input.cwd.trim());
+  const model = input.model?.trim() || "";
+  const effort = input.effort?.trim() || "";
+  const isAuto = input.approvalMode === "auto";
   if (!sessionId) {
     throw Object.assign(new Error("session_id is required for original-directory wake"), {
       statusCode: 400,
@@ -194,22 +200,37 @@ export function buildOriginalDirectoryWakePlan(input: {
   }
 
   if (input.runtime === "codex") {
+    const args = ["exec"];
+    if (isAuto) args.push("--full-auto");
+    if (model) args.push("-m", model);
+    if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
+    args.push("resume", sessionId, prompt);
     return {
       executable: input.executableOverride?.trim() || "codex",
-      args: ["exec", "resume", sessionId, prompt],
+      args,
       cwd,
     };
   }
   if (input.runtime === "antigravity" || input.runtime === "acp") {
+    const args = ["chat", "--resume", sessionId];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+    if (isAuto) args.push("--mode", "auto");
+    args.push(prompt);
     return {
       executable: input.executableOverride?.trim() || "agy",
-      args: ["chat", "--resume", sessionId, prompt],
+      args,
       cwd,
     };
   }
+  const args = ["--resume", sessionId];
+  if (model) args.push("--model", model);
+  if (effort) args.push("--effort", effort);
+  if (isAuto) args.push("--dangerously-skip-permissions");
+  args.push("-p", prompt);
   return {
     executable: input.executableOverride?.trim() || "claude",
-    args: ["--resume", sessionId, "-p", prompt],
+    args,
     cwd,
   };
 }

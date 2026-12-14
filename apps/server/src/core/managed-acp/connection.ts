@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { splitModelEffort, type CliModelOption } from "@conflux/shared";
+import { parseAcpSessionModels } from "../cli-probe.js";
 import type { ManagedConnection } from "../managed/adapter.js";
 import {
   ManagedRpcConnection,
@@ -92,7 +94,9 @@ export class AcpStreamConnection implements ManagedConnection {
   private turnTextSegments: string[] = [];
   private initInfo: AcpInitializeInfo | null = null;
   private discoveredModels: string[] = [];
+  private discoveredModelOptions: CliModelOption[] = [];
   private activeModel: string | null = null;
+  private activeEffort: string | null = null;
   /** Remember native permission options per pending server request id so
    *  simple accept/decline decisions can pick the exact native optionId. */
   private pendingPermissionOptions = new Map<string, AcpPermissionOption[]>();
@@ -302,14 +306,20 @@ export class AcpStreamConnection implements ManagedConnection {
       const model = typeof p.model === "string" ? p.model.trim() : "";
       if (!sid || !model) return { ok: false };
       const ok = await this.trySetSessionModel(sid, model);
-      if (ok) this.activeModel = model;
+      if (ok) {
+        const parsed = splitModelEffort(model);
+        if (parsed.model) this.activeModel = parsed.model;
+        if (parsed.effort) this.activeEffort = parsed.effort;
+      }
       return { ok };
     }
 
     if (method === "acp/models") {
       return {
         models: this.discoveredModels,
+        modelOptions: this.discoveredModelOptions,
         activeModel: this.activeModel,
+        activeEffort: this.activeEffort,
       };
     }
 
@@ -384,73 +394,50 @@ export class AcpStreamConnection implements ManagedConnection {
   }
 
   private captureSessionModels(res: Record<string, unknown>): void {
-    const found: string[] = [];
-    let current: string | null = null;
-    const modelsObj = res.models as
-      | { currentModelId?: unknown; availableModels?: Array<{ modelId?: unknown; id?: unknown }> }
-      | undefined;
-    if (modelsObj && typeof modelsObj === "object") {
-      if (typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId.trim()) {
-        current = modelsObj.currentModelId.trim();
-      }
-      if (Array.isArray(modelsObj.availableModels)) {
-        for (const item of modelsObj.availableModels) {
-          const id =
-            typeof item?.modelId === "string"
-              ? item.modelId.trim()
-              : typeof item?.id === "string"
-                ? item.id.trim()
-                : "";
-          if (id) found.push(id);
-        }
-      }
-    }
-    const configOptions = res.configOptions as
-      | Array<{
-          id?: unknown;
-          category?: unknown;
-          currentValue?: unknown;
-          options?: Array<{ value?: unknown }>;
-        }>
-      | undefined;
-    if (Array.isArray(configOptions)) {
-      const modelOpt = configOptions.find(
-        (opt) => opt?.id === "model" || opt?.category === "model",
-      );
-      if (modelOpt) {
-        if (!current && typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()) {
-          current = modelOpt.currentValue.trim();
-        }
-        if (Array.isArray(modelOpt.options)) {
-          for (const option of modelOpt.options) {
-            if (typeof option?.value === "string" && option.value.trim()) {
-              found.push(option.value.trim());
-            }
-          }
-        }
-      }
-    }
-    const unique = [...new Set(found)];
-    if (unique.length > 0) this.discoveredModels = unique;
-    if (current) this.activeModel = current;
+    const parsed = parseAcpSessionModels(res);
+    if (!parsed) return;
+    if (parsed.models.length > 0) this.discoveredModels = parsed.models;
+    if (parsed.modelOptions.length > 0) this.discoveredModelOptions = parsed.modelOptions;
+    if (parsed.defaultModel) this.activeModel = parsed.defaultModel;
+    if (parsed.defaultEffort) this.activeEffort = parsed.defaultEffort;
   }
 
-  private async trySetSessionModel(sessionId: string, model: string): Promise<boolean> {
-    try {
-      await this.rpc.request("session/set_config_option", {
-        sessionId,
-        configId: "model",
-        value: model,
-      });
-      return true;
-    } catch {
+  private async trySetSessionModel(sessionId: string, rawModel: string): Promise<boolean> {
+    const { model, effort } = splitModelEffort(rawModel);
+    let anyOk = false;
+    if (model) {
+      let modelOk = false;
       try {
-        await this.rpc.request("session/set_model", { sessionId, modelId: model });
-        return true;
+        await this.rpc.request("session/set_config_option", {
+          sessionId,
+          configId: "model",
+          value: model,
+        });
+        modelOk = true;
       } catch {
-        return false;
+        try {
+          await this.rpc.request("session/set_model", { sessionId, modelId: model });
+          modelOk = true;
+        } catch {
+          modelOk = false;
+        }
+      }
+      if (!modelOk) return false;
+      anyOk = true;
+    }
+    if (effort) {
+      try {
+        await this.rpc.request("session/set_config_option", {
+          sessionId,
+          configId: "thought_level",
+          value: effort,
+        });
+        anyOk = true;
+      } catch {
+        if (!model) return false;
       }
     }
+    return anyOk;
   }
 
   private pickPermissionOption(

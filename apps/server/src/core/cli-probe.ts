@@ -2,7 +2,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import type { CliProbeEntry, RuntimeId } from "@conflux/shared";
+import type { CliModelOption, CliProbeEntry, RuntimeId } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { getRuntimeSettings } from "./runtime-env.js";
@@ -17,7 +17,9 @@ const MODEL_CATALOG: Record<RuntimeId, string[]> = {
 };
 
 const discoveredRuntimeModels = new Map<RuntimeId, string[]>();
+const discoveredRuntimeModelOptions = new Map<RuntimeId, CliModelOption[]>();
 const discoveredRuntimeDefaultModel = new Map<RuntimeId, string>();
+const discoveredRuntimeDefaultEffort = new Map<RuntimeId, string>();
 const sdkModelProbeAt = new Map<RuntimeId, number>();
 const inFlightSdkModelProbes = new Map<RuntimeId, Promise<void>>();
 const SDK_MODEL_PROBE_TTL_MS = 10 * 60_000;
@@ -27,21 +29,35 @@ export interface ClaudeSdkModelItem {
   value?: string;
   id?: string;
   model?: string;
+  displayName?: string;
   resolvedModel?: string;
+  supportsEffort?: boolean;
+  supportedEffortLevels?: string[];
 }
 
-export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): {
+export interface ParsedSdkModels {
   models: string[];
+  modelOptions: CliModelOption[];
   defaultModel: string | null;
-} {
+  defaultEffort: string | null;
+}
+
+export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): ParsedSdkModels {
   let defaultModel: string | null = null;
+  let defaultEffortLevels: string[] = [];
   const models: string[] = [];
+  const modelOptions: CliModelOption[] = [];
   const seenLower = new Set<string>();
   for (const item of list) {
     const value = (item?.value ?? item?.id ?? item?.model ?? "").trim();
     const resolved = (item?.resolvedModel ?? "").trim();
+    const efforts =
+      item?.supportsEffort !== false && Array.isArray(item?.supportedEffortLevels)
+        ? item.supportedEffortLevels.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+        : [];
     if (value.toLowerCase() === "default") {
       if (resolved) defaultModel = resolved;
+      if (efforts.length > 0) defaultEffortLevels = efforts;
       continue;
     }
     const label = resolved || value;
@@ -50,8 +66,13 @@ export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): {
     if (seenLower.has(key)) continue;
     seenLower.add(key);
     models.push(label);
+    modelOptions.push({
+      id: label,
+      ...(item?.displayName?.trim() ? { name: item.displayName.trim() } : {}),
+      ...(efforts.length > 0 ? { efforts } : defaultEffortLevels.length > 0 ? { efforts: defaultEffortLevels } : {}),
+    });
   }
-  return { models, defaultModel };
+  return { models, modelOptions, defaultModel, defaultEffort: null };
 }
 
 function shouldRunLiveSdkModelProbe(): boolean {
@@ -123,9 +144,7 @@ function probeJsonRpcStdout(
   });
 }
 
-async function probeCodexSdkModels(
-  resolvedPath: string,
-): Promise<{ models: string[]; defaultModel: string | null } | null> {
+async function probeCodexSdkModels(resolvedPath: string): Promise<ParsedSdkModels | null> {
   const resp = await probeJsonRpcStdout(
     resolvedPath,
     ["app-server"],
@@ -140,30 +159,160 @@ async function probeCodexSdkModels(
     ],
     2,
   );
+  type CodexModelRaw = {
+    id?: string;
+    model?: string;
+    slug?: string;
+    displayName?: string;
+    isDefault?: boolean;
+    hidden?: boolean;
+    defaultReasoningEffort?: string;
+    supportedReasoningEfforts?: Array<{ reasoningEffort?: string } | string>;
+  };
   const result = resp?.result as
-    | {
-        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
-        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
-      }
+    | { data?: CodexModelRaw[]; models?: CodexModelRaw[] }
     | undefined;
   const raw = Array.isArray(result?.data) ? result.data : Array.isArray(result?.models) ? result.models : [];
   const models: string[] = [];
+  const modelOptions: CliModelOption[] = [];
   let defaultModel: string | null = null;
+  let defaultEffort: string | null = null;
   for (const item of raw) {
     if (item?.hidden) continue;
     const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
     if (!id) continue;
+    const efforts = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts
+          .map((e) => (typeof e === "string" ? e : (e?.reasoningEffort ?? "")).trim())
+          .filter(Boolean)
+      : [];
+    const itemDefaultEffort =
+      typeof item.defaultReasoningEffort === "string" && item.defaultReasoningEffort.trim()
+        ? item.defaultReasoningEffort.trim()
+        : null;
     models.push(id);
-    if (item.isDefault && !defaultModel) defaultModel = id;
+    modelOptions.push({
+      id,
+      ...(item.displayName?.trim() ? { name: item.displayName.trim() } : {}),
+      ...(efforts.length > 0 ? { efforts } : {}),
+      ...(itemDefaultEffort ? { default_effort: itemDefaultEffort } : {}),
+    });
+    if (item.isDefault && !defaultModel) {
+      defaultModel = id;
+      if (itemDefaultEffort) defaultEffort = itemDefaultEffort;
+    }
   }
   if (models.length === 0 && !defaultModel) return null;
-  return { models, defaultModel };
+  return { models, modelOptions, defaultModel, defaultEffort };
+}
+
+export function parseAcpSessionModels(result: Record<string, unknown> | undefined): ParsedSdkModels | null {
+  if (!result) return null;
+  const configOptions = result.configOptions as
+    | Array<{
+        id?: string;
+        category?: string;
+        currentValue?: string;
+        options?: Array<{ value?: string; name?: string }>;
+      }>
+    | undefined;
+  const modelsField = result.models as
+    | {
+        currentModelId?: string;
+        availableModels?: Array<{ modelId?: string; id?: string; name?: string }>;
+      }
+    | undefined;
+
+  const thoughtOpt = Array.isArray(configOptions)
+    ? configOptions.find((o) => o?.id === "thought_level" || o?.category === "thought_level")
+    : undefined;
+  const globalEfforts = Array.isArray(thoughtOpt?.options)
+    ? thoughtOpt.options.map((o) => (o?.value ?? "").trim()).filter(Boolean)
+    : [];
+  const defaultEffort =
+    typeof thoughtOpt?.currentValue === "string" && thoughtOpt.currentValue.trim()
+      ? thoughtOpt.currentValue.trim()
+      : null;
+
+  // Prefer structured `configOptions` (separate `model` + `thought_level`) over
+  // the flat `models.availableModels` cartesian product (`model-low`, `model-high`, ...).
+  const modelOpt = Array.isArray(configOptions)
+    ? configOptions.find((o) => o?.id === "model" || o?.category === "model")
+    : undefined;
+  if (modelOpt && Array.isArray(modelOpt.options) && modelOpt.options.length > 0) {
+    const flatIds = new Set(
+      (modelsField?.availableModels ?? [])
+        .map((m) => (m?.modelId ?? m?.id ?? "").trim())
+        .filter(Boolean),
+    );
+    const models: string[] = [];
+    const modelOptions: CliModelOption[] = [];
+    for (const opt of modelOpt.options) {
+      const id = (opt?.value ?? "").trim();
+      if (!id) continue;
+      models.push(id);
+      // Narrow per-model efforts using `availableModels` when present (e.g.
+      // `gemini-4-carbon` supports low/medium/high whereas `gemini-4-neon` also supports xhigh,
+      // and orchestrator models don't take a thinking level).
+      let perModelEfforts: string[] = [];
+      if (flatIds.size > 0 && globalEfforts.length > 0) {
+        const matched = globalEfforts.filter((lvl) => flatIds.has(`${id}-${lvl}`));
+        if (matched.length > 0) {
+          perModelEfforts = matched;
+        } else if (!flatIds.has(id)) {
+          perModelEfforts = globalEfforts;
+        }
+      } else if (globalEfforts.length > 0) {
+        perModelEfforts = globalEfforts;
+      }
+      modelOptions.push({
+        id,
+        ...(opt?.name?.trim() ? { name: opt.name.trim() } : {}),
+        ...(perModelEfforts.length > 0 ? { efforts: perModelEfforts } : {}),
+        ...(defaultEffort && perModelEfforts.includes(defaultEffort)
+          ? { default_effort: defaultEffort }
+          : {}),
+      });
+    }
+    const defaultModel =
+      typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()
+        ? modelOpt.currentValue.trim()
+        : null;
+    if (models.length > 0 || defaultModel) {
+      return { models, modelOptions, defaultModel, defaultEffort };
+    }
+  }
+
+  // Fallback for ACP agents that only expose `models.availableModels`.
+  const models: string[] = [];
+  const modelOptions: CliModelOption[] = [];
+  let defaultModel: string | null = null;
+  if (modelsField) {
+    if (typeof modelsField.currentModelId === "string" && modelsField.currentModelId.trim()) {
+      defaultModel = modelsField.currentModelId.trim();
+    }
+    if (Array.isArray(modelsField.availableModels)) {
+      const seen = new Set<string>();
+      for (const item of modelsField.availableModels) {
+        const id = (item?.modelId ?? item?.id ?? "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        models.push(id);
+        modelOptions.push({
+          id,
+          ...(item?.name?.trim() ? { name: item.name.trim() } : {}),
+        });
+      }
+    }
+  }
+  if (models.length === 0 && !defaultModel) return null;
+  return { models, modelOptions, defaultModel, defaultEffort };
 }
 
 async function probeAcpSdkModels(
   runtime: "antigravity" | "acp",
   resolvedPath: string,
-): Promise<{ models: string[]; defaultModel: string | null } | null> {
+): Promise<ParsedSdkModels | null> {
   const args = runtime === "antigravity" ? ["acp"] : [];
   const resp = await probeJsonRpcStdout(
     resolvedPath,
@@ -188,53 +337,10 @@ async function probeAcpSdkModels(
     ],
     2,
   );
-  const result = resp?.result as
-    | {
-        models?: {
-          currentModelId?: string;
-          availableModels?: Array<{ modelId?: string; id?: string }>;
-        };
-        configOptions?: Array<{
-          id?: string;
-          category?: string;
-          currentValue?: string;
-          options?: Array<{ value?: string }>;
-        }>;
-      }
-    | undefined;
-  if (!result) return null;
-  const models: string[] = [];
-  let defaultModel: string | null = null;
-  if (result.models) {
-    if (typeof result.models.currentModelId === "string" && result.models.currentModelId.trim()) {
-      defaultModel = result.models.currentModelId.trim();
-    }
-    if (Array.isArray(result.models.availableModels)) {
-      for (const item of result.models.availableModels) {
-        const id = (item?.modelId ?? item?.id ?? "").trim();
-        if (id) models.push(id);
-      }
-    }
-  }
-  if (Array.isArray(result.configOptions)) {
-    const modelOpt = result.configOptions.find((o) => o?.id === "model" || o?.category === "model");
-    if (modelOpt) {
-      if (!defaultModel && typeof modelOpt.currentValue === "string" && modelOpt.currentValue.trim()) {
-        defaultModel = modelOpt.currentValue.trim();
-      }
-      if (Array.isArray(modelOpt.options)) {
-        for (const opt of modelOpt.options) {
-          if (typeof opt?.value === "string" && opt.value.trim()) models.push(opt.value.trim());
-        }
-      }
-    }
-  }
-  const unique = [...new Set(models)];
-  if (unique.length === 0 && !defaultModel) return null;
-  return { models: unique, defaultModel };
+  return parseAcpSessionModels(resp?.result as Record<string, unknown> | undefined);
 }
 
-async function probeClaudeSdkModels(): Promise<{ models: string[]; defaultModel: string | null } | null> {
+async function probeClaudeSdkModels(): Promise<ParsedSdkModels | null> {
   let q: { supportedModels?: () => Promise<ClaudeSdkModelItem[]>; close?: () => void } | null = null;
   try {
     const mod = await import("@anthropic-ai/claude-agent-sdk");
@@ -289,7 +395,7 @@ function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false
     const resolvedPath = entry.resolved_path;
     const task = (async () => {
       try {
-        let result: { models: string[]; defaultModel: string | null } | null = null;
+        let result: ParsedSdkModels | null = null;
         if (runtime === "codex") {
           result = await probeCodexSdkModels(resolvedPath);
         } else if (runtime === "antigravity" || runtime === "acp") {
@@ -298,8 +404,14 @@ function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false
           result = await probeClaudeSdkModels();
         }
         sdkModelProbeAt.set(runtime, Date.now());
-        if (result && (result.models.length > 0 || result.defaultModel)) {
-          recordDiscoveredRuntimeModels(runtime, result.models, result.defaultModel);
+        if (result && (result.models.length > 0 || result.defaultModel || result.defaultEffort)) {
+          recordDiscoveredRuntimeModels(
+            runtime,
+            result.models,
+            result.defaultModel,
+            result.modelOptions,
+            result.defaultEffort,
+          );
           publishLiveEvent({
             type: "project.updated",
             payload: { action: "cli_models_discovered", runtime },
@@ -319,13 +431,21 @@ export function recordDiscoveredRuntimeModels(
   runtime: RuntimeId,
   models: string[],
   defaultModel?: string | null,
+  modelOptions?: CliModelOption[],
+  defaultEffort?: string | null,
 ): void {
   const cleaned = [...new Set(models.map((m) => m.trim()).filter(Boolean))];
   if (cleaned.length > 0) {
     discoveredRuntimeModels.set(runtime, cleaned);
   }
+  if (Array.isArray(modelOptions) && modelOptions.length > 0) {
+    discoveredRuntimeModelOptions.set(runtime, modelOptions);
+  }
   if (defaultModel && defaultModel.trim()) {
     discoveredRuntimeDefaultModel.set(runtime, defaultModel.trim());
+  }
+  if (defaultEffort && defaultEffort.trim()) {
+    discoveredRuntimeDefaultEffort.set(runtime, defaultEffort.trim());
   }
   if (cachedProbes) {
     cachedProbes = {
@@ -335,7 +455,9 @@ export function recordDiscoveredRuntimeModels(
           ? {
               ...entry,
               models: getSameSeriesModels(runtime),
+              model_options: getDiscoveredModelOptions(runtime),
               default_model: getDiscoveredDefaultModel(runtime),
+              default_effort: getDiscoveredDefaultEffort(runtime),
             }
           : entry,
       ),
@@ -345,6 +467,14 @@ export function recordDiscoveredRuntimeModels(
 
 export function getDiscoveredDefaultModel(runtime: RuntimeId): string | null {
   return discoveredRuntimeDefaultModel.get(runtime) ?? null;
+}
+
+export function getDiscoveredDefaultEffort(runtime: RuntimeId): string | null {
+  return discoveredRuntimeDefaultEffort.get(runtime) ?? null;
+}
+
+export function getDiscoveredModelOptions(runtime: RuntimeId): CliModelOption[] | undefined {
+  return discoveredRuntimeModelOptions.get(runtime);
 }
 
 const LABELS: Record<RuntimeId, string> = {
@@ -506,7 +636,9 @@ export async function probeLocalClisAsync(
       available: resolved !== null,
       version: resolved ? (versions.get(resolved) ?? null) : null,
       models: getSameSeriesModels(runtime),
+      model_options: getDiscoveredModelOptions(runtime),
       default_model: getDiscoveredDefaultModel(runtime),
+      default_effort: getDiscoveredDefaultEffort(runtime),
       supports_steer: true,
     }));
 
@@ -559,7 +691,9 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
       resolved_path: resolved,
       version,
       models: getSameSeriesModels(runtime),
+      model_options: getDiscoveredModelOptions(runtime),
       default_model: getDiscoveredDefaultModel(runtime),
+      default_effort: getDiscoveredDefaultEffort(runtime),
       supports_steer: true,
     };
   });

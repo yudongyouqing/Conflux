@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { splitModelEffort } from "@conflux/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -139,8 +140,12 @@ export function defaultClaudeLaunch(
   } else {
     args.push("--session-id", randomUUID());
   }
-  if (spec.model?.trim()) {
-    args.push("--model", spec.model.trim());
+  const { model: baseModel, effort } = splitModelEffort(spec.model);
+  if (baseModel) {
+    args.push("--model", baseModel);
+  }
+  if (effort) {
+    args.push("--effort", effort);
   }
   if (spec.instructions?.trim()) {
     args.push("--append-system-prompt", spec.instructions.trim());
@@ -165,7 +170,8 @@ export function defaultClaudeLaunch(
     env,
     cwd: spec.workdir || process.cwd(),
     sdkOptions: {
-      model: spec.model?.trim() || null,
+      model: baseModel || null,
+      effort: effort || null,
       appendSystemPrompt: spec.instructions?.trim() || null,
       resumeSessionId: opts?.resumeThreadId ?? null,
       mcpConfigPath,
