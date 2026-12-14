@@ -136,13 +136,11 @@ export default function App() {
   splitPctRef.current = splitPct;
   const [forkModalOpen, setForkModalOpen] = useState(false);
 
-  const [newWsModal, setNewWsModal] = useState<{ open: boolean; prefillDir?: string }>({
+  const [newWsModal, setNewWsModal] = useState<{ open: boolean; prefillDir?: string; prNumber?: number }>({
     open: false,
   });
   const [addProjectOpen, setAddProjectOpen] = useState(false);
-  const [importModal, setImportModal] = useState<{ open: boolean; initialDir?: string | null }>({
-    open: false,
-  });
+  const [importModal, setImportModal] = useState<{ open: boolean; initialDir: string | null } | null>(null);
   const [connectOpen, setConnectOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -326,10 +324,15 @@ export default function App() {
     [isSplit],
   );
 
+  const handleCheckoutPr = (dir: string, number: number) => {
+    setNewWsModal({ open: true, prefillDir: dir, prNumber: number });
+  };
+
   const handleRefreshWorkspace = useCallback(async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
       qc.invalidateQueries({ queryKey: ["discovered-projects"] }),
+      qc.invalidateQueries({ queryKey: ["thread-pulls"] }),
     ]);
   }, [qc]);
 
@@ -702,7 +705,10 @@ export default function App() {
 
                     {!isSplit && leftTab !== "chat" && (
                       <WorkspaceToolPane
+                        key={activeThread.id}
                         thread={activeThread}
+                        onCheckoutPr={handleCheckoutPr}
+                        onOpenThread={handleEnterWorkspace}
                         tool={leftTab}
                         layout="full"
                         micaDomains={micaDomainsQuery.data?.domains}
@@ -781,7 +787,10 @@ export default function App() {
 
                     {isSplit && (
                       <WorkspaceToolPane
+                        key={activeThread.id}
                         thread={activeThread}
+                        onCheckoutPr={handleCheckoutPr}
+                        onOpenThread={handleEnterWorkspace}
                         tool={rightTool}
                         layout="split"
                         micaDomains={micaDomainsQuery.data?.domains}
@@ -874,6 +883,8 @@ export default function App() {
             onClose={() => setNewWsModal({ open: false })}
             projects={projects}
             defaultDir={newWsModal.prefillDir}
+            defaultPrNumber={newWsModal.prNumber}
+            threads={threads}
             cliProbes={cliProbes}
             onCreated={(thread) => {
               void handleRefreshWorkspace();
@@ -891,12 +902,14 @@ export default function App() {
           />
         )}
 
-        {importModal.open && (
+        {/* Keep the lazy dialog mounted after first use so closing it preserves active imports. */}
+        {importModal && (
           <ImportSessionsModal
             open={importModal.open}
             initialDir={importModal.initialDir}
             projects={projects}
-            onClose={() => setImportModal({ open: false })}
+            cliProbes={cliProbes}
+            onClose={() => setImportModal({ ...importModal, open: false })}
             onImported={(threadId) => {
               void handleRefreshWorkspace();
               handleEnterWorkspace(threadId);

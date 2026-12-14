@@ -1,381 +1,440 @@
-import { useEffect, useMemo, useState } from "react";
-import type { ArchivedSessionSummary, Project, RuntimeId } from "@conflux/shared";
-import { Check, Search, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ArchivedSessionSummary as Session, CliProbeEntry, Project } from "@conflux/shared";
+import { Bot, Folder, Layers, X } from "lucide-react";
 import { api } from "../api";
-import { RuntimeBadge, sourceVariantTag } from "./brand-icons";
+import { formatRelativeTime, orderedAgents, pathKey } from "../picker-utils";
+import { RuntimeBadge, RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
+import { PickerEmpty, PickerFilters, PickerSelect } from "./PickerControls";
 
 interface ImportSessionsModalProps {
   open: boolean;
   initialDir?: string | null;
   projects: Project[];
+  cliProbes?: CliProbeEntry[];
   onClose: () => void;
   onImported: (threadId: string) => void;
 }
 
-type RuntimeFilter = "all" | "claude" | "codex" | "antigravity";
+const PAGE_SIZE = 12;
+const keyOf = (session: Session) => session.runtime + "::" + session.external_session_id;
 
-function shortDirName(dirPath: string): string {
-  const cleaned = dirPath.replace(/[\\/]+$/, "");
-  const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || cleaned;
+function inDirectory(session: Session, dir: string) {
+  if (dir === "all") return true;
+  const cwd = pathKey(session.cwd);
+  return cwd === dir || cwd.startsWith(dir + "/");
 }
 
-function sessionKey(s: Pick<ArchivedSessionSummary, "runtime" | "external_session_id">): string {
-  return `${s.runtime}::${s.external_session_id}`;
+function directoryOptions(projects: Project[], sessions: Session[], initial?: string | null) {
+  const paths = new Map<string, string>();
+  for (const { root_path } of projects) paths.set(pathKey(root_path), root_path);
+  if (initial) paths.set(pathKey(initial), initial);
+  const counts = new Map<string, number>();
+  for (const session of sessions) {
+    let key = pathKey(session.cwd);
+    if (!paths.has(key)) paths.set(key, session.cwd);
+    if (session.already_imported) continue;
+    // Count each session once for its own folder and each ancestor.
+    while (true) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (!key.includes("/")) break;
+      key = key.slice(0, key.lastIndexOf("/"));
+    }
+  }
+  const names = new Map<string, number>();
+  const folders = Array.from(paths, ([value, detail]) => {
+    const parts = detail.split(/[\\/]/).filter(Boolean);
+    const name = parts[parts.length - 1] || detail;
+    names.set(name, (names.get(name) ?? 0) + 1);
+    return { value, detail, name, parts };
+  });
+  return [
+    {
+      value: "all",
+      label: "全部目录",
+      count: sessions.filter((s) => !s.already_imported).length,
+      icon: <Layers size={14} />,
+    },
+    ...folders.map(({ value, detail, name, parts }) => ({
+      value,
+      detail,
+      label: names.get(name)! > 1 ? parts.slice(-2).join("/") : name,
+      count: counts.get(value) ?? 0,
+      icon: <Folder size={14} />,
+    })),
+  ];
 }
 
 export function ImportSessionsModal({
   open,
   initialDir,
   projects,
+  cliProbes = [],
   onClose,
   onImported,
 }: ImportSessionsModalProps) {
+  const [dir, setDir] = useState("all");
+  const [agent, setAgent] = useState("all");
   const [query, setQuery] = useState("");
-  const [dirFilter, setDirFilter] = useState<string>("all");
-  const [runtimeFilter, setRuntimeFilter] = useState<RuntimeFilter>("all");
-  const [sessions, setSessions] = useState<ArchivedSessionSummary[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
-  const [importingKey, setImportingKey] = useState<string | null>(null);
-  const [batchImporting, setBatchImporting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [selected, setSelected] = useState(new Set<string>());
+  const [failures, setFailures] = useState(new Map<string, string>());
+  const [failedOnly, setFailedOnly] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!open) return;
-    setDirFilter(initialDir?.trim() || "all");
-    setRuntimeFilter("all");
+    if (list.current) list.current.scrollTop = 0;
+  }, [agent, query, dir, failedOnly]);
+  const task = useRef<{ navigate: boolean } | null>(null);
+
+  function resetFilters() {
+    setAgent("all");
     setQuery("");
-    setSelectedKeys(new Set());
-    setError(null);
-  }, [open, initialDir]);
+    setLimit(PAGE_SIZE);
+    setFailedOnly(false);
+  }
 
   useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      if (task.current) task.current.navigate = false;
+      return;
+    }
+    const scope = initialDir ? pathKey(initialDir) : "all";
+    setDir(scope);
+    resetFilters();
+    // A reopened dialog shares the in-flight batch, including partial results.
+    if (task.current) return;
     let cancelled = false;
     setLoading(true);
-    const timer = setTimeout(() => {
-      void api
-        .searchArchiveSessions(
-          query,
-          runtimeFilter === "all" ? undefined : runtimeFilter,
-          80,
-          {
-            dir: dirFilter === "all" ? undefined : dirFilter,
-            includeRecent: true,
-          },
-        )
-        .then((res) => {
-          if (!cancelled) {
-            setSessions(res.sessions);
-            setError(null);
-          }
-        })
-        .catch((err) => {
-          if (!cancelled) setError(err instanceof Error ? err.message : String(err));
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, 180);
-
+    setLoadError("");
+    api
+      .searchArchiveSessions("", undefined, PAGE_SIZE, { includeRecent: true, catalog: true })
+      .then(({ sessions: items }) => {
+        if (cancelled) return;
+        setSessions(items);
+        setSelected(
+          new Set(
+            items
+              .filter((s) => inDirectory(s, scope) && !s.already_imported && failures.has(keyOf(s)))
+              .map(keyOf),
+          ),
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
       cancelled = true;
-      clearTimeout(timer);
     };
-  }, [open, query, dirFilter, runtimeFilter]);
+  }, [open, initialDir, reload]);
 
-  const dirOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of projects) {
-      map.set(p.root_path, p.name || shortDirName(p.root_path));
-    }
-    if (initialDir?.trim() && !map.has(initialDir.trim())) {
-      map.set(initialDir.trim(), shortDirName(initialDir.trim()));
-    }
-    for (const s of sessions) {
-      if (s.cwd && !map.has(s.cwd)) {
-        map.set(s.cwd, shortDirName(s.cwd));
-      }
-    }
-    return Array.from(map.entries()).map(([path, name]) => ({ path, name }));
-  }, [projects, initialDir, sessions]);
+  useEffect(() => {
+    if (!open) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [open, onClose]);
 
+  const directories = useMemo(
+    () => directoryOptions(projects, sessions, initialDir),
+    [projects, sessions, initialDir],
+  );
+  const scoped = useMemo(() => sessions.filter((s) => inDirectory(s, dir)), [sessions, dir]);
+  const available = useMemo(() => scoped.filter((s) => !s.already_imported), [scoped]);
   if (!open) return null;
+  const agents = new Map(cliProbes.map((p) => [p.runtime, p.label]));
+  for (const s of sessions) if (!agents.has(s.runtime)) agents.set(s.runtime, runtimeBaseLabel(s.runtime));
+  const agentOptions = [
+    { value: "all", label: "全部 Agent", count: available.length, icon: <Bot size={14} /> },
+    ...orderedAgents(Array.from(agents, ([runtime, label]) => ({ runtime, label }))).map(
+      ({ runtime: value, label }) => ({
+        value,
+        label,
+        icon: <RuntimeGlyph runtime={value} />,
+        count: available.filter((s) => s.runtime === value).length,
+      }),
+    ),
+  ];
+  const needle = query.trim().toLowerCase();
+  const filtered = available.filter(
+    (s) =>
+      (!failedOnly || failures.has(keyOf(s))) &&
+      (agent === "all" || agent === s.runtime) &&
+      (!needle ||
+        [s.title, s.cwd, s.external_session_id].some((field) => field.toLowerCase().includes(needle))),
+  );
+  const failed = available.filter((s) => failures.has(keyOf(s)));
+  const picked = available.filter((s) => selected.has(keyOf(s)));
 
-  const scopeLabel =
-    dirFilter === "all"
-      ? "全部目录"
-      : dirOptions.find((d) => d.path === dirFilter)?.name || shortDirName(dirFilter);
+  function changeDir(value: string) {
+    if (task.current) task.current.navigate = false;
+    setDir(value);
+    setSelected(new Set());
+    setLimit(PAGE_SIZE);
+    setFailedOnly(false);
+  }
 
-  const toggleSelect = (s: ArchivedSessionSummary) => {
-    if (s.already_imported) return;
-    const key = sessionKey(s);
-    setSelectedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
+  function toggle(key: string) {
+    if (task.current) return;
+    const next = new Set(selected);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setSelected(next);
+  }
 
-  const handleImportSingle = async (s: ArchivedSessionSummary) => {
-    const key = sessionKey(s);
-    setImportingKey(key);
-    setError(null);
-    try {
-      const res = await api.importArchiveSession({
-        runtime: s.runtime as RuntimeId,
-        external_session_id: s.external_session_id,
-        ensure_project: true,
-      });
-      setSessions((prev) =>
-        prev.map((item) =>
-          sessionKey(item) === key ? { ...item, already_imported: true } : item,
-        ),
-      );
-      setSelectedKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-      onImported(res.thread.id);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setImportingKey(null);
-    }
-  };
-
-  const handleBatchImport = async () => {
-    const picked = sessions.filter(
-      (s) => !s.already_imported && selectedKeys.has(sessionKey(s)),
-    );
-    if (picked.length === 0) return;
-    setBatchImporting(true);
-    setError(null);
-    let lastThreadId: string | null = null;
-    try {
-      for (const s of picked) {
-        const res = await api.importArchiveSession({
-          runtime: s.runtime as RuntimeId,
-          external_session_id: s.external_session_id,
+  async function runImport(items: Session[]) {
+    if (task.current || !items.length) return;
+    const current = { navigate: true };
+    task.current = current;
+    setProgress({ done: 0, total: items.length });
+    const errors = new Map(failures);
+    const successful = new Set<string>();
+    let last = "";
+    for (const item of items) {
+      const key = keyOf(item);
+      try {
+        const result = await api.importArchiveSession({
+          runtime: item.runtime,
+          external_session_id: item.external_session_id,
           ensure_project: true,
         });
-        lastThreadId = res.thread.id;
+        last = result.thread.id;
+        successful.add(key);
+        errors.delete(key);
+      } catch (err) {
+        errors.set(key, err instanceof Error ? err.message : String(err));
       }
-      setSelectedKeys(new Set());
-      if (lastThreadId) onImported(lastThreadId);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBatchImporting(false);
+      setProgress((prev) => prev && { ...prev, done: prev.done + 1 });
     }
-  };
+    task.current = null;
+    setSessions((prev) => prev.map((s) => (successful.has(keyOf(s)) ? { ...s, already_imported: true } : s)));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const item of items) {
+        const key = keyOf(item);
+        if (successful.has(key)) next.delete(key);
+        else next.add(key);
+      }
+      return next;
+    });
+    setFailures(errors);
+    setProgress(null);
+    if (last && current.navigate && successful.size === items.length) {
+      onImported(last);
+      onClose();
+    }
+  }
 
   return (
     <div
       data-testid="import-sessions-modal"
+      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="导入会话"
-        className="cfx-glass-overlay flex max-h-[84vh] w-full max-w-[660px] flex-col overflow-hidden rounded-xl"
+        className="cfx-glass-overlay flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
       >
-        <div className="flex items-center justify-between border-b border-line bg-paper/70 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-ink">导入会话</h2>
-            <span className="rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-muted">
-              {scopeLabel}
-            </span>
-          </div>
+        <div className="flex items-center justify-between rounded-t-xl border-b border-line bg-paper/70 px-4 py-3">
+          <h2 className="text-sm font-semibold text-ink">导入会话</h2>
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            className="rounded-md p-1 hover:bg-tile-hover"
           >
-            <X aria-hidden="true" className="h-4 w-4" />
+            <X size={16} />
           </button>
         </div>
-
-        <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex h-8 min-w-[200px] flex-1 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
-              <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-              <input
-                type="text"
-                data-testid="import-sessions-search-input"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索标题、目录、分支..."
-                className="w-full bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
-              />
-            </div>
-
-            <select
-              data-testid="import-sessions-dir-select"
-              value={dirFilter}
-              onChange={(e) => setDirFilter(e.target.value)}
-              className="h-8 w-44 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
+        <div className="px-4 pt-4">
+          <PickerFilters
+            autoFocus
+            placeholder="搜索标题、目录或会话 ID"
+            query={query}
+            testId="import-sessions-search-input"
+            onDown={() => list.current?.querySelector<HTMLElement>('[role="option"]')?.focus()}
+            onSearch={(text) => {
+              setQuery(text);
+              setFailedOnly(false);
+              setLimit(PAGE_SIZE);
+            }}
+          >
+            <PickerSelect label="目录范围" value={dir} options={directories} onChange={changeDir} />
+            <PickerSelect
+              label="Agent"
+              value={agent}
+              options={agentOptions}
+              onChange={(value) => {
+                setAgent(value);
+                setLimit(PAGE_SIZE);
+                setFailedOnly(false);
+              }}
+            />
+          </PickerFilters>
+          {failed.length > 0 && !progress && (
+            <div
+              role="alert"
+              className="mt-3 flex items-center justify-between gap-2 rounded-md bg-danger-soft px-3 py-2 text-xs text-danger"
             >
-              <option value="all">全部目录</option>
-              {dirOptions.map((d) => (
-                <option key={d.path} value={d.path}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                { id: "all", label: "全部" },
-                { id: "claude", label: "Claude" },
-                { id: "codex", label: "Codex" },
-                { id: "antigravity", label: "AGY" },
-              ] as const
-            ).map((chip) => {
-              const active = runtimeFilter === chip.id;
-              return (
-                <button
-                  key={chip.id}
-                  type="button"
-                  data-testid={`import-runtime-chip-${chip.id}`}
-                  onClick={() => setRuntimeFilter(chip.id)}
-                  className={`inline-flex h-6 items-center rounded-full border px-2.5 text-2xs transition-colors ${
-                    active
-                      ? "border-accent bg-accent font-semibold text-on-accent"
-                      : "border-line bg-paper text-ink-muted hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  {chip.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {error && (
-            <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
-              {error}
+              <span className="break-all">
+                {failed.length} 条导入失败 · {failures.get(keyOf(failed[0]))}
+              </span>
+              <button
+                className="shrink-0 underline"
+                onClick={() => {
+                  resetFilters();
+                  setFailedOnly(!failedOnly);
+                }}
+              >
+                {failedOnly ? "查看全部" : "查看失败项"}
+              </button>
             </div>
           )}
-
-          <div className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-paper">
-            {loading ? (
-              <div className="px-4 py-6 text-center text-xs text-ink-faint">搜索中...</div>
-            ) : sessions.length === 0 ? (
-              <div className="px-4 py-6 text-center text-xs text-ink-faint">无匹配会话</div>
-            ) : (
-              sessions.map((s) => {
-                const key = sessionKey(s);
-                const checked = selectedKeys.has(key);
+        </div>
+        <div
+          ref={list}
+          className="mx-4 mb-4 mt-3 min-h-0 overflow-y-auto rounded-lg border border-line bg-paper"
+        >
+          {loading ? (
+            <div className="p-6 text-center text-xs">正在查找会话…</div>
+          ) : loadError ? (
+            <PickerEmpty title={loadError} action="重试" onClick={() => setReload((n) => n + 1)} />
+          ) : !available.length ? (
+            <PickerEmpty
+              title={!scoped.length ? "这个目录还没有历史会话" : "这个目录下的会话都已经导入"}
+              action={dir === "all" ? "刷新" : "查看全部目录"}
+              onClick={() => {
+                if (dir === "all") setReload((n) => n + 1);
+                else {
+                  changeDir("all");
+                  resetFilters();
+                }
+              }}
+            />
+          ) : !filtered.length ? (
+            <PickerEmpty title="没有匹配的会话" action="清除筛选" onClick={resetFilters} />
+          ) : (
+            <div
+              role="listbox"
+              aria-label="历史会话"
+              aria-multiselectable="true"
+              className="divide-y divide-line"
+            >
+              {filtered.slice(0, limit).map((s, index) => {
+                const key = keyOf(s);
+                const checked = selected.has(key);
                 const variant = sourceVariantTag(s.source_variant);
                 return (
                   <div
                     key={key}
+                    role="option"
+                    aria-selected={checked}
+                    tabIndex={index === 0 ? 0 : -1}
                     data-testid="import-session-row"
-                    onClick={() => toggleSelect(s)}
-                    className={`flex items-center gap-2.5 px-3.5 py-2.5 transition-colors ${
-                      s.already_imported
-                        ? "opacity-75"
-                        : checked
-                          ? "cursor-pointer bg-tile-active/70"
-                          : "cursor-pointer hover:bg-tile-hover"
-                    }`}
+                    onClick={() => toggle(key)}
+                    className={"picker-row " + (checked ? "bg-tile-active" : "")}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                        e.preventDefault();
+                        const row =
+                          e.key === "ArrowDown"
+                            ? e.currentTarget.nextElementSibling
+                            : e.currentTarget.previousElementSibling;
+                        (row as HTMLElement | null)?.focus();
+                      } else if (e.key === " ") {
+                        e.preventDefault();
+                        toggle(key);
+                      } else if (e.key === "Enter") void runImport([s]);
+                    }}
                   >
-                    <span
-                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                        s.already_imported
-                          ? "border-line bg-surface opacity-40"
-                          : checked
-                            ? "border-accent bg-accent text-on-accent"
-                            : "border-line-strong bg-surface"
-                      }`}
-                    >
-                      {checked && <Check className="h-3 w-3" strokeWidth={3} />}
-                    </span>
-
-                    <RuntimeBadge
-                      runtime={s.runtime}
-                      sourceVariant={s.source_variant}
-                      size="sm"
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      readOnly
+                      disabled={!!progress}
+                      tabIndex={-1}
+                      aria-label={s.title}
+                      className="accent-ink"
                     />
-
+                    <RuntimeBadge runtime={s.runtime} sourceVariant={s.source_variant} size="sm" />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-xs font-medium text-ink">{s.title}</span>
-                        {variant && (
-                          <span className="shrink-0 rounded bg-tile px-1 font-mono text-2xs text-ink-faint">
-                            {variant}
-                          </span>
-                        )}
-                      </div>
-                      <div className="truncate font-mono text-2xs text-ink-faint">
-                        {shortDirName(s.cwd)} · {new Date(s.last_activity_at).toLocaleString()}
-                      </div>
-                    </div>
-
-                    <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-                      {s.already_imported ? (
-                        <span className="rounded bg-success-soft px-2 py-0.5 font-mono text-2xs font-medium text-success">
-                          已导入
+                        <span className="truncate font-medium" title={s.title}>
+                          {s.title}
                         </span>
-                      ) : (
-                        <button
-                          type="button"
-                          data-testid="import-session-single-btn"
-                          disabled={importingKey === key || batchImporting}
-                          onClick={() => void handleImportSingle(s)}
-                          className="inline-flex h-6 items-center rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
-                        >
-                          {importingKey === key ? "导入中" : "导入"}
-                        </button>
-                      )}
+                        {variant && <span className="text-2xs text-ink-muted">{variant}</span>}
+                      </div>
+                      <time className="text-2xs text-ink-muted" dateTime={s.last_activity_at}>
+                        {formatRelativeTime(s.last_activity_at)}
+                      </time>
                     </div>
+                    <span className={s.online ? "text-2xs text-success" : "text-2xs text-ink-muted"}>
+                      {s.online ? "在线" : "离线"}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="import-session-single-btn"
+                      disabled={!!progress}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void runImport([s]);
+                      }}
+                      className="rounded-md bg-accent px-2.5 py-1 text-2xs font-medium text-on-accent disabled:opacity-50"
+                    >
+                      导入
+                    </button>
                   </div>
                 );
-              })
+              })}
+            </div>
+          )}
+          {filtered.length > limit && (
+            <button
+              className="w-full border-t border-line py-2 text-xs text-ink-muted hover:bg-tile-hover"
+              onClick={() => setLimit((n) => n + PAGE_SIZE)}
+            >
+              加载更早的会话
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-2 rounded-b-xl border-t border-line px-4 py-2.5 text-xs">
+          <div className="mr-auto text-ink-muted">
+            {picked.length > 0 && (
+              <>
+                已选 {picked.length} 条
+                <button
+                  disabled={!!progress}
+                  className="ml-2 hover:underline"
+                  onClick={() => setSelected(new Set())}
+                >
+                  清空
+                </button>
+              </>
             )}
           </div>
-        </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-line bg-paper/70 px-4 py-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
-          >
+          <button className="h-8 rounded-md border border-line-strong px-3" onClick={onClose}>
             关闭
           </button>
           <button
-            type="button"
             data-testid="import-sessions-batch-btn"
-            disabled={selectedKeys.size === 0 || batchImporting}
-            onClick={() => void handleBatchImport()}
-            className="inline-flex h-8 items-center rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-45"
+            disabled={!picked.length || !!progress || loading || !!loadError}
+            className="h-8 rounded-md bg-accent px-3 text-on-accent disabled:opacity-45"
+            onClick={() => void runImport(picked)}
           >
-            {batchImporting ? "导入中..." : `导入 (${selectedKeys.size})`}
+            {progress ? "导入中 " + progress.done + "/" + progress.total : "导入 (" + picked.length + ")"}
           </button>
         </div>
       </div>

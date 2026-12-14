@@ -33,7 +33,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { PullRequestPicker, usePulls } from "./PullRequestPicker";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   useDetectPreview,
@@ -54,6 +55,8 @@ interface WorkspaceToolPaneProps {
   tool: WorkspaceToolTab;
   layout: "split" | "full";
   micaDomains?: MicaDomainInfo[];
+  onCheckoutPr?: (dir: string, number: number) => void;
+  onOpenThread?: (id: string) => void;
   onSendPromptToAgent: (promptText: string) => Promise<void> | void;
 }
 
@@ -285,6 +288,8 @@ export function WorkspaceToolPane({
   layout,
   micaDomains,
   onSendPromptToAgent,
+  onCheckoutPr,
+  onOpenThread,
 }: WorkspaceToolPaneProps) {
   const qc = useQueryClient();
 
@@ -353,7 +358,24 @@ export function WorkspaceToolPane({
   const queryableThreadId = remoteFederated ? null : thread.id;
   const gitStatus = useThreadGitStatus(tool === "git" ? queryableThreadId : null);
   const gitDiff = useThreadGitDiff(tool === "git" ? queryableThreadId : null, selectedGitFile);
-  const prDetail = useThreadPrDetail(tool === "git" ? queryableThreadId : null);
+  const gitThread = tool === "git" ? queryableThreadId : null;
+  const currentPr = useThreadPrDetail(gitThread);
+  const picker = usePulls(gitThread);
+  const selected = picker.selected;
+  const browsing = !!selected && selected.url !== currentPr.data?.pr?.url;
+  const [detailUrl, setDetailUrl] = useState<string>();
+  useEffect(() => {
+    if (!browsing) return;
+    const timer = setTimeout(() => setDetailUrl(selected.url), 180);
+    return () => clearTimeout(timer);
+  }, [browsing, selected?.url]);
+  const pickedPr = useQuery({
+    queryKey: ["thread-pr-detail", gitThread, selected?.url],
+    queryFn: () => api.getPrDetail(thread.id, selected!.number),
+    enabled: Boolean(gitThread && browsing && detailUrl === selected?.url),
+    staleTime: 30_000,
+  });
+  const prDetail = browsing ? pickedPr : currentPr;
 
   const parsedDiffRows = useMemo(
     () =>
@@ -472,6 +494,7 @@ export function WorkspaceToolPane({
     void qc.invalidateQueries({ queryKey: ["thread-git-status", thread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-git-diff", thread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-pr-detail", thread.id] });
+    void qc.invalidateQueries({ queryKey: ["thread-pulls", thread.id] });
     void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
   };
 
@@ -573,6 +596,13 @@ export function WorkspaceToolPane({
     const status = gitStatus.data;
     const files = status?.files ?? [];
     const pr = prDetail.data?.pr ?? null;
+    const destination = selected?.workspaceId;
+    const checkout = browsing && selected && onCheckoutPr && (
+      <button type="button" className="rounded-md bg-accent px-2.5 py-1.5 text-xs font-medium text-on-accent"
+        onClick={() => destination ? onOpenThread?.(destination) : onCheckoutPr(picker.result.data!.directory, selected.number)}>
+        {destination ? "打开工作区" : "检出到工作区"}
+      </button>
+    );
     const isSplit = layout === "split";
     const agentShortName = thread.name.split(/\s+/)[0] || thread.name;
 
@@ -870,9 +900,15 @@ export function WorkspaceToolPane({
           {/* PR Detail Card */}
           <div
             data-testid="workspace-pr-card"
-            className="flex flex-col gap-3 rounded-xl border border-line bg-elev p-4"
+            className="flex shrink-0 flex-col gap-3 rounded-xl border border-line bg-elev p-4"
           >
-            {pr ? (
+            {browsing && !pr ? (
+              <div className="text-xs text-ink-muted">
+                #{selected.number} {selected.title}
+                <div>{pickedPr.isPending ? "正在读取 PR…" : prDetail.data?.message || "读取详情失败"}</div>
+                {checkout}
+              </div>
+            ) : pr ? (
               <>
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1">
@@ -891,7 +927,7 @@ export function WorkspaceToolPane({
                         data-testid="pr-external-link"
                         className="inline-flex items-center gap-0.5 text-2xs text-ink-muted hover:text-ink"
                       >
-                        <ExternalLink className="h-3 w-3" />
+                        <ExternalLink className="h-3 w-3" /> 查看 PR（浏览器）
                       </a>
                     </div>
                     <div className="mt-1.5 text-sm font-semibold text-ink">{pr.title}</div>
@@ -905,7 +941,7 @@ export function WorkspaceToolPane({
                       <RefreshCw className="h-3 w-3" />
                       <span>刷新</span>
                     </button>
-                    <button
+                    {!browsing && <button
                       type="button"
                       disabled={gitBusy}
                       data-testid="merge-pr-btn"
@@ -914,10 +950,11 @@ export function WorkspaceToolPane({
                     >
                       <GitMerge className="h-3 w-3" />
                       <span>合并 PR</span>
-                    </button>
+                    </button>}
                   </div>
                 </div>
 
+                {checkout && <div>{checkout}</div>}
                 {pr.checks.length > 0 && (
                   <div className="space-y-1">
                     <div className="text-2xs font-medium text-ink-faint">
@@ -1081,6 +1118,8 @@ export function WorkspaceToolPane({
               </div>
             )}
           </div>
+
+          <PullRequestPicker model={picker} currentUrl={selected?.url ?? pr?.url} action={checkout} />
 
           {/* Annotatable Diff Viewer (click any code line to attach inline AI note) */}
           <div

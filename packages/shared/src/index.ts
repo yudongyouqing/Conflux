@@ -350,6 +350,7 @@ export interface ArchivedSessionSummary {
   last_activity_at: string;
   source_variant?: string | null;
   already_imported?: boolean;
+  online?: boolean;
 }
 
 export interface AgentTemplate {
@@ -496,6 +497,24 @@ export interface PrReviewComment {
   body: string;
   created_at?: string | null;
   url?: string | null;
+}
+
+export interface PrSummary {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  headRefName: string;
+  baseRefName: string;
+  isDraft: boolean;
+  updatedAt: string;
+  workspaceId?: string;
+}
+
+export interface PrListResponse {
+  directory: string;
+  pulls: PrSummary[];
+  more: boolean;
 }
 
 export interface PrDetailInfo {

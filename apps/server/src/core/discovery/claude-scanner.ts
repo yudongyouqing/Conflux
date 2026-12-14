@@ -316,13 +316,12 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
     }
     const tail = readTailLines(file.path, TAIL_READ_BYTES, 40);
     const records = parseJsonRecords(tail.lines);
+    let cwd = cwdFromRecords(records) ?? cached?.cwd;
     let title = cached?.title ?? null;
-    if (!title) {
-      if (tail.fullFile) {
-        title = titleFromRecords(records);
-      } else {
-        title = titleFromLines(readHeadLines(file.path, TAIL_READ_BYTES, 60)) ?? titleFromRecords(records);
-      }
+    if (!cwd || !title) {
+      const head = readHeadLines(file.path, TAIL_READ_BYTES, 60);
+      cwd ??= cwdFromRecords(parseJsonRecords(head));
+      title ??= titleFromLines(head) ?? titleFromRecords(records);
     }
     const turnState = inspectClaudeTailTurn(records);
     const facts: FileProbeFacts = {
@@ -332,9 +331,7 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
       waitingUserInput: turnState.waitingUserInput,
       sourceVariant: variantFromRecords(records) ?? cached?.sourceVariant ?? null,
       title,
-      // Every Claude transcript record repeats its absolute `cwd`; that is the
-      // authoritative fallback when no live session registry entry exists.
-      cwd: cwdFromRecords(records) ?? cached?.cwd ?? null,
+      cwd: cwd ?? null,
     };
     probeCache.set(file.path, facts);
     return facts;
