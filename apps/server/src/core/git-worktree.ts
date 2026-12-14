@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -19,6 +20,7 @@ import type {
   GitPushResult,
   GitStatusResponse,
   PrCheckItem,
+  PrSummary,
   PrDetailResponse,
   PrMergeResult,
   PrReviewComment,
@@ -232,8 +234,9 @@ export function checkoutPrWorktree(
   if (!isGitRepo(projectRoot)) {
     throw Object.assign(new Error("当前项目目录不是 Git 仓库，无法检出 PR"), { statusCode: 400 });
   }
-  const prNum = Number.parseInt(String(prNumberInput).replace(/^#/, "").trim(), 10);
-  if (!Number.isInteger(prNum) || prNum <= 0) {
+  const rawNumber = String(prNumberInput).trim().replace(/^#/, "");
+  const prNum = Number(rawNumber);
+  if (!/^[1-9]\d*$/.test(rawNumber) || !Number.isSafeInteger(prNum)) {
     throw Object.assign(new Error("请输入合法的 PR 编号（例如 42）"), { statusCode: 400 });
   }
   ensureWorktreeExcluded(projectRoot);
@@ -249,6 +252,7 @@ export function checkoutPrWorktree(
       String(prNum),
       "--json",
       "headRefName,baseRefName,url",
+      ...originArgs(projectRoot),
     ]);
     if (view.ok) {
       try {
@@ -790,6 +794,26 @@ function normalizeCheckStatus(raw: Record<string, unknown>): PrCheckItem["status
   return "pending";
 }
 
+/** Use the checkout remote even when gh has selected an upstream fork as its default. */
+function originArgs(workdir: string): string[] {
+  const remote = runGit(workdir, ["remote", "get-url", "origin"], { allowFailure: true });
+  const match = remote.stdout.trim().match(/(?:https?:\/\/|ssh:\/\/|^)(?:[^/@]+@)?([\w.-]+)[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/i);
+  return match ? ["--repo", match[1] + "/" + match[2]] : [];
+}
+
+export async function listGitPrs(workdir: string, limit: number, number?: number): Promise<PrSummary[]> {
+  const gh = resolveGhBinary();
+  if (!gh) throw new Error("请安装 GitHub CLI 并执行 gh auth login");
+  const fields = "number,title,state,url,headRefName,baseRefName,isDraft,updatedAt";
+  const args = number ? ["pr", "view", String(number)] : ["pr", "list", "--state", "all", "--limit", String(limit)];
+  const script = /\.[cm]?js$/i.test(gh);
+  const { stdout } = await promisify(execFile)(script ? process.execPath : gh,
+    [...(script ? [gh] : []), ...args, ...originArgs(workdir), "--json", fields],
+    { cwd: workdir, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+  const data = JSON.parse(stdout);
+  return number ? [data] : data;
+}
+
 /**
  * Full PR Detail inspection via local `gh`: fetches PR metadata, CI checks
  * (`statusCheckRollup`), and review/issue comments so the user can review checks
@@ -799,6 +823,7 @@ export function getPrDetail(
   workdir: string,
   branchOverride?: string | null,
   ghPath?: string,
+  number?: number,
 ): PrDetailResponse {
   const ghBin = resolveGhBinary(ghPath);
   if (!ghBin) {
@@ -816,7 +841,7 @@ export function getPrDetail(
   const args = [
     "pr",
     "view",
-    ...(branch ? [branch] : []),
+    ...(number ? [String(number), ...originArgs(workdir)] : branch ? [branch] : []),
     "--json",
     "number,title,state,url,headRefName,baseRefName,isDraft,statusCheckRollup,comments,reviews",
   ];
@@ -825,7 +850,7 @@ export function getPrDetail(
     return {
       gh_available: true,
       pr: null,
-      message: branch ? `分支 ${branch} 尚未关联 Pull Request` : "当前分支尚未关联 Pull Request",
+      message: number ? "无法加载该 PR 的详情" : branch ? `分支 ${branch} 尚未关联 Pull Request` : "当前分支尚未关联 Pull Request",
     };
   }
 
@@ -871,7 +896,7 @@ export function getPrDetail(
     // Inline diff review comments via gh api (best-effort)
     const inlineRes = runGh(workdir, ghBin, [
       "api",
-      `repos/{owner}/{repo}/pulls/${data.number}/comments`,
+      `repos/${new URL(data.url).pathname.split("/").slice(1, 3).join("/")}/pulls/${data.number}/comments`,
     ]);
     if (inlineRes.ok) {
       try {

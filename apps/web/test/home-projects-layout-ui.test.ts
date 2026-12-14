@@ -273,6 +273,10 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
         already_imported: false,
       },
     ];
+    sessions.push(
+      { ...sessions[0], cwd: "/Users/dev/code/ConfluxOther", external_session_id: "other", title: "另一个目录" },
+      { ...sessions[0], external_session_id: "already", title: "已导入的记录", already_imported: true },
+    );
     const requestedUrls: string[] = [];
     const importedPayloads: Array<Record<string, unknown>> = [];
     let importedThreadId = "";
@@ -308,8 +312,8 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.ok(view.getByTestId("import-session-row"));
     });
     assert.ok(
-      requestedUrls.some((u) => u.includes("include_recent=1") && u.includes("dir=")),
-      "archive query passes include_recent=1 and directory filter",
+      requestedUrls.some((u) => u.includes("include_recent=1") && u.includes("catalog=1")),
+      "archive includes recent sessions in the stable directory catalog",
     );
 
     fireEvent.click(view.getByTestId("import-session-single-btn"));
@@ -318,6 +322,45 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     });
     assert.equal(importedPayloads[0]?.ensure_project, true);
     assert.equal(importedPayloads[0]?.external_session_id, "ext-1");
+  });
+
+  it("keeps hidden selections, retries failures and includes older sessions in subdirectories", async () => {
+    const sessions = Array.from({ length: 91 }, (_, i) => ({
+      runtime: i ? "codex" : "claude",
+      cwd: "/Users/dev/code/Conflux/sub",
+      external_session_id: "session-" + i,
+      title: "记录 " + i,
+      last_activity_at: "2026-12-06T12:00:00Z",
+    }));
+    const attempts: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/archive/import")) {
+        const id = JSON.parse(String(init?.body)).external_session_id;
+        attempts.push(id);
+        if (attempts.length === 1) return jsonRes({ message: "busy" }, 500);
+        return jsonRes({ thread: makeThread({ id }) }, 201);
+      }
+      return jsonRes({ sessions });
+    }) as typeof fetch;
+    let entered = "";
+    const view = render(React.createElement(ImportSessionsModal, {
+      open: true, projects: [], initialDir: "/Users/dev/code/Conflux",
+      onClose: () => {}, onImported: (id) => { entered = id; },
+    }));
+    await waitFor(() => assert.equal(view.getAllByTestId("import-session-row").length, 12));
+    fireEvent.click(view.getByText("记录 0"));
+    fireEvent.click(view.getByLabelText("Agent"));
+    fireEvent.click(view.getByText("Codex"));
+    fireEvent.change(view.getByTestId("import-sessions-search-input"), { target: { value: "session-90" } });
+    fireEvent.click(view.getByText("记录 90"));
+    fireEvent.click(view.getByText("导入 (2)"));
+    await waitFor(() => assert.ok(view.getByText("查看失败项")));
+    assert.deepEqual(attempts, ["session-0", "session-90"]);
+    fireEvent.click(view.getByText("查看失败项"));
+    assert.equal(view.getAllByTestId("import-session-row").length, 1);
+    fireEvent.click(view.getByText("导入 (1)"));
+    await waitFor(() => assert.equal(entered, "session-0"));
+    assert.deepEqual(attempts, ["session-0", "session-90", "session-0"]);
   });
 
   it("WorkspaceSidebar in curatedProjectsOnly mode leaves Zone 1 live inbox untouched while scoping Zone 2 to curated projects", () => {

@@ -32,6 +32,8 @@ import {
   type MicaSplitDirection,
   type MicaStatusResponse,
   type PrDetailResponse,
+  type PrListResponse,
+  type PrSummary,
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
@@ -325,12 +327,13 @@ export const api = {
     q: string,
     runtime?: string,
     limit = 50,
-    opts?: { dir?: string; includeRecent?: boolean; days?: number },
+    opts?: { dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean },
   ) => {
     const qs = new URLSearchParams();
     if (q) qs.set("q", q);
     if (runtime) qs.set("runtime", runtime);
     if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.catalog) qs.set("catalog", "1");
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
@@ -375,8 +378,12 @@ export const api = {
     }),
   pushGitBranch: (threadId: string) =>
     request<GitPushResult>(`/threads/${threadId}/git/push`, { method: "POST" }),
-  getPrDetail: (threadId: string) =>
-    request<PrDetailResponse>(`/threads/${threadId}/git/pr-detail`),
+  listPulls: (threadId: string, limit: number) =>
+    request<PrListResponse>("/threads/" + threadId + "/git/pulls?limit=" + limit),
+  projectPull: (projectId: number, number: number) =>
+    request<PrSummary>("/projects/" + projectId + "/git/pulls/" + number),
+  getPrDetail: (threadId: string, number?: number) =>
+    request<PrDetailResponse>(`/threads/${threadId}/git/pr-detail` + (number ? "?number=" + number : "")),
   createWorktreePr: (
     threadId: string,
     body: { title?: string; body?: string; draft?: boolean } = {},

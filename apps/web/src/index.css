@@ -621,3 +621,25 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
     z-index: 35;
   }
 }
+
+/* Shared archive and pull request pickers adapt to the panel, including split panes. */
+.picker-filters {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.picker-filters > * { flex: 1 1 0; }
+.picker-filters > :first-child { flex: 1.5 1 0; }
+.picker-field {
+  @apply flex h-8 min-w-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-left text-xs text-ink focus-within:ring-1 focus-within:ring-ink/25;
+}
+.picker-field svg { flex-shrink: 0; }
+.picker-menu { right: 0; width: min(350px, 100cqw); }
+@container (max-width: 600px) {
+  .picker-filters > :first-child { flex-basis: 100%; }
+  .picker-filters > :nth-child(2) .picker-menu { left: 0; right: auto; }
+}
+.picker-row {
+  @apply flex w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs hover:bg-tile-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink/30;
+}

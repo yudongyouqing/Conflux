@@ -4,10 +4,12 @@ import type {
   ApprovalMode,
   CliProbeEntry,
   Project,
+  PrSummary,
   RuntimeId,
   WorkspaceCreateMode,
 } from "@conflux/shared";
 import { ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
+import { pathKey } from "../picker-utils";
 import { api } from "../api";
 import { RuntimeGlyph } from "./brand-icons";
 import { isMacPlatform } from "./CommandPalette";
@@ -17,6 +19,8 @@ interface NewWorkspaceModalProps {
   onClose: () => void;
   projects: Project[];
   defaultDir?: string | null;
+  defaultPrNumber?: number;
+  threads?: AgentThread[];
   cliProbes: CliProbeEntry[];
   onCreated: (thread: AgentThread) => void;
 }
@@ -32,6 +36,8 @@ export function NewWorkspaceModal({
   onClose,
   projects,
   defaultDir,
+  defaultPrNumber,
+  threads = [],
   cliProbes,
   onCreated,
 }: NewWorkspaceModalProps) {
@@ -50,14 +56,17 @@ export function NewWorkspaceModal({
   const formRef = useRef<HTMLFormElement | null>(null);
   const mac = useMemo(() => isMacPlatform(), []);
 
+  const initialized = useRef(false);
   useEffect(() => {
-    if (!open) return;
+    if (!open) initialized.current = false;
+    if (!open || initialized.current) return;
+    initialized.current = true;
     setError(null);
     setName("");
     setBranchName("");
-    setPrNumber("");
+    setPrNumber(defaultPrNumber ? String(defaultPrNumber) : "");
     setInitialPrompt("");
-    setMode("direct");
+    setMode(defaultPrNumber ? "pr" : "direct");
     setShowAdvanced(false);
     const firstDir = defaultDir?.trim() || projects[0]?.root_path || "";
     setWorkdir(firstDir);
@@ -68,7 +77,7 @@ export function NewWorkspaceModal({
     setRuntime(pickedRuntime);
     const probe = cliProbes.find((p) => p.runtime === pickedRuntime);
     setModel(probe?.models[0] ?? "");
-  }, [open, defaultDir, projects, cliProbes]);
+  }, [open, defaultDir, defaultPrNumber, projects, cliProbes]);
 
   useEffect(() => {
     if (!open) return;
@@ -84,6 +93,25 @@ export function NewWorkspaceModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose, submitting]);
+
+  const project = projects.find(p => pathKey(p.root_path) === pathKey(workdir));
+  const number = prNumber.trim().replace(/^#/, "");
+  const validNumber = /^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number));
+  const projectId = project?.id;
+  const lookupKey = open && mode === "pr" && validNumber && projectId ? projectId + ":" + number : "";
+  const [preview, setPreview] = useState<{ key: string; pr?: PrSummary }>();
+  useEffect(() => {
+    if (!lookupKey || !projectId) return;
+    let stale = false;
+    const timer = setTimeout(() => {
+      void api.projectPull(projectId, Number(number)).then(pr => {
+        if (!stale) setPreview({ key: lookupKey, pr });
+      }).catch(() => { if (!stale) setPreview({ key: lookupKey }); });
+    }, 250);
+    return () => { stale = true; clearTimeout(timer); };
+  }, [lookupKey, number, projectId]);
+  const target = lookupKey && preview?.key === lookupKey ? preview.pr : undefined;
+  const canSubmit = mode !== "pr" || (validNumber && (!!target || !defaultPrNumber));
 
   if (!open) return null;
 
@@ -103,16 +131,22 @@ export function NewWorkspaceModal({
       setError("请输入或选择一个本地项目目录");
       return;
     }
-    if (mode === "pr" && !prNumber.trim()) {
+    if (!canSubmit || submitting) {
       setError("检出 PR 模式请输入 PR 编号（例如 42）");
       return;
+    }
+    if (mode === "pr" && target?.workspaceId) {
+      const existing = threads.find(t => t.id === target.workspaceId);
+      if (existing) {
+        onCreated(existing);
+        onClose();
+        return;
+      }
     }
     setSubmitting(true);
     setError(null);
     try {
-      const matchedProject = projects.find(
-        (p) => p.root_path.toLowerCase() === workdir.trim().toLowerCase(),
-      );
+      const matchedProject = project;
       const res = await api.createThread({
         project_id: matchedProject?.id ?? null,
         workdir: workdir.trim(),
@@ -123,7 +157,7 @@ export function NewWorkspaceModal({
         workspace_mode: mode,
         use_worktree: mode === "worktree",
         branch_name: mode === "worktree" && branchName.trim() ? branchName.trim() : null,
-        pr_number: mode === "pr" ? prNumber.trim() : null,
+        pr_number: mode === "pr" ? number : null,
         initial_prompt: initialPrompt.trim() || null,
       });
       onCreated(res.thread);
@@ -303,6 +337,15 @@ export function NewWorkspaceModal({
             )}
           </div>
 
+          {mode === "pr" && prNumber.trim() && (
+            <div role="status" className="break-all text-xs text-ink-muted">
+              {!validNumber ? "请输入有效的 PR 编号" : target
+                ? target.url.split("/").slice(3, 5).join("/") + " · #" + target.number + " · " + target.headRefName + " → " + target.baseRefName
+                : lookupKey && preview?.key !== lookupKey ? "正在核对 PR…"
+                  : lookupKey ? "无法找到该 PR，请检查仓库和编号" : defaultPrNumber ? "请选择可查询 PR 的项目目录" : ""}
+            </div>
+          )}
+
           {/* Progressive Disclosure: Advanced Options */}
           <div className="rounded-lg border border-line bg-paper/60">
             <button
@@ -411,11 +454,11 @@ export function NewWorkspaceModal({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || !canSubmit}
               data-testid="new-agent-submit-btn"
               className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
-              <span>{submitting ? "创建中…" : "创建并进入"}</span>
+              <span>{submitting ? "创建中…" : target?.workspaceId ? "打开工作区" : "创建并进入"}</span>
               <span className="font-mono text-2xs opacity-80">{mac ? "⌘↵" : "Ctrl+↵"}</span>
             </button>
           </div>

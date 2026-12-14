@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { FastifyInstance } from "fastify";
 import type {
   ApprovalMode,
@@ -30,6 +31,7 @@ import {
   getGitDiff,
   getGitStatus,
   getPrDetail,
+  listGitPrs,
   mergeGitPr,
   mergeWorktreeBack,
   normalizePathKey,
@@ -420,9 +422,58 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
-  app.get<{ Params: { id: string } }>("/threads/:id/git/pr-detail", async (req, reply) => {
+  async function loadPulls(directory: string, projectId: number | null, limit: number, number?: number) {
+    const pulls = await listGitPrs(directory, limit + 1, number);
+    const workspaces = listThreads(db, { project_id: projectId ?? undefined, kind: "managed" })
+      .filter(t => t.worktree_path && existsSync(t.worktree_path));
+    return {
+      directory,
+      more: pulls.length > limit,
+      pulls: pulls.slice(0, limit).map(pr => {
+        const workspace = workspaces.find(t => t.pr_url === pr.url ||
+          (!t.pr_url && projectId && t.worktree_path?.replace(/\\/g, "/").includes("/.conflux-worktrees/pr-" + pr.number + "-")));
+        return { ...pr, workspaceId: workspace?.id };
+      }),
+    };
+  }
+
+  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>(
+    "/threads/:id/git/pulls", async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const project = thread.project_id ? getProject(db, thread.project_id) : null;
+      const limit = Math.max(1, Math.min(5000, Math.floor(Number(req.query.limit) || 100)));
+      try {
+        const result = await loadPulls(project?.root_path ?? thread.workdir, thread.project_id, limit);
+        return reply.send({ ...result, more: limit < 5000 && result.more });
+      } catch {
+        return sendHttpError(reply, 502, "无法读取 PR，请检查仓库和 GitHub CLI 登录状态");
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string; number: string } }>(
+    "/projects/:id/git/pulls/:number", async (req, reply) => {
+      const project = getProject(db, Number(req.params.id));
+      if (!project) return sendHttpError(reply, 404, "project not found");
+      if (!/^[1-9]\d*$/.test(req.params.number)) return sendHttpError(reply, 400, "无效的 PR 编号");
+      try {
+        const result = await loadPulls(project.root_path, project.id, 1, Number(req.params.number));
+        return reply.send(result.pulls[0]);
+      } catch {
+        return sendHttpError(reply, 502, "无法读取 PR，请检查仓库、编号和 GitHub CLI 登录状态");
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { number?: string } }>("/threads/:id/git/pr-detail", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
+    if (req.query.number) {
+      if (!/^[1-9]\d*$/.test(req.query.number)) return sendHttpError(reply, 400, "无效的 PR 编号");
+      // Browsing another PR must never change the current thread's PR association.
+      return reply.send(getPrDetail(thread.workdir, null, undefined, Number(req.query.number)));
+    }
     const detail = getPrDetail(thread.workdir, thread.worktree_branch);
     if (detail.pr?.url && detail.pr.url !== thread.pr_url) {
       updateThread(db, thread.id, { pr_url: detail.pr.url });
@@ -654,6 +705,7 @@ export function registerThreadRoutes(
       limit?: string;
       dir?: string;
       include_recent?: string;
+      catalog?: string;
       days?: string;
     };
   }>("/threads/archive", async (req, reply) => {
@@ -670,6 +722,7 @@ export function registerThreadRoutes(
       {
         ...(req.query.dir ? { dir: req.query.dir } : {}),
         ...(includeRecent ? { includeRecent: true } : {}),
+        catalog: req.query.catalog === "1",
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
