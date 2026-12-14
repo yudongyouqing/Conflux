@@ -1,8 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   Columns2,
+  Copy,
   Folder,
   GitBranch,
+  GitPullRequest,
   Globe,
   MessageSquare,
   Terminal,
@@ -27,7 +30,8 @@ import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
-import { RuntimeBadge, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
+import { sessionPr } from "./components/SessionRow";
+import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 
 const AddProjectModal = lazy(() =>
@@ -456,6 +460,28 @@ export default function App() {
     return { number: pr.number, passed, total: pr.checks.length };
   }, [prDetail.data]);
 
+  const headerBranch = gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch;
+  const headerProject = activeThread && (activeThread.project_name ||
+    projects.find(p => p.id === activeThread.project_id)?.name || shortDirName(activeThread.workdir));
+  const headerSource = activeThread?.kind === "external" ? sourceVariantTag(activeThread.source_variant) : null;
+  const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
+  const [copyStatus, setCopyStatus] = useState("");
+  useEffect(() => {
+    if (!copyStatus) return;
+    const timer = window.setTimeout(() => setCopyStatus(""), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus]);
+  useEffect(() => setCopyStatus(""), [activeThreadId, headerBranch]);
+  const copyBranch = async () => {
+    if (!headerBranch) return;
+    try {
+      await navigator.clipboard.writeText(headerBranch);
+      setCopyStatus("已复制");
+    } catch {
+      setCopyStatus("复制失败");
+    }
+  };
+
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
@@ -509,51 +535,46 @@ export default function App() {
           {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {/* Row 1 (40px): Session Title, Directory/Branch, Call Mode & Single Layout Switch */}
-              <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3">
-                <div
-                  data-testid="workspace-top-tabstrip"
-                  className="flex min-w-0 items-center gap-2 overflow-hidden"
-                >
-                  {activeThread && (
-                    <RuntimeBadge
-                      runtime={activeThread.runtime}
-                      sourceVariant={activeThread.source_variant}
-                      size="xs"
-                    />
-                  )}
-                  <strong className="truncate text-xs font-semibold text-ink">
+              <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5">
+                <div data-testid="workspace-top-tabstrip" className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1">
+                  <strong className="min-w-0 truncate text-sm font-semibold text-ink" title={activeThread?.name}>
                     {activeThread ? activeThread.name : "未选择工作区"}
                   </strong>
                   {activeThread && (
-                    <span className="hidden shrink-0 rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-muted sm:inline">
-                      {shortDirName(activeThread.workdir)} /{" "}
-                      {activeThread.worktree_branch ||
-                        activeThread.base_branch ||
-                        runtimeBaseLabel(activeThread.runtime)}
-                    </span>
+                    <div className="inline-flex shrink-0 items-center gap-1.5 text-xs text-ink-muted">
+                      <RuntimeGlyph runtime={activeThread.runtime} size={16} />
+                      {runtimeBaseLabel(activeThread.runtime)}
+                      {headerSource && (
+                        <span className="rounded bg-tile px-1.5 py-0.5 text-2xs font-medium">{headerSource}</span>
+                      )}
+                    </div>
                   )}
-                  {activeThread &&
-                    (() => {
-                      const tag = sourceVariantTag(activeThread.source_variant);
-                      if (!tag) return null;
-                      return (
-                        <span
-                          className={`hidden shrink-0 rounded px-1.5 py-0.5 font-mono text-2xs sm:inline ${
-                            tag === "App" || tag === "IDE"
-                              ? "bg-info-soft text-info"
-                              : "bg-tile text-ink-faint"
-                          }`}
-                        >
-                          {tag}
-                        </span>
-                      );
-                    })()}
+                  {activeThread && (
+                    <button type="button" data-testid="header-branch" disabled={!headerBranch}
+                      title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
+                      onClick={() => void copyBranch()}
+                      className="session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded px-1.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover">
+                      <GitBranch className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
+                      {headerBranch && (copyStatus === "已复制" ? <Check size={13} /> : <Copy size={13} />)}
+                      <span role="status" className="shrink-0">{copyStatus}</span>
+                    </button>
+                  )}
+                  {headerPr && !activeIsRemote && (
+                    <button type="button" data-testid="header-open-pr" title="打开 Git & PR 面板"
+                      className="session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
+                      onClick={() => {
+                        if (window.innerWidth < 768) handleSelectToolFromPalette("git");
+                        else handlePopToolToSide("git");
+                      }}>
+                      <GitPullRequest size={14} />PR #{headerPr}
+                    </button>
+                  )}
                 </div>
 
                 {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
                 {activeThread && (
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
                     <button
                       type="button"
                       data-testid="topbar-call-mode-btn"
@@ -848,12 +869,12 @@ export default function App() {
               <span className="text-danger">-{diffTotals.del}</span>
             </span>
           )}
-          {prChecksSummary && (
+          {prChecksSummary && prChecksSummary.total > 0 && (
             <span className={prChecksSummary.passed < prChecksSummary.total ? "text-warning" : "text-success"}>
               PR #{prChecksSummary.number} · {prChecksSummary.passed}/{prChecksSummary.total} checks
             </span>
           )}
-          {previewPortLabel && <span>●{previewPortLabel}</span>}
+
         </div>
 
         <div className="hidden items-center gap-3 sm:flex">
