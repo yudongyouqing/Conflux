@@ -1,5 +1,8 @@
 import { pathToFileURL } from "node:url";
 import type {
+  CommandInvokeParams,
+  CommandInvokeResult,
+  HookEventParams,
   PluginActivateParams,
   PluginActivateResult,
   SdkHttpFetchParams,
@@ -13,6 +16,8 @@ import type {
   SdkWorkspaceGetGitRemoteRepoResult,
   ToolInvokeParams,
   ToolInvokeResult,
+  ViewRenderParams,
+  ViewRenderResult,
 } from "./extension-host-protocol.js";
 import { RpcPeer } from "./extension-host-protocol.js";
 
@@ -28,10 +33,34 @@ import { RpcPeer } from "./extension-host-protocol.js";
 const REQUEST_TIMEOUT_MS = 15_000;
 const HTTP_FETCH_TIMEOUT_MS = 60_000;
 
+/** Read-only hook events the worker accepts (mirrors the manifest allowlist). */
+const HOOK_EVENT_ALLOWLIST = new Set([
+  "thread.updated",
+  "workflow.run.created",
+  "workflow.run.updated",
+  "workflow.step.updated",
+  "tool.executed",
+  "plugin.updated",
+]);
+
 /** Shape of a plugin module's default export (mirrors @conflux/plugin-sdk). */
 interface WorkerPluginTool {
   name: string;
   handler: (input: Record<string, unknown>, ctx: unknown) => unknown | Promise<unknown>;
+}
+
+interface WorkerCommand {
+  name: string;
+  handler: (args: string, ctx: unknown) => unknown | Promise<unknown>;
+}
+
+interface WorkerView {
+  id: string;
+  render: (ctx: { workdir: string | null }, pluginCtx: unknown) => unknown | Promise<unknown>;
+}
+
+interface WorkerHookHandler {
+  (hook: { event: string; payload: Record<string, unknown> }): void;
 }
 
 interface WorkerPluginDefinition {
@@ -44,11 +73,14 @@ interface WorkerPluginDefinition {
 interface ActivePluginRecord {
   pluginId: string;
   tools: Map<string, WorkerPluginTool>;
+  commands: Map<string, WorkerCommand>;
+  views: Map<string, WorkerView>;
+  hooks: Map<string, Set<WorkerHookHandler>>;
   deactivate?: () => void | Promise<void>;
 }
 
 const activePlugins = new Map<string, ActivePluginRecord>();
-/** Workdir of the tool invocation currently being served (null outside one). */
+/** Workdir of the invocation currently being served (null outside one). */
 let currentWorkdir: string | null = null;
 
 /**
@@ -68,7 +100,7 @@ const peer = new RpcPeer(
     }
     process.send(msg);
   },
-  { onRequest: handleHostRequest },
+  { onRequest: handleHostRequest, onNotification: handleHostNotification },
 );
 
 function logToHost(pluginId: string, level: SdkLogParams["level"], message: string): void {
@@ -144,6 +176,55 @@ function buildPluginContext(pluginId: string): Record<string, unknown> {
         return (await callHost("sdk.http.fetch", { ...params }, HTTP_FETCH_TIMEOUT_MS)) as SdkHttpFetchResult;
       },
     },
+    commands: {
+      register: (name: string, handler: (args: string, ctx: unknown) => unknown | Promise<unknown>): void => {
+        const clean = typeof name === "string" ? name.trim() : "";
+        if (!clean || typeof handler !== "function") {
+          logToHost(pluginId, "warn", `commands.register 参数非法：${String(name)}`);
+          return;
+        }
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `commands.register 在插件激活之外被调用：${clean}`);
+          return;
+        }
+        record.commands.set(clean, { name: clean, handler });
+      },
+    },
+    views: {
+      register: (
+        viewId: string,
+        render: (ctx: { workdir: string | null }, pluginCtx: unknown) => unknown | Promise<unknown>,
+      ): void => {
+        const clean = typeof viewId === "string" ? viewId.trim() : "";
+        if (!clean || typeof render !== "function") {
+          logToHost(pluginId, "warn", `views.register 参数非法：${String(viewId)}`);
+          return;
+        }
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `views.register 在插件激活之外被调用：${clean}`);
+          return;
+        }
+        record.views.set(clean, { id: clean, render });
+      },
+    },
+    hooks: {
+      on: (eventType: string, handler: WorkerHookHandler): void => {
+        if (!HOOK_EVENT_ALLOWLIST.has(eventType) || typeof handler !== "function") {
+          logToHost(pluginId, "warn", `hooks.on 拒绝非法订阅：${String(eventType)}`);
+          return;
+        }
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `hooks.on 在插件激活之外被调用：${eventType}`);
+          return;
+        }
+        const set = record.hooks.get(eventType) ?? new Set<WorkerHookHandler>();
+        set.add(handler);
+        record.hooks.set(eventType, set);
+      },
+    },
   };
 }
 
@@ -191,15 +272,24 @@ async function handleHostRequest(
       );
     }
     const tools = collectPluginTools(definition);
-    const ctx = buildPluginContext(p.pluginId);
-    if (typeof definition.activate === "function") {
-      await definition.activate(ctx);
-    }
+    // Register the record BEFORE activate so ctx.commands/views/hooks
+    // registration inside activate lands on the live record.
     activePlugins.set(p.pluginId, {
       pluginId: p.pluginId,
       tools,
+      commands: new Map(),
+      views: new Map(),
+      hooks: new Map(),
       ...(typeof definition.deactivate === "function" ? { deactivate: definition.deactivate } : {}),
     });
+    if (typeof definition.activate === "function") {
+      try {
+        await definition.activate(buildPluginContext(p.pluginId));
+      } catch (err) {
+        activePlugins.delete(p.pluginId);
+        throw err;
+      }
+    }
     const result: PluginActivateResult = { registeredTools: [...tools.keys()] };
     return result;
   }
@@ -231,7 +321,80 @@ async function handleHostRequest(
     }
   }
 
+  if (method === "command.invoke") {
+    const p = params as unknown as CommandInvokeParams;
+    const record = p?.pluginId ? activePlugins.get(p.pluginId) : undefined;
+    if (!record) throw new Error(`PLUGIN_NOT_ACTIVE: 插件未激活：${p?.pluginId}`);
+    const command = p.commandName ? record.commands.get(p.commandName) : undefined;
+    if (!command) throw new Error(`COMMAND_NOT_FOUND: 插件 ${p.pluginId} 未注册命令：${p?.commandName}`);
+    const ctx = buildPluginContext(p.pluginId);
+    const previousWorkdir = currentWorkdir;
+    currentWorkdir = p.context?.workdir ?? null;
+    try {
+      const raw = await command.handler(String(p.args ?? ""), ctx);
+      return normalizeCommandResult(raw);
+    } finally {
+      currentWorkdir = previousWorkdir;
+    }
+  }
+
+  if (method === "view.render") {
+    const p = params as unknown as ViewRenderParams;
+    const record = p?.pluginId ? activePlugins.get(p.pluginId) : undefined;
+    if (!record) throw new Error(`PLUGIN_NOT_ACTIVE: 插件未激活：${p?.pluginId}`);
+    const view = p.viewId ? record.views.get(p.viewId) : undefined;
+    if (!view) throw new Error(`VIEW_NOT_FOUND: 插件 ${p.pluginId} 未注册视图：${p?.viewId}`);
+    const ctx = buildPluginContext(p.pluginId);
+    const previousWorkdir = currentWorkdir;
+    currentWorkdir = p.context?.workdir ?? null;
+    try {
+      const model = await view.render({ workdir: p.context?.workdir ?? null }, ctx);
+      return { model: asRecord(model) } satisfies ViewRenderResult;
+    } finally {
+      currentWorkdir = previousWorkdir;
+    }
+  }
+
   throw new Error(`未知方法：${method}`);
+}
+
+/**
+ * Non-blocking host notifications. `hook.event` fans out to the plugin's
+ * registered handlers; every handler error is isolated and logged back to the
+ * host so one bad subscriber can never break the channel.
+ */
+function handleHostNotification(method: string, params: Record<string, unknown> | undefined): void {
+  if (method !== "hook.event") return;
+  const p = (params ?? {}) as unknown as HookEventParams;
+  const record = p?.pluginId ? activePlugins.get(p.pluginId) : undefined;
+  if (!record) return;
+  const handlers = record.hooks.get(String(p.event ?? ""));
+  if (!handlers) return;
+  const hook = { event: String(p.event ?? ""), payload: asRecord(p.payload) };
+  for (const handler of handlers) {
+    try {
+      handler(hook);
+    } catch (err) {
+      logToHost(
+        record.pluginId,
+        "warn",
+        `hook ${hook.event} 处理失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+}
+
+function normalizeCommandResult(raw: unknown): CommandInvokeResult {
+  if (raw === null || raw === undefined) return { output: null };
+  if (typeof raw === "object" && !Array.isArray(raw) && ("message" in raw || "output" in raw || "error" in raw)) {
+    const src = raw as { message?: unknown; output?: unknown; error?: unknown };
+    const result: CommandInvokeResult = {};
+    if ("output" in src) result.output = src.output ?? null;
+    if (typeof src.message === "string") result.message = src.message;
+    if (typeof src.error === "string") result.error = src.error;
+    return result;
+  }
+  return { output: raw };
 }
 
 function normalizeToolResult(raw: unknown): ToolInvokeResult {

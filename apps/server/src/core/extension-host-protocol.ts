@@ -41,7 +41,16 @@ export const RPC_ERROR_CODES = {
 } as const;
 
 /** Host → Worker methods. */
-export type HostRequestMethod = "host.ping" | "plugin.activate" | "plugin.deactivate" | "tool.invoke";
+export type HostRequestMethod =
+  | "host.ping"
+  | "plugin.activate"
+  | "plugin.deactivate"
+  | "tool.invoke"
+  | "command.invoke"
+  | "view.render";
+
+/** Host → Worker notifications (fire-and-forget). */
+export type HostNotificationMethod = "hook.event";
 
 /** Worker → Host methods. */
 export type SdkRequestMethod =
@@ -91,6 +100,43 @@ export interface ToolInvokeResult {
   output?: unknown;
   textSummary?: string;
   error?: string;
+}
+
+export interface CommandInvokeParams {
+  pluginId: string;
+  commandName: string;
+  /** Raw argument text typed after the command name. */
+  args: string;
+  context: {
+    workdir: string | null;
+    threadId: string | null;
+  };
+}
+
+export interface CommandInvokeResult {
+  output?: unknown;
+  message?: string;
+  error?: string;
+}
+
+export interface ViewRenderParams {
+  pluginId: string;
+  viewId: string;
+  context: {
+    workdir: string | null;
+  };
+}
+
+export interface ViewRenderResult {
+  model: Record<string, unknown> | null;
+  error?: string;
+}
+
+/** Non-blocking event delivery to plugins with matching hook subscriptions. */
+export interface HookEventParams {
+  pluginId: string;
+  event: string;
+  payload: Record<string, unknown>;
 }
 
 export interface SdkSecretsGetParams {

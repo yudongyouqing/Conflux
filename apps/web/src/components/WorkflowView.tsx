@@ -5,7 +5,7 @@ import type {
   WorkflowStepDefinition,
   WorkflowStepKind,
 } from "@conflux/shared";
-import { Check, Play, Plus, Trash2, UserCheck, X } from "lucide-react";
+import { Check, Play, Plus, Trash2, UserCheck, Wrench, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useWorkflowRuns } from "../hooks";
@@ -136,7 +136,7 @@ export function WorkflowView({
           <div>
             <h1 className="text-[15px] font-semibold text-ink">DAG 工作流</h1>
             <p className="mt-0.5 text-xs text-ink-faint">
-              按依赖拓扑串联多 Agent 线程与人工门控（human_gate）。
+              按依赖拓扑串联多 Agent 线程、人工门控（human_gate）与确定性工具步骤（tool，经工具网关三级审批）。
             </p>
           </div>
           <button
@@ -218,7 +218,15 @@ export function WorkflowView({
                       onChange={(e) =>
                         setSteps((prev) =>
                           prev.map((s, i) =>
-                            i === idx ? { ...s, kind: e.target.value as WorkflowStepKind } : s,
+                            i === idx
+                              ? {
+                                  ...s,
+                                  kind: e.target.value as WorkflowStepKind,
+                                  ...(e.target.value === "tool"
+                                    ? { target_thread_id: null }
+                                    : {}),
+                                }
+                              : s,
                           ),
                         )
                       }
@@ -226,6 +234,7 @@ export function WorkflowView({
                     >
                       <option value="agent">Agent</option>
                       <option value="human_gate">人工门控</option>
+                      <option value="tool">工具</option>
                     </select>
                     {step.kind === "agent" && (
                       <select
@@ -247,6 +256,22 @@ export function WorkflowView({
                         ))}
                       </select>
                     )}
+                    {step.kind === "tool" && (
+                      <input
+                        type="text"
+                        data-testid={`workflow-step-tool-name-${idx}`}
+                        value={step.tool_name ?? ""}
+                        onChange={(e) =>
+                          setSteps((prev) =>
+                            prev.map((s, i) =>
+                              i === idx ? { ...s, tool_name: e.target.value } : s,
+                            ),
+                          )
+                        }
+                        placeholder="tool_name（如 conflux.workspace.list_files）"
+                        className="min-w-[180px] flex-1 rounded-md border border-line bg-surface px-2 py-1 font-mono text-2xs text-ink"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => setSteps((prev) => prev.filter((_, i) => i !== idx))}
@@ -255,19 +280,36 @@ export function WorkflowView({
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
-                  <input
-                    type="text"
-                    value={step.prompt_template}
-                    onChange={(e) =>
-                      setSteps((prev) =>
-                        prev.map((s, i) =>
-                          i === idx ? { ...s, prompt_template: e.target.value } : s,
-                        ),
-                      )
-                    }
-                    placeholder="提示词模板，支持 {{input}} 与 {{steps.<key>.output}}"
-                    className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink"
-                  />
+                  {step.kind === "tool" ? (
+                    <textarea
+                      data-testid={`workflow-step-tool-input-${idx}`}
+                      rows={2}
+                      value={step.tool_input_json ?? ""}
+                      onChange={(e) =>
+                        setSteps((prev) =>
+                          prev.map((s, i) =>
+                            i === idx ? { ...s, tool_input_json: e.target.value } : s,
+                          ),
+                        )
+                      }
+                      placeholder='工具输入 JSON 模板，支持 {{input}} 与 {{steps.<key>.output}}，例如 {"path": "{{input}}"}'
+                      className="w-full rounded-md border border-line bg-surface px-2.5 py-1 font-mono text-2xs text-ink"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      value={step.prompt_template}
+                      onChange={(e) =>
+                        setSteps((prev) =>
+                          prev.map((s, i) =>
+                            i === idx ? { ...s, prompt_template: e.target.value } : s,
+                          ),
+                        )
+                      }
+                      placeholder="提示词模板，支持 {{input}} 与 {{steps.<key>.output}}"
+                      className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink"
+                    />
+                  )}
                 </div>
               ))}
             </div>
@@ -379,6 +421,9 @@ export function WorkflowView({
                             {st.kind === "human_gate" && (
                               <UserCheck className="h-3.5 w-3.5 shrink-0 text-warning" />
                             )}
+                            {st.kind === "tool" && (
+                              <Wrench className="h-3.5 w-3.5 shrink-0 text-info" />
+                            )}
                             <span className="truncate text-xs font-medium text-ink">
                               {st.title}
                             </span>
@@ -386,6 +431,15 @@ export function WorkflowView({
                           </div>
                           <span className="font-mono text-2xs text-ink-muted">{st.status}</span>
                         </div>
+                        {st.kind === "tool" && st.tool_name && (
+                          <div
+                            data-testid={`workflow-run-tool-name-${st.step_key}`}
+                            className="truncate rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-info w-fit"
+                          >
+                            <Wrench className="mr-1 inline h-2.5 w-2.5" />
+                            {st.tool_name}
+                          </div>
+                        )}
                         {st.target_thread_id && (
                           <button
                             type="button"

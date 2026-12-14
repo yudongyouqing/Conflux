@@ -5,6 +5,7 @@ import type {
   PluginScope,
   PluginSettingView,
   PluginThemePalette,
+  PluginViewInfo,
   ResolvedPluginTheme,
 } from "@conflux/shared";
 import {
@@ -13,6 +14,7 @@ import {
   Check,
   Folder,
   KeyRound,
+  LayoutDashboard,
   Loader2,
   Palette,
   Plus,
@@ -28,8 +30,14 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "../api";
-import { usePluginInventory, usePluginSettings, useToolApprovals } from "../hooks";
+import {
+  usePluginInventory,
+  usePluginSettings,
+  usePluginViews,
+  useToolApprovals,
+} from "../hooks";
 import { applyPluginTheme, type PluginThemeInput } from "../theme";
+import { PluginViewRenderer } from "./PluginViewRenderer";
 import { ToolsSystemView } from "./ToolsSystemView";
 
 const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
@@ -356,6 +364,98 @@ export interface PluginsViewProps {
   activePluginThemeId?: string | null;
 }
 
+const VIEW_RENDERER_LABEL: Record<PluginViewInfo["renderer"], string> = {
+  declarative: "声明式",
+  "web-component": "Web Component",
+};
+
+/** 面板预览：enabled executable 插件贡献的轻量 UI 面板（声明式 + Shadow DOM）。 */
+function PluginViewsPanel() {
+  const viewsQuery = usePluginViews(true);
+  const views = useMemo(() => viewsQuery.data?.views ?? [], [viewsQuery.data]);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const selected = useMemo<PluginViewInfo | null>(() => {
+    if (views.length === 0) return null;
+    if (selectedKey) {
+      const found = views.find((v) => `${v.plugin_id}:${v.id}` === selectedKey);
+      if (found) return found;
+    }
+    return views[0];
+  }, [views, selectedKey]);
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
+      <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
+        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3">
+          <LayoutDashboard className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+          <span className="truncate text-xs font-semibold text-ink-muted">面板预览</span>
+        </div>
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
+          {viewsQuery.isLoading ? (
+            <div className="py-10 text-center text-xs text-ink-faint">正在加载插件面板…</div>
+          ) : views.length === 0 ? (
+            <div className="py-10 text-center text-xs text-ink-faint">
+              没有已启用插件贡献的面板
+            </div>
+          ) : (
+            views.map((view) => {
+              const active = selected !== null && selected.plugin_id === view.plugin_id && selected.id === view.id;
+              return (
+                <button
+                  key={`${view.plugin_id}:${view.id}`}
+                  type="button"
+                  data-testid={`plugin-view-row-${view.plugin_id}-${view.id}`}
+                  onClick={() => setSelectedKey(`${view.plugin_id}:${view.id}`)}
+                  className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                    active
+                      ? "border-line-strong bg-tile-active text-ink"
+                      : "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-semibold text-ink">{view.title}</span>
+                    <span className="shrink-0 rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
+                      {VIEW_RENDERER_LABEL[view.renderer]}
+                    </span>
+                  </div>
+                  <span className="truncate font-mono text-2xs text-ink-faint">
+                    {view.plugin_id} · {view.id}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex h-10 shrink-0 items-center border-b border-line bg-paper px-4">
+          <span className="truncate text-xs font-semibold text-ink">
+            {selected ? `${selected.title}（${selected.plugin_name}）` : "插件面板"}
+          </span>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {selected ? (
+            <PluginViewRenderer
+              key={`${selected.plugin_id}:${selected.id}`}
+              pluginId={selected.plugin_id}
+              view={selected}
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+              <LayoutDashboard className="h-7 w-7 text-ink-faint" />
+              <div className="text-sm font-medium text-ink">选择一个插件面板预览</div>
+              <p className="max-w-sm text-xs text-ink-faint">
+                声明式面板由 Conflux 原生渲染（零插件 JS）；Web Component 面板在 Shadow DOM
+                隔离环境中挂载并继承语义设计令牌。
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function PluginsView({
   onBackToWorkspace,
   onApplyPluginTheme,
@@ -369,7 +469,7 @@ export function PluginsView({
   const toolApprovalsQuery = useToolApprovals(true);
   const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
 
-  const [sectionTab, setSectionTab] = useState<"plugins" | "tools">("plugins");
+  const [sectionTab, setSectionTab] = useState<"plugins" | "tools" | "views">("plugins");
   const [scopeFilter, setScopeFilter] = useState<PluginScope | "all">("all");
   const [search, setSearch] = useState("");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
@@ -657,6 +757,19 @@ export function PluginsView({
               </span>
             )}
           </button>
+          <button
+            type="button"
+            data-testid="plugins-section-tab-views"
+            onClick={() => setSectionTab("views")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "views"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <LayoutDashboard className="h-3.5 w-3.5" />
+            面板预览 / Views
+          </button>
         </div>
         {onBackToWorkspace && (
           <button
@@ -673,6 +786,8 @@ export function PluginsView({
 
       {sectionTab === "tools" ? (
         <ToolsSystemView initialTab="tools" />
+      ) : sectionTab === "views" ? (
+        <PluginViewsPanel />
       ) : (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
       {/* Contextual Left Sidebar: scope filter + search + plugin list */}

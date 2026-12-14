@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 32;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -368,6 +368,8 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
   target_thread_id TEXT,
   prompt_template TEXT NOT NULL DEFAULT '',
   include_handoff INTEGER NOT NULL DEFAULT 0,
+  tool_name       TEXT,
+  tool_input_json TEXT,
   status          TEXT NOT NULL DEFAULT 'pending',
   message_id      INTEGER REFERENCES messages(id) ON DELETE SET NULL,
   output          TEXT,
@@ -563,6 +565,16 @@ export function openDb(config: Config): DB {
     }
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
+    }
+    const workflowStepCols = new Set(
+      (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    // Deterministic tool steps: namespaced tool + interpolated JSON input.
+    if (!workflowStepCols.has("tool_name")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_name TEXT`);
+    }
+    if (!workflowStepCols.has("tool_input_json")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
     }
     const edgeCols = new Set(
       (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),

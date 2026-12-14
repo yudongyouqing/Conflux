@@ -72,6 +72,27 @@
           "additionalProperties": false
         }
       }
-    ]
+    ],
+    "commands": [
+      {
+        "name": "github-pr",
+        "title": "查看 GitHub Pull Requests",
+        "description": "列出当前仓库的开放 Pull Requests；参数可传 owner/repo 覆盖默认仓库。",
+        "argumentHint": "[owner/repo]",
+        "slashCommand": true
+      }
+    ],
+    "views": [
+      {
+        "id": "github.prs",
+        "title": "GitHub Pull Requests",
+        "location": "plugins-panel",
+        "renderer": "declarative",
+        "icon": "git-pull-request"
+      }
+    ],
+    "hooks": {
+      "events": ["tool.executed"]
+    }
   }
 }

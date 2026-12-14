@@ -2,10 +2,18 @@ import { execFile, fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { PluginManifest, PluginSettingDefinition, PluginToolContribution } from "@conflux/shared";
+import type {
+  LiveEventEnvelope,
+  PluginDeclarativeViewModel,
+  PluginHookEvent,
+  PluginManifest,
+  PluginSettingDefinition,
+  PluginToolContribution,
+} from "@conflux/shared";
+import { PLUGIN_HOOK_EVENT_ALLOWLIST } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
-import { publishLiveEvent } from "./event-bus.js";
+import { publishLiveEvent, subscribeLiveEvents } from "./event-bus.js";
 import { logger } from "../log.js";
 import {
   findDiscoveredPlugin,
@@ -19,6 +27,8 @@ import type { PluginSecretsStore } from "./plugin-secrets.js";
 import type { ToolRegistry } from "./tools.js";
 import {
   RpcPeer,
+  type CommandInvokeParams,
+  type CommandInvokeResult,
   type PluginActivateParams,
   type PluginActivateResult,
   type RpcMessage,
@@ -30,6 +40,8 @@ import {
   type SdkWorkspaceGetGitRemoteRepoParams,
   type ToolInvokeParams,
   type ToolInvokeResult,
+  type ViewRenderParams,
+  type ViewRenderResult,
 } from "./extension-host-protocol.js";
 
 /**
@@ -48,6 +60,8 @@ const execFileAsync = promisify(execFile);
 
 const ACTIVATE_TIMEOUT_MS = 60_000;
 const TOOL_INVOKE_TIMEOUT_MS = 10 * 60_000;
+const COMMAND_INVOKE_TIMEOUT_MS = 5 * 60_000;
+const VIEW_RENDER_TIMEOUT_MS = 60_000;
 const HTTP_FETCH_TIMEOUT_MS = 30_000;
 const HTTP_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const DISPOSE_GRACE_MS = 1_500;
@@ -115,6 +129,14 @@ function urlMatchesPrefix(href: string, prefix: string): boolean {
 interface ActivePluginState {
   tools: string[];
   manifest: PluginManifest;
+  /** Allowlisted events the manifest declared via contributes.hooks.events. */
+  hookEvents: Set<string>;
+}
+
+/** Filter a manifest's hook events down to the delivery allowlist. */
+function declaredHookEvents(manifest: PluginManifest): Set<string> {
+  const events = manifest.contributes?.hooks?.events ?? [];
+  return new Set(events.filter((ev): ev is PluginHookEvent => (PLUGIN_HOOK_EVENT_ALLOWLIST as readonly string[]).includes(ev)));
 }
 
 export class ExtensionHost {
@@ -132,6 +154,7 @@ export class ExtensionHost {
   private expectingExit = false;
   private lastCrashAt = 0;
   private consecutiveFailures = 0;
+  private readonly unsubscribeEvents: () => void;
 
   constructor(opts: ExtensionHostOptions) {
     this.db = opts.db;
@@ -139,6 +162,29 @@ export class ExtensionHost {
     this.secrets = opts.secrets;
     this.pluginOpts = opts.homeDir !== undefined ? { homeDir: opts.homeDir } : {};
     this.baseBackoffMs = Math.max(0, opts.crashBackoffMs ?? 1_000);
+    // Read-only event hooks: dispatch matching allowlisted events as
+    // non-blocking JSON-RPC notifications to active plugins that declared
+    // them. Every failure is isolated so publishLiveEvent never breaks.
+    this.unsubscribeEvents = subscribeLiveEvents((ev) => this.dispatchEventToPlugins(ev));
+  }
+
+  private dispatchEventToPlugins(ev: LiveEventEnvelope): void {
+    if (this.disposed || this.activePlugins.size === 0 || !this.peer) return;
+    for (const [pluginId, state] of this.activePlugins) {
+      if (!state.hookEvents.has(ev.type)) continue;
+      try {
+        this.peer.notify("hook.event", {
+          pluginId,
+          event: ev.type,
+          payload: ev.payload,
+        });
+      } catch (err) {
+        logger.debug(
+          { err, plugin: pluginId, event: ev.type },
+          "plugin hook delivery failed (isolated)",
+        );
+      }
+    }
   }
 
   // -- worker lifecycle --------------------------------------------------------
@@ -436,7 +482,11 @@ export class ExtensionHost {
       throw makeErr(message);
     }
     const registered = this.registerPluginTools(plugin, new Set(result.registeredTools ?? []));
-    this.activePlugins.set(plugin.entry.id, { tools: registered, manifest });
+    this.activePlugins.set(plugin.entry.id, {
+      tools: registered,
+      manifest,
+      hookEvents: declaredHookEvents(manifest),
+    });
     this.clearPluginError(plugin.entry.id);
     publishLiveEvent({
       type: "plugin.updated",
@@ -547,6 +597,63 @@ export class ExtensionHost {
     // Raw output only: the gateway derives its own audit summary. The worker
     // contract keeps textSummary for richer envelopes in later phases.
     return result?.output ?? null;
+  }
+
+  /**
+   * Execute one plugin command handler registered via
+   * `ctx.commands.register(name, fn)` inside the worker.
+   */
+  async invokeCommand(
+    pluginId: string,
+    commandName: string,
+    args: string,
+    context: { workdir: string | null; threadId: string | null },
+  ): Promise<CommandInvokeResult> {
+    if (!this.activePlugins.has(pluginId)) {
+      throw makeErr(`PLUGIN_NOT_ACTIVE: 插件未激活：${pluginId}`, {
+        statusCode: 409,
+        errorCode: "PLUGIN_NOT_ACTIVE",
+      });
+    }
+    await this.ensureWorker();
+    const params: CommandInvokeParams = {
+      pluginId,
+      commandName,
+      args: args ?? "",
+      context: { workdir: context.workdir, threadId: context.threadId },
+    };
+    return (await this.peer!.request(
+      "command.invoke",
+      params as unknown as Record<string, unknown>,
+      COMMAND_INVOKE_TIMEOUT_MS,
+    )) as CommandInvokeResult;
+  }
+
+  /** Render one declarative view model via the plugin's registered handler. */
+  async renderView(
+    pluginId: string,
+    viewId: string,
+    context: { workdir: string | null },
+  ): Promise<PluginDeclarativeViewModel | null> {
+    if (!this.activePlugins.has(pluginId)) {
+      throw makeErr(`PLUGIN_NOT_ACTIVE: 插件未激活：${pluginId}`, {
+        statusCode: 409,
+        errorCode: "PLUGIN_NOT_ACTIVE",
+      });
+    }
+    await this.ensureWorker();
+    const params: ViewRenderParams = { pluginId, viewId, context: { workdir: context.workdir } };
+    const result = (await this.peer!.request(
+      "view.render",
+      params as unknown as Record<string, unknown>,
+      VIEW_RENDER_TIMEOUT_MS,
+    )) as ViewRenderResult;
+    if (typeof result?.error === "string" && result.error) {
+      throw makeErr(`PLUGIN_VIEW_FAILED: ${viewId}：${result.error}`, {
+        errorCode: "PLUGIN_VIEW_FAILED",
+      });
+    }
+    return (result?.model ?? null) as PluginDeclarativeViewModel | null;
   }
 
   // -- inventory sync ------------------------------------------------------------
@@ -739,6 +846,7 @@ export class ExtensionHost {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubscribeEvents();
     const child = this.child;
     for (const pluginId of [...this.activePlugins.keys()]) {
       this.unregisterPluginTools(pluginId);

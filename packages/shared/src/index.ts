@@ -59,7 +59,7 @@ export type MessageStatus =
 
 export type RoomTaskStatus = "pending" | "running" | "done" | "failed";
 
-export type WorkflowStepKind = "agent" | "human_gate";
+export type WorkflowStepKind = "agent" | "human_gate" | "tool";
 
 export type WorkflowRunStatus =
   | "pending"
@@ -87,6 +87,9 @@ export type LiveEventType =
   | "room.message"
   | "room.task"
   | "workflow.updated"
+  | "workflow.run.created"
+  | "workflow.run.updated"
+  | "workflow.step.updated"
   | "context.updated"
   | "git.dirty"
   | "mica.updated"
@@ -709,6 +712,13 @@ export interface WorkflowStepDefinition {
   target_thread_id?: string | null;
   prompt_template: string;
   include_handoff?: boolean;
+  /** Tool step only: dotted namespaced tool invoked through the ToolRegistry. */
+  tool_name?: string | null;
+  /**
+   * Tool step only: JSON object template interpolated with `{{input}}` and
+   * `{{steps.<key>.output}}` before invocation. Empty string means `{}`.
+   */
+  tool_input_json?: string | null;
 }
 
 export interface WorkflowDefinition {
@@ -738,6 +748,8 @@ export interface WorkflowStepState {
   error: string | null;
   started_at: string | null;
   completed_at: string | null;
+  tool_name: string | null;
+  tool_input_json: string | null;
 }
 
 export interface WorkflowRun {
@@ -1087,7 +1099,7 @@ export interface ToggleSkillRequest {
 
 // ---- Native `/` Slash Commands & Skills Autocomplete ----
 
-export type SlashCommandSource = "runtime" | "skill" | "host";
+export type SlashCommandSource = "runtime" | "skill" | "host" | "plugin";
 
 export interface SlashCommandItem {
   name: string;
@@ -1096,6 +1108,8 @@ export interface SlashCommandItem {
   source: SlashCommandSource;
   scope?: SkillScope | null;
   native_rpc?: boolean;
+  /** Contributing plugin id (present when source is "plugin"). */
+  plugin_id?: string | null;
 }
 
 export interface ThreadCommandsResponse {
@@ -1173,6 +1187,174 @@ export interface PluginToolContribution {
   timeoutMs?: number;
 }
 
+// ---- Plugin System: commands, lightweight views & read-only event hooks ----
+
+/** Events executable plugins may subscribe to via `contributes.hooks.events`. */
+export const PLUGIN_HOOK_EVENT_ALLOWLIST = [
+  "thread.updated",
+  "workflow.run.created",
+  "workflow.run.updated",
+  "workflow.step.updated",
+  "tool.executed",
+  "plugin.updated",
+] as const;
+
+export type PluginHookEvent = (typeof PLUGIN_HOOK_EVENT_ALLOWLIST)[number];
+
+/** Command contribution declared by an executable plugin manifest. */
+export interface PluginCommandContribution {
+  /** Slash/palette name without the leading slash, e.g. "github-pr". */
+  name: string;
+  title: string;
+  description?: string;
+  argumentHint?: string;
+  /** Surfaced in `/` slash commands and the palette when not false. */
+  slashCommand?: boolean;
+  /**
+   * Dotted namespaced tool executed through the ToolRegistry
+   * (`callerKind: "command"`) when no registered handler exists.
+   */
+  toolName?: string;
+}
+
+/** Where a contributed plugin panel is surfaced. */
+export type PluginViewLocation = "right-inspector" | "plugins-panel";
+
+/** How a contributed plugin panel renders. */
+export type PluginViewRendererKind = "declarative" | "web-component";
+
+/** Lightweight UI panel contribution declared by an executable plugin manifest. */
+export interface PluginViewContribution {
+  /** Stable id unique inside the plugin, e.g. "github.prs". */
+  id: string;
+  title: string;
+  location: PluginViewLocation;
+  renderer: PluginViewRendererKind;
+  /** web-component only: ESM file inside the plugin directory defining the element. */
+  uiFile?: string;
+  /** web-component only: custom element tag, e.g. "github-prs-panel". */
+  tagName?: string;
+  icon?: string;
+}
+
+/** Read-only event subscriptions declared by an executable plugin manifest. */
+export interface PluginHooksContribution {
+  events: PluginHookEvent[];
+}
+
+/** Declarative view model primitives rendered natively by the web console. */
+export interface PluginViewListItem {
+  label: string;
+  description?: string;
+  badge?: string;
+  href?: string;
+}
+
+export interface PluginListSection {
+  type: "list";
+  title?: string;
+  items: PluginViewListItem[];
+}
+
+export interface PluginTableSection {
+  type: "table";
+  title?: string;
+  columns: string[];
+  rows: Array<Array<string | number | null>>;
+}
+
+export interface PluginKvSection {
+  type: "kv";
+  title?: string;
+  entries: Array<{ key: string; value: string }>;
+}
+
+export interface PluginMarkdownSection {
+  type: "markdown";
+  title?: string;
+  markdown: string;
+}
+
+export interface PluginEmptySection {
+  type: "empty";
+  title?: string;
+  message: string;
+}
+
+export type PluginViewSection =
+  | PluginListSection
+  | PluginTableSection
+  | PluginKvSection
+  | PluginMarkdownSection
+  | PluginEmptySection;
+
+/** Action button wired to a plugin command or tool invocation. */
+export interface PluginViewAction {
+  id: string;
+  label: string;
+  /** Plugin command to run (`POST /plugins/:id/commands/:name/run`). */
+  command?: string;
+  /** Tool to invoke through the gateway instead of a command. */
+  tool?: string;
+  input?: Record<string, unknown>;
+}
+
+/** Zero-JS view model returned by `view.render` for declarative panels. */
+export interface PluginDeclarativeViewModel {
+  title?: string;
+  subtitle?: string;
+  sections: PluginViewSection[];
+  actions?: PluginViewAction[];
+}
+
+/** One enabled plugin's command as aggregated over HTTP. */
+export interface PluginCommandInfo {
+  plugin_id: string;
+  plugin_name: string;
+  name: string;
+  title: string;
+  description: string | null;
+  argument_hint: string | null;
+  slash_command: boolean;
+  tool_name: string | null;
+}
+
+export interface PluginCommandsResponse {
+  commands: PluginCommandInfo[];
+}
+
+export interface PluginCommandRunRequest {
+  /** Raw argument text handed to the handler (or parsed as tool input JSON). */
+  args?: string;
+  /** Calling thread whose workdir scopes the command execution. */
+  thread_id?: string | null;
+}
+
+export interface PluginCommandRunResponse {
+  plugin_id: string;
+  command: string;
+  mode: "handler" | "tool";
+  ok: boolean;
+  output: unknown;
+  message: string | null;
+}
+
+/** One enabled plugin's view contribution as aggregated over HTTP. */
+export interface PluginViewInfo extends PluginViewContribution {
+  plugin_id: string;
+  plugin_name: string;
+}
+
+export interface PluginViewsResponse {
+  views: PluginViewInfo[];
+}
+
+export interface PluginViewRenderResponse {
+  plugin_id: string;
+  view_id: string;
+  model: PluginDeclarativeViewModel | null;
+}
+
 export interface PluginManifest {
   /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
   id: string;
@@ -1194,7 +1376,9 @@ export interface PluginManifest {
     themes?: PluginThemeContribution[];
     settings?: PluginSettingDefinition[];
     tools?: PluginToolContribution[];
-    // commands / views / hooks are reserved for later phases.
+    commands?: PluginCommandContribution[];
+    views?: PluginViewContribution[];
+    hooks?: PluginHooksContribution;
   };
 }
 
@@ -1209,7 +1393,10 @@ export interface PluginValidationIssue {
     | "CSS_TOO_LARGE"
     | "PERMISSIONS_INVALID"
     | "SETTINGS_INVALID"
-    | "TOOLS_INVALID";
+    | "TOOLS_INVALID"
+    | "COMMANDS_INVALID"
+    | "VIEWS_INVALID"
+    | "HOOKS_INVALID";
   message: string;
 }
 
@@ -1234,6 +1421,8 @@ export interface PluginInventoryEntry {
   theme_count: number;
   tool_count: number;
   settings_count: number;
+  command_count: number;
+  view_count: number;
   /** Declared manifest permissions (informational for the UI). */
   permissions: string[];
   /**

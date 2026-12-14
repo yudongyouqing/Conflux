@@ -508,6 +508,31 @@ export function useThreadCommands(threadId: string | null, enabled = true) {
   });
 }
 
+/** Lightweight views contributed by enabled executable plugins. */
+export function usePluginViews(enabled = true) {
+  return useQuery({
+    queryKey: ["plugin-views"],
+    queryFn: api.listPluginViews,
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
+/** Declarative view model for one plugin panel (re-rendered on demand). */
+export function usePluginViewModel(
+  key: { pluginId: string; viewId: string; workdir?: string | null } | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["plugin-view-model", key?.pluginId ?? "", key?.viewId ?? "", key?.workdir ?? ""],
+    queryFn: () => api.getPluginViewRender(key!.pluginId, key!.viewId, key?.workdir ?? null),
+    enabled: key !== null && enabled,
+    retry: false,
+    staleTime: 0,
+  });
+}
+
 export function useInvalidateWorkspace() {
   const qc = useQueryClient();
   return () => {

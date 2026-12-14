@@ -287,6 +287,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     ...(pluginsHomeDir ? { homeDir: pluginsHomeDir } : {}),
     extensionHost,
     secrets: pluginSecrets,
+    toolRegistry,
   });
   // The registry travels explicitly: two servers in one process (tests) must
   // never route /tools through the other server's gateway.

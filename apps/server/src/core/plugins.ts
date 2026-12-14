@@ -14,6 +14,10 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import type {
   CreatePluginThemeRequest,
+  PluginCommandContribution,
+  PluginCommandInfo,
+  PluginHookEvent,
+  PluginHooksContribution,
   PluginInventoryEntry,
   PluginInventoryResponse,
   PluginKind,
@@ -24,11 +28,14 @@ import type {
   PluginThemePalette,
   PluginToolContribution,
   PluginValidationIssue,
+  PluginViewContribution,
+  PluginViewInfo,
   ResolvedPluginTheme,
   TogglePluginRequest,
   TrustPluginRequest,
   UpdatePluginThemeRequest,
 } from "@conflux/shared";
+import { PLUGIN_HOOK_EVENT_ALLOWLIST } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
@@ -43,6 +50,8 @@ export interface PluginManagerOptions {
 export const MANIFEST_FILE = "conflux-plugin.json";
 export const DEFAULT_CSS_FILE = "styles.css";
 export const MAX_CSS_BYTES = 128 * 1024;
+/** Hard ceiling for one web-component ESM asset served over HTTP. */
+export const MAX_VIEW_ASSET_BYTES = 256 * 1024;
 
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 const THEME_COLOR_KEYS: Array<keyof PluginThemePalette> = [
@@ -326,6 +335,110 @@ function validateToolContribution(
   };
 }
 
+/** Slash/palette command name (no leading slash, no dots). */
+const COMMAND_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+
+/** Custom element tag must be lowercase with at least one inner hyphen. */
+const VIEW_TAG_NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
+
+function validateCommandContribution(
+  value: unknown,
+): { command: PluginCommandContribution | null; message: string | null } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { command: null, message: "命令贡献必须是对象" };
+  }
+  const src = value as Record<string, unknown>;
+  const name = typeof src.name === "string" ? src.name.trim().replace(/^\/+/, "") : "";
+  if (!COMMAND_NAME_RE.test(name)) {
+    return { command: null, message: `命令名非法（字母开头，可含数字/下划线/连字符）：${JSON.stringify(src.name ?? null)}` };
+  }
+  const title = typeof src.title === "string" ? src.title.trim() : "";
+  if (!title) return { command: null, message: `命令 ${name} 缺少 title` };
+  if (src.slashCommand !== undefined && typeof src.slashCommand !== "boolean") {
+    return { command: null, message: `命令 ${name} 的 slashCommand 必须是布尔值` };
+  }
+  if (src.toolName !== undefined && (typeof src.toolName !== "string" || !TOOL_CONTRIB_NAME_RE.test(src.toolName.trim()))) {
+    return { command: null, message: `命令 ${name} 的 toolName 必须是带命名空间的点分工具名` };
+  }
+  return {
+    command: {
+      name,
+      title,
+      ...(typeof src.description === "string" && src.description.trim()
+        ? { description: src.description.trim() }
+        : {}),
+      ...(typeof src.argumentHint === "string" && src.argumentHint.trim()
+        ? { argumentHint: src.argumentHint.trim() }
+        : {}),
+      ...(src.slashCommand !== undefined ? { slashCommand: src.slashCommand } : {}),
+      ...(typeof src.toolName === "string" && src.toolName.trim()
+        ? { toolName: src.toolName.trim() }
+        : {}),
+    },
+    message: null,
+  };
+}
+
+function validateViewContribution(
+  value: unknown,
+): { view: PluginViewContribution | null; message: string | null } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { view: null, message: "视图贡献必须是对象" };
+  }
+  const src = value as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!THEME_ID_RE.test(id)) {
+    return { view: null, message: `视图 id 非法：${JSON.stringify(src.id ?? null)}` };
+  }
+  const title = typeof src.title === "string" ? src.title.trim() : "";
+  if (!title) return { view: null, message: `视图 ${id} 缺少 title` };
+  if (src.location !== "right-inspector" && src.location !== "plugins-panel") {
+    return { view: null, message: `视图 ${id} 的 location 必须是 right-inspector 或 plugins-panel` };
+  }
+  if (src.renderer !== "declarative" && src.renderer !== "web-component") {
+    return { view: null, message: `视图 ${id} 的 renderer 必须是 declarative 或 web-component` };
+  }
+  if (src.uiFile !== undefined && (typeof src.uiFile !== "string" || !isSafeRelativePath(src.uiFile.trim()))) {
+    return { view: null, message: `视图 ${id} 的 uiFile 必须是插件目录内的安全相对路径` };
+  }
+  if (src.tagName !== undefined && (typeof src.tagName !== "string" || !VIEW_TAG_NAME_RE.test(src.tagName.trim()))) {
+    return { view: null, message: `视图 ${id} 的 tagName 必须是含连字符的小写自定义元素名` };
+  }
+  if (src.renderer === "web-component" && (typeof src.uiFile !== "string" || !src.uiFile.trim() || typeof src.tagName !== "string" || !src.tagName.trim())) {
+    return { view: null, message: `web-component 视图 ${id} 必须同时提供 uiFile 与 tagName` };
+  }
+  return {
+    view: {
+      id,
+      title,
+      location: src.location,
+      renderer: src.renderer,
+      ...(typeof src.uiFile === "string" && src.uiFile.trim() ? { uiFile: src.uiFile.trim() } : {}),
+      ...(typeof src.tagName === "string" && src.tagName.trim() ? { tagName: src.tagName.trim() } : {}),
+      ...(typeof src.icon === "string" && src.icon.trim() ? { icon: src.icon.trim() } : {}),
+    },
+    message: null,
+  };
+}
+
+function validateHooksContribution(
+  value: unknown,
+): { hooks: PluginHooksContribution | null; message: string | null } {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray((value as { events?: unknown }).events)) {
+    return { hooks: null, message: "contributes.hooks 必须是包含 events 数组的对象" };
+  }
+  const allowlist: readonly string[] = PLUGIN_HOOK_EVENT_ALLOWLIST;
+  const events: PluginHookEvent[] = [];
+  for (const raw of (value as { events: unknown[] }).events) {
+    if (typeof raw !== "string" || !allowlist.includes(raw.trim())) {
+      return { hooks: null, message: `hooks.events 条目不在允许列表内：${JSON.stringify(raw ?? null)}` };
+    }
+    const ev = raw.trim() as PluginHookEvent;
+    if (!events.includes(ev)) events.push(ev);
+  }
+  return { hooks: { events }, message: null };
+}
+
 /** Permission tokens: `name:detail` where detail may be a URL prefix (`network:https://host`). */
 const PERMISSION_RE = /^[a-z0-9][a-z0-9.:/-]*$/i;
 
@@ -405,6 +518,9 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
   const themes: PluginThemeContribution[] = [];
   const settings: PluginSettingDefinition[] = [];
   const tools: PluginToolContribution[] = [];
+  const commands: PluginCommandContribution[] = [];
+  const views: PluginViewContribution[] = [];
+  let hooks: PluginHooksContribution | null = null;
   const contributes = src.contributes;
   if (contributes !== undefined) {
     if (!contributes || typeof contributes !== "object" || Array.isArray(contributes)) {
@@ -468,6 +584,56 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
           }
         }
       }
+      if (c.commands !== undefined) {
+        if (!Array.isArray(c.commands)) {
+          issues.push(issue("COMMANDS_INVALID", "contributes.commands 必须是数组"));
+        } else {
+          if (kind !== "executable") {
+            issues.push(issue("COMMANDS_INVALID", "contributes.commands 仅允许出现在 executable 插件中"));
+          }
+          for (const rawCommand of c.commands) {
+            const guard = validateCommandContribution(rawCommand);
+            if (!guard.command) {
+              issues.push(issue("COMMANDS_INVALID", guard.message ?? "命令项非法"));
+              continue;
+            }
+            if (commands.some((existing) => existing.name === guard.command!.name)) {
+              issues.push(issue("COMMANDS_INVALID", `命令名重复：${guard.command!.name}`));
+              continue;
+            }
+            commands.push(guard.command);
+          }
+        }
+      }
+      if (c.views !== undefined) {
+        if (!Array.isArray(c.views)) {
+          issues.push(issue("VIEWS_INVALID", "contributes.views 必须是数组"));
+        } else {
+          if (kind !== "executable") {
+            issues.push(issue("VIEWS_INVALID", "contributes.views 仅允许出现在 executable 插件中"));
+          }
+          for (const rawView of c.views) {
+            const guard = validateViewContribution(rawView);
+            if (!guard.view) {
+              issues.push(issue("VIEWS_INVALID", guard.message ?? "视图项非法"));
+              continue;
+            }
+            if (views.some((existing) => existing.id === guard.view!.id)) {
+              issues.push(issue("VIEWS_INVALID", `视图 id 重复：${guard.view!.id}`));
+              continue;
+            }
+            views.push(guard.view);
+          }
+        }
+      }
+      if (c.hooks !== undefined) {
+        const guard = validateHooksContribution(c.hooks);
+        if (!guard.hooks) {
+          issues.push(issue("HOOKS_INVALID", guard.message ?? "hooks 非法"));
+        } else {
+          hooks = guard.hooks;
+        }
+      }
     }
   }
   if (tools.length > 0 && kind === "executable" && !main) {
@@ -490,12 +656,15 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
     ...(main ? { main } : {}),
     ...(permissions.length > 0 ? { permissions } : {}),
     ...(activationEvents.length > 0 ? { activationEvents } : {}),
-    ...(themes.length > 0 || settings.length > 0 || tools.length > 0
+    ...(themes.length > 0 || settings.length > 0 || tools.length > 0 || commands.length > 0 || views.length > 0 || hooks !== null
       ? {
           contributes: {
             ...(themes.length > 0 ? { themes } : {}),
             ...(settings.length > 0 ? { settings } : {}),
             ...(tools.length > 0 ? { tools } : {}),
+            ...(commands.length > 0 ? { commands } : {}),
+            ...(views.length > 0 ? { views } : {}),
+            ...(hooks !== null ? { hooks } : {}),
           },
         }
       : {}),
@@ -588,6 +757,37 @@ function resolveConfinedCssFile(
     return { path: null, issues: [issue("CSS_TOO_LARGE", `cssFile 超过 128 KB 上限（${st.size} 字节）`)] };
   }
   return { path: fileReal, issues: [] };
+}
+
+/**
+ * Resolve a web-component `uiFile` strictly inside the plugin directory and
+ * under the 256 KB serving ceiling. Rejects the same escape hatches as CSS
+ * files: `..` traversal, absolute paths, symlink escapes, oversized payloads.
+ */
+export function resolveConfinedViewAsset(
+  pluginDir: string,
+  uiFile: string,
+): { path: string | null; error: string | null } {
+  if (!pluginDir || !isSafeRelativePath(uiFile)) {
+    return { path: null, error: `uiFile 必须是插件目录内的安全相对路径，收到：${JSON.stringify(uiFile)}` };
+  }
+  const pluginReal = realPathOrNull(pluginDir);
+  if (!pluginReal) return { path: null, error: "插件目录不存在" };
+  const resolved = resolve(pluginDir, uiFile);
+  if (!isPathInside(resolved, pluginDir)) {
+    return { path: null, error: `uiFile 解析后越出插件目录：${uiFile}` };
+  }
+  const fileReal = realPathOrNull(resolved);
+  if (!fileReal) return { path: null, error: `uiFile 不存在：${uiFile}` };
+  if (!isPathInside(fileReal, pluginReal)) {
+    return { path: null, error: `uiFile 符号链接越出插件目录：${uiFile}` };
+  }
+  const st = statSync(fileReal);
+  if (!st.isFile()) return { path: null, error: `uiFile 不是普通文件：${uiFile}` };
+  if (st.size > MAX_VIEW_ASSET_BYTES) {
+    return { path: null, error: `uiFile 超过 256 KB 上限（${st.size} 字节）` };
+  }
+  return { path: fileReal, error: null };
 }
 
 function writeFileAtomic(file: string, content: string): void {
@@ -690,6 +890,8 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
         theme_count: def.manifest.contributes?.themes?.length ?? 0,
         tool_count: 0,
         settings_count: 0,
+        command_count: 0,
+        view_count: 0,
         permissions: def.manifest.permissions ?? [],
         trusted: state?.trusted ?? defaultTrusted("builtin"),
         trust_required: false,
@@ -785,6 +987,8 @@ function scanDirectory(
           theme_count: manifest?.contributes?.themes?.length ?? 0,
           tool_count: manifest?.contributes?.tools?.length ?? 0,
           settings_count: manifest?.contributes?.settings?.length ?? 0,
+          command_count: manifest?.contributes?.commands?.length ?? 0,
+          view_count: manifest?.contributes?.views?.length ?? 0,
           permissions: manifest?.permissions ?? [],
           trusted: state?.trusted ?? defaultTrusted(scope),
           trust_required: trustRequired,
@@ -897,6 +1101,69 @@ export function listPluginInventory(
     themes: resolveThemes(loaded),
     scanned_at: nowIso(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Command / view aggregation (enabled plugins only)
+// ---------------------------------------------------------------------------
+
+/** Enabled + valid discovered plugins, most specific scope first per id. */
+function enabledExecutablePlugins(db: DB, opts: PluginManagerOptions): Array<{
+  entry: PluginInventoryEntry;
+  manifest: PluginManifest;
+}> {
+  const byId = new Map<string, { entry: PluginInventoryEntry; manifest: PluginManifest }>();
+  const loaded = scanPlugins(db, opts).sort(
+    (a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope],
+  );
+  for (const plugin of loaded) {
+    if (byId.has(plugin.entry.id)) continue;
+    if (!plugin.entry.enabled || !plugin.entry.valid || !plugin.manifest) continue;
+    if (plugin.manifest.kind !== "executable") continue;
+    byId.set(plugin.entry.id, { entry: plugin.entry, manifest: plugin.manifest });
+  }
+  return [...byId.values()].sort((a, b) => a.entry.id.localeCompare(b.entry.id));
+}
+
+/** Commands contributed by enabled executable plugins (HTTP + palette). */
+export function listPluginCommands(db: DB, opts: PluginManagerOptions = {}): PluginCommandInfo[] {
+  const out: PluginCommandInfo[] = [];
+  for (const { entry, manifest } of enabledExecutablePlugins(db, opts)) {
+    for (const command of manifest.contributes?.commands ?? []) {
+      out.push({
+        plugin_id: entry.id,
+        plugin_name: entry.name,
+        name: command.name,
+        title: command.title,
+        description: command.description ?? null,
+        argument_hint: command.argumentHint ?? null,
+        slash_command: command.slashCommand !== false,
+        tool_name: command.toolName ?? null,
+      });
+    }
+  }
+  return out;
+}
+
+/** Lightweight views contributed by enabled executable plugins. */
+export function listPluginViews(db: DB, opts: PluginManagerOptions = {}): PluginViewInfo[] {
+  const out: PluginViewInfo[] = [];
+  for (const { entry, manifest } of enabledExecutablePlugins(db, opts)) {
+    for (const view of manifest.contributes?.views ?? []) {
+      out.push({
+        plugin_id: entry.id,
+        plugin_name: entry.name,
+        id: view.id,
+        title: view.title,
+        location: view.location,
+        renderer: view.renderer,
+        ...(view.uiFile !== undefined ? { uiFile: view.uiFile } : {}),
+        ...(view.tagName !== undefined ? { tagName: view.tagName } : {}),
+        ...(view.icon !== undefined ? { icon: view.icon } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 function findLoadedPlugin(

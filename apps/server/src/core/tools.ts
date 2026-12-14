@@ -308,6 +308,12 @@ export interface ToolRegistration {
 export interface ToolInvokeOptions {
   callerKind?: ToolCallerKind;
   threadId?: string | null;
+  /**
+   * Explicit workdir override used when no thread scopes the call (e.g.
+   * workflow tool steps resolve the project root). Ignored when threadId
+   * resolves a thread of its own.
+   */
+  workdir?: string | null;
   /** Bounded execution timeout override (default 30s). */
   timeoutMs?: number;
   /** How long to wait for a human approval decision before failing closed (default 5 min). */
@@ -770,7 +776,11 @@ export class ToolRegistry {
     }
 
     const threadId = opts.threadId ?? null;
-    const workdir = threadId ? getThread(this.db, threadId)?.workdir ?? null : null;
+    const workdir = threadId
+      ? getThread(this.db, threadId)?.workdir ?? null
+      : typeof opts.workdir === "string" && opts.workdir.trim()
+        ? opts.workdir
+        : null;
     if (registration.requiresWorkdir && !workdir) {
       throw makeHttpErr(400, "该工具需要有效的会话工作目录（请传入存在的 thread_id）");
     }

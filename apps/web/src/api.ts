@@ -41,7 +41,12 @@ import {
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
   type PluginInventoryResponse,
+  type PluginCommandRunRequest,
+  type PluginCommandRunResponse,
+  type PluginCommandsResponse,
   type PluginSettingsResponse,
+  type PluginViewRenderResponse,
+  type PluginViewsResponse,
   type ReloadPluginResponse,
   type TogglePluginRequest,
   type TogglePluginResponse,
@@ -669,6 +674,26 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+
+  // Plugin System: commands & lightweight views
+  listPluginCommands: () => request<PluginCommandsResponse>("/plugins/commands"),
+  runPluginCommand: (pluginId: string, name: string, body: PluginCommandRunRequest = {}) =>
+    request<PluginCommandRunResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/commands/${encodeURIComponent(name)}/run`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  listPluginViews: () => request<PluginViewsResponse>("/plugins/views"),
+  getPluginViewRender: (pluginId: string, viewId: string, workdir?: string | null) => {
+    const qs = new URLSearchParams();
+    if (workdir) qs.set("workdir", workdir);
+    return request<PluginViewRenderResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/render${
+        qs.toString() ? `?${qs.toString()}` : ""
+      }`,
+    );
+  },
+  pluginViewAssetUrl: (pluginId: string, viewId: string) =>
+    `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/asset`,
 
   // Tool System: inventory, policy governance, invocation & 3-tier approvals
   listTools: () => request<ToolInventoryResponse>("/tools"),
