@@ -406,7 +406,7 @@ export class AcpStreamConnection implements ManagedConnection {
     const { model, effort } = splitModelEffort(rawModel);
     let anyOk = false;
     if (model) {
-      let modelOk = false;
+      let modelOk: boolean;
       try {
         await this.rpc.request("session/set_config_option", {
           sessionId,

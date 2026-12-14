@@ -349,9 +349,11 @@ async function probeClaudeSdkModels(): Promise<ParsedSdkModels | null> {
       options: Record<string, unknown>;
     }) => { supportedModels?: () => Promise<ClaudeSdkModelItem[]>; close?: () => void };
     if (typeof queryFn !== "function") return null;
-    const neverPrompt = (async function* () {
-      await new Promise(() => {});
-    })();
+    const neverPrompt: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        return { next: () => new Promise<IteratorResult<unknown>>(() => {}) };
+      },
+    };
     q = queryFn({
       prompt: neverPrompt,
       options: {

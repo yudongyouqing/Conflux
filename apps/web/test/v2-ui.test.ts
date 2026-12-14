@@ -690,10 +690,14 @@ describe("Conflux v2 Web UI components", () => {
     setActiveCustomTheme(BUILTIN_THEMES[1].name, dom.window.localStorage, dom.window.document.documentElement);
     assert.equal(dom.window.document.documentElement.dataset.theme, "light");
     assert.equal(nativeCalls.at(-1), "light");
+    assert.ok(dom.window.document.documentElement.style.getPropertyValue("--tk-rail").trim());
+    assert.ok(dom.window.document.documentElement.style.getPropertyValue("--tk-elev").trim());
 
     setActiveCustomTheme(null, dom.window.localStorage, dom.window.document.documentElement);
     assert.equal(dom.window.document.documentElement.dataset.theme, "dark");
     assert.equal(nativeCalls.at(-1), "dark");
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-rail").trim(), "");
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-elev").trim(), "");
 
     delete (globalThis as { confluxDesktop?: unknown }).confluxDesktop;
   });

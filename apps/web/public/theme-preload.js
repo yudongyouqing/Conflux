@@ -3,7 +3,7 @@
  * 或上次会话写入的 localStorage("conflux.boot-theme")，缺省回到默认暗黑。 */
 (function () {
   var mode = "dark";
-  var bg = "#09090b";
+  var bg = "#17171b";
   try {
     var raw = window.__CONFLUX_BOOT_THEME__ || window.localStorage.getItem("conflux.boot-theme");
     if (raw) {
