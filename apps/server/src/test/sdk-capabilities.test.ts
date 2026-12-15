@@ -22,7 +22,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import type { LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
-import { resolveGitBinary } from "../core/git-worktree.js";
+import { createInvisibleCheckpoint, resolveGitBinary } from "../core/git-worktree.js";
 import { claudeAdapter } from "../core/managed-claude/adapter.js";
 import {
   buildClaudeUserContent,
@@ -40,8 +40,18 @@ import {
   upsertRateLimit,
 } from "../core/managed-claude/usage.js";
 import { normalizeNotification as normalizeCodexNotification } from "../core/managed-codex/events.js";
-import { codexAdapter } from "../core/managed-codex/adapter.js";
-import { antigravityAdapter, extractToolOutput } from "../core/managed-acp/adapter.js";
+import {
+  codexAdapter,
+  normalizeCodexMcpResource,
+  normalizeCodexMcpStatus,
+} from "../core/managed-codex/adapter.js";
+import { antigravityAdapter, defaultAcpLaunch, extractToolOutput } from "../core/managed-acp/adapter.js";
+import {
+  disposePrewarmedClaude,
+  isClaudePrewarmed,
+  isTestRun,
+  prewarmClaudeIdleProcess,
+} from "../core/managed-claude/prewarm.js";
 import type { RuntimeAdapter } from "../core/managed/adapter.js";
 import {
   resetLiveEventBusForTest,
@@ -51,6 +61,7 @@ import {
 import { ThreadManager } from "../core/threads/executor.js";
 import {
   findThreadCheckpointByProviderMessage,
+  getThread,
   getThreadCheckpoint,
   listThreadCheckpoints,
   listThreadEvents,
@@ -112,6 +123,11 @@ const ALL_SDK_METHODS = [
   "reloadPlugins",
   "rewindFiles",
   "stopTask",
+  "backgroundTasks",
+  "supportedAgents",
+  "setMcpServers",
+  "setMcpPermissionModeOverride",
+  "readMcpResource",
 ] as const;
 
 function createMockSdk(): MockSdk {
@@ -161,6 +177,18 @@ function createMockSdk(): MockSdk {
     rewindFiles: (id: unknown, opts: unknown) =>
       invoke("rewindFiles", [id, opts], { canRewind: false }),
     stopTask: (id: unknown) => invoke("stopTask", [id], undefined),
+    backgroundTasks: (toolUseId: unknown) => invoke("backgroundTasks", [toolUseId], true),
+    supportedAgents: () =>
+      invoke("supportedAgents", [], [
+        { name: "code-reviewer", description: "Reviews code", model: "inherit" },
+        { name: "explorer" },
+      ]),
+    setMcpServers: (servers: unknown) =>
+      invoke("setMcpServers", [servers], { added: [], removed: [], errors: {} }),
+    setMcpPermissionModeOverride: (name: unknown, mode: unknown) =>
+      invoke("setMcpPermissionModeOverride", [name, mode], {}),
+    readMcpResource: (server: unknown, uri: unknown) =>
+      invoke("readMcpResource", [server, uri], { contents: [] }),
   };
 
   const queryFn: ClaudeSdkQueryFn = ({ prompt, options }) => {
@@ -207,18 +235,116 @@ function createMockSdk(): MockSdk {
   };
 }
 
-function makeSdkManager(db: ReturnType<typeof makeDb>["db"], mock: MockSdk, opts: { liveFrameIntervalMs?: number; dataDir?: string } = {}) {
+function makeSdkManager(
+  db: ReturnType<typeof makeDb>["db"],
+  mock: MockSdk,
+  opts: {
+    liveFrameIntervalMs?: number;
+    dataDir?: string;
+    claudeSessionLoader?: () => Promise<MockClaudeSessions>;
+  } = {},
+) {
   const adapter: RuntimeAdapter = {
     ...claudeAdapter,
-    defaultLaunch: (_db, spec) => ({ executable: "claude", args: [], env: {}, cwd: spec.workdir }),
+    // Mirrors the real launcher's sdkOptions projection so option-level
+    // assertions (agent, agents, effort) observe what production would send.
+    defaultLaunch: (_db, spec) => ({
+      executable: "claude",
+      args: [],
+      env: {},
+      cwd: spec.workdir,
+      sdkOptions: {
+        model: spec.model,
+        effort: null,
+        appendSystemPrompt: spec.instructions,
+        resumeSessionId: null,
+        agent: spec.agent ?? null,
+        agents: spec.agents ?? null,
+      },
+    }),
     spawnProcess: (launch, handlers) =>
       spawnClaudeSdkProcess(launch, handlers, async () => mock.queryFn),
   };
   return new ThreadManager(db, {
     adapters: { claude: adapter },
     liveFrameIntervalMs: 0,
+    ...(opts.claudeSessionLoader ? { claudeSessionLoader: opts.claudeSessionLoader } : {}),
     ...opts,
   });
+}
+
+/**
+ * Fake of the Claude Agent SDK's top-level session functions: records every
+ * call so tests can assert the best-effort syncs without ever touching the
+ * real ~/.claude session store.
+ */
+type MockClaudeSessions = import("../core/managed-claude/sessions.js").ClaudeSdkSessionModule & {
+  calls: () => Record<string, unknown[][]>;
+  answer: (op: string, value: unknown) => void;
+  fail: (op: string, message: string) => void;
+  forkResults: Map<string, { sessionId: string }>;
+  subagents: Map<string, string[]>;
+  subagentMessages: Map<string, unknown[]>;
+};
+
+function createMockClaudeSessions(): MockClaudeSessions {
+  const calls: Record<string, unknown[][]> = {};
+  const answers = new Map<string, unknown>();
+  const failures = new Map<string, Error>();
+  const forkResults = new Map<string, { sessionId: string }>();
+  const subagents = new Map<string, string[]>();
+  const subagentMessages = new Map<string, unknown[]>();
+  const record = (op: string, args: unknown[]) => {
+    (calls[op] ??= []).push(args);
+  };
+  const checkFailure = (op: string) => {
+    const failure = failures.get(op);
+    if (failure) throw failure;
+    const answer = answers.get(op);
+    if (answer !== undefined) return answer;
+    return undefined;
+  };
+  return {
+    calls: () => calls,
+    answer: (op, value) => answers.set(op, value),
+    fail: (op, message) => failures.set(op, new Error(message)),
+    forkResults,
+    subagents,
+    subagentMessages,
+    forkSession: async (sessionId: string, options?: unknown) => {
+      record("forkSession", [sessionId, options]);
+      checkFailure("forkSession");
+      const res = forkResults.get(sessionId);
+      if (!res) throw new Error("session not found");
+      return res;
+    },
+    renameSession: async (sessionId: string, title: string, options?: unknown) => {
+      record("renameSession", [sessionId, title, options]);
+      checkFailure("renameSession");
+    },
+    tagSession: async (sessionId: string, tag: string | null, options?: unknown) => {
+      record("tagSession", [sessionId, tag, options]);
+    },
+    archiveSession: async (sessionId: string, options?: unknown) => {
+      record("archiveSession", [sessionId, options]);
+    },
+    unarchiveSession: async (sessionId: string, options?: unknown) => {
+      record("unarchiveSession", [sessionId, options]);
+    },
+    deleteSession: async (sessionId: string, options?: unknown) => {
+      record("deleteSession", [sessionId, options]);
+    },
+    listSubagents: async (sessionId: string, options?: unknown) => {
+      record("listSubagents", [sessionId, options]);
+      checkFailure("listSubagents");
+      return subagents.get(sessionId) ?? [];
+    },
+    getSubagentMessages: async (sessionId: string, agentId: string, options?: unknown) => {
+      record("getSubagentMessages", [sessionId, agentId, options]);
+      checkFailure("getSubagentMessages");
+      return subagentMessages.get(`${sessionId}/${agentId}`) ?? [];
+    },
+  };
 }
 
 function makeGitProject(): { dir: string; cleanup: () => void } {
@@ -1662,6 +1788,843 @@ test("a rate-limit change counts as usage even before any token is measured, and
 });
 
 // ---------------------------------------------------------------------------
+// Pass 1: background tasks, subagents, dynamic/codex MCP, native session ops,
+// and idle-process prewarm.
+// ---------------------------------------------------------------------------
+
+test("one-click background tasks call the SDK with and without a tool use id", async () => {
+  const mock = createMockSdk();
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    {},
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+    mock.answer("backgroundTasks", false);
+    const none = (await conn.request("session/backgroundTasks")) as { backgrounded: boolean };
+    assert.equal(none.backgrounded, false);
+    assert.deepEqual(mock.calls("backgroundTasks"), [[undefined]]);
+
+    mock.answer("backgroundTasks", true);
+    const one = (await conn.request("session/backgroundTasks", { toolUseId: "toolu_1" })) as {
+      backgrounded: boolean;
+    };
+    assert.equal(one.backgrounded, true);
+    assert.deepEqual(mock.calls("backgroundTasks").at(-1), ["toolu_1"]);
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("executor backgrounds live foreground tasks and reports unsupported sessions", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  try {
+    await assert.rejects(
+      () => manager.backgroundThreadTasks("no-such-thread"),
+      (e: Error & { statusCode?: number }) => e.statusCode === 404,
+    );
+    await assert.rejects(
+      () => manager.backgroundThreadTasks("t", "../evil"),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "bg", workdir: dataDir });
+    mock.answer("backgroundTasks", true);
+    const res = await manager.backgroundThreadTasks(thread.id);
+    assert.deepEqual(res, { thread_id: thread.id, supported: true, backgrounded: true });
+    assert.deepEqual(mock.calls("backgroundTasks"), [[undefined]]);
+
+    const targeted = await manager.backgroundThreadTasks(thread.id, "toolu_9");
+    assert.equal(targeted.backgrounded, true);
+    assert.deepEqual(mock.calls("backgroundTasks").at(-1), ["toolu_9"]);
+    assert.ok(listThreadEvents(db, thread.id).some((e) => e.payload.phase === "tasks_backgrounded"));
+
+    mock.answer("backgroundTasks", false);
+    assert.equal((await manager.backgroundThreadTasks(thread.id)).backgrounded, false);
+
+    mock.fail("backgroundTasks", "disabled for session");
+    await assert.rejects(() => manager.backgroundThreadTasks(thread.id), /转后台失败：disabled for session/);
+
+    // A stopped session has no live connection to ask.
+    await manager.stopThread(thread.id);
+    await assert.rejects(
+      () => manager.backgroundThreadTasks(thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("thread creation passes agent, agents and agentProgressSummaries into the SDK options", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  try {
+    const thread = await manager.createAndStartThread({
+      runtime: "claude",
+      name: "agent-run",
+      workdir: dataDir,
+      agent: "code-reviewer",
+      agents: {
+        auditor: { description: "Audits", prompt: "You audit things.", tools: ["Read"], model: "haiku" },
+        // Invalid entries are dropped instead of poisoning the whole set.
+        "../bad": { description: "x", prompt: "y" },
+        noPrompt: { description: "no prompt" },
+      },
+    });
+    assert.equal(thread.agent, "code-reviewer");
+    const options = mock.options()!;
+    assert.equal(options.agent, "code-reviewer");
+    assert.equal(options.agentProgressSummaries, true);
+    assert.deepEqual(Object.keys(options.agents ?? {}), ["auditor"]);
+    assert.deepEqual(options.agents!.auditor, {
+      description: "Audits",
+      prompt: "You audit things.",
+      tools: ["Read"],
+      model: "haiku",
+    });
+
+    // The persisted row round-trips agent, tag and archived.
+    assert.equal(getThread(db, thread.id)?.agent, "code-reviewer");
+    assert.equal((await manager.tagThread(thread.id, "important")).tag, "important");
+    assert.equal(getThread(db, thread.id)?.tag, "important");
+    assert.equal((await manager.tagThread(thread.id, null)).tag, null);
+    assert.equal((await manager.setThreadArchived(thread.id, true)).archived, true);
+    assert.equal(getThread(db, thread.id)?.archived, true);
+    // Archived threads leave the default list and come back with the opt-in.
+    assert.equal(manager.listDecoratedThreads().some((t) => t.id === thread.id), false);
+    assert.ok(manager.listDecoratedThreads({ includeArchived: true }).some((t) => t.id === thread.id));
+    assert.equal((await manager.setThreadArchived(thread.id, false)).archived, false);
+    assert.ok(manager.listDecoratedThreads().some((t) => t.id === thread.id));
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("supportedAgents projects onto the shared agent list", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "agents", workdir: dataDir });
+    const res = await manager.listThreadAgents(thread.id);
+    assert.equal(res.supported, true);
+    assert.deepEqual(
+      res.agents.map((a) => [a.name, a.description ?? null]),
+      [
+        ["code-reviewer", "Reviews code"],
+        ["explorer", null],
+      ],
+    );
+
+    // A failing query surfaces as an error; "unsupported" stays reserved for a
+    // method the CLI build simply does not have.
+    mock.fail("supportedAgents", "old cli");
+    await assert.rejects(() => manager.listThreadAgents(thread.id), /old cli/);
+
+    mock.drop("supportedAgents");
+    const dropped = await manager.listThreadAgents(thread.id);
+    assert.deepEqual([dropped.supported, dropped.agents], [false, []]);
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("subagent listing and transcripts go through the injected session loader, never the real SDK", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const sessions = createMockClaudeSessions();
+  const manager = makeSdkManager(db, mock, {
+    dataDir,
+    claudeSessionLoader: async () => sessions,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "subs", workdir: dataDir });
+    const providerId = getThread(db, thread.id)!.provider_thread_id!;
+    sessions.subagents.set(providerId, ["agent-1", "agent-2"]);
+    sessions.subagentMessages.set(`${providerId}/agent-1`, [
+      { type: "user", uuid: "u1", message: { role: "user", content: "check the auth" } },
+      { type: "assistant", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "on it" }] } },
+      "junk-row",
+      { type: "user", uuid: "", message: null },
+    ]);
+
+    const listed = await manager.listThreadSubagents(thread.id);
+    assert.equal(listed.supported, true);
+    assert.deepEqual(listed.subagents.map((s) => s.agent_id), ["agent-1", "agent-2"]);
+    assert.deepEqual(sessions.calls().listSubagents, [[providerId, { dir: dataDir }]]);
+
+    const messages = await manager.getThreadSubagentMessages(thread.id, "agent-1");
+    assert.deepEqual(
+      messages.messages.map((m) => [m.type, m.uuid]),
+      [
+        ["user", "u1"],
+        ["assistant", "a1"],
+      ],
+    );
+    assert.deepEqual(sessions.calls().getSubagentMessages.at(-1), [
+      providerId,
+      "agent-1",
+      { dir: dataDir, limit: 200 },
+    ]);
+
+    await assert.rejects(
+      () => manager.getThreadSubagentMessages(thread.id, "../etc"),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+    sessions.fail("getSubagentMessages", "transcript gone");
+    await assert.rejects(() => manager.getThreadSubagentMessages(thread.id, "agent-1"), /transcript gone/);
+
+    // A failing listing reads as "no subagents recorded", not as a failure.
+    sessions.fail("listSubagents", "no session dir");
+    const empty = await manager.listThreadSubagents(thread.id);
+    assert.deepEqual([empty.supported, empty.subagents], [true, []]);
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("live subagent tasks join their transcript summaries by id", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const sessions = createMockClaudeSessions();
+  const manager = makeSdkManager(db, mock, {
+    dataDir,
+    claudeSessionLoader: async () => sessions,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "live-subs", workdir: dataDir });
+    const providerId = getThread(db, thread.id)!.provider_thread_id!;
+    sessions.subagents.set(providerId, ["agent-1"]);
+    mock.push({
+      type: "system",
+      subtype: "task_started",
+      task_id: "agent-1",
+      description: "Audit auth module",
+      task_type: "local_agent",
+      subagent_type: "general-purpose",
+    });
+    await waitFor(() => manager.getThreadDetail(thread.id)?.background_tasks?.length === 1, "task tracked");
+
+    const listed = await manager.listThreadSubagents(thread.id);
+    assert.equal(listed.subagents[0]?.status, "running");
+    assert.equal(listed.subagents[0]?.description, "Audit auth module");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("ACP launch passes --agent to the runtime CLI only when set", () => {
+  // The launcher resolves the runtime executable through settings, so it needs
+  // a real (in-memory) database.
+  const { db, cleanup } = makeDb();
+  try {
+    const spec = (agent?: string | null) => ({
+      id: "t",
+      name: "t",
+      runtime: "antigravity" as const,
+      workdir: "/repo",
+      model: null,
+      instructions: null,
+      extra_env: null,
+      ...(agent !== undefined ? { agent } : {}),
+    });
+    const withAgent = defaultAcpLaunch(db, spec("planner"));
+    assert.deepEqual(withAgent.args, ["acp", "--agent", "planner"]);
+    const without = defaultAcpLaunch(db, spec(null));
+    assert.deepEqual(without.args, ["acp"]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("dynamic MCP set, per-server permission override and resource read reach the SDK", async () => {
+  const mock = createMockSdk();
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    {},
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+
+    mock.answer("setMcpServers", { added: ["fs"], removed: [], errors: { bad: "spawn failed" } });
+    const set = (await conn.request("session/mcpSetServers", {
+      servers: {
+        fs: { type: "stdio", command: "npx", args: ["-y", "server-fs", "/tmp"], env: { ROOT: "/tmp" } },
+        http: { type: "http", url: "https://mcp.example.com/sse", headers: { Authorization: "Bearer x" } },
+      },
+    })) as { added: string[]; errors: Record<string, string> };
+    assert.deepEqual(set.added, ["fs"]);
+    assert.deepEqual(set.errors, { bad: "spawn failed" });
+    const sentServers = mock.calls("setMcpServers")[0][0] as Record<string, Record<string, unknown>>;
+    assert.deepEqual(sentServers.fs, {
+      type: "stdio",
+      command: "npx",
+      args: ["-y", "server-fs", "/tmp"],
+      env: { ROOT: "/tmp" },
+    });
+    assert.equal(sentServers.http.url, "https://mcp.example.com/sse");
+    assert.deepEqual(Object.keys(sentServers.http).sort(), ["headers", "type", "url"]);
+
+    await assert.rejects(
+      () => conn.request("session/mcpSetServers", { servers: { evil: { type: "stdio" } } }),
+      (err: Error & { statusCode?: number }) =>
+        err.statusCode === 400 && /invalid MCP server config: evil/.test(err.message),
+    );
+    await assert.rejects(
+      () => conn.request("session/mcpSetServers", { servers: { evil: { type: "http", url: "file:///etc" } } }),
+      /invalid MCP server config/,
+    );
+
+    mock.answer("setMcpPermissionModeOverride", { warning: "unknown server: nope" });
+    const perm = (await conn.request("session/mcpPermissionMode", { serverName: "nope", mode: "default" })) as {
+      warning?: string;
+    };
+    assert.equal(perm.warning, "unknown server: nope");
+    assert.deepEqual(mock.calls("setMcpPermissionModeOverride").at(-1), ["nope", "default"]);
+
+    mock.answer("readMcpResource", {
+      contents: [
+        { uri: "ui://widget", mimeType: "text/html", text: "<b>hi</b>", _meta: { csp: "x" } },
+        { uri: "file:///big", text: "y".repeat(70 * 1024) },
+      ],
+    });
+    const resource = (await conn.request("session/mcpReadResource", {
+      serverName: "fs",
+      uri: "ui://widget",
+    })) as { contents: Array<{ uri: string; text?: string }> };
+    assert.equal(resource.contents.length, 2);
+    assert.equal(resource.contents[0].text, "<b>hi</b>");
+    assert.ok((resource.contents[1].text ?? "").length <= 64 * 1024, "oversized payloads are capped");
+    assert.equal(JSON.stringify(resource).includes("csp"), false, "resource _meta never echoes");
+    await assert.rejects(() => conn.request("session/mcpReadResource", { serverName: "fs" }), /uri is required/);
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("executor routes dynamic MCP through the live adapter and gates servers it cannot see", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "dyn-mcp", workdir: dataDir });
+    mock.answer("mcpServerStatus", [{ name: "github", status: "connected" }]);
+
+    const set = await manager.setRuntimeMcpServers(thread.id, {
+      fs: { type: "stdio", command: "npx", args: ["-y", "server-fs"] },
+    });
+    assert.deepEqual([set.supported, set.ok, set.added], [true, true, []]);
+    mock.answer("setMcpServers", { added: ["fs"], removed: ["old"], errors: { fs: "spawn failed" } });
+    const errored = await manager.setRuntimeMcpServers(thread.id, { fs: { type: "stdio", command: "npx" } });
+    assert.equal(errored.ok, false);
+    assert.deepEqual(errored.errors, { fs: "spawn failed" });
+
+    await assert.rejects(
+      () => manager.setRuntimeMcpServers(thread.id, { "../evil": { type: "stdio", command: "x" } }),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+
+    mock.answer("setMcpPermissionModeOverride", {});
+    assert.deepEqual(await manager.setRuntimeMcpPermissionMode(thread.id, "github", "auto"), {
+      ok: true,
+      supported: true,
+    });
+    await assert.rejects(
+      () => manager.setRuntimeMcpPermissionMode(thread.id, "unknown", "auto"),
+      (e: Error & { statusCode?: number }) => e.statusCode === 404,
+    );
+    mock.answer("setMcpPermissionModeOverride", { warning: "typo?" });
+    assert.equal((await manager.setRuntimeMcpPermissionMode(thread.id, "github", null)).warning, "typo?");
+
+    mock.answer("readMcpResource", { contents: [{ uri: "ui://x", text: "widget" }] });
+    const resource = await manager.readRuntimeMcpResource(thread.id, "github", "ui://x");
+    assert.deepEqual(resource.contents.map((c) => c.uri), ["ui://x"]);
+    await assert.rejects(
+      () => manager.readRuntimeMcpResource(thread.id, "github", ""),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+
+    await manager.stopThread(thread.id);
+    await assert.rejects(
+      () => manager.setRuntimeMcpServers(thread.id, {}),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("codex MCP status, oauth login and resource read project onto the shared shapes", async () => {
+  // One page of the app-server's inventory, straight from the binding shapes.
+  const MCP_SERVERS = [
+    {
+      name: "github",
+      runtimeStatus: "connected",
+      pluginId: null,
+      serverInfo: { name: "github", version: "1.4.0" },
+      tools: { create_issue: {}, list_prs: {} },
+    },
+    { name: "notion", runtimeStatus: "authenticationRequired", pluginId: "notion-plugin", serverInfo: null },
+    { name: "dead", runtimeStatus: "failed", toolDiscoveryError: "ECONNREFUSED" },
+    { name: "starting-one", runtimeStatus: "starting" },
+  ];
+  const requested: string[] = [];
+  const conn = {
+    request: async (method: string) => {
+      requested.push(method);
+      if (method === "mcpServerStatus/list") {
+        return { data: MCP_SERVERS, nextCursor: null };
+      }
+      if (method === "mcpServer/oauth/login") {
+        return { authorizationUrl: "https://auth.example.com/oauth", loginId: "login-7" };
+      }
+      if (method === "mcpServer/resource/read") {
+        return { contents: [{ uri: "repo://readme", text: "# hello" }] };
+      }
+      return {};
+    },
+    respond: () => {},
+  };
+
+  const servers = await codexAdapter.mcpStatus!(conn as never, "cx-1");
+  assert.deepEqual(
+    servers.map((s) => [s.name, s.status, s.tools?.length ?? 0, s.server_version]),
+    [
+      ["github", "connected", 2, "1.4.0"],
+      ["notion", "needs-auth", 0, null],
+      ["dead", "failed", 0, null],
+      ["starting-one", "pending", 0, null],
+    ],
+  );
+  assert.equal(servers[1].source, "plugin:notion-plugin");
+  assert.equal(servers[2].error, "ECONNREFUSED");
+
+  await codexAdapter.mcpReconnect!(conn as never, "cx-1", "github");
+  assert.ok(requested.includes("config/mcpServer/reload"));
+
+  const oauth = await codexAdapter.mcpOauthLogin!(conn as never, "cx-1", "notion");
+  assert.deepEqual(oauth, { authorizationUrl: "https://auth.example.com/oauth", loginId: "login-7" });
+
+  const resource = await codexAdapter.mcpReadResource!(conn as never, "cx-1", "github", "repo://readme");
+  assert.deepEqual(resource?.map((c) => [c.uri, c.text]), [["repo://readme", "# hello"]]);
+
+  // Direct normalizer checks keep the projection honest without a fake conn.
+  assert.deepEqual(normalizeCodexMcpStatus(null), []);
+  assert.equal(normalizeCodexMcpStatus([{ name: "x", runtimeStatus: "weird" }])[0].status, "pending");
+  assert.equal(
+    normalizeCodexMcpStatus([{ name: "y", runtimeStatus: "failed", toolsError: "boom" }])[0].error,
+    "boom",
+  );
+  assert.deepEqual(normalizeCodexMcpResource({ contents: "nope" }), []);
+
+  // Unsafe OAuth redirect URLs (non-http/https) are rejected.
+  const badOauthConn = {
+    request: async () => ({ authorizationUrl: "javascript:alert(1)", loginId: "login-bad" }),
+    respond: () => {},
+  };
+  assert.deepEqual(await codexAdapter.mcpOauthLogin!(badOauthConn as never, "cx-1", "notion"), {
+    authorizationUrl: null,
+    loginId: "login-bad",
+  });
+
+  // Through ThreadManager: Codex lacks mcpToggle, yet reconnect / oauth / resource read must work.
+  const { db, dataDir, cleanup } = makeDb();
+  const codexStub: RuntimeAdapter = {
+    ...codexAdapter,
+    spawnProcess: () => {
+      let resolveExited!: () => void;
+      const exited = new Promise<void>((r) => {
+        resolveExited = r;
+      });
+      return {
+        child: { pid: 4242, kill: () => true } as never,
+        conn: conn as never,
+        exited: exited as never,
+        kill: async () => {
+          resolveExited();
+        },
+        stop: async () => {
+          resolveExited();
+        },
+      };
+    },
+    initialize: async () => ({}),
+    startThread: async () => "cx-1",
+    sendTurn: async () => ({ turnId: "t-1" }),
+  };
+  const manager = new ThreadManager(db, { dataDir, adapters: { codex: codexStub }, liveFrameIntervalMs: 0 });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "cx-mcp", workdir: dataDir });
+    const reconnected = await manager.reconnectRuntimeMcpServer(thread.id, "github");
+    assert.equal(reconnected.supported, true);
+    const login = await manager.runtimeMcpOauthLogin(thread.id, "notion");
+    assert.equal(login.supported, true);
+    assert.equal(login.authorization_url, "https://auth.example.com/oauth");
+    const res = await manager.readRuntimeMcpResource(thread.id, "github", "repo://readme");
+    assert.equal(res.contents[0]?.text, "# hello");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("codex native session ops: rename, archive, delete, revert, shell and fork", async () => {
+  // A recording stand-in for the live app-server connection: every request
+  // and its params land in `seen` so the protocol shapes stay observable.
+  const seen: Array<[string, unknown]> = [];
+  const recConn = {
+    request: async (method: string, p?: unknown) => {
+      seen.push([method, p]);
+      if (method === "thread/turns/list") {
+        return { data: [{ id: "turn-3" }, { id: "turn-2" }, { id: "turn-1" }] };
+      }
+      if (method === "thread/fork") {
+        return { thread: { id: "cx-fork-9" } };
+      }
+      return {};
+    },
+    respond: () => {},
+  };
+
+  await codexAdapter.renameSession!(recConn as never, "cx-1", "New name");
+  assert.deepEqual(seen.at(-1), ["thread/name/set", { threadId: "cx-1", name: "New name" }]);
+
+  await codexAdapter.setSessionArchived!(recConn as never, "cx-1", true);
+  assert.deepEqual(seen.at(-1), ["thread/archive", { threadId: "cx-1" }]);
+  await codexAdapter.setSessionArchived!(recConn as never, "cx-1", false);
+  assert.deepEqual(seen.at(-1), ["thread/unarchive", { threadId: "cx-1" }]);
+
+  await codexAdapter.deleteSession!(recConn as never, "cx-1");
+  assert.deepEqual(seen.at(-1), ["thread/delete", { threadId: "cx-1" }]);
+
+  await codexAdapter.revertThread!(recConn as never, "cx-1", "turn-2");
+  assert.deepEqual(seen.at(-1), ["thread/revert", { threadId: "cx-1", beforeTurnId: "turn-2" }]);
+
+  const turns = await codexAdapter.listTurns!(recConn as never, "cx-1");
+  assert.deepEqual(turns, ["turn-3", "turn-2", "turn-1"]);
+
+  await codexAdapter.shellCommand!(recConn as never, "cx-1", "npm test", 5000);
+  assert.deepEqual(seen.at(-1), [
+    "thread/shellCommand",
+    { threadId: "cx-1", command: "npm test", timeoutMs: 5000 },
+  ]);
+  await codexAdapter.shellCommand!(recConn as never, "cx-1", "ls");
+  assert.deepEqual(seen.at(-1), ["thread/shellCommand", { threadId: "cx-1", command: "ls" }]);
+
+  const forkedId = await codexAdapter.forkProviderSession!(recConn as never, "cx-1", "turn-2");
+  assert.equal(forkedId, "cx-fork-9");
+  assert.deepEqual(seen.at(-1), [
+    "thread/fork",
+    { threadId: "cx-1", lastTurnId: "turn-2", excludeTurns: true },
+  ]);
+  assert.equal(await codexAdapter.forkProviderSession!(recConn as never, "cx-1", null), "cx-fork-9");
+});
+
+test("executor reverts codex turns natively, rolls checkpoints back through thread/revert, and runs shell commands", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const repo = makeGitProject();
+  const codex = codexFakeAdapter({ turns: ["turn-2", "turn-1"] });
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "codex-ops", workdir: repo.dir });
+    assert.equal(thread.provider_thread_id, "cx-1");
+
+    // One finished turn: the claimed run recorded its provider turn id.
+    await manager.enqueuePrompt(thread.id, { prompt: "do work" });
+    await waitFor(() => codex.handlers(), "codex handlers");
+    const claimed = await waitFor(() => {
+      const run = listThreadRuns(db, thread.id).find((r) => r.turn_id);
+      return run?.turn_id ? run : undefined;
+    }, "run with provider turn id");
+    codex.handlers()!.onNotification?.("turn/completed", {
+      threadId: "cx-1",
+      turn: { id: claimed.turn_id, status: "completed" },
+    });
+
+    await assert.rejects(
+      () => manager.revertThreadTurns(thread.id, 0),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+    const reverted = await manager.revertThreadTurns(thread.id, 1);
+    assert.deepEqual(reverted, { ok: true, supported: true, reverted_turns: 1 });
+    assert.deepEqual(codex.params("thread/revert"), { threadId: "cx-1", beforeTurnId: "turn-2" });
+    assert.ok(listThreadEvents(db, thread.id).some((e) => e.payload.phase === "turns_reverted"));
+    // Not enough history to drop two turns.
+    await assert.rejects(
+      () => manager.revertThreadTurns(thread.id, 3),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+
+    const shelled = await manager.threadShellCommand(thread.id, "npm test", 10_000);
+    assert.deepEqual(shelled, { ok: true, supported: true });
+    assert.deepEqual(codex.params("thread/shellCommand"), {
+      threadId: "cx-1",
+      command: "npm test",
+      timeoutMs: 10_000,
+    });
+    await assert.rejects(
+      () => manager.threadShellCommand(thread.id, "  "),
+      (e: Error & { statusCode?: number }) => e.statusCode === 400,
+    );
+
+    // Checkpoint rollback restores working-tree files from the Git snapshot AND
+    // also reverts Codex's persisted dialogue via thread/revert.
+    const snap = createInvisibleCheckpoint(repo.dir, thread.id, claimed.id);
+    assert.ok(snap, "git checkpoint created");
+    writeFileSync(join(repo.dir, "hello.txt"), "dirty-after-checkpoint\n", "utf8");
+    const cp = recordThreadCheckpoint(db, {
+      threadId: thread.id,
+      runId: claimed.id,
+      refName: snap.refName,
+      treeSha: snap.treeSha,
+      commitSha: snap.commitSha,
+    });
+    assert.deepEqual(await manager.rollbackCheckpoint(thread.id, cp.id), {
+      ok: true,
+      checkpoint_id: cp.id,
+      mode: "native",
+    });
+    assert.equal(
+      existsSync(join(repo.dir, "hello.txt")),
+      false,
+      "untracked files created after checkpoint must be removed via Git even when Codex thread/revert runs",
+    );
+    assert.ok(listThreadEvents(db, thread.id).some((e) => e.payload.phase === "checkpoint_restored"));
+  } finally {
+    await manager.shutdown();
+    cleanup();
+    repo.cleanup();
+  }
+});
+
+test("rename, tag, archive and delete sync best-effort to the Claude session store", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const sessions = createMockClaudeSessions();
+  const manager = makeSdkManager(db, mock, {
+    dataDir,
+    claudeSessionLoader: async () => sessions,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "sync-me", workdir: dataDir });
+    const providerId = getThread(db, thread.id)!.provider_thread_id!;
+
+    // Renames sync through the offline store (the SDK renames its files).
+    manager.renameThread(thread.id, "Renamed");
+    await waitFor(() => (sessions.calls().renameSession ?? []).length === 1, "rename synced");
+    assert.deepEqual(sessions.calls().renameSession[0].slice(0, 2), [providerId, "Renamed"]);
+    // A failing sync never fails the local rename.
+    sessions.fail("renameSession", "locked");
+    manager.renameThread(thread.id, "Renamed again");
+    assert.equal(getThread(db, thread.id)?.name, "Renamed again");
+
+    await manager.tagThread(thread.id, "core");
+    await waitFor(() => (sessions.calls().tagSession ?? []).length === 1, "tag synced");
+    assert.deepEqual(sessions.calls().tagSession[0].slice(0, 2), [providerId, "core"]);
+
+    await manager.setThreadArchived(thread.id, true);
+    await waitFor(() => (sessions.calls().archiveSession ?? []).length === 1, "archive synced");
+    assert.deepEqual(sessions.calls().archiveSession[0], [providerId, { dir: dataDir }]);
+    await manager.setThreadArchived(thread.id, false);
+    await waitFor(() => (sessions.calls().unarchiveSession ?? []).length === 1, "unarchive synced");
+
+    await manager.deleteThread(thread.id);
+    await waitFor(() => (sessions.calls().deleteSession ?? []).length === 1, "delete synced");
+    assert.deepEqual(sessions.calls().deleteSession[0], [providerId, { dir: dataDir }]);
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("forkThread copies the provider session natively for Claude and falls back to a fresh session", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const sessions = createMockClaudeSessions();
+  const manager = makeSdkManager(db, mock, {
+    dataDir,
+    claudeSessionLoader: async () => sessions,
+  });
+  try {
+    const source = await manager.createAndStartThread({ runtime: "claude", name: "origin", workdir: dataDir });
+    const providerId = getThread(db, source.id)!.provider_thread_id!;
+    sessions.forkResults.set(providerId, { sessionId: "forked-session-1" });
+
+    // A live direct-mode source holds the single-writer lock on its workdir;
+    // the fork (a second writer of that dir) is refused until it is stopped.
+    await assert.rejects(
+      () => manager.forkThread(source.id, { native_fork: true }),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+    await manager.stopThread(source.id);
+
+    const forked = await manager.forkThread(source.id, {
+      native_fork: true,
+      up_to_message_id: "11111111-2222-4333-8444-555555555555",
+      name: "My fork",
+    });
+    assert.equal(forked.native, true);
+    assert.equal(forked.thread.name, "My fork");
+    assert.equal(forked.thread.parent_thread_id, source.id);
+    assert.equal(getThread(db, forked.thread.id)?.provider_thread_id, "forked-session-1");
+    assert.deepEqual(sessions.calls().forkSession[0], [
+      providerId,
+      { dir: dataDir, upToMessageId: "11111111-2222-4333-8444-555555555555", title: "My fork" },
+    ]);
+
+    // A failed native fork falls back cleanly: a fresh session, native: false.
+    await manager.stopThread(forked.thread.id);
+    sessions.fail("forkSession", "cli too old");
+    const fresh = await manager.forkThread(source.id, { native_fork: true, name: "Fresh" });
+    assert.equal(fresh.native, false);
+    assert.notEqual(getThread(db, fresh.thread.id)?.provider_thread_id, "forked-session-1");
+
+    // Explicit opt-out also starts fresh.
+    await manager.stopThread(fresh.thread.id);
+    assert.equal((await manager.forkThread(source.id, { native_fork: false })).native, false);
+
+    await assert.rejects(
+      () => manager.forkThread("no-such-thread"),
+      (e: Error & { statusCode?: number }) => e.statusCode === 404,
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("forkThread uses the codex live connection and inherits isolation metadata", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const repo = makeGitProject();
+  const codex = codexFakeAdapter({ forkId: "cx-fork-9" });
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    // A worktree-backed source hands the fork its own worktree, so the fork
+    // runs beside the still-live source without fighting over one directory.
+    const source = await manager.createAndStartThread({
+      runtime: "codex",
+      name: "codex-origin",
+      workdir: repo.dir,
+      use_worktree: true,
+    });
+    const forked = await manager.forkThread(source.id, { native_fork: true, up_to_message_id: "turn-2" });
+    assert.equal(forked.native, true);
+    assert.equal(getThread(db, forked.thread.id)?.provider_thread_id, "cx-fork-9");
+    assert.deepEqual(codex.params("thread/fork"), {
+      threadId: "cx-1",
+      lastTurnId: "turn-2",
+      excludeTurns: true,
+    });
+    // A worktree-backed source hands the fork its own worktree: isolated cwd,
+    // no single-writer fight, same base branch lineage.
+    assert.ok(forked.thread.worktree_path, "the fork lives in its own worktree");
+    assert.ok(forked.thread.worktree_path !== source.worktree_path);
+    assert.equal(forked.thread.base_branch, source.base_branch);
+  } finally {
+    await manager.shutdown();
+    cleanup();
+    repo.cleanup();
+  }
+});
+
+test("prewarm is strictly disabled under tests, parks a spare when enabled, and disposes cleanly", async () => {
+  // This suite runs under node --test, so the guard must refuse without a loader.
+  assert.equal(isTestRun(), true);
+  assert.deepEqual(await prewarmClaudeIdleProcess(), {
+    ok: true,
+    prewarmed: false,
+    reason: "prewarm disabled under tests",
+  });
+
+  let closed = 0;
+  const spare = {
+    close: () => {
+      closed += 1;
+    },
+  };
+  const loaded: unknown[] = [];
+  const existingCwd = realpathSync(tmpdir());
+  // Non-existent cwd is rejected cleanly.
+  const missingCwd = await prewarmClaudeIdleProcess(
+    { cwd: join(existingCwd, `nope-${Date.now()}`) },
+    { disabled: false, loadPrewarm: async () => (() => spare as never) as never },
+  );
+  assert.equal(missingCwd.prewarmed, false);
+
+  const res = await prewarmClaudeIdleProcess(
+    { cwd: existingCwd, model: "claude-opus-4-6" },
+    {
+      disabled: false,
+      loadPrewarm: async () => {
+        return (params?: unknown) => {
+          loaded.push(params);
+          return spare as never;
+        };
+      },
+    },
+  );
+  assert.deepEqual(res, { ok: true, prewarmed: true });
+  assert.equal(isClaudePrewarmed(), true);
+  assert.deepEqual(loaded, [
+    {
+      options: {
+        settingSources: ["user", "project", "local"],
+        cwd: existingCwd,
+        model: "claude-opus-4-6",
+      },
+    },
+  ]);
+  // A second call reuses the parked spare.
+  assert.deepEqual(await prewarmClaudeIdleProcess({}, { disabled: false }), {
+    ok: true,
+    prewarmed: true,
+    reason: "already prewarmed",
+  });
+
+  await disposePrewarmedClaude();
+  assert.equal(closed, 1);
+  assert.equal(isClaudePrewarmed(), false);
+  // Disposing again is a no-op.
+  await disposePrewarmedClaude();
+  assert.equal(closed, 1);
+
+  // The refused prewarm answers with the reason instead of throwing.
+  const failed = await prewarmClaudeIdleProcess(
+    {},
+    {
+      disabled: false,
+      loadPrewarm: async () => {
+        throw new Error("cli too old for --await-claim");
+      },
+    },
+  );
+  assert.equal(failed.prewarmed, false);
+  assert.match(failed.reason ?? "", /cli too old/);
+});
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1672,11 +2635,18 @@ function makeTmpDir(prefix: string): { dataDir: string; cleanup: () => void } {
 
 /**
  * A Codex adapter whose "process" is an in-memory connection: the test feeds
- * app-server notifications in through `handlers()` and reads RPCs from `requests`.
+ * app-server notifications in through `handlers()` and reads RPCs and their
+ * params from `requests()` / `params()`. The optional stubs shape the native
+ * session-op responses (turn list, MCP inventory, fork result).
  */
-function codexFakeAdapter() {
+function codexFakeAdapter(options: {
+  turns?: string[];
+  mcpServers?: unknown[];
+  forkId?: string;
+} = {}) {
   let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
   const requests: string[] = [];
+  const params: Record<string, unknown> = {};
   const adapter: RuntimeAdapter = {
     ...codexAdapter,
     defaultLaunch: (_db, spec) => ({ executable: "codex", args: [], env: {}, cwd: spec.workdir }),
@@ -1694,10 +2664,21 @@ function codexFakeAdapter() {
           handleEnd: () => {},
           close: () => exited({ code: 0, signal: "SIGTERM" }),
           respond: () => {},
-          request: async (method: string) => {
+          request: async (method: string, p?: unknown) => {
             requests.push(method);
+            params[method] = p;
             if (method === "thread/start") return { thread: { id: "cx-1" } };
             if (method === "turn/start") return { turn: { id: "turn-1" } };
+            if (method === "thread/turns/list") {
+              return { data: (options.turns ?? []).map((id) => ({ id })) };
+            }
+            if (method === "mcpServerStatus/list") {
+              if (options.mcpServers === undefined) throw new Error("mcpServerStatus/list not found");
+              return { data: options.mcpServers, nextCursor: null };
+            }
+            if (method === "thread/fork") {
+              return { thread: { id: options.forkId ?? "cx-fork-1" } };
+            }
             return {};
           },
         },
@@ -1711,6 +2692,7 @@ function codexFakeAdapter() {
     adapter,
     handlers: () => handlers,
     requests: () => requests,
+    params: (method: string) => params[method],
   };
 }
 

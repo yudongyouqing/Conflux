@@ -21,6 +21,10 @@ import {
   type Graph,
   type HandoffResult,
   type IncomingCallMode,
+  type RuntimeAgentDefinition,
+  type RuntimeMcpPermissionMode,
+  type RuntimeMcpServerConfig,
+  type RuntimePrewarmResponse,
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
@@ -75,7 +79,10 @@ import {
   type ToolPolicyUpdateRequest,
   type ToolPolicyUpdateResponse,
   type ThreadApproval,
+  type ThreadAgentsResponse,
+  type ThreadBackgroundTasksResponse,
   type ThreadCompactResponse,
+  type ThreadAccountResponse,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
   type ThreadCommandsResponse,
@@ -84,7 +91,16 @@ import {
   type ThreadAttachmentUploadResponse,
   type ThreadEvent,
   type ThreadExportResponse,
+  type ThreadForkResponse,
+  type ThreadMcpOauthLoginResponse,
+  type ThreadMcpPermissionModeResponse,
+  type ThreadMcpResourceResponse,
   type ThreadMcpServerActionResponse,
+  type ThreadMcpSetServersResponse,
+  type ThreadRevertResponse,
+  type ThreadReviewResponse,
+  type ThreadShellResponse,
+  type ThreadSubagentsResponse,
   type ThreadMcpServersResponse,
   type ThreadReloadSkillsResponse,
   type ThreadRewindFilesRequest,
@@ -92,6 +108,7 @@ import {
   type ThreadRun,
   type ThreadStopTaskResponse,
   type ThreadTranscriptResponse,
+  type SubagentMessagesResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
   type WorkflowDefinition,
@@ -259,9 +276,60 @@ export const api = {
     branch_name?: string | null;
     pr_number?: number | string | null;
     initial_prompt?: string | null;
+    agent?: string | null;
+    agents?: Record<string, RuntimeAgentDefinition> | null;
+    max_budget_usd?: number | null;
+    max_turns?: number | null;
+    fallback_model?: string | null;
+    thinking_display?: string | null;
+    additional_dirs?: string[] | null;
+    sandbox_enabled?: boolean;
+    output_schema?: Record<string, unknown> | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
+  getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  startThreadReview: (
+    id: string,
+    target:
+      | { type: "uncommitted" }
+      | { type: "base_branch"; branch: string }
+      | { type: "commit"; sha: string }
+      | { type: "custom"; instructions: string },
+  ) =>
+    request<ThreadReviewResponse>(`/threads/${id}/review`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+  setThreadThinking: (
+    id: string,
+    body: {
+      max_thinking_tokens?: number | null;
+      thinking_display?: "summarized" | "omitted" | "highlights" | null;
+    },
+  ) =>
+    request<{ ok: boolean; supported: boolean; thread: AgentThread }>(`/threads/${id}/thinking`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyThreadFlagSettings: (id: string, settings: Record<string, unknown>) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/flag-settings`, {
+      method: "POST",
+      body: JSON.stringify({ settings }),
+    }),
+  respondElicitation: (
+    threadId: string,
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ) =>
+    request<{ ok: true }>(
+      `/threads/${threadId}/elicitations/${encodeURIComponent(requestId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action, ...(content ? { content } : {}) }),
+      },
+    ),
   deleteThread: (id: string, removeWorktree = false) =>
     request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
       method: "DELETE",
@@ -776,6 +844,78 @@ export const api = {
   stopThreadTask: (id: string, taskId: string) =>
     request<ThreadStopTaskResponse>(`/threads/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {
       method: "POST",
+    }),
+  /** One-click backgrounding of foreground tasks (Ctrl+B semantics). */
+  backgroundThreadTasks: (id: string, toolUseId?: string) =>
+    request<ThreadBackgroundTasksResponse>(`/threads/${id}/tasks/background`, {
+      method: "POST",
+      body: JSON.stringify(toolUseId ? { tool_use_id: toolUseId } : {}),
+    }),
+  getThreadAgents: (id: string) =>
+    request<ThreadAgentsResponse>(`/threads/${id}/agents`),
+  getThreadSubagents: (id: string) =>
+    request<ThreadSubagentsResponse>(`/threads/${id}/subagents`),
+  getThreadSubagentMessages: (id: string, agentId: string) =>
+    request<SubagentMessagesResponse>(
+      `/threads/${id}/subagents/${encodeURIComponent(agentId)}/messages`,
+    ),
+  setThreadMcpServers: (id: string, servers: Record<string, RuntimeMcpServerConfig>) =>
+    request<ThreadMcpSetServersResponse>(`/threads/${id}/mcp/servers`, {
+      method: "PUT",
+      body: JSON.stringify({ servers }),
+    }),
+  setThreadMcpPermissionMode: (
+    id: string,
+    name: string,
+    mode: RuntimeMcpPermissionMode,
+  ) =>
+    request<ThreadMcpPermissionModeResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/permission-mode`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+    ),
+  mcpServerOauthLogin: (id: string, name: string) =>
+    request<ThreadMcpOauthLoginResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/oauth-login`,
+      { method: "POST" },
+    ),
+  readThreadMcpResource: (id: string, name: string, uri: string) =>
+    request<ThreadMcpResourceResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/resource?uri=${encodeURIComponent(uri)}`,
+    ),
+  tagThread: (id: string, tag: string | null) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/tag`, {
+      method: "POST",
+      body: JSON.stringify({ tag }),
+    }),
+  setThreadArchived: (id: string, archived: boolean) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ archived }),
+    }),
+  revertThreadTurns: (id: string, numTurns = 1) =>
+    request<ThreadRevertResponse>(`/threads/${id}/revert`, {
+      method: "POST",
+      body: JSON.stringify({ num_turns: numTurns }),
+    }),
+  runThreadShell: (id: string, command: string, timeoutMs?: number | null) =>
+    request<ThreadShellResponse>(`/threads/${id}/shell`, {
+      method: "POST",
+      body: JSON.stringify({ command, ...(timeoutMs != null ? { timeout_ms: timeoutMs } : {}) }),
+    }),
+  forkThread: (
+    id: string,
+    body: { native_fork?: boolean; up_to_message_id?: string | null; name?: string | null } = {},
+  ) =>
+    request<ThreadForkResponse>(`/threads/${id}/fork`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listArchivedWorkspaceThreads: () =>
+    request<{ threads: AgentThread[] }>("/threads?include_archived=1"),
+  prewarmRuntime: (body: { cwd?: string; model?: string } = {}) =>
+    request<RuntimePrewarmResponse>("/runtime/prewarm", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   rewindThreadFiles: (id: string, body: ThreadRewindFilesRequest) =>
     request<ThreadRewindFilesResponse>(`/threads/${id}/rewind-files`, {

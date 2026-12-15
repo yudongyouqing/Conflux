@@ -49,17 +49,19 @@ function createMockSdk() {
   const calls: Record<string, unknown[][]> = {};
   const frames: Array<Record<string, unknown>> = [];
   const answers = new Map<string, unknown>();
-  let wake: (() => void) | null = null;
-  let ended = false;
-  const notify = () => {
-    const w = wake;
-    wake = null;
-    w?.();
-  };
+  let latestNotify: (() => void) | null = null;
   const record = (name: string, args: unknown[]) => {
     (calls[name] ??= []).push(args);
   };
   const queryFn: ClaudeSdkQueryFn = ({ prompt }) => {
+    let ended = false;
+    let wake: (() => void) | null = null;
+    const notify = () => {
+      const w = wake;
+      wake = null;
+      w?.();
+    };
+    latestNotify = notify;
     void (async () => {
       for await (const msg of prompt as AsyncIterable<SDKUserMessage>) userMessages.push(msg);
     })().catch(() => {});
@@ -100,6 +102,28 @@ function createMockSdk() {
         return answers.get("rewindFiles") ?? { canRewind: false };
       },
       stopTask: async (id: unknown) => record("stopTask", [id]),
+      backgroundTasks: async (toolUseId: unknown) => {
+        record("backgroundTasks", [toolUseId]);
+        return answers.get("backgroundTasks") ?? true;
+      },
+      supportedAgents: async () => [
+        { name: "code-reviewer", description: "Reviews code", model: "inherit" },
+      ],
+      setMcpServers: async (servers: unknown) => {
+        record("setMcpServers", [servers]);
+        const res = answers.get("setMcpServers");
+        return res ?? { added: Object.keys(servers as Record<string, unknown>), removed: [], errors: {} };
+      },
+      setMcpPermissionModeOverride: async (name: unknown, mode: unknown) => {
+        record("setMcpPermissionModeOverride", [name, mode]);
+        return answers.get("setMcpPermissionModeOverride") ?? {};
+      },
+      readMcpResource: async (server: unknown, uri: unknown) => {
+        record("readMcpResource", [server, uri]);
+        return answers.get("readMcpResource") ?? {
+          contents: [{ uri: String(uri), mimeType: "text/plain", text: "resource body" }],
+        };
+      },
     });
     return query as never;
   };
@@ -109,7 +133,7 @@ function createMockSdk() {
     calls,
     push: (msg: Record<string, unknown>) => {
       frames.push(msg);
-      notify();
+      latestNotify?.();
     },
     answer: (method: string, value: unknown) => answers.set(method, value),
   };
@@ -605,6 +629,232 @@ test("each runtime receives prompt images in its native shape", async () => {
     );
     assert.equal("attachments" in (plain as object), false);
   } finally {
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+/**
+ * Minimal fake of the Claude Agent SDK's top-level session functions for the
+ * pass-1 HTTP routes (subagent transcripts, native fork, metadata sync).
+ */
+function createHttpClaudeSessions() {
+  const calls: Record<string, unknown[][]> = {};
+  const record = (op: string, args: unknown[]) => {
+    (calls[op] ??= []).push(args);
+  };
+  const forkResults = new Map<string, { sessionId: string }>();
+  const subagents = new Map<string, string[]>();
+  const subagentMessages = new Map<string, unknown[]>();
+  return {
+    calls,
+    forkResults,
+    subagents,
+    subagentMessages,
+    forkSession: async (sessionId: string, options?: unknown) => {
+      record("forkSession", [sessionId, options]);
+      const res = forkResults.get(sessionId);
+      if (!res) throw new Error("session not found");
+      return res;
+    },
+    renameSession: async (sessionId: string, title: string, options?: unknown) => {
+      record("renameSession", [sessionId, title, options]);
+    },
+    tagSession: async (sessionId: string, tag: string | null, options?: unknown) => {
+      record("tagSession", [sessionId, tag, options]);
+    },
+    archiveSession: async (sessionId: string, options?: unknown) => {
+      record("archiveSession", [sessionId, options]);
+    },
+    unarchiveSession: async (sessionId: string, options?: unknown) => {
+      record("unarchiveSession", [sessionId, options]);
+    },
+    deleteSession: async (sessionId: string, options?: unknown) => {
+      record("deleteSession", [sessionId, options]);
+    },
+    listSubagents: async (sessionId: string, options?: unknown) => {
+      record("listSubagents", [sessionId, options]);
+      return subagents.get(sessionId) ?? [];
+    },
+    getSubagentMessages: async (sessionId: string, agentId: string, options?: unknown) => {
+      record("getSubagentMessages", [sessionId, agentId, options]);
+      return subagentMessages.get(`${sessionId}/${agentId}`) ?? [];
+    },
+  };
+}
+
+test("HTTP: pass-1 routes — background tasks, agents/subagents, dynamic MCP, permission mode, OAuth, resource, tag/archive, revert/shell, fork and prewarm", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-p1-"));
+  const mock = createMockSdk();
+  const sessions = createHttpClaudeSessions();
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: {
+      adapters: { claude: sdkAdapter(mock) },
+      liveFrameIntervalMs: 0,
+      claudeSessionLoader: async () => sessions,
+    },
+  });
+  const readJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
+  try {
+    const thread = (
+      await readJson<{ thread: { id: string; agent: string | null } }>(
+        await post(`${baseUrl}/threads`, {
+          runtime: "claude",
+          name: "p1",
+          workdir: dataDir,
+          agent: "code-reviewer",
+        }),
+      )
+    ).thread;
+    assert.equal(thread.agent, "code-reviewer");
+    const root = `${baseUrl}/threads/${thread.id}`;
+
+    // ---- one-click background tasks ----
+    assert.equal((await post(`${baseUrl}/threads/missing/tasks/background`)).status, 404);
+    const backgrounded = await readJson<{ backgrounded: boolean; supported: boolean }>(
+      await post(`${root}/tasks/background`),
+    );
+    assert.deepEqual([backgrounded.backgrounded, backgrounded.supported], [true, true]);
+    assert.deepEqual(mock.calls.backgroundTasks, [[undefined]]);
+    const targeted = await post(`${root}/tasks/background`, { tool_use_id: "toolu_2" });
+    assert.equal(targeted.status, 200);
+    assert.deepEqual(mock.calls.backgroundTasks.at(-1), ["toolu_2"]);
+
+    // ---- subagent definitions ----
+    const agents = await readJson<{ supported: boolean; agents: Array<{ name: string }> }>(
+      await fetch(`${root}/agents`),
+    );
+    assert.deepEqual(
+      [agents.supported, agents.agents.map((a) => a.name)],
+      [true, ["code-reviewer"]],
+    );
+
+    // ---- subagent transcripts ----
+    const detail = await readJson<{ thread: { provider_thread_id: string | null } }>(
+      await fetch(`${root}`),
+    );
+    const providerId = detail.thread.provider_thread_id!;
+    sessions.subagents.set(providerId, ["agent-1"]);
+    sessions.subagentMessages.set(`${providerId}/agent-1`, [
+      { type: "assistant", uuid: "a1", message: { role: "assistant", content: [{ type: "text", text: "on it" }] } },
+    ]);
+    const subagents = await readJson<{ supported: boolean; subagents: Array<{ agent_id: string }> }>(
+      await fetch(`${root}/subagents`),
+    );
+    assert.deepEqual([subagents.supported, subagents.subagents.map((s) => s.agent_id)], [true, ["agent-1"]]);
+    const messages = await readJson<{ messages: Array<{ uuid: string; type: string }> }>(
+      await fetch(`${root}/subagents/agent-1/messages`),
+    );
+    assert.deepEqual(messages.messages.map((m) => [m.uuid, m.type]), [["a1", "assistant"]]);
+    assert.equal((await fetch(`${root}/subagents/${encodeURIComponent("../x")}/messages`)).status, 400);
+
+    // ---- dynamic MCP servers ----
+    const putMcpServers = (servers: unknown) =>
+      fetch(`${root}/mcp/servers`, {
+        method: "PUT",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ servers }),
+      });
+    assert.equal((await putMcpServers([])).status, 400, "servers must be an object");
+    assert.equal((await putMcpServers("nope")).status, 400);
+    const set = await readJson<{ ok: boolean; supported: boolean; added: string[] }>(
+      await putMcpServers({ fs: { type: "stdio", command: "npx", args: ["-y", "server-fs"] } }),
+    );
+    assert.deepEqual([set.supported, set.ok, set.added], [true, true, ["fs"]]);
+
+    // ---- per-server permission override ----
+    mock.answer("mcpServerStatus", [{ name: "github", status: "connected" }]);
+    assert.equal(
+      (await post(`${root}/mcp/servers/github/permission-mode`, { mode: "auto!" })).status,
+      400,
+    );
+    const perm = await readJson<{ ok: boolean; supported: boolean }>(
+      await post(`${root}/mcp/servers/github/permission-mode`, { mode: "auto" }),
+    );
+    assert.deepEqual([perm.ok, perm.supported], [true, true]);
+    assert.deepEqual(mock.calls.setMcpPermissionModeOverride, [["github", "auto"]]);
+    assert.equal((await post(`${root}/mcp/servers/unknown/permission-mode`, { mode: "auto" })).status, 404);
+    const clearedRes = await post(`${root}/mcp/servers/github/permission-mode`, { mode: null });
+    assert.equal(clearedRes.status, 200);
+    const cleared = await readJson<{ ok: boolean }>(clearedRes);
+    assert.deepEqual([cleared.ok, mock.calls.setMcpPermissionModeOverride.at(-1)], [true, ["github", null]]);
+
+    // ---- OAuth login (Codex-only control; Claude returns 409) ----
+    const oauthRes = await post(`${root}/mcp/servers/github/oauth-login`);
+    assert.equal(oauthRes.status, 409);
+
+    // ---- resource read ----
+    assert.equal((await fetch(`${root}/mcp/servers/github/resource`)).status, 400, "uri is required");
+    const resource = await readJson<{ ok: boolean; contents: Array<{ uri: string; text: string }> }>(
+      await fetch(`${root}/mcp/servers/github/resource?uri=${encodeURIComponent("ui://widget")}`),
+    );
+    assert.equal(resource.contents[0].text, "resource body");
+    assert.deepEqual(mock.calls.readMcpResource.at(-1), ["github", "ui://widget"]);
+
+    // ---- native fork while live (refused by single-writer lock) ----
+    assert.equal((await post(`${root}/fork`, { native_fork: true })).status, 409);
+
+    // ---- tag & archive ----
+    const tagged = await readJson<{ thread: { tag: string | null } }>(
+      await post(`${root}/tag`, { tag: "core" }),
+    );
+    assert.equal(tagged.thread.tag, "core");
+    assert.deepEqual(sessions.calls.tagSession.at(-1)?.slice(0, 2), [providerId, "core"]);
+    const untagged = await readJson<{ thread: { tag: string | null } }>(
+      await post(`${root}/tag`, { tag: null }),
+    );
+    assert.equal(untagged.thread.tag, null);
+    assert.equal((await post(`${root}/tag`, { tag: 42 })).status, 400);
+
+    assert.equal((await post(`${root}/archive`, { archived: "yes" })).status, 400);
+    const archived = await readJson<{ thread: { archived: boolean } }>(
+      await post(`${root}/archive`, { archived: true }),
+    );
+    assert.equal(archived.thread.archived, true);
+    assert.ok((sessions.calls.archiveSession ?? []).length >= 1, "archive synced to the SDK session");
+    // Archived threads hide from the default list, return with the opt-in …
+    const listDefault = await readJson<{ threads: Array<{ id: string }> }>(
+      await fetch(`${baseUrl}/threads`, { headers: { "X-Session-Id": WEB_CONSOLE_ID } }),
+    );
+    assert.equal(listDefault.threads.some((t) => t.id === thread.id), false);
+    const listAll = await readJson<{ threads: Array<{ id: string }> }>(
+      await fetch(`${baseUrl}/threads?include_archived=1`, { headers: { "X-Session-Id": WEB_CONSOLE_ID } }),
+    );
+    assert.ok(listAll.threads.some((t) => t.id === thread.id));
+    const unarchived = await readJson<{ thread: { archived: boolean } }>(
+      await post(`${root}/archive`, { archived: false }),
+    );
+    assert.equal(unarchived.thread.archived, false);
+
+    // ---- revert & shell are Codex-only surfaces ----
+    assert.equal((await post(`${root}/revert`, { num_turns: 1 })).status, 409);
+    assert.equal((await post(`${root}/shell`, { command: "ls" })).status, 409);
+    assert.equal((await post(`${root}/shell`, { command: " " })).status, 400);
+
+    // ---- native fork once stopped ----
+    // Archiving stopped the source thread, so the directory write lock is clear.
+    // The mock session store has no fork recorded for this session, so the
+    // native attempt falls back cleanly to a fresh session.
+    const forked = await readJson<{ thread: { id: string }; native: boolean }>(
+      await post(`${root}/fork`, { native_fork: true, name: "HTTP fork", up_to_message_id: null }),
+    );
+    assert.equal(forked.native, false);
+    assert.equal(forked.thread.id !== thread.id, true);
+    assert.equal((await post(`${baseUrl}/threads/missing/fork`, {})).status, 404);
+
+    // ---- prewarm is strictly disabled under tests ----
+    const prewarm = await readJson<{ ok: boolean; prewarmed: boolean; reason?: string }>(
+      await post(`${baseUrl}/runtime/prewarm`),
+    );
+    assert.equal(prewarm.ok, true);
+    assert.equal(prewarm.prewarmed, false);
+    assert.match(prewarm.reason ?? "", /disabled under tests/);
+  } finally {
+    await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

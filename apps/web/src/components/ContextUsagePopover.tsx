@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ThreadContextUsageCategory, ThreadRateLimitInfo } from "@conflux/shared";
 import { AlertTriangle, Minimize2 } from "lucide-react";
 import { api } from "../api";
-import { useThreadContextUsage } from "../hooks";
+import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
 
 export type ContextUsageTone = "default" | "warning" | "danger";
@@ -44,6 +44,8 @@ const RATE_LIMIT_LABELS: Record<string, string> = {
   seven_day_overage_included: "7 天含超额限额",
   overage: "超额额度",
   primary: "套餐限额",
+  codex_primary: "Codex 主限额",
+  codex_secondary: "Codex 次限额",
 };
 
 export function rateLimitLabel(rateLimitType: string): string {
@@ -150,6 +152,11 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
   const [compactState, setCompactState] = useState<"idle" | "working">("idle");
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  // Account summary & plan rate limits (Codex account/read + Claude accountInfo).
+  // Lazy-fetch when the popover opens so switching threads never fires extra RPCs.
+  const accountQuery = useThreadAccount(threadId, enabled && open, open);
+  const account = accountQuery.data?.account ?? null;
+  const accountLimits = accountQuery.data?.rate_limits ?? [];
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -192,10 +199,13 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
   };
 
   if (!enabled || !usageQuery.data) return null;
-  if (!supported && !usage) return null;
+  if (!supported && !usage && !account && accountLimits.length === 0) return null;
 
   const categories = orderedCategories(usage?.categories).slice(0, 10);
-  const rateLimits = usage?.rate_limits ?? [];
+  const usageRateLimits = usage?.rate_limits ?? [];
+  const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
+  // Avoid duplicating rate limits that are already rendered in the account block.
+  const rateLimits = usageRateLimits.filter((r) => !accountLimitTypes.has(r.rate_limit_type));
   const alerts = rateLimits.filter((r) => r.status !== "allowed");
   const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
 
@@ -294,6 +304,60 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
         {compactNotice && !compactError && (
           <div className="mt-2 rounded-lg bg-success-soft px-2.5 py-1.5 text-2xs text-success">
             {compactNotice}
+          </div>
+        )}
+
+        {/* Account summary & live rate limits (rendered even before first token usage) */}
+        {(account || accountLimits.length > 0) && (
+          <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-account-block">
+            <div className="text-2xs font-medium text-ink-muted">账号与套餐</div>
+            {account && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs" data-testid="context-account-summary">
+                {account.email && (
+                  <span className="truncate text-ink" title={account.email}>
+                    {account.email}
+                  </span>
+                )}
+                {account.plan && <span className="rounded bg-elev px-1.5 text-ink-muted">{account.plan}</span>}
+                {account.workspace && (
+                  <span className="truncate text-ink-faint" title={account.workspace}>
+                    {account.workspace}
+                  </span>
+                )}
+                {account.auth_mode && (
+                  <span className="font-mono text-ink-faint" title="认证方式">
+                    {account.auth_mode}
+                  </span>
+                )}
+                {account.api_provider && (
+                  <span className="font-mono text-ink-faint" title="API 通道">
+                    {account.api_provider}
+                  </span>
+                )}
+                {!account.email && !account.plan && !account.workspace && !account.auth_mode && (
+                  <span className="text-ink-faint">已登录（运行时未提供详情）</span>
+                )}
+              </div>
+            )}
+            {accountLimits.length > 0 && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs" data-testid="context-account-rate-limits">
+                {accountLimits.map((limit) => {
+                  const rejected = limit.status === "rejected";
+                  const countdown = formatResetCountdown(limit.resets_at, nowMs);
+                  return (
+                    <span
+                      key={limit.rate_limit_type}
+                      className={`tabular-nums ${rejected ? "text-danger" : "text-ink-muted"}`}
+                    >
+                      {rateLimitLabel(limit.rate_limit_type)} {Math.round(limit.utilization ?? 0)}%
+                      {rejected ? "（已达上限" : ""}
+                      {countdown && rejected ? `，${countdown}` : ""}
+                      {rejected ? "）" : ""}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

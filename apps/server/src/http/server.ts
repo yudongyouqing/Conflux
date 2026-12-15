@@ -38,6 +38,10 @@ import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
+import {
+  disposePrewarmedClaude,
+  prewarmClaudeIdleProcess,
+} from "../core/managed-claude/prewarm.js";
 import { pruneStaleEmptyExternalShells } from "../core/threads/store.js";
 import {
   backfillLegacySourceVariants,
@@ -226,6 +230,8 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     if (getThreadManager() === threadManager) setThreadManager(null);
     if (getToolRegistry() === toolRegistry) setToolRegistry(null);
     await stopMicaBridge();
+    // Release the parked Claude spare process with everything else it holds.
+    await disposePrewarmedClaude();
     await threadManager.shutdown();
     stopWalCheckpoint(db);
     if (db.open) db.close();
@@ -316,6 +322,10 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // when running as an interactive server (tests leave discovery disabled).
   if (discovery.opts.enabled) {
     void probeLocalClisAsync(db);
+    // Park a spare Claude CLI process so the next session skips spawn and MCP
+    // handshakes. Strictly test-disabled and never blocking: a refusal or an
+    // old CLI lands at debug level, startup has already succeeded by now.
+    void prewarmClaudeIdleProcess().catch(() => {});
   }
   // Activate eligible executable plugins (builtin github tool etc.) once the
   // socket is live; failures land in plugin_states.last_error, never fatal.

@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   splitModelEffort,
+  type ElicitationAction,
+  type RuntimeMcpResourceContent,
+  type ThreadAccountResponse,
+  type ThreadAccountSummary,
   type ThreadContextUsage,
+  type ThreadElicitation,
+  type ThreadReviewTarget,
   type ThreadRewindFilesResponse,
 } from "@conflux/shared";
 import { existsSync, readFileSync } from "node:fs";
@@ -28,8 +34,13 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { ClaudeStreamConnection } from "./stream-connection.js";
-import { normalizeMcpStatus, spawnClaudeSdkProcess } from "./sdk-connection.js";
+import {
+  normalizeAgentInfo,
+  normalizeMcpStatus,
+  spawnClaudeSdkProcess,
+} from "./sdk-connection.js";
 import { isThreadContextUsage, rateLimitFromClaudeEvent } from "./usage.js";
+import { claudeOfflineSession } from "./sessions.js";
 
 /**
  * The Claude Code managed adapter: translates Claude Code's native NDJSON
@@ -184,6 +195,9 @@ export function defaultClaudeLaunch(
   if (effort) {
     args.push("--effort", effort);
   }
+  if (spec.agent?.trim()) {
+    args.push("--agent", spec.agent.trim());
+  }
   if (spec.instructions?.trim()) {
     args.push("--append-system-prompt", spec.instructions.trim());
   }
@@ -211,7 +225,25 @@ export function defaultClaudeLaunch(
       effort: effort || null,
       appendSystemPrompt: spec.instructions?.trim() || null,
       resumeSessionId: opts?.resumeThreadId ?? null,
+      agent: spec.agent?.trim() || null,
+      agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
       mcpConfigPath,
+      maxBudgetUsd: spec.max_budget_usd ?? null,
+      maxTurns: spec.max_turns ?? null,
+      fallbackModel: spec.fallback_model ?? null,
+      // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
+      // config accepts 'summarized' | 'omitted', so it reads as summarized.
+      thinkingDisplay: spec.thinking_display
+        ? spec.thinking_display === "omitted"
+          ? "omitted"
+          : "summarized"
+        : null,
+      additionalDirectories:
+        spec.additional_directories && spec.additional_directories.length > 0
+          ? spec.additional_directories
+          : null,
+      sandboxEnabled: spec.sandbox_enabled === true,
+      outputSchema: spec.output_schema ?? null,
     },
   };
 }
@@ -314,6 +346,10 @@ function taskEvent(
 export const claudeAdapter: RuntimeAdapter = {
   runtime: "claude",
   label: "Claude Code",
+
+  // Disk-level session operations (rename/tag/archive/fork/subagent transcripts)
+  // backed by the SDK's top-level functions; they need no live connection.
+  offlineSession: claudeOfflineSession,
 
   defaultLaunch(db, agent, opts) {
     return defaultClaudeLaunch(db as DB, agent, opts);
@@ -513,6 +549,145 @@ export const claudeAdapter: RuntimeAdapter = {
     await conn.request("session/stopTask", { taskId });
   },
 
+  async backgroundTasks(conn, _threadId, toolUseId) {
+    try {
+      const res = (await conn.request("session/backgroundTasks", {
+        ...(toolUseId ? { toolUseId } : {}),
+      })) as { backgrounded?: boolean };
+      return res?.backgrounded === true;
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return false;
+      throw err;
+    }
+  },
+
+  async listAgents(conn, _threadId) {
+    try {
+      const res = (await conn.request("session/agents")) as { agents?: unknown };
+      return normalizeAgentInfo(res?.agents);
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async mcpSetServers(conn, _threadId, servers) {
+    const res = (await conn.request("session/mcpSetServers", { servers })) as {
+      added?: string[];
+      removed?: string[];
+      errors?: Record<string, string>;
+    } | null;
+    if (!res || typeof res !== "object") return null;
+    return {
+      added: Array.isArray(res.added) ? res.added : [],
+      removed: Array.isArray(res.removed) ? res.removed : [],
+      errors: res.errors && typeof res.errors === "object" ? res.errors : {},
+    };
+  },
+
+  async mcpSetPermissionMode(conn, _threadId, serverName, mode) {
+    try {
+      const res = (await conn.request("session/mcpPermissionMode", {
+        serverName,
+        mode,
+      })) as { warning?: string };
+      return { ...(typeof res?.warning === "string" && res.warning ? { warning: res.warning } : {}) };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async mcpReadResource(conn, _threadId, serverName, uri) {
+    const res = (await conn.request("session/mcpReadResource", {
+      serverName,
+      uri,
+    })) as { contents?: RuntimeMcpResourceContent[] } | null;
+    return Array.isArray(res?.contents) ? res!.contents! : [];
+  },
+
+  async getAccountInfo(conn): Promise<Omit<ThreadAccountResponse, "thread_id"> | null> {
+    try {
+      const res = (await conn.request("session/accountInfo")) as {
+        account?: {
+          email?: string;
+          organization?: string;
+          subscriptionType?: string;
+          tokenSource?: string;
+          apiKeySource?: string;
+          apiProvider?: string;
+        } | null;
+      };
+      const raw = res?.account ?? null;
+      const account: ThreadAccountSummary | null = raw
+        ? {
+            ...(typeof raw.email === "string" && raw.email ? { email: raw.email } : {}),
+            ...(typeof raw.organization === "string" && raw.organization
+              ? { organization: raw.organization }
+              : {}),
+            ...(typeof raw.subscriptionType === "string" && raw.subscriptionType
+              ? { plan: raw.subscriptionType }
+              : {}),
+            ...(typeof (raw.tokenSource ?? raw.apiKeySource) === "string"
+              ? { auth_mode: (raw.tokenSource ?? raw.apiKeySource) as string }
+              : {}),
+            ...(typeof raw.apiProvider === "string" && raw.apiProvider
+              ? { api_provider: raw.apiProvider }
+              : {}),
+          }
+        : null;
+      return { supported: true, account, rate_limits: [], usage: null };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async setThinking(conn, _threadId, opts) {
+    try {
+      const res = (await conn.request("session/setThinking", {
+        ...(opts.touchTokens
+          ? { maxThinkingTokens: opts.maxThinkingTokens ?? null }
+          : {}),
+        ...(opts.touchDisplay ? { thinkingDisplay: opts.thinkingDisplay ?? null } : {}),
+        touchTokens: opts.touchTokens,
+        touchDisplay: opts.touchDisplay,
+      })) as { ok?: boolean };
+      return res?.ok !== false;
+    } catch {
+      return false;
+    }
+  },
+
+  async applyFlagSettings(conn, _threadId, settings) {
+    try {
+      const res = (await conn.request("session/applyFlagSettings", { settings })) as {
+        ok?: boolean;
+      };
+      return res?.ok !== false;
+    } catch {
+      return false;
+    }
+  },
+
+  formatElicitationResponse(action: ElicitationAction, content) {
+    // Claude's ElicitationResult: accept carries the form content; decline and
+    // cancel are bare.
+    if (action === "accept") {
+      return { action, ...(content ? { content } : {}) };
+    }
+    return { action };
+  },
+
+  async startReview(
+    _conn: AdapterConnection,
+    _providerThreadId: string,
+    _target: ThreadReviewTarget,
+  ): Promise<{ turnId: string | null; reviewThreadId: string | null }> {
+    // Claude reviews run as ordinary prompt turns; no native review RPC exists.
+    throw Object.assign(new Error("仅运行中的 Codex 会话支持原生代码评审"), { statusCode: 409 });
+  },
+
   async steerTurn(conn, threadId, turnId, input) {
     const res = (await conn.request("turn/steer", {
       threadId,
@@ -532,6 +707,39 @@ export const claudeAdapter: RuntimeAdapter = {
   },
 
   classifyServerRequest(method, params, ctx): ServerRequestClassification {
+    if (method === "claude/elicitation") {
+      const p = (params ?? {}) as Record<string, unknown>;
+      const serverName =
+        typeof p.serverName === "string" && p.serverName ? p.serverName.slice(0, 128) : "";
+      const message = typeof p.message === "string" ? p.message.slice(0, 2000) : "";
+      const mode = p.mode === "url" ? "url" : "form";
+      // Only http(s) URLs may reach the host UI; anything else reads as form-less.
+      const url =
+        mode === "url" && typeof p.url === "string" && /^https?:\/\//i.test(p.url)
+          ? p.url.slice(0, 2048)
+          : null;
+      const requestedSchema =
+        p.requestedSchema && typeof p.requestedSchema === "object" && !Array.isArray(p.requestedSchema)
+          ? (p.requestedSchema as Record<string, unknown>)
+          : null;
+      const elicitation: ThreadElicitation = {
+        request_id: "",
+        runtime: "claude",
+        server_name: serverName || "mcp",
+        message: message || "MCP 服务器请求补充信息",
+        mode,
+        ...(url ? { url } : {}),
+        ...(mode === "form" && requestedSchema ? { requested_schema: requestedSchema } : {}),
+        turn_id: typeof p.turnId === "string" ? p.turnId : null,
+        created_at: new Date().toISOString(),
+      };
+      // Elicitations may arrive without an active turn (server-initiated), so
+      // unlike approvals they are accepted whenever the session matches.
+      if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
+        return { kind: "refuse", reason: "session mismatch" };
+      }
+      return { kind: "elicitation", elicitation };
+    }
     if (method !== "claude/can_use_tool") {
       logger.warn({ method }, "unhandled claude control request declined");
       return { kind: "refuse", reason: `conflux does not handle ${method}` };
@@ -691,12 +899,17 @@ export const claudeAdapter: RuntimeAdapter = {
       const errorMessage = isError
         ? resultText ?? (typeof p.error === "string" ? p.error : subtype || "claude turn failed")
         : null;
+      const structuredOutput =
+        p.structured_output !== undefined && p.structured_output !== null
+          ? p.structured_output
+          : undefined;
       return {
         type: status === "failed" ? "error" : "status",
         payload: {
           status,
           ...(resultText ? { result: trimCap(resultText, 500) } : {}),
           ...(errorMessage ? { error: errorMessage } : {}),
+          ...(structuredOutput !== undefined ? { structuredOutput } : {}),
         },
         turnId,
         agentText: !isError && !interrupted ? resultText : null,
@@ -706,6 +919,21 @@ export const claudeAdapter: RuntimeAdapter = {
           errorMessage,
         },
         ...(isThreadContextUsage(p.context_usage) ? { usage: p.context_usage } : {}),
+      };
+    }
+
+    if (method === "claude/prompt_suggestion") {
+      const suggestion = typeof p.suggestion === "string" ? p.suggestion.trim() : "";
+      if (!suggestion) return null;
+      // Ephemeral: a suggestion seeds the composer's next prompt and must never
+      // pollute the persisted timeline or the DB history.
+      return {
+        type: "status",
+        payload: { phase: "prompt_suggestion", suggestion: suggestion.slice(0, 500) },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
       };
     }
 
@@ -801,6 +1029,8 @@ export const claudeAdapter: RuntimeAdapter = {
         const maxRetries = typeof p.max_retries === "number" ? p.max_retries : null;
         const errStatus = typeof p.error_status === "number" ? p.error_status : null;
         const errLabel = typeof p.error === "string" ? p.error : "retry";
+        const delayMs = typeof p.retry_delay_ms === "number" ? p.retry_delay_ms : null;
+        // Transient by nature: the retried turn's own result is the record.
         return {
           type: "status",
           payload: {
@@ -809,10 +1039,116 @@ export const claudeAdapter: RuntimeAdapter = {
             attempt,
             maxRetries,
             errorStatus: errStatus,
+            ...(delayMs !== null ? { retryDelayMs: delayMs } : {}),
           },
           turnId,
           agentText: null,
           turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (
+        subtype === "hook_started" ||
+        subtype === "hook_progress" ||
+        subtype === "hook_response"
+      ) {
+        const hookId = typeof p.hook_id === "string" ? p.hook_id : "";
+        const hookName = trimCap(p.hook_name, 120) ?? "";
+        const hookEvent = trimCap(p.hook_event, 64) ?? "";
+        if (!hookId && !hookName) return null;
+        const payload: Record<string, unknown> = {
+          phase: "hook",
+          hookPhase: subtype === "hook_started" ? "started" : subtype === "hook_progress" ? "progress" : "completed",
+          ...(hookId ? { hookId } : {}),
+          ...(hookName ? { hookName } : {}),
+          ...(hookEvent ? { hookEvent } : {}),
+        };
+        if (subtype === "hook_response") {
+          payload.outcome = typeof p.outcome === "string" ? p.outcome : "success";
+          const output = trimCap(p.output, 600);
+          if (output) payload.text = output;
+        } else if (subtype === "hook_progress") {
+          const out = trimCap(p.output, 600);
+          if (out) payload.text = out;
+        }
+        return {
+          type: "status",
+          payload,
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "memory_recall") {
+        const memories = Array.isArray(p.memories) ? p.memories : [];
+        return {
+          type: "status",
+          payload: {
+            phase: "memory_recall",
+            count: memories.length,
+            mode: p.mode === "synthesize" ? "synthesize" : "select",
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "files_persisted") {
+        const files = Array.isArray(p.files) ? p.files : [];
+        const failed = Array.isArray(p.failed) ? p.failed : [];
+        return {
+          type: "status",
+          payload: {
+            phase: "files_persisted",
+            count: files.length,
+            ...(failed.length > 0 ? { failedCount: failed.length } : {}),
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "model_refusal_fallback" || subtype === "model_refusal_no_fallback") {
+        const from = trimCap(p.original_model ?? p.model, 128) ?? "";
+        const to = trimCap(p.fallback_model, 128) ?? "";
+        const noFallback = subtype === "model_refusal_no_fallback";
+        return {
+          type: "status",
+          payload: {
+            phase: "model_notice",
+            noticeType: noFallback ? "refusal_no_fallback" : "refusal_fallback",
+            text: noFallback
+              ? from
+                ? `模型 ${from} 拒绝响应且无可用回退模型`
+                : "模型拒绝响应且无可用回退模型"
+              : from && to
+                ? `模型 ${from} 触发拒绝回退，已切换到 ${to}`
+                : "模型已自动回退",
+            ...(from ? { fromModel: from } : {}),
+            ...(to ? { toModel: to } : {}),
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "elicitation_complete") {
+        const elicitationId = trimCap(p.elicitation_id, 256);
+        return {
+          type: "status",
+          payload: {
+            phase: "elicitation_complete",
+            serverName: trimCap(p.mcp_server_name, 128) ?? "",
+            ...(elicitationId ? { elicitationId } : {}),
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
         };
       }
       if (subtype === "status" && typeof p.status === "string" && p.status.trim()) {

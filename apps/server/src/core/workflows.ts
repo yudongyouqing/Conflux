@@ -54,6 +54,7 @@ interface WorkflowStepRow {
   include_handoff: number;
   tool_name: string | null;
   tool_input_json: string | null;
+  output_schema_json: string | null;
   status: string;
   message_id: number | null;
   output: string | null;
@@ -99,6 +100,7 @@ export function validateWorkflowSteps(rawSteps: WorkflowStepDefinition[]): Workf
     const deps = Array.isArray(s.depends_on)
       ? [...new Set(s.depends_on.map((d) => String(d).trim()).filter(Boolean))]
       : [];
+    const outputSchema = sanitizeStepOutputSchema(key, kind, s.output_schema);
     return {
       key,
       title: String(s.title ?? key).trim() || key,
@@ -109,6 +111,7 @@ export function validateWorkflowSteps(rawSteps: WorkflowStepDefinition[]): Workf
       include_handoff: Boolean(s.include_handoff),
       ...(kind === "tool" ? { tool_name: toolName } : { tool_name: null }),
       ...(kind === "tool" ? { tool_input_json: toolInputJson } : { tool_input_json: null }),
+      ...(kind === "agent" && outputSchema ? { output_schema: outputSchema } : { output_schema: null }),
     };
   });
 
@@ -185,7 +188,59 @@ function toStepState(row: WorkflowStepRow): WorkflowStepState {
     completed_at: row.completed_at,
     tool_name: row.tool_name ?? null,
     tool_input_json: row.tool_input_json ?? null,
+    output_schema: parseStepOutputSchema(row.output_schema_json),
   };
+}
+
+/** Decode a step's persisted JSON Schema; malformed rows read as "unset". */
+function parseStepOutputSchema(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validate an agent step's optional structured-output schema: a plain JSON
+ * object bounded to 32 KB serialized. Non-agent steps never carry one.
+ */
+function sanitizeStepOutputSchema(
+  stepKey: string,
+  kind: WorkflowStepKind,
+  raw: unknown,
+): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (kind !== "agent") {
+    throw Object.assign(
+      new Error(`step "${stepKey}" output_schema 仅支持 agent 步骤`),
+      { statusCode: 400 },
+    );
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error(`step "${stepKey}" output_schema 必须为 JSON 对象`), {
+      statusCode: 400,
+    });
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    throw Object.assign(
+      new Error(`step "${stepKey}" output_schema 必须为可序列化的 JSON 对象`),
+      { statusCode: 400 },
+    );
+  }
+  if (serialized.length > 32 * 1024) {
+    throw Object.assign(new Error(`step "${stepKey}" output_schema 超过 32 KB`), {
+      statusCode: 400,
+    });
+  }
+  return JSON.parse(serialized) as Record<string, unknown>;
 }
 
 export function createWorkflow(
@@ -329,8 +384,8 @@ export async function startWorkflowRun(
       const id = Number(res.lastInsertRowid);
       const stmt = db.prepare(
         `INSERT INTO workflow_steps
-         (run_id, step_key, title, kind, depends_on_json, target_thread_id, prompt_template, include_handoff, tool_name, tool_input_json, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+         (run_id, step_key, title, kind, depends_on_json, target_thread_id, prompt_template, include_handoff, tool_name, tool_input_json, output_schema_json, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
       );
       for (const step of wf.steps) {
         stmt.run(
@@ -344,6 +399,7 @@ export async function startWorkflowRun(
           step.include_handoff ? 1 : 0,
           step.tool_name ?? null,
           step.tool_input_json ?? null,
+          step.output_schema ? JSON.stringify(step.output_schema) : null,
         );
       }
       return id;
@@ -402,6 +458,30 @@ function renderStepPrompt(
     parts.push(`\n---\n### 上游产出\n${summary}`);
   }
   return parts.join("\n");
+}
+
+/**
+ * Temporary per-step snapshot of a target thread's prior `output_schema_json`
+ * so a structured-output workflow step never permanently poisons that thread.
+ */
+const savedStepOutputSchemas = new Map<
+  number,
+  { threadId: string; prevSchemaJson: string | null }
+>();
+
+function restoreStepOutputSchema(db: DB, stepId: number): void {
+  const saved = savedStepOutputSchemas.get(stepId);
+  if (!saved) return;
+  savedStepOutputSchemas.delete(stepId);
+  try {
+    db.prepare(`UPDATE agent_threads SET output_schema_json = ?, updated_at = ? WHERE id = ?`).run(
+      saved.prevSchemaJson,
+      nowIso(),
+      saved.threadId,
+    );
+  } catch {
+    // target thread may have been deleted
+  }
 }
 
 export async function advanceWorkflowRun(db: DB, runId: number): Promise<WorkflowRun | null> {
@@ -472,6 +552,22 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
     }
     const prompt = renderStepPrompt(db, run, step, run.steps);
     try {
+      // A structured-output step temporarily pins its schema on the target
+      // thread and restores the previous schema once the step finishes/fails.
+      if (step.output_schema && step.kind === "agent") {
+        const prevRow = db
+          .prepare(`SELECT output_schema_json FROM agent_threads WHERE id = ?`)
+          .get(step.target_thread_id) as { output_schema_json: string | null } | undefined;
+        savedStepOutputSchemas.set(step.id, {
+          threadId: step.target_thread_id,
+          prevSchemaJson: prevRow?.output_schema_json ?? null,
+        });
+        db.prepare(`UPDATE agent_threads SET output_schema_json = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify(step.output_schema),
+          nowIso(),
+          step.target_thread_id,
+        );
+      }
       const outcome = await askThread(db, {
         from_thread: run.initiated_by,
         to_thread: step.target_thread_id,
@@ -483,6 +579,7 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
          WHERE id = ? AND status = 'ready'`,
       ).run(outcome.message.id, nowIso(), step.id);
     } catch (err) {
+      restoreStepOutputSchema(db, step.id);
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ runId, stepKey: step.step_key, err: msg }, "workflow step dispatch failed");
       db.prepare(
@@ -695,6 +792,7 @@ export async function completeWorkflowStep(
     | undefined;
   if (!row) throw Object.assign(new Error("workflow step not found"), { statusCode: 404 });
   const nextStatus = input.status === "failed" ? "failed" : "done";
+  restoreStepOutputSchema(db, stepId);
   db.prepare(
     `UPDATE workflow_steps SET status = ?, output = ?, error = ?, completed_at = ? WHERE id = ?`,
   ).run(nextStatus, input.output ?? null, input.error ?? null, nowIso(), stepId);
@@ -704,6 +802,7 @@ export async function completeWorkflowStep(
 export function cancelWorkflowRun(db: DB, runId: number): WorkflowRun | null {
   const run = getWorkflowRun(db, runId);
   if (!run) return null;
+  for (const s of run.steps) restoreStepOutputSchema(db, s.id);
   const now = nowIso();
   db.transaction(() => {
     db.prepare(
@@ -748,11 +847,21 @@ let workflowHookInstalled = false;
 export function installWorkflowHooks(): void {
   if (workflowHookInstalled) return;
   workflowHookInstalled = true;
-  onThreadTurnFinalized(({ db, messageId, state, finalText, errorCode }) => {
+  onThreadTurnFinalized(({ db, messageId, state, finalText, errorCode, structuredOutput }) => {
     if (!db.open || !messageId) return;
+    // A turn that returned structured output (JSON Schema mode) is the step's
+    // authoritative result: the schema-conformant object, not the prose.
+    let output: string | null = finalText;
+    if (state === "completed" && structuredOutput !== null && structuredOutput !== undefined) {
+      try {
+        output = JSON.stringify(structuredOutput, null, 2);
+      } catch {
+        output = finalText;
+      }
+    }
     void onWorkflowStepMessageCompleted(db, messageId, {
       ok: state === "completed",
-      output: finalText,
+      output,
       error: state === "interrupted" ? "任务被中断" : errorCode,
     }).catch((err) => {
       logger.warn({ err, messageId }, "workflow auto-advance failed");

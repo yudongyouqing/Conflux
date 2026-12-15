@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
+  AgentDefinition as ClaudeAgentDefinition,
+  ElicitationResult,
   Options as ClaudeSdkOptions,
   PermissionResult,
   Query as ClaudeSdkQuery,
@@ -10,6 +12,10 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import {
   splitModelEffort,
+  type RuntimeAgentInfo,
+  type RuntimeMcpPermissionMode,
+  type RuntimeMcpResourceContent,
+  type RuntimeMcpServerConfig,
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
   type ThreadContextUsage,
@@ -23,6 +29,7 @@ import type {
 } from "../managed/adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
+import { claimPrewarmedClaude } from "./prewarm.js";
 import {
   contextUsageFromResult,
   contextUsageFromSdkQuery,
@@ -121,6 +128,159 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+/** Project the SDK's `supportedAgents()` list onto the shared wire shape. */
+export function normalizeAgentInfo(list: unknown): RuntimeAgentInfo[] {
+  if (!Array.isArray(list)) return [];
+  const out: RuntimeAgentInfo[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const name = cappedText(raw.name, 128);
+    if (!name) continue;
+    out.push({
+      name,
+      ...(cappedText(raw.description, 500) ? { description: cappedText(raw.description, 500) } : {}),
+      ...(cappedText(raw.model, 128) ? { model: cappedText(raw.model, 128) } : {}),
+    });
+  }
+  return out;
+}
+
+/** Longest resource text/blob carried per item: resources are display payloads, not file transfers. */
+const MCP_RESOURCE_TEXT_CAP = 64 * 1024;
+const MCP_RESOURCE_BLOB_CAP = 256 * 1024;
+
+/** Project a resource-read response, dropping credentials-shaped metadata and capping payloads. */
+export function normalizeMcpResource(res: unknown): RuntimeMcpResourceContent[] {
+  const rec = isRecord(res) ? res : {};
+  const rawContents = Array.isArray(rec.contents) ? rec.contents : [];
+  const out: RuntimeMcpResourceContent[] = [];
+  for (const item of rawContents.slice(0, 50)) {
+    if (!isRecord(item)) continue;
+    const uri = cappedText(item.uri, 2048);
+    if (!uri) continue;
+    const text = cappedText(item.text, MCP_RESOURCE_TEXT_CAP);
+    const blob = cappedText(item.blob, MCP_RESOURCE_BLOB_CAP);
+    out.push({
+      uri,
+      ...(cappedText(item.mimeType, 128) ? { mime_type: cappedText(item.mimeType, 128) } : {}),
+      ...(text ? { text } : {}),
+      // An empty string is a legitimate empty resource; only absent stays absent.
+      ...(typeof item.text === "string" && !text ? { text: "" } : {}),
+      ...(blob ? { blob } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Validate an inbound dynamic MCP server config and project it onto the SDK's
+ * `McpServerConfig` shape. Unknown keys are dropped so a request can never
+ * smuggle arbitrary options into the CLI's server launcher.
+ */
+/** Explicit allowlist of non-privileged session settings accepted by `applyFlagSettings`. */
+export const SAFE_FLAG_SETTINGS_KEYS = new Set([
+  "outputStyle",
+  "effortLevel",
+  "fastMode",
+  "model",
+  "language",
+  "alwaysThinkingEnabled",
+  "thinkingDisplay",
+  "showTurnDuration",
+  "spinnerTipsEnabled",
+]);
+
+/**
+ * Filter/validate flag settings against the safe allowlist so a caller can
+ * never smuggle executable helpers (`apiKeyHelper`, `processWrapper`), `hooks`,
+ * `permissions`, `sandbox`, or `env` overrides into a live Claude session.
+ */
+export function sanitizeFlagSettings(
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    throw Object.assign(new Error("settings 不能为空"), { statusCode: 400 });
+  }
+  for (const [key, val] of entries.slice(0, 32)) {
+    if (!SAFE_FLAG_SETTINGS_KEYS.has(key)) {
+      throw Object.assign(new Error(`不允许通过 flag-settings 修改敏感或未知配置项：${key}`), {
+        statusCode: 400,
+      });
+    }
+    if (
+      val !== null &&
+      typeof val !== "string" &&
+      typeof val !== "boolean" &&
+      typeof val !== "number"
+    ) {
+      throw Object.assign(new Error(`配置项 ${key} 的值必须为标量或 null`), { statusCode: 400 });
+    }
+    out[key] = val;
+  }
+  return { ...out };
+}
+
+const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Sanitize MCP elicitation content into a clean primitive/string[] record. */
+export function sanitizeElicitationContent(
+  raw: Record<string, unknown>,
+): Record<string, string | number | boolean | string[]> {
+  const out: Record<string, string | number | boolean | string[]> = {};
+  for (const [key, value] of Object.entries(raw).slice(0, 128)) {
+    if (!key || key.length > 256 || DANGEROUS_OBJECT_KEYS.has(key)) continue;
+    if (typeof value === "string") {
+      out[key] = value.slice(0, 16 * 1024);
+    } else if (typeof value === "number" && Number.isFinite(value)) {
+      out[key] = value;
+    } else if (typeof value === "boolean") {
+      out[key] = value;
+    } else if (Array.isArray(value)) {
+      out[key] = value
+        .filter((v): v is string => typeof v === "string")
+        .slice(0, 128)
+        .map((v) => v.slice(0, 4096));
+    }
+  }
+  return out;
+}
+
+export function toSdkMcpServerConfig(
+  config: RuntimeMcpServerConfig,
+): NonNullable<ClaudeSdkOptions["mcpServers"]>[string] | null {
+  if (!isRecord(config)) return null;
+  const type = config.type === "sse" || config.type === "http" ? config.type : "stdio";
+  if (type === "stdio") {
+    const command = typeof config.command === "string" ? config.command.trim() : "";
+    if (!command || command.length > 512) return null;
+    const args = Array.isArray(config.args)
+      ? config.args.filter((a): a is string => typeof a === "string" && a.length <= 4096).slice(0, 128)
+      : [];
+    const env: Record<string, string> = {};
+    if (isRecord(config.env)) {
+      for (const [k, v] of Object.entries(config.env).slice(0, 64)) {
+        if (typeof v === "string" && k.length > 0 && k.length <= 256 && v.length <= 16 * 1024) {
+          env[k] = v;
+        }
+      }
+    }
+    return { type: "stdio", command, args, ...(Object.keys(env).length > 0 ? { env } : {}) };
+  }
+  const url = typeof config.url === "string" ? config.url.trim() : "";
+  if (!url || !/^https?:\/\//i.test(url) || url.length > 2048) return null;
+  const headers: Record<string, string> = {};
+  if (isRecord(config.headers)) {
+    for (const [k, v] of Object.entries(config.headers).slice(0, 64)) {
+      if (typeof v === "string" && k.length > 0 && k.length <= 256 && v.length <= 16 * 1024) {
+        headers[k] = v;
+      }
+    }
+  }
+  return { type, url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
+}
+
 /**
  * Multi-block user content: validated images first, then the text. A text-only
  * turn keeps the plain string form so existing transcripts stay byte-identical.
@@ -147,6 +307,15 @@ export function buildClaudeUserContent(
 interface PendingToolApproval {
   originalInput: Record<string, unknown>;
   resolve: (result: PermissionResult) => void;
+}
+
+/**
+ * One MCP elicitation suspended on a host-managed promise. The SDK's
+ * `onElicitation` callback stays pending until the host answers through
+ * `respond()` (or the abort signal / session teardown cancels it).
+ */
+interface PendingElicitation {
+  resolve: (result: ElicitationResult) => void;
 }
 
 class AsyncMessageChannel<T> implements AsyncIterable<T> {
@@ -224,6 +393,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private readonly launch: ManagedLaunchConfig;
   private readonly handlers: RpcHandlers;
   private readonly queryLoader: () => Promise<ClaudeSdkQueryFn>;
+  private readonly usesDefaultSdk: boolean;
   private readonly inputChannel = new AsyncMessageChannel<SDKUserMessage>();
 
   private sdkQuery: ClaudeSdkQuery | null = null;
@@ -237,6 +407,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private cachedModels: string[] = [];
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
+  private pendingElicitations = new Map<string, PendingElicitation>();
   /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
   private contextUsage: ThreadContextUsage | null = null;
   /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
@@ -253,6 +424,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     this.launch = launch;
     this.handlers = handlers;
     this.observedSessionId = launch.sdkOptions?.resumeSessionId ?? null;
+    this.usesDefaultSdk = queryLoader === undefined;
     this.queryLoader =
       queryLoader ??
       (async () => {
@@ -289,6 +461,68 @@ export class ClaudeSdkConnection implements ManagedConnection {
         : {}),
       ...(this.launch.sdkOptions?.resumeSessionId
         ? { resume: this.launch.sdkOptions.resumeSessionId }
+        : {}),
+      ...(this.launch.sdkOptions?.resumeSessionAt
+        ? { resumeSessionAt: this.launch.sdkOptions.resumeSessionAt }
+        : {}),
+      ...(this.launch.sdkOptions?.agent
+        ? { agent: this.launch.sdkOptions.agent }
+        : {}),
+      ...(this.launch.sdkOptions?.agents && Object.keys(this.launch.sdkOptions.agents).length > 0
+        ? {
+            agents: Object.fromEntries(
+              Object.entries(this.launch.sdkOptions.agents).map(([name, def]) => [
+                name,
+                {
+                  description: def.description,
+                  prompt: def.prompt,
+                  ...(Array.isArray(def.tools) ? { tools: def.tools.slice(0, 256) } : {}),
+                  ...(def.model ? { model: def.model } : {}),
+                } satisfies ClaudeAgentDefinition,
+              ]),
+            ) as ClaudeSdkOptions["agents"],
+          }
+        : {}),
+      // One-line present-tense digests for running subagents (task_progress summaries).
+      agentProgressSummaries: true,
+      // Predicted next prompt after each turn; surfaces as an ephemeral frame.
+      promptSuggestions: true,
+      // Hook lifecycle / observability frames (hook_started, hook_response, ...).
+      includeHookEvents: true,
+      // Session guardrails from the thread's persisted launch configuration.
+      ...(this.launch.sdkOptions?.maxBudgetUsd !== null &&
+      this.launch.sdkOptions?.maxBudgetUsd !== undefined
+        ? { maxBudgetUsd: this.launch.sdkOptions.maxBudgetUsd }
+        : {}),
+      ...(this.launch.sdkOptions?.maxTurns ? { maxTurns: this.launch.sdkOptions.maxTurns } : {}),
+      ...(this.launch.sdkOptions?.fallbackModel
+        ? { fallbackModel: this.launch.sdkOptions.fallbackModel }
+        : {}),
+      ...(this.launch.sdkOptions?.additionalDirectories &&
+      this.launch.sdkOptions.additionalDirectories.length > 0
+        ? { additionalDirectories: this.launch.sdkOptions.additionalDirectories.slice(0, 16) }
+        : {}),
+      ...(this.launch.sdkOptions?.sandboxEnabled === true
+        ? { sandbox: { enabled: true } as ClaudeSdkOptions["sandbox"] }
+        : {}),
+      ...(this.launch.sdkOptions?.thinkingDisplay
+        ? {
+            // 'highlights' is only honored mid-session (setMaxThinkingTokens);
+            // at launch the SDK accepts 'summarized' | 'omitted'.
+            thinking: {
+              type: "adaptive",
+              display:
+                this.launch.sdkOptions.thinkingDisplay === "omitted" ? "omitted" : "summarized",
+            } as ClaudeSdkOptions["thinking"],
+          }
+        : {}),
+      ...(this.launch.sdkOptions?.outputSchema
+        ? {
+            outputFormat: {
+              type: "json_schema" as const,
+              schema: this.launch.sdkOptions.outputSchema,
+            },
+          }
         : {}),
       ...(this.launch.sdkOptions?.appendSystemPrompt
         ? {
@@ -339,9 +573,56 @@ export class ClaudeSdkConnection implements ManagedConnection {
           });
         });
       },
+      onElicitation: async (request, opts): Promise<ElicitationResult | null> => {
+        if (this.closed) return { action: "cancel" };
+        const reqId = `cfx_sdk_elic_${++this.seq}_${randomUUID().slice(0, 8)}`;
+        const serverName = typeof request.serverName === "string" ? request.serverName.slice(0, 128) : "";
+        const message = typeof request.message === "string" ? request.message.slice(0, 2000) : "";
+        const mode = request.mode === "url" ? "url" : "form";
+        // A URL notice must never smuggle a non-http(s) scheme into the host UI.
+        const url =
+          mode === "url" && typeof request.url === "string" && /^https?:\/\//i.test(request.url)
+            ? request.url.slice(0, 2048)
+            : null;
+
+        return new Promise<ElicitationResult>((resolve) => {
+          const onAbort = () => {
+            if (this.pendingElicitations.delete(reqId)) {
+              resolve({ action: "cancel" });
+            }
+          };
+          opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+          this.pendingElicitations.set(reqId, {
+            resolve: (result) => {
+              opts.signal?.removeEventListener("abort", onAbort);
+              resolve(result);
+            },
+          });
+
+          this.handlers.onServerRequest?.(reqId, "claude/elicitation", {
+            subtype: "elicitation",
+            serverName,
+            message,
+            mode,
+            ...(typeof request.elicitationId === "string" && request.elicitationId
+              ? { elicitationId: request.elicitationId.slice(0, 256) }
+              : {}),
+            ...(url ? { url } : {}),
+            ...(mode === "form" && request.requestedSchema && typeof request.requestedSchema === "object"
+              ? { requestedSchema: request.requestedSchema }
+              : {}),
+            threadId: this.observedSessionId ?? undefined,
+            turnId: this.activeTurnId ?? undefined,
+          });
+        });
+      },
     };
 
-    const q = queryFn({ prompt: this.inputChannel, options });
+    const q =
+      (this.usesDefaultSdk
+        ? claimPrewarmedClaude({ prompt: this.inputChannel, options })
+        : null) ?? queryFn({ prompt: this.inputChannel, options });
     this.sdkQuery = q;
     void this.consumeStream(q);
     return q;
@@ -400,6 +681,19 @@ export class ClaudeSdkConnection implements ManagedConnection {
         rate_limit_info: rec.rate_limit_info,
         turnId: this.activeTurnId,
       });
+      return;
+    }
+
+    if (rec.type === "prompt_suggestion") {
+      // Ephemeral by design: the suggestion belongs to the composer's next
+      // prompt, never to the persisted timeline.
+      const suggestion = typeof rec.suggestion === "string" ? rec.suggestion : "";
+      if (suggestion) {
+        this.handlers.onNotification?.("claude/prompt_suggestion", {
+          suggestion: suggestion.slice(0, 500),
+          turnId: this.activeTurnId,
+        });
+      }
       return;
     }
 
@@ -495,6 +789,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
         pending.resolve({ behavior: "deny", message: "Claude SDK session ended" });
       }
       this.pendingApprovals.clear();
+      for (const [, pending] of this.pendingElicitations) {
+        pending.resolve({ action: "cancel" });
+      }
+      this.pendingElicitations.clear();
     }
     this.resolveExited({ code, signal });
   }
@@ -699,6 +997,109 @@ export class ClaudeSdkConnection implements ManagedConnection {
       return { ok: true };
     }
 
+    if (method === "session/backgroundTasks") {
+      const toolUseId = typeof p.toolUseId === "string" && p.toolUseId ? p.toolUseId : undefined;
+      const backgrounded = await this.callSdk("backgroundTasks", (q) =>
+        q.backgroundTasks(toolUseId),
+      );
+      return { backgrounded: backgrounded === true };
+    }
+
+    if (method === "session/agents") {
+      const agents = normalizeAgentInfo(
+        await this.callSdk("supportedAgents", (q) => q.supportedAgents()),
+      );
+      return { agents };
+    }
+
+    if (method === "session/accountInfo") {
+      const info = await this.callSdk("accountInfo", (q) => q.accountInfo());
+      return { account: info ?? null };
+    }
+
+    if (method === "session/setThinking") {
+      const maxTokens =
+        p.maxThinkingTokens === null || p.maxThinkingTokens === undefined
+          ? null
+          : typeof p.maxThinkingTokens === "number" && Number.isFinite(p.maxThinkingTokens)
+            ? Math.max(0, Math.floor(p.maxThinkingTokens))
+            : null;
+      const display =
+        p.thinkingDisplay === "summarized" || p.thinkingDisplay === "omitted" || p.thinkingDisplay === "highlights"
+          ? p.thinkingDisplay
+          : p.thinkingDisplay === null
+            ? null
+            : undefined;
+      // Omitted params stay untouched server-side: only include what the
+      // request actually carries (touchTokens / touchDisplay). `undefined`
+      // drops out of the serialized control request, which the CLI reads as
+      // "keep the current value" — the typed signature just cannot say so.
+      await this.callSdk("setMaxThinkingTokens", (q) =>
+        q.setMaxThinkingTokens(
+          (p.touchTokens === false ? undefined : maxTokens) as number | null,
+          p.touchDisplay === false ? undefined : display,
+        ),
+      );
+      return { ok: true };
+    }
+
+    if (method === "session/applyFlagSettings") {
+      const settings = sanitizeFlagSettings(isRecord(p.settings) ? p.settings : {});
+      await this.callSdk("applyFlagSettings", (q) =>
+        q.applyFlagSettings(settings as Parameters<typeof q.applyFlagSettings>[0]),
+      );
+      return { ok: true };
+    }
+
+    if (method === "session/mcpSetServers") {
+      const raw = isRecord(p.servers) ? p.servers : {};
+      const servers: Record<string, NonNullable<ClaudeSdkOptions["mcpServers"]>[string]> = {};
+      for (const [name, config] of Object.entries(raw).slice(0, 64)) {
+        const mapped = toSdkMcpServerConfig(config as RuntimeMcpServerConfig);
+        if (!mapped) {
+          throw Object.assign(new Error(`invalid MCP server config: ${name}`), { statusCode: 400 });
+        }
+        servers[name] = mapped;
+      }
+      const res = await this.callSdk(
+        "setMcpServers",
+        (q) => q.setMcpServers(servers),
+        MCP_RECONNECT_TIMEOUT_MS,
+      );
+      return {
+        added: Array.isArray(res?.added) ? res.added.filter((n): n is string => typeof n === "string") : [],
+        removed: Array.isArray(res?.removed) ? res.removed.filter((n): n is string => typeof n === "string") : [],
+        errors: isRecord(res?.errors)
+          ? Object.fromEntries(
+              Object.entries(res.errors)
+                .slice(0, 64)
+                .map(([k, v]) => [k, cappedText(v, 500) ?? String(v).slice(0, 500)]),
+            )
+          : {},
+      };
+    }
+
+    if (method === "session/mcpPermissionMode") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      const mode = p.mode === "default" || p.mode === "auto" ? p.mode : null;
+      const res = await this.callSdk("setMcpPermissionModeOverride", (q) =>
+        q.setMcpPermissionModeOverride(serverName, mode as RuntimeMcpPermissionMode),
+      );
+      return { ...(cappedText(res?.warning, 500) ? { warning: cappedText(res?.warning, 500) } : {}) };
+    }
+
+    if (method === "session/mcpReadResource") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      const uri = typeof p.uri === "string" ? p.uri : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      if (!uri) throw Object.assign(new Error("uri is required"), { statusCode: 400 });
+      const res = await this.callSdk("readMcpResource", (q) =>
+        q.readMcpResource(serverName, uri),
+      );
+      return { contents: normalizeMcpResource(res) };
+    }
+
     if (method === "session/reloadSkills") {
       const reloaded = await this.callSdk("reloadSkills", (q) => q.reloadSkills());
       const skills = Array.isArray(reloaded?.skills) ? reloaded.skills : [];
@@ -775,6 +1176,27 @@ export class ClaudeSdkConnection implements ManagedConnection {
 
   respond(id: number | string, result: unknown): void {
     const reqId = String(id);
+    const elicitation = this.pendingElicitations.get(reqId);
+    if (elicitation) {
+      this.pendingElicitations.delete(reqId);
+      const payload = (result ?? {}) as {
+        action?: string;
+        content?: Record<string, unknown>;
+      };
+      if (payload.action === "accept") {
+        const content =
+          payload.content && typeof payload.content === "object" && !Array.isArray(payload.content)
+            ? sanitizeElicitationContent(payload.content)
+            : undefined;
+        elicitation.resolve({
+          action: "accept",
+          ...(content ? { content } : {}),
+        });
+      } else {
+        elicitation.resolve({ action: payload.action === "cancel" ? "cancel" : "decline" });
+      }
+      return;
+    }
     const entry = this.pendingApprovals.get(reqId);
     if (!entry) return;
     this.pendingApprovals.delete(reqId);
@@ -807,6 +1229,12 @@ export class ClaudeSdkConnection implements ManagedConnection {
 
   respondError(id: number | string, _code: number, message: string): void {
     const reqId = String(id);
+    const elicitation = this.pendingElicitations.get(reqId);
+    if (elicitation) {
+      this.pendingElicitations.delete(reqId);
+      elicitation.resolve({ action: "cancel" });
+      return;
+    }
     const entry = this.pendingApprovals.get(reqId);
     if (!entry) return;
     this.pendingApprovals.delete(reqId);
@@ -829,6 +1257,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
       pending.resolve({ behavior: "deny", message: "Claude SDK session closed" });
     }
     this.pendingApprovals.clear();
+    for (const [, pending] of this.pendingElicitations) {
+      pending.resolve({ action: "cancel" });
+    }
+    this.pendingElicitations.clear();
     try {
       this.sdkQuery?.close();
     } catch {

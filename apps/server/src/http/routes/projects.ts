@@ -18,6 +18,7 @@ import {
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { createTemplate, deleteTemplate, listTemplates } from "../../core/templates.js";
 import { clearCliProbeCache, probeLocalClisAsync } from "../../core/cli-probe.js";
+import { prewarmClaudeIdleProcess } from "../../core/managed-claude/prewarm.js";
 import { getLiveEventSeq } from "../../core/event-bus.js";
 import { getRuntimeSettings, saveRuntimeSettings } from "../../core/runtime-env.js";
 import { listRooms } from "../../core/rooms.js";
@@ -168,6 +169,17 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     if (force) treeCache = null;
     return reply.send({ runtimes: await probeLocalClisAsync(db, { force }) });
   });
+
+  app.post<{ Body: { cwd?: string; model?: string } }>(
+    "/runtime/prewarm",
+    async (req, reply) =>
+      reply.send(
+        await prewarmClaudeIdleProcess({
+          cwd: typeof req.body?.cwd === "string" ? req.body.cwd : null,
+          model: typeof req.body?.model === "string" ? req.body.model : null,
+        }),
+      ),
+  );
 
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
 

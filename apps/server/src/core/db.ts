@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 35;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -176,6 +176,17 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   active_turn_id         TEXT,
   pid                    INTEGER,
   mica_pane_id           INTEGER,
+  agent                  TEXT,
+  tag                    TEXT,
+  archived               INTEGER NOT NULL DEFAULT 0,
+  -- Session guardrails & workspace scope (Claude options + ACP flags).
+  max_budget_usd         REAL,
+  max_turns              INTEGER,
+  fallback_model         TEXT,
+  thinking_display       TEXT,
+  additional_dirs_json   TEXT,
+  sandbox_enabled        INTEGER NOT NULL DEFAULT 0,
+  output_schema_json     TEXT,
   parent_thread_id       TEXT REFERENCES agent_threads(id) ON DELETE SET NULL,
   last_synced_context_id INTEGER NOT NULL DEFAULT 0,
   last_seen_at           TEXT NOT NULL,
@@ -379,6 +390,7 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
   include_handoff INTEGER NOT NULL DEFAULT 0,
   tool_name       TEXT,
   tool_input_json TEXT,
+  output_schema_json TEXT,
   status          TEXT NOT NULL DEFAULT 'pending',
   message_id      INTEGER REFERENCES messages(id) ON DELETE SET NULL,
   output          TEXT,
@@ -566,6 +578,42 @@ export function openDb(config: Config): DB {
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
     }
+    // Main agent the thread runs as (Claude options.agent / agy acp --agent).
+    if (!threadCols.has("agent")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN agent TEXT`);
+    }
+    // Free-form user tag surfaced as a badge and synced to the SDK session.
+    if (!threadCols.has("tag")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN tag TEXT`);
+    }
+    // Soft archive: the row and transcript stay on disk but lists hide it.
+    if (!threadCols.has("archived")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+    }
+    // Session guardrails (budget/turns/fallback/thinking display), extra
+    // workspace directories, runtime sandboxing and the optional structured-
+    // output schema — all nullable so pre-existing rows keep runtime defaults.
+    if (!threadCols.has("max_budget_usd")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN max_budget_usd REAL`);
+    }
+    if (!threadCols.has("max_turns")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN max_turns INTEGER`);
+    }
+    if (!threadCols.has("fallback_model")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN fallback_model TEXT`);
+    }
+    if (!threadCols.has("thinking_display")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN thinking_display TEXT`);
+    }
+    if (!threadCols.has("additional_dirs_json")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN additional_dirs_json TEXT`);
+    }
+    if (!threadCols.has("sandbox_enabled")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN sandbox_enabled INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!threadCols.has("output_schema_json")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN output_schema_json TEXT`);
+    }
     const checkpointCols = new Set(
       (db.pragma("table_info(thread_checkpoints)") as Array<{ name: string }>).map((c) => c.name),
     );
@@ -590,6 +638,10 @@ export function openDb(config: Config): DB {
     }
     if (!workflowStepCols.has("tool_input_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
+    }
+    // Agent steps may pin a JSON Schema their final output is constrained to.
+    if (!workflowStepCols.has("output_schema_json")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN output_schema_json TEXT`);
     }
     const edgeCols = new Set(
       (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),
