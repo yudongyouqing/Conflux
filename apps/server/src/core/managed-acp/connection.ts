@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { splitModelEffort, type CliModelOption } from "@conflux/shared";
 import { parseAcpSessionModels } from "../cli-probe.js";
-import type { ManagedConnection } from "../managed/adapter.js";
+import type { ManagedConnection, TurnAttachment } from "../managed/adapter.js";
+import { readAttachmentBase64 } from "../threads/attachments.js";
 import {
   ManagedRpcConnection,
   RpcClosedError,
@@ -207,6 +208,16 @@ export class AcpStreamConnection implements ManagedConnection {
       const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
       if (!sid) throw new Error("ACP turn/start called before session creation");
       const text = typeof p.text === "string" ? p.text : "";
+      const promptBlocks = [
+        ...(Array.isArray(p.attachments)
+          ? (p.attachments as TurnAttachment[]).map((att) => ({
+              type: "image",
+              mimeType: att.mime_type,
+              data: readAttachmentBase64(att),
+            }))
+          : []),
+        { type: "text", text },
+      ];
       const turnId = `acp-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
       this.activeTurnId = turnId;
       this.cancelRequested = false;
@@ -221,7 +232,7 @@ export class AcpStreamConnection implements ManagedConnection {
           "session/prompt",
           {
             sessionId: sid,
-            prompt: [{ type: "text", text }],
+            prompt: promptBlocks,
           },
           { timeoutMs: 0 },
         )

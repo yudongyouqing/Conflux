@@ -1,7 +1,8 @@
 import type { DB } from "../db.js";
 import { dirname } from "node:path";
-import { splitModelEffort } from "@conflux/shared";
+import { splitModelEffort, type ThreadContextUsage } from "@conflux/shared";
 import { logger } from "../../log.js";
+import { nowIso } from "../db.js";
 import {
   buildCodexManagedMcpArgs,
   buildThreadEnv,
@@ -136,7 +137,12 @@ export const codexAdapter: RuntimeAdapter = {
   async startTurn(conn, threadId, input) {
     const turn = (await conn.request("turn/start", {
       threadId,
-      input: [{ type: "text", text: input.text, text_elements: [] }],
+      input: [
+        { type: "text", text: input.text, text_elements: [] },
+        // Images already live on disk under their validated names; the
+        // app-server reads them by path.
+        ...(input.attachments ?? []).map((att) => ({ type: "localImage", path: att.path })),
+      ],
       ...(input.clientMessageId !== undefined
         ? { clientUserMessageId: String(input.clientMessageId) }
         : {}),
@@ -235,6 +241,40 @@ export const codexAdapter: RuntimeAdapter = {
     ) {
       agentText = (ids.item as { text: string }).text;
     }
+    // A token-usage notification is a complete snapshot on its own, so no
+    // previous state is needed to shape it; cost and rate limits (which Codex
+    // never reports) are merged back in by the executor.
+    let usage: ThreadContextUsage | undefined;
+    if (normalized.payload.phase === "token_usage") {
+      const num = (v: unknown): number | undefined =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+      const totalTokens = num(normalized.payload.totalTokens);
+      const contextWindow = num(normalized.payload.contextWindow) ?? null;
+      usage = {
+        total_tokens: totalTokens ?? 0,
+        ...(num(normalized.payload.cumulativeTokens) !== undefined
+          ? { cumulative_tokens: num(normalized.payload.cumulativeTokens) }
+          : {}),
+        context_window: contextWindow,
+        percent_used:
+          totalTokens !== undefined && contextWindow
+            ? Math.min(999, Math.round((totalTokens / contextWindow) * 1000) / 10)
+            : null,
+        ...(num(normalized.payload.inputTokens) !== undefined
+          ? { input_tokens: num(normalized.payload.inputTokens) }
+          : {}),
+        ...(num(normalized.payload.outputTokens) !== undefined
+          ? { output_tokens: num(normalized.payload.outputTokens) }
+          : {}),
+        ...(num(normalized.payload.cachedInputTokens) !== undefined
+          ? { cache_read_tokens: num(normalized.payload.cachedInputTokens) }
+          : {}),
+        categories: [],
+        rate_limits: [],
+        model: null,
+        updated_at: nowIso(),
+      };
+    }
     let turnCompleted: NormalizedNotification["turnCompleted"] = null;
     if (method === "turn/completed") {
       const turn = (params as { turn?: { id?: string; status?: string; error?: { message?: string } | null } })
@@ -255,6 +295,8 @@ export const codexAdapter: RuntimeAdapter = {
       turnId: typeof ids.turnId === "string" ? ids.turnId : nestedTurnId,
       agentText,
       turnCompleted,
+      ...(normalized.ephemeral ? { ephemeral: true } : {}),
+      ...(usage ? { usage } : {}),
     };
   },
 };

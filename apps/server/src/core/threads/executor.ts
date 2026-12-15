@@ -1,15 +1,28 @@
 import { randomUUID } from "node:crypto";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import {
+  clipTail,
   splitModelEffort,
+  LIVE_TOOL_OUTPUT_MAX_CHARS,
   type AgentThread,
   type ApprovalMode,
   type CliModelOption,
   type ForkHandoffResult,
+  type LiveBackgroundTask,
   type ManagedDeliveryMode,
+  type PromptAttachment,
   type RuntimeId,
+  type ThreadContextUsage,
+  type ThreadContextUsageResponse,
   type ThreadDetailResponse,
+  type ThreadEventType,
+  type ThreadLiveFrame,
+  type ThreadMcpServerActionResponse,
+  type ThreadMcpServersResponse,
   type ThreadOrigin,
+  type ThreadRateLimitInfo,
+  type ThreadReloadSkillsResponse,
+  type ThreadRewindFilesResponse,
   type ThreadRun,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
@@ -24,10 +37,12 @@ import type {
   ManagedLaunchConfig,
   ManagedLaunchOptions,
   ManagedProcessLike,
+  NormalizedNotification,
   RuntimeAdapter,
 } from "../managed/adapter.js";
 import { codexAdapter } from "../managed-codex/adapter.js";
-import { claudeAdapter } from "../managed-claude/adapter.js";
+import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
+import { upsertRateLimit } from "../managed-claude/usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
@@ -59,6 +74,7 @@ import {
   createThreadRun,
   deleteThreadRow,
   expireThreadApprovals,
+  findThreadCheckpointByProviderMessage,
   getThread,
   getThreadApproval,
   getThreadCheckpoint,
@@ -74,9 +90,16 @@ import {
   recordThreadApproval,
   recordThreadCheckpoint,
   resolveThreadApprovalRow,
+  setThreadCheckpointProviderMessage,
   updateThread,
   updateThreadRun,
 } from "./store.js";
+import {
+  deleteThreadAttachments,
+  deleteUnreferencedAttachment,
+  pruneUnreferencedAttachments,
+  toTurnAttachments,
+} from "./attachments.js";
 
 export type TurnFinalizedListener = (info: {
   db: DB;
@@ -105,6 +128,20 @@ interface RawFrame {
   params: unknown;
 }
 
+/** Bounded accumulators for the text streamed by the active turn. */
+interface LiveStreamBuffers {
+  text: string;
+  thinking: string;
+  textTruncated: boolean;
+  thinkingTruncated: boolean;
+}
+
+/** Tail of a running tool's streamed output; dropped as soon as the tool completes. */
+interface LiveToolOutput {
+  output: string;
+  truncated: boolean;
+}
+
 interface LiveThreadProcess {
   threadId: string;
   runtime: RuntimeId;
@@ -122,6 +159,22 @@ interface LiveThreadProcess {
   discoveredModelOptions?: CliModelOption[];
   activeModel?: string | null;
   activeEffort?: string | null;
+  projectId: number | null;
+  /** Counter for ephemeral frames; only ever surfaces as a negative, non-persistent `seq`. */
+  liveSeq: number;
+  stream: LiveStreamBuffers;
+  toolOutputs: Map<string, LiveToolOutput>;
+  contextUsage: ThreadContextUsage | null;
+  /** Background tasks (subagents, background shells) still running in this process. */
+  tasks: Map<string, LiveBackgroundTask>;
+  lastTextFrameAt: number;
+  lastThinkingFrameAt: number;
+  pendingTextDelta: string;
+  pendingThinkingDelta: string;
+  pendingTextRunId: number | null;
+  pendingThinkingRunId: number | null;
+  textFlushTimer: ReturnType<typeof setTimeout> | null;
+  thinkingFlushTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface ThreadManagerOptions {
@@ -132,6 +185,69 @@ export interface ThreadManagerOptions {
     opts?: ManagedLaunchOptions,
   ) => ManagedLaunchConfig;
   rpcOptions?: RpcOptions;
+  /** Directory holding `attachments/`; defaults to the database file's directory. */
+  dataDir?: string | null;
+  /**
+   * Minimum gap between two streamed text (or thinking) frames of one turn.
+   * Deltas arriving sooner are folded into the next published frame's buffer.
+   * `0` publishes every delta.
+   */
+  liveFrameIntervalMs?: number;
+}
+
+/** Longest streamed reply kept in memory for a partial-reply record. */
+const STREAM_BUFFER_MAX_CHARS = 128 * 1024;
+const DEFAULT_LIVE_FRAME_INTERVAL_MS = 50;
+/** MCP server names come from the runtime's own list; this only bounds what reaches logs and the SDK. */
+// eslint-disable-next-line no-control-regex -- rejecting control characters is the point of this check
+const MCP_SERVER_NAME_RE = /^[^\u0000-\u001f\u007f/\\%]{1,128}$/;
+/** Runtime-assigned ids are opaque tokens: no separators or control characters. */
+const RUNTIME_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function emptyStream(): LiveStreamBuffers {
+  return { text: "", thinking: "", textTruncated: false, thinkingTruncated: false };
+}
+
+/** Strip inline image bytes: timeline events carry attachment metadata only. */
+function attachmentMeta(att: PromptAttachment): PromptAttachment {
+  return {
+    type: "image",
+    ...(att.id ? { id: att.id } : {}),
+    ...(att.name ? { name: att.name } : {}),
+    mime_type: att.mime_type,
+    ...(att.url ? { url: att.url } : {}),
+    ...(typeof att.size_bytes === "number" ? { size_bytes: att.size_bytes } : {}),
+  };
+}
+
+function strField(payload: Record<string, unknown>, key: string): string | undefined {
+  const v = payload[key];
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+function isToolTerminalPhase(phase: string): boolean {
+  return (
+    phase === "completed" ||
+    phase === "failed" ||
+    phase === "cancelled" ||
+    phase === "canceled" ||
+    phase === "result"
+  );
+}
+
+function errorWithStatus(message: string, statusCode: number): Error {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+/** Prompt sent when images are attached without any typed text. */
+function promptWithAttachments(prompt: string, attachmentCount: number): string {
+  const trimmed = prompt.trim();
+  if (trimmed || attachmentCount === 0) return prompt;
+  return attachmentCount > 1 ? "请查看这些图片。" : "请查看这张图片。";
+}
+
+function errText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
 }
 
 function defaultAdapters(): Record<RuntimeId, RuntimeAdapter> {
@@ -169,16 +285,39 @@ export class ThreadManager {
   readonly db: DB;
   private readonly adapters: Record<RuntimeId, RuntimeAdapter>;
   private readonly opts: ThreadManagerOptions;
+  private readonly liveFrameIntervalMs: number;
   private readonly live = new Map<string, LiveThreadProcess>();
   private pollTimer: NodeJS.Timeout | null = null;
+  private latestSeqStmt: ReturnType<DB["prepare"]> | null = null;
 
   constructor(db: DB, opts: ThreadManagerOptions = {}) {
     this.db = db;
     this.opts = opts;
+    this.liveFrameIntervalMs = Math.max(
+      0,
+      opts.liveFrameIntervalMs ?? DEFAULT_LIVE_FRAME_INTERVAL_MS,
+    );
     this.adapters = {
       ...defaultAdapters(),
       ...(opts.adapters ?? {}),
     };
+  }
+
+  /** Directory holding `attachments/`; null for an in-memory database, which cannot store files. */
+  private resolveDataDir(): string | null {
+    if (this.opts.dataDir !== undefined) return this.opts.dataDir;
+    return this.db.name && this.db.name !== ":memory:" ? dirname(this.db.name) : null;
+  }
+
+  /** `seq` of the newest persisted event of a thread — the ordering anchor for live frames. */
+  private latestEventSeq(threadId: string): number {
+    if (!this.latestSeqStmt) {
+      this.latestSeqStmt = this.db.prepare(
+        `SELECT seq FROM thread_events WHERE thread_id = ? ORDER BY seq DESC LIMIT 1`,
+      );
+    }
+    const row = this.latestSeqStmt.get(threadId) as { seq: number } | undefined;
+    return row?.seq ?? 0;
   }
 
   getLiveThreadIds(): Set<string> {
@@ -240,6 +379,8 @@ export class ThreadManager {
       ...(live?.discoveredModels && live.discoveredModels.length > 0
         ? { available_models: live.discoveredModels }
         : {}),
+      // Recovered on reload so background work started earlier is still stoppable.
+      ...(live && live.tasks.size > 0 ? { background_tasks: [...live.tasks.values()] } : {}),
       ...(modelOptions && modelOptions.length > 0 ? { model_options: modelOptions } : {}),
       ...(activeModel ? { active_model: activeModel } : {}),
       ...(activeEffort ? { active_effort: activeEffort } : {}),
@@ -378,12 +519,15 @@ export class ThreadManager {
       this.live.delete(threadId);
       const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
       if (inFlightId !== null) {
+        // Whatever streamed before the stop is the only record of the reply.
+        this.flushPartialStream(live, inFlightId);
         updateThreadRun(this.db, inFlightId, {
           state: "interrupted",
           error_code: "stopped by user",
         });
       }
       expireThreadApprovals(this.db, threadId);
+      live.tasks.clear();
       live.activeTurn = null;
       live.submitting = false;
       live.submittingRunId = null;
@@ -542,6 +686,8 @@ export class ThreadManager {
       roomId?: number | null;
       deliveryMode?: ManagedDeliveryMode;
       senderLabel?: string;
+      /** Already validated and persisted image attachments (metadata only). */
+      attachments?: PromptAttachment[];
     },
   ): Promise<{ run: ThreadRun | null; steered?: boolean }> {
     const thread = getThread(this.db, threadId);
@@ -549,13 +695,16 @@ export class ThreadManager {
     if (thread.kind !== "managed") {
       throw Object.assign(new Error("外部终端会话由外部 CLI 自主消费消息"), { statusCode: 400 });
     }
+    if (input.attachments && input.attachments.length > 0 && !this.resolveDataDir()) {
+      throw errorWithStatus("当前数据目录不支持附件", 400);
+    }
     if (!this.live.has(threadId)) {
       await this.resumeThread(threadId);
     }
 
     const mode = input.deliveryMode ?? "queue";
     const live = this.live.get(threadId);
-    if (mode === "steer" && live?.activeTurn) {
+    if (mode === "steer" && live?.activeTurn && (input.attachments?.length ?? 0) === 0) {
       const steerRes = await this.steer(threadId, input.prompt);
       if (steerRes.accepted) return { run: null, steered: true };
     }
@@ -563,9 +712,11 @@ export class ThreadManager {
       await this.interrupt(threadId);
     }
 
+    const attachments = input.attachments ?? [];
+    const prompt = promptWithAttachments(input.prompt, attachments.length);
     const run = createThreadRun(this.db, {
       threadId,
-      prompt: input.prompt,
+      prompt,
       messageId: input.messageId ?? null,
       roomId: input.roomId ?? null,
     });
@@ -574,7 +725,8 @@ export class ThreadManager {
       runId: run.id,
       type: "user",
       payload: {
-        text: input.prompt,
+        text: prompt,
+        ...(attachments.length > 0 ? { attachments: attachments.map(attachmentMeta) } : {}),
         ...(input.roomId ? { roomId: input.roomId } : {}),
         ...(input.senderLabel ? { sender: input.senderLabel } : {}),
       },
@@ -665,25 +817,8 @@ export class ThreadManager {
     }
 
     if (command === "compact") {
-      await live.proc.conn.request("thread/compact/start", {
-        threadId: live.providerThreadId,
-      });
-      const ev = appendThreadEvent(this.db, {
-        threadId,
-        runId: live.activeTurn?.runId ?? null,
-        type: "status",
-        payload: { phase: "compact", text: "已触发 Codex 原生上下文压缩 (/compact)" },
-      });
-      publishLiveEvent({
-        type: "thread.event",
-        thread_id: threadId,
-        payload: { event: ev },
-      });
-      return {
-        handled: true,
-        mode: "native_rpc",
-        message: "已触发 Codex 原生上下文压缩 (/compact)",
-      };
+      const message = await this.compactCodexThread(live);
+      return { handled: true, mode: "native_rpc", message };
     }
 
     if (command === "review") {
@@ -713,6 +848,260 @@ export class ThreadManager {
     }
 
     return { handled: false, mode: "prompt" };
+  }
+
+  /**
+   * Compact the live session's context with the runtime's own mechanism.
+   * Codex exposes a control RPC; Claude compacts through its `/compact`
+   * command, which has to run as a real turn so the executor keeps exclusive
+   * control of the session for as long as the compaction works.
+   */
+  async compactThread(threadId: string): Promise<{ supported: boolean; message: string }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live) throw errorWithStatus("会话未运行，无法压缩上下文", 409);
+    if (live.activeTurn || live.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再压缩上下文", 409);
+    }
+    if (live.runtime === "codex") {
+      return { supported: true, message: await this.compactCodexThread(live) };
+    }
+    if (live.runtime === "claude") {
+      await this.enqueuePrompt(threadId, { prompt: "/compact" });
+      return { supported: true, message: "已触发 Claude 原生上下文压缩 (/compact)" };
+    }
+    throw errorWithStatus("当前运行时不支持原生上下文压缩", 409);
+  }
+
+  private async compactCodexThread(live: LiveThreadProcess): Promise<string> {
+    await live.proc.conn.request("thread/compact/start", {
+      threadId: live.providerThreadId,
+    });
+    const ev = appendThreadEvent(this.db, {
+      threadId: live.threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "compact", text: "已触发 Codex 原生上下文压缩 (/compact)" },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: live.threadId,
+      payload: { event: ev },
+    });
+    return "已触发 Codex 原生上下文压缩 (/compact)";
+  }
+
+  /** Latest context usage; asks the runtime when it can answer, else reports what notifications carried. */
+  async getContextUsage(threadId: string): Promise<ThreadContextUsageResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live) return { thread_id: threadId, supported: false, usage: null };
+    if (live.adapter.getContextUsage) {
+      const queried = await live.adapter
+        .getContextUsage(live.proc.conn, live.providerThreadId)
+        .catch(() => null);
+      if (queried && this.live.get(threadId) === live) {
+        const before = JSON.stringify(live.contextUsage);
+        this.applyContextUsage(live, queried);
+        if (JSON.stringify(live.contextUsage) !== before) {
+          this.publishUsageFrame(live);
+        }
+      }
+    }
+    return {
+      thread_id: threadId,
+      supported: live.contextUsage !== null,
+      usage: live.contextUsage,
+    };
+  }
+
+  /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
+  async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.mcpStatus) {
+      return { thread_id: threadId, supported: false, servers: [] };
+    }
+    try {
+      const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+      return {
+        thread_id: threadId,
+        supported: servers !== null,
+        servers: servers ?? [],
+      };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return { thread_id: threadId, supported: false, servers: [] };
+      }
+      // The surface exists but the runtime could not answer: say so rather
+      // than pretending the session has no servers.
+      return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
+    }
+  }
+
+  private attachmentReferenced(threadId: string): (file: string) => boolean {
+    const stmt = this.db.prepare(
+      `SELECT 1 FROM thread_events
+       WHERE thread_id = ? AND type = 'user' AND payload_json LIKE ?
+       LIMIT 1`,
+    );
+    // File names are UUID-based, so they contain none of LIKE's wildcards.
+    return (file) => Boolean(stmt.get(threadId, `%${file}%`));
+  }
+
+  /** Drop uploads older than the grace period that never became part of a message. */
+  pruneOrphanAttachments(threadId: string): number {
+    const dataDir = this.resolveDataDir();
+    if (!dataDir) return 0;
+    return pruneUnreferencedAttachments(dataDir, threadId, this.attachmentReferenced(threadId));
+  }
+
+  /** Remove one upload that was never sent; an image that is part of history is kept. */
+  deleteUnsentAttachment(threadId: string, file: string): boolean {
+    const dataDir = this.resolveDataDir();
+    if (!dataDir) return false;
+    return deleteUnreferencedAttachment(dataDir, threadId, file, this.attachmentReferenced(threadId));
+  }
+
+  async reconnectRuntimeMcpServer(
+    threadId: string,
+    serverName: string,
+  ): Promise<ThreadMcpServerActionResponse> {
+    const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    try {
+      await live.adapter.mcpReconnect!(live.proc.conn, live.providerThreadId, serverName);
+    } catch (err) {
+      throw errorWithStatus(`MCP 重连失败：${errText(err)}`, 409);
+    }
+    this.announceRuntimeMcpChange(live);
+    return { ok: true, supported: true };
+  }
+
+  async toggleRuntimeMcpServer(
+    threadId: string,
+    serverName: string,
+    enabled: boolean,
+  ): Promise<ThreadMcpServerActionResponse> {
+    const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    try {
+      await live.adapter.mcpToggle!(live.proc.conn, live.providerThreadId, serverName, enabled);
+    } catch (err) {
+      throw errorWithStatus(`MCP 切换失败：${errText(err)}`, 409);
+    }
+    this.announceRuntimeMcpChange(live);
+    return { ok: true, supported: true };
+  }
+
+  async reloadRuntimeSkills(threadId: string): Promise<ThreadReloadSkillsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.reloadSkills) {
+      return { supported: false, ok: false, skills: [], commands: [] };
+    }
+    let res: Awaited<ReturnType<NonNullable<RuntimeAdapter["reloadSkills"]>>>;
+    try {
+      // Reloading plugins swaps the session's tool list, so it only happens
+      // between turns; skills are inert files and reload at any time.
+      res = await live.adapter.reloadSkills(live.proc.conn, live.providerThreadId, !live.activeTurn);
+    } catch (err) {
+      throw errorWithStatus(`重载 Skills 失败：${errText(err)}`, 409);
+    }
+    if (!res) return { supported: false, ok: false, skills: [], commands: [] };
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "skills_reloaded", skillCount: res.skills.length },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: thread.project_id,
+      thread_id: threadId,
+      payload: { action: "runtime_skills_reloaded" },
+    });
+    return {
+      supported: true,
+      ok: true,
+      skills: res.skills,
+      commands: res.commands,
+      plugins_reloaded: res.pluginsReloaded,
+    };
+  }
+
+  /**
+   * Resolve one MCP server of a live session. The name is checked against the
+   * runtime's own reported list, so only servers that really exist in this
+   * session can be reconnected or toggled.
+   */
+  private async requireRuntimeMcpServer(
+    threadId: string,
+    serverName: string,
+  ): Promise<LiveThreadProcess> {
+    const name = typeof serverName === "string" ? serverName : "";
+    if (!MCP_SERVER_NAME_RE.test(name)) {
+      throw errorWithStatus("无效的 MCP 服务器名称", 400);
+    }
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.mcpStatus || !live.adapter.mcpReconnect || !live.adapter.mcpToggle) {
+      throw errorWithStatus("当前会话不支持运行时 MCP 管理", 409);
+    }
+    const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+    if (servers === null) throw errorWithStatus("当前会话不支持运行时 MCP 管理", 409);
+    if (!servers.some((s) => s.name === name)) {
+      throw errorWithStatus("MCP 服务器不存在", 404);
+    }
+    if (this.live.get(threadId) !== live) throw errorWithStatus("会话连接已变化，请重试", 409);
+    return live;
+  }
+
+  private announceRuntimeMcpChange(live: LiveThreadProcess): void {
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: live.projectId,
+      thread_id: live.threadId,
+      payload: { action: "runtime_mcp_updated" },
+    });
+  }
+
+  /** Stop one background task (subagent or background shell) of the live session. */
+  async stopBackgroundTask(
+    threadId: string,
+    taskId: string,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const id = typeof taskId === "string" ? taskId : "";
+    if (!RUNTIME_ID_RE.test(id)) throw errorWithStatus("无效的任务 ID", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.stopTask) {
+      throw errorWithStatus("当前会话不支持单独停止后台任务", 409);
+    }
+    if (!live.tasks.has(id)) throw errorWithStatus("任务不存在或已结束", 404);
+    try {
+      await live.adapter.stopTask(live.proc.conn, live.providerThreadId, id);
+    } catch (err) {
+      throw errorWithStatus(`停止任务失败：${errText(err)}`, 409);
+    }
+    // The runtime follows up with a task_notification; drop it now so it cannot be stopped twice.
+    live.tasks.delete(id);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: live.projectId,
+      thread_id: live.threadId,
+      payload: { action: "task_stopped", task_id: id },
+    });
+    return { ok: true, supported: true };
   }
 
   async resolveApproval(
@@ -833,8 +1222,62 @@ export class ThreadManager {
     return { ok: true };
   }
 
-  /** Roll back a thread's working directory to a previously captured invisible Git checkpoint. */
-  async rollbackCheckpoint(threadId: string, checkpointId: number): Promise<{ ok: true; checkpoint_id: number }> {
+  /**
+   * Restore tracked files to their state at a user message through the live
+   * runtime's own file checkpointing. Resolves to null when the session offers
+   * no file-level rewind; a rewind the runtime refuses comes back as
+   * `can_rewind: false` with its reason.
+   */
+  async rewindFiles(
+    threadId: string,
+    userMessageId: string,
+    dryRun: boolean,
+  ): Promise<ThreadRewindFilesResponse> {
+    const id = typeof userMessageId === "string" ? userMessageId : "";
+    if (!RUNTIME_ID_RE.test(id)) throw errorWithStatus("无效的消息 ID", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    // Only messages that opened a turn of this thread are rewind anchors;
+    // an id belonging to any other conversation is simply not found.
+    const cp = findThreadCheckpointByProviderMessage(this.db, threadId, id);
+    if (!cp) throw errorWithStatus("该消息没有可回滚的检查点", 404);
+    const live = this.live.get(threadId);
+    if (live?.activeTurn || live?.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再回滚文件", 409);
+    }
+    const native = await this.tryNativeRewind(live, id, dryRun);
+    if (!native) {
+      if (!dryRun) {
+        throw errorWithStatus("仅运行中的 Claude 会话支持文件级回滚", 409);
+      }
+      return {
+        supported: false,
+        can_rewind: false,
+        dry_run: true,
+        error: "仅运行中的 Claude 会话支持文件级回滚",
+      };
+    }
+    if (!dryRun && native.can_rewind) {
+      this.recordRestore(thread, cp.id, cp.run_id, {
+        mode: "native",
+        filesChanged: native.files_changed?.length ?? 0,
+        insertions: native.insertions ?? null,
+        deletions: native.deletions ?? null,
+      });
+    }
+    return native;
+  }
+
+  /**
+   * Roll a thread's working directory back to a previously captured checkpoint.
+   * A live Claude SDK session restores files through its own checkpointing
+   * (the exact per-file state at that message); every other session, and any
+   * rewind the runtime refuses, falls back to the invisible Git snapshot.
+   */
+  async rollbackCheckpoint(
+    threadId: string,
+    checkpointId: number,
+  ): Promise<{ ok: true; checkpoint_id: number; mode: "native" | "git" }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
     const live = this.live.get(threadId);
@@ -847,26 +1290,96 @@ export class ThreadManager {
     if (!cp || cp.thread_id !== threadId) {
       throw Object.assign(new Error("checkpoint not found"), { statusCode: 404 });
     }
+    if (cp.provider_message_id) {
+      try {
+        const native = await this.tryNativeRewind(live, cp.provider_message_id, false);
+        if (native?.can_rewind) {
+          this.recordRestore(thread, cp.id, cp.run_id, {
+            mode: "native",
+            filesChanged: native.files_changed?.length ?? 0,
+            insertions: native.insertions ?? null,
+            deletions: native.deletions ?? null,
+          });
+          return { ok: true, checkpoint_id: cp.id, mode: "native" };
+        }
+      } catch (err) {
+        logger.warn(
+          { err: errText(err), threadId, checkpointId },
+          "native rewindFiles failed during rollbackCheckpoint; falling back to git snapshot",
+        );
+      }
+    }
     rollbackToCheckpoint(thread.workdir, cp.ref_name);
+    this.recordRestore(thread, cp.id, cp.run_id, { mode: "git" });
+    return { ok: true, checkpoint_id: cp.id, mode: "git" };
+  }
+
+  /** Run the native rewind; null when unavailable, never throws for a refused rewind. */
+  private async tryNativeRewind(
+    live: LiveThreadProcess | null | undefined,
+    userMessageId: string,
+    dryRun: boolean,
+  ): Promise<ThreadRewindFilesResponse | null> {
+    if (!live || live.runtime !== "claude" || !live.adapter.rewindFiles) return null;
+    try {
+      const res = await live.adapter.rewindFiles(
+        live.proc.conn,
+        live.providerThreadId,
+        userMessageId,
+        dryRun,
+      );
+      return res ?? null;
+    } catch (err) {
+      if (!dryRun) {
+        throw errorWithStatus(
+          `文件回滚失败：${err instanceof Error ? err.message : String(err)}`,
+          409,
+        );
+      }
+      return {
+        supported: true,
+        can_rewind: false,
+        dry_run: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private recordRestore(
+    thread: AgentThread,
+    checkpointId: number,
+    runId: number | null,
+    detail: { mode: "native" | "git"; filesChanged?: number; insertions?: number | null; deletions?: number | null },
+  ): void {
     const ev = appendThreadEvent(this.db, {
-      threadId,
-      runId: cp.run_id,
+      threadId: thread.id,
+      runId,
       type: "status",
-      payload: { phase: "checkpoint_restored", checkpointId: cp.id, refName: cp.ref_name },
+      payload: {
+        phase: "checkpoint_restored",
+        checkpointId,
+        mode: detail.mode,
+        ...(detail.filesChanged !== undefined ? { filesChanged: detail.filesChanged } : {}),
+        ...(detail.insertions !== undefined && detail.insertions !== null
+          ? { insertions: detail.insertions }
+          : {}),
+        ...(detail.deletions !== undefined && detail.deletions !== null
+          ? { deletions: detail.deletions }
+          : {}),
+      },
     });
     publishLiveEvent({
       type: "thread.event",
       project_id: thread.project_id,
-      thread_id: threadId,
+      thread_id: thread.id,
       payload: { event: ev },
     });
     publishLiveEvent({
       type: "git.dirty",
       project_id: thread.project_id,
-      thread_id: threadId,
-      payload: { reason: "checkpoint_restored", checkpointId: cp.id },
+      thread_id: thread.id,
+      payload: { reason: "checkpoint_restored", checkpointId },
     });
-    return { ok: true, checkpoint_id: cp.id };
   }
 
   /**
@@ -1011,6 +1524,7 @@ export class ThreadManager {
       await this.stopThread(threadId);
     }
     deleteThreadCheckpoints(thread.workdir, threadId);
+    deleteThreadAttachments(this.resolveDataDir(), threadId);
     if (opts.removeWorktree && thread.worktree_path) {
       const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
       if (project?.root_path) {
@@ -1092,9 +1606,12 @@ export class ThreadManager {
     this.live.clear();
     for (const live of active) {
       if (this.db.open) {
+        const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
+        if (inFlightId !== null) this.flushPartialStream(live, inFlightId);
         expireThreadApprovals(this.db, live.threadId);
         updateThread(this.db, live.threadId, { state: "stopped", active_turn_id: null, pid: null });
       }
+      live.tasks.clear();
       live.proc.kill();
     }
     await Promise.all(active.map((l) => l.proc.exited));
@@ -1175,6 +1692,20 @@ export class ThreadManager {
       deferred: [],
       agentTexts: [],
       liveApprovals: new Map(),
+      projectId: thread.project_id,
+      liveSeq: 0,
+      stream: emptyStream(),
+      toolOutputs: new Map(),
+      contextUsage: null,
+      tasks: new Map(),
+      lastTextFrameAt: 0,
+      lastThinkingFrameAt: 0,
+      pendingTextDelta: "",
+      pendingThinkingDelta: "",
+      pendingTextRunId: null,
+      pendingThinkingRunId: null,
+      textFlushTimer: null,
+      thinkingFlushTimer: null,
     };
 
     try {
@@ -1269,6 +1800,7 @@ export class ThreadManager {
 
     // 1. Pre-turn invisible Git checkpoint (zero pollution to staging/log/stash).
     const cpSnap = createInvisibleCheckpoint(thread.workdir, threadId, claimed.id);
+    let checkpointId: number | null = claimed.checkpoint_id ?? null;
     if (cpSnap) {
       const cpRow = recordThreadCheckpoint(this.db, {
         threadId,
@@ -1279,6 +1811,7 @@ export class ThreadManager {
         summary: claimed.prompt.slice(0, 120),
       });
       updateThreadRun(this.db, claimed.id, { checkpoint_id: cpRow.id });
+      checkpointId = cpRow.id;
       const ev = appendThreadEvent(this.db, {
         threadId,
         runId: claimed.id,
@@ -1293,14 +1826,19 @@ export class ThreadManager {
       });
     }
 
-    // 2. Prompt-Cache-friendly incremental pinned memory append.
+    // 2. Prompt-Cache-friendly incremental pinned memory append. A bare slash
+    //    command must reach the runtime verbatim (Claude only recognizes a
+    //    command when the whole message is the command), so the suffix waits
+    //    for the next ordinary turn instead of being folded in here.
     const inc = collectIncrementalPinnedMemory(this.db, {
       projectId: thread.project_id,
       roomId: claimed.room_id,
       afterId: thread.last_synced_context_id,
     });
-    const effectivePrompt = inc.suffix ? `${claimed.prompt}${inc.suffix}` : claimed.prompt;
-    if (inc.count > 0 && inc.maxId > thread.last_synced_context_id) {
+    const isBareCommand = /^\/[\w:-]+$/.test(claimed.prompt.trim());
+    const effectivePrompt =
+      inc.suffix && !isBareCommand ? `${claimed.prompt}${inc.suffix}` : claimed.prompt;
+    if (inc.count > 0 && inc.maxId > thread.last_synced_context_id && !isBareCommand) {
       updateThread(this.db, threadId, { last_synced_context_id: inc.maxId });
     }
 
@@ -1308,15 +1846,22 @@ export class ThreadManager {
     live.submittingRunId = claimed.id;
     live.agentTexts = [];
     live.deferred = [];
+    // Each turn starts with clean live-state accumulators.
+    this.clearPendingStreamFlush(live);
+    live.stream = emptyStream();
+    live.toolOutputs.clear();
 
     try {
+      const turnAttachments = this.claimedAttachments(thread, claimed.id);
       const turnId = await live.adapter.startTurn(live.proc.conn, live.providerThreadId, {
         text: effectivePrompt,
         clientMessageId: claimed.id,
+        ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
       });
       live.submitting = false;
       live.submittingRunId = null;
       live.activeTurn = { runId: claimed.id, turnId };
+      this.recordProviderMessageId(live, turnId, checkpointId);
       updateThreadRun(this.db, claimed.id, { state: "running", turn_id: turnId }, ["submitting"]);
       updateThread(this.db, threadId, { state: "running", active_turn_id: turnId });
       publishLiveEvent({
@@ -1494,21 +2039,67 @@ export class ThreadManager {
   private handleNotification(live: LiveThreadProcess, method: string, params: unknown): void {
     const normalized = live.adapter.normalizeNotification(method, params);
     if (!normalized) return;
+
+    // Usage snapshots are state, not timeline rows: fold them in and stream the
+    // merged snapshot, whichever way the notification itself is handled.
+    if (normalized.usage) {
+      this.applyContextUsage(live, normalized.usage);
+      if (!normalized.ephemeral) this.publishUsageFrame(live);
+    }
+
+    if (normalized.ephemeral) {
+      this.handleEphemeralNotification(live, normalized);
+      return;
+    }
+
     const matchesActive =
       live.activeTurn !== null &&
       (normalized.turnId === null || normalized.turnId === live.activeTurn.turnId);
     const turnId = normalized.turnId ?? (matchesActive ? live.activeTurn!.turnId : null);
+    const runId = matchesActive ? live.activeTurn!.runId : null;
     const thread = getThread(this.db, live.threadId);
+    const payload: Record<string, unknown> = {
+      ...normalized.payload,
+      ...(turnId ? { turnId } : {}),
+    };
+
+    // The complete block supersedes whatever was streamed for it, so its
+    // buffer must not be mistaken for an unanswered reply later on. A block
+    // that carries no text (an "item started" notice) finalizes nothing.
+    if (normalized.type === "text" && typeof normalized.payload.text === "string") {
+      this.clearPendingStreamFlush(live, "text");
+      live.stream.text = "";
+      live.stream.textTruncated = false;
+    } else if (normalized.type === "thinking" && typeof normalized.payload.text === "string") {
+      this.clearPendingStreamFlush(live, "thinking");
+      live.stream.thinking = "";
+      live.stream.thinkingTruncated = false;
+    }
+
+    // A turn cut short keeps what streamed so far as a partial reply, recorded
+    // before the terminal row so the reply stays above it in the timeline.
+    if (normalized.turnCompleted && normalized.turnCompleted.status !== "completed") {
+      this.flushPartialStream(live, runId);
+    }
+
+    if (normalized.type === "tool") this.settleToolOutput(live, payload, runId);
+    if (normalized.type === "status") {
+      this.trackTaskEvent(live, payload);
+      if (payload.phase === "compacted" && live.contextUsage) {
+        live.contextUsage = { ...live.contextUsage, categories: [], updated_at: nowIso() };
+        this.publishUsageFrame(live);
+      }
+    }
 
     const ev = appendThreadEvent(this.db, {
       threadId: live.threadId,
-      runId: matchesActive ? live.activeTurn!.runId : null,
+      runId,
       type: normalized.type,
-      payload: { ...normalized.payload, ...(turnId ? { turnId } : {}) },
+      payload,
     });
     publishLiveEvent({
       type: "thread.event",
-      project_id: thread?.project_id ?? null,
+      project_id: thread?.project_id ?? live.projectId,
       thread_id: live.threadId,
       payload: { event: ev },
     });
@@ -1519,6 +2110,475 @@ export class ThreadManager {
     if (normalized.turnCompleted) {
       this.finalizeTurn(live, normalized.turnCompleted);
     }
+  }
+
+  /**
+   * Stream a high-frequency notification to live subscribers without writing
+   * it to the event log. Text and thinking go out as deltas (throttled so a
+   * burst coalesces into the next frame); command output goes out as the
+   * bounded tail accumulated so far, which makes it safe to apply more than
+   * once and self-healing after a reconnect.
+   */
+  private handleEphemeralNotification(live: LiveThreadProcess, normalized: NormalizedNotification): void {
+    const payload = normalized.payload;
+    const phase = typeof payload.phase === "string" ? payload.phase : "";
+    const runId =
+      live.activeTurn &&
+      (normalized.turnId === null || normalized.turnId === live.activeTurn.turnId)
+        ? live.activeTurn.runId
+        : null;
+
+    if (normalized.type === "status" && phase === "token_usage") {
+      this.publishUsageFrame(live);
+      return;
+    }
+    if (normalized.type === "status" && phase === "rate_limit") {
+      this.applyRateLimits(live, payload.rate_limits);
+      this.publishUsageFrame(live);
+      return;
+    }
+    if (normalized.type === "status" && (phase === "task_progress" || phase === "task_updated")) {
+      this.updateTrackedTask(live, payload);
+    }
+
+    if (normalized.type === "text" && phase === "delta") {
+      const delta = typeof payload.delta === "string" ? payload.delta : "";
+      if (!delta) return;
+      this.appendStream(live, "text", delta);
+      this.queueCoalescedStreamDelta(live, "text", delta, runId);
+      return;
+    } else if (normalized.type === "thinking" && payload.delta === true) {
+      const delta = typeof payload.text === "string" ? payload.text : "";
+      if (!delta) return;
+      this.appendStream(live, "thinking", delta);
+      this.queueCoalescedStreamDelta(live, "thinking", delta, runId);
+      return;
+    }
+
+    if (normalized.type === "tool" && typeof payload.output === "string") {
+      const frame = this.toolOutputFrame(payload);
+      if (frame) {
+        this.publishLiveFrame(live, { type: "tool", payload: frame, runId });
+        return;
+      }
+    }
+
+    if (normalized.type === "tool" && phase === "output_delta") {
+      const key = this.toolOutputKey(payload);
+      const delta = typeof payload.delta === "string" ? payload.delta : "";
+      if (!key || !delta) return;
+      const prev = live.toolOutputs.get(key.id) ?? { output: "", truncated: false };
+      const clipped = clipTail(prev.output + delta, LIVE_TOOL_OUTPUT_MAX_CHARS);
+      const next: LiveToolOutput = {
+        output: clipped.text,
+        truncated: prev.truncated || clipped.truncated,
+      };
+      live.toolOutputs.set(key.id, next);
+      this.publishLiveFrame(live, {
+        type: "tool",
+        payload: {
+          phase: "output_delta",
+          [key.field]: key.id,
+          output: next.output,
+          ...(next.truncated ? { outputTruncated: true } : {}),
+        },
+        runId,
+      });
+      return;
+    }
+
+    this.publishLiveFrame(live, { type: normalized.type, payload, runId });
+  }
+
+  /**
+   * Leading+trailing coalescing throttle: publish the first delta of a burst
+   * immediately, buffer deltas arriving inside `liveFrameIntervalMs`, and flush
+   * the full coalesced buffer once the window expires so zero tokens are lost.
+   */
+  private queueCoalescedStreamDelta(
+    live: LiveThreadProcess,
+    kind: "text" | "thinking",
+    delta: string,
+    runId: number | null,
+  ): void {
+    if (kind === "text") {
+      live.pendingTextDelta += delta;
+      live.pendingTextRunId = runId;
+    } else {
+      live.pendingThinkingDelta += delta;
+      live.pendingThinkingRunId = runId;
+    }
+    const now = Date.now();
+    const last = kind === "text" ? live.lastTextFrameAt : live.lastThinkingFrameAt;
+    const elapsed = now - last;
+    if (this.liveFrameIntervalMs <= 0 || elapsed >= this.liveFrameIntervalMs) {
+      this.flushPendingStreamDelta(live, kind);
+      return;
+    }
+    const existingTimer = kind === "text" ? live.textFlushTimer : live.thinkingFlushTimer;
+    if (existingTimer) return;
+    const waitMs = Math.max(1, this.liveFrameIntervalMs - elapsed);
+    const timer = setTimeout(() => {
+      if (kind === "text") live.textFlushTimer = null;
+      else live.thinkingFlushTimer = null;
+      this.flushPendingStreamDelta(live, kind);
+    }, waitMs);
+    timer.unref?.();
+    if (kind === "text") live.textFlushTimer = timer;
+    else live.thinkingFlushTimer = timer;
+  }
+
+  private flushPendingStreamDelta(live: LiveThreadProcess, kind: "text" | "thinking"): void {
+    if (kind === "text") {
+      if (live.textFlushTimer) {
+        clearTimeout(live.textFlushTimer);
+        live.textFlushTimer = null;
+      }
+      const chunk = live.pendingTextDelta;
+      const runId = live.pendingTextRunId;
+      live.pendingTextDelta = "";
+      if (!chunk) return;
+      live.lastTextFrameAt = Date.now();
+      this.publishLiveFrame(live, {
+        type: "text",
+        payload: { phase: "delta", delta: chunk },
+        runId,
+      });
+    } else {
+      if (live.thinkingFlushTimer) {
+        clearTimeout(live.thinkingFlushTimer);
+        live.thinkingFlushTimer = null;
+      }
+      const chunk = live.pendingThinkingDelta;
+      const runId = live.pendingThinkingRunId;
+      live.pendingThinkingDelta = "";
+      if (!chunk) return;
+      live.lastThinkingFrameAt = Date.now();
+      this.publishLiveFrame(live, {
+        type: "thinking",
+        payload: { text: chunk, delta: true },
+        runId,
+      });
+    }
+  }
+
+  private clearPendingStreamFlush(live: LiveThreadProcess, kind?: "text" | "thinking"): void {
+    if (!kind || kind === "text") {
+      if (live.textFlushTimer) {
+        clearTimeout(live.textFlushTimer);
+        live.textFlushTimer = null;
+      }
+      live.pendingTextDelta = "";
+      live.pendingTextRunId = null;
+    }
+    if (!kind || kind === "thinking") {
+      if (live.thinkingFlushTimer) {
+        clearTimeout(live.thinkingFlushTimer);
+        live.thinkingFlushTimer = null;
+      }
+      live.pendingThinkingDelta = "";
+      live.pendingThinkingRunId = null;
+    }
+  }
+
+  private appendStream(live: LiveThreadProcess, kind: "text" | "thinking", delta: string): void {
+    const current = kind === "text" ? live.stream.text : live.stream.thinking;
+    const clipped = clipTail(current + delta, STREAM_BUFFER_MAX_CHARS);
+    if (kind === "text") {
+      live.stream.text = clipped.text;
+      if (clipped.truncated) live.stream.textTruncated = true;
+    } else {
+      live.stream.thinking = clipped.text;
+      if (clipped.truncated) live.stream.thinkingTruncated = true;
+    }
+  }
+
+  /**
+   * A tool notification that completes (or carries) streamed output. Output
+   * never enters the event log: a persisted row carrying some has it lifted
+   * into a live frame, and the per-tool accumulator is dropped once the tool
+   * is terminal so a long session cannot grow without bound.
+   */
+  private settleToolOutput(
+    live: LiveThreadProcess,
+    payload: Record<string, unknown>,
+    runId: number | null,
+  ): void {
+    if (typeof payload.output === "string") {
+      const output = payload.output;
+      const truncated = payload.outputTruncated === true;
+      delete payload.output;
+      delete payload.outputTruncated;
+      const frame = this.toolOutputFrame({ ...payload, output, outputTruncated: truncated });
+      if (frame && output) {
+        this.publishLiveFrame(live, { type: "tool", payload: frame, runId });
+      }
+    }
+    const phase = typeof payload.phase === "string" ? payload.phase : "";
+    if (!isToolTerminalPhase(phase)) return;
+    const ids = [
+      strField(payload, "itemId"),
+      strField(payload, "toolCallId"),
+      ...(Array.isArray(payload.toolUseIds)
+        ? payload.toolUseIds.filter((v): v is string => typeof v === "string")
+        : []),
+    ].filter((id): id is string => Boolean(id));
+    if (ids.length === 0) {
+      live.toolOutputs.clear();
+      return;
+    }
+    for (const id of ids) live.toolOutputs.delete(id);
+  }
+
+  /** Shape a tool notification into the bounded output snapshot clients accumulate by tool id. */
+  private toolOutputKey(payload: Record<string, unknown>): { id: string; field: string } | null {
+    for (const field of ["itemId", "toolCallId", "toolUseId"] as const) {
+      const id = strField(payload, field);
+      if (id) return { id, field };
+    }
+    return null;
+  }
+
+  private toolOutputFrame(payload: Record<string, unknown>): Record<string, unknown> | null {
+    const key = this.toolOutputKey(payload);
+    if (!key) return null;
+    const output = typeof payload.output === "string" ? payload.output : "";
+    return {
+      phase: "output_delta",
+      [key.field]: key.id,
+      output: clipTail(output, LIVE_TOOL_OUTPUT_MAX_CHARS).text,
+      ...(payload.outputTruncated === true || output.length > LIVE_TOOL_OUTPUT_MAX_CHARS
+        ? { outputTruncated: true }
+        : {}),
+    };
+  }
+
+  private trackTaskEvent(live: LiveThreadProcess, payload: Record<string, unknown>): void {
+    const phase = typeof payload.phase === "string" ? payload.phase : "";
+    const taskId = strField(payload, "taskId");
+    if (!taskId) return;
+    if (phase === "task_started") {
+      const startedAt = Date.now();
+      live.tasks.set(taskId, {
+        task_id: taskId,
+        description: typeof payload.description === "string" ? payload.description : "",
+        task_type: strField(payload, "taskType") ?? null,
+        status: "running",
+        started_at_ms: startedAt,
+        last_tool_name: null,
+        summary: null,
+        usage: null,
+        tool_use_id: strField(payload, "toolUseId") ?? null,
+        // A task registered in the foreground blocks the turn and ends with it.
+        is_background: payload.foreground !== true,
+      });
+    } else if (phase === "task_completed") {
+      live.tasks.delete(taskId);
+    }
+  }
+
+  private updateTrackedTask(live: LiveThreadProcess, payload: Record<string, unknown>): void {
+    const taskId = strField(payload, "taskId");
+    const task = taskId ? live.tasks.get(taskId) : undefined;
+    if (!task) return;
+    const phase = typeof payload.phase === "string" ? payload.phase : "";
+    if (phase === "task_updated") {
+      if (typeof payload.description === "string" && payload.description) {
+        task.description = payload.description;
+      }
+      if (typeof payload.isBackground === "boolean") task.is_background = payload.isBackground;
+      return;
+    }
+    const lastTool = strField(payload, "lastToolName");
+    if (lastTool) task.last_tool_name = lastTool;
+    if (typeof payload.summary === "string" && payload.summary) task.summary = payload.summary;
+    const usage = payload.usage as { total_tokens?: unknown; tool_uses?: unknown; duration_ms?: unknown } | undefined;
+    if (
+      usage &&
+      typeof usage === "object" &&
+      typeof usage.total_tokens === "number" &&
+      typeof usage.tool_uses === "number" &&
+      typeof usage.duration_ms === "number"
+    ) {
+      task.usage = {
+        total_tokens: usage.total_tokens,
+        tool_uses: usage.tool_uses,
+        duration_ms: usage.duration_ms,
+      };
+    }
+  }
+
+  /** Fold a usage snapshot over the previous one; fields a frame omits keep their last known value. */
+  private applyContextUsage(live: LiveThreadProcess, next: ThreadContextUsage): void {
+    const prev = live.contextUsage;
+    const merged: ThreadContextUsage = { ...(prev ?? {}), ...next };
+    if (next.total_cost_usd === undefined && prev?.total_cost_usd !== undefined) {
+      merged.total_cost_usd = prev.total_cost_usd;
+    }
+    if (next.cumulative_tokens === undefined && prev?.cumulative_tokens !== undefined) {
+      merged.cumulative_tokens = prev.cumulative_tokens;
+    }
+    if (!(next.rate_limits && next.rate_limits.length > 0) && prev?.rate_limits) {
+      merged.rate_limits = prev.rate_limits;
+    }
+    if (!(next.categories && next.categories.length > 0) && prev?.categories) {
+      merged.categories = prev.categories;
+    }
+    live.contextUsage = merged;
+  }
+
+  private applyRateLimits(live: LiveThreadProcess, raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    // A plan limit can be reported before a single token was counted (or right
+    // after a resume): that is still usage information worth showing.
+    if (!live.contextUsage) {
+      live.contextUsage = {
+        total_tokens: 0,
+        context_window: null,
+        percent_used: null,
+        categories: [],
+        rate_limits: [],
+        model: null,
+        updated_at: nowIso(),
+      };
+    }
+    let list = live.contextUsage.rate_limits ?? [];
+    for (const info of raw) {
+      if (
+        typeof info !== "object" ||
+        info === null ||
+        typeof (info as ThreadRateLimitInfo).rate_limit_type !== "string" ||
+        !["allowed", "allowed_warning", "rejected"].includes((info as ThreadRateLimitInfo).status)
+      ) {
+        continue;
+      }
+      list = upsertRateLimit(list, info as ThreadRateLimitInfo);
+    }
+    live.contextUsage = { ...live.contextUsage, rate_limits: list, updated_at: nowIso() };
+  }
+
+  private publishUsageFrame(live: LiveThreadProcess): void {
+    if (!live.contextUsage) return;
+    this.publishLiveFrame(live, {
+      type: "status",
+      payload: { phase: "token_usage", usage: live.contextUsage },
+    });
+  }
+
+  /**
+   * Publish one ephemeral frame. It never touches `thread_events` and is not
+   * replayed: clients treat it as a transient view over the persisted tail,
+   * anchored by `after_seq` so it can never sort ahead of an event it follows.
+   */
+  private publishLiveFrame(
+    live: LiveThreadProcess,
+    input: { type: ThreadEventType; payload: Record<string, unknown>; runId?: number | null },
+  ): void {
+    if (!this.db.open || this.live.get(live.threadId) !== live) return;
+    const afterSeq = this.latestEventSeq(live.threadId);
+    live.liveSeq += 1;
+    const frame: ThreadLiveFrame = {
+      seq: -live.liveSeq,
+      thread_id: live.threadId,
+      run_id: input.runId ?? null,
+      type: input.type,
+      payload: input.payload,
+      created_at: nowIso(),
+      ephemeral: true,
+      after_seq: afterSeq,
+    };
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live.projectId,
+      thread_id: live.threadId,
+      payload: { event: frame, ephemeral: true },
+      transient: true,
+    });
+  }
+
+  /** Record what streamed before a turn was cut short; clears the buffers. */
+  private flushPartialStream(live: LiveThreadProcess, runId: number | null): void {
+    this.clearPendingStreamFlush(live);
+    const { text, thinking, textTruncated, thinkingTruncated } = live.stream;
+    live.stream = emptyStream();
+    const partials: Array<{ type: ThreadEventType; payload: Record<string, unknown> }> = [];
+    if (text.trim()) {
+      partials.push({
+        type: "text",
+        payload: { text, phase: "partial", ...(textTruncated ? { truncated: true } : {}) },
+      });
+    }
+    if (thinking.trim()) {
+      partials.push({
+        type: "thinking",
+        payload: { text: thinking, phase: "partial", ...(thinkingTruncated ? { truncated: true } : {}) },
+      });
+    }
+    for (const partial of partials) {
+      const ev = appendThreadEvent(this.db, {
+        threadId: live.threadId,
+        runId,
+        type: partial.type,
+        payload: partial.payload,
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        project_id: live.projectId,
+        thread_id: live.threadId,
+        payload: { event: ev },
+      });
+    }
+  }
+
+  /** Images attached to a queued run, re-validated from disk when the turn is submitted. */
+  private claimedAttachments(thread: AgentThread, runId: number): ReturnType<typeof toTurnAttachments> {
+    const row = this.db
+      .prepare(
+        `SELECT payload_json FROM thread_events
+         WHERE thread_id = ? AND run_id = ? AND type = 'user'
+         ORDER BY seq ASC LIMIT 1`,
+      )
+      .get(thread.id, runId) as { payload_json: string } | undefined;
+    if (!row) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.payload_json);
+    } catch {
+      return [];
+    }
+    const stored = (parsed as { attachments?: unknown } | null)?.attachments;
+    if (!Array.isArray(stored) || stored.length === 0) return [];
+    const dataDir = this.resolveDataDir();
+    if (!dataDir) throw errorWithStatus("当前数据目录不支持附件", 400);
+    return toTurnAttachments(
+      dataDir,
+      thread.id,
+      stored.map((att) => ({
+        type: "image" as const,
+        ...(typeof (att as PromptAttachment).id === "string" ? { id: (att as PromptAttachment).id } : {}),
+        ...(typeof (att as PromptAttachment).url === "string" ? { url: (att as PromptAttachment).url } : {}),
+        ...(typeof (att as PromptAttachment).name === "string" ? { name: (att as PromptAttachment).name } : {}),
+      })),
+    );
+  }
+
+  /** Remember the runtime's user-message id for the checkpoint so files can later be rewound to it. */
+  private recordProviderMessageId(
+    live: LiveThreadProcess,
+    turnId: string,
+    checkpointId: number | null,
+  ): void {
+    if (checkpointId === null || !live.adapter.turnUserMessageId) return;
+    void live.adapter
+      .turnUserMessageId(live.proc.conn, live.providerThreadId, turnId)
+      .then((userMessageId) => {
+        if (userMessageId && this.live.get(live.threadId) === live && this.db.open) {
+          setThreadCheckpointProviderMessage(this.db, checkpointId, userMessageId);
+        }
+      })
+      .catch(() => {
+        // The anchor is optional: without it the Git snapshot remains the rollback path.
+      });
   }
 
   private finalizeTurn(
@@ -1556,6 +2616,11 @@ export class ThreadManager {
     live.activeTurn = null;
     live.liveApprovals.clear();
     live.agentTexts = [];
+    // Foreground tasks (blocking subagents, foreground shells) end with the
+    // turn that spawned them; backgrounded ones keep running across turns.
+    for (const [taskId, task] of live.tasks) {
+      if (task.is_background !== true) live.tasks.delete(taskId);
+    }
     expireThreadApprovals(this.db, live.threadId);
     updateThread(this.db, live.threadId, { state: "idle", active_turn_id: null });
 
@@ -1622,6 +2687,7 @@ export class ThreadManager {
     if (!this.db.open) return;
     const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
     if (inFlightId !== null) {
+      this.flushPartialStream(live, inFlightId);
       updateThreadRun(this.db, inFlightId, {
         state: "unknown",
         error_code: "provider process exited unexpectedly",
@@ -1632,6 +2698,10 @@ export class ThreadManager {
     live.submitting = false;
     live.submittingRunId = null;
     live.liveApprovals.clear();
+    live.tasks.clear();
+    live.toolOutputs.clear();
+    this.clearPendingStreamFlush(live);
+    live.stream = emptyStream();
     const updated = updateThread(this.db, live.threadId, {
       state: "stopped",
       active_turn_id: null,

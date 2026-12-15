@@ -1,4 +1,8 @@
+import { clipTail } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
+
+/** Upper bound for one streamed command-output chunk carried in a live frame. */
+const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
 
 /**
  * Normalize official app-server notifications into Conflux's replayable
@@ -11,7 +15,77 @@ import type { ManagedEventType } from "../managed/adapter.js";
  * would duplicate it).
  */
 
-type EventBody = { type: ManagedEventType; payload: Record<string, unknown> };
+type EventBody = {
+  type: ManagedEventType;
+  payload: Record<string, unknown>;
+  /** High-frequency progress: published live only, never persisted. */
+  ephemeral?: true;
+};
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * `thread/tokenUsage/updated` → token usage snapshot. `lastTokenUsage` is the
+ * context of the most recent request (what the window gauge measures) while the
+ * top-level total is the running sum across the session.
+ */
+function tokenUsageEvent(params: unknown): EventBody | null {
+  const p = (params ?? {}) as { tokenUsage?: unknown; token_usage?: unknown };
+  const usage = isRecord(p.tokenUsage)
+    ? p.tokenUsage
+    : isRecord(p.token_usage)
+      ? p.token_usage
+      : isRecord(params)
+        ? (params as Record<string, unknown>)
+        : null;
+  if (!usage) return null;
+  const last = isRecord(usage.lastTokenUsage)
+    ? usage.lastTokenUsage
+    : isRecord(usage.last_token_usage)
+      ? usage.last_token_usage
+      : null;
+  const inputTokens =
+    finiteCount(last?.inputTokens) ?? finiteCount(last?.input_tokens);
+  const outputTokens =
+    finiteCount(last?.outputTokens) ?? finiteCount(last?.output_tokens);
+  const cachedInputTokens =
+    finiteCount(last?.cachedInputTokens) ?? finiteCount(last?.cached_input_tokens);
+  const breakdown = [inputTokens, outputTokens, cachedInputTokens];
+  const totalTokens =
+    finiteCount(last?.totalTokens) ??
+    finiteCount(last?.total_tokens) ??
+    (breakdown.every((v) => v !== undefined)
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedInputTokens ?? 0)
+      : undefined);
+  const cumulativeTokens = finiteCount(usage.totalTokens) ?? finiteCount(usage.total_tokens);
+  const contextWindow =
+    finiteCount(usage.modelContextWindow) ??
+    finiteCount(usage.model_context_window) ??
+    finiteCount(usage.contextWindow);
+  if (totalTokens === undefined && cumulativeTokens === undefined && contextWindow === undefined) {
+    return null;
+  }
+  return {
+    type: "status",
+    payload: {
+      phase: "token_usage",
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      ...(cumulativeTokens !== undefined ? { cumulativeTokens } : {}),
+      ...(contextWindow !== undefined && contextWindow > 0 ? { contextWindow } : {}),
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    },
+    ephemeral: true,
+  };
+}
+
 
 /** Return the normalized event for a notification, or null to ignore. */
 export function normalizeNotification(method: string, params: unknown): EventBody | null {
@@ -84,16 +158,34 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     }
     case "item/agentMessage/delta": {
       const p = params as { delta?: unknown } | null;
+      const delta = typeof p?.delta === "string" ? p.delta : "";
+      if (!delta) return null;
+      // Display-only: `item/completed` carries the whole message and is persisted.
+      return { type: "text", payload: { phase: "delta", delta }, ephemeral: true };
+    }
+    case "item/commandExecution/outputDelta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
       return {
-        type: "text",
-        payload: { phase: "delta", delta: typeof p?.delta === "string" ? p.delta : "" },
+        type: "tool",
+        payload: {
+          phase: "output_delta",
+          itemId,
+          delta: clipTail(delta, OUTPUT_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
       };
     }
+    case "thread/tokenUsage/updated":
+      return tokenUsageEvent(params);
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta":
       // Reasoning stream is deliberately NOT persisted (privacy + replay
-      // size); acknowledging it as a status blip keeps ordering debuggable.
-      return { type: "status", payload: { phase: "reasoning_delta" } };
+      // size); the acknowledgement is live-only too, so a long reasoning pass
+      // cannot flood the event log with empty blips.
+      return { type: "status", payload: { phase: "reasoning_delta" }, ephemeral: true };
     case "error": {
       const p = params as { error?: { message?: unknown }; willRetry?: unknown } | null;
       return {

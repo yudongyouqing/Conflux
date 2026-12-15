@@ -151,7 +151,10 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       : {}),
   });
 
-  const threadManager = new ThreadManager(db, opts.threadManagerOptions);
+  const threadManager = new ThreadManager(db, {
+    ...opts.threadManagerOptions,
+    dataDir: opts.threadManagerOptions?.dataDir ?? config.dataDir,
+  });
   setThreadManager(threadManager);
   threadManager.startQueuePolling();
   installRoomOrchestrationHooks();

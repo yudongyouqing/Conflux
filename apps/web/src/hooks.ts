@@ -529,6 +529,36 @@ export function useDecideToolApproval() {
   });
 }
 
+/**
+ * Context-window usage, cost and rate limits. Live updates arrive as streamed
+ * frames that patch this cache directly; polling is only the SSE-outage fallback.
+ */
+export function useThreadContextUsage(threadId: string | null, enabled = true) {
+  const connected = useLiveEventsConnected();
+  return useQuery({
+    queryKey: ["thread-context-usage", threadId],
+    queryFn: () => api.getThreadContextUsage(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 5_000,
+    refetchInterval: connected ? false : 15_000,
+  });
+}
+
+/**
+ * Runtime MCP server states of a live session. Refreshed over SSE after a
+ * reconnect/toggle, and polled only while the panel is actually open.
+ */
+export function useThreadRuntimeMcp(threadId: string | null, enabled = true, active = false) {
+  return useQuery({
+    queryKey: ["thread-mcp-servers", threadId],
+    queryFn: () => api.getThreadMcpServers(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 5_000,
+    refetchInterval: active ? 10_000 : false,
+    retry: false,
+  });
+}
+
 export function useThreadCommands(threadId: string | null, enabled = true) {
   return useQuery({
     queryKey: ["thread-commands", threadId],

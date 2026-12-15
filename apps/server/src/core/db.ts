@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 32;
+export const SCHEMA_VERSION = 33;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -112,8 +112,15 @@ export function publicError(error: unknown, context: PublicErrorContext = {}): P
   if (rawStatus === 403 || /not owner|not the addressee/i.test(rawMessage)) {
     return { code: "FORBIDDEN", message: safePublicMessage(rawMessage, "无权执行此操作。") };
   }
+  if (value.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+    return {
+      code: "BAD_REQUEST",
+      message: "请求体过大：请缩小内容后重试（图片单张不超过 10MB）。",
+    };
+  }
   if (
     rawStatus === 400 ||
+    rawStatus === 413 ||
     rawStatus === 422 ||
     /\bmissing\b|cannot ask yourself|must be /i.test(rawMessage)
   ) {
@@ -203,6 +210,8 @@ CREATE TABLE IF NOT EXISTS thread_checkpoints (
   tree_sha   TEXT NOT NULL,
   commit_sha TEXT NOT NULL,
   summary    TEXT,
+  -- Runtime-assigned id of the user message that opened the turn; anchors file-level rewind.
+  provider_message_id TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON thread_checkpoints(thread_id, id DESC);
@@ -556,6 +565,12 @@ export function openDb(config: Config): DB {
     // passive observations in the curated sidebar.
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
+    }
+    const checkpointCols = new Set(
+      (db.pragma("table_info(thread_checkpoints)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!checkpointCols.has("provider_message_id")) {
+      db.exec(`ALTER TABLE thread_checkpoints ADD COLUMN provider_message_id TEXT`);
     }
     const msgCols = new Set(
       (db.pragma("table_info(messages)") as Array<{ name: string }>).map((c) => c.name),

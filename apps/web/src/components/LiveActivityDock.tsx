@@ -1,14 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
-import type { ThreadEvent, ThreadRun, TranscriptItem } from "@conflux/shared";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LiveBackgroundTask,
+  ThreadEvent,
+  ThreadRun,
+  TranscriptItem,
+} from "@conflux/shared";
 import {
   CheckCircle2,
   ChevronDown,
+  Loader2,
   ChevronRight,
   Circle,
   MinusCircle,
+  Square,
   Terminal,
   XCircle,
 } from "lucide-react";
+import { emptyLiveOverlay, overlayStateEvents, useLiveOverlaySelector } from "../live-overlay";
 
 export type LivePlanStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
 
@@ -21,6 +29,9 @@ export interface LiveRunningActivity {
   label: string;
   command?: string | null;
   startedAtMs: number;
+  /** Bounded tail of the command's streamed output while it runs. */
+  output?: string | null;
+  outputTruncated?: boolean;
 }
 
 export interface DerivedLiveActivity {
@@ -28,6 +39,49 @@ export interface DerivedLiveActivity {
   activeTool: LiveRunningActivity | null;
   focusLabel: string | null;
   runStartedAtMs: number | null;
+  /** Background tasks (subagents, background shells) of the live session that have not finished. */
+  tasks: LiveBackgroundTask[];
+}
+
+const EMPTY_OVERLAY = emptyLiveOverlay();
+
+const TASK_TYPE_LABELS: Record<string, string> = {
+  local_agent: "子 Agent",
+  local_bash: "后台命令",
+  local_workflow: "工作流",
+  mcp_task: "MCP 任务",
+  monitor: "监视器",
+};
+
+/** Runtime tool id of a tool event, whichever name the runtime uses for it. */
+function toolEventId(payload: Record<string, unknown>): string | null {
+  for (const field of ["itemId", "toolCallId", "toolUseId"]) {
+    const v = payload[field];
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/** Token/tool/duration totals a background task reports as it runs. */
+function parseTaskUsage(raw: unknown): LiveBackgroundTask["usage"] {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.total_tokens !== "number" || typeof rec.tool_uses !== "number") return null;
+  return {
+    total_tokens: rec.total_tokens,
+    tool_uses: rec.tool_uses,
+    duration_ms: typeof rec.duration_ms === "number" ? rec.duration_ms : 0,
+  };
+}
+
+/** True when the turn itself has come to an end (foreground tasks end with it). */
+function isTurnEnd(payload: Record<string, unknown>, phase: string): boolean {
+  return (
+    phase === "turn_completed" ||
+    payload.status === "completed" ||
+    payload.status === "failed" ||
+    payload.status === "interrupted"
+  );
 }
 
 const PLAN_TOOL_NAMES = new Set([
@@ -131,9 +185,11 @@ function summarizeToolInput(toolName: string, inputObj: Record<string, unknown> 
 }
 
 /**
- * Pure derivation of the live execution checklist + currently running tool/command
- * across managed ThreadEvents (Antigravity ACP, Codex app-server, Claude SDK) and
- * externally observed JSONL transcripts.
+ * Pure derivation of the live execution checklist, the currently running
+ * tool/command and the active background tasks across managed ThreadEvents
+ * (Antigravity ACP, Codex app-server, Claude SDK) and externally observed JSONL
+ * transcripts. Streamed frames (command output, tool ticks, task progress) are
+ * folded in as synthetic events at the tail of `events`.
  */
 export function deriveLiveActivity({
   events,
@@ -141,17 +197,29 @@ export function deriveLiveActivity({
   isBusy,
   sessionLocked,
   runs,
+  threadLive = true,
+  backgroundTasks = [],
 }: {
   events: ThreadEvent[];
   transcriptItems: TranscriptItem[];
   isBusy: boolean;
   sessionLocked: boolean;
   runs: ThreadRun[];
+  /** False for a stopped session: nothing can still be running in it. */
+  threadLive?: boolean;
+  /** Snapshot of live tasks from `GET /threads/:id` so tasks survive page reload. */
+  backgroundTasks?: LiveBackgroundTask[];
 }): DerivedLiveActivity {
   let steps: LivePlanStep[] = [];
   let focusLabel: string | null = null;
   const openManagedTools = new Map<string, LiveRunningActivity>();
   let latestManagedToolOrder: string[] = [];
+  const tasks = new Map<string, LiveBackgroundTask>();
+  if (threadLive && backgroundTasks.length > 0) {
+    for (const t of backgroundTasks) {
+      tasks.set(t.task_id, { ...t });
+    }
+  }
 
   for (const ev of events) {
     const payload = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
@@ -170,13 +238,68 @@ export function deriveLiveActivity({
       if (parsed.length > 0) steps = parsed;
     }
 
-    if (ev.type === "status" && (phase === "turn_completed" || payload.status === "completed" || payload.status === "failed" || payload.status === "interrupted")) {
+    // Background tasks: start and completion are persisted bookends; progress
+    // ticks and patch notices arrive as streamed frames.
+    const taskId = typeof payload.taskId === "string" ? payload.taskId : null;
+    if (ev.type === "status" && taskId) {
+      const task = tasks.get(taskId);
+      if (phase === "task_started") {
+        const startedAt =
+          typeof payload.startedAtMs === "number" && Number.isFinite(payload.startedAtMs)
+            ? payload.startedAtMs
+            : evTs;
+        tasks.set(taskId, {
+          task_id: taskId,
+          description: typeof payload.description === "string" ? payload.description : "",
+          task_type: typeof payload.taskType === "string" ? payload.taskType : null,
+          status: "running",
+          started_at_ms: startedAt,
+          last_tool_name: null,
+          summary: null,
+          usage: null,
+          is_background: payload.foreground === true ? false : true,
+          ...(typeof payload.toolUseId === "string" ? { tool_use_id: payload.toolUseId } : {}),
+        });
+      } else if (phase === "task_completed") {
+        tasks.delete(taskId);
+      } else if ((phase === "task_progress" || phase === "task_updated") && task) {
+        // The runtime's normalized payload uses `lastToolName`; `last_tool_name` is accepted for symmetry.
+        const lastTool = payload.lastToolName ?? payload.last_tool_name;
+        if (typeof lastTool === "string" && lastTool) task.last_tool_name = lastTool;
+        if (typeof payload.summary === "string" && payload.summary) task.summary = payload.summary;
+        if (typeof payload.description === "string" && payload.description) {
+          task.description = payload.description;
+        }
+        if (typeof payload.isBackground === "boolean") task.is_background = payload.isBackground;
+        const usage = parseTaskUsage(payload.usage);
+        if (usage) task.usage = usage;
+      }
+    }
+
+    if (ev.type === "status" && isTurnEnd(payload, phase)) {
       openManagedTools.clear();
       latestManagedToolOrder = [];
+      // Foreground tasks end with the turn that spawned them; backgrounded ones carry on.
+      for (const [id, task] of tasks) {
+        if (task.is_background !== true) tasks.delete(id);
+      }
       continue;
     }
 
     if (ev.type === "tool") {
+      // Streamed command output and tool progress ticks: they decorate the
+      // running tool and never open or close one. Must run before the ACP
+      // `toolCallId` check so ACP `output_delta` frames enrich instead of overwrite.
+      if (phase === "output_delta" || phase === "progress") {
+        const id = toolEventId(payload);
+        const open = id ? openManagedTools.get(id) : undefined;
+        if (open && phase === "output_delta" && typeof payload.output === "string") {
+          open.output = payload.output;
+          open.outputTruncated = payload.outputTruncated === true;
+        }
+        continue;
+      }
+
       // ACP tool_call / tool_call_update
       if (typeof payload.toolCallId === "string") {
         const id = payload.toolCallId;
@@ -195,6 +318,7 @@ export function deriveLiveActivity({
             label: title,
             command: typeof payload.command === "string" ? payload.command : prev?.command ?? null,
             startedAtMs: prev?.startedAtMs ?? evTs,
+            ...(prev?.output !== undefined ? { output: prev.output, outputTruncated: prev.outputTruncated } : {}),
           });
           latestManagedToolOrder = [...latestManagedToolOrder.filter((k) => k !== id), id];
         }
@@ -321,7 +445,21 @@ export function deriveLiveActivity({
     activeTool,
     focusLabel,
     runStartedAtMs,
+    tasks: threadLive ? [...tasks.values()] : [],
   };
+}
+
+/** One-line status under a task's description: what it is doing right now. */
+export function describeTaskProgress(task: LiveBackgroundTask, nowMs: number): string {
+  const parts: string[] = [];
+  const typeLabel = task.task_type ? (TASK_TYPE_LABELS[task.task_type] ?? task.task_type) : null;
+  if (typeLabel) parts.push(typeLabel);
+  if (task.summary) parts.push(task.summary);
+  else if (task.last_tool_name) parts.push(`正在使用 ${task.last_tool_name}`);
+  if (task.usage) parts.push(`${task.usage.total_tokens.toLocaleString()} tokens`);
+  const elapsed = task.started_at_ms !== null ? formatElapsedDuration(nowMs - task.started_at_ms) : null;
+  if (elapsed) parts.push(elapsed);
+  return parts.join("，");
 }
 
 export function formatElapsedDuration(ms: number): string {
@@ -367,6 +505,11 @@ interface LiveActivityDockProps {
   runs: ThreadRun[];
   isBusy: boolean;
   sessionLocked: boolean;
+  /** False for a stopped session; background tasks cannot outlive their process. */
+  threadLive?: boolean;
+  /** Snapshot of running background tasks from thread detail (survives reloads). */
+  backgroundTasks?: LiveBackgroundTask[];
+  onStopTask?: (taskId: string) => Promise<void> | void;
 }
 
 export function LiveActivityDock({
@@ -376,13 +519,50 @@ export function LiveActivityDock({
   runs,
   isBusy,
   sessionLocked,
+  threadLive = true,
+  backgroundTasks,
+  onStopTask,
 }: LiveActivityDockProps) {
+  // The dock reads the streamed layer itself (not the workbench), and only the
+  // slices it draws: token and thinking deltas never re-run this derivation.
+  const toolOutputs = useLiveOverlaySelector(threadId, (o) => o.toolOutputs);
+  const taskFrames = useLiveOverlaySelector(threadId, (o) => o.taskFrames);
+  const mergedEvents = useMemo(
+    () => [
+      ...events,
+      ...overlayStateEvents({ ...EMPTY_OVERLAY, toolOutputs, taskFrames }),
+    ],
+    [events, toolOutputs, taskFrames],
+  );
   const derived = useMemo(
-    () => deriveLiveActivity({ events, transcriptItems, isBusy, sessionLocked, runs }),
-    [events, transcriptItems, isBusy, sessionLocked, runs],
+    () =>
+      deriveLiveActivity({
+        events: mergedEvents,
+        transcriptItems,
+        isBusy,
+        sessionLocked,
+        runs,
+        threadLive,
+        backgroundTasks,
+      }),
+    [mergedEvents, transcriptItems, isBusy, sessionLocked, runs, threadLive, backgroundTasks],
   );
 
   const running = isBusy || sessionLocked;
+  const hasTasks = derived.tasks.length > 0;
+  const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
+  const [outputOpen, setOutputOpen] = useState(false);
+  const outputRef = useRef<HTMLPreElement>(null);
+
+  const handleStopTask = async (taskId: string) => {
+    if (!onStopTask || stoppingTaskId !== null) return;
+    setStoppingTaskId(taskId);
+    try {
+      await onStopTask(taskId);
+    } finally {
+      setStoppingTaskId(null);
+    }
+  };
   const hasSteps = derived.steps.length > 0;
   const completedCount = derived.steps.filter((s) => s.status === "completed").length;
   const allCompleted = hasSteps && completedCount === derived.steps.length;
@@ -405,23 +585,39 @@ export function LiveActivityDock({
   }, [running, threadId]);
   const startedAtMs = derived.activeTool?.startedAtMs ?? derived.runStartedAtMs ?? fallbackStartMs;
 
+  // Keep a streamed preview pinned to its newest line.
+  const activeOutput = derived.activeTool?.output ?? "";
   useEffect(() => {
-    if (!running) return;
+    if (!outputOpen || !outputRef.current) return;
+    outputRef.current.scrollTop = outputRef.current.scrollHeight;
+  }, [outputOpen, activeOutput]);
+
+  // The clock runs while the turn is active and while any background task is alive.
+  const clockActive = running || hasTasks;
+  useEffect(() => {
+    if (!clockActive) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [running, startedAtMs]);
+  }, [clockActive, startedAtMs]);
 
-  if (!running && !hasSteps) return null;
+  useEffect(() => {
+    setOutputOpen(false);
+  }, [derived.activeTool?.command, derived.activeTool?.label]);
+
+  if (!running && !hasSteps && !hasTasks) return null;
 
   const activeStep = derived.steps.find((s) => s.status === "in_progress");
   const statusLabel = running
     ? derived.activeTool?.label ?? derived.focusLabel ?? activeStep?.content ?? "思考与执行中..."
-    : allCompleted
-      ? `已完成 ${completedCount}/${derived.steps.length} 个步骤`
-      : `执行计划 · ${completedCount}/${derived.steps.length}`;
+    : hasTasks
+      ? "后台任务进行中"
+      : allCompleted
+        ? `已完成 ${completedCount}/${derived.steps.length} 个步骤`
+        : `执行计划 · ${completedCount}/${derived.steps.length}`;
 
   const elapsedText = running ? formatElapsedDuration(nowMs - startedAtMs) : null;
+  const hasLiveOutput = Boolean(activeOutput);
 
   return (
     <div
@@ -463,10 +659,59 @@ export function LiveActivityDock({
           </div>
         )}
 
+        {hasTasks && (
+          <div
+            data-testid="live-tasks-card"
+            className="rounded-2xl border border-line/80 bg-paper/90 px-3 py-2.5 shadow-card"
+          >
+            <ul className="space-y-2">
+              {derived.tasks.map((task) => (
+                <li
+                  key={task.task_id}
+                  data-testid={`live-task-${task.task_id}`}
+                  className="flex items-start gap-2.5"
+                >
+                  <span className="mt-[7px] h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] leading-snug text-ink" title={task.description}>
+                      {task.description || "后台任务"}
+                    </div>
+                    <div
+                      data-testid={`live-task-progress-${task.task_id}`}
+                      className="truncate text-2xs text-ink-faint"
+                    >
+                      {describeTaskProgress(task, nowMs)}
+                    </div>
+                  </div>
+                  {onStopTask && (
+                    <button
+                      type="button"
+                      data-testid={`live-task-stop-${task.task_id}`}
+                      disabled={stoppingTaskId !== null}
+                      aria-label={`停止任务 ${task.description || task.task_id}`}
+                      onClick={() => void handleStopTask(task.task_id)}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-45"
+                    >
+                      {stoppingTaskId === task.task_id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Square className="h-3 w-3" />
+                      )}
+                      停止
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <div className="flex items-center gap-2 px-1.5 py-0.5 text-xs text-ink-muted">
           {running && derived.activeTool?.command ? (
             <Terminal className="h-3.5 w-3.5 shrink-0 text-accent" />
           ) : running ? (
+            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+          ) : hasTasks ? (
             <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
           ) : (
             <CheckCircle2
@@ -474,6 +719,21 @@ export function LiveActivityDock({
                 allCompleted ? "text-success" : hasInProgressStep ? "text-accent" : "text-ink-faint"
               }`}
             />
+          )}
+
+          {hasLiveOutput && running && (
+            <button
+              type="button"
+              data-testid="live-tool-output-toggle"
+              aria-expanded={outputOpen}
+              aria-label={outputOpen ? "收起实时输出" : "展开实时输出"}
+              onClick={() => setOutputOpen((v) => !v)}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+            >
+              <Terminal className="h-3 w-3" />
+              实时输出
+              {outputOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            </button>
           )}
 
           {hasSteps ? (
@@ -501,7 +761,7 @@ export function LiveActivityDock({
             </button>
           ) : (
             <div
-              className="flex min-w-0 items-center gap-2"
+              className="flex min-w-0 flex-1 items-center gap-2"
               title={derived.activeTool?.command ?? statusLabel}
             >
               <span className="truncate">{statusLabel}</span>
@@ -516,7 +776,19 @@ export function LiveActivityDock({
             </div>
           )}
         </div>
+
+        {outputOpen && hasLiveOutput && (
+          <pre
+            ref={outputRef}
+            data-testid="live-tool-output"
+            className="max-h-40 overflow-auto rounded-xl bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink"
+          >
+            {activeOutput}
+            {derived.activeTool?.outputTruncated ? "\n… (仅显示最后 8KB)" : ""}
+          </pre>
+        )}
       </div>
     </div>
   );
 }
+ 

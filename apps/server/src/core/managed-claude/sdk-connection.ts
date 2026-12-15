@@ -8,10 +8,27 @@ import type {
   SDKUserMessage,
   SlashCommand,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
-import { splitModelEffort } from "@conflux/shared";
-import type { ManagedConnection, ManagedLaunchConfig, ManagedProcessLike } from "../managed/adapter.js";
+import {
+  splitModelEffort,
+  type RuntimeMcpServerState,
+  type RuntimeMcpServerStatus,
+  type ThreadContextUsage,
+} from "@conflux/shared";
+import { nowIso } from "../db.js";
+import type {
+  ManagedConnection,
+  ManagedLaunchConfig,
+  ManagedProcessLike,
+  TurnAttachment,
+} from "../managed/adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
+import {
+  contextUsageFromResult,
+  contextUsageFromSdkQuery,
+  contextUsageFromStreamEvent,
+} from "./usage.js";
+import { readAttachmentBase64 } from "../threads/attachments.js";
 
 /**
  * Official `@anthropic-ai/claude-agent-sdk` bridge implementing Conflux's
@@ -27,6 +44,105 @@ export type ClaudeSdkQueryFn = (params: {
   prompt: string | AsyncIterable<SDKUserMessage>;
   options?: ClaudeSdkOptions;
 }) => ClaudeSdkQuery;
+
+type ClaudeContentBlock = Exclude<SDKUserMessage["message"]["content"], string>[number];
+
+/** Upper bound for control calls that should answer promptly; a hung CLI must not wedge a route. */
+const SDK_CALL_TIMEOUT_MS = 8_000;
+/** Reconnecting an MCP server spawns its process, so it legitimately takes longer. */
+const MCP_RECONNECT_TIMEOUT_MS = 30_000;
+/** Rewind anchors kept per session; the checkpoint list shown to users is far shorter. */
+const TURN_ID_CACHE_LIMIT = 500;
+
+const MCP_SERVER_STATES: ReadonlySet<string> = new Set([
+  "connected",
+  "failed",
+  "needs-auth",
+  "pending",
+  "disabled",
+]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function cappedText(v: unknown, cap: number): string | undefined {
+  return typeof v === "string" && v.trim() ? v.slice(0, cap) : undefined;
+}
+
+/**
+ * Project the SDK's MCP status onto the shared wire shape. The SDK entry also
+ * carries the server `config`, which can embed env vars with credentials, so
+ * only connection facts are copied out — never the configuration itself.
+ */
+export function normalizeMcpStatus(list: unknown): RuntimeMcpServerStatus[] {
+  if (!Array.isArray(list)) return [];
+  const out: RuntimeMcpServerStatus[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const name = cappedText(raw.name, 128);
+    if (!name) continue;
+    const status = (MCP_SERVER_STATES.has(String(raw.status)) ? raw.status : "pending") as RuntimeMcpServerState;
+    const serverInfo = isRecord(raw.serverInfo) ? raw.serverInfo : null;
+    const tools = Array.isArray(raw.tools)
+      ? raw.tools
+          .filter(isRecord)
+          .map((t) => cappedText(t.name, 128))
+          .filter((n): n is string => n !== undefined)
+          .slice(0, 200)
+      : undefined;
+    out.push({
+      name,
+      status,
+      ...(cappedText(raw.error, 500) ? { error: cappedText(raw.error, 500) } : {}),
+      ...(cappedText(raw.scope, 64) ? { scope: cappedText(raw.scope, 64) } : {}),
+      ...(cappedText(raw.source, 64) ? { source: cappedText(raw.source, 64) } : {}),
+      server_version: cappedText(serverInfo?.version, 64) ?? null,
+      ...(tools && tools.length > 0 ? { tools } : {}),
+    });
+  }
+  return out;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
+}
+
+/**
+ * Multi-block user content: validated images first, then the text. A text-only
+ * turn keeps the plain string form so existing transcripts stay byte-identical.
+ */
+export function buildClaudeUserContent(
+  text: string,
+  attachments: TurnAttachment[],
+): SDKUserMessage["message"]["content"] {
+  if (attachments.length === 0) return text;
+  const blocks: ClaudeContentBlock[] = attachments.map(
+    (att): ClaudeContentBlock => ({
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: att.mime_type,
+        data: readAttachmentBase64(att),
+      },
+    }),
+  );
+  blocks.push({ type: "text", text });
+  return blocks;
+}
 
 interface PendingToolApproval {
   originalInput: Record<string, unknown>;
@@ -121,6 +237,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private cachedModels: string[] = [];
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
+  /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
+  private contextUsage: ThreadContextUsage | null = null;
+  /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
+  private userMessageByTurn = new Map<string, string>();
 
   private resolveExited!: (res: { code: number | null; signal: NodeJS.Signals | null }) => void;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -157,6 +277,11 @@ export class ClaudeSdkConnection implements ManagedConnection {
       cwd: this.launch.cwd,
       env: this.launch.env,
       settingSources: ["user", "project", "local"],
+      // Token-level text/thinking deltas for live streaming; the complete
+      // assistant message still follows and stays the durable record.
+      includePartialMessages: true,
+      // Lets `rewindFiles` restore files to the state at a user message.
+      enableFileCheckpointing: true,
       ...(this.launch.executable ? { pathToClaudeCodeExecutable: this.launch.executable } : {}),
       ...(this.launch.sdkOptions?.model ? { model: this.launch.sdkOptions.model } : {}),
       ...(this.launch.sdkOptions?.effort
@@ -245,6 +370,39 @@ export class ClaudeSdkConnection implements ManagedConnection {
       this.observedSessionId = rec.session_id;
     }
 
+    if (rec.type === "stream_event") {
+      // message_start / message_delta carry the request's token counters: the
+      // earliest accurate read on context occupancy, published while streaming.
+      // Ignore subagent stream events (`parent_tool_use_id != null`) so a
+      // subagent's smaller fresh context never overwrites the main session's gauge.
+      if (!rec.parent_tool_use_id) {
+        const usage = contextUsageFromStreamEvent(rec.event, this.contextUsage, nowIso());
+        if (usage) {
+          this.contextUsage = usage;
+          this.handlers.onNotification?.("claude/context_usage", { usage, turnId: this.activeTurnId });
+        }
+      }
+      this.handlers.onNotification?.("claude/stream_event", {
+        event: rec.event,
+        parentToolUseId: rec.parent_tool_use_id ?? null,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
+    if (rec.type === "tool_progress") {
+      this.handlers.onNotification?.("claude/tool_progress", { ...rec, turnId: this.activeTurnId });
+      return;
+    }
+
+    if (rec.type === "rate_limit_event") {
+      this.handlers.onNotification?.("claude/rate_limit", {
+        rate_limit_info: rec.rate_limit_info,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
     if (rec.type === "system") {
       if (rec.subtype === "init") {
         if (typeof rec.model === "string" && rec.model.trim()) {
@@ -260,6 +418,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
             }));
           }
         }
+      }
+      if (rec.subtype === "compact_boundary" && this.contextUsage) {
+        this.contextUsage = { ...this.contextUsage, categories: [], updated_at: nowIso() };
       }
       this.handlers.onNotification?.("claude/system", {
         ...rec,
@@ -289,12 +450,41 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const interrupted = this.interruptRequested;
       this.activeTurnId = null;
       this.interruptRequested = false;
+      const usage = contextUsageFromResult(rec, this.contextUsage, this.observedModel, nowIso());
+      if (usage) this.contextUsage = usage;
       this.handlers.onNotification?.("claude/result", {
         ...rec,
         turnId,
         interrupted,
+        ...(usage ? { context_usage: usage } : {}),
       });
     }
+  }
+
+  /**
+   * Invoke a control method on the live query. Older CLIs and early SDK builds
+   * lack some of them: a missing method rejects with `SDK_UNSUPPORTED` instead
+   * of throwing a TypeError, so callers can degrade to their fallback.
+   */
+  private callSdk<T>(
+    name: string,
+    fn: (query: ClaudeSdkQuery) => Promise<T>,
+    timeoutMs = SDK_CALL_TIMEOUT_MS,
+  ): Promise<T> {
+    const query = this.sdkQuery;
+    const method = query ? (query as unknown as Record<string, unknown>)[name] : undefined;
+    if (typeof method !== "function") {
+      return Promise.reject(
+        Object.assign(new Error(`claude sdk does not support ${name}`), {
+          code: "SDK_UNSUPPORTED",
+        }),
+      );
+    }
+    return withTimeout(
+      Promise.resolve().then(() => fn(query as ClaudeSdkQuery)),
+      timeoutMs,
+      name,
+    );
   }
 
   private finishExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -346,16 +536,33 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (method === "turn/start") {
       await this.ensureQueryStarted();
       const text = typeof p.text === "string" ? p.text : "";
+      const attachments = Array.isArray(p.attachments) ? (p.attachments as TurnAttachment[]) : [];
+      // Read and validate attachments BEFORE mutating turn state so a missing file
+      // never strands `this.activeTurnId` on a turn that never started.
+      const content = buildClaudeUserContent(text, attachments);
       const turnId = `claude-sdk-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
+      // The client-chosen uuid is what `rewindFiles` later identifies the
+      // message by, so it is minted here and handed back to the executor.
+      const userMessageId = randomUUID();
       this.activeTurnId = turnId;
       this.interruptRequested = false;
+      this.userMessageByTurn.set(turnId, userMessageId);
+      while (this.userMessageByTurn.size > TURN_ID_CACHE_LIMIT) {
+        const oldest = this.userMessageByTurn.keys().next().value;
+        if (oldest === undefined) break;
+        this.userMessageByTurn.delete(oldest);
+      }
       this.inputChannel.push({
         type: "user",
         session_id: this.observedSessionId ?? "",
         parent_tool_use_id: null,
-        message: { role: "user", content: text },
+        uuid: userMessageId,
+        message: {
+          role: "user",
+          content,
+        },
       });
-      return { turnId };
+      return { turnId, userMessageId };
     }
 
     if (method === "turn/steer") {
@@ -443,6 +650,124 @@ export class ClaudeSdkConnection implements ManagedConnection {
         }
       }
       return { commands: this.cachedCommands };
+    }
+
+    if (method === "session/turnUserMessageId") {
+      const turnId = typeof p.turnId === "string" ? p.turnId : "";
+      return { userMessageId: turnId ? (this.userMessageByTurn.get(turnId) ?? null) : null };
+    }
+
+    if (method === "session/contextUsage") {
+      let supported = false;
+      try {
+        const res = await this.callSdk("getContextUsage", (q) =>
+          q.getContextUsage({ detail: "summary" }),
+        );
+        const next = contextUsageFromSdkQuery(res, this.contextUsage, nowIso());
+        if (next) this.contextUsage = next;
+        supported = true;
+      } catch {
+        // Older CLIs reject or ignore the request: answer from the last result frame.
+      }
+      return { supported, usage: this.contextUsage };
+    }
+
+    if (method === "session/mcpStatus") {
+      const servers = normalizeMcpStatus(
+        await this.callSdk("mcpServerStatus", (q) => q.mcpServerStatus()),
+      );
+      return { servers };
+    }
+
+    if (method === "session/mcpReconnect") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      await this.callSdk(
+        "reconnectMcpServer",
+        (q) => q.reconnectMcpServer(serverName),
+        MCP_RECONNECT_TIMEOUT_MS,
+      );
+      return { ok: true };
+    }
+
+    if (method === "session/mcpToggle") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      await this.callSdk("toggleMcpServer", (q) =>
+        q.toggleMcpServer(serverName, p.enabled === true),
+      );
+      return { ok: true };
+    }
+
+    if (method === "session/reloadSkills") {
+      const reloaded = await this.callSdk("reloadSkills", (q) => q.reloadSkills());
+      const skills = Array.isArray(reloaded?.skills) ? reloaded.skills : [];
+      this.cachedCommands = skills.map((s) => ({
+        name: s.name,
+        description: s.description ?? "",
+        argumentHint: s.argumentHint ?? "",
+      }));
+      const result: {
+        skills: string[];
+        commands: Array<{ name: string; description?: string; argumentHint?: string }>;
+        pluginsReloaded: boolean;
+      } = {
+        skills: skills.map((s) => s.name).filter(Boolean),
+        commands: this.cachedCommands,
+        pluginsReloaded: false,
+      };
+      // Plugin reload is best-effort: older CLIs expose no `reloadPlugins`, and
+      // it is skipped while a turn runs (some CLIs ignore `refuseIfBusy`).
+      if (p.idle !== false && typeof this.sdkQuery?.reloadPlugins === "function") {
+        try {
+          const res = await this.callSdk("reloadPlugins", (q) =>
+            q.reloadPlugins({ refuseIfBusy: true }),
+          );
+          result.pluginsReloaded = res?.held !== true;
+          if (Array.isArray(res?.commands) && res.commands.length > 0) {
+            this.cachedCommands = res.commands.map((c) => ({
+              name: c.name,
+              description: c.description ?? "",
+              argumentHint: c.argumentHint ?? "",
+            }));
+            result.commands = this.cachedCommands;
+          }
+        } catch {
+          // Skills still reloaded; report plugins as untouched.
+        }
+      }
+      return result;
+    }
+
+    if (method === "session/rewindFiles") {
+      const userMessageId = typeof p.userMessageId === "string" ? p.userMessageId : "";
+      if (!userMessageId) throw Object.assign(new Error("userMessageId is required"), { statusCode: 400 });
+      const dryRun = p.dryRun === true;
+      const res = await this.callSdk("rewindFiles", (q) => q.rewindFiles(userMessageId, { dryRun }));
+      const pick = (v: unknown): number | undefined =>
+        typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+      const strings = (v: unknown): string[] | undefined =>
+        Array.isArray(v)
+          ? v.filter((f): f is string => typeof f === "string").slice(0, 500)
+          : undefined;
+      // Mirrors the SDK's own result shape; the adapter maps it onto the shared contract.
+      return {
+        supported: true,
+        canRewind: res?.canRewind === true,
+        dryRun,
+        ...(cappedText(res?.error, 500) ? { error: cappedText(res?.error, 500) } : {}),
+        ...(strings(res?.filesChanged) ? { filesChanged: strings(res?.filesChanged) } : {}),
+        ...(pick(res?.insertions) !== undefined ? { insertions: pick(res?.insertions) } : {}),
+        ...(pick(res?.deletions) !== undefined ? { deletions: pick(res?.deletions) } : {}),
+        ...(pick(res?.skippedLinks) !== undefined ? { skippedLinks: pick(res?.skippedLinks) } : {}),
+      };
+    }
+
+    if (method === "session/stopTask") {
+      const taskId = typeof p.taskId === "string" ? p.taskId : "";
+      if (!taskId) throw Object.assign(new Error("taskId is required"), { statusCode: 400 });
+      await this.callSdk("stopTask", (q) => q.stopTask(taskId));
+      return { ok: true };
     }
 
     throw new Error(`unsupported claude sdk method: ${method}`);

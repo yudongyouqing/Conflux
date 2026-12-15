@@ -1,4 +1,14 @@
-import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   joinModelEffort,
   splitModelEffort,
@@ -9,10 +19,12 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type ProjectFileMatch,
+  type PromptAttachment,
   type RuntimeId,
   type ThreadApproval,
   type ThreadCheckpoint,
   type ThreadEvent,
+  type ThreadRewindFilesResponse,
   type ThreadTranscriptResponse,
   type TranscriptItem,
 } from "@conflux/shared";
@@ -32,10 +44,12 @@ import {
   History,
   Loader2,
   Lock,
+  Paperclip,
   PhoneOff,
   RotateCcw,
   Shield,
   Square,
+  Undo2,
   Wrench,
   X,
   Zap,
@@ -43,13 +57,33 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
+  activeStreams,
+  clearLiveOverlay,
+  useLiveOverlay,
+  useLiveOverlaySelector,
+} from "../live-overlay";
+import {
   useThreadCommands,
   useThreadDetail,
   useThreadEvents,
   useThreadTranscript,
 } from "../hooks";
+import { AnchoredPopover } from "./AnchoredPopover";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
+import {
+  acceptAttachmentFiles,
+  AttachmentStrip,
+  attachmentFileName,
+  fileToBase64,
+  imageMimeForFile,
+  revokePreviewUrl,
+  sentAttachments,
+  UserAttachmentThumbs,
+  type PendingAttachment,
+} from "./ComposerAttachments";
+import { ContextUsagePopover } from "./ContextUsagePopover";
 import { LiveActivityDock } from "./LiveActivityDock";
+import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { MarkdownText } from "./MarkdownText";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
@@ -75,6 +109,17 @@ interface TimelineItem {
   createdAt: string;
   text?: string;
   payload: Record<string, unknown>;
+  /**
+   * Assembled from streamed fragments. The complete block that follows is the
+   * authoritative copy of the same content and replaces it in place.
+   */
+  streaming?: boolean;
+}
+
+/** True for a streamed fragment, false for the complete block that finalizes it. */
+function isStreamChunk(payload: Record<string, unknown>): boolean {
+  if (payload.phase === "delta" || payload.delta === true) return true;
+  return typeof payload.delta === "string" && typeof payload.text !== "string";
 }
 
 function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
@@ -88,19 +133,47 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
             ? ev.payload.delta
             : "";
       if (!chunk) continue;
+      const streaming = isStreamChunk(ev.payload);
       const last = items[items.length - 1];
       if (last && last.kind === ev.type && last.runId === ev.run_id) {
-        last.text = (last.text ?? "") + chunk;
-      } else {
-        items.push({
-          key: `ev-${ev.seq}`,
-          kind: ev.type,
-          runId: ev.run_id,
-          createdAt: ev.created_at,
-          text: chunk,
-          payload: ev.payload,
-        });
+        if (streaming && last.streaming) {
+          // Fragments of one block are contiguous pieces of the same text.
+          last.text = (last.text ?? "") + chunk;
+        } else if (!streaming && !last.streaming) {
+          // Two complete blocks of one turn stay one bubble, but keep the block
+          // boundary: glued together they would corrupt markdown (a fence that
+          // no longer starts at a line beginning renders as plain text).
+          last.text = `${last.text ?? ""}\n\n${chunk}`;
+        } else if (!streaming) {
+          // Complete block after fragments: replace, never append, so the reply
+          // is shown exactly once however it was streamed.
+          last.text = chunk;
+          last.streaming = false;
+        } else {
+          // Fragments after a complete block: a new block of the same turn.
+          items.push({
+            key: `ev-${ev.seq}`,
+            kind: ev.type,
+            runId: ev.run_id,
+            createdAt: ev.created_at,
+            text: chunk,
+            payload: ev.payload,
+            streaming: true,
+          });
+          continue;
+        }
+        last.payload = ev.payload;
+        continue;
       }
+      items.push({
+        key: `ev-${ev.seq}`,
+        kind: ev.type,
+        runId: ev.run_id,
+        createdAt: ev.created_at,
+        text: chunk,
+        payload: ev.payload,
+        streaming,
+      });
       continue;
     }
 
@@ -276,7 +349,37 @@ function InlineToolDiff({ diff }: { diff: NonNullable<ReturnType<typeof extractI
   );
 }
 
-function ToolRow({ item }: { item: TimelineItem }) {
+/** Runtime tool id of a timeline tool event, whichever name the runtime uses. */
+function timelineToolId(payload: Record<string, unknown>): string | null {
+  for (const field of ["itemId", "toolCallId", "toolUseId"]) {
+    const v = payload[field];
+    if (typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/**
+ * Streamed output of one tool, read from the live layer. Mounted only while the
+ * row is expanded so token deltas elsewhere never re-render collapsed rows.
+ */
+function LiveToolOutput({ threadId, toolId }: { threadId: string; toolId: string | null }) {
+  // Subscribed to this one tool only, so other tools' output never re-renders the row.
+  const entry = useLiveOverlaySelector(threadId, (o) =>
+    toolId ? o.toolOutputs.get(toolId) : undefined,
+  );
+  if (!entry || !entry.output) return null;
+  return (
+    <pre
+      data-testid="timeline-tool-output"
+      className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap break-all"
+    >
+      {entry.output}
+      {entry.truncated ? "\n… (仅显示最后 8KB)" : ""}
+    </pre>
+  );
+}
+
+function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | null }) {
   const inlineDiff = extractInlineDiff(item.payload);
   const [expanded, setExpanded] = useState(Boolean(inlineDiff));
   const title =
@@ -327,6 +430,7 @@ function ToolRow({ item }: { item: TimelineItem }) {
             </pre>
           )}
           {inlineDiff && <InlineToolDiff diff={inlineDiff} />}
+          {threadId && <LiveToolOutput threadId={threadId} toolId={timelineToolId(item.payload)} />}
           {output && (
             <pre className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap">
               {output}
@@ -375,7 +479,7 @@ function processGroupSummary(thinkingCount: number, toolCount: number): string {
 }
 
 /** One default-collapsed disclosure row covering a run of thinking + tool timeline steps. */
-function TimelineProcessGroup({ items }: { items: TimelineItem[] }) {
+function TimelineProcessGroup({ items, threadId }: { items: TimelineItem[]; threadId: string | null }) {
   const [open, setOpen] = useState(false);
   const thinkingCount = items.filter((i) => i.kind === "thinking").length;
   const toolCount = items.length - thinkingCount;
@@ -404,7 +508,7 @@ function TimelineProcessGroup({ items }: { items: TimelineItem[] }) {
             item.kind === "thinking" ? (
               <ThinkingRow key={item.key} text={item.text ?? ""} />
             ) : (
-              <ToolRow key={item.key} item={item} />
+              <ToolRow key={item.key} item={item} threadId={threadId} />
             ),
           )}
         </div>
@@ -1232,6 +1336,242 @@ function PeerCallCard({
   );
 }
 
+/**
+ * The reply still being streamed, rendered after the persisted timeline. It
+ * subscribes to the live layer itself, so token deltas re-render this tail
+ * only — never the whole transcript above it. Each stream disappears on its
+ * own once the complete block that replaces it reaches the event log.
+ */
+function LiveStreamTail({
+  threadId,
+  threadName,
+  runtime,
+  lastPersistedSeq,
+  autoScroll,
+  scrollEndRef,
+}: {
+  threadId: string;
+  threadName: string;
+  runtime: RuntimeId;
+  lastPersistedSeq: number;
+  autoScroll: boolean;
+  scrollEndRef: RefObject<HTMLDivElement | null>;
+}) {
+  const overlay = useLiveOverlay(threadId);
+  const streams = activeStreams(overlay, lastPersistedSeq);
+  const newestLength = streams.length > 0 ? streams[streams.length - 1].text.length : 0;
+
+  useEffect(() => {
+    if (!autoScroll || newestLength === 0) return;
+    const el = scrollEndRef.current;
+    // Follow the stream only while the reader is already at the bottom.
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [newestLength, streams.length, autoScroll, scrollEndRef]);
+
+  if (streams.length === 0) return null;
+  return (
+    <>
+      {streams.map((stream) =>
+        stream.kind === "thinking" ? (
+          <ThinkingRow key={`live-${stream.seq}`} text={stream.text} />
+        ) : (
+          <div
+            key={`live-${stream.seq}`}
+            data-testid="live-stream-text"
+            className="space-y-1.5"
+          >
+            <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
+              <RuntimeGlyph runtime={runtime} size={13} />
+              <span className="font-medium text-ink-muted">{threadName}</span>
+            </div>
+            <div className="text-[14.5px] leading-[1.7] text-ink">
+              <MarkdownText>{stream.text}</MarkdownText>
+            </div>
+          </div>
+        ),
+      )}
+    </>
+  );
+}
+
+/**
+ * File-level rewind to a checkpointed user message through the runtime's own
+ * file checkpointing. Always previews first: the user sees how many files and
+ * lines change before anything on disk is touched.
+ */
+function RewindFilesControl({
+  threadId,
+  checkpointId,
+  userMessageId,
+  disabled,
+  onDone,
+}: {
+  threadId: string;
+  checkpointId: number;
+  userMessageId: string;
+  disabled: boolean;
+  onDone: (notice: string) => void;
+}) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [phase, setPhase] = useState<"preview" | "ready" | "applying" | "failed">("preview");
+  const [preview, setPreview] = useState<ThreadRewindFilesResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+
+  // Every open refreshes the preview: the working tree may have changed since.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setPhase("preview");
+    setPreview(null);
+    setError(null);
+    void api
+      .rewindThreadFiles(threadId, { user_message_id: userMessageId, dry_run: true })
+      .then(
+        (res) => {
+          if (cancelled) return;
+          setPreview(res);
+          setPhase(res.supported && res.can_rewind ? "ready" : "failed");
+        },
+        (err) => {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : String(err));
+          setPhase("failed");
+        },
+      );
+    return () => {
+      cancelled = true;
+    };
+  }, [open, threadId, userMessageId]);
+
+  const confirm = async () => {
+    setPhase("applying");
+    setError(null);
+    try {
+      const res = await api.rewindThreadFiles(threadId, {
+        user_message_id: userMessageId,
+        dry_run: false,
+      });
+      if (res.can_rewind) {
+        onDone(
+          `已将文件回滚到快照 #${checkpointId} 之前${
+            res.files_changed && res.files_changed.length > 0 ? `（${res.files_changed.length} 个文件）` : ""
+          }`,
+        );
+        setOpen(false);
+      } else {
+        setError(res.error ?? "运行时拒绝了此次回滚");
+        setPhase("failed");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setPhase("failed");
+    }
+  };
+
+  const files = preview?.files_changed ?? [];
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid={`checkpoint-rewind-files-${checkpointId}`}
+        disabled={disabled}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title="把这次消息之后改动的文件恢复到发送前的版本（对话不变）"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-muted transition-colors hover:bg-tile-hover hover:text-warning disabled:opacity-45"
+      >
+        <Undo2 className="h-3 w-3" />
+        回滚文件
+      </button>
+
+      <AnchoredPopover
+        open={open}
+        onClose={close}
+        anchorRef={triggerRef}
+        ariaLabel="回滚文件"
+        testId={`checkpoint-rewind-popover-${checkpointId}`}
+        placement="bottom"
+        width={320}
+      >
+        <div className="text-[13.5px] font-semibold text-ink">回滚文件到快照 #{checkpointId} 之前</div>
+        <p className="mt-1 text-2xs leading-relaxed text-ink-muted">
+          把这次消息之后改动的文件恢复到发送前的版本。对话内容保持不变。
+        </p>
+
+        {phase === "preview" && (
+          <div className="mt-2.5 flex items-center gap-1.5 text-2xs text-ink-muted">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            正在预览改动…
+          </div>
+        )}
+
+        {phase === "ready" && preview && (
+          <>
+            <div data-testid="rewind-preview-summary" className="mt-2.5 text-xs text-ink">
+              将改动 <strong className="font-semibold">{files.length}</strong> 个文件
+              {preview.insertions !== undefined && (
+                <span className="ml-2 text-success">+{preview.insertions}</span>
+              )}
+              {preview.deletions !== undefined && (
+                <span className="ml-1.5 text-danger">−{preview.deletions}</span>
+              )}
+            </div>
+            {files.length > 0 && (
+              <ul className="mt-2 max-h-28 space-y-0.5 overflow-y-auto" data-testid="rewind-preview-files">
+                {files.slice(0, 8).map((file) => (
+                  <li key={file} className="truncate font-mono text-2xs text-ink-muted" title={file}>
+                    {file}
+                  </li>
+                ))}
+                {files.length > 8 && (
+                  <li className="text-2xs text-ink-faint">另有 {files.length - 8} 个文件</li>
+                )}
+              </ul>
+            )}
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={close}
+                className="rounded-full px-3 py-1.5 text-xs text-ink-muted transition-colors hover:bg-tile-hover"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                data-testid={`rewind-confirm-${checkpointId}`}
+                onClick={() => void confirm()}
+                className="inline-flex items-center gap-1 rounded-full bg-danger px-3.5 py-1.5 text-xs font-medium text-on-accent transition-colors hover:opacity-90"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                确认回滚文件
+              </button>
+            </div>
+          </>
+        )}
+
+        {phase === "applying" && (
+          <div className="mt-2.5 flex items-center gap-1.5 text-2xs text-ink-muted">
+            <Loader2 className="h-3 w-3 animate-spin" />
+            正在回滚文件…
+          </div>
+        )}
+
+        {phase === "failed" && (
+          <div role="alert" className="mt-2.5 rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
+            无法回滚文件：{error ?? preview?.error ?? "当前会话不支持文件级回滚"}
+          </div>
+        )}
+      </AnchoredPopover>
+    </>
+  );
+}
+
 const PRIMARY_FORK_RUNTIMES: RuntimeId[] = ["antigravity", "claude", "codex"];
 
 export function AgentWorkbench({
@@ -1255,6 +1595,15 @@ export function AgentWorkbench({
   const [sending, setSending] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // Image attachments waiting to be sent with the next message.
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
 
   // @ project file search autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
@@ -1334,6 +1683,19 @@ export function AgentWorkbench({
     setTranscriptFilter("");
     setAutoScroll(true);
     initialScrollDoneRef.current = false;
+  }, [threadId]);
+
+  // Attachments belong to the conversation they were added to. Leaving a thread
+  // (or unmounting) releases them together with their preview object URLs, and
+  // drops the thread's transient streaming layer.
+  useEffect(() => {
+    setPendingAttachments([]);
+    setDragActive(false);
+    return () => {
+      for (const item of pendingAttachmentsRef.current) revokePreviewUrl(item.previewUrl);
+      pendingAttachmentsRef.current = [];
+      clearLiveOverlay(threadId);
+    };
   }, [threadId]);
 
   useEffect(() => {
@@ -1512,7 +1874,7 @@ export function AgentWorkbench({
       if (name === needle) return 0;
       if (name.startsWith(needle)) return 1;
       if (name.includes(needle)) return 2;
-      if (cmd.description.toLowerCase().includes(needle)) return 3;
+      if ((cmd.description ?? "").toLowerCase().includes(needle)) return 3;
       return 99;
     };
     return list
@@ -1556,9 +1918,43 @@ export function AgentWorkbench({
     textareaRef.current?.focus();
   };
 
+  const addAttachmentFiles = (files: File[]) => {
+    if (!thread || thread.kind !== "managed") {
+      setActionError("外部终端会话不支持图片附件");
+      return;
+    }
+    const { accepted, errors } = acceptAttachmentFiles(files, pendingAttachments.length);
+    if (errors.length > 0) setActionError(errors[0]);
+    if (accepted.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...accepted]);
+      textareaRef.current?.focus();
+    }
+  };
+
+  const removeAttachment = (localId: string) => {
+    const target = pendingAttachments.find((item) => item.localId === localId);
+    if (target) revokePreviewUrl(target.previewUrl);
+    setPendingAttachments((prev) => prev.filter((item) => item.localId !== localId));
+  };
+
+  const hasFileDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const activeThreadIdRef = useRef(threadId);
+  activeThreadIdRef.current = threadId;
+
   const handleSend = async (deliveryMode: ManagedDeliveryMode = "queue") => {
+    if (sending) return;
+    const targetThreadId = threadId;
+    const attachmentsToSend = pendingAttachments;
     const trimmed = prompt.trim();
-    if (!trimmed) return;
+    if (!trimmed && attachmentsToSend.length === 0) return;
+    if (attachmentsToSend.length > 0 && thread?.kind !== "managed") {
+      setActionError("外部终端会话不支持图片附件");
+      return;
+    }
+    // Images ride on a queued turn; a steer message is text-only by design.
+    const mode: ManagedDeliveryMode = attachmentsToSend.length > 0 ? "queue" : deliveryMode;
     setSending(true);
     setActionError(null);
     try {
@@ -1648,13 +2044,47 @@ export function AgentWorkbench({
           await api.createMeshCall({ to_thread: threadId, question: trimmed });
           setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
         }
-      } else if (deliveryMode === "steer") {
+      } else if (mode === "steer") {
         await api.steerThread(threadId, trimmed);
       } else {
-        await api.sendPrompt(threadId, { prompt: trimmed, delivery_mode: deliveryMode });
+        if (attachmentsToSend.length > 0) {
+          // Upload each image first; the prompt then carries only the stored
+          // references, so the image bytes are sent exactly once.
+          const uploaded: PromptAttachment[] = [];
+          try {
+            for (const item of attachmentsToSend) {
+              const dataBase64 = await fileToBase64(item.file);
+              const res = await api.uploadThreadAttachment(targetThreadId, {
+                name: item.name,
+                mime_type: item.mimeType,
+                data_base64: dataBase64,
+              });
+              uploaded.push(...res.attachments);
+            }
+            await api.sendPrompt(targetThreadId, {
+              prompt: trimmed,
+              delivery_mode: mode,
+              attachments: uploaded,
+            });
+          } catch (err) {
+            // Nothing was sent, so the uploads are orphans on the server: release them.
+            for (const att of uploaded) {
+              const file = attachmentFileName(att.url);
+              if (file) void api.deleteThreadAttachment(targetThreadId, file).catch(() => {});
+            }
+            throw err;
+          }
+        } else {
+          await api.sendPrompt(targetThreadId, { prompt: trimmed, delivery_mode: mode });
+        }
       }
-      setPrompt("");
-      setAtQuery(null);
+      const sentIds = new Set(attachmentsToSend.map((item) => item.localId));
+      for (const item of attachmentsToSend) revokePreviewUrl(item.previewUrl);
+      if (activeThreadIdRef.current === targetThreadId) {
+        setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
+        setPrompt("");
+        setAtQuery(null);
+      }
       invalidateThread();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -1675,6 +2105,15 @@ export function AgentWorkbench({
       setActionNotice(`已在独立 Worktree 创建新会话「${res.thread.name}」（原会话不受干扰）`);
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       onSelectThread(res.thread.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopTask = async (taskId: string) => {
+    setActionError(null);
+    try {
+      await api.stopThreadTask(threadId, taskId);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }
@@ -1809,6 +2248,33 @@ export function AgentWorkbench({
     lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1);
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
+  // Only a live managed session has a runtime behind it that can report usage
+  // or MCP state, and only managed sessions accept image attachments.
+  const managedLive = thread.kind === "managed" && thread.live === true;
+  const canAttach = thread.kind === "managed";
+  // Only persisted events that replace or conclude a streamed block retire the
+  // live tail; unrelated events (e.g. task_started, api_retry) must not hide
+  // the already-streamed prefix mid-turn.
+  let lastPersistedSeq = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    const phase = typeof ev.payload?.phase === "string" ? ev.payload.phase : "";
+    const status = typeof ev.payload?.status === "string" ? ev.payload.status : "";
+    const retiresStream =
+      (ev.type === "text" && typeof ev.payload?.text === "string") ||
+      (ev.type === "thinking" && typeof ev.payload?.text === "string") ||
+      ev.type === "user" ||
+      ev.type === "error" ||
+      (ev.type === "status" &&
+        (phase === "turn_completed" ||
+          status === "completed" ||
+          status === "failed" ||
+          status === "interrupted"));
+    if (retiresStream) {
+      lastPersistedSeq = ev.seq;
+      break;
+    }
+  }
   const forkProbe = cliProbes.find((p) => p.runtime === forkRuntime);
 
   return (
@@ -1981,6 +2447,7 @@ export function AgentWorkbench({
                 <TimelineProcessGroup
                   key={`process-${segment.items[0].key}`}
                   items={segment.items}
+                  threadId={thread.id}
                 />
               );
             }
@@ -2006,11 +2473,26 @@ export function AgentWorkbench({
                         <RotateCcw className="h-3 w-3" />
                         回滚到此轮前
                       </button>
+                      {/* File-level rewind needs the live runtime that took the checkpoint. */}
+                      {cp.provider_message_id && thread.runtime === "claude" && thread.live ? (
+                        <RewindFilesControl
+                          threadId={thread.id}
+                          checkpointId={cp.id}
+                          userMessageId={cp.provider_message_id}
+                          disabled={isBusy}
+                          onDone={(notice) => {
+                            setActionError(null);
+                            setActionNotice(notice);
+                            invalidateThread();
+                          }}
+                        />
+                      ) : null}
                       <div className="h-px flex-1 bg-line" />
                     </div>
                   )}
-                  <div className="flex justify-end">
-                    <div className="max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                  <div className="ml-auto flex max-w-[82%] flex-col items-end" data-testid="timeline-user-bubble">
+                    {!isSteer && <UserAttachmentThumbs attachments={sentAttachments(item.payload)} />}
+                    <div className="rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
                       {isSteer && (
                         <div className="mb-1 text-2xs font-medium text-warning">Steer 实时纠偏</div>
                       )}
@@ -2026,7 +2508,7 @@ export function AgentWorkbench({
             }
 
             if (item.kind === "tool") {
-              return <ToolRow key={item.key} item={item} />;
+              return <ToolRow key={item.key} item={item} threadId={thread.id} />;
             }
 
             if (item.kind === "text") {
@@ -2094,6 +2576,15 @@ export function AgentWorkbench({
 
             return null;
           })}
+
+          <LiveStreamTail
+            threadId={thread.id}
+            threadName={thread.name}
+            runtime={thread.runtime}
+            lastPersistedSeq={lastPersistedSeq}
+            autoScroll={autoScroll}
+            scrollEndRef={scrollEndRef}
+          />
 
           {isBusy && (
             <div className="flex items-center gap-2 text-xs text-ink-muted">
@@ -2190,6 +2681,9 @@ export function AgentWorkbench({
         runs={runs}
         isBusy={isBusy}
         sessionLocked={sessionLocked}
+        threadLive={thread.live === true}
+        backgroundTasks={detailQuery.data?.background_tasks}
+        onStopTask={thread.kind === "managed" ? handleStopTask : undefined}
       />
 
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
@@ -2275,7 +2769,39 @@ export function AgentWorkbench({
             </div>
           )}
 
-          <div className="rounded-[24px] border border-line-strong/75 bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10">
+          <div
+            data-testid="composer-card"
+            onDragOver={(e) => {
+              if (!canAttach || composerLocked || sending || !hasFileDrag(e)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setDragActive(true);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setDragActive(false);
+            }}
+            onDrop={(e) => {
+              if (!canAttach || composerLocked || sending) return;
+              e.preventDefault();
+              setDragActive(false);
+              addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
+            }}
+            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
+              dragActive ? "border-accent" : "border-line-strong/75"
+            }`}
+          >
+            {dragActive && (
+              <div
+                data-testid="composer-drop-hint"
+                className="px-4 pt-3 text-2xs font-medium text-accent"
+              >
+                松开鼠标，把图片附加到这条消息
+              </div>
+            )}
+            {canAttach && (
+              <AttachmentStrip items={pendingAttachments} onRemove={removeAttachment} />
+            )}
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -2283,6 +2809,17 @@ export function AgentWorkbench({
               value={prompt}
               disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
+              onPaste={(e) => {
+                if (!canAttach || composerLocked || sending) return;
+                const files = Array.from(e.clipboardData?.files ?? []).filter((file) =>
+                  imageMimeForFile(file),
+                );
+                if (files.length === 0) return;
+                addAttachmentFiles(files);
+                // A screenshot has no text, and its file name must not land in
+                // the prompt; rich content that carries both keeps its text.
+                if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+              }}
               onKeyDown={(e) => {
                 if (slashQuery !== null && slashMatches.length > 0) {
                   if (e.key === "ArrowDown") {
@@ -2450,10 +2987,42 @@ export function AgentWorkbench({
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
+
+                {/* Runtime SDK surfaces: context gauge and MCP health, live sessions only. */}
+                <ContextUsagePopover key={`ctx-${thread.id}`} threadId={thread.id} enabled={managedLive} compactDisabled={isBusy} />
+                <RuntimeMcpPopover key={`mcp-${thread.id}`} threadId={thread.id} enabled={managedLive} />
               </div>
 
               {/* Action buttons */}
               <div className="flex items-center gap-1.5">
+                {canAttach && (
+                  <>
+                    <input
+                      ref={attachInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      data-testid="composer-attach-input"
+                      className="hidden"
+                      onChange={(e) => {
+                        addAttachmentFiles(Array.from(e.target.files ?? []));
+                        // Reset so picking the same image twice still fires a change.
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="composer-attach-btn"
+                      aria-label="附加图片"
+                      title="附加图片：粘贴、拖入或选择（最多 4 张，单张不超过 10MB）"
+                      disabled={composerLocked || sending}
+                      onClick={() => attachInputRef.current?.click()}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                    >
+                      <Paperclip className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
                 {isBusy && thread.kind === "managed" && (
                   <>
                     <button
@@ -2480,7 +3049,7 @@ export function AgentWorkbench({
                 )}
                 <button
                   type="button"
-                  disabled={composerLocked || sending || !prompt.trim()}
+                  disabled={composerLocked || sending || (!prompt.trim() && pendingAttachments.length === 0)}
                   data-testid="composer-send-btn"
                   aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                   title={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}

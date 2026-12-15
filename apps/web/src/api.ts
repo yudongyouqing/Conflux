@@ -24,6 +24,8 @@ import {
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type PromptAttachment,
+  type PromptAttachmentMimeType,
   type MicaDomainInfo,
   type MicaOpenMode,
   type MicaPaneInfo,
@@ -73,13 +75,22 @@ import {
   type ToolPolicyUpdateRequest,
   type ToolPolicyUpdateResponse,
   type ThreadApproval,
+  type ThreadCompactResponse,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
   type ThreadCommandsResponse,
+  type ThreadContextUsageResponse,
   type ThreadDetailResponse,
+  type ThreadAttachmentUploadResponse,
   type ThreadEvent,
   type ThreadExportResponse,
+  type ThreadMcpServerActionResponse,
+  type ThreadMcpServersResponse,
+  type ThreadReloadSkillsResponse,
+  type ThreadRewindFilesRequest,
+  type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadStopTaskResponse,
   type ThreadTranscriptResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
@@ -261,7 +272,13 @@ export const api = {
     request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
   sendPrompt: (
     id: string,
-    body: { prompt: string; delivery_mode?: ManagedDeliveryMode; room_id?: number | null },
+    body: {
+      prompt: string;
+      delivery_mode?: ManagedDeliveryMode;
+      room_id?: number | null;
+      /** References to images already uploaded through `uploadThreadAttachment`. */
+      attachments?: PromptAttachment[];
+    },
   ) =>
     request<{ run: ThreadRun | null; steered?: boolean }>(`/threads/${id}/prompt`, {
       method: "POST",
@@ -736,4 +753,49 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // Context usage, compaction, runtime MCP & skills, background tasks, rewind
+  getThreadContextUsage: (id: string) =>
+    request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
+  compactThread: (id: string) =>
+    request<ThreadCompactResponse>(`/threads/${id}/compact`, { method: "POST" }),
+  getThreadMcpServers: (id: string) =>
+    request<ThreadMcpServersResponse>(`/threads/${id}/mcp-servers`),
+  reconnectThreadMcpServer: (id: string, name: string) =>
+    request<ThreadMcpServerActionResponse>(
+      `/threads/${id}/mcp-servers/${encodeURIComponent(name)}/reconnect`,
+      { method: "POST" },
+    ),
+  toggleThreadMcpServer: (id: string, name: string, enabled: boolean) =>
+    request<ThreadMcpServerActionResponse>(
+      `/threads/${id}/mcp-servers/${encodeURIComponent(name)}/toggle`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  reloadThreadSkills: (id: string) =>
+    request<ThreadReloadSkillsResponse>(`/threads/${id}/reload-skills`, { method: "POST" }),
+  stopThreadTask: (id: string, taskId: string) =>
+    request<ThreadStopTaskResponse>(`/threads/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {
+      method: "POST",
+    }),
+  rewindThreadFiles: (id: string, body: ThreadRewindFilesRequest) =>
+    request<ThreadRewindFilesResponse>(`/threads/${id}/rewind-files`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  // Multimodal image attachments
+  uploadThreadAttachment: (
+    id: string,
+    attachment: { name?: string; mime_type: PromptAttachmentMimeType; data_base64: string },
+  ) =>
+    request<ThreadAttachmentUploadResponse>(`/threads/${id}/attachments`, {
+      method: "POST",
+      body: JSON.stringify({ attachment: { type: "image", ...attachment } }),
+    }),
+  /** Release an upload that was never sent. Images already part of history are kept. */
+  deleteThreadAttachment: (id: string, file: string) =>
+    request<{ ok: boolean; removed: boolean }>(
+      `/threads/${id}/attachments/${encodeURIComponent(file)}`,
+      { method: "DELETE" },
+    ),
 };

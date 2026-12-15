@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { splitModelEffort } from "@conflux/shared";
+import {
+  splitModelEffort,
+  type ThreadContextUsage,
+  type ThreadRewindFilesResponse,
+} from "@conflux/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -24,7 +28,8 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { ClaudeStreamConnection } from "./stream-connection.js";
-import { spawnClaudeSdkProcess } from "./sdk-connection.js";
+import { normalizeMcpStatus, spawnClaudeSdkProcess } from "./sdk-connection.js";
+import { isThreadContextUsage, rateLimitFromClaudeEvent } from "./usage.js";
 
 /**
  * The Claude Code managed adapter: translates Claude Code's native NDJSON
@@ -39,6 +44,28 @@ const TEXT_CAP = 2000;
 function trimCap(value: unknown, cap = TEXT_CAP): string | undefined {
   if (typeof value !== "string") return undefined;
   return value.length > cap ? `${value.slice(0, cap)}…` : value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** Token/tool/duration totals a subagent or background shell reports as it runs. */
+function taskUsage(value: unknown): { total_tokens: number; tool_uses: number; duration_ms: number } | null {
+  if (!isRecord(value)) return null;
+  const totalTokens = finiteCount(value.total_tokens);
+  const toolUses = finiteCount(value.tool_uses);
+  const durationMs = finiteCount(value.duration_ms);
+  if (totalTokens === undefined && toolUses === undefined && durationMs === undefined) return null;
+  return {
+    total_tokens: totalTokens ?? 0,
+    tool_uses: toolUses ?? 0,
+    duration_ms: durationMs ?? 0,
+  };
 }
 
 function sanitizeClaudeApproval(
@@ -71,6 +98,16 @@ function sanitizeClaudeApproval(
     ...(filePath ? { filePath } : {}),
     ...(trimCap(input.description, 400) ? { description: trimCap(input.description, 400) } : {}),
   };
+}
+
+/** True for rejections that mean "this CLI build has no such control method". */
+export function isUnsupportedSdkMethod(err: unknown): boolean {
+  if (err instanceof Error) {
+    if ((err as Error & { code?: string }).code === "SDK_UNSUPPORTED") return true;
+    if (err.message.startsWith("unsupported claude stream method")) return true;
+    if (err.message.startsWith("unsupported claude sdk method")) return true;
+  }
+  return false;
 }
 
 /** Encode a project cwd into Claude Code's ~/.claude/projects/<dir> folder name. */
@@ -179,6 +216,101 @@ export function defaultClaudeLaunch(
   };
 }
 
+/**
+ * Normalize the SDK's background-task bookends and progress ticks (subagents,
+ * background shells). Start and completion are low-frequency and become the
+ * durable record; progress ticks and patch notices are ephemeral.
+ */
+function taskEvent(
+  p: Record<string, unknown>,
+  subtype: string,
+  turnId: string | null,
+): NormalizedNotification | null {
+  const taskId = typeof p.task_id === "string" ? p.task_id : "";
+  if (!taskId || taskId.length > 128) return null;
+  // Housekeeping tasks are explicitly not activity; never surface them.
+  if (p.ambient === true) return null;
+  const description = trimCap(p.description, 500);
+  const summary = trimCap(p.summary, 500);
+  const usage = taskUsage(p.usage);
+
+  if (subtype === "task_started") {
+    return {
+      type: "status",
+      payload: {
+        phase: "task_started",
+        taskId,
+        description: description ?? "",
+        ...(typeof p.task_type === "string" && p.task_type ? { taskType: p.task_type.slice(0, 64) } : {}),
+        ...(typeof p.tool_use_id === "string" && p.tool_use_id ? { toolUseId: p.tool_use_id } : {}),
+        ...(typeof p.subagent_type === "string" && p.subagent_type
+          ? { subagentType: p.subagent_type.slice(0, 120) }
+          : {}),
+        ...(typeof p.parent_task_id === "string" && p.parent_task_id
+          ? { parentTaskId: p.parent_task_id }
+          : {}),
+        ...(p.is_backgrounded === false ? { foreground: true } : {}),
+      },
+      turnId,
+      agentText: null,
+      turnCompleted: null,
+    };
+  }
+
+  if (subtype === "task_progress") {
+    return {
+      type: "status",
+      payload: {
+        phase: "task_progress",
+        taskId,
+        ...(trimCap(p.last_tool_name, 120) ? { lastToolName: trimCap(p.last_tool_name, 120) } : {}),
+        ...(summary ? { summary } : {}),
+        ...(usage ? { usage } : {}),
+      },
+      turnId,
+      agentText: null,
+      turnCompleted: null,
+      ephemeral: true,
+    };
+  }
+
+  if (subtype === "task_notification") {
+    const taskStatus =
+      p.status === "failed" || p.status === "stopped" ? p.status : "completed";
+    return {
+      type: "status",
+      payload: {
+        phase: "task_completed",
+        taskId,
+        taskStatus,
+        ...(description ? { description } : {}),
+        ...(summary ? { summary } : {}),
+        ...(usage ? { usage } : {}),
+      },
+      turnId,
+      agentText: null,
+      turnCompleted: null,
+    };
+  }
+
+  const patch = isRecord(p.patch) ? p.patch : {};
+  return {
+    type: "status",
+    payload: {
+      phase: "task_updated",
+      taskId,
+      ...(trimCap(patch.description, 500) ? { description: trimCap(patch.description, 500) } : {}),
+      ...(typeof patch.is_backgrounded === "boolean"
+        ? { isBackground: patch.is_backgrounded }
+        : {}),
+    },
+    turnId,
+    agentText: null,
+    turnCompleted: null,
+    ephemeral: true,
+  };
+}
+
 export const claudeAdapter: RuntimeAdapter = {
   runtime: "claude",
   label: "Claude Code",
@@ -269,10 +401,116 @@ export const claudeAdapter: RuntimeAdapter = {
       threadId,
       text: input.text,
       clientMessageId: input.clientMessageId,
+      ...(input.attachments && input.attachments.length > 0
+        ? { attachments: input.attachments }
+        : {}),
     })) as { turnId?: string };
     const turnId = started?.turnId;
     if (!turnId) throw new Error("claude turn/start returned no turn id");
     return turnId;
+  },
+
+  async turnUserMessageId(conn, _threadId, turnId) {
+    try {
+      const res = (await conn.request("session/turnUserMessageId", { turnId })) as {
+        userMessageId?: string | null;
+      };
+      return typeof res?.userMessageId === "string" && res.userMessageId ? res.userMessageId : null;
+    } catch {
+      return null;
+    }
+  },
+
+  async getContextUsage(conn) {
+    try {
+      const res = (await conn.request("session/contextUsage")) as {
+        supported?: boolean;
+        usage?: ThreadContextUsage | null;
+      };
+      return res?.usage ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  async mcpStatus(conn) {
+    try {
+      const res = (await conn.request("session/mcpStatus")) as { servers?: unknown };
+      return normalizeMcpStatus(res?.servers);
+    } catch (err) {
+      // Only "this runtime has no MCP status API" means unsupported; a query
+      // that failed for another reason must surface as an error, not as "no servers".
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async mcpReconnect(conn, _threadId, serverName) {
+    await conn.request("session/mcpReconnect", { serverName });
+  },
+
+  async mcpToggle(conn, _threadId, serverName, enabled) {
+    await conn.request("session/mcpToggle", { serverName, enabled });
+  },
+
+  async reloadSkills(conn, _threadId, idle = true) {
+    try {
+      const res = (await conn.request("session/reloadSkills", { idle })) as {
+        skills?: string[];
+        commands?: Array<{ name: string; description?: string; argumentHint?: string }>;
+        pluginsReloaded?: boolean;
+      };
+      return {
+        skills: Array.isArray(res?.skills) ? res.skills.filter((n) => typeof n === "string") : [],
+        commands: Array.isArray(res?.commands) ? res.commands : [],
+        pluginsReloaded: res?.pluginsReloaded === true,
+      };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async rewindFiles(conn, _threadId, userMessageId, dryRun): Promise<ThreadRewindFilesResponse | null> {
+    // Translate the SDK's camelCase result onto the shared wire shape.
+    let res: {
+      supported?: boolean;
+      canRewind?: boolean;
+      error?: string;
+      filesChanged?: string[];
+      insertions?: number;
+      deletions?: number;
+      skippedLinks?: number;
+    } | null;
+    try {
+      res = (await conn.request("session/rewindFiles", { userMessageId, dryRun })) as typeof res;
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+    if (!res || typeof res !== "object") return null;
+    const count = (v: unknown): number | undefined =>
+      typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+    return {
+      supported: res.supported !== false,
+      can_rewind: res.canRewind === true,
+      dry_run: dryRun,
+      ...(typeof res.error === "string" && res.error ? { error: res.error.slice(0, 500) } : {}),
+      ...(Array.isArray(res.filesChanged)
+        ? {
+            files_changed: res.filesChanged
+              .filter((f): f is string => typeof f === "string")
+              .slice(0, 500),
+          }
+        : {}),
+      ...(count(res.insertions) !== undefined ? { insertions: count(res.insertions) } : {}),
+      ...(count(res.deletions) !== undefined ? { deletions: count(res.deletions) } : {}),
+      ...(count(res.skippedLinks) !== undefined ? { skipped_links: count(res.skippedLinks) } : {}),
+    };
+  },
+
+  async stopTask(conn, _threadId, taskId) {
+    await conn.request("session/stopTask", { taskId });
   },
 
   async steerTurn(conn, threadId, turnId, input) {
@@ -467,6 +705,92 @@ export const claudeAdapter: RuntimeAdapter = {
           status,
           errorMessage,
         },
+        ...(isThreadContextUsage(p.context_usage) ? { usage: p.context_usage } : {}),
+      };
+    }
+
+    if (method === "claude/context_usage") {
+      // Occupancy read from message_start / message_delta while the reply streams.
+      if (!isThreadContextUsage(p.usage)) return null;
+      return {
+        type: "status",
+        payload: { phase: "token_usage" },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
+        usage: p.usage,
+      };
+    }
+
+    if (method === "claude/rate_limit") {
+      const info = rateLimitFromClaudeEvent(p.rate_limit_info);
+      if (!info) return null;
+      return {
+        type: "status",
+        payload: { phase: "rate_limit", rate_limits: [info] },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
+      };
+    }
+
+    if (method === "claude/stream_event") {
+      // Frames from inside a subagent belong to that subagent's own transcript,
+      // not the main reply: streaming them here would interleave two voices.
+      if (typeof p.parentToolUseId === "string" && p.parentToolUseId) return null;
+      if (typeof p.parent_tool_use_id === "string" && p.parent_tool_use_id) return null;
+      const event = isRecord(p.event) ? p.event : null;
+      if (!event || event.type !== "content_block_delta") return null;
+      const delta = isRecord(event.delta) ? event.delta : null;
+      if (!delta) return null;
+      if (delta.type === "text_delta") {
+        const text = typeof delta.text === "string" ? delta.text : "";
+        if (!text) return null;
+        return {
+          type: "text",
+          payload: { phase: "delta", delta: text },
+          turnId,
+          // Deltas are display-only: the complete assistant message that follows
+          // is what counts toward the turn's final text.
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (delta.type === "thinking_delta") {
+        const thinking = typeof delta.thinking === "string" ? delta.thinking : "";
+        if (!thinking) return null;
+        return {
+          type: "thinking",
+          payload: { text: thinking, delta: true },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      return null;
+    }
+
+    if (method === "claude/tool_progress") {
+      const toolUseId = typeof p.tool_use_id === "string" ? p.tool_use_id : "";
+      if (!toolUseId) return null;
+      const elapsed = finiteCount(p.elapsed_time_seconds);
+      return {
+        type: "tool",
+        payload: {
+          phase: "progress",
+          toolUseId,
+          ...(typeof p.tool_name === "string" && p.tool_name ? { name: p.tool_name.slice(0, 120) } : {}),
+          ...(elapsed !== undefined ? { elapsedSeconds: elapsed } : {}),
+          ...(typeof p.task_id === "string" && p.task_id ? { taskId: p.task_id } : {}),
+        },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
       };
     }
 
@@ -514,6 +838,14 @@ export const claudeAdapter: RuntimeAdapter = {
           agentText: null,
           turnCompleted: null,
         };
+      }
+      if (
+        subtype === "task_started" ||
+        subtype === "task_progress" ||
+        subtype === "task_notification" ||
+        subtype === "task_updated"
+      ) {
+        return taskEvent(p, subtype, turnId);
       }
       return null;
     }
