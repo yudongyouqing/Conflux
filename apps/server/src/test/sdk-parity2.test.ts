@@ -1215,3 +1215,91 @@ test("Wave 2: ACP usage, available_commands_update, session/fork, and session/cl
   assert.equal(usageEv?.usage?.total_tokens, 5000);
   conn.close();
 });
+
+test("Phase B (B1-B8): Claude sdk_config launch options, read-only enforcement, onUserDialog, forwardSubagentText, and updateSettings", async () => {
+  const { db, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const mock = createMockSdk();
+  const pluginDir = mkdtempSync(join(tmpdir(), "claude-plugin-dir-"));
+  const dataDir = mkdtempSync(join(tmpdir(), "parity-b-"));
+  const manager = makeSdkManager(db, mock);
+  try {
+    // Invalid beta must be rejected 400.
+    await assert.rejects(
+      () =>
+        manager.createAndStartThread({
+          runtime: "claude",
+          name: "bad-beta",
+          workdir: dataDir,
+          sdk_config: { betas: ["arbitrary-beta"] },
+        }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400,
+    );
+
+    const thread = await manager.createAndStartThread({
+      runtime: "claude",
+      name: "phase-b-claude",
+      workdir: dataDir,
+      sdk_config: {
+        betas: ["context-1m-2025-08-07"],
+        allowed_tools: ["Read", "Grep"],
+        disallowed_tools: ["Bash"],
+        task_budget_tokens: 50000,
+        plan_mode_instructions: "Always include rollback steps.",
+        plugin_dirs: [pluginDir],
+        skills: ["review-pr"],
+      },
+    });
+    await waitFor(() => mock.options(), "sdk options captured");
+    const opts = mock.options()! as unknown as Record<string, unknown>;
+    assert.deepEqual(opts.betas, ["context-1m-2025-08-07"]);
+    assert.deepEqual(opts.allowedTools, ["Read", "Grep"]);
+    assert.deepEqual(opts.disallowedTools, ["Bash"]);
+    assert.deepEqual(opts.taskBudget, { total: 50000 });
+    assert.equal(opts.planModeInstructions, "Always include rollback steps.");
+    assert.equal(opts.title, "phase-b-claude");
+    assert.deepEqual(opts.plugins, [{ type: "local", path: realpathSync(pluginDir) }]);
+    assert.deepEqual(opts.skills, ["review-pr"]);
+    assert.equal(opts.forwardSubagentText, true);
+    assert.equal(opts.perTaskStopAffordance, true);
+    assert.deepEqual(opts.supportedDialogKinds, ["refusal_fallback_prompt"]);
+
+    // B3: unknown dialog kind cancels immediately without surfacing to UI.
+    const onDialog = opts.onUserDialog as (
+      req: { dialogKind: string; payload: Record<string, unknown> },
+      o: { signal: AbortSignal; requestId: string },
+    ) => Promise<unknown>;
+    assert.deepEqual(
+      await onDialog(
+        { dialogKind: "unknown_kind", payload: {} },
+        { signal: new AbortController().signal, requestId: "r-1" },
+      ),
+      { behavior: "cancelled" },
+    );
+
+    // B4: subagent assistant text normalizes to an ephemeral digest without polluting main reply.
+    const subEv = claudeAdapter.normalizeNotification("claude/assistant", {
+      parent_tool_use_id: "toolu_sub_1",
+      message: { content: [{ type: "text", text: "Scanning src/core..." }] },
+    });
+    assert.equal(subEv?.ephemeral, true);
+    assert.equal(subEv?.agentText, null);
+    assert.match(String(subEv?.payload.text), /Scanning src\/core/);
+
+    // B2: read_only delegated Claude threads automatically disallow write/exec tools.
+    const roThread = await manager.createAndStartThread({
+      runtime: "claude",
+      name: "ro-audit",
+      workdir: dataDir,
+      read_only: true,
+    });
+    assert.ok(roThread.sdk_config?.disallowed_tools?.includes("Write"));
+    assert.ok(roThread.sdk_config?.disallowed_tools?.includes("Bash"));
+
+    // Persisted sdk_config survives DB reload.
+    assert.deepEqual(getThread(db, thread.id)!.sdk_config?.betas, ["context-1m-2025-08-07"]);
+    await manager.shutdown();
+  } finally {
+    cleanup();
+  }
+});

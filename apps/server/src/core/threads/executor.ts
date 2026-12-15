@@ -13,6 +13,7 @@ import {
   type LiveBackgroundTask,
   type ManagedDeliveryMode,
   type PromptAttachment,
+  type ProviderSessionInfoResponse,
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpPermissionMode,
@@ -43,6 +44,8 @@ import {
   type ThreadRevertResponse,
   type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadSdkConfig,
+  type ThreadSettingsSource,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadAgentsResponse,
@@ -324,11 +327,124 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
     sandbox_enabled: thread.sandbox_enabled === true,
     output_schema: thread.output_schema ?? null,
     approval_mode: thread.approval_mode ?? null,
+    sdk_config: thread.sdk_config ?? null,
   };
 }
 
 /** Agent definition names the runtime accepts (letters, digits, dashes, dots). */
 const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,127}$/;
+/** Tool name / pattern allowlist for Claude `allowedTools` / `disallowedTools`. */
+const TOOL_PATTERN_RE = /^[A-Za-z0-9_.:/*() -]{1,128}$/;
+/** Skill identifier allowlist for Claude `options.skills`. */
+const SKILL_NAME_RE = /^[A-Za-z0-9_.:/@-]{1,128}$/;
+/** Allowed Claude SDK beta flags (B1). */
+const ALLOWED_CLAUDE_BETAS = new Set(["context-1m-2025-08-07"]);
+/** Write/exec tools blocked by default on read-only delegated Claude threads (B2). */
+const READ_ONLY_DISALLOWED_TOOLS = ["Edit", "Write", "NotebookEdit", "Bash"];
+
+function sanitizeSdkConfig(
+  raw: unknown,
+  opts: { readOnly?: boolean; runtime?: RuntimeId } = {},
+): ThreadSdkConfig | null {
+  const bad = (field: string, msg: string) => errorWithStatus(`sdk_config.${field} ${msg}`, 400);
+  const out: ThreadSdkConfig = {};
+  if (raw !== null && raw !== undefined) {
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      throw errorWithStatus("sdk_config 必须为对象", 400);
+    }
+    const rec = raw as Record<string, unknown>;
+    if (rec.betas !== undefined && rec.betas !== null) {
+      if (!Array.isArray(rec.betas) || rec.betas.length > 8) {
+        throw bad("betas", "必须为不超过 8 项的数组");
+      }
+      const betas: string[] = [];
+      for (const b of rec.betas) {
+        if (typeof b !== "string" || !ALLOWED_CLAUDE_BETAS.has(b)) {
+          throw bad("betas", `不支持的 beta 标识：${String(b)}`);
+        }
+        if (!betas.includes(b)) betas.push(b);
+      }
+      if (betas.length > 0) out.betas = betas;
+    }
+    for (const key of ["allowed_tools", "disallowed_tools"] as const) {
+      const val = rec[key];
+      if (val === undefined || val === null) continue;
+      if (!Array.isArray(val) || val.length > 128) {
+        throw bad(key, "必须为不超过 128 项的工具名数组");
+      }
+      const cleaned: string[] = [];
+      for (const item of val) {
+        if (typeof item !== "string" || !TOOL_PATTERN_RE.test(item.trim())) {
+          throw bad(key, `包含无效工具名：${String(item)}`);
+        }
+        const t = item.trim();
+        if (!cleaned.includes(t)) cleaned.push(t);
+      }
+      if (cleaned.length > 0) out[key] = cleaned;
+    }
+    if (rec.task_budget_tokens !== undefined && rec.task_budget_tokens !== null) {
+      if (
+        typeof rec.task_budget_tokens !== "number" ||
+        !Number.isInteger(rec.task_budget_tokens) ||
+        rec.task_budget_tokens < 1000 ||
+        rec.task_budget_tokens > 10_000_000
+      ) {
+        throw bad("task_budget_tokens", "必须为 1000 至 10000000 的整数");
+      }
+      out.task_budget_tokens = rec.task_budget_tokens;
+    }
+    if (rec.plan_mode_instructions !== undefined && rec.plan_mode_instructions !== null) {
+      if (typeof rec.plan_mode_instructions !== "string" || rec.plan_mode_instructions.length > 8000) {
+        throw bad("plan_mode_instructions", "必须为不超过 8000 字符的字符串");
+      }
+      const trimmed = rec.plan_mode_instructions.trim();
+      if (trimmed) out.plan_mode_instructions = trimmed;
+    }
+    if (rec.plugin_dirs !== undefined && rec.plugin_dirs !== null) {
+      if (!Array.isArray(rec.plugin_dirs) || rec.plugin_dirs.length > 16) {
+        throw bad("plugin_dirs", "必须为不超过 16 条的目录数组");
+      }
+      const dirs: string[] = [];
+      for (const d of rec.plugin_dirs) {
+        if (typeof d !== "string" || !d.trim() || d.includes("\0") || d.length > 1024) {
+          throw bad("plugin_dirs", "包含无效插件目录路径");
+        }
+        const trimmed = d.trim();
+        if (!isAbsolute(trimmed) || /^[a-zA-Z]:(?![\\/])/.test(trimmed)) {
+          throw bad("plugin_dirs", `必须为绝对路径：${trimmed}`);
+        }
+        let real: string;
+        try {
+          real = realpathSync(resolve(trimmed));
+          if (!statSync(real).isDirectory()) throw new Error("not dir");
+        } catch {
+          throw bad("plugin_dirs", `目录不存在：${trimmed}`);
+        }
+        if (!dirs.includes(real)) dirs.push(real);
+      }
+      if (dirs.length > 0) out.plugin_dirs = dirs;
+    }
+    if (rec.skills !== undefined && rec.skills !== null) {
+      if (!Array.isArray(rec.skills) || rec.skills.length > 64) {
+        throw bad("skills", "必须为不超过 64 项的技能名数组");
+      }
+      const skills: string[] = [];
+      for (const s of rec.skills) {
+        if (typeof s !== "string" || !SKILL_NAME_RE.test(s.trim())) {
+          throw bad("skills", `包含无效技能名：${String(s)}`);
+        }
+        const trimmed = s.trim();
+        if (!skills.includes(trimmed)) skills.push(trimmed);
+      }
+      if (skills.length > 0) out.skills = skills;
+    }
+  }
+  // B2: Protocol-level read-only enforcement for delegated read-only Claude threads.
+  if (opts.readOnly === true && opts.runtime === "claude" && !out.allowed_tools) {
+    out.disallowed_tools = [...new Set([...(out.disallowed_tools ?? []), ...READ_ONLY_DISALLOWED_TOOLS])];
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
 
 /** Host-side ceiling for an unanswered elicitation; the MCP server usually times out first. */
 const ELICITATION_TIMEOUT_MS = 10 * 60 * 1000;
@@ -669,6 +785,8 @@ export class ThreadManager {
     sandbox_enabled?: boolean;
     /** Optional JSON Schema constraining the agent's structured output. */
     output_schema?: Record<string, unknown> | null;
+    /** Optional runtime-specific SDK configuration (betas, tool lists, task budget, etc.). */
+    sdk_config?: ThreadSdkConfig | null;
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
       throw Object.assign(new Error(`unsupported runtime: ${input.runtime}`), { statusCode: 400 });
@@ -681,6 +799,10 @@ export class ThreadManager {
     const agents = sanitizeAgentDefinitions(input.agents);
     const guardrails = sanitizeGuardrails(input);
     const outputSchema = sanitizeOutputSchema(input.output_schema);
+    const sdkConfig = sanitizeSdkConfig(input.sdk_config, {
+      readOnly: input.read_only === true,
+      runtime: input.runtime,
+    });
     let project = input.project_id ? getProject(this.db, input.project_id) : null;
     if (input.project_id && !project) {
       throw Object.assign(new Error("project not found"), { statusCode: 404 });
@@ -751,6 +873,7 @@ export class ThreadManager {
       additional_dirs: guardrails.additionalDirs,
       sandbox_enabled: guardrails.sandboxEnabled,
       output_schema: outputSchema,
+      sdk_config: sdkConfig,
     });
     // Subagent definitions travel with the launch spec only; keeping them on
     // the in-memory row hands them to spawnAndAttach without a schema change.
@@ -1468,6 +1591,66 @@ export class ThreadManager {
     const ok = await live.adapter.reloadOutputStyles(live.proc.conn, live.providerThreadId);
     const refreshed = await this.getThreadOutputStyles(threadId);
     return { ...refreshed, ok };
+  }
+
+  /** Persist allowlisted settings to Claude's localSettings or userSettings file (B5). */
+  async updateThreadRuntimeSettings(
+    threadId: string,
+    source: ThreadSettingsSource,
+    settings: Record<string, unknown>,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    if (source !== "localSettings" && source !== "userSettings") {
+      throw errorWithStatus("source 必须为 localSettings 或 userSettings", 400);
+    }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      throw errorWithStatus("settings 必须为对象", 400);
+    }
+    const safeSettings = sanitizeFlagSettings(settings);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.updateSettings) {
+      return { ok: false, supported: false };
+    }
+    let applied: boolean;
+    try {
+      applied = await live.adapter.updateSettings(live.proc.conn, live.providerThreadId, source, safeSettings);
+    } catch (err) {
+      throw errorWithStatus(`持久化保存设置失败：${errText(err)}`, 409);
+    }
+    return { ok: applied, supported: true };
+  }
+
+  /** Fetch authoritative provider-store session metadata (and optional messages) via official SDK helpers (B7). */
+  async getProviderSessionInfo(
+    threadId: string,
+    opts: { includeMessages?: boolean; limit?: number } = {},
+  ): Promise<ProviderSessionInfoResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const providerId = thread.provider_thread_id;
+    if (!providerId || thread.runtime !== "claude") {
+      return { thread_id: threadId, supported: false, info: null };
+    }
+    const offline = this.claudeOffline();
+    if (!offline?.getSessionInfo) {
+      return { thread_id: threadId, supported: false, info: null };
+    }
+    try {
+      const info = await offline.getSessionInfo(thread.workdir, providerId);
+      const messages =
+        opts.includeMessages && offline.getSessionMessages
+          ? await offline.getSessionMessages(thread.workdir, providerId, opts.limit ?? 200)
+          : undefined;
+      return {
+        thread_id: threadId,
+        supported: true,
+        info,
+        ...(messages !== undefined ? { messages } : {}),
+      };
+    } catch {
+      return { thread_id: threadId, supported: false, info: null };
+    }
   }
 
   /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
@@ -2232,6 +2415,7 @@ export class ThreadManager {
       additional_dirs: source.additional_dirs ?? null,
       sandbox_enabled: source.sandbox_enabled === true,
       output_schema: source.output_schema ?? null,
+      sdk_config: source.sdk_config ?? null,
       ...(forkedProviderId ? { provider_thread_id: forkedProviderId } : {}),
       parent_thread_id: source.id,
     });

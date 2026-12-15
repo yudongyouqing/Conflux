@@ -19,6 +19,7 @@ import type {
   ThreadOrigin,
   ThreadRun,
   ThreadRunState,
+  ThreadSdkConfig,
   ThreadState,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
@@ -114,6 +115,7 @@ interface ThreadRow {
   additional_dirs_json: string | null;
   sandbox_enabled: number;
   output_schema_json: string | null;
+  sdk_config_json: string | null;
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
@@ -189,6 +191,18 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
+function parseSdkConfig(raw: string | null | undefined): ThreadSdkConfig | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as ThreadSdkConfig)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isValidRuntime(v: unknown): v is RuntimeId {
   return typeof v === "string" && VALID_RUNTIMES.has(v as RuntimeId);
 }
@@ -238,6 +252,7 @@ function rowToThread(
     additional_dirs: parseAdditionalDirs(row.additional_dirs_json),
     sandbox_enabled: row.sandbox_enabled === 1,
     output_schema: parseOutputSchema(row.output_schema_json),
+    sdk_config: parseSdkConfig(row.sdk_config_json),
     parent_thread_id: row.parent_thread_id,
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
@@ -569,6 +584,7 @@ export function insertThread(
     additional_dirs?: string[] | null;
     sandbox_enabled?: boolean;
     output_schema?: Record<string, unknown> | null;
+    sdk_config?: ThreadSdkConfig | null;
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
     last_seen_at?: string;
@@ -594,9 +610,9 @@ export function insertThread(
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id,
        agent, tag, archived, parent_thread_id,
        max_budget_usd, max_turns, fallback_model, thinking_display,
-       additional_dirs_json, sandbox_enabled, output_schema_json,
+       additional_dirs_json, sandbox_enabled, output_schema_json, sdk_config_json,
        last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -637,6 +653,7 @@ export function insertThread(
       : null,
     input.sandbox_enabled === true ? 1 : 0,
     input.output_schema ? JSON.stringify(input.output_schema) : null,
+    input.sdk_config ? JSON.stringify(input.sdk_config) : null,
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
     input.heartbeat_at ?? null,
@@ -684,6 +701,7 @@ export function updateThread(
     additional_dirs: string[] | null;
     sandbox_enabled: boolean;
     output_schema: Record<string, unknown> | null;
+    sdk_config: ThreadSdkConfig | null;
     last_synced_context_id: number;
     last_seen_at: string;
     presence_owner: string | null;
@@ -705,6 +723,13 @@ export function updateThread(
     }
     if (key === "output_schema") {
       sets.push(`output_schema_json = ?`);
+      params.push(
+        val && typeof val === "object" ? JSON.stringify(val) : null,
+      );
+      continue;
+    }
+    if (key === "sdk_config") {
+      sets.push(`sdk_config_json = ?`);
       params.push(
         val && typeof val === "object" ? JSON.stringify(val) : null,
       );

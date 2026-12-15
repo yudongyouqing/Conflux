@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 35;
+export const SCHEMA_VERSION = 36;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -187,6 +187,7 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   additional_dirs_json   TEXT,
   sandbox_enabled        INTEGER NOT NULL DEFAULT 0,
   output_schema_json     TEXT,
+  sdk_config_json        TEXT,
   parent_thread_id       TEXT REFERENCES agent_threads(id) ON DELETE SET NULL,
   last_synced_context_id INTEGER NOT NULL DEFAULT 0,
   last_seen_at           TEXT NOT NULL,
@@ -613,6 +614,9 @@ export function openDb(config: Config): DB {
     }
     if (!threadCols.has("output_schema_json")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN output_schema_json TEXT`);
+    }
+    if (!threadCols.has("sdk_config_json")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN sdk_config_json TEXT`);
     }
     const checkpointCols = new Set(
       (db.pragma("table_info(thread_checkpoints)") as Array<{ name: string }>).map((c) => c.name),

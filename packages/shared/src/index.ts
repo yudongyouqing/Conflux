@@ -241,6 +241,46 @@ export interface AgentThread {
   sandbox_enabled?: boolean;
   /** Optional JSON Schema the runtime constrains final output to (Claude outputFormat). */
   output_schema?: Record<string, unknown> | null;
+  /** Optional runtime-specific SDK launch options (betas, tool allow/deny lists, task budget, etc.). */
+  sdk_config?: ThreadSdkConfig | null;
+}
+
+/** Validated runtime SDK configuration persisted on a thread (B1/B2/B6/B8). */
+export interface ThreadSdkConfig {
+  /** Opt-in beta feature flags (e.g. `["context-1m-2025-08-07"]`). */
+  betas?: string[];
+  /** Protocol-level tool allowlist (Claude `options.allowedTools`). */
+  allowed_tools?: string[];
+  /** Protocol-level tool denylist (Claude `options.disallowedTools`). */
+  disallowed_tools?: string[];
+  /** Per-task token budget (Claude `options.taskBudget.total`). */
+  task_budget_tokens?: number | null;
+  /** Custom instructions injected in Plan mode (Claude `options.planModeInstructions`). */
+  plan_mode_instructions?: string | null;
+  /** Extra local Claude CLI plugin directories (`options.plugins`). */
+  plugin_dirs?: string[];
+  /** Skill names preloaded into the agent (`options.skills`). */
+  skills?: string[];
+}
+
+export type ThreadSettingsSource = "localSettings" | "userSettings";
+
+export interface ProviderSessionSummary {
+  session_id: string;
+  summary: string;
+  last_modified: number;
+  custom_title?: string;
+  first_prompt?: string;
+  git_branch?: string;
+  cwd?: string;
+  tag?: string;
+}
+
+export interface ProviderSessionInfoResponse {
+  thread_id: string;
+  supported: boolean;
+  info: ProviderSessionSummary | null;
+  messages?: unknown[];
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----

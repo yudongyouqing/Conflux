@@ -14,6 +14,8 @@ import type {
   ThreadElicitation,
   ThreadReviewTarget,
   ThreadRewindFilesResponse,
+  ThreadSettingsSource,
+  ProviderSessionSummary,
 } from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import type { RpcHandlers, RpcOptions, RpcTransport } from "../managed-codex/rpc.js";
@@ -70,6 +72,22 @@ export interface ManagedLaunchConfig {
     outputSchema?: Record<string, unknown> | null;
     /** Initial permission mode (Claude `options.permissionMode`). */
     permissionMode?: string | null;
+    /** Opt-in beta feature flags (Claude `options.betas`). */
+    betas?: string[] | null;
+    /** Protocol-level tool allowlist (Claude `options.allowedTools`). */
+    allowedTools?: string[] | null;
+    /** Protocol-level tool denylist (Claude `options.disallowedTools`). */
+    disallowedTools?: string[] | null;
+    /** Per-task token budget (Claude `options.taskBudget.total`). */
+    taskBudgetTokens?: number | null;
+    /** Custom plan-mode instructions (Claude `options.planModeInstructions`). */
+    planModeInstructions?: string | null;
+    /** Native session title (Claude `options.title`). */
+    title?: string | null;
+    /** Extra local Claude CLI plugin directories (`options.plugins`). */
+    pluginDirs?: string[] | null;
+    /** Preloaded skill names (`options.skills`). */
+    skills?: string[] | null;
   };
 }
 
@@ -172,6 +190,12 @@ export interface AdapterOfflineSession {
     providerThreadId: string,
     agentId: string,
   ): Promise<unknown[]>;
+  /** List provider sessions for a directory via official SDK helpers (B7). */
+  listSessions?(workdir: string, limit?: number): Promise<ProviderSessionSummary[]>;
+  /** Fetch authoritative session metadata via official SDK helper (B7). */
+  getSessionInfo?(workdir: string, providerThreadId: string): Promise<ProviderSessionSummary | null>;
+  /** Fetch session transcript messages via official SDK helper (B7). */
+  getSessionMessages?(workdir: string, providerThreadId: string, limit?: number): Promise<unknown[]>;
 }
 
 export interface RuntimeAdapter {
@@ -390,6 +414,14 @@ export interface RuntimeAdapter {
   applyFlagSettings?(
     conn: AdapterConnection,
     providerThreadId: string,
+    settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Persist allowlisted settings to Claude's localSettings / userSettings (B5). */
+  updateSettings?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    source: ThreadSettingsSource,
     settings: Record<string, unknown>,
   ): Promise<boolean>;
 

@@ -100,6 +100,9 @@ import {
   type ThreadRevertResponse,
   type ThreadReviewResponse,
   type ThreadOutputStylesResponse,
+  type ThreadSdkConfig,
+  type ThreadSettingsSource,
+  type ProviderSessionInfoResponse,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadMcpServersResponse,
@@ -286,6 +289,7 @@ export const api = {
     additional_dirs?: string[] | null;
     sandbox_enabled?: boolean;
     output_schema?: Record<string, unknown> | null;
+    sdk_config?: ThreadSdkConfig | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
@@ -324,6 +328,19 @@ export const api = {
     request<ThreadOutputStylesResponse & { ok: boolean }>(`/threads/${id}/output-styles/reload`, {
       method: "POST",
     }),
+  updateThreadRuntimeSettings: (
+    id: string,
+    source: ThreadSettingsSource,
+    settings: Record<string, unknown>,
+  ) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/settings`, {
+      method: "POST",
+      body: JSON.stringify({ source, settings }),
+    }),
+  getProviderSessionInfo: (id: string, includeMessages = false) =>
+    request<ProviderSessionInfoResponse>(
+      `/threads/${id}/provider-session${includeMessages ? "?messages=1" : ""}`,
+    ),
   respondElicitation: (
     threadId: string,
     requestId: string,

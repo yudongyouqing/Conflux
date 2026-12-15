@@ -211,10 +211,34 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
   const isCodex = thread.runtime === "codex";
   const isClaude = thread.runtime === "claude";
   const extraDirCount = thread.additional_dirs?.length ?? 0;
+  const has1mContext = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
+
+  const persistCurrentTuning = (source: "localSettings" | "userSettings") => {
+    const patch: Record<string, unknown> = {
+      fastMode,
+      ...(effortLevel ? { effortLevel } : {}),
+      ...(currentOutputStyle ? { outputStyle: currentOutputStyle } : {}),
+    };
+    void run(`persist-${source}`, async () => {
+      const res = await api.updateThreadRuntimeSettings(thread.id, source, patch);
+      if (!res.supported) setNotice("当前会话不支持持久化保存设置");
+      else if (res.ok) setNotice(source === "localSettings" ? "已保存到项目本地设置" : "已保存到用户全局设置");
+      else setNotice("持久化保存失败");
+    });
+  };
 
   return (
     <div className="inline-flex items-center gap-1" data-testid="session-ops-bar">
-      {/* Workspace scope badges: runtime sandbox + extra directories */}
+      {/* Workspace scope badges: runtime sandbox + 1M context + extra directories */}
+      {has1mContext && (
+        <span
+          data-testid="thread-1m-badge"
+          title="已启用 Claude 1M 超长上下文 Beta（context-1m-2025-08-07）"
+          className="inline-flex h-7 items-center rounded-full bg-accent/15 px-2.5 font-mono text-2xs font-semibold text-accent"
+        >
+          1M
+        </span>
+      )}
       {thread.sandbox_enabled === true && (
         <span
           data-testid="thread-sandbox-badge"
@@ -651,6 +675,31 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                       {currentOutputStyle ? `当前：${currentOutputStyle}` : "当前会话未上报自定义风格"}
                     </div>
                   )}
+                </div>
+
+                {/* B5: Persist current tuning to localSettings / userSettings */}
+                <div className="flex items-center justify-between gap-1.5 border-t border-line pt-2.5">
+                  <span className="text-2xs text-ink-faint">持久化保存</span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid="tuning-persist-local-btn"
+                      disabled={busy !== null}
+                      onClick={() => persistCurrentTuning("localSettings")}
+                      className="h-6 rounded-full border border-line bg-surface px-2 text-2xs text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
+                    >
+                      项目本地
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="tuning-persist-user-btn"
+                      disabled={busy !== null}
+                      onClick={() => persistCurrentTuning("userSettings")}
+                      className="h-6 rounded-full border border-line bg-surface px-2 text-2xs text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
+                    >
+                      用户全局
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

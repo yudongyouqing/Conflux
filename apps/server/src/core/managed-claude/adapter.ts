@@ -254,6 +254,14 @@ export function defaultClaudeLaunch(
       sandboxEnabled: spec.sandbox_enabled === true,
       outputSchema: spec.output_schema ?? null,
       permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
+      betas: spec.sdk_config?.betas ?? null,
+      allowedTools: spec.sdk_config?.allowed_tools ?? null,
+      disallowedTools: spec.sdk_config?.disallowed_tools ?? null,
+      taskBudgetTokens: spec.sdk_config?.task_budget_tokens ?? null,
+      planModeInstructions: spec.sdk_config?.plan_mode_instructions ?? null,
+      title: spec.name?.trim() || null,
+      pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
+      skills: spec.sdk_config?.skills ?? null,
     },
   };
 }
@@ -680,6 +688,17 @@ export const claudeAdapter: RuntimeAdapter = {
     }
   },
 
+  async updateSettings(conn, _threadId, source, settings) {
+    try {
+      const res = (await conn.request("session/updateSettings", { source, settings })) as {
+        ok?: boolean;
+      };
+      return res?.ok !== false;
+    } catch {
+      return false;
+    }
+  },
+
   async getOutputStyles(conn) {
     try {
       const res = (await conn.request("session/initResult")) as {
@@ -777,6 +796,35 @@ export const claudeAdapter: RuntimeAdapter = {
       }
       return { kind: "elicitation", elicitation };
     }
+    if (method === "claude/user_dialog") {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
+        return { kind: "refuse", reason: "session mismatch" };
+      }
+      if (!ctx.activeTurnId || (typeof p.turnId === "string" && p.turnId !== ctx.activeTurnId)) {
+        return { kind: "refuse", reason: "no matching active turn" };
+      }
+      const dialogKind = trimCap(p.dialogKind, 128) ?? "user_dialog";
+      const payload = isRecord(p.payload) ? p.payload : {};
+      const title =
+        trimCap(payload.title, 200) ??
+        (dialogKind === "refusal_fallback_prompt" ? "模型拒绝响应，是否切换回退模型重试？" : `交互确认：${dialogKind}`);
+      const description = trimCap(payload.message ?? payload.description ?? payload.explanation, 500);
+      return {
+        kind: "approval",
+        approvalKind: "userInput",
+        sanitized: {
+          toolName: dialogKind,
+          title,
+          ...(description ? { description } : {}),
+          options: [
+            { optionId: "confirm", name: "确认继续", kind: "allow_once" },
+            { optionId: "cancel", name: "取消", kind: "reject_once" },
+          ],
+        },
+        turnId: typeof p.turnId === "string" ? p.turnId : ctx.activeTurnId,
+      };
+    }
     if (method !== "claude/can_use_tool") {
       logger.warn({ method }, "unhandled claude control request declined");
       return { kind: "refuse", reason: `conflux does not handle ${method}` };
@@ -811,8 +859,32 @@ export const claudeAdapter: RuntimeAdapter = {
     const turnId = typeof p.turnId === "string" ? p.turnId : null;
 
     if (method === "claude/assistant") {
+      const parentToolUseId =
+        typeof p.parent_tool_use_id === "string" && p.parent_tool_use_id ? p.parent_tool_use_id : null;
       const message = p.message as { content?: Array<Record<string, unknown>> } | undefined;
       const blocks = Array.isArray(message?.content) ? message.content : [];
+      if (parentToolUseId) {
+        // Subagent assistant text forwarded via `forwardSubagentText`: surface
+        // as an ephemeral digest without polluting the main session transcript.
+        const snippet = blocks
+          .filter((b) => b?.type === "text" && typeof b.text === "string" && b.text.trim())
+          .map((b) => String(b.text).trim())
+          .join(" ")
+          .trim();
+        if (!snippet) return null;
+        return {
+          type: "status",
+          payload: {
+            phase: "runtime_notice",
+            parentToolUseId,
+            text: `子代理：${trimCap(snippet, 300)}`,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
       const texts: string[] = [];
       const thoughts: string[] = [];
       const tools: Array<Record<string, unknown>> = [];
