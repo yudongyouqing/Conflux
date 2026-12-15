@@ -1,0 +1,108 @@
+# 插件系统与原生 SDK 能力
+
+Conflux 提供两套互补的扩展与运行时基础设施：
+
+1. **插件系统、Extension Host 与统一工具网关（`ToolRegistry`）**：通过零依赖的 `@conflux/plugin-sdk` 扩展主题、工具、命令、视图与事件钩子，并以隔离进程 + 三级风险审批保障安全。
+2. **原生 SDK 全能力对齐**：在统一的 `RuntimeAdapter` 契约下，深度对接 Claude Agent SDK、Codex app-server 与 Antigravity ACP（`agy acp`）。
+
+---
+
+## 插件系统与 `@conflux/plugin-sdk`
+
+### 多作用域发现与优先级
+
+Conflux 自动扫描三个作用域的 `conflux-plugin.json` 清单文件：
+
+| 作用域 | 路径 | 默认信任策略 | 说明 |
+| --- | --- | --- | --- |
+| `builtin` | 随服务端打包的内置插件（如 `conflux.github` 与内置主题） | 预信任 | 保留 ID，禁止被全局或项目插件遮蔽 |
+| `global` | `~/.muiltchat/plugins/<plugin>/` | 预信任 | 用户级主题与工具插件 |
+| `project` | `<project>/.conflux/plugins/<plugin>/` | **默认未信任** | 可执行插件必须经用户在 Plugins Manager 显式授予 Workspace Trust 后方可激活 |
+
+### 插件贡献点（Contributions）
+
+- **UI 主题插件（声明式 / CSS）**：通过语义色板变量与受检 CSS 定制明暗主题（加载前剥离注释、解码转义并拦截 `@import` 与远程 `url()` / `image-set()`）。
+- **可执行插件工具（`contributes.tools`）**：由独立 Node.js Extension Host 子进程（`child_process.fork`、`shell: false`、双向 JSON-RPC 2.0）承载，自动注册进 `ToolRegistry` 并可动态镜像到 MCP Server（`conflux_tool__*`）。
+- **插件斜杠命令（`contributes.commands`）**：集成到输入框原生 `/` 自动补全与命令面板（如内置 GitHub 插件提供的 `/github-pr`）。
+- **轻量视图（`contributes.views`）**：支持零 JS 声明式视图模型与 Shadow DOM Web Component 视图，可挂载在 `plugins-panel` 或 `right-inspector`。
+- **只读事件钩子（`contributes.hooks.events`）**：按白名单订阅 `thread.updated`、`workflow.run.created`、`workflow.run.updated`、`workflow.step.updated`、`tool.executed`、`plugin.updated`，非阻塞投递且错误隔离。
+
+### 编写可执行插件（示例）
+
+```ts
+import { definePlugin } from "@conflux/plugin-sdk";
+
+export default definePlugin({
+  id: "acme.issue-helper",
+  name: "Issue Helper",
+  version: "1.0.0",
+  permissions: ["network:https://api.example.com", "secrets:read"],
+  tools: [
+    {
+      name: "acme.list_issues",
+      title: "List Issues",
+      description: "Fetch open issues from the configured API.",
+      riskLevel: "read",
+      exposeToMcp: true,
+      inputSchema: {
+        type: "object",
+        properties: { limit: { type: "integer", minimum: 1, maximum: 50 } },
+        additionalProperties: false,
+      },
+      async handler(input, ctx) {
+        const token = await ctx.secrets.get("apiToken");
+        const res = await ctx.http.fetch("https://api.example.com/issues", {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        return { output: JSON.parse(res.bodyText) };
+      },
+    },
+  ],
+});
+```
+
+### Extension Host 安全边界
+
+- **环境变量净化**：子进程仅继承 `PATH`、`HOME`、`TMP` 等最小系统白名单，宿主机上的 `ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 等凭据绝不透传；插件密钥只能通过 `ctx.secrets.get` 按 manifest 声明读取（以 AES-256-GCM 加密存储于 SQLite，密钥文件权限 `0600`）。
+- **网络权限与 SSRF 防护**：`ctx.http.fetch` 强制校验 manifest 声明的 `network:<origin-prefix>`，拦截回环/链路本地/元数据地址与越权重定向。
+- **内置参考实现**：Conflux 自带 `conflux.github` 可执行插件，提供 `github.list_prs`（`read`）、`github.comment_pr`（`write`，触发三级审批）、`/github-pr` 命令与 PR 视图。
+
+---
+
+## 统一工具网关（`ToolRegistry`）
+
+所有内置工作区工具与插件工具都通过 `ToolRegistry` 统一治理：
+
+| 风险级别 | 默认审批行为 | 审批决策选项 |
+| --- | --- | --- |
+| `read` | 自动放行 | — |
+| `write` | 挂起等待人工审批 | `allow_once` / `allow_session` / `allow_always` / `deny` |
+| `destructive` | 强制逐次确认（不可永久豁免） | `allow_once` / `deny` |
+
+- **统一调用方**：支持 `mcp`、`workflow`（DAG 工具节点）、`ui`、`command` 与 `plugin` 五类调用来源。
+- **审计与体积上限**：每次调用记录输入/输出摘要、耗时与审批状态，输出载荷硬上限 64 KB。
+- **MCP 动态同步**：启用 `expose_to_mcp` 后自动以 `conflux_tool__<sanitized_name>` 暴露到 MCP Server，并在启用/禁用或策略修改时推送 `sendToolListChanged`。
+
+---
+
+## 原生 SDK 能力对齐矩阵
+
+Conflux 在 `apps/server/src/core/managed/` 下统一封装了三大原生协议适配器（均复用本机已登录 CLI 凭据）：
+
+| 能力领域 | Claude Agent SDK (`claude`) | Codex app-server (`codex`) | Antigravity ACP (`antigravity` / `acp`) |
+| --- | :---: | :---: | :---: |
+| 实时模型发现 & 切换 | ✅ 发现 + 会话内热切换 + 思考预算 | ✅ 实时 `model/list` + 轮次内模型/推理强度热切换 | ✅ 发现 + 会话内热切换 |
+| 权限/执行模式热切换 | ✅ 启动/运行期 `permissionMode` | ✅ 启动/轮次内 `approvalPolicy` 热切换 | ✅ `setMode` |
+| 正在执行时插话引导（Steer） | ✅ `steerTurn` | ✅ `steerTurn` | ✅ `steerTurn` |
+| 后台任务与子智能体追踪 | ✅ 停止 / 切后台 / 电平同步 / 子代理 transcript | — | — |
+| MCP 管理、资源与 OAuth | ✅ 状态 / 重连 / 启停 / 动态替换 / 权限模式 / 资源读取 | ✅ 状态 / 重连 / **OAuth 登录** / 资源读取 | ✅ 启动期自动挂载 Conflux MCP |
+| MCP Elicitation 交互表单 | ✅ 原生表单 / URL 卡片 + 完成事件 | ✅ 原生表单卡片 + OAuth 完成事件 | — |
+| 原生会话操作 | ✅ 离线/在线 rename · tag · archive · fork · 文件回滚 (`rewindFiles`) | ✅ rename · archive · delete · fork · 对话回退 (`revertThread`) · 原生 Shell | ✅ `session/new` · `session/load` · `session/fork` · `session/close` |
+| 上下文用量、账号与速率限制 | ✅ 上下文用量 + 账号 + 速率限制事件 | ✅ 上下文用量 + 账号 + 套餐速率限制 | ✅ `usage_update` / `turnUsage` 用量追踪 |
+| 原生代码审查 | ✅ 审查提示工作流 | ✅ 原生 `review/start` | — |
+| 护栏、多目录、沙箱与结构化输出 | ✅ 预算/轮次/回退模型 + 多目录 + 沙箱 + JSON Schema + 空闲预热 | ✅ 沙箱（含 `writableRoots` 多目录）+ `outputSchema` 结构化输出 | ✅ `--agent` + `--add-dir` + `--sandbox` |
+| 本地技能与 `/` 斜杠补全 | ✅ 热重载技能 + 实时 `commands_changed` `/` 补全 | ✅ Skill Manager + 原生 `/` 补全 | ✅ Skill Manager + ACP `available_commands_update` `/` 补全 |
+
+::: tip 优雅降级原则
+对于某一运行时暂未提供的原生能力，Conflux 会在 UI 与接口层自动按能力矩阵隐藏或降级提示，不会阻塞核心会话与工作台功能。
+:::

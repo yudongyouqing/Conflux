@@ -27,7 +27,7 @@ Claude Code、Codex CLI、Antigravity 等 AI 编程助手通常在彼此隔离�
 **Conflux 是一个本地优先的桌面工作空间**，把本机与跨机的 AI 编程会话统一纳入同一张拓扑图和工作台：自动发现本地多运行时会话、通过 MCP Peer Mesh 跨会话互问、与 Mica 外部终端分屏和标签徽标联动，并通过 LAN / Tailscale 进行点对点联邦协作——零外部数据库、零消息代理、零托管控制平面，数据默认保存在本机 SQLite WAL 中。
 
 > [!NOTE]
-> 公开项目名、CLI 命令与包名均为 `Conflux`（`conflux` / `@conflux/shared`）。v0.3.0 起已移除旧版 `muiltchat` CLI 及 `MUILTCHAT_*` 环境变量；数据目录默认沿用 `~/.muiltchat`（数据库文件 `conflux-v2.db`），详见 [迁移指南](docs/MIGRATION.md)。
+> 公开项目名、CLI 命令与包名均为 `Conflux`（`conflux` / `@conflux/shared` / `@conflux/plugin-sdk`）。v0.3.0 起已移除旧版 `muiltchat` CLI 及 `MUILTCHAT_*` 环境变量；数据目录默认沿用 `~/.muiltchat`（数据库文件 `conflux-v2.db`），详见 [迁移指南](docs/MIGRATION.md)。
 
 ## 界面总览
 
@@ -56,11 +56,12 @@ Claude Code、Codex CLI、Antigravity 等 AI 编程助手通常在彼此隔离�
 
 ## 核心能力
 
-- **本地多运行时发现**：内置 Claude Code、Codex CLI 与 Antigravity（AGY）扫描器，按字节偏移增量解析 JSONL transcript，自动聚合 24 小时活跃会话并支持历史归档按需检索导入。
-- **统一工作台与 Git 审阅**：同屏管理受管线程（直开目录 / Git Worktree / PR Checkout）与外部观测会话；提供行内 Diff 批注一键回传智能体、全局审批收件箱、房间编排（Rooms）与 DAG 工作流（Workflows）。
-- **MCP Peer Mesh（stdio + Streamable HTTP）**：6 个核心工具实现会话注册、在线发现、同步/异步跨会话互问与只读终端快照，支持自动或人工审批接听模式。
-- **Mica 外部终端桥接**：通过无 shell 的 CLI 控制通道支持新建、附加、右侧分屏、聚焦、关闭与只读快照，实时把线程状态同步到终端标签徽标，并在非零退出时支持一键回传快照给智能体排障。
-- **LAN / Tailscale 点对点联邦**：内置 Tailscale 状态探测与可选 `tailscale serve`、SSRF 护栏保护的对等节点探测，以及按节点 SSE 聚合（`remote::<node>::<id>`），无需中心服务器即可跨机协作。
+- **本地多运行时发现与原生 SDK 全能力对齐**：内置 Claude Code、Codex CLI 与 Antigravity（AGY）增量扫描器与受管协议适配器（Claude Agent SDK / Codex app-server / Antigravity `agy acp`），支持实时模型发现与切换、后台任务与子智能体追踪、动态 MCP 与 OAuth、原生会话操作（重命名/分叉/回滚）、MCP Elicitation 卡片、账号与速率限制监控、Codex 原生代码审查及结构化输出。
+- **统一工作台、Git 与 PR 审阅**：同屏管理受管线程（直开目录 / Git Worktree / PR Checkout）与外部观测会话；提供行内 Diff 批注一键回传智能体、仓库 PR 浏览器、全局审批收件箱、房间编排（Rooms）与 DAG 工作流（Workflows）。
+- **MCP Peer Mesh 与多智能体委派（stdio + Streamable HTTP）**：内置 **9 个核心工具**（跨会话注册、发现、同步/异步互问、只读 Mica 快照，以及带防提交/防推送护栏与可选隔离 Worktree 的多智能体任务委派 `delegate_task` / `get_delegation_result` / `cancel_delegation`），并支持把 `ToolRegistry` 中已启用的插件工具动态暴露为 `conflux_tool__*`。
+- **插件系统与统一工具网关（`@conflux/plugin-sdk`）**：支持 `builtin` / 全局 / 项目级（`.conflux/plugins/`，含 Workspace Trust 信任门禁）插件发现、独立隔离 Node.js Extension Host（JSON-RPC 2.0）、CSS 主题插件、声明式与 Shadow DOM Web Component 视图、插件 `/` 命令、只读事件钩子，以及 `ToolRegistry` 三级风险审批与审计日志（内置参考 `conflux.github` 插件）。
+- **本地 Skill Manager 与原生 `/` 命令补全**：统一扫描、预览与跨运行时部署 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills` 技能目录，并在对话输入框提供原生 `/` 斜杠命令自动补全。
+- **Mica 外部终端桥接与 LAN / Tailscale 联邦**：无 shell 的 Mica 控制通道（含分屏、标签徽标同步与远程 SSH peek），以及内置 SSRF 护栏与可选 `federation_secret` 的 LAN / Tailscale 点对点联邦（`remote::<node>::<id>`），无需中心服务器即可跨机协作。
 
 ## 快速开始
 
@@ -105,7 +106,8 @@ flowchart LR
         api["HTTP API + SSE + OpenAPI"]
         mcp["MCP (stdio & /mcp)"]
         cli["conflux CLI"]
-        core["core（threads / discovery / mica / federation）"]
+        core["core（threads / SDK adapters / plugins / tools / discovery / mica / federation）"]
+        exthost["Extension Host 子进程<br/>@conflux/plugin-sdk · JSON-RPC 2.0"]
         db[("SQLite · WAL<br/>~/.muiltchat/conflux-v2.db")]
     end
     desktop --> web
@@ -113,16 +115,18 @@ flowchart LR
     api --> core
     mcp --> core
     cli --> core
+    core <--> exthost
     core --> db
 ```
 
 ```text
 apps/
   desktop-tauri/  Tauri v2 桌面壳（Rust）、托盘、外链安全边界与服务端资源打包
-  server/         Fastify API、SQLite 核心、会话发现、Mica 桥接、联邦、MCP 与 CLI
-  web/            Vite + React + Tailwind + React Flow 工作空间
+  server/         Fastify API、SQLite 核心、原生 SDK 适配器、插件与 Extension Host、ToolRegistry、Skill Manager、发现、Mica、联邦、MCP 与 CLI
+  web/            Vite + React + Tailwind + React Flow 工作空间（含 Plugins Manager、Skills、PR 浏览器）
 packages/
   shared/         server 与 web 共享的 TypeScript 契约
+  plugin-sdk/     零依赖可执行插件开发套件（@conflux/plugin-sdk）
 scripts/          静态守卫（tokens / invariants / secrets）、截图脚本、E2E 与性能基准
 ```
 
@@ -155,7 +159,7 @@ startup_timeout_sec = 60
 > [!NOTE]
 > Windows 上若通过批处理调用 `npx`，可将 `command` 设为 `"cmd"`、`args` 设为 `["/c", "npx", "tsx", "apps/server/src/index.ts", "mcp"]`。修改 MCP 配置后请完全重启宿主。
 
-### MCP 工具一览
+### MCP 工具一览（9 个内置工具 + 动态插件工具）
 
 | 工具 | 作用 |
 | --- | --- |
@@ -163,19 +167,24 @@ startup_timeout_sec = 60
 | `ask_peer` | 向其他在线会话发起提问，支持附带代码/Diff 与同步等待回复 |
 | `check_inbox` | 拉取当前会话待处理的同伴提问 |
 | `reply_peer` | 回复指定同伴提问并结束通话 |
-| `register_peer` | 显式登记当前会话元数据（名称、工作目录、运行时） |
+| `register_peer` | 显式登记当前会话元数据（名称、工作目录、运行时、接听策略） |
 | `read_mica_snapshot` | 只读拉取指定会话绑定 Mica 终端窗格的纯文本快照 |
+| `delegate_task` | 向受管工作线程委派编码或只读审计任务（支持隔离 Git Worktree、增量返工与防 commit/push 护栏） |
+| `get_delegation_result` | 查询委派任务的状态、最终消息、修改文件清单、Unified Diff 与只读违规检查 |
+| `cancel_delegation` | 中止运行中的委派任务（不删除文件或回滚工作树，保留审阅所有权） |
+| `conflux_tool__*` | 动态镜像 `ToolRegistry` 中已启用且允许暴露给 MCP 的内置/插件工具（如 `conflux_tool__github__list_prs`） |
 
 ### 常用 CLI 命令
 
 ```bash
-npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]   # 启动本地服务并开启本地会话发现
-npx tsx apps/server/src/index.ts status               # 查看服务与线程概览
-npx tsx apps/server/src/index.ts hook install claude  # 安装 Claude Code 原目录生命周期 hooks
-npx tsx apps/server/src/index.ts hook check           # 核查 hooks 安装状态
-npx tsx apps/server/src/index.ts project ls           # 列出已登记项目
-npx tsx apps/server/src/index.ts thread ls            # 列出线程
-npx tsx apps/server/src/index.ts workflow ls          # 查看与运行多智能体 DAG 工作流
+npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]         # 启动本地服务并开启本地会话发现
+npx tsx apps/server/src/index.ts status                     # 查看本机 CLI 探测、项目与线程概览
+npx tsx apps/server/src/index.ts hook install <claude|codex|agy>  # 安装原目录生命周期 hooks
+npx tsx apps/server/src/index.ts hook check                 # 核查挂起的同伴来电并上报心跳
+npx tsx apps/server/src/index.ts project ls                 # 列出已登记项目
+npx tsx apps/server/src/index.ts thread ls                  # 列出线程
+npx tsx apps/server/src/index.ts workflow ls                # 查看与运行多智能体 DAG 工作流
+npx tsx apps/server/src/index.ts handoff <from> <to>        # 跨线程移交上下文与共享记忆
 ```
 
 ## 数据目录与配置
@@ -191,8 +200,9 @@ npx tsx apps/server/src/index.ts workflow ls          # 查看与运行多智能
 ## 开发与验证
 
 ```bash
-npm run build                            # 构建 shared → server → web
+npm run build                            # 构建 shared → plugin-sdk → server → web
 npm run package:desktop                  # 打包当前平台 Tauri v2 安装包
+npm run hooks:install                    # 每个克隆执行一次：合并到 dev/main 后自动刷新本地桌面包
 npm test -w apps/server                  # 服务端测试套件
 npm run test:process-e2e -w apps/server  # 进程级 E2E（需串行运行）
 npm test -w apps/web                     # Web 单元测试
@@ -208,6 +218,7 @@ npm run capture:screens                  # 重新生成隔离的 README 真实�
 
 | 文档 | 说明 |
 | --- | --- |
+| [插件与原生 SDK 指南](docs/guide/plugins-and-sdk.md) | `@conflux/plugin-sdk`、ToolRegistry 与三大运行时原生能力矩阵 |
 | [新机环境搭建](docs/SETUP.md) | 从零配置开发环境清单（双语） |
 | [迁移指南](docs/MIGRATION.md) | 旧版目录与环境变量迁移步骤 |
 | [故障排查](docs/TROUBLESHOOTING.md) | 端口、数据库、MCP 与数据恢复 |
