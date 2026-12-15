@@ -401,7 +401,12 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
     const listRes = await app.inject({ method: "GET", url: "/plugins" });
     assert.equal(listRes.statusCode, 200);
     const body = listRes.json();
-    assert.equal(body.plugins.filter((p: { scope: string }) => p.scope === "builtin").length, 2);
+    // 2 virtual builtin theme plugins + the real builtin executable github plugin.
+    assert.equal(body.plugins.filter((p: { scope: string }) => p.scope === "builtin").length, 3);
+    const github = body.plugins.find((p: { id: string }) => p.id === "conflux.github");
+    assert.ok(github, "builtin github plugin discovered");
+    assert.equal(github.kind, "executable");
+    assert.equal(github.tool_count, 2);
     assert.equal(body.themes.length, 2);
     assert.ok(typeof body.scanned_at === "string");
 

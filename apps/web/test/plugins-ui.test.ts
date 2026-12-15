@@ -192,6 +192,12 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 1,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
           writable: false,
         },
         {
@@ -211,6 +217,12 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 1,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
           writable: true,
         },
         {
@@ -230,6 +242,12 @@ describe("Plugins Manager UI", () => {
           valid: false,
           issues: [{ code: "MANIFEST_PARSE", message: "conflux-plugin.json 不是合法 JSON" }],
           theme_count: 0,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
           writable: false,
         },
       ],
@@ -368,6 +386,247 @@ describe("Plugins Manager UI", () => {
       assert.ok(
         calls.some((c) => c.method === "DELETE" && c.url.endsWith("/plugins/user.accent-mint")),
       );
+    });
+  });
+
+  it("shows the trust gate for untrusted project executables and reload for executable plugins", async () => {
+    const inventory: PluginInventoryResponse = {
+      scanned_at: "2026-12-15T00:00:00Z",
+      plugins: [
+        {
+          id: "team.toolbelt",
+          name: "团队工具集",
+          version: "1.2.0",
+          description: "项目本地可执行插件",
+          author: null,
+          kind: "executable",
+          scope: "project",
+          project_id: 3,
+          project_name: "demo-repo",
+          dir: "C:\\code\\demo\\.conflux\\plugins\\team.toolbelt",
+          manifest_path: "C:\\code\\demo\\.conflux\\plugins\\team.toolbelt\\conflux-plugin.json",
+          main: "index.mjs",
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          tool_count: 2,
+          settings_count: 0,
+          permissions: ["network:https://api.github.com"],
+          trusted: false,
+          trust_required: true,
+          last_error: null,
+          writable: false,
+        },
+      ],
+      themes: [],
+    };
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    let trusted = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith("/plugins") && method === "GET") {
+        return jsonRes({
+          ...inventory,
+          plugins: inventory.plugins.map((p) => ({ ...p, trusted })),
+        });
+      }
+      if (url.includes("/trust") && method === "POST") {
+        trusted = body.trusted === true;
+        return jsonRes({
+          plugin: {
+            ...inventory.plugins[0],
+            trusted,
+            last_error: null,
+          },
+        });
+      }
+      if (url.includes("/reload") && method === "POST") {
+        return jsonRes({
+          plugin: inventory.plugins[0],
+          reloaded: true,
+          registered_tools: ["team.toolbelt.echo"],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginsView, {
+          onApplyPluginTheme: () => {},
+          onResetThemeSafeMode: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-row-team.toolbelt"));
+    });
+    fireEvent.click(view.getByTestId("plugin-row-team.toolbelt"));
+
+    // Untrusted badge + gate explanation are visible before trusting.
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-untrusted-badge-team.toolbelt"));
+      assert.ok(view.getByTestId("plugin-trust-gate"));
+      assert.ok(view.getByText(/项目本地可执行插件未信任/));
+    });
+
+    // Reload is blocked while the plugin is untrusted.
+    assert.equal((view.getByTestId("plugin-reload-btn") as HTMLButtonElement).disabled, true);
+
+    // Trusting posts to /trust with { trusted: true }.
+    fireEvent.click(view.getByTestId("plugin-trust-btn"));
+    await waitFor(() => {
+      const trust = calls.find((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/trust"));
+      assert.ok(trust);
+      assert.deepEqual((trust.body as { trusted?: boolean }).trusted, true);
+    });
+
+    // Hot reload button posts to /reload for executable plugins (enabled
+    // once the refreshed inventory reports the plugin as trusted).
+    await waitFor(() => {
+      assert.equal((view.getByTestId("plugin-reload-btn") as HTMLButtonElement).disabled, false);
+    });
+    fireEvent.click(view.getByTestId("plugin-reload-btn"));
+    await waitFor(() => {
+      const reload = calls.find((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/reload"));
+      assert.ok(reload);
+    });
+  });
+
+  it("renders the masked settings & secrets form without ever echoing plaintext secrets", async () => {
+    const inventory: PluginInventoryResponse = {
+      scanned_at: "2026-12-15T00:00:00Z",
+      plugins: [
+        {
+          id: "conflux.github",
+          name: "GitHub 工具",
+          version: "1.0.0",
+          description: "参考实现插件",
+          author: "Conflux",
+          kind: "executable",
+          scope: "builtin",
+          project_id: null,
+          project_name: null,
+          dir: "C:\\app\\dist\\core\\builtin-plugins\\github",
+          manifest_path: "C:\\app\\dist\\core\\builtin-plugins\\github\\conflux-plugin.json",
+          main: "index.mjs",
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          tool_count: 2,
+          settings_count: 3,
+          permissions: ["network:https://api.github.com", "secrets:read"],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: false,
+        },
+      ],
+      themes: [],
+    };
+    const settingsResponse = {
+      plugin_id: "conflux.github",
+      settings: [
+        {
+          key: "token",
+          label: "GitHub 访问令牌",
+          type: "secret",
+          description: "未配置存储值时回退 GITHUB_TOKEN",
+          required: false,
+          env_fallback: "GITHUB_TOKEN",
+          extends_network_permission: false,
+          configured: true,
+          source: "stored",
+        },
+        {
+          key: "defaultOwnerRepo",
+          label: "默认仓库",
+          type: "string",
+          description: null,
+          required: false,
+          env_fallback: null,
+          extends_network_permission: false,
+          value: "octocat/hello-world",
+        },
+        {
+          key: "apiBaseUrl",
+          label: "API Base URL",
+          type: "string",
+          description: null,
+          required: false,
+          env_fallback: null,
+          extends_network_permission: true,
+          value: "https://api.github.com",
+        },
+      ],
+    };
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith("/plugins") && method === "GET") return jsonRes(inventory);
+      if (url.endsWith("/conflux.github/settings") && method === "GET") {
+        return jsonRes(settingsResponse);
+      }
+      if (url.endsWith("/conflux.github/settings") && method === "PUT") {
+        return jsonRes(settingsResponse);
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginsView, {
+          onApplyPluginTheme: () => {},
+          onResetThemeSafeMode: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-row-conflux.github"));
+    });
+    fireEvent.click(view.getByTestId("plugin-row-conflux.github"));
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-settings-section"));
+    });
+
+    // Secret badge reports configured state without any plaintext value.
+    const badge = view.getByTestId("plugin-setting-secret-status-token");
+    assert.match(badge.textContent ?? "", /已配置/);
+    const secretInput = view.getByTestId("plugin-setting-input-token") as HTMLInputElement;
+    assert.equal(secretInput.type, "password");
+    assert.equal(secretInput.value, "");
+
+    // Non-secret values hydrate the form.
+    assert.equal(
+      (view.getByTestId("plugin-setting-input-defaultOwnerRepo") as HTMLInputElement).value,
+      "octocat/hello-world",
+    );
+
+    // Saving sends only the typed secret (blank = keep stored value).
+    fireEvent.change(view.getByTestId("plugin-setting-input-token"), {
+      target: { value: "brand-new-token" },
+    });
+    fireEvent.click(view.getByTestId("plugin-settings-save-btn"));
+    await waitFor(() => {
+      const put = calls.find((c) => c.method === "PUT" && c.url.endsWith("/conflux.github/settings"));
+      assert.ok(put);
+      const values = (put.body as { values?: Record<string, unknown> }).values ?? {};
+      assert.equal(values.token, "brand-new-token");
+      // Blank/untouched keys are cleared or preserved, never guessed client-side.
+      assert.equal("apiBaseUrl" in values, true);
     });
   });
 

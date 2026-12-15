@@ -9,6 +9,7 @@ import {
   Globe,
   MessageSquare,
   Terminal,
+  Wrench,
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -22,6 +23,7 @@ import {
   usePluginInventory,
   useThreadGitStatus,
   useThreadPrDetail,
+  useToolApprovals,
   useWorkspaceTree,
 } from "./hooks";
 import { useLiveEvents } from "./use-live-events";
@@ -164,6 +166,8 @@ export default function App() {
   const networkQuery = useNetworkInfo();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
+  const toolApprovalsQuery = useToolApprovals(true);
+  const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
   const pluginsQuery = usePluginInventory(true);
   const pluginThemes = useMemo(() => pluginsQuery.data?.themes ?? [], [pluginsQuery.data]);
 
@@ -627,7 +631,26 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Right Controls: Incoming Call Mode + Single Split Toggle */}
+                {/* Right Controls: Pending tool approvals inbox + Incoming Call Mode + Single Split Toggle */}
+                <div className="flex shrink-0 items-center gap-2">
+                {pendingToolApprovals.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="topbar-tool-approvals-btn"
+                    onClick={() => setScreen("plugins")}
+                    title="工具系统待审批（跳转到插件管理台的工具系统页签）"
+                    className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
+                  >
+                    <Wrench className="h-3.5 w-3.5" />
+                    <span>工具审批</span>
+                    <span
+                      data-testid="topbar-tool-approvals-count"
+                      className="font-mono tabular-nums"
+                    >
+                      {pendingToolApprovals.length}
+                    </span>
+                  </button>
+                )}
                 {activeThread && (
                   <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
                     <button
@@ -659,6 +682,7 @@ export default function App() {
                     </button>
                   </div>
                 )}
+                </div>
               </header>
 
               {/* Row 2 (36px): Dedicated Tool Strip — smoothly collapses when docked to right split */}

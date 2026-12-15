@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { MicaScreenFrame } from "@conflux/shared";
+import type { MicaScreenFrame, ToolApprovalDecision, ToolPolicyUpdateRequest } from "@conflux/shared";
 import { api } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
 
@@ -412,12 +412,124 @@ export function usePluginInventory(enabled = true) {
   });
 }
 
+/** Masked settings view for one plugin (secret values never leave the server). */
+export function usePluginSettings(pluginId: string | null) {
+  return useQuery({
+    queryKey: ["plugin-settings", pluginId],
+    queryFn: () => api.getPluginSettings(pluginId as string),
+    enabled: pluginId !== null,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useToolInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["tools-inventory"],
+    queryFn: api.listTools,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useToolApprovals(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 8_000);
+  return useQuery({
+    queryKey: ["tool-approvals"],
+    queryFn: api.listToolApprovals,
+    enabled,
+    staleTime: 5_000,
+    refetchInterval,
+    retry: false,
+  });
+}
+
+export function useToolInvocations(
+  opts: { tool_name?: string; status?: string; limit?: number } = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["tool-invocations", opts.tool_name ?? "", opts.status ?? "", opts.limit ?? 50],
+    queryFn: () => api.listToolInvocations(opts),
+    enabled,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useUpdateToolPolicy() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { name: string; body: ToolPolicyUpdateRequest }) =>
+      api.updateToolPolicy(vars.name, vars.body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+    },
+  });
+}
+
+export function useInvokeTool() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { name: string; input: Record<string, unknown>; threadId?: string | null }) =>
+      api.invokeTool(vars.name, {
+        input: vars.input,
+        ...(vars.threadId ? { thread_id: vars.threadId } : {}),
+        async_approval: true,
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+      void qc.invalidateQueries({ queryKey: ["tool-approvals"] });
+      void qc.invalidateQueries({ queryKey: ["tool-invocations"] });
+    },
+  });
+}
+
+export function useDecideToolApproval() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { id: number; decision: ToolApprovalDecision }) =>
+      api.decideToolApproval(vars.id, vars.decision),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+      void qc.invalidateQueries({ queryKey: ["tool-approvals"] });
+      void qc.invalidateQueries({ queryKey: ["tool-invocations"] });
+    },
+  });
+}
+
 export function useThreadCommands(threadId: string | null, enabled = true) {
   return useQuery({
     queryKey: ["thread-commands", threadId],
     queryFn: () => api.getThreadCommands(threadId!),
     enabled: Boolean(threadId) && enabled,
     staleTime: 15_000,
+  });
+}
+
+/** Lightweight views contributed by enabled executable plugins. */
+export function usePluginViews(enabled = true) {
+  return useQuery({
+    queryKey: ["plugin-views"],
+    queryFn: api.listPluginViews,
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
+/** Declarative view model for one plugin panel (re-rendered on demand). */
+export function usePluginViewModel(
+  key: { pluginId: string; viewId: string; workdir?: string | null } | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["plugin-view-model", key?.pluginId ?? "", key?.viewId ?? "", key?.workdir ?? ""],
+    queryFn: () => api.getPluginViewRender(key!.pluginId, key!.viewId, key?.workdir ?? null),
+    enabled: key !== null && enabled,
+    retry: false,
+    staleTime: 0,
   });
 }
 

@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 30;
+export const SCHEMA_VERSION = 32;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -368,6 +368,8 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
   target_thread_id TEXT,
   prompt_template TEXT NOT NULL DEFAULT '',
   include_handoff INTEGER NOT NULL DEFAULT 0,
+  tool_name       TEXT,
+  tool_input_json TEXT,
   status          TEXT NOT NULL DEFAULT 'pending',
   message_id      INTEGER REFERENCES messages(id) ON DELETE SET NULL,
   output          TEXT,
@@ -466,6 +468,33 @@ CREATE TABLE IF NOT EXISTS plugin_settings (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (plugin_id, key)
 );
+
+CREATE TABLE IF NOT EXISTS tool_policies (
+  tool_name      TEXT PRIMARY KEY,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  expose_to_mcp  INTEGER NOT NULL DEFAULT 1,
+  always_trusted INTEGER NOT NULL DEFAULT 0,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_invocations (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool_name      TEXT NOT NULL,
+  caller_kind    TEXT NOT NULL,
+  thread_id      TEXT,
+  status         TEXT NOT NULL,
+  decision        TEXT,
+  input_summary  TEXT,
+  output_summary TEXT,
+  error_message  TEXT,
+  error_code     TEXT,
+  duration_ms    INTEGER,
+  created_at     TEXT NOT NULL,
+  completed_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_tool ON tool_invocations(tool_name, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_status ON tool_invocations(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_thread ON tool_invocations(thread_id, id DESC);
 `;
 
 export function openDb(config: Config): DB {
@@ -536,6 +565,16 @@ export function openDb(config: Config): DB {
     }
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
+    }
+    const workflowStepCols = new Set(
+      (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    // Deterministic tool steps: namespaced tool + interpolated JSON input.
+    if (!workflowStepCols.has("tool_name")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_name TEXT`);
+    }
+    if (!workflowStepCols.has("tool_input_json")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
     }
     const edgeCols = new Set(
       (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),

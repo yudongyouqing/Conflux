@@ -72,6 +72,7 @@ export default defineConfig({
       "/mica": API_TARGET,
       "/skills": API_TARGET,
       "/plugins": API_TARGET,
+      "/tools": API_TARGET,
     },
   },
 });

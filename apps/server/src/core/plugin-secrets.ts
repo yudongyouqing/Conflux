@@ -1,0 +1,291 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  PluginSettingDefinition,
+  PluginSettingsResponse,
+  PluginSettingView,
+} from "@conflux/shared";
+import type { DB } from "./db.js";
+import { nowIso } from "./db.js";
+import { logger } from "../log.js";
+
+/**
+ * Encrypted plugin secret & settings store.
+ *
+ * - Backed by the `plugin_settings` SQLite table (`value_json` column).
+ * - `is_secret = 1` rows hold AES-256-GCM ciphertext envelopes; the key lives
+ *   in a 0600-permission key file inside the Conflux dataDir.
+ * - Plaintext secrets never appear in logs, HTTP responses, or non-secret
+ *   read paths — masked views only report `configured` + `source`.
+ */
+
+const KEY_FILE_NAME = "plugin-secrets.key";
+const KEY_BYTES = 32;
+const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const ENVELOPE_PREFIX = "v1";
+const MAX_SECRET_BYTES = 16 * 1024;
+
+export interface ResolvedSecret {
+  value: string | null;
+  source: "stored" | "env" | "none";
+}
+
+function makeHttpErr(statusCode: number, message: string): Error & { statusCode: number } {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function b64url(buf: Buffer): string {
+  return buf.toString("base64url");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export class PluginSecretsStore {
+  private readonly dataDir: string;
+  private key: Buffer | null = null;
+
+  constructor(dataDir: string) {
+    this.dataDir = dataDir;
+  }
+
+  /** Load (or create) the AES-256 key with 0600 permissions. */
+  private loadKey(): Buffer {
+    if (this.key) return this.key;
+    const keyPath = join(this.dataDir, KEY_FILE_NAME);
+    if (existsSync(keyPath)) {
+      const raw = readFileSync(keyPath);
+      if (raw.byteLength === KEY_BYTES) {
+        this.key = raw;
+        return raw;
+      }
+      throw new Error(`插件密钥文件长度非法（${raw.byteLength} 字节，期望 ${KEY_BYTES}），已拒绝解密`);
+    }
+    mkdirSync(this.dataDir, { recursive: true });
+    const fresh = randomBytes(KEY_BYTES);
+    const tmp = `${keyPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, fresh);
+    try {
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, keyPath);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+    try {
+      chmodSync(keyPath, 0o600);
+    } catch {
+      // Windows chmod is mostly a no-op; the dataDir confinement still applies.
+    }
+    this.key = fresh;
+    logger.info({ keyPath }, "created plugin secrets encryption key");
+    return fresh;
+  }
+
+  /** AES-256-GCM encrypt → `v1.<iv>.<tag>.<ciphertext>` (base64url parts). */
+  encrypt(plaintext: string): string {
+    const key = this.loadKey();
+    const iv = randomBytes(IV_BYTES);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    if (tag.byteLength !== TAG_BYTES) throw new Error("AES-GCM auth tag 长度非法");
+    return [ENVELOPE_PREFIX, b64url(iv), b64url(tag), b64url(ct)].join(".");
+  }
+
+  /** Decrypt a `v1` envelope; returns null for foreign/corrupt payloads. */
+  decrypt(envelope: string): string | null {
+    if (!envelope.startsWith(`${ENVELOPE_PREFIX}.`)) return null;
+    const parts = envelope.split(".");
+    if (parts.length !== 4) return null;
+    try {
+      const key = this.loadKey();
+      const iv = Buffer.from(parts[1], "base64url");
+      const tag = Buffer.from(parts[2], "base64url");
+      const ct = Buffer.from(parts[3], "base64url");
+      if (iv.byteLength !== IV_BYTES || tag.byteLength !== TAG_BYTES) return null;
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  // -- raw row access ---------------------------------------------------------
+
+  private getRow(db: DB, pluginId: string, key: string): { value_json: string; is_secret: number } | undefined {
+    return db
+      .prepare(`SELECT value_json, is_secret FROM plugin_settings WHERE plugin_id = ? AND key = ?`)
+      .get(pluginId, key) as { value_json: string; is_secret: number } | undefined;
+  }
+
+  private upsertRow(db: DB, pluginId: string, key: string, valueJson: string, isSecret: boolean): void {
+    db.prepare(
+      `INSERT INTO plugin_settings (plugin_id, key, value_json, is_secret, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(plugin_id, key) DO UPDATE SET
+         value_json = excluded.value_json,
+         is_secret = excluded.is_secret,
+         updated_at = excluded.updated_at`,
+    ).run(pluginId, key, valueJson, isSecret ? 1 : 0, nowIso());
+  }
+
+  /** Persist one setting; secrets are transparently encrypted. */
+  setSetting(db: DB, pluginId: string, key: string, value: unknown, isSecret: boolean): void {
+    if (isSecret) {
+      if (typeof value !== "string") throw makeHttpErr(400, `密钥设置 ${key} 的值必须是字符串`);
+      if (Buffer.byteLength(value, "utf8") > MAX_SECRET_BYTES) {
+        throw makeHttpErr(400, `密钥设置 ${key} 超过 16 KB 上限`);
+      }
+      this.upsertRow(db, pluginId, key, JSON.stringify(this.encrypt(value)), true);
+      return;
+    }
+    let json: string;
+    try {
+      json = JSON.stringify(value ?? null);
+    } catch {
+      throw makeHttpErr(400, `设置 ${key} 的值必须是可 JSON 序列化的数据`);
+    }
+    this.upsertRow(db, pluginId, key, json, false);
+  }
+
+  deleteSetting(db: DB, pluginId: string, key: string): void {
+    db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ? AND key = ?`).run(pluginId, key);
+  }
+
+  /** Plain (non-secret) setting value; secret rows are never decrypted here. */
+  getSetting(db: DB, pluginId: string, key: string): { value: unknown; exists: boolean } {
+    const row = this.getRow(db, pluginId, key);
+    if (!row) return { value: undefined, exists: false };
+    if (row.is_secret === 1) return { value: undefined, exists: true };
+    try {
+      return { value: JSON.parse(row.value_json), exists: true };
+    } catch {
+      return { value: undefined, exists: true };
+    }
+  }
+
+  /** Decrypt a stored secret (plaintext leaves this method only toward plugin runtime). */
+  getStoredSecret(db: DB, pluginId: string, key: string): string | null {
+    const row = this.getRow(db, pluginId, key);
+    if (!row || row.is_secret !== 1) return null;
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(row.value_json);
+    } catch {
+      return null;
+    }
+    return typeof envelope === "string" ? this.decrypt(envelope) : null;
+  }
+
+  /**
+   * Resolve a secret per the Extension Host contract: encrypted store first,
+   * then the manifest `envFallback` variable.
+   */
+  resolveSecret(db: DB, pluginId: string, def: PluginSettingDefinition | undefined): ResolvedSecret {
+    const stored = def ? this.getStoredSecret(db, pluginId, def.key) : null;
+    if (stored !== null) return { value: stored, source: "stored" };
+    const envName = def?.envFallback;
+    if (envName && typeof process.env[envName] === "string" && process.env[envName] !== "") {
+      return { value: process.env[envName] as string, source: "env" };
+    }
+    return { value: null, source: "none" };
+  }
+
+  // -- masked HTTP views --------------------------------------------------------
+
+  private settingView(db: DB, pluginId: string, def: PluginSettingDefinition): PluginSettingView {
+    const view: PluginSettingView = {
+      key: def.key,
+      label: def.label ?? def.key,
+      type: def.type,
+      description: def.description ?? null,
+      required: def.required === true,
+      env_fallback: def.envFallback ?? null,
+      extends_network_permission: def.extendsNetworkPermission === true,
+      ...(def.default !== undefined ? { default: def.default } : {}),
+    };
+    if (def.type === "secret") {
+      const resolved = this.resolveSecret(db, pluginId, def);
+      view.configured = resolved.value !== null;
+      view.source = resolved.source;
+      return view;
+    }
+    const { value, exists } = this.getSetting(db, pluginId, def.key);
+    view.value = exists ? value : def.default;
+    return view;
+  }
+
+  /** Masked settings view: secret values are never included. */
+  listSettingsView(db: DB, pluginId: string, defs: PluginSettingDefinition[]): PluginSettingsResponse {
+    return { plugin_id: pluginId, settings: defs.map((def) => this.settingView(db, pluginId, def)) };
+  }
+
+  /**
+   * Validate + persist a settings patch. Unknown keys are rejected; secret
+   * values are encrypted before storage; null/"" clears a key.
+   */
+  updateSettings(
+    db: DB,
+    pluginId: string,
+    defs: PluginSettingDefinition[],
+    values: Record<string, unknown>,
+  ): PluginSettingsResponse {
+    if (!isPlainObject(values)) throw makeHttpErr(400, "values 必须是 JSON 对象");
+    const byKey = new Map(defs.map((def) => [def.key, def]));
+    for (const [key, value] of Object.entries(values)) {
+      const def = byKey.get(key);
+      if (!def) throw makeHttpErr(400, `未声明的设置项：${key}`);
+      const clearing = value === null || value === "";
+      if (def.type === "secret") {
+        if (clearing) {
+          this.deleteSetting(db, pluginId, key);
+          continue;
+        }
+        if (typeof value !== "string") throw makeHttpErr(400, `密钥设置 ${key} 的值必须是字符串`);
+        this.setSetting(db, pluginId, key, value, true);
+        continue;
+      }
+      if (clearing) {
+        this.deleteSetting(db, pluginId, key);
+        continue;
+      }
+      if (def.type === "string" && typeof value !== "string") {
+        throw makeHttpErr(400, `设置 ${key} 必须是字符串`);
+      }
+      if (def.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+        throw makeHttpErr(400, `设置 ${key} 必须是数字`);
+      }
+      if (def.type === "boolean" && typeof value !== "boolean") {
+        throw makeHttpErr(400, `设置 ${key} 必须是布尔值`);
+      }
+      if (def.extendsNetworkPermission === true && def.type === "string") {
+        const parsed = new URL(String(value));
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw makeHttpErr(400, `设置 ${key} 必须是 http(s) URL`);
+        }
+      }
+      this.setSetting(db, pluginId, key, value, false);
+    }
+    return this.listSettingsView(db, pluginId, defs);
+  }
+
+  /**
+   * Current network prefixes granted by `extendsNetworkPermission` settings
+   * (unset keys fall back to their declared default).
+   */
+  networkGrantedSettingPrefixes(db: DB, pluginId: string, defs: PluginSettingDefinition[]): string[] {
+    const out: string[] = [];
+    for (const def of defs) {
+      if (def.extendsNetworkPermission !== true || def.type !== "string") continue;
+      const { value, exists } = this.getSetting(db, pluginId, def.key);
+      const raw = exists ? value : def.default;
+      if (typeof raw === "string" && raw.trim() !== "") out.push(raw.trim());
+    }
+    return out;
+  }
+}

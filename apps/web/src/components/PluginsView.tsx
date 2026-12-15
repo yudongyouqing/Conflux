@@ -3,7 +3,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import type {
   PluginInventoryEntry,
   PluginScope,
+  PluginSettingView,
   PluginThemePalette,
+  PluginViewInfo,
   ResolvedPluginTheme,
 } from "@conflux/shared";
 import {
@@ -11,19 +13,32 @@ import {
   ArrowLeft,
   Check,
   Folder,
+  KeyRound,
+  LayoutDashboard,
+  Loader2,
   Palette,
   Plus,
   Power,
   Puzzle,
   RefreshCw,
+  RotateCw,
   Save,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
+  Wrench,
 } from "lucide-react";
 import { api } from "../api";
-import { usePluginInventory } from "../hooks";
+import {
+  usePluginInventory,
+  usePluginSettings,
+  usePluginViews,
+  useToolApprovals,
+} from "../hooks";
 import { applyPluginTheme, type PluginThemeInput } from "../theme";
+import { PluginViewRenderer } from "./PluginViewRenderer";
+import { ToolsSystemView } from "./ToolsSystemView";
 
 const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
   builtin: { label: "内置", tone: "border-line-strong bg-elev text-ink" },
@@ -98,6 +113,248 @@ function ThemePreviewSwatch({ colors }: ThemePreviewSwatchProps) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Settings & secrets form (masked: plaintext secret values never arrive here)
+// ---------------------------------------------------------------------------
+
+interface SettingsDraft {
+  /** Non-secret drafts keyed by setting key. */
+  plain: Record<string, string>;
+  /** Secret drafts; empty string means "keep the stored value". */
+  secrets: Record<string, string>;
+  /** Secret keys the user asked to clear (sends null on save). */
+  cleared: Record<string, boolean>;
+}
+
+function settingBadgeTone(configured: boolean): string {
+  return configured
+    ? "border-success/35 bg-success-soft text-success"
+    : "border-line bg-elev text-ink-faint";
+}
+
+function PluginSettingsForm({ pluginId }: { pluginId: string }) {
+  const settingsQuery = usePluginSettings(pluginId);
+  const qc = useQueryClient();
+  const [draft, setDraft] = useState<SettingsDraft>({ plain: {}, secrets: {}, cleared: {} });
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const settings = useMemo(() => settingsQuery.data?.settings ?? [], [settingsQuery.data]);
+
+  // Hydrate drafts whenever fresh definitions arrive (secret inputs stay blank).
+  useEffect(() => {
+    const plain: Record<string, string> = {};
+    const secrets: Record<string, string> = {};
+    for (const item of settings) {
+      if (item.type === "secret") {
+        secrets[item.key] = "";
+      } else {
+        plain[item.key] = item.value === undefined || item.value === null ? "" : String(item.value);
+      }
+    }
+    setDraft({ plain, secrets, cleared: {} });
+  }, [settings]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const values: Record<string, unknown> = {};
+      for (const item of settings) {
+        if (item.type === "secret") {
+          const typed = draft.secrets[item.key] ?? "";
+          if (draft.cleared[item.key]) values[item.key] = null;
+          else if (typed !== "") values[item.key] = typed;
+        } else {
+          const raw = draft.plain[item.key] ?? "";
+          if (raw === "") {
+            values[item.key] = null;
+          } else if (item.type === "number") {
+            const num = Number(raw);
+            if (!Number.isFinite(num)) {
+              throw new Error(`设置 ${item.key} 必须是数字`);
+            }
+            values[item.key] = num;
+          } else if (item.type === "boolean") {
+            values[item.key] = raw === "true";
+          } else {
+            values[item.key] = raw;
+          }
+        }
+      }
+      await api.updatePluginSettings(pluginId, { values });
+      await qc.invalidateQueries({ queryKey: ["plugin-settings", pluginId] });
+      setNotice("设置已保存（密钥已加密存储）");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (settingsQuery.isLoading) {
+    return (
+      <div data-testid="plugin-settings-section" className="rounded-lg border border-line bg-paper px-3.5 py-4 text-center text-xs text-ink-faint">
+        正在加载插件设置…
+      </div>
+    );
+  }
+  if (settings.length === 0) return null;
+
+  return (
+    <div data-testid="plugin-settings-section" className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-xs font-semibold text-ink">设置与密钥</h2>
+          <div className="text-2xs text-ink-faint">
+            密钥加密存储且永不回显；留空表示保持已配置的值不变
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="plugin-settings-save-btn"
+          disabled={saving}
+          onClick={() => void handleSave()}
+          className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+        >
+          {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+          {saving ? "保存中…" : "保存设置"}
+        </button>
+      </div>
+      {(notice || error) && (
+        <div
+          className={`rounded-md border px-2.5 py-1.5 text-2xs ${
+            error ? "border-danger/40 bg-danger-soft text-danger" : "border-info/35 bg-info-soft text-info"
+          }`}
+        >
+          {error ?? notice}
+        </div>
+      )}
+      <div className="space-y-2.5">
+        {settings.map((item) => (
+          <PluginSettingRow
+            key={item.key}
+            item={item}
+            draft={draft}
+            onPlainChange={(key, value) =>
+              setDraft((prev) => ({ ...prev, plain: { ...prev.plain, [key]: value } }))
+            }
+            onSecretChange={(key, value) =>
+              setDraft((prev) => ({
+                ...prev,
+                secrets: { ...prev.secrets, [key]: value },
+                cleared: { ...prev.cleared, [key]: false },
+              }))
+            }
+            onSecretClear={(key) =>
+              setDraft((prev) => ({
+                ...prev,
+                secrets: { ...prev.secrets, [key]: "" },
+                cleared: { ...prev.cleared, [key]: true },
+              }))
+            }
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PluginSettingRow({
+  item,
+  draft,
+  onPlainChange,
+  onSecretChange,
+  onSecretClear,
+}: {
+  item: PluginSettingView;
+  draft: SettingsDraft;
+  onPlainChange: (key: string, value: string) => void;
+  onSecretChange: (key: string, value: string) => void;
+  onSecretClear: (key: string) => void;
+}) {
+  const isSecret = item.type === "secret";
+  return (
+    <label className="flex flex-col gap-1 rounded-lg border border-line bg-paper px-3 py-2.5">
+      <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span className="truncate text-xs font-medium text-ink">{item.label}</span>
+        <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">{item.key}</span>
+        {isSecret && (
+          <span
+            data-testid={`plugin-setting-secret-status-${item.key}`}
+            className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 text-2xs ${settingBadgeTone(item.configured === true)}`}
+          >
+            <KeyRound className="h-2.5 w-2.5" />
+            {item.configured
+              ? `已配置（${item.source === "env" ? "环境变量" : "已加密存储"}）`
+              : "未配置"}
+          </span>
+        )}
+        {item.required && (
+          <span className="rounded bg-warning-soft px-1.5 py-0.2 text-2xs text-warning">必填</span>
+        )}
+      </span>
+      {item.description && (
+        <span className="text-2xs leading-relaxed text-ink-muted">{item.description}</span>
+      )}
+      {isSecret ? (
+        <span className="flex items-center gap-2">
+          <input
+            type="password"
+            autoComplete="new-password"
+            aria-label={`${item.label} 密钥输入`}
+            data-testid={`plugin-setting-input-${item.key}`}
+            value={draft.secrets[item.key] ?? ""}
+            onChange={(e) => onSecretChange(item.key, e.target.value)}
+            placeholder={
+              item.env_fallback ? `留空保持不变；未配置时回退 ${item.env_fallback}` : "留空保持不变"
+            }
+            className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+          />
+          <button
+            type="button"
+            data-testid={`plugin-setting-clear-btn-${item.key}`}
+            onClick={() => onSecretClear(item.key)}
+            title="清除已存储的密钥"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 text-2xs text-ink-muted hover:text-ink"
+          >
+            清除
+          </button>
+        </span>
+      ) : item.type === "boolean" ? (
+        <select
+          aria-label={`${item.label} 布尔设置`}
+          data-testid={`plugin-setting-input-${item.key}`}
+          value={draft.plain[item.key] ?? "false"}
+          onChange={(e) => onPlainChange(item.key, e.target.value)}
+          className="h-7 w-36 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink focus:outline-none"
+        >
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      ) : (
+        <input
+          type="text"
+          aria-label={`${item.label} 输入`}
+          data-testid={`plugin-setting-input-${item.key}`}
+          value={draft.plain[item.key] ?? ""}
+          onChange={(e) => onPlainChange(item.key, e.target.value)}
+          placeholder={item.default !== undefined ? `默认 ${String(item.default)}` : ""}
+          className="h-7 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+        />
+      )}
+    </label>
+  );
+}
+
 export interface PluginsViewProps {
   onBackToWorkspace?: () => void;
   /** Applies a plugin theme (or exits to built-in theme when null) app-wide. */
@@ -105,6 +362,98 @@ export interface PluginsViewProps {
   /** One-click Safe Mode Reset: unmount plugin CSS and restore default theme. */
   onResetThemeSafeMode: () => void;
   activePluginThemeId?: string | null;
+}
+
+const VIEW_RENDERER_LABEL: Record<PluginViewInfo["renderer"], string> = {
+  declarative: "声明式",
+  "web-component": "Web Component",
+};
+
+/** 面板预览：enabled executable 插件贡献的轻量 UI 面板（声明式 + Shadow DOM）。 */
+function PluginViewsPanel() {
+  const viewsQuery = usePluginViews(true);
+  const views = useMemo(() => viewsQuery.data?.views ?? [], [viewsQuery.data]);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const selected = useMemo<PluginViewInfo | null>(() => {
+    if (views.length === 0) return null;
+    if (selectedKey) {
+      const found = views.find((v) => `${v.plugin_id}:${v.id}` === selectedKey);
+      if (found) return found;
+    }
+    return views[0];
+  }, [views, selectedKey]);
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
+      <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
+        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-3">
+          <LayoutDashboard className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+          <span className="truncate text-xs font-semibold text-ink-muted">面板预览</span>
+        </div>
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
+          {viewsQuery.isLoading ? (
+            <div className="py-10 text-center text-xs text-ink-faint">正在加载插件面板…</div>
+          ) : views.length === 0 ? (
+            <div className="py-10 text-center text-xs text-ink-faint">
+              没有已启用插件贡献的面板
+            </div>
+          ) : (
+            views.map((view) => {
+              const active = selected !== null && selected.plugin_id === view.plugin_id && selected.id === view.id;
+              return (
+                <button
+                  key={`${view.plugin_id}:${view.id}`}
+                  type="button"
+                  data-testid={`plugin-view-row-${view.plugin_id}-${view.id}`}
+                  onClick={() => setSelectedKey(`${view.plugin_id}:${view.id}`)}
+                  className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                    active
+                      ? "border-line-strong bg-tile-active text-ink"
+                      : "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-semibold text-ink">{view.title}</span>
+                    <span className="shrink-0 rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
+                      {VIEW_RENDERER_LABEL[view.renderer]}
+                    </span>
+                  </div>
+                  <span className="truncate font-mono text-2xs text-ink-faint">
+                    {view.plugin_id} · {view.id}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div className="flex h-10 shrink-0 items-center border-b border-line bg-paper px-4">
+          <span className="truncate text-xs font-semibold text-ink">
+            {selected ? `${selected.title}（${selected.plugin_name}）` : "插件面板"}
+          </span>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {selected ? (
+            <PluginViewRenderer
+              key={`${selected.plugin_id}:${selected.id}`}
+              pluginId={selected.plugin_id}
+              view={selected}
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
+              <LayoutDashboard className="h-7 w-7 text-ink-faint" />
+              <div className="text-sm font-medium text-ink">选择一个插件面板预览</div>
+              <p className="max-w-sm text-xs text-ink-faint">
+                声明式面板由 Conflux 原生渲染（零插件 JS）；Web Component 面板在 Shadow DOM
+                隔离环境中挂载并继承语义设计令牌。
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
 }
 
 export function PluginsView({
@@ -117,7 +466,10 @@ export function PluginsView({
   const inventoryQuery = usePluginInventory(true);
   const plugins = useMemo(() => inventoryQuery.data?.plugins ?? [], [inventoryQuery.data]);
   const themes = useMemo(() => inventoryQuery.data?.themes ?? [], [inventoryQuery.data]);
+  const toolApprovalsQuery = useToolApprovals(true);
+  const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
 
+  const [sectionTab, setSectionTab] = useState<"plugins" | "tools" | "views">("plugins");
   const [scopeFilter, setScopeFilter] = useState<PluginScope | "all">("all");
   const [search, setSearch] = useState("");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
@@ -220,6 +572,40 @@ export function PluginsView({
       if (plugin.enabled && activePluginThemeId?.startsWith(`${plugin.id}:`)) {
         onApplyPluginTheme(null);
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTrust = async (plugin: PluginInventoryEntry) => {
+    setBusyAction(`trust:${plugin.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.trustPlugin(plugin.id, { trusted: true });
+      await refreshInventory();
+      setNotice(`已信任并启用 ${plugin.name}（其工具已注册到工具网关）`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReload = async (plugin: PluginInventoryEntry) => {
+    setBusyAction(`reload:${plugin.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.reloadPlugin(plugin.id);
+      await refreshInventory();
+      setNotice(
+        res.reloaded
+          ? `已热重载 ${plugin.name}（注册工具 ${res.registered_tools.length} 个）`
+          : `${plugin.name} 当前未激活（禁用或未信任），已跳过热重载`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -332,8 +718,78 @@ export function PluginsView({
   return (
     <div
       data-testid="plugins-view"
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink"
     >
+      {/* Top section tabs: theme plugins manager | unified tool system */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-3">
+        <div className="flex min-w-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid="plugins-section-tab-plugins"
+            onClick={() => setSectionTab("plugins")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "plugins"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Puzzle className="h-3.5 w-3.5" />
+            主题插件
+          </button>
+          <button
+            type="button"
+            data-testid="plugins-section-tab-tools"
+            onClick={() => setSectionTab("tools")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "tools"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            工具系统
+            {pendingToolApprovals.length > 0 && (
+              <span
+                data-testid="plugins-tools-pending-badge"
+                className="rounded-full bg-warning-soft px-1.5 font-mono tabular-nums text-warning"
+              >
+                {pendingToolApprovals.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="plugins-section-tab-views"
+            onClick={() => setSectionTab("views")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+              sectionTab === "views"
+                ? "border-line-strong bg-surface font-semibold text-ink"
+                : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <LayoutDashboard className="h-3.5 w-3.5" />
+            面板预览 / Views
+          </button>
+        </div>
+        {onBackToWorkspace && (
+          <button
+            type="button"
+            data-testid="plugins-back-workspace-btn"
+            onClick={onBackToWorkspace}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+          >
+            <ArrowLeft className="h-3 w-3" />
+            <span>工作区</span>
+          </button>
+        )}
+      </div>
+
+      {sectionTab === "tools" ? (
+        <ToolsSystemView initialTab="tools" />
+      ) : sectionTab === "views" ? (
+        <PluginViewsPanel />
+      ) : (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
       {/* Contextual Left Sidebar: scope filter + search + plugin list */}
       <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
@@ -342,17 +798,6 @@ export function PluginsView({
             <span className="truncate text-xs font-semibold text-ink-muted">插件管理</span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            {onBackToWorkspace && (
-              <button
-                type="button"
-                data-testid="plugins-back-workspace-btn"
-                onClick={onBackToWorkspace}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-              >
-                <ArrowLeft className="h-3 w-3" />
-                <span>工作区</span>
-              </button>
-            )}
             <button
               type="button"
               data-testid="plugins-refresh-btn"
@@ -547,39 +992,99 @@ export function PluginsView({
                       {SCOPE_META[selectedPlugin.scope].label}
                     </span>
                     <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
-                      {selectedPlugin.kind === "executable" ? "executable（本阶段不执行）" : "declarative"}
+                      {selectedPlugin.kind === "executable" ? "executable" : "declarative"}
                     </span>
+                    {selectedPlugin.kind === "executable" &&
+                      (selectedPlugin.trust_required && !selectedPlugin.trusted ? (
+                        <span
+                          data-testid={`plugin-untrusted-badge-${selectedPlugin.id}`}
+                          className="inline-flex items-center gap-0.5 rounded border border-warning/40 bg-warning-soft px-1.5 py-0.2 text-2xs text-warning"
+                        >
+                          <ShieldAlert className="h-2.5 w-2.5" />
+                          未信任
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-0.5 rounded border border-success/35 bg-success-soft px-1.5 py-0.2 text-2xs text-success">
+                          <ShieldCheck className="h-2.5 w-2.5" />
+                          已信任
+                        </span>
+                      ))}
                   </div>
                   <div className="mt-1 truncate font-mono text-2xs text-ink-faint">
                     {selectedPlugin.id}
                     {selectedPlugin.dir ? ` · ${selectedPlugin.dir}` : " · 内置虚拟插件（只读）"}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={selectedPlugin.enabled}
-                  aria-label={`启用或禁用 ${selectedPlugin.name}`}
-                  data-testid={`plugin-toggle-${selectedPlugin.id}`}
-                  disabled={busyAction !== null}
-                  onClick={() => void handleToggle(selectedPlugin)}
-                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 ${
-                    selectedPlugin.enabled ? "bg-accent" : "bg-line-strong"
-                  }`}
-                >
-                  <span
-                    className={`block h-4 w-4 rounded-full transition-transform ${
-                      selectedPlugin.enabled
-                        ? "translate-x-4 bg-on-accent"
-                        : "translate-x-0 bg-surface"
+                <div className="flex shrink-0 items-center gap-2">
+                  {selectedPlugin.kind === "executable" && (
+                    <button
+                      type="button"
+                      data-testid="plugin-reload-btn"
+                      disabled={
+                        busyAction !== null ||
+                        !selectedPlugin.valid ||
+                        (selectedPlugin.trust_required && !selectedPlugin.trusted)
+                      }
+                      onClick={() => void handleReload(selectedPlugin)}
+                      title="在扩展宿主中热重载插件（重新加载 ESM 入口）"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface px-2 text-2xs font-medium text-ink-muted hover:text-ink disabled:opacity-50"
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      热重载
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={selectedPlugin.enabled}
+                    aria-label={`启用或禁用 ${selectedPlugin.name}`}
+                    data-testid={`plugin-toggle-${selectedPlugin.id}`}
+                    disabled={busyAction !== null}
+                    onClick={() => void handleToggle(selectedPlugin)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-50 ${
+                      selectedPlugin.enabled ? "bg-accent" : "bg-line-strong"
                     }`}
-                  />
-                </button>
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full transition-transform ${
+                        selectedPlugin.enabled
+                          ? "translate-x-4 bg-on-accent"
+                          : "translate-x-0 bg-surface"
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
               {selectedPlugin.description && (
                 <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
                   {selectedPlugin.description}
                 </p>
+              )}
+              {selectedPlugin.trust_required && !selectedPlugin.trusted && (
+                <div
+                  data-testid="plugin-trust-gate"
+                  className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning-soft/60 px-3 py-2"
+                >
+                  <div className="min-w-0 text-2xs leading-relaxed text-ink-muted">
+                    <span className="font-semibold text-warning">项目本地可执行插件未信任：</span>
+                    出于工作区安全，该插件的代码不会在扩展宿主中运行，也不会注册任何工具，直到你明确信任它。
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="plugin-trust-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleTrust(selectedPlugin)}
+                    className="cfx-tactile-primary inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    信任并启用
+                  </button>
+                </div>
+              )}
+              {selectedPlugin.last_error && (
+                <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-2.5 py-1.5 font-mono text-2xs text-danger">
+                  扩展宿主：{selectedPlugin.last_error}
+                </div>
               )}
               {selectedPlugin.project_name && (
                 <div className="mt-1 inline-flex items-center gap-1 rounded bg-elev px-1.5 py-0.5 text-2xs text-ink-faint">
@@ -589,7 +1094,8 @@ export function PluginsView({
               )}
               {selectedPlugin.main && (
                 <div className="mt-1 font-mono text-2xs text-ink-faint">
-                  main: {selectedPlugin.main}（仅元数据，本阶段不执行）
+                  main: {selectedPlugin.main}
+                  {selectedPlugin.tool_count > 0 ? ` · 贡献 ${selectedPlugin.tool_count} 个工具` : ""}
                 </div>
               )}
             </div>
@@ -612,6 +1118,11 @@ export function PluginsView({
                   ))}
                 </ul>
               </div>
+            )}
+
+            {/* Settings & secrets (plugins declaring contributes.settings) */}
+            {selectedPlugin.settings_count > 0 && selectedPlugin.valid && (
+              <PluginSettingsForm pluginId={selectedPlugin.id} />
             )}
 
             {/* Contributed themes */}
@@ -799,6 +1310,8 @@ export function PluginsView({
           </div>
         )}
       </section>
+      </div>
+      )}
 
       {/* Create theme plugin modal */}
       {createOpen && (

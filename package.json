@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "setup": "npm install",
-    "build": "npm run build -w packages/shared && npm run build -w apps/server && npm run build -w apps/web",
+    "build": "npm run build -w packages/shared && npm run build -w packages/plugin-sdk && npm run build -w apps/server && npm run build -w apps/web",
     "build:desktop": "npm run build && npm run build -w apps/desktop-tauri",
     "refresh:desktop": "node scripts/refresh-local-desktop.mjs",
     "hooks:install": "node scripts/install-git-hooks.mjs",
@@ -38,7 +38,7 @@
     "serve": "npm run serve -w apps/server",
     "mcp": "npm run mcp -w apps/server",
     "start": "npm run build && npm run serve",
-    "lint": "eslint apps/server/src apps/web/src packages/shared/src",
+    "lint": "eslint apps/server/src apps/web/src packages/shared/src packages/plugin-sdk/src",
     "format": "prettier --write \"apps/server/src/**/*.ts\" \"apps/web/src/**/*.{ts,tsx,css}\" \"packages/shared/src/**/*.ts\"",
     "check:tokens": "node scripts/check-style-tokens.mjs",
     "check:invariants": "node scripts/check-repo-invariants.mjs",
