@@ -93,7 +93,8 @@ export type LiveEventType =
   | "mica.screen_frame"
   | "session.lock_changed"
   | "transcript.delta"
-  | "federation.updated";
+  | "federation.updated"
+  | "plugin.updated";
 
 export interface Project {
   id: number;
@@ -1108,4 +1109,141 @@ export interface ThreadCommandExecuteResponse {
   handled: boolean;
   mode: "native_rpc" | "prompt";
   message?: string;
+}
+
+// ---- Plugin System: manifests, inventory & UI theme contributions ----
+
+export type PluginScope = "builtin" | "global" | "project";
+
+export type PluginKind = "declarative" | "executable";
+
+/** 8-key semantic palette, structurally identical to the web ThemeColors contract. */
+export interface PluginThemePalette {
+  ink: string;
+  paper: string;
+  surface: string;
+  line: string;
+  lineStrong: string;
+  accent: string;
+  accentDeep: string;
+  accentSoft: string;
+}
+
+export interface PluginThemeContribution {
+  id: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Optional relative CSS file inside the plugin directory, e.g. "styles.css". */
+  cssFile?: string;
+}
+
+export interface PluginManifest {
+  /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  kind: PluginKind;
+  /** Reserved for the extension host phase; validated as metadata only, never executed. */
+  main?: string;
+  contributes?: {
+    themes?: PluginThemeContribution[];
+    // tools / commands / views / hooks are reserved for later phases.
+  };
+}
+
+/** Non-fatal issue captured while loading a plugin (manifest or asset problems). */
+export interface PluginValidationIssue {
+  code:
+    | "MANIFEST_PARSE"
+    | "MANIFEST_INVALID"
+    | "THEME_INVALID"
+    | "CSS_FILE_INVALID"
+    | "CSS_UNSAFE"
+    | "CSS_TOO_LARGE";
+  message: string;
+}
+
+export interface PluginInventoryEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  author: string | null;
+  kind: PluginKind;
+  scope: PluginScope;
+  project_id: number | null;
+  project_name: string | null;
+  /** Absolute plugin directory; empty string for virtual built-in plugins. */
+  dir: string;
+  /** Absolute manifest path; empty string for virtual built-in plugins. */
+  manifest_path: string;
+  main: string | null;
+  enabled: boolean;
+  valid: boolean;
+  issues: PluginValidationIssue[];
+  theme_count: number;
+  /** Theme palette + styles.css editing is allowed (global/project, never builtin). */
+  writable: boolean;
+}
+
+/** A theme contributed by an enabled plugin, with sanitized CSS ready to mount. */
+export interface ResolvedPluginTheme {
+  /** Globally unique: "<pluginId>:<themeId>". */
+  id: string;
+  theme_id: string;
+  plugin_id: string;
+  plugin_scope: PluginScope;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Sanitized custom CSS content, or null when absent/blocked (see css_issues). */
+  css: string | null;
+  css_issues: PluginValidationIssue[];
+}
+
+export interface PluginInventoryResponse {
+  plugins: PluginInventoryEntry[];
+  themes: ResolvedPluginTheme[];
+  scanned_at: string;
+}
+
+export interface TogglePluginRequest {
+  enabled: boolean;
+}
+
+export interface TogglePluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+export interface CreatePluginThemeRequest {
+  id: string;
+  name: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  css?: string;
+}
+
+export interface CreatePluginThemeResponse {
+  plugin: PluginInventoryEntry;
+  theme: ResolvedPluginTheme;
+}
+
+export interface UpdatePluginThemeRequest {
+  themeId: string;
+  label?: string;
+  appearance?: "dark" | "light";
+  colors?: PluginThemePalette;
+  css?: string;
+}
+
+export interface UpdatePluginThemeResponse {
+  theme: ResolvedPluginTheme;
+}
+
+export interface DeletePluginResponse {
+  deleted: string;
 }

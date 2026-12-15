@@ -402,6 +402,16 @@ export function useSkillsInventory(enabled = true) {
   });
 }
 
+export function usePluginInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["plugins-inventory"],
+    queryFn: api.listPlugins,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
 export function useThreadCommands(threadId: string | null, enabled = true) {
   return useQuery({
     queryKey: ["thread-commands", threadId],
