@@ -200,6 +200,9 @@ export function applyLiveEventToCache(
         qc.setQueryData<ThreadDetailResponse>(["thread-detail", incoming.id], (prev) =>
           prev ? { ...prev, thread: { ...prev.thread, ...incoming } } : prev,
         );
+        if (parsed.payload.action === "archived" || parsed.payload.action === "unarchived") {
+          scheduleInvalidate(["archived-threads"]);
+        }
 
         const currentGraph = qc.getQueryData<Graph>(["graph"]);
         if (currentGraph) {
@@ -271,6 +274,12 @@ export function applyLiveEventToCache(
       scheduleInvalidate(["thread-detail", tid]);
       break;
     }
+
+    case "thread.elicitation.requested":
+    case "thread.elicitation.resolved":
+      // Pending elicitations ride the thread detail; refresh that panel.
+      if (parsed.thread_id) scheduleInvalidate(["thread-detail", parsed.thread_id]);
+      break;
 
     case "approval.updated":
       scheduleInvalidate(["workspace-tree"]);

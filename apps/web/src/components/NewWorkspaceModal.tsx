@@ -9,7 +9,18 @@ import {
   type RuntimeId,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
-import { Brain, ChevronRight, Cpu, FolderOpen, GitBranch, GitPullRequest, Shield, X } from "lucide-react";
+import {
+  Brain,
+  ChevronRight,
+  Cpu,
+  FolderOpen,
+  GitBranch,
+  GitPullRequest,
+  Shield,
+  ShieldCheck,
+  Wallet,
+  X,
+} from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
 import { PillSelect } from "./PillSelect";
@@ -54,6 +65,13 @@ export function NewWorkspaceModal({
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
   const [agentName, setAgentName] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
+  const [maxBudget, setMaxBudget] = useState("");
+  const [maxTurns, setMaxTurns] = useState("");
+  const [fallbackModel, setFallbackModel] = useState("");
+  const [thinkingDisplay, setThinkingDisplay] = useState<"" | "summarized" | "omitted" | "highlights">("");
+  const [extraDirs, setExtraDirs] = useState<string[]>([]);
+  const [extraDirDraft, setExtraDirDraft] = useState("");
+  const [sandboxEnabled, setSandboxEnabled] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -71,6 +89,13 @@ export function NewWorkspaceModal({
     setPrNumber(defaultPrNumber ? String(defaultPrNumber) : "");
     setInitialPrompt("");
     setAgentName("");
+    setMaxBudget("");
+    setMaxTurns("");
+    setFallbackModel("");
+    setThinkingDisplay("");
+    setExtraDirs([]);
+    setExtraDirDraft("");
+    setSandboxEnabled(false);
     setMode(defaultPrNumber ? "pr" : "direct");
     setShowAdvanced(false);
     const firstDir = defaultDir?.trim() || projects[0]?.root_path || "";
@@ -158,6 +183,11 @@ export function NewWorkspaceModal({
     setError(null);
     try {
       const matchedProject = project;
+      const pendingExtraDir = extraDirDraft.trim();
+      const allExtraDirs =
+        pendingExtraDir && !extraDirs.includes(pendingExtraDir) && extraDirs.length < 16
+          ? [...extraDirs, pendingExtraDir]
+          : extraDirs;
       const res = await api.createThread({
         project_id: matchedProject?.id ?? null,
         workdir: workdir.trim(),
@@ -171,6 +201,12 @@ export function NewWorkspaceModal({
         pr_number: mode === "pr" ? number : null,
         initial_prompt: initialPrompt.trim() || null,
         ...(supportsAgentPick && agentName.trim() ? { agent: agentName.trim() } : {}),
+        ...(runtime === "claude" && maxBudget.trim() ? { max_budget_usd: Number(maxBudget.trim()) } : {}),
+        ...(runtime === "claude" && maxTurns.trim() ? { max_turns: Number(maxTurns.trim()) } : {}),
+        ...(runtime === "claude" && fallbackModel.trim() ? { fallback_model: fallbackModel.trim() } : {}),
+        ...(runtime === "claude" && thinkingDisplay ? { thinking_display: thinkingDisplay } : {}),
+        ...(runtime !== "codex" && allExtraDirs.length > 0 ? { additional_dirs: allExtraDirs } : {}),
+        ...(sandboxEnabled ? { sandbox_enabled: true } : {}),
       });
       onCreated(res.thread);
       onClose();
@@ -385,6 +421,10 @@ export function NewWorkspaceModal({
                   activeProbe?.modes?.find((m) => m.id === approvalMode)?.name ?? (approvalMode === "auto" ? "Auto" : "Ask"),
                   supportsAgentPick && agentName.trim() ? `Agent ${agentName.trim()}` : null,
                   initialPrompt.trim() ? "含首条指令" : null,
+                  maxBudget.trim() ? `预算 $${maxBudget.trim()}` : null,
+                  maxTurns.trim() ? `${maxTurns.trim()} 轮` : null,
+                  sandboxEnabled ? "沙箱" : null,
+                  extraDirs.length > 0 ? `+${extraDirs.length} 目录` : null,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -518,6 +558,131 @@ export function NewWorkspaceModal({
                       placeholder="创建后立即发送给该 Agent 的任务…"
                       className="w-full resize-none rounded-xl border border-line-strong/80 bg-surface px-3 py-2 text-xs text-ink focus:border-ink focus:outline-none"
                     />
+                  </div>
+
+                  {/* Session guardrails: budget / turns / fallback / thinking display (Claude) */}
+                  {runtime === "claude" && (
+                  <div>
+                    <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
+                      <Wallet className="h-3 w-3" />
+                      会话护栏（可选）
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        data-testid="new-workspace-budget-input"
+                        value={maxBudget}
+                        onChange={(e) => setMaxBudget(e.target.value)}
+                        placeholder="预算上限 USD"
+                        className="h-8 w-28 rounded-xl border border-line-strong/80 bg-surface px-2.5 text-xs tabular-nums text-ink focus:border-ink focus:outline-none"
+                      />
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        data-testid="new-workspace-max-turns-input"
+                        value={maxTurns}
+                        onChange={(e) => setMaxTurns(e.target.value)}
+                        placeholder="最大轮数"
+                        className="h-8 w-24 rounded-xl border border-line-strong/80 bg-surface px-2.5 text-xs tabular-nums text-ink focus:border-ink focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        data-testid="new-workspace-fallback-model-input"
+                        value={fallbackModel}
+                        onChange={(e) => setFallbackModel(e.target.value)}
+                        placeholder="回退模型（可选）"
+                        maxLength={128}
+                        className="h-8 w-40 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                      />
+                      <select
+                        data-testid="new-workspace-thinking-display-select"
+                        value={thinkingDisplay}
+                        onChange={(e) =>
+                          setThinkingDisplay(
+                            e.target.value as "" | "summarized" | "omitted" | "highlights",
+                          )
+                        }
+                        className="h-8 rounded-xl border border-line-strong/80 bg-surface px-2 text-xs text-ink focus:border-ink focus:outline-none"
+                      >
+                        <option value="">思考显示：默认</option>
+                        <option value="summarized">思考显示：摘要</option>
+                        <option value="omitted">思考显示：隐藏</option>
+                        <option value="highlights">思考显示：要点</option>
+                      </select>
+                    </div>
+                    <p className="mt-1 text-2xs text-ink-faint">
+                      预算 / 轮数超限时运行时自动停止；回退模型在主模型拒绝时接管。
+                    </p>
+                  </div>
+                  )}
+
+                  {/* Multi-directory workspace & runtime sandbox */}
+                  <div>
+                    <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
+                      <FolderOpen className="h-3 w-3" />
+                      {runtime === "codex" ? "运行时沙箱（可选）" : "附加目录与沙箱（可选）"}
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {runtime !== "codex" && (
+                        <input
+                          type="text"
+                          data-testid="new-workspace-extra-dir-input"
+                          value={extraDirDraft}
+                          onChange={(e) => setExtraDirDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && extraDirDraft.trim()) {
+                              e.preventDefault();
+                              const dir = extraDirDraft.trim();
+                              if (!extraDirs.includes(dir) && extraDirs.length < 16) {
+                                setExtraDirs([...extraDirs, dir]);
+                              }
+                              setExtraDirDraft("");
+                            }
+                          }}
+                          placeholder="附加工作目录绝对路径，回车添加"
+                          className="h-8 min-w-48 flex-1 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        data-testid="new-workspace-sandbox-toggle"
+                        aria-pressed={sandboxEnabled}
+                        title="启用运行时沙箱：文件与网络访问隔离（Claude sandbox / Codex workspace-write / ACP --sandbox）"
+                        onClick={() => setSandboxEnabled((v) => !v)}
+                        className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
+                          sandboxEnabled
+                            ? "border-success/50 bg-success-soft/60 text-success"
+                            : "border-line-strong/80 bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        {sandboxEnabled ? "沙箱已开启" : "沙箱"}
+                      </button>
+                    </div>
+                    {runtime !== "codex" && extraDirs.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1" data-testid="new-workspace-extra-dir-chips">
+                        {extraDirs.map((dir) => (
+                          <button
+                            key={dir}
+                            type="button"
+                            title="点击移除该目录"
+                            onClick={() => setExtraDirs(extraDirs.filter((d) => d !== dir))}
+                            className="inline-flex items-center gap-1 rounded border border-line bg-paper px-1.5 py-0.5 font-mono text-2xs text-ink-faint transition-colors hover:text-danger"
+                          >
+                            <span className="max-w-56 truncate">{dir}</span>
+                            <span aria-hidden="true">×</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="mt-1 text-2xs text-ink-faint">
+                      {runtime === "codex"
+                        ? "开启沙箱后 Codex 以 workspace-write 隔离模式运行。"
+                        : "目录必须已存在且会在创建时校验；最多 16 个。"}
+                    </p>
                   </div>
                 </div>
               </div>

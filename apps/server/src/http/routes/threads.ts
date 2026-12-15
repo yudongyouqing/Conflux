@@ -11,6 +11,7 @@ import {
   type RuntimeId,
   type RuntimeMcpServerConfig,
   type TakeoverMode,
+  type ThreadReviewTarget,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
@@ -156,6 +157,13 @@ export function registerThreadRoutes(
       initial_prompt?: string | null;
       agent?: string | null;
       agents?: Record<string, RuntimeAgentDefinition> | null;
+      max_budget_usd?: number | null;
+      max_turns?: number | null;
+      fallback_model?: string | null;
+      thinking_display?: string | null;
+      additional_dirs?: string[] | null;
+      sandbox_enabled?: boolean;
+      output_schema?: Record<string, unknown> | null;
     };
   }>("/threads", async (req, reply) => {
     const thread = await requireManager().createAndStartThread(req.body);
@@ -366,6 +374,122 @@ export function registerThreadRoutes(
     reply.send(await requireManager().getContextUsage(req.params.id)),
   );
 
+  // ---- Account info & plan rate limits (Claude accountInfo / Codex account/read) ----
+  app.get<{ Params: { id: string } }>("/threads/:id/account", async (req, reply) =>
+    reply.send(await requireManager().getThreadAccount(req.params.id)),
+  );
+
+  // ---- Native Codex code review (review/start) ----
+  app.post<{
+    Params: { id: string };
+    Body: {
+      target?:
+        | { type: "uncommitted" }
+        | { type: "base_branch"; branch: string }
+        | { type: "commit"; sha: string }
+        | { type: "custom"; instructions: string };
+      instructions?: string;
+    };
+  }>("/threads/:id/review", async (req, reply) => {
+    const raw = req.body?.target;
+    let target: ThreadReviewTarget | null = null;
+    if (raw && typeof raw === "object") {
+      const rec = raw as Record<string, unknown>;
+      if (rec.type === "uncommitted") target = { type: "uncommitted" };
+      else if (rec.type === "base_branch" && typeof rec.branch === "string" && rec.branch.trim())
+        target = { type: "base_branch", branch: rec.branch.trim() };
+      else if (rec.type === "commit" && typeof rec.sha === "string" && rec.sha.trim())
+        target = { type: "commit", sha: rec.sha.trim() };
+      else if (rec.type === "custom" && typeof rec.instructions === "string" && rec.instructions.trim())
+        target = { type: "custom", instructions: rec.instructions.trim() };
+    }
+    // A bare `instructions` string is the custom-target shorthand.
+    if (!target && typeof req.body?.instructions === "string" && req.body.instructions.trim()) {
+      target = { type: "custom", instructions: req.body.instructions.trim() };
+    }
+    if (!target) return sendHttpError(reply, 400, "target 必须为 uncommitted | base_branch | commit | custom");
+    return reply.send(await requireManager().startThreadReview(req.params.id, target));
+  });
+
+  // ---- Live thinking controls (Claude setMaxThinkingTokens / applyFlagSettings) ----
+  app.post<{
+    Params: { id: string };
+    Body: {
+      max_thinking_tokens?: number | null;
+      thinking_display?: "summarized" | "omitted" | "highlights" | null;
+    };
+  }>("/threads/:id/thinking", async (req, reply) => {
+    const body = req.body ?? {};
+    if (
+      body.max_thinking_tokens !== undefined &&
+      body.max_thinking_tokens !== null &&
+      (typeof body.max_thinking_tokens !== "number" || !Number.isInteger(body.max_thinking_tokens))
+    ) {
+      return sendHttpError(reply, 400, "max_thinking_tokens 必须为整数或 null");
+    }
+    if (
+      body.thinking_display !== undefined &&
+      body.thinking_display !== null &&
+      !["summarized", "omitted", "highlights"].includes(body.thinking_display)
+    ) {
+      return sendHttpError(reply, 400, "thinking_display 必须为 summarized | omitted | highlights 或 null");
+    }
+    if (body.max_thinking_tokens === undefined && body.thinking_display === undefined) {
+      return sendHttpError(reply, 400, "至少提供 max_thinking_tokens 或 thinking_display 之一");
+    }
+    return reply.send(
+      await requireManager().setThreadThinking(req.params.id, {
+        ...(body.max_thinking_tokens !== undefined
+          ? { max_thinking_tokens: body.max_thinking_tokens }
+          : {}),
+        ...(body.thinking_display !== undefined
+          ? { thinking_display: body.thinking_display }
+          : {}),
+      }),
+    );
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { settings?: Record<string, unknown> };
+  }>("/threads/:id/flag-settings", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改会话配置");
+    }
+    if (!req.body?.settings || typeof req.body.settings !== "object" || Array.isArray(req.body.settings)) {
+      return sendHttpError(reply, 400, "settings 必须为对象");
+    }
+    return reply.send(
+      await requireManager().applyThreadFlagSettings(req.params.id, req.body.settings),
+    );
+  });
+
+  // ---- MCP elicitation responses (accept / decline / cancel) ----
+  app.post<{
+    Params: { id: string; requestId: string };
+    Body: { action?: string; content?: Record<string, unknown> };
+  }>("/threads/:id/elicitations/:requestId/respond", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可响应 Elicitation 请求");
+    }
+    const action = req.body?.action;
+    if (action !== "accept" && action !== "decline" && action !== "cancel") {
+      return sendHttpError(reply, 400, "action 必须为 accept | decline | cancel");
+    }
+    const content =
+      req.body?.content && typeof req.body.content === "object" && !Array.isArray(req.body.content)
+        ? req.body.content
+        : undefined;
+    const res = await requireManager().respondElicitation(
+      req.params.id,
+      req.params.requestId,
+      action,
+      content,
+    );
+    if (!res.ok) return sendHttpError(reply, res.status, res.reason);
+    return reply.send({ ok: true });
+  });
+
   app.post<{ Params: { id: string } }>("/threads/:id/compact", async (req, reply) =>
     reply.send(await requireManager().compactThread(req.params.id)),
   );
@@ -402,10 +526,11 @@ export function registerThreadRoutes(
       reply.send(await requireManager().stopBackgroundTask(req.params.id, req.params.taskId)),
   );
 
-  app.post<{ Params: { id: string }; Body: { tool_use_id?: string } }>(
+  app.post<{ Params: { id: string }; Body: { tool_use_id?: string; toolUseId?: string } }>(
     "/threads/:id/tasks/background",
     async (req, reply) => {
-      const toolUseId = typeof req.body?.tool_use_id === "string" ? req.body.tool_use_id : undefined;
+      const rawId = req.body?.tool_use_id ?? req.body?.toolUseId;
+      const toolUseId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : undefined;
       return reply.send(await requireManager().backgroundThreadTasks(req.params.id, toolUseId));
     },
   );
@@ -431,6 +556,9 @@ export function registerThreadRoutes(
   app.put<{ Params: { id: string }; Body: { servers?: Record<string, RuntimeMcpServerConfig> } }>(
     "/threads/:id/mcp/servers",
     async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可动态配置 MCP 服务器");
+      }
       if (!req.body?.servers || typeof req.body.servers !== "object" || Array.isArray(req.body.servers)) {
         return sendHttpError(reply, 400, "servers 必须为对象");
       }
@@ -443,6 +571,9 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string; name: string }; Body: { mode?: unknown } }>(
     "/threads/:id/mcp/servers/:name/permission-mode",
     async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改 MCP 权限模式");
+      }
       const mode = req.body?.mode;
       if (mode !== "default" && mode !== "auto" && mode !== null) {
         return sendHttpError(reply, 400, "mode 必须为 default | auto | null");
@@ -482,7 +613,7 @@ export function registerThreadRoutes(
         return sendHttpError(reply, 400, "tag 必须为字符串或 null");
       }
       return reply.send({
-        thread: await requireManager().tagThread(req.params.id, tag === undefined ? null : tag),
+        thread: await requireManager().tagThread(req.params.id, tag),
       });
     },
   );
@@ -510,6 +641,9 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string }; Body: { command?: string; timeout_ms?: number | null } }>(
     "/threads/:id/shell",
     async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可执行会话 Shell 命令");
+      }
       if (typeof req.body?.command !== "string" || !req.body.command.trim()) {
         return sendHttpError(reply, 400, "command is required");
       }

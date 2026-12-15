@@ -22,7 +22,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import type { LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
-import { resolveGitBinary } from "../core/git-worktree.js";
+import { createInvisibleCheckpoint, resolveGitBinary } from "../core/git-worktree.js";
 import { claudeAdapter } from "../core/managed-claude/adapter.js";
 import {
   buildClaudeUserContent,
@@ -2225,7 +2225,61 @@ test("codex MCP status, oauth login and resource read project onto the shared sh
   // Direct normalizer checks keep the projection honest without a fake conn.
   assert.deepEqual(normalizeCodexMcpStatus(null), []);
   assert.equal(normalizeCodexMcpStatus([{ name: "x", runtimeStatus: "weird" }])[0].status, "pending");
+  assert.equal(
+    normalizeCodexMcpStatus([{ name: "y", runtimeStatus: "failed", toolsError: "boom" }])[0].error,
+    "boom",
+  );
   assert.deepEqual(normalizeCodexMcpResource({ contents: "nope" }), []);
+
+  // Unsafe OAuth redirect URLs (non-http/https) are rejected.
+  const badOauthConn = {
+    request: async () => ({ authorizationUrl: "javascript:alert(1)", loginId: "login-bad" }),
+    respond: () => {},
+  };
+  assert.deepEqual(await codexAdapter.mcpOauthLogin!(badOauthConn as never, "cx-1", "notion"), {
+    authorizationUrl: null,
+    loginId: "login-bad",
+  });
+
+  // Through ThreadManager: Codex lacks mcpToggle, yet reconnect / oauth / resource read must work.
+  const { db, dataDir, cleanup } = makeDb();
+  const codexStub: RuntimeAdapter = {
+    ...codexAdapter,
+    spawnProcess: () => {
+      let resolveExited!: () => void;
+      const exited = new Promise<void>((r) => {
+        resolveExited = r;
+      });
+      return {
+        child: { pid: 4242, kill: () => true } as never,
+        conn: conn as never,
+        exited: exited as never,
+        kill: async () => {
+          resolveExited();
+        },
+        stop: async () => {
+          resolveExited();
+        },
+      };
+    },
+    initialize: async () => ({}),
+    startThread: async () => "cx-1",
+    sendTurn: async () => ({ turnId: "t-1" }),
+  };
+  const manager = new ThreadManager(db, { dataDir, adapters: { codex: codexStub }, liveFrameIntervalMs: 0 });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "cx-mcp", workdir: dataDir });
+    const reconnected = await manager.reconnectRuntimeMcpServer(thread.id, "github");
+    assert.equal(reconnected.supported, true);
+    const login = await manager.runtimeMcpOauthLogin(thread.id, "notion");
+    assert.equal(login.supported, true);
+    assert.equal(login.authorization_url, "https://auth.example.com/oauth");
+    const res = await manager.readRuntimeMcpResource(thread.id, "github", "repo://readme");
+    assert.equal(res.contents[0]?.text, "# hello");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
 });
 
 test("codex native session ops: rename, archive, delete, revert, shell and fork", async () => {
@@ -2331,20 +2385,28 @@ test("executor reverts codex turns natively, rolls checkpoints back through thre
       (e: Error & { statusCode?: number }) => e.statusCode === 400,
     );
 
-    // Checkpoint rollback prefers the native revert when the checkpointed run
-    // recorded its provider turn id.
+    // Checkpoint rollback restores working-tree files from the Git snapshot AND
+    // also reverts Codex's persisted dialogue via thread/revert.
+    const snap = createInvisibleCheckpoint(repo.dir, thread.id, claimed.id);
+    assert.ok(snap, "git checkpoint created");
+    writeFileSync(join(repo.dir, "hello.txt"), "dirty-after-checkpoint\n", "utf8");
     const cp = recordThreadCheckpoint(db, {
       threadId: thread.id,
       runId: claimed.id,
-      refName: "refs/conflux/checkpoints/x/1",
-      treeSha: "t",
-      commitSha: "c",
+      refName: snap.refName,
+      treeSha: snap.treeSha,
+      commitSha: snap.commitSha,
     });
     assert.deepEqual(await manager.rollbackCheckpoint(thread.id, cp.id), {
       ok: true,
       checkpoint_id: cp.id,
       mode: "native",
     });
+    assert.equal(
+      existsSync(join(repo.dir, "hello.txt")),
+      false,
+      "untracked files created after checkpoint must be removed via Git even when Codex thread/revert runs",
+    );
     assert.ok(listThreadEvents(db, thread.id).some((e) => e.payload.phase === "checkpoint_restored"));
   } finally {
     await manager.shutdown();
@@ -2503,8 +2565,16 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
     },
   };
   const loaded: unknown[] = [];
+  const existingCwd = realpathSync(tmpdir());
+  // Non-existent cwd is rejected cleanly.
+  const missingCwd = await prewarmClaudeIdleProcess(
+    { cwd: join(existingCwd, `nope-${Date.now()}`) },
+    { disabled: false, loadPrewarm: async () => (() => spare as never) as never },
+  );
+  assert.equal(missingCwd.prewarmed, false);
+
   const res = await prewarmClaudeIdleProcess(
-    { cwd: "/repo", model: "claude-opus-4-6" },
+    { cwd: existingCwd, model: "claude-opus-4-6" },
     {
       disabled: false,
       loadPrewarm: async () => {
@@ -2521,7 +2591,7 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
     {
       options: {
         settingSources: ["user", "project", "local"],
-        cwd: "/repo",
+        cwd: existingCwd,
         model: "claude-opus-4-6",
       },
     },

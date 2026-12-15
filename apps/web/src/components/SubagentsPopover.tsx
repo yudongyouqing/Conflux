@@ -59,6 +59,7 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const loadSeqRef = useRef(0);
   // Live subagent progress rides the same rows because the server joins its
   // task tracker into the response; the panel open just refreshes faster.
   const subagentsQuery = useQuery({
@@ -71,6 +72,7 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   });
 
   const close = () => {
+    loadSeqRef.current += 1;
     setOpen(false);
     setSelected(null);
     setMessages([]);
@@ -79,21 +81,25 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
 
   const load = async (agentId: string) => {
     if (selected === agentId) {
+      loadSeqRef.current += 1;
       setSelected(null);
       setMessages([]);
       return;
     }
+    const seq = ++loadSeqRef.current;
     setSelected(agentId);
     setMessages([]);
     setError(null);
     setMessagesLoading(true);
     try {
       const res = await api.getThreadSubagentMessages(threadId, agentId);
+      if (loadSeqRef.current !== seq) return;
       setMessages(res.messages);
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setMessagesLoading(false);
+      if (loadSeqRef.current === seq) setMessagesLoading(false);
     }
   };
 

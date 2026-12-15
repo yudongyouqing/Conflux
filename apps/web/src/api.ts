@@ -82,6 +82,7 @@ import {
   type ThreadAgentsResponse,
   type ThreadBackgroundTasksResponse,
   type ThreadCompactResponse,
+  type ThreadAccountResponse,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
   type ThreadCommandsResponse,
@@ -97,6 +98,7 @@ import {
   type ThreadMcpServerActionResponse,
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
+  type ThreadReviewResponse,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadMcpServersResponse,
@@ -276,9 +278,58 @@ export const api = {
     initial_prompt?: string | null;
     agent?: string | null;
     agents?: Record<string, RuntimeAgentDefinition> | null;
+    max_budget_usd?: number | null;
+    max_turns?: number | null;
+    fallback_model?: string | null;
+    thinking_display?: string | null;
+    additional_dirs?: string[] | null;
+    sandbox_enabled?: boolean;
+    output_schema?: Record<string, unknown> | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
+  getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  startThreadReview: (
+    id: string,
+    target:
+      | { type: "uncommitted" }
+      | { type: "base_branch"; branch: string }
+      | { type: "commit"; sha: string }
+      | { type: "custom"; instructions: string },
+  ) =>
+    request<ThreadReviewResponse>(`/threads/${id}/review`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+  setThreadThinking: (
+    id: string,
+    body: {
+      max_thinking_tokens?: number | null;
+      thinking_display?: "summarized" | "omitted" | "highlights" | null;
+    },
+  ) =>
+    request<{ ok: boolean; supported: boolean; thread: AgentThread }>(`/threads/${id}/thinking`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyThreadFlagSettings: (id: string, settings: Record<string, unknown>) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/flag-settings`, {
+      method: "POST",
+      body: JSON.stringify({ settings }),
+    }),
+  respondElicitation: (
+    threadId: string,
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ) =>
+    request<{ ok: true }>(
+      `/threads/${threadId}/elicitations/${encodeURIComponent(requestId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action, ...(content ? { content } : {}) }),
+      },
+    ),
   deleteThread: (id: string, removeWorktree = false) =>
     request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
       method: "DELETE",
@@ -798,7 +849,7 @@ export const api = {
   backgroundThreadTasks: (id: string, toolUseId?: string) =>
     request<ThreadBackgroundTasksResponse>(`/threads/${id}/tasks/background`, {
       method: "POST",
-      body: JSON.stringify(toolUseId ? { toolUseId } : {}),
+      body: JSON.stringify(toolUseId ? { tool_use_id: toolUseId } : {}),
     }),
   getThreadAgents: (id: string) =>
     request<ThreadAgentsResponse>(`/threads/${id}/agents`),
@@ -824,7 +875,7 @@ export const api = {
     ),
   mcpServerOauthLogin: (id: string, name: string) =>
     request<ThreadMcpOauthLoginResponse>(
-      `/threads/${id}/mcp-servers/${encodeURIComponent(name)}/oauth-login`,
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/oauth-login`,
       { method: "POST" },
     ),
   readThreadMcpResource: (id: string, name: string, uri: string) =>

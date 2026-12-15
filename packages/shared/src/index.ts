@@ -117,7 +117,9 @@ export type LiveEventType =
   | "tool.updated"
   | "tool.approval.requested"
   | "tool.approval.resolved"
-  | "tool.executed";
+  | "tool.executed"
+  | "thread.elicitation.requested"
+  | "thread.elicitation.resolved";
 
 export interface Project {
   id: number;
@@ -224,6 +226,21 @@ export interface AgentThread {
   tag?: string | null;
   /** Soft archive flag: archived threads stay on disk but hide from lists. */
   archived?: boolean;
+  /**
+   * Session guardrails (Claude `options.maxBudgetUsd` etc.). Null means the
+   * guardrail is off; the runtime's own defaults apply.
+   */
+  max_budget_usd?: number | null;
+  max_turns?: number | null;
+  fallback_model?: string | null;
+  /** How the runtime renders thinking blocks; `highlights` applies mid-session only. */
+  thinking_display?: ThinkingDisplayMode | null;
+  /** Extra workspace directories the runtime may access beyond `workdir`. */
+  additional_dirs?: string[] | null;
+  /** Runtime-level sandboxing (Claude `options.sandbox.enabled`). */
+  sandbox_enabled?: boolean;
+  /** Optional JSON Schema the runtime constrains final output to (Claude outputFormat). */
+  output_schema?: Record<string, unknown> | null;
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----
@@ -515,6 +532,8 @@ export interface ThreadDetailResponse {
   active_effort?: string | null;
   /** Background tasks (subagents, background shells) still running in the live session. */
   background_tasks?: LiveBackgroundTask[];
+  /** Pending MCP elicitations awaiting user input on the live session. */
+  pending_elicitations?: ThreadElicitation[];
 }
 
 // ---- Context window usage, session cost & plan rate limits ----
@@ -579,6 +598,71 @@ export interface ThreadContextUsageResponse {
   /** False when the runtime cannot report usage (stopped thread, older CLI, unsupported engine). */
   supported: boolean;
   usage: ThreadContextUsage | null;
+}
+
+// ---- MCP elicitation, account info & native review ----
+
+/** How a runtime renders thinking blocks to the host. */
+export type ThinkingDisplayMode = "summarized" | "omitted" | "highlights";
+
+/** One pending MCP elicitation (structured user-input request) on a live session. */
+export interface ThreadElicitation {
+  request_id: string;
+  runtime: RuntimeId;
+  server_name: string;
+  message: string;
+  /** `form` asks for structured input; `url` asks the user to finish a flow in a browser. */
+  mode: "form" | "url";
+  url?: string | null;
+  /** JSON Schema of the requested input (form mode only). */
+  requested_schema?: Record<string, unknown> | null;
+  turn_id?: string | null;
+  created_at: string;
+}
+
+/** Action taken on a pending elicitation. */
+export type ElicitationAction = "accept" | "decline" | "cancel";
+
+/** Authenticated account summary, normalized across runtimes. */
+export interface ThreadAccountSummary {
+  email?: string | null;
+  organization?: string | null;
+  /** Plan / subscription label as the runtime reports it (`pro`, `free`, ChatGPT planType, ...). */
+  plan?: string | null;
+  /** How the session authenticated (`apiKey`, `chatgpt`, OAuth token source, ...). */
+  auth_mode?: string | null;
+  /** Claude API backend (`firstParty`, `bedrock`, `vertex`, ...). */
+  api_provider?: string | null;
+  /** Codex workspace display name, when the account reports one. */
+  workspace?: string | null;
+}
+
+export interface ThreadAccountResponse {
+  thread_id: string;
+  /** False when the runtime cannot report account info (stopped thread, unsupported engine). */
+  supported: boolean;
+  account: ThreadAccountSummary | null;
+  /** Plan rate-limit windows as the runtime last reported them. */
+  rate_limits: ThreadRateLimitInfo[];
+  /** Codex token usage summary, when the runtime reports one. */
+  usage?: Record<string, unknown> | null;
+}
+
+/** Target of a native Codex code review. */
+export type ThreadReviewTarget =
+  | { type: "uncommitted" }
+  | { type: "base_branch"; branch: string }
+  | { type: "commit"; sha: string }
+  | { type: "custom"; instructions: string };
+
+export interface ThreadReviewResponse {
+  thread_id: string;
+  turn_id: string | null;
+  /** Provider thread that runs the review; inline reviews reuse the source thread. */
+  review_thread_id: string | null;
+  ok: boolean;
+  supported: boolean;
+  message?: string;
 }
 
 export interface ThreadCompactResponse {
@@ -713,6 +797,7 @@ export interface LiveBackgroundTask {
   task_id: string;
   description: string;
   task_type?: string | null;
+  subagent_type?: string | null;
   status: "running" | "completed" | "failed" | "stopped";
   /** Epoch milliseconds when the task registered; null when unknown. */
   started_at_ms: number | null;
@@ -1186,6 +1271,12 @@ export interface WorkflowStepDefinition {
    * `{{steps.<key>.output}}` before invocation. Empty string means `{}`.
    */
   tool_input_json?: string | null;
+  /**
+   * Agent step only: plain JSON Schema the agent's final output is constrained
+   * to (Claude `options.outputFormat`, ACP `--json-schema`). Runtimes without
+   * structured-output support ignore it.
+   */
+  output_schema?: Record<string, unknown> | null;
 }
 
 export interface WorkflowDefinition {
@@ -1217,6 +1308,8 @@ export interface WorkflowStepState {
   completed_at: string | null;
   tool_name: string | null;
   tool_input_json: string | null;
+  /** JSON Schema this agent step's output is constrained to, when one was set. */
+  output_schema?: Record<string, unknown> | null;
 }
 
 export interface WorkflowRun {

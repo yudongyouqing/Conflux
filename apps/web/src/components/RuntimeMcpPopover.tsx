@@ -147,16 +147,22 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
 
   const refresh = () => void qc.invalidateQueries({ queryKey: ["thread-mcp-servers", threadId] });
 
-  const run = async (key: string, action: () => Promise<unknown>, successMessage: string) => {
-    if (busyKey !== null) return;
+  const run = async (
+    key: string,
+    action: () => Promise<unknown>,
+    successMessage: string,
+  ): Promise<boolean> => {
+    if (busyKey !== null) return false;
     setBusyKey(key);
     setError(null);
     setNotice(null);
     try {
       await action();
       setNotice(successMessage);
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusyKey(null);
       refresh();
@@ -164,8 +170,11 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
   };
 
   /** Replace the session's dynamic server set with the panel's current one. */
-  const applyDynamicServers = async (next: Record<string, RuntimeMcpServerConfig>, successMessage: string) => {
-    await run(
+  const applyDynamicServers = async (
+    next: Record<string, RuntimeMcpServerConfig>,
+    successMessage: string,
+  ): Promise<boolean> => {
+    return run(
       "set-servers",
       async () => {
         const res = await api.setThreadMcpServers(threadId, next);
@@ -206,9 +215,11 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
     void applyDynamicServers(
       { ...dynamicServers, [name]: config },
       `已添加 ${name}`,
-    ).then(() => {
-      setDraft(EMPTY_DRAFT);
-      setShowAddForm(false);
+    ).then((ok) => {
+      if (ok) {
+        setDraft(EMPTY_DRAFT);
+        setShowAddForm(false);
+      }
     });
   };
 
@@ -348,30 +359,32 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                       {server.name}
                     </span>
                     <span className="shrink-0 text-2xs text-ink-muted">{badge.label}</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={enabledOn}
-                      aria-label={`${enabledOn ? "停用" : "启用"} ${server.name}`}
-                      data-testid={`mcp-toggle-${server.name}`}
-                      disabled={rowBusy}
-                      onClick={() =>
-                        void run(
-                          server.name,
-                          () => api.toggleThreadMcpServer(threadId, server.name, !enabledOn),
-                          `${server.name} 已${enabledOn ? "停用" : "启用"}`,
-                        )
-                      }
-                      className={`relative h-4 w-7 shrink-0 rounded-full transition-colors disabled:opacity-45 ${
-                        enabledOn ? "bg-accent" : "bg-tile-active"
-                      }`}
-                    >
-                      <span
-                        className={`absolute left-0.5 top-0.5 h-3 w-3 rounded-full transition-transform ${
-                          enabledOn ? "translate-x-3 bg-on-accent" : "translate-x-0 bg-ink"
+                    {isClaude && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabledOn}
+                        aria-label={`${enabledOn ? "停用" : "启用"} ${server.name}`}
+                        data-testid={`mcp-toggle-${server.name}`}
+                        disabled={rowBusy}
+                        onClick={() =>
+                          void run(
+                            server.name,
+                            () => api.toggleThreadMcpServer(threadId, server.name, !enabledOn),
+                            `${server.name} 已${enabledOn ? "停用" : "启用"}`,
+                          )
+                        }
+                        className={`relative h-4 w-7 shrink-0 rounded-full transition-colors disabled:opacity-45 ${
+                          enabledOn ? "bg-accent" : "bg-tile-active"
                         }`}
-                      />
-                    </button>
+                      >
+                        <span
+                          className={`absolute left-0.5 top-0.5 h-3 w-3 rounded-full transition-transform ${
+                            enabledOn ? "translate-x-3 bg-on-accent" : "translate-x-0 bg-ink"
+                          }`}
+                        />
+                      </button>
+                    )}
                   </div>
                   <div className="mt-1 flex items-center gap-2 pl-3.5">
                     <span className="min-w-0 flex-1 truncate text-2xs text-ink-faint">
@@ -395,7 +408,14 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                               const res = await api.mcpServerOauthLogin(threadId, server.name);
                               if (!res.supported) throw new Error("当前会话不支持 MCP OAuth 登录");
                               if (res.authorization_url) {
-                                window.open(res.authorization_url, "_blank", "noopener,noreferrer");
+                                try {
+                                  const parsed = new URL(res.authorization_url);
+                                  if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+                                    window.open(parsed.href, "_blank", "noopener,noreferrer");
+                                  }
+                                } catch {
+                                  // ignore unsafe/malformed OAuth URL
+                                }
                               }
                               return res;
                             },

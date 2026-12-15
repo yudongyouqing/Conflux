@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { basename, dirname, resolve } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import {
   clipTail,
   splitModelEffort,
@@ -7,6 +8,7 @@ import {
   type AgentThread,
   type ApprovalMode,
   type CliModelOption,
+  type ElicitationAction,
   type ForkHandoffResult,
   type LiveBackgroundTask,
   type ManagedDeliveryMode,
@@ -17,10 +19,12 @@ import {
   type RuntimeMcpServerConfig,
   type SubagentMessage,
   type SubagentSummary,
+  type ThreadAccountResponse,
   type ThreadBackgroundTasksResponse,
   type ThreadContextUsage,
   type ThreadContextUsageResponse,
   type ThreadDetailResponse,
+  type ThreadElicitation,
   type ThreadEventType,
   type ThreadForkResponse,
   type ThreadLiveFrame,
@@ -33,12 +37,15 @@ import {
   type ThreadOrigin,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
+  type ThreadReviewResponse,
+  type ThreadReviewTarget,
   type ThreadRevertResponse,
   type ThreadRewindFilesResponse,
   type ThreadRun,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadAgentsResponse,
+  type ThinkingDisplayMode,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
@@ -58,6 +65,7 @@ import type {
 } from "../managed/adapter.js";
 import { codexAdapter } from "../managed-codex/adapter.js";
 import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
+import { sanitizeElicitationContent, sanitizeFlagSettings } from "../managed-claude/sdk-connection.js";
 import {
   createClaudeOfflineSession,
   logSessionSyncFailure,
@@ -102,6 +110,7 @@ import {
   heartbeatThread,
   insertThread,
   isReadOnlyDelegatedThread,
+  isThinkingDisplayMode,
   isValidRuntime,
   listPendingThreadApprovals,
   listQueuedRunIds,
@@ -131,6 +140,8 @@ export type TurnFinalizedListener = (info: {
   state: "completed" | "failed" | "interrupted";
   finalText: string | null;
   errorCode: string | null;
+  /** Structured output the runtime returned for the turn (JSON Schema mode); null when none. */
+  structuredOutput: unknown;
 }) => void;
 
 const turnFinalizedListeners = new Set<TurnFinalizedListener>();
@@ -176,6 +187,13 @@ interface LiveThreadProcess {
   deferred: RawFrame[];
   agentTexts: string[];
   liveApprovals: Map<number, number | string>;
+  /** Pending MCP elicitations keyed by their host-visible request id. */
+  pendingElicitations: Map<
+    string,
+    { rpcId: number | string; elicitation: ThreadElicitation; timer: NodeJS.Timeout | null }
+  >;
+  /** Structured output carried by the active turn's result frame, if any. */
+  lastStructuredOutput: unknown;
   discoveredModels?: string[];
   discoveredModelOptions?: CliModelOption[];
   activeModel?: string | null;
@@ -297,11 +315,148 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
     extra_env: thread.extra_env,
     agent: thread.agent ?? null,
     agents: thread.agents ?? null,
+    max_budget_usd: thread.max_budget_usd ?? null,
+    max_turns: thread.max_turns ?? null,
+    fallback_model: thread.fallback_model ?? null,
+    thinking_display: thread.thinking_display ?? null,
+    additional_directories: thread.additional_dirs ?? null,
+    sandbox_enabled: thread.sandbox_enabled === true,
+    output_schema: thread.output_schema ?? null,
   };
 }
 
 /** Agent definition names the runtime accepts (letters, digits, dashes, dots). */
 const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,127}$/;
+
+/** Host-side ceiling for an unanswered elicitation; the MCP server usually times out first. */
+const ELICITATION_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * Validate optional session guardrails shared by Items 10/11. Throws a 400
+ * error carrying the offending field; a `null`/absent value passes untouched.
+ */
+function sanitizeGuardrails(input: {
+  max_budget_usd?: number | null;
+  max_turns?: number | null;
+  fallback_model?: string | null;
+  thinking_display?: string | null;
+  additional_dirs?: string[] | null;
+  sandbox_enabled?: boolean;
+}): {
+  maxBudgetUsd: number | null;
+  maxTurns: number | null;
+  fallbackModel: string | null;
+  thinkingDisplay: ThinkingDisplayMode | null;
+  additionalDirs: string[] | null;
+  sandboxEnabled: boolean;
+} {
+  const bad = (field: string, reason: string) =>
+    errorWithStatus(`无效的 ${field}：${reason}`, 400);
+  if (
+    input.max_budget_usd !== null &&
+    input.max_budget_usd !== undefined &&
+    (typeof input.max_budget_usd !== "number" ||
+      !Number.isFinite(input.max_budget_usd) ||
+      input.max_budget_usd <= 0 ||
+      input.max_budget_usd > 10_000)
+  ) {
+    throw bad("max_budget_usd", "必须为 0-10000 之间的数值");
+  }
+  if (
+    input.max_turns !== null &&
+    input.max_turns !== undefined &&
+    (typeof input.max_turns !== "number" ||
+      !Number.isInteger(input.max_turns) ||
+      input.max_turns < 1 ||
+      input.max_turns > 1000)
+  ) {
+    throw bad("max_turns", "必须为 1-1000 之间的整数");
+  }
+  if (
+    input.fallback_model !== null &&
+    input.fallback_model !== undefined &&
+    (typeof input.fallback_model !== "string" || input.fallback_model.trim().length > 128)
+  ) {
+    throw bad("fallback_model", "必须为不超过 128 字符的模型名");
+  }
+  if (
+    input.thinking_display !== null &&
+    input.thinking_display !== undefined &&
+    !isThinkingDisplayMode(input.thinking_display)
+  ) {
+    throw bad("thinking_display", "必须为 summarized | omitted | highlights");
+  }
+  let additionalDirs: string[] | null = null;
+  if (input.additional_dirs !== null && input.additional_dirs !== undefined) {
+    if (!Array.isArray(input.additional_dirs) || input.additional_dirs.length > 16) {
+      throw bad("additional_dirs", "必须为不超过 16 条的目录数组");
+    }
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    for (const raw of input.additional_dirs) {
+      if (typeof raw !== "string" || !raw.trim()) throw bad("additional_dirs", "目录不能为空");
+      const dir = raw.trim();
+      if (dir.includes("\0")) throw bad("additional_dirs", "目录不能包含空字节");
+      if (dir.length > 1024) throw bad("additional_dirs", "单个目录路径过长");
+      if (!isAbsolute(dir) || /^[a-zA-Z]:(?![\\/])/.test(dir)) {
+        throw bad("additional_dirs", `必须为绝对路径：${dir}`);
+      }
+      // Existing directories only, canonicalized via realpathSync so symlinks
+      // cannot hide the true target directory.
+      const resolved = resolve(dir);
+      let real: string;
+      let stat: ReturnType<typeof statSync>;
+      try {
+        real = realpathSync(resolved);
+        stat = statSync(real);
+      } catch {
+        throw bad("additional_dirs", `目录不存在：${dir}`);
+      }
+      if (!stat.isDirectory()) throw bad("additional_dirs", `不是目录：${dir}`);
+      if (!seen.has(real)) {
+        seen.add(real);
+        dirs.push(real);
+      }
+    }
+    additionalDirs = dirs.length > 0 ? dirs : null;
+  }
+  if (input.sandbox_enabled !== undefined && typeof input.sandbox_enabled !== "boolean") {
+    throw bad("sandbox_enabled", "必须为布尔值");
+  }
+  return {
+    maxBudgetUsd: input.max_budget_usd ?? null,
+    maxTurns: input.max_turns ?? null,
+    fallbackModel:
+      typeof input.fallback_model === "string" ? input.fallback_model.trim() || null : null,
+    thinkingDisplay: isThinkingDisplayMode(input.thinking_display) ? input.thinking_display : null,
+    additionalDirs,
+    sandboxEnabled: input.sandbox_enabled === true,
+  };
+}
+
+const MAX_OUTPUT_SCHEMA_BYTES = 32 * 1024;
+
+/** Validate an optional JSON Schema object (plain JSON, object-shaped, <= 32 KB). */
+function sanitizeOutputSchema(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw errorWithStatus("无效的 output_schema：必须为 JSON 对象", 400);
+  }
+  try {
+    const serialized = JSON.stringify(raw);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_OUTPUT_SCHEMA_BYTES) {
+      throw errorWithStatus("无效的 output_schema：序列化体积超过 32 KB 上限", 400);
+    }
+    // Round-trip guards against non-JSON values (undefined, functions, ...).
+    const roundtripped = JSON.parse(serialized) as Record<string, unknown>;
+    return typeof roundtripped === "object" && roundtripped !== null && !Array.isArray(roundtripped)
+      ? roundtripped
+      : null;
+  } catch (err) {
+    if (err instanceof Error && (err as { statusCode?: number }).statusCode === 400) throw err;
+    throw errorWithStatus("无效的 output_schema：必须为可序列化的 JSON 对象", 400);
+  }
+}
 
 /** Validate and cap inbound subagent definitions; returns null when none survive. */
 function sanitizeAgentDefinitions(
@@ -461,6 +616,10 @@ export class ThreadManager {
         : {}),
       // Recovered on reload so background work started earlier is still stoppable.
       ...(live && live.tasks.size > 0 ? { background_tasks: [...live.tasks.values()] } : {}),
+      // Pending MCP elicitations of the live session (in-memory only).
+      ...(live && live.pendingElicitations.size > 0
+        ? { pending_elicitations: [...live.pendingElicitations.values()].map((e) => e.elicitation) }
+        : {}),
       ...(modelOptions && modelOptions.length > 0 ? { model_options: modelOptions } : {}),
       ...(activeModel ? { active_model: activeModel } : {}),
       ...(activeEffort ? { active_effort: activeEffort } : {}),
@@ -499,15 +658,27 @@ export class ThreadManager {
      * orchestrator that spawned them.
      */
     read_only?: boolean;
+    /** Session guardrails (Claude options / ACP flags). */
+    max_budget_usd?: number | null;
+    max_turns?: number | null;
+    fallback_model?: string | null;
+    thinking_display?: string | null;
+    additional_dirs?: string[] | null;
+    sandbox_enabled?: boolean;
+    /** Optional JSON Schema constraining the agent's structured output. */
+    output_schema?: Record<string, unknown> | null;
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
       throw Object.assign(new Error(`unsupported runtime: ${input.runtime}`), { statusCode: 400 });
     }
-    const agent = input.agent?.trim().slice(0, 128) || null;
-    const agents = sanitizeAgentDefinitions(input.agents);
-    if (input.agent !== undefined && input.agent !== null && input.agent.trim() && !agent) {
+    const rawAgent = typeof input.agent === "string" ? input.agent.trim() : "";
+    if (rawAgent && !AGENT_NAME_RE.test(rawAgent)) {
       throw errorWithStatus("无效的主 Agent 名称", 400);
     }
+    const agent = rawAgent || null;
+    const agents = sanitizeAgentDefinitions(input.agents);
+    const guardrails = sanitizeGuardrails(input);
+    const outputSchema = sanitizeOutputSchema(input.output_schema);
     let project = input.project_id ? getProject(this.db, input.project_id) : null;
     if (input.project_id && !project) {
       throw Object.assign(new Error("project not found"), { statusCode: 404 });
@@ -571,6 +742,13 @@ export class ThreadManager {
       agent,
       parent_thread_id: input.parent_thread_id ?? null,
       origin: input.origin ?? "managed",
+      max_budget_usd: guardrails.maxBudgetUsd,
+      max_turns: guardrails.maxTurns,
+      fallback_model: guardrails.fallbackModel,
+      thinking_display: guardrails.thinkingDisplay,
+      additional_dirs: guardrails.additionalDirs,
+      sandbox_enabled: guardrails.sandboxEnabled,
+      output_schema: outputSchema,
     });
     // Subagent definitions travel with the launch spec only; keeping them on
     // the in-memory row hands them to spawnAndAttach without a schema change.
@@ -609,6 +787,9 @@ export class ThreadManager {
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
     const live = this.live.get(threadId);
     if (live) {
+      // Cancel elicitations while this connection still owns the thread, so
+      // the runtime gets its response and listeners see the resolved event.
+      this.clearPendingElicitations(live, "thread stopped");
       this.live.delete(threadId);
       const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
       if (inFlightId !== null) {
@@ -945,24 +1126,12 @@ export class ThreadManager {
     }
 
     if (command === "review") {
-      await live.proc.conn.request("review/start", {
-        threadId: live.providerThreadId,
-        ...(args ? { instructions: args } : {}),
-      });
-      const ev = appendThreadEvent(this.db, {
-        threadId,
-        runId: live.activeTurn?.runId ?? null,
-        type: "status",
-        payload: {
-          phase: "review",
-          text: args ? `已触发 Codex 原生 Review: ${args}` : "已触发 Codex 原生 Review (/review)",
-        },
-      });
-      publishLiveEvent({
-        type: "thread.event",
-        thread_id: threadId,
-        payload: { event: ev },
-      });
+      // `/review <args>` maps its free text onto the protocol's custom target;
+      // a bare `/review` reviews the uncommitted changes.
+      const target: ThreadReviewTarget = args.trim()
+        ? { type: "custom", instructions: args.trim() }
+        : { type: "uncommitted" };
+      await this.startThreadReview(threadId, target);
       return {
         handled: true,
         mode: "native_rpc",
@@ -1040,6 +1209,223 @@ export class ThreadManager {
     };
   }
 
+  /** Account summary and plan rate limits of the live session's runtime. */
+  async getThreadAccount(threadId: string): Promise<ThreadAccountResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.getAccountInfo) {
+      return { thread_id: threadId, supported: false, account: null, rate_limits: [], usage: null };
+    }
+    try {
+      const res = await live.adapter.getAccountInfo(live.proc.conn, live.providerThreadId);
+      if (!res || this.live.get(threadId) !== live) {
+        return {
+          thread_id: threadId,
+          supported: false,
+          account: null,
+          rate_limits: [],
+          usage: null,
+        };
+      }
+      // Fold freshly reported rate limits into the live usage snapshot so the
+      // usage popover and the account panel agree.
+      if (res.rate_limits.length > 0) {
+        this.applyRateLimits(live, res.rate_limits);
+        this.publishUsageFrame(live);
+      }
+      return { thread_id: threadId, ...res };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return {
+          thread_id: threadId,
+          supported: false,
+          account: null,
+          rate_limits: [],
+          usage: null,
+        };
+      }
+      throw err;
+    }
+  }
+
+  /** Start a native code review on a live Codex thread. */
+  async startThreadReview(
+    threadId: string,
+    target: ThreadReviewTarget,
+  ): Promise<ThreadReviewResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.startReview) {
+      throw errorWithStatus("仅运行中的 Codex 会话支持原生代码评审", 409);
+    }
+    if (live.activeTurn || live.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再触发评审", 409);
+    }
+    let res: { turnId: string | null; reviewThreadId: string | null };
+    try {
+      res = await live.adapter.startReview(live.proc.conn, live.providerThreadId, target);
+    } catch (err) {
+      throw errorWithStatus(`触发评审失败：${errText(err)}`, 409);
+    }
+    const label =
+      target.type === "uncommitted"
+        ? "未提交变更"
+        : target.type === "base_branch"
+          ? `基准分支 ${target.branch}`
+          : target.type === "commit"
+            ? `提交 ${target.sha.slice(0, 12)}`
+            : "自定义指令";
+    const run = createThreadRun(this.db, {
+      threadId,
+      prompt: `/review ${label}`,
+    });
+    if (res.turnId) {
+      updateThreadRun(this.db, run.id, { state: "running", turn_id: res.turnId });
+      updateThread(this.db, threadId, { state: "running", active_turn_id: res.turnId });
+      live.activeTurn = {
+        runId: run.id,
+        turnId: res.turnId,
+      };
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: run.id,
+      type: "status",
+      payload: {
+        phase: "review",
+        text: `已触发 Codex 原生评审：${label}`,
+        ...(res.turnId ? { turnId: res.turnId } : {}),
+      },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live.projectId,
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return {
+      thread_id: threadId,
+      turn_id: res.turnId,
+      review_thread_id: res.reviewThreadId,
+      ok: true,
+      supported: true,
+    };
+  }
+
+  /** Adjust thinking budget and/or display mode on a live Claude session. */
+  async setThreadThinking(
+    threadId: string,
+    opts: {
+      max_thinking_tokens?: number | null;
+      thinking_display?: ThinkingDisplayMode | null;
+    },
+  ): Promise<{ ok: boolean; supported: boolean; thread: AgentThread }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const touchTokens = opts.max_thinking_tokens !== undefined;
+    const touchDisplay = opts.thinking_display !== undefined;
+    if (!touchTokens && !touchDisplay) {
+      throw errorWithStatus("至少提供 max_thinking_tokens 或 thinking_display 之一", 400);
+    }
+    if (
+      touchTokens &&
+      opts.max_thinking_tokens !== null &&
+      (typeof opts.max_thinking_tokens !== "number" ||
+        !Number.isInteger(opts.max_thinking_tokens) ||
+        opts.max_thinking_tokens < 0 ||
+        opts.max_thinking_tokens > 1_000_000)
+    ) {
+      throw errorWithStatus("max_thinking_tokens 必须为 0-1000000 之间的整数或 null", 400);
+    }
+    if (
+      touchDisplay &&
+      opts.thinking_display !== null &&
+      !isThinkingDisplayMode(opts.thinking_display)
+    ) {
+      throw errorWithStatus("thinking_display 必须为 summarized | omitted | highlights 或 null", 400);
+    }
+    // Persist the display choice so resumes and reloads keep it.
+    const updated = updateThread(this.db, threadId, {
+      ...(touchDisplay ? { thinking_display: opts.thinking_display ?? null } : {}),
+    })!;
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.setThinking) {
+      return { ok: false, supported: false, thread: this.decorateThread(updated) };
+    }
+    let applied: boolean;
+    try {
+      applied = await live.adapter.setThinking(live.proc.conn, live.providerThreadId, {
+        maxThinkingTokens: opts.max_thinking_tokens ?? null,
+        thinkingDisplay: opts.thinking_display ?? null,
+        touchTokens,
+        touchDisplay,
+      });
+    } catch (err) {
+      throw errorWithStatus(`设置思考显示失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: {
+        phase: "thinking_updated",
+        ...(touchTokens ? { maxThinkingTokens: opts.max_thinking_tokens ?? null } : {}),
+        ...(touchDisplay ? { thinkingDisplay: opts.thinking_display ?? null } : {}),
+      },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live.projectId,
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: live.projectId,
+      thread_id: threadId,
+      payload: { action: "thinking_updated", thread: this.decorateThread(updated) },
+    });
+    return { ok: applied, supported: true, thread: this.decorateThread(updated) };
+  }
+
+  /** Merge settings into the flag-settings layer of a live Claude session. */
+  async applyThreadFlagSettings(
+    threadId: string,
+    settings: Record<string, unknown>,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      throw errorWithStatus("settings 必须为对象", 400);
+    }
+    const safeSettings = sanitizeFlagSettings(settings);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.applyFlagSettings) {
+      return { ok: false, supported: false };
+    }
+    let applied: boolean;
+    try {
+      applied = await live.adapter.applyFlagSettings(live.proc.conn, live.providerThreadId, safeSettings);
+    } catch (err) {
+      throw errorWithStatus(`应用设置失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "flag_settings_applied", keys: Object.keys(safeSettings).slice(0, 32) },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live.projectId,
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { ok: applied, supported: true };
+  }
+
   /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
   async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
     const thread = getThread(this.db, threadId);
@@ -1094,8 +1480,11 @@ export class ThreadManager {
     serverName: string,
   ): Promise<ThreadMcpServerActionResponse> {
     const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    if (!live.adapter.mcpReconnect) {
+      throw errorWithStatus("当前会话不支持重连 MCP 服务器", 409);
+    }
     try {
-      await live.adapter.mcpReconnect!(live.proc.conn, live.providerThreadId, serverName);
+      await live.adapter.mcpReconnect(live.proc.conn, live.providerThreadId, serverName);
     } catch (err) {
       throw errorWithStatus(`MCP 重连失败：${errText(err)}`, 409);
     }
@@ -1109,8 +1498,11 @@ export class ThreadManager {
     enabled: boolean,
   ): Promise<ThreadMcpServerActionResponse> {
     const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    if (!live.adapter.mcpToggle) {
+      throw errorWithStatus("当前会话不支持启用/禁用单个 MCP 服务器", 409);
+    }
     try {
-      await live.adapter.mcpToggle!(live.proc.conn, live.providerThreadId, serverName, enabled);
+      await live.adapter.mcpToggle(live.proc.conn, live.providerThreadId, serverName, enabled);
     } catch (err) {
       throw errorWithStatus(`MCP 切换失败：${errText(err)}`, 409);
     }
@@ -1176,7 +1568,7 @@ export class ThreadManager {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
-    if (!live || !live.adapter.mcpStatus || !live.adapter.mcpReconnect || !live.adapter.mcpToggle) {
+    if (!live || !live.adapter.mcpStatus) {
       throw errorWithStatus("当前会话不支持运行时 MCP 管理", 409);
     }
     const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
@@ -1319,19 +1711,44 @@ export class ThreadManager {
       return { thread_id: threadId, supported: true, subagents: [] };
     }
     const live = this.live.get(threadId);
-    const subagents: SubagentSummary[] = ids.map((agentId) => {
+    const seen = new Set<string>();
+    const subagents: SubagentSummary[] = [];
+    // Include running/tracked live subagents even before their transcript hits disk.
+    if (live) {
+      for (const task of live.tasks.values()) {
+        if (task.task_type && task.task_type !== "subagent" && task.task_type !== "agent" && !task.subagent_type) {
+          continue;
+        }
+        seen.add(task.task_id);
+        subagents.push({
+          agent_id: task.task_id,
+          status: task.status,
+          ...(task.subagent_type ? { agent_type: task.subagent_type } : {}),
+          ...(task.description ? { description: task.description } : {}),
+          ...(task.summary ? { summary: task.summary } : {}),
+          ...(task.last_tool_name ? { last_tool_name: task.last_tool_name } : {}),
+          ...(task.started_at_ms !== null && task.started_at_ms !== undefined
+            ? { started_at_ms: task.started_at_ms }
+            : {}),
+        });
+      }
+    }
+    for (const agentId of ids) {
+      if (seen.has(agentId)) continue;
+      seen.add(agentId);
       const task = live?.tasks.get(agentId);
-      return {
+      subagents.push({
         agent_id: agentId,
         status: task ? task.status : null,
+        ...(task?.subagent_type ? { agent_type: task.subagent_type } : {}),
         ...(task?.description ? { description: task.description } : {}),
         ...(task?.summary ? { summary: task.summary } : {}),
         ...(task?.last_tool_name ? { last_tool_name: task.last_tool_name } : {}),
         ...(task?.started_at_ms !== null && task?.started_at_ms !== undefined
           ? { started_at_ms: task.started_at_ms }
           : {}),
-      };
-    });
+      });
+    }
     return { thread_id: threadId, supported: true, subagents };
   }
 
@@ -1465,10 +1882,21 @@ export class ThreadManager {
         serverName,
       );
       if (!res) return { ok: false, supported: false };
+      let safeAuthUrl: string | null = null;
+      if (typeof res.authorizationUrl === "string" && res.authorizationUrl.trim()) {
+        try {
+          const parsed = new URL(res.authorizationUrl.trim());
+          if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+            safeAuthUrl = parsed.href;
+          }
+        } catch {
+          safeAuthUrl = null;
+        }
+      }
       return {
         ok: true,
         supported: true,
-        authorization_url: res.authorizationUrl,
+        authorization_url: safeAuthUrl,
         login_id: res.loginId,
       };
     } catch (err) {
@@ -1513,8 +1941,7 @@ export class ThreadManager {
   async tagThread(threadId: string, tag: string | null): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
-    const next = tag === null ? null : tag.trim().slice(0, 64);
-    if (tag !== null && tag.trim() && !next) throw errorWithStatus("无效的标签", 400);
+    const next = tag === null ? null : tag.trim().slice(0, 64) || null;
     const updated = this.decorateThread(updateThread(this.db, threadId, { tag: next })!);
     if (thread.provider_thread_id && thread.runtime === "claude") {
       void this.claudeOffline()
@@ -1534,32 +1961,36 @@ export class ThreadManager {
   async setThreadArchived(threadId: string, archived: boolean): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
+    // Sync archive/unarchive on a live provider connection BEFORE stopThread
+    // tears down the transport (Codex thread/archive requires a live RPC pipe).
+    const liveBeforeStop = this.live.get(threadId);
+    let syncedOnLive = false;
+    if (liveBeforeStop && liveBeforeStop.adapter.setSessionArchived) {
+      syncedOnLive = true;
+      try {
+        await liveBeforeStop.adapter.setSessionArchived(
+          liveBeforeStop.proc.conn,
+          liveBeforeStop.providerThreadId,
+          archived,
+        );
+      } catch (err) {
+        logSessionSyncFailure("archive", threadId, err);
+      }
+    }
     if (archived && this.live.has(threadId)) {
       await this.stopThread(threadId);
     }
     const updated = this.decorateThread(updateThread(this.db, threadId, { archived })!);
-    if (thread.provider_thread_id) {
+    if (!syncedOnLive && thread.provider_thread_id && thread.runtime === "claude") {
       void (async () => {
-        const live = this.live.get(threadId);
-        if (live && live.adapter.setSessionArchived) {
-          try {
-            await live.adapter.setSessionArchived(live.proc.conn, live.providerThreadId, archived);
-            return;
-          } catch (err) {
-            logSessionSyncFailure("archive", threadId, err);
-            return;
-          }
-        }
-        if (thread.runtime === "claude") {
-          try {
-            await this.claudeOffline()?.setArchived?.(
-              thread.workdir,
-              thread.provider_thread_id!,
-              archived,
-            );
-          } catch (err) {
-            logSessionSyncFailure("archive", threadId, err);
-          }
+        try {
+          await this.claudeOffline()?.setArchived?.(
+            thread.workdir,
+            thread.provider_thread_id!,
+            archived,
+          );
+        } catch (err) {
+          logSessionSyncFailure("archive", threadId, err);
         }
       })();
     }
@@ -1750,6 +2181,13 @@ export class ThreadManager {
       instructions: source.instructions,
       extra_env: source.extra_env,
       agent: source.agent ?? null,
+      max_budget_usd: source.max_budget_usd ?? null,
+      max_turns: source.max_turns ?? null,
+      fallback_model: source.fallback_model ?? null,
+      thinking_display: source.thinking_display ?? null,
+      additional_dirs: source.additional_dirs ?? null,
+      sandbox_enabled: source.sandbox_enabled === true,
+      output_schema: source.output_schema ?? null,
       ...(forkedProviderId ? { provider_thread_id: forkedProviderId } : {}),
       parent_thread_id: source.id,
     });
@@ -1901,6 +2339,121 @@ export class ThreadManager {
     return { ok: true };
   }
 
+  // ---- MCP elicitation (server-initiated structured user input) ----
+
+  /** Register one elicitation: in-memory state + SSE broadcast + timeout guard. */
+  private registerElicitation(
+    live: LiveThreadProcess,
+    rpcId: number | string,
+    elicitation: ThreadElicitation,
+  ): void {
+    if (!this.db.open || this.live.get(live.threadId) !== live) return;
+    const requestId = String(rpcId);
+    const entry = {
+      rpcId,
+      elicitation: { ...elicitation, request_id: requestId },
+      timer: null as NodeJS.Timeout | null,
+    };
+    const timer = setTimeout(() => {
+      // The MCP server usually times the request out first; this catches a
+      // runtime that never follows up, so state cannot leak across turns.
+      this.settleElicitation(live, requestId, "cancel", undefined, "timeout");
+    }, ELICITATION_TIMEOUT_MS);
+    timer.unref?.();
+    entry.timer = timer;
+    live.pendingElicitations.set(requestId, entry);
+    logger.info(
+      { threadId: live.threadId, requestId, server: elicitation.server_name },
+      "mcp elicitation requested",
+    );
+    publishLiveEvent({
+      type: "thread.elicitation.requested",
+      project_id: live.projectId,
+      thread_id: live.threadId,
+      payload: { elicitation: entry.elicitation },
+    });
+  }
+
+  /** Answer one pending elicitation from the host (user action or timeout/stop). */
+  async respondElicitation(
+    threadId: string,
+    requestId: string,
+    action: ElicitationAction,
+    content?: Record<string, unknown>,
+  ): Promise<{ ok: true } | { ok: false; status: number; reason: string }> {
+    if (action !== "accept" && action !== "decline" && action !== "cancel") {
+      return { ok: false, status: 400, reason: "action must be accept | decline | cancel" };
+    }
+    const live = this.live.get(threadId);
+    if (!live) return { ok: false, status: 409, reason: "thread is not live" };
+    const entry = live.pendingElicitations.get(requestId);
+    if (!entry) return { ok: false, status: 404, reason: "elicitation not found" };
+    const schemaProps =
+      entry.elicitation.requested_schema &&
+      typeof entry.elicitation.requested_schema === "object" &&
+      typeof (entry.elicitation.requested_schema as Record<string, unknown>).properties === "object" &&
+      (entry.elicitation.requested_schema as Record<string, unknown>).properties !== null
+        ? Object.keys((entry.elicitation.requested_schema as Record<string, unknown>).properties as Record<string, unknown>)
+        : [];
+    if (action === "accept" && entry.elicitation.mode === "form" && schemaProps.length > 0 && !content) {
+      return { ok: false, status: 400, reason: "accept 需要提供 content 表单内容" };
+    }
+    const safeContent =
+      action === "accept" && content ? sanitizeElicitationContent(content) : undefined;
+    return this.settleElicitation(live, requestId, action, safeContent);
+  }
+
+  private settleElicitation(
+    live: LiveThreadProcess,
+    requestId: string,
+    action: ElicitationAction,
+    content: Record<string, unknown> | undefined,
+    reason?: string,
+    teardown = false,
+  ): { ok: true } | { ok: false; status: number; reason: string } {
+    const entry = live.pendingElicitations.get(requestId);
+    if (!entry) return { ok: false, status: 404, reason: "elicitation not found" };
+    if (!teardown && this.live.get(live.threadId) !== live) {
+      return { ok: false, status: 409, reason: "thread connection changed" };
+    }
+    if (entry.timer) clearTimeout(entry.timer);
+    live.pendingElicitations.delete(requestId);
+    const safeContent =
+      action === "accept" && content ? sanitizeElicitationContent(content) : undefined;
+    const wire = live.adapter.formatElicitationResponse
+      ? live.adapter.formatElicitationResponse(action, safeContent)
+      : { action, ...(safeContent ? { content: safeContent } : {}) };
+    let respondFailed = false;
+    try {
+      live.adapter.respond(live.proc.conn, entry.rpcId, wire);
+    } catch {
+      respondFailed = true;
+    }
+    // Never broadcast cleartext elicitation form values (may hold API keys/PII)
+    // over the global SSE bus; always notify so the UI dismisses the card.
+    publishLiveEvent({
+      type: "thread.elicitation.resolved",
+      project_id: live.projectId,
+      thread_id: live.threadId,
+      payload: {
+        request_id: requestId,
+        action,
+        ...(reason ? { reason } : {}),
+      },
+    });
+    if (respondFailed && !teardown) {
+      return { ok: false, status: 409, reason: "thread connection closed" };
+    }
+    return { ok: true };
+  }
+
+  /** Cancel every pending elicitation (thread stop / process death / shutdown). */
+  private clearPendingElicitations(live: LiveThreadProcess, reason: string): void {
+    for (const requestId of [...live.pendingElicitations.keys()]) {
+      this.settleElicitation(live, requestId, "cancel", undefined, reason, true);
+    }
+  }
+
   /**
    * Restore tracked files to their state at a user message through the live
    * runtime's own file checkpointing. Resolves to null when the session offers
@@ -1988,28 +2541,28 @@ export class ThreadManager {
         );
       }
     }
-    // Codex reverts its persisted conversation natively: dropping the
-    // checkpointed run's turn (and everything after) restores the dialogue to
-    // the moment the checkpoint was taken. Files come back via the Git snapshot
-    // below only when that is impossible.
+    // Codex `thread/revert` only truncates persisted conversation history — it
+    // does NOT restore local working-tree files. Always restore files from the
+    // Git checkpoint snapshot, and also revert Codex's dialogue best-effort.
+    rollbackToCheckpoint(thread.workdir, cp.ref_name);
+    let revertedDialogue = false;
     if (live?.runtime === "codex" && live.adapter.revertThread && cp.run_id !== null) {
       const run = listThreadRuns(this.db, threadId, 200).find((r) => r.id === cp.run_id);
       if (run?.turn_id) {
         try {
           await live.adapter.revertThread(live.proc.conn, live.providerThreadId, run.turn_id);
-          this.recordRestore(thread, cp.id, cp.run_id, { mode: "native" });
-          return { ok: true, checkpoint_id: cp.id, mode: "native" };
+          revertedDialogue = true;
         } catch (err) {
           logger.warn(
             { err: errText(err), threadId, checkpointId },
-            "codex thread/revert failed during rollbackCheckpoint; falling back to git snapshot",
+            "codex thread/revert failed during rollbackCheckpoint (files already restored via git)",
           );
         }
       }
     }
-    rollbackToCheckpoint(thread.workdir, cp.ref_name);
-    this.recordRestore(thread, cp.id, cp.run_id, { mode: "git" });
-    return { ok: true, checkpoint_id: cp.id, mode: "git" };
+    const mode = revertedDialogue ? "native" : "git";
+    this.recordRestore(thread, cp.id, cp.run_id, { mode });
+    return { ok: true, checkpoint_id: cp.id, mode };
   }
 
   /** Run the native rewind; null when unavailable, never throws for a refused rewind. */
@@ -2218,13 +2771,25 @@ export class ThreadManager {
   ): Promise<boolean> {
     const thread = getThread(this.db, threadId);
     if (!thread) return false;
+    // Best-effort live provider-side deletion MUST run before stopThread tears
+    // down the live transport (Codex thread/delete requires the active RPC pipe).
+    const liveBeforeDelete = this.live.get(threadId);
+    let deletedOnLive = false;
+    if (liveBeforeDelete && liveBeforeDelete.adapter.deleteSession) {
+      deletedOnLive = true;
+      try {
+        await liveBeforeDelete.adapter.deleteSession(
+          liveBeforeDelete.proc.conn,
+          liveBeforeDelete.providerThreadId,
+        );
+      } catch (err) {
+        logSessionSyncFailure("delete", threadId, err);
+      }
+    }
     if (this.live.has(threadId)) {
       await this.stopThread(threadId);
     }
-    // Best-effort provider-side deletion: the runtime's own session file /
-    // thread record goes away with the Conflux row. A failure never blocks
-    // the local delete — the row is about to disappear either way.
-    if (thread.provider_thread_id) {
+    if (!deletedOnLive && thread.provider_thread_id) {
       await this.deleteProviderSessionQuietly(thread);
     }
     deleteThreadCheckpoints(thread.workdir, threadId);
@@ -2336,6 +2901,7 @@ export class ThreadManager {
         expireThreadApprovals(this.db, live.threadId);
         updateThread(this.db, live.threadId, { state: "stopped", active_turn_id: null, pid: null });
       }
+      this.clearPendingElicitations(live, "server shutdown");
       live.tasks.clear();
       live.proc.kill();
     }
@@ -2417,6 +2983,8 @@ export class ThreadManager {
       deferred: [],
       agentTexts: [],
       liveApprovals: new Map(),
+      pendingElicitations: new Map(),
+      lastStructuredOutput: null,
       projectId: thread.project_id,
       liveSeq: 0,
       stream: emptyStream(),
@@ -2570,6 +3138,7 @@ export class ThreadManager {
     live.submitting = true;
     live.submittingRunId = claimed.id;
     live.agentTexts = [];
+    live.lastStructuredOutput = null;
     live.deferred = [];
     // Each turn starts with clean live-state accumulators.
     this.clearPendingStreamFlush(live);
@@ -2650,6 +3219,11 @@ export class ThreadManager {
       } else {
         live.adapter.respond(live.proc.conn, rpcId, { error: cls.reason });
       }
+      return;
+    }
+
+    if (cls.kind === "elicitation") {
+      this.registerElicitation(live, rpcId, cls.elicitation);
       return;
     }
 
@@ -2807,6 +3381,12 @@ export class ThreadManager {
       this.flushPartialStream(live, runId);
     }
 
+    // A structured-output turn carries its JSON on the result frame; keep the
+    // latest for the run's finalized listeners (workflow steps persist it).
+    if (normalized.turnCompleted && normalized.payload.structuredOutput !== undefined) {
+      live.lastStructuredOutput = normalized.payload.structuredOutput;
+    }
+
     if (normalized.type === "tool") this.settleToolOutput(live, payload, runId);
     if (normalized.type === "status") {
       this.trackTaskEvent(live, payload);
@@ -2861,6 +3441,15 @@ export class ThreadManager {
       this.applyRateLimits(live, payload.rate_limits);
       this.publishUsageFrame(live);
       return;
+    }
+    if (normalized.type === "status" && phase === "elicitation_complete") {
+      // Auto-clear matching pending URL elicitations when the runtime signals completion.
+      const serverName = typeof payload.serverName === "string" ? payload.serverName : "";
+      for (const [reqId, entry] of [...live.pendingElicitations.entries()]) {
+        if (entry.elicitation.mode === "url" && (!serverName || entry.elicitation.server_name === serverName)) {
+          this.settleElicitation(live, reqId, "accept", undefined, "elicitation_complete", true);
+        }
+      }
     }
     if (normalized.type === "status" && (phase === "task_progress" || phase === "task_updated")) {
       this.updateTrackedTask(live, payload);
@@ -3088,6 +3677,7 @@ export class ThreadManager {
         task_id: taskId,
         description: typeof payload.description === "string" ? payload.description : "",
         task_type: strField(payload, "taskType") ?? null,
+        subagent_type: strField(payload, "subagentType") ?? null,
         status: "running",
         started_at_ms: startedAt,
         last_tool_name: null,
@@ -3338,9 +3928,15 @@ export class ThreadManager {
       ["running", "waiting_approval"],
     );
 
+    const structuredOutput =
+      state === "completed" && live.lastStructuredOutput !== undefined
+        ? live.lastStructuredOutput
+        : null;
+
     live.activeTurn = null;
     live.liveApprovals.clear();
     live.agentTexts = [];
+    live.lastStructuredOutput = null;
     // Foreground tasks (blocking subagents, foreground shells) end with the
     // turn that spawned them; backgrounded ones keep running across turns.
     for (const [taskId, task] of live.tasks) {
@@ -3361,7 +3957,7 @@ export class ThreadManager {
           )
           .run(reply, nowIso(), updatedRun.message_id);
       }
-      this.notifyFinalized(updatedRun, state, finalText, errorCode);
+      this.notifyFinalized(updatedRun, state, finalText, errorCode, structuredOutput);
     }
 
     if (thread) {
@@ -3388,6 +3984,7 @@ export class ThreadManager {
     state: "completed" | "failed" | "interrupted",
     finalText: string | null,
     errorCode: string | null,
+    structuredOutput: unknown = null,
   ): void {
     for (const fn of turnFinalizedListeners) {
       try {
@@ -3400,6 +3997,7 @@ export class ThreadManager {
           state,
           finalText,
           errorCode,
+          structuredOutput,
         });
       } catch (err) {
         logger.warn({ err, runId: run.id }, "turn finalized listener error");
@@ -3423,6 +4021,7 @@ export class ThreadManager {
     live.submitting = false;
     live.submittingRunId = null;
     live.liveApprovals.clear();
+    this.clearPendingElicitations(live, "process exited");
     live.tasks.clear();
     live.toolOutputs.clear();
     this.clearPendingStreamFlush(live);

@@ -2,9 +2,14 @@ import type { DB } from "../db.js";
 import { dirname } from "node:path";
 import {
   splitModelEffort,
+  type ElicitationAction,
   type RuntimeMcpResourceContent,
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
+  type ThreadAccountSummary,
+  type ThreadElicitation,
+  type ThreadRateLimitInfo,
+  type ThreadReviewTarget,
   type ThreadContextUsage,
 } from "@conflux/shared";
 import { logger } from "../../log.js";
@@ -79,12 +84,11 @@ export function normalizeCodexMcpStatus(list: unknown): RuntimeMcpServerStatus[]
           .filter((t) => typeof t === "string" && t.length > 0)
           .slice(0, 200)
       : undefined;
+    const discoveryErr = cappedText(raw.toolsError ?? raw.toolDiscoveryError, 500);
     out.push({
       name,
       status: codexMcpState(raw.runtimeStatus),
-      ...(cappedText(raw.toolDiscoveryError, 500)
-        ? { error: cappedText(raw.toolDiscoveryError, 500) }
-        : {}),
+      ...(discoveryErr ? { error: discoveryErr } : {}),
       ...(cappedText(raw.environmentId, 64) ? { scope: cappedText(raw.environmentId, 64) } : {}),
       ...(raw.pluginId && typeof raw.pluginId === "string"
         ? { source: `plugin:${raw.pluginId.slice(0, 48)}` }
@@ -181,6 +185,7 @@ export const codexAdapter: RuntimeAdapter = {
       ...(baseModel ? { model: baseModel } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
+      ...(agent.sandbox_enabled === true ? { sandbox: "workspace-write" } : {}),
     })) as { thread?: { id?: string } };
     const threadId = started?.thread?.id;
     if (!threadId) throw new Error("thread/start returned no thread id");
@@ -300,8 +305,19 @@ export const codexAdapter: RuntimeAdapter = {
       name: serverName,
       threadId,
     })) as { authorizationUrl?: string; loginId?: string };
+    let safeUrl: string | null = null;
+    if (typeof res?.authorizationUrl === "string" && res.authorizationUrl.trim()) {
+      try {
+        const parsed = new URL(res.authorizationUrl.trim());
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          safeUrl = parsed.href;
+        }
+      } catch {
+        safeUrl = null;
+      }
+    }
     return {
-      authorizationUrl: typeof res?.authorizationUrl === "string" ? res.authorizationUrl : null,
+      authorizationUrl: safeUrl,
       loginId: typeof res?.loginId === "string" ? res.loginId : null,
     };
   },
@@ -387,11 +403,166 @@ export const codexAdapter: RuntimeAdapter = {
     return { decision };
   },
 
+  formatElicitationResponse(action: ElicitationAction, content) {
+    // McpServerElicitationRequestResponse: content is nullable (decline and
+    // cancel carry none) and `_meta` is always present on the wire.
+    return { action, content: action === "accept" ? (content ?? null) : null, _meta: null };
+  },
+
+  async getAccountInfo(conn, providerThreadId) {
+    try {
+      const accountRes = (await conn.request("account/read", {})) as {
+        account?:
+          | { type: "apiKey" }
+          | { type: "chatgpt"; email: string | null; planType: string; workspaceName: string | null }
+          | { type: "amazonBedrock"; usesCodexManagedCredentials: boolean }
+          | { type: "gcp" }
+          | null;
+        userId?: string | null;
+        requiresOpenaiAuth?: boolean;
+      };
+      const raw = accountRes?.account ?? null;
+      const account: ThreadAccountSummary | null = raw
+        ? {
+            auth_mode: raw.type === "chatgpt" ? "chatgpt" : raw.type,
+            ...(raw.type === "chatgpt"
+              ? {
+                  ...(raw.email ? { email: raw.email } : {}),
+                  ...(raw.planType ? { plan: raw.planType } : {}),
+                  ...(raw.workspaceName ? { workspace: raw.workspaceName } : {}),
+                }
+              : {}),
+          }
+        : accountRes?.requiresOpenaiAuth === true
+          ? { auth_mode: "login_required" }
+          : null;
+
+      const rateLimits: ThreadRateLimitInfo[] = [];
+      try {
+        const limitsRes = (await conn.request("account/rateLimits/read", {
+          threadId: providerThreadId,
+        })) as {
+          rateLimits?: {
+            limitId?: string | null;
+            primary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
+            secondary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
+            rateLimitReachedType?: string | null;
+          };
+          ordinaryUsageAllowed?: boolean | null;
+        };
+        const snap = limitsRes?.rateLimits;
+        if (snap) {
+          const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
+          const reached = typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0;
+          const usageBlocked = limitsRes?.ordinaryUsageAllowed === false;
+          for (const slot of ["primary", "secondary"] as const) {
+            const win = snap[slot];
+            if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) {
+              continue;
+            }
+            const utilization = Math.max(0, Math.min(100, win.usedPercent));
+            const rawReset =
+              typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
+                ? win.resetsAt
+                : null;
+            const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
+            rateLimits.push({
+              status:
+                (reached && (snap.rateLimitReachedType === slot || utilization >= 100)) ||
+                (usageBlocked && utilization >= 100)
+                  ? "rejected"
+                  : utilization >= 80
+                    ? "allowed_warning"
+                    : "allowed",
+              rate_limit_type: `${limitId}_${slot}`,
+              utilization,
+              resets_at: resetsAtMs,
+            });
+          }
+        }
+      } catch {
+        // Rate limits are supplemental: an app-server without the route still
+        // answers the account half.
+      }
+
+      let usage: Record<string, unknown> | null = null;
+      try {
+        const usageRes = (await conn.request("account/usage/read", {
+          threadId: providerThreadId,
+        })) as Record<string, unknown>;
+        usage = usageRes && typeof usageRes === "object" ? usageRes : null;
+      } catch {
+        // Optional surface on older app-servers.
+      }
+
+      return { supported: true, account, rate_limits: rateLimits, usage };
+    } catch (err) {
+      if (err instanceof Error && /account\/read|unknown method|not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  async startReview(conn, providerThreadId, target: ThreadReviewTarget) {
+    // ReviewStartParams: {threadId, target, delivery?}. Reviews run inline on
+    // the supplied thread; a separate review thread is not requested.
+    const wireTarget =
+      target.type === "uncommitted"
+        ? { type: "uncommittedChanges" }
+        : target.type === "base_branch"
+          ? { type: "baseBranch", branch: target.branch }
+          : target.type === "commit"
+            ? { type: "commit", sha: target.sha, title: null }
+            : { type: "custom", instructions: target.instructions };
+    const res = (await conn.request("review/start", {
+      threadId: providerThreadId,
+      target: wireTarget,
+    })) as { turn?: { id?: string }; reviewThreadId?: string };
+    return {
+      turnId: typeof res?.turn?.id === "string" ? res.turn.id : null,
+      reviewThreadId: typeof res?.reviewThreadId === "string" ? res.reviewThreadId : null,
+    };
+  },
+
   respond(conn: AdapterConnection, rpcId, result) {
     conn.respond(rpcId, result);
   },
 
   classifyServerRequest(method, params, ctx): ServerRequestClassification {
+    if (method === "mcpServer/elicitation/request") {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
+        return { kind: "refuse", reason: "thread mismatch" };
+      }
+      // Elicitations are server-initiated and may arrive without a turn, so
+      // unlike approvals there is no active-turn requirement here.
+      const serverName =
+        typeof p.serverName === "string" && p.serverName ? p.serverName.slice(0, 128) : "";
+      const message = typeof p.message === "string" ? p.message.slice(0, 2000) : "";
+      const rawMode = typeof p.mode === "string" ? p.mode : "form";
+      const mode = rawMode === "url" ? "url" : "form";
+      const url =
+        mode === "url" && typeof p.url === "string" && /^https?:\/\//i.test(p.url)
+          ? p.url.slice(0, 2048)
+          : null;
+      const requestedSchema =
+        p.requestedSchema && typeof p.requestedSchema === "object" && !Array.isArray(p.requestedSchema)
+          ? (p.requestedSchema as Record<string, unknown>)
+          : null;
+      const elicitation: ThreadElicitation = {
+        request_id: "",
+        runtime: "codex",
+        server_name: serverName || "mcp",
+        message: message || "MCP 服务器请求补充信息",
+        mode,
+        ...(url ? { url } : {}),
+        ...(mode === "form" && requestedSchema ? { requested_schema: requestedSchema } : {}),
+        turn_id: typeof p.turnId === "string" ? p.turnId : null,
+        created_at: new Date().toISOString(),
+      };
+      return { kind: "elicitation", elicitation };
+    }
     const kind: ApprovalKind | null =
       method === "item/commandExecution/requestApproval" ||
       method === "item/permissions/requestApproval"

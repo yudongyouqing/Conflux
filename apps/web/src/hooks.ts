@@ -545,6 +545,21 @@ export function useThreadContextUsage(threadId: string | null, enabled = true) {
 }
 
 /**
+ * Account summary and plan rate limits of the live session. Polled only while
+ * the account panel is open; the usage popover's own refresh button covers the rest.
+ */
+export function useThreadAccount(threadId: string | null, enabled = true, active = false) {
+  return useQuery({
+    queryKey: ["thread-account", threadId],
+    queryFn: () => api.getThreadAccount(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 15_000,
+    refetchInterval: active ? 30_000 : false,
+    retry: false,
+  });
+}
+
+/**
  * Runtime MCP server states of a live session. Refreshed over SSE after a
  * reconnect/toggle, and polled only while the panel is actually open.
  */

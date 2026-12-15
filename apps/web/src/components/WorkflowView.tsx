@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AgentThread,
   WorkflowDefinition,
   WorkflowStepDefinition,
   WorkflowStepKind,
 } from "@conflux/shared";
-import { Check, Play, Plus, Trash2, UserCheck, Wrench, X } from "lucide-react";
+import { Braces, Check, Play, Plus, Trash2, UserCheck, Wrench, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useWorkflowRuns } from "../hooks";
@@ -15,6 +15,96 @@ interface WorkflowViewProps {
   workflows: WorkflowDefinition[];
   allThreads: AgentThread[];
   onSelectThread: (threadId: string) => void;
+}
+
+/**
+ * Optional JSON Schema editor for one agent step: the step's final output is
+ * constrained to the schema on runtimes that support structured output
+ * (Claude `options.outputFormat`, ACP `--json-schema`). Invalid JSON keeps the
+ * last valid schema and shows inline feedback instead of breaking the form.
+ */
+export function StepSchemaEditor({
+  idx,
+  step,
+  onPatch,
+}: {
+  idx: number;
+  step: WorkflowStepDefinition;
+  onPatch: React.Dispatch<React.SetStateAction<WorkflowStepDefinition[]>>;
+}) {
+  const [draft, setDraft] = useState(() =>
+    step.output_schema ? JSON.stringify(step.output_schema, null, 2) : "",
+  );
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setDraft(step.output_schema ? JSON.stringify(step.output_schema, null, 2) : "");
+    setParseError(null);
+  }, [step.key]);
+
+  const applyDraft = (next: string) => {
+    setDraft(next);
+    const trimmed = next.trim();
+    if (!trimmed) {
+      setParseError(null);
+      onPatch((prev) => prev.map((s, i) => (i === idx ? { ...s, output_schema: null } : s)));
+      return;
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("必须为 JSON 对象（如 {\"type\": \"object\", ...}）");
+      }
+      setParseError(null);
+      onPatch((prev) =>
+        prev.map((s, i) => (i === idx ? { ...s, output_schema: parsed as Record<string, unknown> } : s)),
+      );
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : "JSON 解析失败");
+    }
+  };
+
+  return (
+    <div className="rounded-md border border-line/70 bg-surface/60 p-1.5">
+      <button
+        type="button"
+        data-testid={`workflow-step-schema-toggle-${idx}`}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center gap-1.5 text-left text-2xs text-ink-muted transition-colors hover:text-ink"
+      >
+        <Braces className="h-3 w-3 shrink-0" />
+        <span className="truncate">
+          结构化输出 Schema
+          {step.output_schema ? "（已设置）" : "（可选）"}
+        </span>
+        {parseError && <span className="text-danger">JSON 无效</span>}
+      </button>
+      {expanded && (
+        <div className="mt-1.5 space-y-1">
+          <textarea
+            rows={4}
+            data-testid={`workflow-step-schema-input-${idx}`}
+            value={draft}
+            onChange={(e) => applyDraft(e.target.value)}
+            placeholder='{"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}'
+            className="w-full rounded-md border border-line bg-surface px-2 py-1 font-mono text-2xs text-ink"
+          />
+          {parseError ? (
+            <div role="alert" data-testid={`workflow-step-schema-error-${idx}`} className="text-2xs text-danger">
+              {parseError}
+            </div>
+          ) : (
+            <div data-testid={`workflow-step-schema-ok-${idx}`} className="flex items-center gap-1 text-2xs text-success">
+              <Check className="h-3 w-3" />
+              {draft.trim() ? "Schema 已应用，运行时将约束该步骤的最终输出" : "留空则不约束输出格式"}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function WorkflowView({
@@ -310,6 +400,7 @@ export function WorkflowView({
                       className="w-full rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-ink"
                     />
                   )}
+                  {step.kind === "agent" && <StepSchemaEditor idx={idx} step={step} onPatch={setSteps} />}
                 </div>
               ))}
             </div>
@@ -449,11 +540,34 @@ export function WorkflowView({
                             {st.target_thread_id}
                           </button>
                         )}
-                        {st.output && (
-                          <p className="line-clamp-3 whitespace-pre-wrap text-2xs text-ink-muted">
-                            {st.output}
-                          </p>
-                        )}
+                        {st.output &&
+                          (() => {
+                            // Structured outputs arrive as JSON; render them
+                            // pretty-printed in a mono block, prose as text.
+                            const trimmed = st.output.trim();
+                            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                              try {
+                                const parsed = JSON.parse(trimmed) as unknown;
+                                if (parsed !== null && typeof parsed === "object") {
+                                  return (
+                                    <pre
+                                      data-testid={`workflow-step-structured-output-${st.step_key}`}
+                                      className="max-h-40 overflow-auto rounded-md bg-surface px-2 py-1.5 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink"
+                                    >
+                                      {JSON.stringify(parsed, null, 2)}
+                                    </pre>
+                                  );
+                                }
+                              } catch {
+                                // Not JSON after all: fall through to prose.
+                              }
+                            }
+                            return (
+                              <p className="line-clamp-3 whitespace-pre-wrap text-2xs text-ink-muted">
+                                {st.output}
+                              </p>
+                            );
+                          })()}
                         {st.status === "waiting_human" && (
                           <div className="flex items-center gap-1.5 pt-1">
                             <button

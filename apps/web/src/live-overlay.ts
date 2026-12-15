@@ -20,6 +20,19 @@ const STREAM_CACHE_LIMIT = 16;
 const TOOL_OUTPUT_CACHE_LIMIT = 64;
 const TOOL_PROGRESS_CACHE_LIMIT = 64;
 const TASK_FRAME_CACHE_LIMIT = 64;
+/** Bounded list of transient observability notices (hooks, retries, guardian...). */
+const NOTICE_CACHE_LIMIT = 8;
+/** Longest single notice / suggestion / diff text kept in the overlay. */
+const NOTICE_TEXT_CAP = 600;
+const DIFF_CAP = 64 * 1024;
+
+/** One transient observability notice rendered as a compact chip. */
+export interface LiveNotice {
+  id: string;
+  phase: string;
+  text: string;
+  at: number;
+}
 
 /** A text or thinking block still being streamed; replaced by its complete persisted block. */
 export interface LiveStreamItem {
@@ -48,6 +61,12 @@ export interface LiveThreadOverlay {
   /** Latest ephemeral task frame per task id (progress ticks, patch notices). */
   taskFrames: Map<string, ThreadEvent>;
   usage: ThreadContextUsage | null;
+  /** Latest predicted next prompt; cleared when the user starts a new turn. */
+  promptSuggestion: string | null;
+  /** Transient observability notices, newest last, bounded. */
+  notices: LiveNotice[];
+  /** Latest streamed turn-level diff snapshot (Codex turn/diff/updated). */
+  diff: { text: string; truncated: boolean } | null;
   seqCounter: number;
 }
 
@@ -58,8 +77,43 @@ export function emptyLiveOverlay(): LiveThreadOverlay {
     toolProgress: new Map(),
     taskFrames: new Map(),
     usage: null,
+    promptSuggestion: null,
+    notices: [],
+    diff: null,
     seqCounter: 0,
   };
+}
+
+/** Observability phases that render as a compact notice chip. */
+const NOTICE_PHASES = new Set([
+  "hook",
+  "api_retry",
+  "memory_recall",
+  "files_persisted",
+  "model_notice",
+  "guardian_warning",
+  "auto_approval_review",
+  "elicitation_complete",
+  "plan_delta",
+]);
+
+function noticeText(phase: string, payload: Record<string, unknown>): string {
+  const raw = typeof payload.text === "string" ? payload.text : "";
+  if (raw) return raw.slice(0, NOTICE_TEXT_CAP);
+  switch (phase) {
+    case "memory_recall":
+      return `已召回 ${typeof payload.count === "number" ? payload.count : 0} 条记忆`;
+    case "files_persisted":
+      return `已持久化 ${typeof payload.count === "number" ? payload.count : 0} 个文件`;
+    case "plan_delta":
+      return "计划更新中…";
+    case "hook":
+      return `Hook ${typeof payload.hookName === "string" ? payload.hookName : ""} ${
+        payload.hookPhase === "completed" ? "完成" : "运行中"
+      }`;
+    default:
+      return phase;
+  }
 }
 
 function toolIdOf(payload: Record<string, unknown>): string | null {
@@ -87,7 +141,14 @@ export function reduceLiveFrame(overlay: LiveThreadOverlay, frame: ThreadLiveFra
   if (frame.type === "text" && phase === "delta") {
     const delta = typeof payload.delta === "string" ? payload.delta : "";
     if (!delta) return overlay;
-    return appendStream(overlay, "text", delta, frame);
+    // The first streamed delta opens a new turn: the previous suggestion is
+    // stale the moment the user's prompt is being answered.
+    return appendStream(
+      overlay.promptSuggestion === null ? overlay : { ...overlay, promptSuggestion: null },
+      "text",
+      delta,
+      frame,
+    );
   }
   if (frame.type === "thinking" && payload.delta === true) {
     const delta = typeof payload.text === "string" ? payload.text : "";
@@ -153,6 +214,30 @@ export function reduceLiveFrame(overlay: LiveThreadOverlay, frame: ThreadLiveFra
       taskFrames.delete(oldest);
     }
     return { ...overlay, taskFrames, seqCounter: overlay.seqCounter + 1 };
+  }
+
+  if (frame.type === "status" && phase === "prompt_suggestion") {
+    const suggestion = typeof payload.suggestion === "string" ? payload.suggestion.trim() : "";
+    if (!suggestion) return overlay;
+    return { ...overlay, promptSuggestion: suggestion.slice(0, 500) };
+  }
+
+  if (frame.type === "status" && NOTICE_PHASES.has(phase)) {
+    const text = noticeText(phase, payload);
+    if (!text) return overlay;
+    const id = `${frame.seq}`;
+    const notices = overlay.notices.filter((n) => n.id !== id);
+    notices.push({ id, phase, text, at: Date.now() });
+    return { ...overlay, notices: notices.slice(-NOTICE_CACHE_LIMIT) };
+  }
+
+  if (frame.type === "tool" && phase === "diff") {
+    const diff = typeof payload.diff === "string" ? payload.diff : "";
+    if (!diff) return overlay;
+    return {
+      ...overlay,
+      diff: { text: clipTail(diff, DIFF_CAP).text, truncated: payload.diffTruncated === true },
+    };
   }
 
   return overlay;
@@ -269,6 +354,14 @@ export function dispatchLiveFrame(threadId: string, frame: ThreadLiveFrame): voi
 /** Drop the transient layer of one thread (switching away, remounting). */
 export function clearLiveOverlay(threadId: string): void {
   if (!overlays.delete(threadId)) return;
+  emit();
+}
+
+/** Drop just the pending prompt suggestion (the user sent their own prompt). */
+export function clearPromptSuggestion(threadId: string): void {
+  const current = overlays.get(threadId);
+  if (!current || current.promptSuggestion === null) return;
+  overlays.set(threadId, { ...current, promptSuggestion: null });
   emit();
 }
 

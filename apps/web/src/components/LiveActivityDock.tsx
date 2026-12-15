@@ -7,13 +7,17 @@ import type {
   TranscriptItem,
 } from "@conflux/shared";
 import {
+  Activity,
   ArrowRightCircle,
   CheckCircle2,
   ChevronDown,
   Loader2,
   ChevronRight,
   Circle,
+  GitCompare,
   MinusCircle,
+  RefreshCw,
+  ShieldAlert,
   Square,
   Terminal,
   XCircle,
@@ -535,6 +539,8 @@ export function LiveActivityDock({
   // slices it draws: token and thinking deltas never re-run this derivation.
   const toolOutputs = useLiveOverlaySelector(threadId, (o) => o.toolOutputs);
   const taskFrames = useLiveOverlaySelector(threadId, (o) => o.taskFrames);
+  const notices = useLiveOverlaySelector(threadId, (o) => o.notices);
+  const liveDiff = useLiveOverlaySelector(threadId, (o) => o.diff);
   const mergedEvents = useMemo(
     () => [
       ...events,
@@ -561,6 +567,7 @@ export function LiveActivityDock({
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
   const [backgroundingKey, setBackgroundingKey] = useState<string | null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
   const outputRef = useRef<HTMLPreElement>(null);
   // Only Claude exposes the SDK's Ctrl+B backgrounding; other runtimes hide it.
   const canBackground = runtime === "claude" && typeof onBackgroundTasks === "function";
@@ -627,7 +634,11 @@ export function LiveActivityDock({
     setOutputOpen(false);
   }, [derived.activeTool?.command, derived.activeTool?.label]);
 
-  if (!running && !hasSteps && !hasTasks) return null;
+  // Observability notices decay: only the last 10 minutes stay on screen, so a
+  // finished turn's retry/hook blips disappear without a manual clear.
+  const freshNotices = notices.filter((n) => Date.now() - n.at < 10 * 60 * 1000).slice(-4);
+
+  if (!running && !hasSteps && !hasTasks && freshNotices.length === 0 && !liveDiff) return null;
 
   const activeStep = derived.steps.find((s) => s.status === "in_progress");
   const statusLabel = running
@@ -742,6 +753,71 @@ export function LiveActivityDock({
                 </li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {/* Compact observability chips: running hooks, API retries, memory
+            recall, model fallback/reroute, guardian warnings. */}
+        {freshNotices.length > 0 && (
+          <div
+            data-testid="live-observability-chips"
+            className="flex flex-wrap items-center gap-1.5 px-1"
+          >
+            {freshNotices.map((notice) => (
+              <span
+                key={notice.id}
+                data-testid="live-observability-chip"
+                data-phase={notice.phase}
+                title={notice.text}
+                className={`inline-flex max-w-full items-center gap-1 truncate rounded-full px-2 py-0.5 text-2xs ${
+                  notice.phase === "guardian_warning"
+                    ? "bg-warning-soft/70 text-warning"
+                    : notice.phase === "model_notice"
+                      ? "bg-info-soft/60 text-info"
+                      : "bg-elev/80 text-ink-faint"
+                }`}
+              >
+                {notice.phase === "api_retry" ? (
+                  <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
+                ) : notice.phase === "guardian_warning" ? (
+                  <ShieldAlert className="h-3 w-3 shrink-0" />
+                ) : (
+                  <Activity className="h-3 w-3 shrink-0" />
+                )}
+                <span className="truncate">{notice.text}</span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Latest streamed turn-level diff (Codex turn/diff/updated). */}
+        {liveDiff && (
+          <div
+            data-testid="live-diff-card"
+            className="rounded-2xl border border-line/80 bg-paper/90 px-3.5 py-2.5 shadow-card"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-2xs font-medium text-ink-muted">
+                <GitCompare className="h-3 w-3" />
+                本轮实时 Diff
+                {liveDiff.truncated && <span className="text-ink-faint">（仅显示末尾）</span>}
+              </span>
+              <button
+                type="button"
+                data-testid="live-diff-toggle"
+                aria-expanded={diffOpen}
+                onClick={() => setDiffOpen((v) => !v)}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+              >
+                {diffOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                {diffOpen ? "收起" : "展开"}
+              </button>
+            </div>
+            {diffOpen && (
+              <pre className="mt-2 max-h-48 overflow-auto rounded-xl bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink">
+                {liveDiff.text}
+              </pre>
+            )}
           </div>
         )}
 

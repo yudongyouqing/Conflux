@@ -121,11 +121,25 @@ export function defaultAcpLaunch(
       args = env.ACP_ARGS.split(/\s+/).filter(Boolean);
     }
   }
-  // Antigravity selects its main agent with a CLI flag; other ACP agents
-  // ignore the extra arg pair only if they never look at it.
+  // Antigravity selects its main agent with a CLI flag; enforce identifier safety
+  // so a leading `-` can never inject arbitrary CLI flags.
   const agent = spec.agent?.trim();
-  if (agent) {
-    args = [...args, "--agent", agent.slice(0, 128)];
+  if (agent && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(agent)) {
+    args = [...args, "--agent", agent];
+  }
+  // Extra workspace directories: repeatable flag pairs, bounded and deduped.
+  const extraDirs = [...new Set((spec.additional_directories ?? []).map((d) => d.trim()).filter(Boolean))].slice(0, 16);
+  for (const dir of extraDirs) {
+    args = [...args, "--add-dir", dir.slice(0, 1024)];
+  }
+  if (spec.sandbox_enabled === true) {
+    args = [...args, "--sandbox"];
+  }
+  if (spec.output_schema && typeof spec.output_schema === "object") {
+    const serialized = JSON.stringify(spec.output_schema);
+    if (Buffer.byteLength(serialized, "utf8") <= 32 * 1024) {
+      args = [...args, "--json-schema", serialized];
+    }
   }
 
   return {

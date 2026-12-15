@@ -1,7 +1,12 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type {
   Options as ClaudeSdkOptions,
+  Query as ClaudeSdkQuery,
+  SDKUserMessage,
   SpareProcess,
-} from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };import type { RuntimePrewarmResponse } from "@conflux/shared";
+} from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
+import type { RuntimePrewarmResponse } from "@conflux/shared";
 import { logger } from "../../log.js";
 
 /**
@@ -17,7 +22,10 @@ import { logger } from "../../log.js";
 
 /** The parked spare, if one is currently held. */
 let spare: SpareProcess | null = null;
+let spareCwd: string | null = null;
 let prewarming: Promise<RuntimePrewarmResponse> | null = null;
+/** Monotonic generation incremented on dispose so late-resolving prewarms self-close. */
+let disposeGen = 0;
 
 /** Loads the SDK's `prewarm` on first use; overridable seam for tests. */
 export type PrewarmFn = (params?: {
@@ -63,19 +71,49 @@ export async function prewarmClaudeIdleProcess(
   if (disabled) {
     return { ok: true, prewarmed: false, reason: "prewarm disabled under tests" };
   }
+  let validatedCwd: string | undefined;
+  if (typeof opts.cwd === "string" && opts.cwd.trim()) {
+    const rawCwd = opts.cwd.trim();
+    if (rawCwd.includes("\0") || !isAbsolute(rawCwd) || /^[a-zA-Z]:(?![\\/])/.test(rawCwd)) {
+      return { ok: true, prewarmed: false, reason: "invalid prewarm cwd" };
+    }
+    if (!existsSync(rawCwd)) {
+      return { ok: true, prewarmed: false, reason: "prewarm cwd does not exist" };
+    }
+    try {
+      const real = realpathSync(rawCwd);
+      if (!statSync(real).isDirectory()) {
+        return { ok: true, prewarmed: false, reason: "prewarm cwd is not a directory" };
+      }
+      validatedCwd = real;
+    } catch {
+      return { ok: true, prewarmed: false, reason: "invalid prewarm cwd" };
+    }
+  }
   if (spare) {
     return { ok: true, prewarmed: true, reason: "already prewarmed" };
   }
   if (!prewarming) {
+    const gen = disposeGen;
     prewarming = (async () => {
       const options: ClaudeSdkOptions = {
         settingSources: ["user", "project", "local"],
-        ...(opts.cwd?.trim() ? { cwd: opts.cwd.trim() } : {}),
+        ...(validatedCwd ? { cwd: validatedCwd } : {}),
         ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
       };
       const prewarmFn = await loadPrewarm();
       const next = await prewarmFn({ options });
+      // If disposePrewarmedClaude() ran while prewarmFn() was in flight, close immediately.
+      if (gen !== disposeGen) {
+        try {
+          await next.close?.();
+        } catch {
+          // ignore close errors on shutdown
+        }
+        return { ok: true, prewarmed: false as const, reason: "disposed during prewarm" };
+      }
       spare = next;
+      spareCwd = validatedCwd ?? null;
       return { ok: true, prewarmed: true as const };
     })().catch((err: unknown) => {
       logger.debug({ err: err instanceof Error ? err.message : String(err) }, "claude prewarm skipped");
@@ -93,10 +131,56 @@ export async function prewarmClaudeIdleProcess(
   return prewarming;
 }
 
+/**
+ * Claim the parked spare process for an incoming `ClaudeSdkConnection` query if
+ * available and compatible with `options.cwd`. Returns null when no spare is
+ * held or the SDK rejects claiming (caller falls back to regular `query()`).
+ */
+export function claimPrewarmedClaude(params: {
+  prompt: string | AsyncIterable<SDKUserMessage>;
+  options: ClaudeSdkOptions;
+}): ClaudeSdkQuery | null {
+  const held = spare;
+  if (!held || typeof held.claim !== "function") return null;
+  const cwd = params.options.cwd;
+  if (!cwd) return null;
+  if (spareCwd && spareCwd !== cwd) {
+    return null;
+  }
+  if (typeof params.options.settings === "string") {
+    return null;
+  }
+  spare = null;
+  spareCwd = null;
+  try {
+    const cleanEnv = params.options.env
+      ? Object.fromEntries(
+          Object.entries(params.options.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+        )
+      : undefined;
+    const { settings, ...rest } = params.options;
+    return held.claim({
+      prompt: params.prompt,
+      options: {
+        ...rest,
+        cwd,
+        ...(settings ? { settings } : {}),
+        ...(cleanEnv ? { env: cleanEnv } : { env: undefined }),
+      },
+    });
+  } catch (err) {
+    logger.debug({ err: err instanceof Error ? err.message : String(err) }, "claude spare claim failed");
+    void Promise.resolve(held.close?.()).catch(() => {});
+    return null;
+  }
+}
+
 /** Release the parked spare (if any); safe to call repeatedly and on shutdown. */
 export async function disposePrewarmedClaude(): Promise<void> {
+  disposeGen += 1;
   const held = spare;
   spare = null;
+  spareCwd = null;
   if (!held) return;
   try {
     await held.close?.();

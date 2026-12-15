@@ -10,6 +10,7 @@ import type {
   IncomingCallMode,
   ManagedApprovalKind,
   RuntimeId,
+  ThinkingDisplayMode,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadEvent,
@@ -42,6 +43,35 @@ export function isValidIncomingCallMode(v: unknown): v is IncomingCallMode {
 
 function toThreadOrigin(v: string | null | undefined): ThreadOrigin {
   return v && VALID_ORIGINS.has(v as ThreadOrigin) ? (v as ThreadOrigin) : "managed";
+}
+
+export function isThinkingDisplayMode(v: unknown): v is ThinkingDisplayMode {
+  return v === "summarized" || v === "omitted" || v === "highlights";
+}
+
+/** Decode the persisted additional-dirs list; malformed rows read as "none". */
+function parseAdditionalDirs(raw: string | null | undefined): string[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    const dirs = parsed.filter((d): d is string => typeof d === "string" && d.trim().length > 0);
+    return dirs.length > 0 ? dirs : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Decode the persisted JSON Schema; malformed rows read as "unset". */
+function parseOutputSchema(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 interface ThreadRow {
@@ -77,6 +107,13 @@ interface ThreadRow {
   agent: string | null;
   tag: string | null;
   archived: number;
+  max_budget_usd: number | null;
+  max_turns: number | null;
+  fallback_model: string | null;
+  thinking_display: string | null;
+  additional_dirs_json: string | null;
+  sandbox_enabled: number;
+  output_schema_json: string | null;
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
@@ -194,6 +231,13 @@ function rowToThread(
     agent: row.agent ?? null,
     tag: row.tag ?? null,
     archived: row.archived === 1,
+    max_budget_usd: row.max_budget_usd ?? null,
+    max_turns: row.max_turns ?? null,
+    fallback_model: row.fallback_model?.trim() || null,
+    thinking_display: isThinkingDisplayMode(row.thinking_display) ? row.thinking_display : null,
+    additional_dirs: parseAdditionalDirs(row.additional_dirs_json),
+    sandbox_enabled: row.sandbox_enabled === 1,
+    output_schema: parseOutputSchema(row.output_schema_json),
     parent_thread_id: row.parent_thread_id,
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
@@ -518,6 +562,13 @@ export function insertThread(
     agent?: string | null;
     tag?: string | null;
     archived?: boolean;
+    max_budget_usd?: number | null;
+    max_turns?: number | null;
+    fallback_model?: string | null;
+    thinking_display?: ThinkingDisplayMode | null;
+    additional_dirs?: string[] | null;
+    sandbox_enabled?: boolean;
+    output_schema?: Record<string, unknown> | null;
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
     last_seen_at?: string;
@@ -542,8 +593,10 @@ export function insertThread(
        model, instructions, extra_env,
        provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id,
        agent, tag, archived, parent_thread_id,
+       max_budget_usd, max_turns, fallback_model, thinking_display,
+       additional_dirs_json, sandbox_enabled, output_schema_json,
        last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -575,6 +628,15 @@ export function insertThread(
     input.tag ?? null,
     input.archived === true ? 1 : 0,
     input.parent_thread_id ?? null,
+    input.max_budget_usd ?? null,
+    input.max_turns ?? null,
+    input.fallback_model?.trim() || null,
+    input.thinking_display ?? null,
+    input.additional_dirs && input.additional_dirs.length > 0
+      ? JSON.stringify(input.additional_dirs)
+      : null,
+    input.sandbox_enabled === true ? 1 : 0,
+    input.output_schema ? JSON.stringify(input.output_schema) : null,
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
     input.heartbeat_at ?? null,
@@ -615,6 +677,13 @@ export function updateThread(
     agent: string | null;
     tag: string | null;
     archived: boolean;
+    max_budget_usd: number | null;
+    max_turns: number | null;
+    fallback_model: string | null;
+    thinking_display: ThinkingDisplayMode | null;
+    additional_dirs: string[] | null;
+    sandbox_enabled: boolean;
+    output_schema: Record<string, unknown> | null;
     last_synced_context_id: number;
     last_seen_at: string;
     presence_owner: string | null;
@@ -624,6 +693,23 @@ export function updateThread(
   const params: unknown[] = [];
   for (const [key, val] of Object.entries(patch)) {
     if (val === undefined) continue;
+    // The two list/object-typed fields persist as JSON columns.
+    if (key === "additional_dirs") {
+      sets.push(`additional_dirs_json = ?`);
+      params.push(
+        Array.isArray(val) && val.length > 0
+          ? JSON.stringify(val as string[])
+          : null,
+      );
+      continue;
+    }
+    if (key === "output_schema") {
+      sets.push(`output_schema_json = ?`);
+      params.push(
+        val && typeof val === "object" ? JSON.stringify(val) : null,
+      );
+      continue;
+    }
     sets.push(`${key} = ?`);
     // SQLite has no boolean affinity; the flag columns are stored as 0/1.
     params.push(typeof val === "boolean" ? (val ? 1 : 0) : val);

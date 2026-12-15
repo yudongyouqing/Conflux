@@ -268,6 +268,12 @@ export function rateLimitFromClaudeEvent(info: unknown): ThreadRateLimitInfo | n
   if (!status) return null;
   const utilization = count(info.utilization);
   const resetsAt = count(info.resetsAt);
+  const resetsAtMs =
+    resetsAt !== undefined && resetsAt > 0
+      ? resetsAt < 1e12
+        ? resetsAt * 1000
+        : resetsAt
+      : null;
   return {
     status,
     rate_limit_type:
@@ -275,7 +281,7 @@ export function rateLimitFromClaudeEvent(info: unknown): ThreadRateLimitInfo | n
         ? info.rateLimitType
         : "primary",
     utilization: utilization !== undefined ? Math.min(100, utilization) : null,
-    resets_at: resetsAt !== undefined && resetsAt > 0 ? resetsAt : null,
+    resets_at: resetsAtMs,
   };
 }
 

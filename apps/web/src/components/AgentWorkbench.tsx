@@ -48,6 +48,7 @@ import {
   PhoneOff,
   RotateCcw,
   Shield,
+  Sparkles,
   Square,
   Undo2,
   Wrench,
@@ -59,6 +60,7 @@ import { api } from "../api";
 import {
   activeStreams,
   clearLiveOverlay,
+  clearPromptSuggestion,
   useLiveOverlay,
   useLiveOverlaySelector,
 } from "../live-overlay";
@@ -70,6 +72,7 @@ import {
 } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
+import { ElicitationCard } from "./ElicitationCard";
 import {
   acceptAttachmentFiles,
   AttachmentStrip,
@@ -1657,6 +1660,9 @@ export function AgentWorkbench({
   const pendingApprovals: ThreadApproval[] = detailQuery.data?.pending_approvals ?? [];
   const pendingActionApprovals = pendingApprovals.filter((ap) => ap.kind !== "userInput");
   const pendingChoiceApprovals = pendingApprovals.filter((ap) => ap.kind === "userInput");
+  const pendingElicitations = detailQuery.data?.pending_elicitations ?? [];
+  // Latest predicted next prompt; cleared the moment the user sends their own.
+  const promptSuggestion = useLiveOverlaySelector(threadId, (o) => o.promptSuggestion);
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
 
@@ -1957,6 +1963,8 @@ export function AgentWorkbench({
     }
     // Images ride on a queued turn; a steer message is text-only by design.
     const mode: ManagedDeliveryMode = attachmentsToSend.length > 0 ? "queue" : deliveryMode;
+    // The user sent their own prompt: the predicted suggestion is stale.
+    clearPromptSuggestion(targetThreadId);
     setSending(true);
     setActionError(null);
     try {
@@ -2689,6 +2697,25 @@ export function AgentWorkbench({
         </div>
       )}
 
+      {/* Bottom-Docked MCP Elicitation Panel (server-requested structured input) */}
+      {pendingElicitations.length > 0 && (
+        <div
+          data-testid="workbench-elicitation-dock"
+          className="shrink-0 border-t border-accent/30 bg-elev/70 px-5 py-3 lg:px-8"
+        >
+          <div className="mx-auto max-w-[840px] space-y-2.5">
+            {pendingElicitations.map((el) => (
+              <ElicitationCard
+                key={el.request_id}
+                threadId={threadId}
+                elicitation={el}
+                onResolved={() => void qc.invalidateQueries({ queryKey: ["thread-detail", threadId] })}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Live Plan Checklist + Active Running Command / Timer */}
       <LiveActivityDock
         threadId={thread.id}
@@ -2711,6 +2738,24 @@ export function AgentWorkbench({
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
       <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
+          {/* Predicted next prompt: one click seeds the composer */}
+          {promptSuggestion && !composerLocked && (
+            <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">
+              <button
+                type="button"
+                data-testid="prompt-suggestion-pill"
+                title="点击填入输入框后可直接编辑发送"
+                onClick={() => {
+                  setPrompt(promptSuggestion);
+                  textareaRef.current?.focus();
+                }}
+                className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-accent/35 bg-accent-soft/60 px-2.5 py-1 text-left text-2xs text-ink-muted transition-colors hover:bg-accent-soft hover:text-ink"
+              >
+                <Sparkles className="h-3 w-3 shrink-0 text-accent" />
+                <span className="truncate">{promptSuggestion}</span>
+              </button>
+            </div>
+          )}
           {slashQuery !== null && slashMatches.length > 0 && (
             <div
               ref={slashPopoverRef}

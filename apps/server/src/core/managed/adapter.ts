@@ -1,5 +1,6 @@
 import type {
   CliModelOption,
+  ElicitationAction,
   PromptAttachmentMimeType,
   RuntimeAgentDefinition,
   RuntimeAgentInfo,
@@ -8,7 +9,10 @@ import type {
   RuntimeMcpResourceContent,
   RuntimeMcpServerConfig,
   RuntimeMcpServerStatus,
+  ThreadAccountResponse,
   ThreadContextUsage,
+  ThreadElicitation,
+  ThreadReviewTarget,
   ThreadRewindFilesResponse,
 } from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
@@ -57,6 +61,13 @@ export interface ManagedLaunchConfig {
     /** Extra subagent definitions (Claude `options.agents`). */
     agents?: Record<string, RuntimeAgentDefinition> | null;
     mcpConfigPath?: string | null;
+    maxBudgetUsd?: number | null;
+    maxTurns?: number | null;
+    fallbackModel?: string | null;
+    thinkingDisplay?: "summarized" | "omitted" | null;
+    additionalDirectories?: string[] | null;
+    sandboxEnabled?: boolean;
+    outputSchema?: Record<string, unknown> | null;
   };
 }
 
@@ -114,6 +125,11 @@ export type ServerRequestClassification =
       approvalKind: CanonicalApprovalKind;
       sanitized: Record<string, unknown>;
       turnId: string | null;
+    }
+  | {
+      kind: "elicitation";
+      /** Normalized elicitation the host renders as an input form / URL notice. */
+      elicitation: ThreadElicitation;
     }
   | { kind: "refuse"; reason: string };
 
@@ -325,6 +341,45 @@ export interface RuntimeAdapter {
     serverName: string,
     uri: string,
   ): Promise<RuntimeMcpResourceContent[] | null>;
+
+  /** Account summary and plan rate limits of the live session; null when unsupported. */
+  getAccountInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<Omit<ThreadAccountResponse, "thread_id"> | null>;
+
+  /** Start a native code review on the live session (Codex `review/start`). */
+  startReview?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    target: ThreadReviewTarget,
+  ): Promise<{ turnId: string | null; reviewThreadId: string | null }>;
+
+  /** Answer a pending elicitation with the runtime's own wire response shape. */
+  formatElicitationResponse?(
+    action: ElicitationAction,
+    content: Record<string, unknown> | undefined,
+  ): unknown;
+
+  /** Adjust thinking budget / display mid-session (Claude `setMaxThinkingTokens`). */
+  setThinking?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts: {
+      maxThinkingTokens?: number | null;
+      thinkingDisplay?: "summarized" | "omitted" | "highlights" | null;
+      /** Which params the request actually carries (omitted ones stay untouched). */
+      touchTokens: boolean;
+      touchDisplay: boolean;
+    },
+  ): Promise<boolean>;
+
+  /** Merge settings into the runtime's flag-settings layer (Claude `applyFlagSettings`). */
+  applyFlagSettings?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    settings: Record<string, unknown>,
+  ): Promise<boolean>;
 
   /** Rename the provider-side session/thread through the live connection. */
   renameSession?(conn: AdapterConnection, providerThreadId: string, name: string): Promise<void>;

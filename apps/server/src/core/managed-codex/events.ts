@@ -1,8 +1,12 @@
-import { clipTail } from "@conflux/shared";
+import { clipTail, type ThreadRateLimitInfo } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
 
 /** Upper bound for one streamed command-output chunk carried in a live frame. */
 const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
+/** Upper bound for one streamed turn-level diff snapshot. */
+const DIFF_MAX_CHARS = 64 * 1024;
+/** Upper bound for one streamed plan delta. */
+const PLAN_DELTA_MAX_CHARS = 16 * 1024;
 
 /**
  * Normalize official app-server notifications into Conflux's replayable
@@ -28,6 +32,72 @@ function finiteCount(value: unknown): number | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
+ * two windows (primary/secondary) become separate entries keyed by the limit
+ * id so the UI can label them; a snapshot reporting `rateLimitReachedType`
+ * reads as rejected, a high utilization as allowed_warning.
+ */
+function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
+  const p = (params ?? {}) as {
+    rateLimits?: unknown;
+  };
+  const snap = isRecord(p.rateLimits) ? p.rateLimits : isRecord(params) ? (params as Record<string, unknown>) : null;
+  if (!snap) return null;
+  const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
+  const reachedType =
+    typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0
+      ? snap.rateLimitReachedType
+      : null;
+  const out: ThreadRateLimitInfo[] = [];
+  for (const slot of ["primary", "secondary"] as const) {
+    const win = isRecord(snap[slot]) ? snap[slot] : null;
+    if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) continue;
+    const utilization = Math.max(0, Math.min(100, win.usedPercent));
+    const rawReset =
+      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
+        ? win.resetsAt
+        : null;
+    const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
+    out.push({
+      status:
+        reachedType !== null && (reachedType === slot || utilization >= 100)
+          ? "rejected"
+          : utilization >= 80
+            ? "allowed_warning"
+            : "allowed",
+      rate_limit_type: `${limitId}_${slot}`,
+      utilization,
+      resets_at: resetsAtMs,
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** One `HookRunSummary` projected onto the canonical hook frame payload. */
+function hookEvent(params: unknown, phase: "started" | "completed"): EventBody | null {
+  const p = (params ?? {}) as { run?: unknown; threadId?: unknown; turnId?: unknown };
+  const run = isRecord(p.run) ? p.run : null;
+  if (!run) return null;
+  const hookId = typeof run.id === "string" ? run.id : "";
+  const hookName = typeof run.eventName === "string" ? run.eventName : "";
+  if (!hookId && !hookName) return null;
+  const payload: Record<string, unknown> = {
+    phase: "hook",
+    hookPhase: phase,
+    ...(hookId ? { hookId } : {}),
+    ...(hookName ? { hookName } : {}),
+  };
+  const statusMessage = typeof run.statusMessage === "string" ? run.statusMessage : "";
+  if (phase === "completed") {
+    if (typeof run.status === "string") payload.outcome = run.status;
+    if (statusMessage) payload.text = statusMessage.slice(0, 600);
+  } else if (statusMessage) {
+    payload.text = statusMessage.slice(0, 600);
+  }
+  return { type: "status", payload, ephemeral: true };
 }
 
 /**
@@ -180,6 +250,143 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     }
     case "thread/tokenUsage/updated":
       return tokenUsageEvent(params);
+    case "turn/diff/updated": {
+      const p = (params ?? {}) as { diff?: unknown };
+      const diff = typeof p.diff === "string" ? p.diff : "";
+      if (!diff) return null;
+      return {
+        type: "tool",
+        payload: {
+          phase: "diff",
+          diff: clipTail(diff, DIFF_MAX_CHARS).text,
+          ...(diff.length > DIFF_MAX_CHARS ? { diffTruncated: true } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/fileChange/outputDelta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
+      return {
+        type: "tool",
+        payload: {
+          phase: "output_delta",
+          itemId,
+          delta: clipTail(delta, OUTPUT_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/fileChange/patchUpdated": {
+      const p = (params ?? {}) as {
+        itemId?: unknown;
+        item_id?: unknown;
+        changes?: Array<{ path?: unknown; kind?: unknown; diff?: unknown }>;
+      };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const changes = Array.isArray(p.changes) ? p.changes : [];
+      if (!itemId || changes.length === 0) return null;
+      const paths = changes
+        .filter((c) => typeof c?.path === "string" && c.path)
+        .map((c) => (c.path as string).slice(0, 500))
+        .slice(0, 100);
+      const joinedDiff = changes
+        .map((c) => (typeof c?.diff === "string" ? c.diff : ""))
+        .filter(Boolean)
+        .join("\n");
+      return {
+        type: "tool",
+        payload: {
+          phase: "patch_updated",
+          itemId,
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(joinedDiff ? { diff: clipTail(joinedDiff, DIFF_MAX_CHARS).text } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/plan/delta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "plan_delta",
+          itemId,
+          delta: clipTail(delta, PLAN_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
+      };
+    }
+    case "hook/started":
+      return hookEvent(params, "started");
+    case "hook/completed":
+      return hookEvent(params, "completed");
+    case "model/rerouted": {
+      const p = (params ?? {}) as { fromModel?: unknown; toModel?: unknown; reason?: unknown };
+      const from = typeof p.fromModel === "string" ? p.fromModel : "";
+      const to = typeof p.toModel === "string" ? p.toModel : "";
+      if (!from && !to) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "model_notice",
+          noticeType: "rerouted",
+          text: from && to ? `模型已由 ${from} 重路由到 ${to}` : "模型已被服务端重路由",
+          ...(from ? { fromModel: from.slice(0, 128) } : {}),
+          ...(to ? { toModel: to.slice(0, 128) } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "guardianWarning": {
+      const p = (params ?? {}) as { message?: unknown };
+      const message = typeof p.message === "string" ? p.message.trim() : "";
+      if (!message) return null;
+      return {
+        type: "status",
+        payload: { phase: "guardian_warning", text: message.slice(0, 600) },
+        ephemeral: true,
+      };
+    }
+    case "item/autoApprovalReview/started":
+    case "item/autoApprovalReview/completed": {
+      const p = (params ?? {}) as {
+        reviewId?: unknown;
+        review?: { riskLevel?: unknown; rationale?: unknown; status?: unknown };
+      };
+      const reviewId = typeof p.reviewId === "string" ? p.reviewId : "";
+      if (!reviewId) return null;
+      const review = isRecord(p.review) ? p.review : null;
+      const riskLevel = typeof review?.riskLevel === "string" ? review.riskLevel : "";
+      const rationale = typeof review?.rationale === "string" ? review.rationale : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "auto_approval_review",
+          reviewPhase: method === "item/autoApprovalReview/started" ? "started" : "completed",
+          reviewId,
+          ...(riskLevel ? { riskLevel: riskLevel.slice(0, 32) } : {}),
+          ...(rationale ? { text: rationale.slice(0, 400) } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "account/rateLimits/updated": {
+      const limits = rateLimitsFromSnapshot(params);
+      if (!limits) return null;
+      // The executor folds this into the live usage snapshot like Claude's
+      // rate_limit_event frames.
+      return {
+        type: "status",
+        payload: { phase: "rate_limit", rate_limits: limits },
+        ephemeral: true,
+      };
+    }
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta":
       // Reasoning stream is deliberately NOT persisted (privacy + replay
