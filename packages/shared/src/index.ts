@@ -665,6 +665,13 @@ export interface ThreadReviewResponse {
   message?: string;
 }
 
+export interface ThreadOutputStylesResponse {
+  thread_id: string;
+  supported: boolean;
+  current_style: string | null;
+  available_styles: string[];
+}
+
 export interface ThreadCompactResponse {
   /** False when the runtime has no native compact command; `message` says why. */
   supported: boolean;

@@ -99,6 +99,7 @@ import {
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
   type ThreadReviewResponse,
+  type ThreadOutputStylesResponse,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadMcpServersResponse,
@@ -316,6 +317,12 @@ export const api = {
     request<{ ok: boolean; supported: boolean }>(`/threads/${id}/flag-settings`, {
       method: "POST",
       body: JSON.stringify({ settings }),
+    }),
+  getThreadOutputStyles: (id: string) =>
+    request<ThreadOutputStylesResponse>(`/threads/${id}/output-styles`),
+  reloadThreadOutputStyles: (id: string) =>
+    request<ThreadOutputStylesResponse & { ok: boolean }>(`/threads/${id}/output-styles/reload`, {
+      method: "POST",
     }),
   respondElicitation: (
     threadId: string,

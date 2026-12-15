@@ -35,6 +35,7 @@ import {
   type ThreadMcpServersResponse,
   type ThreadMcpSetServersResponse,
   type ThreadOrigin,
+  type ThreadOutputStylesResponse,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
   type ThreadReviewResponse,
@@ -1434,6 +1435,39 @@ export class ThreadManager {
       payload: { event: ev },
     });
     return { ok: applied, supported: true };
+  }
+
+  /** Query available and active output styles on a live runtime (Claude `initializationResult`). */
+  async getThreadOutputStyles(threadId: string): Promise<ThreadOutputStylesResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.getOutputStyles) {
+      return { thread_id: threadId, supported: false, current_style: null, available_styles: [] };
+    }
+    const res = await live.adapter.getOutputStyles(live.proc.conn, live.providerThreadId);
+    if (!res) {
+      return { thread_id: threadId, supported: false, current_style: null, available_styles: [] };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      current_style: res.currentStyle,
+      available_styles: res.availableStyles,
+    };
+  }
+
+  /** Reload output styles from disk on a live runtime and return the refreshed list. */
+  async reloadThreadOutputStyles(threadId: string): Promise<ThreadOutputStylesResponse & { ok: boolean }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.reloadOutputStyles) {
+      return { thread_id: threadId, ok: false, supported: false, current_style: null, available_styles: [] };
+    }
+    const ok = await live.adapter.reloadOutputStyles(live.proc.conn, live.providerThreadId);
+    const refreshed = await this.getThreadOutputStyles(threadId);
+    return { ...refreshed, ok };
   }
 
   /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */

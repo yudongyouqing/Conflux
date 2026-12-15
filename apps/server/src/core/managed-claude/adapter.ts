@@ -680,6 +680,33 @@ export const claudeAdapter: RuntimeAdapter = {
     }
   },
 
+  async getOutputStyles(conn) {
+    try {
+      const res = (await conn.request("session/initResult")) as {
+        outputStyle?: string | null;
+        availableOutputStyles?: string[];
+      };
+      return {
+        currentStyle: typeof res?.outputStyle === "string" && res.outputStyle ? res.outputStyle : null,
+        availableStyles: Array.isArray(res?.availableOutputStyles)
+          ? res.availableOutputStyles.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 64)
+          : [],
+      };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      return null;
+    }
+  },
+
+  async reloadOutputStyles(conn) {
+    try {
+      const res = (await conn.request("session/reloadOutputStyles")) as { ok?: boolean };
+      return res?.ok !== false;
+    } catch {
+      return false;
+    }
+  },
+
   formatElicitationResponse(action: ElicitationAction, content) {
     // Claude's ElicitationResult: accept carries the form content; decline and
     // cancel are bare.

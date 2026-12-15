@@ -7,11 +7,14 @@ import {
   Brain,
   GitFork,
   Loader2,
+  RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   SquareCode,
   Tag,
   TerminalSquare,
   Undo2,
+  Zap,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -20,6 +23,17 @@ const THINKING_DISPLAY_OPTIONS = [
   { value: "highlights", label: "思考·要点" },
   { value: "omitted", label: "思考·隐藏" },
 ] as const;
+
+const THINKING_BUDGET_PRESETS: Array<{ value: number | null; label: string }> = [
+  { value: null, label: "自动" },
+  { value: 0, label: "关闭" },
+  { value: 4096, label: "4k" },
+  { value: 8192, label: "8k" },
+  { value: 16384, label: "16k" },
+  { value: 32768, label: "32k" },
+];
+
+const EFFORT_LEVEL_PRESETS = ["low", "medium", "high", "max"] as const;
 
 interface SessionOpsBarProps {
   thread: AgentThread;
@@ -46,7 +60,15 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewBranch, setReviewBranch] = useState("");
   const [reviewSha, setReviewSha] = useState("");
+  const [tuningOpen, setTuningOpen] = useState(false);
+  const [outputStyles, setOutputStyles] = useState<string[]>([]);
+  const [currentOutputStyle, setCurrentOutputStyle] = useState<string | null>(null);
+  const [outputStylesSupported, setOutputStylesSupported] = useState(false);
+  const [fastMode, setFastMode] = useState(false);
+  const [effortLevel, setEffortLevel] = useState<string | null>(null);
+  const [thinkingBudget, setThinkingBudget] = useState<number | null>(null);
   const tagInputRef = useRef<HTMLInputElement>(null);
+  const tuningRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     setEditingTag(false);
@@ -55,9 +77,47 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
     setReviewOpen(false);
     setReviewBranch("");
     setReviewSha("");
+    setTuningOpen(false);
+    setOutputStyles([]);
+    setCurrentOutputStyle(null);
+    setOutputStylesSupported(false);
+    setFastMode(false);
+    setEffortLevel(null);
+    setThinkingBudget(null);
     setError(null);
     setNotice(null);
   }, [thread.id]);
+
+  useEffect(() => {
+    if (!tuningOpen) return;
+    let cancelled = false;
+    void api
+      .getThreadOutputStyles(thread.id)
+      .then((res) => {
+        if (cancelled) return;
+        setOutputStylesSupported(res.supported);
+        setCurrentOutputStyle(res.current_style);
+        setOutputStyles(res.available_styles);
+      })
+      .catch(() => {
+        // non-fatal: keep defaults
+      });
+    const onOutside = (e: MouseEvent) => {
+      if (tuningRef.current && !tuningRef.current.contains(e.target as Node)) {
+        setTuningOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTuningOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [tuningOpen, thread.id]);
 
   useEffect(() => {
     if (editingTag) tagInputRef.current?.focus();
@@ -110,6 +170,41 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
       if (!res.supported) setNotice("当前会话不支持调整思考显示");
       else if (!res.ok) setNotice("思考显示调整失败");
       refreshThread();
+    });
+
+  const switchThinkingBudget = (next: number | null) =>
+    void run("budget", async () => {
+      const res = await api.setThreadThinking(thread.id, { max_thinking_tokens: next });
+      if (!res.supported) {
+        setNotice("当前会话不支持调整思考预算");
+      } else if (res.ok) {
+        setThinkingBudget(next);
+        setNotice(next === null ? "思考预算：自动" : next === 0 ? "已关闭思考预算" : `思考预算：${next}`);
+      } else {
+        setNotice("思考预算调整失败");
+      }
+      refreshThread();
+    });
+
+  const applyFlagPatch = (key: string, patch: Record<string, unknown>, okLabel: string, onSuccess?: () => void) =>
+    void run(key, async () => {
+      const res = await api.applyThreadFlagSettings(thread.id, patch);
+      if (!res.supported) setNotice("当前会话不支持热更新配置");
+      else if (res.ok) {
+        onSuccess?.();
+        setNotice(okLabel);
+      } else {
+        setNotice("配置应用失败");
+      }
+    });
+
+  const reloadOutputStyles = () =>
+    void run("reload-styles", async () => {
+      const res = await api.reloadThreadOutputStyles(thread.id);
+      setOutputStylesSupported(res.supported);
+      setCurrentOutputStyle(res.current_style);
+      setOutputStyles(res.available_styles);
+      setNotice(res.ok ? `已重载输出风格 (${res.available_styles.length})` : "重载输出风格失败");
     });
 
   const archived = thread.archived === true;
@@ -383,32 +478,184 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
           </button>
         ))}
 
-      {/* Claude live thinking display switch */}
+      {/* Claude live thinking display switch + tuning popover (A1/A2/A3) */}
       {isClaude && live ? (
-        <span data-testid="thinking-display-toggle" className="inline-flex items-center">
-          <button
-            type="button"
-            data-testid="thinking-display-btn"
-            disabled={busy !== null}
-            title="调整思考内容在时间线中的展示方式（Claude 原生 setThinking）"
-            onClick={() => {
-              const current = thread.thinking_display ?? "summarized";
-              const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
-              const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
-              switchThinkingDisplay(next.value);
-            }}
-            className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-          >
-            {busy === "thinking" ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Brain className="h-3 w-3" />
+        <>
+          <span data-testid="thinking-display-toggle" className="inline-flex items-center">
+            <button
+              type="button"
+              data-testid="thinking-display-btn"
+              disabled={busy !== null}
+              title="调整思考内容在时间线中的展示方式（Claude 原生 setThinking）"
+              onClick={() => {
+                const current = thread.thinking_display ?? "summarized";
+                const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
+                const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
+                switchThinkingDisplay(next.value);
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+            >
+              {busy === "thinking" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Brain className="h-3 w-3" />
+              )}
+              {THINKING_DISPLAY_OPTIONS.find(
+                (o) => o.value === (thread.thinking_display ?? "summarized"),
+              )?.label ?? "思考·摘要"}
+            </button>
+          </span>
+
+          <span ref={tuningRef} className="relative inline-flex items-center">
+            <button
+              type="button"
+              data-testid="claude-tuning-btn"
+              aria-expanded={tuningOpen}
+              title="Claude 实时调优：输出风格、Fast Mode、思考预算与推理强度"
+              onClick={() => setTuningOpen((v) => !v)}
+              className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+                tuningOpen || fastMode
+                  ? "bg-accent/15 text-accent"
+                  : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+              }`}
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              <span>调优</span>
+              {fastMode && <Zap className="h-2.5 w-2.5 text-warning" />}
+            </button>
+
+            {tuningOpen && (
+              <div
+                data-testid="claude-tuning-popover"
+                className="absolute bottom-9 right-0 z-40 w-72 space-y-3 rounded-2xl border border-line-strong bg-elev p-3.5 shadow-card"
+              >
+                {/* A2: Fast Mode & Effort */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-2xs font-semibold text-ink">快速模式 (Fast Mode)</span>
+                    <button
+                      type="button"
+                      data-testid="tuning-fast-mode-btn"
+                      disabled={busy !== null}
+                      aria-pressed={fastMode}
+                      onClick={() => {
+                        const next = !fastMode;
+                        applyFlagPatch(
+                          "fast",
+                          { fastMode: next },
+                          next ? "已开启 Fast Mode" : "已关闭 Fast Mode",
+                          () => setFastMode(next),
+                        );
+                      }}
+                      className={`inline-flex h-6 items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-colors disabled:opacity-45 ${
+                        fastMode
+                          ? "border-warning/40 bg-warning-soft text-warning"
+                          : "border-line bg-surface text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      <Zap className="h-3 w-3" />
+                      {fastMode ? "已开启" : "关闭"}
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-2xs font-semibold text-ink">推理强度</span>
+                    <div className="flex items-center gap-1">
+                      {EFFORT_LEVEL_PRESETS.map((lvl) => (
+                        <button
+                          key={lvl}
+                          type="button"
+                          data-testid={`tuning-effort-${lvl}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            applyFlagPatch("effort", { effortLevel: lvl }, `推理强度：${lvl}`, () =>
+                              setEffortLevel(lvl),
+                            )
+                          }
+                          className={`h-6 rounded-full border px-2 font-mono text-2xs transition-colors disabled:opacity-45 ${
+                            effortLevel === lvl
+                              ? "border-accent bg-accent/15 font-semibold text-accent"
+                              : "border-line bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {lvl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* A3: Thinking token budget */}
+                <div className="space-y-1.5 border-t border-line pt-2.5">
+                  <div className="text-2xs font-semibold text-ink">思考 Token 预算</div>
+                  <div className="flex flex-wrap gap-1">
+                    {THINKING_BUDGET_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        data-testid={`tuning-budget-${preset.value ?? "auto"}`}
+                        disabled={busy !== null}
+                        onClick={() => switchThinkingBudget(preset.value)}
+                        className={`h-6 rounded-full border px-2 font-mono text-2xs transition-colors disabled:opacity-45 ${
+                          thinkingBudget === preset.value
+                            ? "border-accent bg-accent/15 font-semibold text-accent"
+                            : "border-line bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* A1: Output Style */}
+                <div className="space-y-1.5 border-t border-line pt-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-2xs font-semibold text-ink">输出风格 (Output Style)</span>
+                    <button
+                      type="button"
+                      data-testid="tuning-reload-styles-btn"
+                      disabled={busy !== null}
+                      title="从磁盘重载自定义 Output Styles"
+                      onClick={reloadOutputStyles}
+                      className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${busy === "reload-styles" ? "animate-spin" : ""}`} />
+                      重载
+                    </button>
+                  </div>
+                  {outputStylesSupported && outputStyles.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {outputStyles.map((style) => (
+                        <button
+                          key={style}
+                          type="button"
+                          data-testid={`tuning-style-${style}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            applyFlagPatch("style", { outputStyle: style }, `输出风格：${style}`, () =>
+                              setCurrentOutputStyle(style),
+                            )
+                          }
+                          className={`h-6 rounded-full border px-2 text-2xs transition-colors disabled:opacity-45 ${
+                            currentOutputStyle === style
+                              ? "border-accent bg-accent/15 font-semibold text-accent"
+                              : "border-line bg-surface text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {style}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-2xs text-ink-faint">
+                      {currentOutputStyle ? `当前：${currentOutputStyle}` : "当前会话未上报自定义风格"}
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
-            {THINKING_DISPLAY_OPTIONS.find(
-              (o) => o.value === (thread.thinking_display ?? "summarized"),
-            )?.label ?? "思考·摘要"}
-          </button>
-        </span>
+          </span>
+        </>
       ) : null}
 
       {notice && !error && (

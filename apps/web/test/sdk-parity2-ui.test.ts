@@ -374,6 +374,62 @@ describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
     assert.ok(screen.getByTestId("thread-sandbox-badge").textContent?.includes("沙箱"));
     assert.ok(screen.getByTestId("thread-extra-dirs-badge").textContent?.includes("+2"));
   });
+
+  it("opens Claude tuning popover for Fast Mode, Effort, Thinking Budget, and Output Styles (A1-A3)", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === `/threads/${TID}/output-styles`) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          current_style: "default",
+          available_styles: ["default", "concise"],
+        });
+      }
+      if (call.url === `/threads/${TID}/flag-settings`) {
+        return json({ ok: true, supported: true });
+      }
+      if (call.url === `/threads/${TID}/thinking`) {
+        return json({ ok: true, supported: true, thread: makeThread() });
+      }
+      return undefined;
+    });
+    wrap(
+      React.createElement(SessionOpsBar, {
+        thread: makeThread({ runtime: "claude" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
+    await screen.findByTestId("tuning-style-concise");
+
+    fireEvent.click(screen.getByTestId("tuning-fast-mode-btn"));
+    await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/flag-settings`)));
+    assert.deepEqual(
+      calls.find((c) => c.url === `/threads/${TID}/flag-settings`)?.body,
+      { settings: { fastMode: true } },
+    );
+
+    fireEvent.click(screen.getByTestId("tuning-budget-8192"));
+    await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/thinking`)));
+    assert.deepEqual(
+      calls.find((c) => c.url === `/threads/${TID}/thinking`)?.body,
+      { max_thinking_tokens: 8192 },
+    );
+
+    fireEvent.click(screen.getByTestId("tuning-style-concise"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url === `/threads/${TID}/flag-settings` &&
+            (c.body as { settings?: { outputStyle?: string } })?.settings?.outputStyle === "concise",
+        ),
+      ),
+    );
+  });
 });
 
 describe("Item 8: ContextUsagePopover account panel", () => {

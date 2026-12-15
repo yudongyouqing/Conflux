@@ -464,6 +464,17 @@ export function registerThreadRoutes(
     );
   });
 
+  app.get<{ Params: { id: string } }>("/threads/:id/output-styles", async (req, reply) =>
+    reply.send(await requireManager().getThreadOutputStyles(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/output-styles/reload", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可重载输出风格");
+    }
+    return reply.send(await requireManager().reloadThreadOutputStyles(req.params.id));
+  });
+
   // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{
     Params: { id: string; requestId: string };

@@ -393,6 +393,15 @@ export interface RuntimeAdapter {
     settings: Record<string, unknown>,
   ): Promise<boolean>;
 
+  /** Discover available and active output styles (Claude `initializationResult()`). */
+  getOutputStyles?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ currentStyle: string | null; availableStyles: string[] } | null>;
+
+  /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
+  reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
   /** Rename the provider-side session/thread through the live connection. */
   renameSession?(conn: AdapterConnection, providerThreadId: string, name: string): Promise<void>;
 
