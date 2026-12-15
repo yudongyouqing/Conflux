@@ -1000,7 +1000,7 @@ export function PluginsView({
             <Puzzle className="h-7 w-7 text-ink-faint" />
             <div className="text-sm font-medium text-ink">选择一个插件查看详情</div>
             <p className="max-w-sm text-xs text-ink-faint">
-              支持内置 / 全局（~/.muiltchat/plugins）/ 项目（.conflux/plugins）三类作用域；可启用、禁用或新建 UI 主题插件。
+              支持内置 / 全局（~/.muiltchat/plugins）/ 项目（.conflux/plugins）三类作用域；可管理或新建工具、命令、视图与 UI 主题插件。
             </p>
           </div>
         ) : (

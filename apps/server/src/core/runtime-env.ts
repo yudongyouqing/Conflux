@@ -155,6 +155,8 @@ export interface ThreadLaunchSpec {
   model: string | null;
   instructions: string | null;
   extra_env: string | null;
+  /** Session approval/permission mode forwarded on launch (Claude `permissionMode`, Codex `approvalPolicy`). */
+  approval_mode?: string | null;
   /** Main agent to run as (Claude `options.agent`, Antigravity `agy acp --agent`). */
   agent?: string | null;
   /** Extra subagent definitions for the runtime (Claude `options.agents`). */
