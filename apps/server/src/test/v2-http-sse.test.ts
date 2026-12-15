@@ -44,6 +44,7 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     host: "127.0.0.1",
     port,
     overrideDataDir: dataDir,
+    discoveryOptions: { enabled: false },
     threadManagerOptions: {
       resolveLaunch: (runtime, spec) => ({
         executable: runtime === "claude" ? CLAUDE_SHIM : ACP_SHIM,

@@ -403,6 +403,11 @@ export function toTurnAttachments(
 export function readAttachmentBase64(att: TurnAttachment): string {
   let fd: number | null = null;
   try {
+    // O_NOFOLLOW is 0 on Windows, so explicitly reject symlinks via lstatSync first.
+    const lstat = lstatSync(att.path);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw badRequest("附件不存在或已失效，请重新上传");
+    }
     fd = openSync(att.path, fsConstants.O_RDONLY | O_NOFOLLOW);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size <= 0 || stat.size > PROMPT_ATTACHMENT_MAX_BYTES) {

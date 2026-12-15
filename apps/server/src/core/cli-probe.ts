@@ -120,6 +120,7 @@ export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): ParsedSdkMo
 function shouldRunLiveSdkModelProbe(): boolean {
   if (process.env.CONFLUX_SKIP_SDK_MODEL_PROBE === "1") return false;
   if (process.env.NODE_ENV === "test") return false;
+  if (process.execArgv.some((a) => a === "--test")) return false;
   if (process.argv.some((a) => a === "--test" || a.includes(".test."))) return false;
   return true;
 }
