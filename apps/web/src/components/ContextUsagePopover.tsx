@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ThreadContextUsageCategory, ThreadRateLimitInfo } from "@conflux/shared";
-import { AlertTriangle, Minimize2 } from "lucide-react";
+import type {
+  ThreadAuthInfoResponse,
+  ThreadContextUsageCategory,
+  ThreadRateLimitInfo,
+} from "@conflux/shared";
+import { AlertTriangle, KeyRound, LogOut, Minimize2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -160,14 +164,36 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [authInfo, setAuthInfo] = useState<ThreadAuthInfoResponse | null>(null);
+  const [authBusy, setAuthBusy] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
   const refetchUsageRef = useRef(usageQuery.refetch);
   refetchUsageRef.current = usageQuery.refetch;
+  useEffect(() => {
+    setAuthInfo(null);
+    setAuthNotice(null);
+  }, [threadId]);
   useEffect(() => {
     if (!open) return;
     setNowMs(Date.now());
     void refetchUsageRef.current();
   }, [open, threadId]);
+  useEffect(() => {
+    if (!open || account?.auth_mode !== "acp") return;
+    let cancelled = false;
+    void api
+      .getThreadAuthInfo(threadId)
+      .then((res) => {
+        if (!cancelled) setAuthInfo(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, threadId, account?.auth_mode]);
   useEffect(() => {
     if (!open || alertCount === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -356,6 +382,53 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
                     </span>
                   );
                 })}
+              </div>
+            )}
+            {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
+              <div className="flex flex-wrap items-center gap-1 pt-1" data-testid="context-acp-auth-controls">
+                {authInfo.methods.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    data-testid={`acp-auth-login-${m.id}`}
+                    disabled={authBusy !== null}
+                    title={m.description ?? `使用 ${m.name} 认证`}
+                    onClick={() => {
+                      setAuthBusy(m.id);
+                      setAuthNotice(null);
+                      void api
+                        .authenticateThread(threadId, m.id)
+                        .then((r) => setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成"))
+                        .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setAuthBusy(null));
+                    }}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                  >
+                    <KeyRound className="h-2.5 w-2.5" />
+                    {m.name}
+                  </button>
+                ))}
+                {authInfo.can_logout && (
+                  <button
+                    type="button"
+                    data-testid="acp-auth-logout-btn"
+                    disabled={authBusy !== null}
+                    onClick={() => {
+                      setAuthBusy("logout");
+                      setAuthNotice(null);
+                      void api
+                        .logoutThreadAuth(threadId)
+                        .then((r) => setAuthNotice(r.ok ? "已登出 ACP 账号" : "登出失败"))
+                        .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setAuthBusy(null));
+                    }}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-danger/80 hover:text-danger disabled:opacity-45"
+                  >
+                    <LogOut className="h-2.5 w-2.5" />
+                    登出
+                  </button>
+                )}
+                {authNotice && <span className="text-2xs text-ink-faint">{authNotice}</span>}
               </div>
             )}
           </div>

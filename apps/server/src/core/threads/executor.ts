@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   clipTail,
   splitModelEffort,
@@ -21,6 +22,7 @@ import {
   type SubagentMessage,
   type SubagentSummary,
   type ThreadAccountResponse,
+  type ThreadAuthInfoResponse,
   type ThreadBackgroundTasksResponse,
   type ThreadContextUsage,
   type ThreadContextUsageResponse,
@@ -66,6 +68,7 @@ import type {
   ManagedProcessLike,
   NormalizedNotification,
   RuntimeAdapter,
+  TurnEmbeddedContext,
 } from "../managed/adapter.js";
 import { codexAdapter } from "../managed-codex/adapter.js";
 import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
@@ -329,6 +332,54 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
     approval_mode: thread.approval_mode ?? null,
     sdk_config: thread.sdk_config ?? null,
   };
+}
+
+/**
+ * Resolve `@path` mentions in a prompt to safe, confined in-workdir text
+ * resources for ACP runtimes advertising `promptCapabilities.embeddedContext` (D2).
+ */
+export function resolveSafeEmbeddedContext(workdir: string, prompt: string): TurnEmbeddedContext[] {
+  if (!workdir || !prompt.includes("@")) return [];
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolve(workdir));
+  } catch {
+    return [];
+  }
+  const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  const matches = prompt.matchAll(/(?:^|[\s([{"'])@([A-Za-z0-9_./-]{1,256})/g);
+  const seen = new Set<string>();
+  const out: TurnEmbeddedContext[] = [];
+  for (const m of matches) {
+    if (out.length >= 6) break;
+    const rel = m[1];
+    if (!rel || rel.includes("..") || isAbsolute(rel)) continue;
+    let real: string;
+    let st: ReturnType<typeof statSync>;
+    try {
+      real = realpathSync(resolve(rootReal, rel));
+      if (!real.startsWith(rootPrefix)) continue;
+      if (seen.has(real)) continue;
+      st = statSync(real);
+      if (!st.isFile() || st.size === 0 || st.size > 32 * 1024) continue;
+    } catch {
+      continue;
+    }
+    try {
+      const buf = readFileSync(real);
+      // Skip binary files containing null bytes.
+      if (buf.includes(0)) continue;
+      seen.add(real);
+      out.push({
+        uri: pathToFileURL(real).href,
+        mimeType: "text/plain",
+        text: buf.toString("utf8"),
+      });
+    } catch {
+      continue;
+    }
+  }
+  return out;
 }
 
 /** Agent definition names the runtime accepts (letters, digits, dashes, dots). */
@@ -1621,13 +1672,21 @@ export class ThreadManager {
     return { ok: applied, supported: true };
   }
 
-  /** Fetch authoritative provider-store session metadata (and optional messages) via official SDK helpers (B7). */
+  /** Fetch authoritative provider-store session metadata (and optional messages) via official SDK helpers (B7/D4). */
   async getProviderSessionInfo(
     threadId: string,
     opts: { includeMessages?: boolean; limit?: number } = {},
   ): Promise<ProviderSessionInfoResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (live && live.adapter.listProviderSessions) {
+      const sessions = await live.adapter.listProviderSessions(live.proc.conn, thread.workdir);
+      if (sessions !== null) {
+        const info = sessions.find((s) => s.session_id === thread.provider_thread_id) ?? null;
+        return { thread_id: threadId, supported: true, info, sessions };
+      }
+    }
     const providerId = thread.provider_thread_id;
     if (!providerId || thread.runtime !== "claude") {
       return { thread_id: threadId, supported: false, info: null };
@@ -1651,6 +1710,80 @@ export class ThreadManager {
     } catch {
       return { thread_id: threadId, supported: false, info: null };
     }
+  }
+
+  /** Query runtime auth methods & logout capability (ACP D1). */
+  async getThreadAuthInfo(threadId: string): Promise<ThreadAuthInfoResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.getAuthInfo) {
+      return { thread_id: threadId, supported: false, methods: [], can_logout: false };
+    }
+    const info = await live.adapter.getAuthInfo(live.proc.conn, live.providerThreadId);
+    if (!info) {
+      return { thread_id: threadId, supported: false, methods: [], can_logout: false };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      methods: info.methods,
+      can_logout: info.canLogout,
+    };
+  }
+
+  /** Trigger runtime authentication flow (ACP `authenticate`, D1). */
+  async authenticateThread(threadId: string, methodId: string): Promise<{ ok: boolean; supported: boolean }> {
+    const clean = methodId.trim();
+    if (!clean || clean.length > 128) throw errorWithStatus("method_id 无效", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.authenticate) return { ok: false, supported: false };
+    const ok = await live.adapter.authenticate(live.proc.conn, live.providerThreadId, clean);
+    return { ok, supported: true };
+  }
+
+  /** Trigger runtime auth logout (ACP `auth/logout`, D1). */
+  async logoutThreadAuth(threadId: string): Promise<{ ok: boolean; supported: boolean }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.logoutAuth) return { ok: false, supported: false };
+    const ok = await live.adapter.logoutAuth(live.proc.conn, live.providerThreadId);
+    return { ok, supported: true };
+  }
+
+  /** Update additional workspace directories dynamically on a thread (ACP D5). */
+  async setThreadAdditionalDirectories(
+    threadId: string,
+    directories: string[],
+  ): Promise<{ ok: boolean; applied_live: boolean; thread: AgentThread }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const validated = sanitizeGuardrails({ additional_dirs: directories }).additionalDirs ?? [];
+    const updated = updateThread(this.db, threadId, { additional_dirs: validated })!;
+    const live = this.live.get(threadId);
+    let appliedLive = false;
+    if (live && live.adapter.setAdditionalDirectories) {
+      try {
+        appliedLive = await live.adapter.setAdditionalDirectories(
+          live.proc.conn,
+          live.providerThreadId,
+          validated,
+        );
+      } catch {
+        appliedLive = false;
+      }
+    }
+    const decorated = this.decorateThread(updated);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: decorated.project_id,
+      thread_id: threadId,
+      payload: { action: "additional_dirs_updated", thread: decorated },
+    });
+    return { ok: true, applied_live: appliedLive, thread: decorated };
   }
 
   /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
@@ -3231,17 +3364,16 @@ export class ThreadManager {
 
     try {
       await adapter.initialize(proc.conn);
+      const sessionCtx = {
+        db: this.db,
+        threadId: thread.id,
+        httpBaseUrl: process.env.CONFLUX_HTTP_URL?.trim() || null,
+      };
       if (isResume && thread.provider_thread_id) {
-        const resumed = await adapter.resumeThread(proc.conn, spec, thread.provider_thread_id, {
-          db: this.db,
-          threadId: thread.id,
-        });
+        const resumed = await adapter.resumeThread(proc.conn, spec, thread.provider_thread_id, sessionCtx);
         live.providerThreadId = resumed.threadId;
       } else {
-        live.providerThreadId = await adapter.startThread(proc.conn, spec, thread.workdir, {
-          db: this.db,
-          threadId: thread.id,
-        });
+        live.providerThreadId = await adapter.startThread(proc.conn, spec, thread.workdir, sessionCtx);
       }
 
       updateThread(this.db, thread.id, {
@@ -3375,10 +3507,15 @@ export class ThreadManager {
 
     try {
       const turnAttachments = this.claimedAttachments(thread, claimed.id);
+      const embeddedContext =
+        live.runtime === "antigravity" || live.runtime === "acp"
+          ? resolveSafeEmbeddedContext(thread.workdir, effectivePrompt)
+          : [];
       const turnId = await live.adapter.startTurn(live.proc.conn, live.providerThreadId, {
         text: effectivePrompt,
         clientMessageId: claimed.id,
         ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
+        ...(embeddedContext.length > 0 ? { embeddedContext } : {}),
         model: thread.model,
         approvalMode: thread.approval_mode,
         ...(thread.output_schema ? { outputSchema: thread.output_schema } : {}),

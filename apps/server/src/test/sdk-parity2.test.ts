@@ -27,7 +27,7 @@ import {
   resetLiveEventBusForTest,
   subscribeLiveEvents,
 } from "../core/event-bus.js";
-import { ThreadManager, onThreadTurnFinalized } from "../core/threads/executor.js";
+import { ThreadManager, onThreadTurnFinalized, resolveSafeEmbeddedContext } from "../core/threads/executor.js";
 import {
   getThread,
   listThreadEvents,
@@ -1302,4 +1302,124 @@ test("Phase B (B1-B8): Claude sdk_config launch options, read-only enforcement, 
   } finally {
     cleanup();
   }
+});
+
+test("Phase D (D1-D5): Antigravity ACP auth, embeddedContext, HTTP MCP, session/list, account meta, and additionalDirectories", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "acp-phase-d-"));
+  const extraDir = mkdtempSync(join(tmpdir(), "acp-extra-d-"));
+  writeFileSync(join(workdir, "notes.txt"), "hello embedded context\n", "utf8");
+  writeFileSync(join(workdir, "bin.dat"), Buffer.from([0, 1, 2, 3]));
+
+  // D2: safe embedded context resolves in-workdir text files and skips traversal / binaries.
+  const embedded = resolveSafeEmbeddedContext(
+    workdir,
+    "Check @notes.txt and @../escape.txt and @bin.dat please",
+  );
+  assert.equal(embedded.length, 1);
+  assert.match(embedded[0].uri, /notes\.txt$/);
+  assert.equal(embedded[0].text, "hello embedded context\n");
+
+  const sent: Array<{ id?: number; method?: string; params?: Record<string, unknown> }> = [];
+  const conn = new AcpStreamConnection(
+    {
+      write: (line: string) => {
+        const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+        sent.push(msg);
+        const reply = (result: unknown) =>
+          queueMicrotask(() =>
+            conn.handleChunk(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n`),
+          );
+        if (msg.method === "initialize") {
+          reply({
+            protocolVersion: 1,
+            agentInfo: { name: "agy", version: "1.5.30" },
+            authMethods: [{ id: "oauth-personal", name: "Google OAuth" }],
+            agentCapabilities: {
+              auth: { logout: {} },
+              mcpCapabilities: { http: true },
+              promptCapabilities: { image: true, embeddedContext: true },
+              sessionCapabilities: { list: {}, additionalDirectories: {}, fork: {}, close: {} },
+              _meta: { antigravity: { tier: "pro", autoReview: true, turnUsage: true } },
+            },
+          });
+        } else if (msg.method === "session/new") {
+          reply({ sessionId: "acp-d-1" });
+        } else if (msg.method === "session/prompt") {
+          reply({ stopReason: "end_turn" });
+        } else if (msg.method === "authenticate" || msg.method === "auth/logout") {
+          reply({});
+        } else if (msg.method === "session/list") {
+          reply({ sessions: [{ sessionId: "acp-d-1", title: "Demo ACP", cwd: workdir, updatedAt: 1700000000000 }] });
+        } else if (msg.method === "session/set_config_option") {
+          reply({});
+        }
+      },
+      close: () => {},
+    },
+    {},
+    {},
+    "antigravity",
+  );
+
+  await antigravityAdapter.initialize(conn);
+
+  // D3 + D5: startThread prefers HTTP MCP when advertised & forwards additionalDirectories.
+  const sid = await antigravityAdapter.startThread(
+    conn,
+    {
+      id: "t-agy",
+      name: "agy",
+      runtime: "antigravity",
+      workdir,
+      model: null,
+      instructions: null,
+      extra_env: null,
+      additional_directories: [extraDir],
+    },
+    workdir,
+    { threadId: "t-agy", httpBaseUrl: "http://127.0.0.1:9527" },
+  );
+  assert.equal(sid, "acp-d-1");
+  const newReq = sent.find((m) => m.method === "session/new")!;
+  assert.deepEqual(newReq.params?.mcpServers, [
+    {
+      type: "http",
+      name: "conflux",
+      url: "http://127.0.0.1:9527/mcp",
+      headers: [{ name: "X-Session-Id", value: "t-agy" }],
+    },
+  ]);
+  assert.deepEqual(newReq.params?.additionalDirectories, [extraDir]);
+
+  // D2: startTurn includes native resource block for embeddedContext.
+  await antigravityAdapter.startTurn(conn, sid, { text: "Review @notes.txt", embeddedContext: embedded });
+  const promptReq = sent.find((m) => m.method === "session/prompt")!;
+  const blocks = promptReq.params?.prompt as Array<{ type: string; resource?: { text?: string } }>;
+  assert.equal(blocks[0]?.type, "resource");
+  assert.equal(blocks[0]?.resource?.text, "hello embedded context\n");
+
+  // D1: auth methods, authenticate, logout
+  const auth = await antigravityAdapter.getAuthInfo!(conn, sid);
+  assert.equal(auth?.canLogout, true);
+  assert.equal(auth?.methods[0]?.id, "oauth-personal");
+  assert.equal(await antigravityAdapter.authenticate!(conn, sid, "oauth-personal"), true);
+  assert.equal(await antigravityAdapter.logoutAuth!(conn, sid), true);
+
+  // D4: account meta (_meta.antigravity) + session/list
+  const acct = await antigravityAdapter.getAccountInfo!(conn, sid);
+  assert.equal(acct?.account?.auth_mode, "acp");
+  assert.match(acct?.account?.plan ?? "", /pro/);
+  assert.match(acct?.account?.plan ?? "", /auto-review/);
+  const sessions = await antigravityAdapter.listProviderSessions!(conn, workdir);
+  assert.equal(sessions?.length, 1);
+  assert.equal(sessions?.[0]?.session_id, "acp-d-1");
+
+  // D5: dynamic additionalDirectories update
+  assert.equal(await antigravityAdapter.setAdditionalDirectories!(conn, sid, [extraDir]), true);
+  assert.ok(
+    sent.some(
+      (m) => m.method === "session/set_config_option" && m.params?.configId === "additionalDirectories",
+    ),
+  );
+  conn.close();
 });

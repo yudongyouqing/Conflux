@@ -281,6 +281,20 @@ export interface ProviderSessionInfoResponse {
   supported: boolean;
   info: ProviderSessionSummary | null;
   messages?: unknown[];
+  sessions?: ProviderSessionSummary[];
+}
+
+export interface ThreadAuthMethodInfo {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ThreadAuthInfoResponse {
+  thread_id: string;
+  supported: boolean;
+  methods: ThreadAuthMethodInfo[];
+  can_logout: boolean;
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----

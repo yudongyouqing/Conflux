@@ -508,6 +508,45 @@ export function registerThreadRoutes(
       ),
   );
 
+  // ---- ACP auth & dynamic additional directories (D1 / D5) ----
+  app.get<{ Params: { id: string } }>("/threads/:id/auth", async (req, reply) =>
+    reply.send(await requireManager().getThreadAuthInfo(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string }; Body: { method_id?: string } }>(
+    "/threads/:id/auth/login",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登录");
+      }
+      const methodId = typeof req.body?.method_id === "string" ? req.body.method_id.trim() : "";
+      if (!methodId) return sendHttpError(reply, 400, "method_id is required");
+      return reply.send(await requireManager().authenticateThread(req.params.id, methodId));
+    },
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/auth/logout", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登出");
+    }
+    return reply.send(await requireManager().logoutThreadAuth(req.params.id));
+  });
+
+  app.put<{ Params: { id: string }; Body: { additional_dirs?: string[] } }>(
+    "/threads/:id/additional-dirs",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可更新附加工作目录");
+      }
+      if (!Array.isArray(req.body?.additional_dirs)) {
+        return sendHttpError(reply, 400, "additional_dirs 必须为数组");
+      }
+      return reply.send(
+        await requireManager().setThreadAdditionalDirectories(req.params.id, req.body.additional_dirs),
+      );
+    },
+  );
+
   // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{
     Params: { id: string; requestId: string };

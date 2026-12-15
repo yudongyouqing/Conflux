@@ -10,6 +10,7 @@ import type {
   RuntimeMcpServerConfig,
   RuntimeMcpServerStatus,
   ThreadAccountResponse,
+  ThreadAuthMethodInfo,
   ThreadContextUsage,
   ThreadElicitation,
   ThreadReviewTarget,
@@ -153,9 +154,17 @@ export type ServerRequestClassification =
     }
   | { kind: "refuse"; reason: string };
 
+export interface TurnEmbeddedContext {
+  uri: string;
+  text: string;
+  mimeType?: string;
+}
+
 export interface ManagedSessionContext {
   db?: unknown;
   threadId?: string;
+  /** Optional local Conflux HTTP base URL (e.g. `http://127.0.0.1:9527`) for HTTP MCP runtimes. */
+  httpBaseUrl?: string | null;
 }
 
 export interface DiscoveredModels {
@@ -241,6 +250,8 @@ export interface RuntimeAdapter {
       clientMessageId?: string | number;
       /** Validated image files already persisted server-side; paths are absolute and trusted. */
       attachments?: TurnAttachment[];
+      /** Safe in-workdir text resources embedded natively for runtimes advertising `embeddedContext` (D2). */
+      embeddedContext?: TurnEmbeddedContext[];
       /** Current thread model/effort/policy overrides for runtimes that accept per-turn params (e.g. Codex). */
       model?: string | null;
       effort?: string | null;
@@ -433,6 +444,31 @@ export interface RuntimeAdapter {
 
   /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
   reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Runtime auth methods & logout capability (ACP `initialize.authMethods` / `auth/logout`, D1). */
+  getAuthInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ methods: ThreadAuthMethodInfo[]; canLogout: boolean } | null>;
+
+  /** Trigger runtime authentication flow for a declared method id (ACP `authenticate`, D1). */
+  authenticate?(conn: AdapterConnection, providerThreadId: string, methodId: string): Promise<boolean>;
+
+  /** Trigger runtime auth logout (ACP `auth/logout`, D1). */
+  logoutAuth?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** List live provider sessions (ACP `session/list`, D4). */
+  listProviderSessions?(
+    conn: AdapterConnection,
+    workdir: string,
+  ): Promise<ProviderSessionSummary[] | null>;
+
+  /** Dynamically update additional workspace directories on a live session (ACP D5). */
+  setAdditionalDirectories?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    directories: string[],
+  ): Promise<boolean>;
 
   /** Rename the provider-side session/thread through the live connection. */
   renameSession?(conn: AdapterConnection, providerThreadId: string, name: string): Promise<void>;

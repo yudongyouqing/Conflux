@@ -102,6 +102,7 @@ import {
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
+  type ThreadAuthInfoResponse,
   type ProviderSessionInfoResponse,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
@@ -340,6 +341,24 @@ export const api = {
   getProviderSessionInfo: (id: string, includeMessages = false) =>
     request<ProviderSessionInfoResponse>(
       `/threads/${id}/provider-session${includeMessages ? "?messages=1" : ""}`,
+    ),
+  getThreadAuthInfo: (id: string) => request<ThreadAuthInfoResponse>(`/threads/${id}/auth`),
+  authenticateThread: (id: string, methodId: string) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/auth/login`, {
+      method: "POST",
+      body: JSON.stringify({ method_id: methodId }),
+    }),
+  logoutThreadAuth: (id: string) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/auth/logout`, {
+      method: "POST",
+    }),
+  setThreadAdditionalDirs: (id: string, additionalDirs: string[]) =>
+    request<{ ok: boolean; applied_live: boolean; thread: AgentThread }>(
+      `/threads/${id}/additional-dirs`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ additional_dirs: additionalDirs }),
+      },
     ),
   respondElicitation: (
     threadId: string,
