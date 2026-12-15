@@ -122,6 +122,20 @@ function SectionShell({
   );
 }
 
+/** Only allow safe http(s) links in declarative list items (blocks javascript:/data:). */
+function safeExternalHref(href: string | undefined): string | null {
+  if (typeof href !== "string" || !href.trim()) return null;
+  try {
+    const parsed = new URL(href.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function ListSectionView({ section }: { section: Extract<PluginViewSection, { type: "list" }> }) {
   if (section.items.length === 0) {
     return (
@@ -148,17 +162,18 @@ function ListSectionView({ section }: { section: Extract<PluginViewSection, { ty
             )}
           </>
         );
+        const safeHref = safeExternalHref(item.href);
         return (
           <li
             key={`${item.label}-${idx}`}
             data-testid={`plugin-view-list-item-${idx}`}
             className="flex flex-col gap-0.5 rounded-lg border border-line bg-paper px-2.5 py-2"
           >
-            {item.href ? (
+            {safeHref ? (
               <a
-                href={item.href}
+                href={safeHref}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="flex items-center justify-between gap-2 hover:border-line-strong"
               >
                 {content}
@@ -588,11 +603,22 @@ function WebComponentPluginView({
     const mount = document.createElement("div");
     mount.className = "cfx-plugin-wc-root";
     shadow.appendChild(mount);
-    // Pin the current semantic tokens onto the shadow host explicitly so theme
-    // switches re-sync even if a plugin resets inheritance inside.
+    // Pin the current semantic tokens onto the shadow host explicitly and
+    // re-sync live whenever the active theme changes on <html>.
     syncThemeTokens(hostEl);
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      observer = new MutationObserver(() => {
+        if (!disposed) syncThemeTokens(hostEl);
+      });
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme", "style", "class"],
+      });
+    }
 
-    const assetUrl = apiUrl(api.pluginViewAssetUrl(pluginId, view.id));
+    const baseAssetUrl = apiUrl(api.pluginViewAssetUrl(pluginId, view.id));
+    const assetUrl = reloadNonce > 0 ? `${baseAssetUrl}?v=${reloadNonce}` : baseAssetUrl;
     const loader = loadModule ?? ((url: string) => import(/* @vite-ignore */ url));
     setFailed(null);
     void loader(assetUrl)
@@ -614,6 +640,7 @@ function WebComponentPluginView({
 
     return () => {
       disposed = true;
+      observer?.disconnect();
       shadow.innerHTML = "";
     };
   }, [pluginId, view.id, view.tagName, view.uiFile, workdir, bridge, loadModule, reloadNonce]);
@@ -623,7 +650,7 @@ function WebComponentPluginView({
       <div data-testid={`plugin-view-web-component-${view.id}`}>
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="font-mono text-2xs text-ink-faint">
-            &lt;{view.tagName}&gt; · Shadow DOM 隔离渲染
+            &lt;{view.tagName}&gt; · Web Component 视图（已信任插件）
           </span>
           <button
             type="button"

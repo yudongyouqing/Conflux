@@ -409,7 +409,7 @@ test("secret store encrypts at rest, masks over any view, and resolves envFallba
       .get("test.secrets") as { value_json: string; is_secret: number };
     assert.equal(raw.is_secret, 1);
     assert.ok(!raw.value_json.includes("plain-token-xyz"));
-    assert.match(raw.value_json, /^"v1\./);
+    assert.match(raw.value_json, /^"v2\./);
 
     // Runtime resolution decrypts transparently.
     assert.equal(store.resolveSecret(db, "test.secrets", defs[0]).value, "plain-token-xyz");

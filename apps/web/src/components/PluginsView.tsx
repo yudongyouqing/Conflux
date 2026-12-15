@@ -689,6 +689,34 @@ export function PluginsView({
     }
   };
 
+  /** Client-side mirror of server CSS sanitizer so unsafe preview CSS never fires network fetches. */
+  const safePreviewCss = (css: string): string | null => {
+    const stripped = css
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\n\r\f0-9a-fA-F])/g, (_m, hex: string | undefined, ch: string | undefined) => {
+        if (hex !== undefined) {
+          const code = Number.parseInt(hex, 16);
+          if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+            try {
+              return String.fromCodePoint(code);
+            } catch {
+              return "";
+            }
+          }
+          return "";
+        }
+        return ch ?? "";
+      });
+    if (
+      /@import\b/i.test(stripped) ||
+      /url\(\s*['"]?\s*(?:(?:https?:)?\/\/)/i.test(stripped) ||
+      /image-set\(\s*[^)]*['"]\s*(?:(?:https?:)?\/\/)/i.test(stripped)
+    ) {
+      return null;
+    }
+    return css;
+  };
+
   /** Live preview: apply the edited palette instantly without persisting. */
   const previewDraft = (next: PluginThemePalette) => {
     setDraftColors(next);
@@ -697,7 +725,7 @@ export function PluginsView({
       id: `${editableTheme.plugin_id}:${editableTheme.theme_id}`,
       appearance: editableTheme.appearance,
       colors: next,
-      css: draftCss,
+      css: safePreviewCss(draftCss),
     };
     applyPluginTheme(draft);
   };
@@ -710,7 +738,7 @@ export function PluginsView({
       id: `${editableTheme.plugin_id}:${editableTheme.theme_id}`,
       appearance: editableTheme.appearance,
       colors: draftColors,
-      css: nextCss,
+      css: safePreviewCss(nextCss),
     };
     applyPluginTheme(draft);
   };
