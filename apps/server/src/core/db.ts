@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 34;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -176,6 +176,9 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   active_turn_id         TEXT,
   pid                    INTEGER,
   mica_pane_id           INTEGER,
+  agent                  TEXT,
+  tag                    TEXT,
+  archived               INTEGER NOT NULL DEFAULT 0,
   parent_thread_id       TEXT REFERENCES agent_threads(id) ON DELETE SET NULL,
   last_synced_context_id INTEGER NOT NULL DEFAULT 0,
   last_seen_at           TEXT NOT NULL,
@@ -565,6 +568,18 @@ export function openDb(config: Config): DB {
     // passive observations in the curated sidebar.
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
+    }
+    // Main agent the thread runs as (Claude options.agent / agy acp --agent).
+    if (!threadCols.has("agent")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN agent TEXT`);
+    }
+    // Free-form user tag surfaced as a badge and synced to the SDK session.
+    if (!threadCols.has("tag")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN tag TEXT`);
+    }
+    // Soft archive: the row and transcript stay on disk but lists hide it.
+    if (!threadCols.has("archived")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
     }
     const checkpointCols = new Set(
       (db.pragma("table_info(thread_checkpoints)") as Array<{ name: string }>).map((c) => c.name),

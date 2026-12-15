@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   LiveBackgroundTask,
+  RuntimeId,
   ThreadEvent,
   ThreadRun,
   TranscriptItem,
 } from "@conflux/shared";
 import {
+  ArrowRightCircle,
   CheckCircle2,
   ChevronDown,
   Loader2,
@@ -510,6 +512,10 @@ interface LiveActivityDockProps {
   /** Snapshot of running background tasks from thread detail (survives reloads). */
   backgroundTasks?: LiveBackgroundTask[];
   onStopTask?: (taskId: string) => Promise<void> | void;
+  /** Runtime of the thread; only Claude supports one-click backgrounding today. */
+  runtime?: RuntimeId | null;
+  /** Ctrl+B semantics: background the whole turn or one foreground task by tool id. */
+  onBackgroundTasks?: (toolUseId?: string) => Promise<boolean | void>;
 }
 
 export function LiveActivityDock({
@@ -522,6 +528,8 @@ export function LiveActivityDock({
   threadLive = true,
   backgroundTasks,
   onStopTask,
+  runtime,
+  onBackgroundTasks,
 }: LiveActivityDockProps) {
   // The dock reads the streamed layer itself (not the workbench), and only the
   // slices it draws: token and thinking deltas never re-run this derivation.
@@ -551,8 +559,22 @@ export function LiveActivityDock({
   const running = isBusy || sessionLocked;
   const hasTasks = derived.tasks.length > 0;
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
+  const [backgroundingKey, setBackgroundingKey] = useState<string | null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
   const outputRef = useRef<HTMLPreElement>(null);
+  // Only Claude exposes the SDK's Ctrl+B backgrounding; other runtimes hide it.
+  const canBackground = runtime === "claude" && typeof onBackgroundTasks === "function";
+
+  const handleBackgroundTasks = async (toolUseId?: string) => {
+    if (!onBackgroundTasks || backgroundingKey !== null) return;
+    const key = toolUseId ?? "__all__";
+    setBackgroundingKey(key);
+    try {
+      await onBackgroundTasks(toolUseId);
+    } finally {
+      setBackgroundingKey(null);
+    }
+  };
 
   const handleStopTask = async (taskId: string) => {
     if (!onStopTask || stoppingTaskId !== null) return;
@@ -700,6 +722,23 @@ export function LiveActivityDock({
                       停止
                     </button>
                   )}
+                  {canBackground && running && task.tool_use_id && task.is_background === false && (
+                    <button
+                      type="button"
+                      data-testid={`live-task-background-${task.task_id}`}
+                      disabled={backgroundingKey !== null}
+                      aria-label={`转后台 ${task.description || task.task_id}`}
+                      onClick={() => void handleBackgroundTasks(task.tool_use_id!)}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+                    >
+                      {backgroundingKey === task.tool_use_id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <ArrowRightCircle className="h-3 w-3" />
+                      )}
+                      转后台
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -733,6 +772,24 @@ export function LiveActivityDock({
               <Terminal className="h-3 w-3" />
               实时输出
               {outputOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            </button>
+          )}
+
+          {canBackground && running && (
+            <button
+              type="button"
+              data-testid="live-background-tasks-btn"
+              disabled={backgroundingKey !== null}
+              title="将当前轮次的前台任务转入后台（Ctrl+B 语义），轮次立即继续"
+              onClick={() => void handleBackgroundTasks()}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+            >
+              {backgroundingKey === "__all__" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <ArrowRightCircle className="h-3 w-3" />
+              )}
+              转后台
             </button>
           )}
 

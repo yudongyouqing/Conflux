@@ -52,6 +52,7 @@ export function NewWorkspaceModal({
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
+  const [agentName, setAgentName] = useState("");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -69,6 +70,7 @@ export function NewWorkspaceModal({
     setBranchName("");
     setPrNumber(defaultPrNumber ? String(defaultPrNumber) : "");
     setInitialPrompt("");
+    setAgentName("");
     setMode(defaultPrNumber ? "pr" : "direct");
     setShowAdvanced(false);
     const firstDir = defaultDir?.trim() || projects[0]?.root_path || "";
@@ -121,6 +123,10 @@ export function NewWorkspaceModal({
   if (!open) return null;
 
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
+  // Claude (--agent) and Antigravity (agy acp --agent) select a main agent by
+  // name; the definitions live in the runtime's own config, so this is a free
+  // entry with the known list as suggestions.
+  const supportsAgentPick = runtime === "claude" || runtime === "antigravity";
 
   const handlePickNativeDir = async () => {
     const picker =
@@ -164,6 +170,7 @@ export function NewWorkspaceModal({
         branch_name: mode === "worktree" && branchName.trim() ? branchName.trim() : null,
         pr_number: mode === "pr" ? number : null,
         initial_prompt: initialPrompt.trim() || null,
+        ...(supportsAgentPick && agentName.trim() ? { agent: agentName.trim() } : {}),
       });
       onCreated(res.thread);
       onClose();
@@ -376,6 +383,7 @@ export function NewWorkspaceModal({
                   model || activeProbe?.default_model || activeProbe?.models[0] || "默认模型",
                   effort ? (effort === "xhigh" ? "XHigh" : effort.charAt(0).toUpperCase() + effort.slice(1)) : null,
                   activeProbe?.modes?.find((m) => m.id === approvalMode)?.name ?? (approvalMode === "auto" ? "Auto" : "Ask"),
+                  supportsAgentPick && agentName.trim() ? `Agent ${agentName.trim()}` : null,
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
                   .filter(Boolean)
@@ -399,6 +407,25 @@ export function NewWorkspaceModal({
                       className="h-8 w-full rounded-xl border border-line-strong/80 bg-surface px-3 text-xs text-ink focus:border-ink focus:outline-none"
                     />
                   </div>
+                  {supportsAgentPick && (
+                    <div>
+                      <label className="mb-1 block text-2xs font-medium text-ink-muted">
+                        主 Agent（可选）
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="new-workspace-agent-input"
+                        value={agentName}
+                        onChange={(e) => setAgentName(e.target.value)}
+                        placeholder={
+                          runtime === "claude"
+                            ? "如 code-reviewer（.claude/agents 中定义，留空为默认）"
+                            : "Antigravity Agent 名称（留空为默认）"
+                        }
+                        className="h-8 w-full rounded-xl border border-line-strong/80 bg-surface px-3 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
                       模型、思考强度与权限

@@ -209,6 +209,21 @@ export interface AgentThread {
   pending_approvals?: number;
   project_name?: string | null;
   room_ids?: number[];
+  /**
+   * Main agent the thread runs as, when the runtime supports one (Claude
+   * `options.agent`, Antigravity `agy acp --agent`). Null uses the runtime default.
+   */
+  agent?: string | null;
+  /**
+   * Extra subagent definitions handed to the runtime at session creation
+   * (Claude `options.agents`). Transient: present on creation responses, not
+   * persisted per turn.
+   */
+  agents?: Record<string, RuntimeAgentDefinition> | null;
+  /** Free-form user tag shown as a badge; null means untagged. */
+  tag?: string | null;
+  /** Soft archive flag: archived threads stay on disk but hide from lists. */
+  archived?: boolean;
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----
@@ -605,6 +620,21 @@ export interface RuntimeMcpServerStatus {
   tools?: string[];
 }
 
+/** Inbound configuration for one dynamically-managed MCP server. Secrets flow in, never back out. */
+export interface RuntimeMcpServerConfig {
+  type?: "stdio" | "sse" | "http";
+  /** stdio only: executable to launch. */
+  command?: string;
+  /** stdio only: arguments for the executable. */
+  args?: string[];
+  /** stdio only: extra environment for the child process. */
+  env?: Record<string, string>;
+  /** sse/http only: endpoint URL. */
+  url?: string;
+  /** sse/http only: request headers (may carry credentials). */
+  headers?: Record<string, string>;
+}
+
 export interface ThreadMcpServersResponse {
   thread_id: string;
   /** False when the runtime cannot report MCP status (stopped thread, unsupported engine). */
@@ -617,6 +647,54 @@ export interface ThreadMcpServersResponse {
 export interface ThreadMcpServerActionResponse {
   ok: boolean;
   supported: boolean;
+}
+
+/** Result of a dynamic `setMcpServers` call: what the runtime actually added and removed. */
+export interface ThreadMcpSetServersResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  added: string[];
+  removed: string[];
+  /** Per-server connection errors, keyed by server name. */
+  errors: Record<string, string>;
+  error?: string;
+}
+
+/** Per-server permission-mode override pinned on the live session ("default" | "auto" | null = inherit). */
+export type RuntimeMcpPermissionMode = "default" | "auto" | null;
+
+export interface ThreadMcpPermissionModeResponse {
+  ok: boolean;
+  supported: boolean;
+  /** Informational warning, e.g. the server name matches nothing the runtime knows. */
+  warning?: string;
+}
+
+export interface ThreadMcpOauthLoginResponse {
+  ok: boolean;
+  supported: boolean;
+  /** URL the user must open in a browser to finish the OAuth flow. */
+  authorization_url?: string | null;
+  /** Identifies this login attempt across the response and its completion notification. */
+  login_id?: string | null;
+  error?: string;
+}
+
+/** One MCP resource content item; the blob stays base64 exactly as the server sent it. */
+export interface RuntimeMcpResourceContent {
+  uri: string;
+  mime_type?: string | null;
+  text?: string | null;
+  /** Base64 payload for binary items. */
+  blob?: string | null;
+}
+
+export interface ThreadMcpResourceResponse {
+  ok: boolean;
+  supported: boolean;
+  contents: RuntimeMcpResourceContent[];
+  error?: string;
 }
 
 export interface ThreadReloadSkillsResponse {
@@ -649,6 +727,114 @@ export interface ThreadStopTaskResponse {
   ok: boolean;
   /** False when the runtime cannot stop individual tasks. */
   supported: boolean;
+}
+
+/** One-click backgrounding of the live session's foreground tasks (Ctrl+B semantics). */
+export interface ThreadBackgroundTasksResponse {
+  thread_id: string;
+  supported: boolean;
+  /** True when at least one task was backgrounded. */
+  backgrounded: boolean;
+}
+
+// ---- Subagents (definitions, live progress and transcripts) ----
+
+/** A subagent type the live runtime can invoke via its Task/Agent tool. */
+export interface RuntimeAgentInfo {
+  name: string;
+  description?: string;
+  /** Model alias, full id, or "inherit". */
+  model?: string | null;
+}
+
+/**
+ * A subagent definition handed to the runtime at session creation. Mirrors the
+ * subset of the Claude Agent SDK `AgentDefinition` Conflux accepts from users.
+ */
+export interface RuntimeAgentDefinition {
+  description: string;
+  prompt: string;
+  tools?: string[];
+  model?: string | null;
+}
+
+export interface ThreadAgentsResponse {
+  thread_id: string;
+  supported: boolean;
+  agents: RuntimeAgentInfo[];
+}
+
+/** One subagent run of a session, joined with what the live task tracker knows about it. */
+export interface SubagentSummary {
+  agent_id: string;
+  /** Subagent type name (e.g. "general-purpose"), when known. */
+  agent_type?: string | null;
+  description?: string | null;
+  /** Live status when the subagent still runs in the current process; null for historical ones. */
+  status?: "running" | "completed" | "failed" | "stopped" | null;
+  summary?: string | null;
+  last_tool_name?: string | null;
+  started_at_ms?: number | null;
+}
+
+export interface ThreadSubagentsResponse {
+  thread_id: string;
+  supported: boolean;
+  subagents: SubagentSummary[];
+}
+
+/** One user/assistant message of a subagent transcript, projected for display. */
+export interface SubagentMessage {
+  type: "user" | "assistant" | "system";
+  uuid: string;
+  /** The runtime's own message object; contents are capped server-side. */
+  message: unknown;
+}
+
+export interface SubagentMessagesResponse {
+  thread_id: string;
+  agent_id: string;
+  messages: SubagentMessage[];
+}
+
+// ---- SDK-native session operations (tag, archive, revert, shell, native fork) ----
+
+/** Codex-native turn revert: replaces persisted history with the prefix before a turn. */
+export interface ThreadRevertResponse {
+  ok: boolean;
+  supported: boolean;
+  /** Number of turns the runtime actually dropped. */
+  reverted_turns?: number;
+  error?: string;
+}
+
+export interface ThreadShellResponse {
+  ok: boolean;
+  supported: boolean;
+  error?: string;
+}
+
+export interface ThreadForkRequest {
+  /** Use the provider's native fork (Claude forkSession / Codex thread/fork) instead of a fresh session. */
+  native_fork?: boolean;
+  /** Claude message uuid / Codex turn id to fork up to (inclusive); null copies everything. */
+  up_to_message_id?: string | null;
+  name?: string | null;
+}
+
+export interface ThreadForkResponse {
+  thread: AgentThread;
+  /** True when the provider session itself was forked; false means a fresh session was started. */
+  native: boolean;
+}
+
+// ---- Claude idle process prewarm ----
+
+export interface RuntimePrewarmResponse {
+  ok: boolean;
+  /** True when a spare CLI process is (already) parked and ready to claim. */
+  prewarmed: boolean;
+  reason?: string;
 }
 
 // ---- File-level rewind to a user message ----

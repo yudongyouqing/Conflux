@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   splitModelEffort,
+  type RuntimeMcpResourceContent,
   type ThreadContextUsage,
   type ThreadRewindFilesResponse,
 } from "@conflux/shared";
@@ -28,8 +29,13 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { ClaudeStreamConnection } from "./stream-connection.js";
-import { normalizeMcpStatus, spawnClaudeSdkProcess } from "./sdk-connection.js";
+import {
+  normalizeAgentInfo,
+  normalizeMcpStatus,
+  spawnClaudeSdkProcess,
+} from "./sdk-connection.js";
 import { isThreadContextUsage, rateLimitFromClaudeEvent } from "./usage.js";
+import { claudeOfflineSession } from "./sessions.js";
 
 /**
  * The Claude Code managed adapter: translates Claude Code's native NDJSON
@@ -184,6 +190,9 @@ export function defaultClaudeLaunch(
   if (effort) {
     args.push("--effort", effort);
   }
+  if (spec.agent?.trim()) {
+    args.push("--agent", spec.agent.trim());
+  }
   if (spec.instructions?.trim()) {
     args.push("--append-system-prompt", spec.instructions.trim());
   }
@@ -211,6 +220,8 @@ export function defaultClaudeLaunch(
       effort: effort || null,
       appendSystemPrompt: spec.instructions?.trim() || null,
       resumeSessionId: opts?.resumeThreadId ?? null,
+      agent: spec.agent?.trim() || null,
+      agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
       mcpConfigPath,
     },
   };
@@ -314,6 +325,10 @@ function taskEvent(
 export const claudeAdapter: RuntimeAdapter = {
   runtime: "claude",
   label: "Claude Code",
+
+  // Disk-level session operations (rename/tag/archive/fork/subagent transcripts)
+  // backed by the SDK's top-level functions; they need no live connection.
+  offlineSession: claudeOfflineSession,
 
   defaultLaunch(db, agent, opts) {
     return defaultClaudeLaunch(db as DB, agent, opts);
@@ -511,6 +526,63 @@ export const claudeAdapter: RuntimeAdapter = {
 
   async stopTask(conn, _threadId, taskId) {
     await conn.request("session/stopTask", { taskId });
+  },
+
+  async backgroundTasks(conn, _threadId, toolUseId) {
+    try {
+      const res = (await conn.request("session/backgroundTasks", {
+        ...(toolUseId ? { toolUseId } : {}),
+      })) as { backgrounded?: boolean };
+      return res?.backgrounded === true;
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return false;
+      throw err;
+    }
+  },
+
+  async listAgents(conn, _threadId) {
+    try {
+      const res = (await conn.request("session/agents")) as { agents?: unknown };
+      return normalizeAgentInfo(res?.agents);
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async mcpSetServers(conn, _threadId, servers) {
+    const res = (await conn.request("session/mcpSetServers", { servers })) as {
+      added?: string[];
+      removed?: string[];
+      errors?: Record<string, string>;
+    } | null;
+    if (!res || typeof res !== "object") return null;
+    return {
+      added: Array.isArray(res.added) ? res.added : [],
+      removed: Array.isArray(res.removed) ? res.removed : [],
+      errors: res.errors && typeof res.errors === "object" ? res.errors : {},
+    };
+  },
+
+  async mcpSetPermissionMode(conn, _threadId, serverName, mode) {
+    try {
+      const res = (await conn.request("session/mcpPermissionMode", {
+        serverName,
+        mode,
+      })) as { warning?: string };
+      return { ...(typeof res?.warning === "string" && res.warning ? { warning: res.warning } : {}) };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return null;
+      throw err;
+    }
+  },
+
+  async mcpReadResource(conn, _threadId, serverName, uri) {
+    const res = (await conn.request("session/mcpReadResource", {
+      serverName,
+      uri,
+    })) as { contents?: RuntimeMcpResourceContent[] } | null;
+    return Array.isArray(res?.contents) ? res!.contents! : [];
   },
 
   async steerTurn(conn, threadId, turnId, input) {

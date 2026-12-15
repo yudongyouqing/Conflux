@@ -11,19 +11,34 @@ import {
   type LiveBackgroundTask,
   type ManagedDeliveryMode,
   type PromptAttachment,
+  type RuntimeAgentDefinition,
   type RuntimeId,
+  type RuntimeMcpPermissionMode,
+  type RuntimeMcpServerConfig,
+  type SubagentMessage,
+  type SubagentSummary,
+  type ThreadBackgroundTasksResponse,
   type ThreadContextUsage,
   type ThreadContextUsageResponse,
   type ThreadDetailResponse,
   type ThreadEventType,
+  type ThreadForkResponse,
   type ThreadLiveFrame,
+  type ThreadMcpOauthLoginResponse,
+  type ThreadMcpPermissionModeResponse,
+  type ThreadMcpResourceResponse,
   type ThreadMcpServerActionResponse,
   type ThreadMcpServersResponse,
+  type ThreadMcpSetServersResponse,
   type ThreadOrigin,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
+  type ThreadRevertResponse,
   type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadShellResponse,
+  type ThreadSubagentsResponse,
+  type ThreadAgentsResponse,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
@@ -33,6 +48,7 @@ import { isApprovalDecision, type ApprovalResponseExtra } from "../managed-codex
 import { mergeFinalText } from "../managed-codex/events.js";
 import type { RpcHandlers, RpcOptions } from "../managed-codex/rpc.js";
 import type {
+  AdapterOfflineSession,
   CanonicalApprovalKind,
   ManagedLaunchConfig,
   ManagedLaunchOptions,
@@ -42,6 +58,11 @@ import type {
 } from "../managed/adapter.js";
 import { codexAdapter } from "../managed-codex/adapter.js";
 import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
+import {
+  createClaudeOfflineSession,
+  logSessionSyncFailure,
+  type ClaudeSdkSessionModule,
+} from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
@@ -193,6 +214,12 @@ export interface ThreadManagerOptions {
    * `0` publishes every delta.
    */
   liveFrameIntervalMs?: number;
+  /**
+   * Loader for the Claude Agent SDK's top-level session functions
+   * (fork/rename/tag/archive/subagent transcripts). Tests inject a fake module
+   * here so no real CLI is ever spawned or scanned.
+   */
+  claudeSessionLoader?: () => Promise<ClaudeSdkSessionModule>;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -268,7 +295,40 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
     model: thread.model,
     instructions: thread.instructions,
     extra_env: thread.extra_env,
+    agent: thread.agent ?? null,
+    agents: thread.agents ?? null,
   };
+}
+
+/** Agent definition names the runtime accepts (letters, digits, dashes, dots). */
+const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,127}$/;
+
+/** Validate and cap inbound subagent definitions; returns null when none survive. */
+function sanitizeAgentDefinitions(
+  input: Record<string, RuntimeAgentDefinition> | null | undefined,
+): Record<string, RuntimeAgentDefinition> | null {
+  if (!input || typeof input !== "object") return null;
+  const out: Record<string, RuntimeAgentDefinition> = {};
+  for (const [name, def] of Object.entries(input).slice(0, 32)) {
+    if (!AGENT_NAME_RE.test(name)) continue;
+    if (!def || typeof def !== "object") continue;
+    const description = typeof def.description === "string" ? def.description.trim().slice(0, 2000) : "";
+    const prompt = typeof def.prompt === "string" ? def.prompt.slice(0, 100_000) : "";
+    if (!description || !prompt) continue;
+    out[name] = {
+      description,
+      prompt,
+      ...(Array.isArray(def.tools)
+        ? {
+            tools: def.tools
+              .filter((t): t is string => typeof t === "string" && t.length > 0 && t.length <= 256)
+              .slice(0, 256),
+          }
+        : {}),
+      ...(typeof def.model === "string" && def.model.trim() ? { model: def.model.trim().slice(0, 128) } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function replyTextFor(
@@ -289,6 +349,7 @@ export class ThreadManager {
   private readonly live = new Map<string, LiveThreadProcess>();
   private pollTimer: NodeJS.Timeout | null = null;
   private latestSeqStmt: ReturnType<DB["prepare"]> | null = null;
+  private claudeOfflineCache: AdapterOfflineSession | null = null;
 
   constructor(db: DB, opts: ThreadManagerOptions = {}) {
     this.db = db;
@@ -301,6 +362,23 @@ export class ThreadManager {
       ...defaultAdapters(),
       ...(opts.adapters ?? {}),
     };
+  }
+
+  /**
+   * Claude disk-level session operations. Honors the test seam first: an
+   * injected `claudeSessionLoader` wins over the adapter's default so unit
+   * tests never touch the real CLI's session store.
+   */
+  private claudeOffline(): AdapterOfflineSession | null {
+    if (this.opts.claudeSessionLoader) {
+      this.claudeOfflineCache ??= createClaudeOfflineSession(this.opts.claudeSessionLoader);
+      return this.claudeOfflineCache;
+    }
+    try {
+      return this.adapters.claude?.offlineSession ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Directory holding `attachments/`; null for an in-memory database, which cannot store files. */
@@ -353,7 +431,9 @@ export class ThreadManager {
     };
   }
 
-  listDecoratedThreads(opts: { project_id?: number; kind?: "managed" | "external" } = {}): AgentThread[] {
+  listDecoratedThreads(
+    opts: { project_id?: number; kind?: "managed" | "external"; includeArchived?: boolean } = {},
+  ): AgentThread[] {
     return listThreads(this.db, opts).map((t) => this.decorateThread(t));
   }
 
@@ -409,6 +489,10 @@ export class ThreadManager {
     initial_prompt?: string | null;
     /** Provenance tag for the new thread row (defaults to `managed`). */
     origin?: ThreadOrigin;
+    /** Main agent to run the session as (Claude `--agent`, Antigravity `--agent`). */
+    agent?: string | null;
+    /** Extra subagent definitions (Claude `options.agents`); transient, not persisted. */
+    agents?: Record<string, RuntimeAgentDefinition> | null;
     /**
      * Read-only delegated workers skip the single-writer directory lock in
      * direct mode: they cannot write, so they may share cwd with the
@@ -418,6 +502,11 @@ export class ThreadManager {
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
       throw Object.assign(new Error(`unsupported runtime: ${input.runtime}`), { statusCode: 400 });
+    }
+    const agent = input.agent?.trim().slice(0, 128) || null;
+    const agents = sanitizeAgentDefinitions(input.agents);
+    if (input.agent !== undefined && input.agent !== null && input.agent.trim() && !agent) {
+      throw errorWithStatus("无效的主 Agent 名称", 400);
     }
     let project = input.project_id ? getProject(this.db, input.project_id) : null;
     if (input.project_id && !project) {
@@ -479,9 +568,13 @@ export class ThreadManager {
       model: input.model ?? null,
       instructions: input.instructions ?? null,
       extra_env: input.extra_env ?? null,
+      agent,
       parent_thread_id: input.parent_thread_id ?? null,
       origin: input.origin ?? "managed",
     });
+    // Subagent definitions travel with the launch spec only; keeping them on
+    // the in-memory row hands them to spawnAndAttach without a schema change.
+    if (agents) thread.agents = agents;
 
     try {
       await this.spawnAndAttach(thread, false);
@@ -663,6 +756,7 @@ export class ThreadManager {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
     const updated = this.decorateThread(updateThread(this.db, threadId, { name: trimmed })!);
+    this.syncProviderSessionName(thread, trimmed);
     publishLiveEvent({
       type: "thread.updated",
       project_id: updated.project_id,
@@ -670,6 +764,35 @@ export class ThreadManager {
       payload: { action: "renamed", thread: updated },
     });
     return updated;
+  }
+
+  /**
+   * Best-effort rename on the provider's own session store: a live connection
+   * answers through it (Codex `thread/name/set`), Claude renames its transcript
+   * files on disk. Failures only log — the Conflux row is already renamed.
+   */
+  private syncProviderSessionName(thread: AgentThread, name: string): void {
+    const providerId = thread.provider_thread_id;
+    if (!providerId) return;
+    void (async () => {
+      const live = this.live.get(thread.id);
+      if (live && live.adapter.renameSession) {
+        try {
+          await live.adapter.renameSession(live.proc.conn, live.providerThreadId, name);
+          return;
+        } catch (err) {
+          logSessionSyncFailure("rename", thread.id, err);
+          return;
+        }
+      }
+      if (thread.runtime === "claude") {
+        try {
+          await this.claudeOffline()?.rename?.(thread.workdir, providerId, name);
+        } catch (err) {
+          logSessionSyncFailure("rename", thread.id, err);
+        }
+      }
+    })();
   }
 
   /**
@@ -1104,6 +1227,562 @@ export class ThreadManager {
     return { ok: true, supported: true };
   }
 
+  /**
+   * One-click backgrounding of the live session's foreground tasks (the SDK's
+   * Ctrl+B): each blocking tool call returns immediately with a
+   * "running in the background" result and the turn continues.
+   */
+  async backgroundThreadTasks(
+    threadId: string,
+    toolUseId?: string,
+  ): Promise<ThreadBackgroundTasksResponse> {
+    const id = typeof toolUseId === "string" ? toolUseId : "";
+    if (id && !RUNTIME_ID_RE.test(id)) throw errorWithStatus("无效的工具调用 ID", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.backgroundTasks) {
+      throw errorWithStatus("当前会话不支持转后台", 409);
+    }
+    let backgrounded: boolean;
+    try {
+      backgrounded = await live.adapter.backgroundTasks(
+        live.proc.conn,
+        live.providerThreadId,
+        id || undefined,
+      );
+    } catch (err) {
+      throw errorWithStatus(`转后台失败：${errText(err)}`, 409);
+    }
+    if (backgrounded) {
+      const ev = appendThreadEvent(this.db, {
+        threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: { phase: "tasks_backgrounded", ...(id ? { toolUseId: id } : {}) },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        project_id: live.projectId,
+        thread_id: threadId,
+        payload: { event: ev },
+      });
+    }
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: live.projectId,
+      thread_id: threadId,
+      payload: { action: "tasks_backgrounded", backgrounded },
+    });
+    return { thread_id: threadId, supported: true, backgrounded };
+  }
+
+  /** Subagent types the live session can invoke (Claude `supportedAgents`). */
+  async listThreadAgents(threadId: string): Promise<ThreadAgentsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listAgents) {
+      return { thread_id: threadId, supported: false, agents: [] };
+    }
+    try {
+      const agents = await live.adapter.listAgents(live.proc.conn, live.providerThreadId);
+      return { thread_id: threadId, supported: agents !== null, agents: agents ?? [] };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return { thread_id: threadId, supported: false, agents: [] };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Subagents recorded for the session: live ones from the task tracker,
+   * historical ones from the CLI's own subagent transcript directory.
+   */
+  async listThreadSubagents(threadId: string): Promise<ThreadSubagentsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    if (thread.runtime !== "claude" || !thread.provider_thread_id) {
+      return { thread_id: threadId, supported: false, subagents: [] };
+    }
+    const store = this.claudeOffline();
+    if (!store?.listSubagents) {
+      return { thread_id: threadId, supported: false, subagents: [] };
+    }
+    let ids: string[];
+    try {
+      ids = await store.listSubagents(thread.workdir, thread.provider_thread_id);
+    } catch (err) {
+      // The session's transcript directory may not exist yet (no subagent ran).
+      logSessionSyncFailure("listSubagents", threadId, err);
+      return { thread_id: threadId, supported: true, subagents: [] };
+    }
+    const live = this.live.get(threadId);
+    const subagents: SubagentSummary[] = ids.map((agentId) => {
+      const task = live?.tasks.get(agentId);
+      return {
+        agent_id: agentId,
+        status: task ? task.status : null,
+        ...(task?.description ? { description: task.description } : {}),
+        ...(task?.summary ? { summary: task.summary } : {}),
+        ...(task?.last_tool_name ? { last_tool_name: task.last_tool_name } : {}),
+        ...(task?.started_at_ms !== null && task?.started_at_ms !== undefined
+          ? { started_at_ms: task.started_at_ms }
+          : {}),
+      };
+    });
+    return { thread_id: threadId, supported: true, subagents };
+  }
+
+  /** One subagent's transcript, capped and projected for display. */
+  async getThreadSubagentMessages(
+    threadId: string,
+    agentId: string,
+  ): Promise<{ thread_id: string; agent_id: string; messages: SubagentMessage[] }> {
+    const id = typeof agentId === "string" ? agentId : "";
+    if (!RUNTIME_ID_RE.test(id)) throw errorWithStatus("无效的子 Agent ID", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    if (thread.runtime !== "claude" || !thread.provider_thread_id) {
+      throw errorWithStatus("当前会话不支持读取子 Agent 消息", 409);
+    }
+    const store = this.claudeOffline();
+    if (!store?.getSubagentMessages) {
+      throw errorWithStatus("当前会话不支持读取子 Agent 消息", 409);
+    }
+    let raw: unknown[];
+    try {
+      raw = await store.getSubagentMessages(thread.workdir, thread.provider_thread_id, id);
+    } catch (err) {
+      throw errorWithStatus(`读取子 Agent 消息失败：${errText(err)}`, 409);
+    }
+    const messages: SubagentMessage[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const type = rec.type === "assistant" || rec.type === "system" ? rec.type : "user";
+      const uuid = typeof rec.uuid === "string" ? rec.uuid.slice(0, 128) : "";
+      if (!uuid) continue;
+      messages.push({ type, uuid, message: rec.message ?? null });
+    }
+    return { thread_id: threadId, agent_id: id, messages };
+  }
+
+  /** Replace the session's dynamically-managed MCP servers (Claude `setMcpServers`). */
+  async setRuntimeMcpServers(
+    threadId: string,
+    servers: Record<string, RuntimeMcpServerConfig>,
+  ): Promise<ThreadMcpSetServersResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const entries = Object.entries(servers ?? {}).slice(0, 64);
+    for (const [name] of entries) {
+      if (!MCP_SERVER_NAME_RE.test(name)) throw errorWithStatus("无效的 MCP 服务器名称", 400);
+    }
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.mcpSetServers) {
+      throw errorWithStatus("当前会话不支持动态设置 MCP 服务器", 409);
+    }
+    let res: { added: string[]; removed: string[]; errors: Record<string, string> } | null;
+    try {
+      res = await live.adapter.mcpSetServers(
+        live.proc.conn,
+        live.providerThreadId,
+        Object.fromEntries(entries),
+      );
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return {
+          thread_id: threadId,
+          supported: false,
+          ok: false,
+          added: [],
+          removed: [],
+          errors: {},
+        };
+      }
+      throw errorWithStatus(`设置 MCP 服务器失败：${errText(err)}`, 409);
+    }
+    if (!res) {
+      return { thread_id: threadId, supported: false, ok: false, added: [], removed: [], errors: {} };
+    }
+    this.announceRuntimeMcpChange(live);
+    return {
+      thread_id: threadId,
+      supported: true,
+      ok: Object.keys(res.errors).length === 0,
+      added: res.added,
+      removed: res.removed,
+      errors: res.errors,
+    };
+  }
+
+  /** Pin (or clear) one server's permission-mode override on the live session. */
+  async setRuntimeMcpPermissionMode(
+    threadId: string,
+    serverName: string,
+    mode: RuntimeMcpPermissionMode,
+  ): Promise<ThreadMcpPermissionModeResponse> {
+    const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    if (!live.adapter.mcpSetPermissionMode) {
+      throw errorWithStatus("当前会话不支持按服务器设置权限模式", 409);
+    }
+    let res: { warning?: string } | null;
+    try {
+      res = await live.adapter.mcpSetPermissionMode(
+        live.proc.conn,
+        live.providerThreadId,
+        serverName,
+        mode,
+      );
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return { ok: false, supported: false };
+      throw errorWithStatus(`设置权限模式失败：${errText(err)}`, 409);
+    }
+    if (!res) return { ok: false, supported: false };
+    this.announceRuntimeMcpChange(live);
+    return {
+      ok: true,
+      supported: true,
+      ...(res.warning ? { warning: res.warning } : {}),
+    };
+  }
+
+  /** Start an OAuth login flow for one server; the user finishes it in a browser. */
+  async runtimeMcpOauthLogin(
+    threadId: string,
+    serverName: string,
+  ): Promise<ThreadMcpOauthLoginResponse> {
+    const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    if (!live.adapter.mcpOauthLogin) {
+      throw errorWithStatus("当前会话不支持 MCP OAuth 登录", 409);
+    }
+    try {
+      const res = await live.adapter.mcpOauthLogin(
+        live.proc.conn,
+        live.providerThreadId,
+        serverName,
+      );
+      if (!res) return { ok: false, supported: false };
+      return {
+        ok: true,
+        supported: true,
+        authorization_url: res.authorizationUrl,
+        login_id: res.loginId,
+      };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return { ok: false, supported: false };
+      throw errorWithStatus(`OAuth 登录失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Read one MCP resource (file or UI widget) from a connected server. */
+  async readRuntimeMcpResource(
+    threadId: string,
+    serverName: string,
+    uri: string,
+  ): Promise<ThreadMcpResourceResponse> {
+    const resourceUri = typeof uri === "string" ? uri.trim() : "";
+    const hasControlChar = [...resourceUri].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    });
+    if (!resourceUri || resourceUri.length > 2048 || hasControlChar) {
+      throw errorWithStatus("无效的资源 URI", 400);
+    }
+    const live = await this.requireRuntimeMcpServer(threadId, serverName);
+    if (!live.adapter.mcpReadResource) {
+      throw errorWithStatus("当前会话不支持读取 MCP 资源", 409);
+    }
+    try {
+      const contents = await live.adapter.mcpReadResource(
+        live.proc.conn,
+        live.providerThreadId,
+        serverName,
+        resourceUri,
+      );
+      return { ok: true, supported: true, contents: contents ?? [] };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) return { ok: false, supported: false, contents: [] };
+      throw errorWithStatus(`读取 MCP 资源失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Tag (or untag, with null) a thread; syncs best-effort to the Claude session. */
+  async tagThread(threadId: string, tag: string | null): Promise<AgentThread> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const next = tag === null ? null : tag.trim().slice(0, 64);
+    if (tag !== null && tag.trim() && !next) throw errorWithStatus("无效的标签", 400);
+    const updated = this.decorateThread(updateThread(this.db, threadId, { tag: next })!);
+    if (thread.provider_thread_id && thread.runtime === "claude") {
+      void this.claudeOffline()
+        ?.tag?.(thread.workdir, thread.provider_thread_id, next)
+        .catch((err: unknown) => logSessionSyncFailure("tag", threadId, err));
+    }
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: { action: "tagged", thread: updated },
+    });
+    return updated;
+  }
+
+  /** Archive or unarchive a thread; syncs best-effort to the provider session. */
+  async setThreadArchived(threadId: string, archived: boolean): Promise<AgentThread> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    if (archived && this.live.has(threadId)) {
+      await this.stopThread(threadId);
+    }
+    const updated = this.decorateThread(updateThread(this.db, threadId, { archived })!);
+    if (thread.provider_thread_id) {
+      void (async () => {
+        const live = this.live.get(threadId);
+        if (live && live.adapter.setSessionArchived) {
+          try {
+            await live.adapter.setSessionArchived(live.proc.conn, live.providerThreadId, archived);
+            return;
+          } catch (err) {
+            logSessionSyncFailure("archive", threadId, err);
+            return;
+          }
+        }
+        if (thread.runtime === "claude") {
+          try {
+            await this.claudeOffline()?.setArchived?.(
+              thread.workdir,
+              thread.provider_thread_id!,
+              archived,
+            );
+          } catch (err) {
+            logSessionSyncFailure("archive", threadId, err);
+          }
+        }
+      })();
+    }
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: { action: archived ? "archived" : "unarchived", thread: updated },
+    });
+    return updated;
+  }
+
+  /**
+   * Codex-native turn revert: replaces the persisted conversation with the
+   * prefix before the N newest turns. Local file changes are not reverted.
+   */
+  async revertThreadTurns(threadId: string, numTurns: number): Promise<ThreadRevertResponse> {
+    const count = Math.floor(numTurns);
+    if (!Number.isFinite(count) || count < 1 || count > 100) {
+      throw errorWithStatus("num_turns 必须为 1-100 之间的整数", 400);
+    }
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.revertThread || !live.adapter.listTurns) {
+      throw errorWithStatus("仅运行中的 Codex 会话支持原生撤回轮次", 409);
+    }
+    if (live.activeTurn || live.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再撤回", 409);
+    }
+    let turnIds: string[] | null;
+    try {
+      turnIds = await live.adapter.listTurns(live.proc.conn, live.providerThreadId);
+    } catch (err) {
+      throw errorWithStatus(`读取轮次失败：${errText(err)}`, 409);
+    }
+    // Newest first; reverting N turns anchors on the oldest of the dropped ones.
+    const beforeTurnId = turnIds?.[count - 1] ?? null;
+    if (!beforeTurnId) {
+      throw errorWithStatus("没有足够的轮次可撤回", 409);
+    }
+    try {
+      await live.adapter.revertThread(live.proc.conn, live.providerThreadId, beforeTurnId);
+    } catch (err) {
+      throw errorWithStatus(`撤回失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: null,
+      type: "status",
+      payload: { phase: "turns_reverted", revertedTurns: count, beforeTurnId },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: threadId,
+      payload: { action: "turns_reverted", reverted_turns: count },
+    });
+    return { ok: true, supported: true, reverted_turns: count };
+  }
+
+  /** Run a shell command through the provider thread's own shell (Codex). */
+  async threadShellCommand(
+    threadId: string,
+    command: string,
+    timeoutMs?: number | null,
+  ): Promise<ThreadShellResponse> {
+    const cmd = typeof command === "string" ? command.trim() : "";
+    if (!cmd || cmd.length > 8000) throw errorWithStatus("command is required", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.shellCommand) {
+      throw errorWithStatus("仅运行中的 Codex 会话支持原生 Shell 命令", 409);
+    }
+    try {
+      await live.adapter.shellCommand(
+        live.proc.conn,
+        live.providerThreadId,
+        cmd,
+        timeoutMs ?? null,
+      );
+    } catch (err) {
+      throw errorWithStatus(`Shell 命令失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "shell_command", command: cmd.slice(0, 500) },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { ok: true, supported: true };
+  }
+
+  /**
+   * Fork a thread into a new one sharing the same workdir/worktree. With
+   * `native_fork`, the provider's own session fork carries the conversation
+   * (Claude `forkSession`, Codex `thread/fork` through the live connection);
+   * otherwise the new thread starts a fresh session.
+   */
+  async forkThread(
+    threadId: string,
+    opts: { native_fork?: boolean; up_to_message_id?: string | null; name?: string | null } = {},
+  ): Promise<ThreadForkResponse> {
+    const source = getThread(this.db, threadId);
+    if (!source) throw errorWithStatus("source thread not found", 404);
+    if (source.kind !== "managed") {
+      throw errorWithStatus("外部终端会话不支持分叉", 400);
+    }
+    const upTo = typeof opts.up_to_message_id === "string" ? opts.up_to_message_id.trim() : "";
+    if (upTo && !RUNTIME_ID_RE.test(upTo)) throw errorWithStatus("无效的消息 ID", 400);
+
+    // The fork needs its own writable directory: copy the source's isolation
+    // mode. A worktree-backed source yields a fresh worktree for the fork; a
+    // direct-mode fork shares the project root and therefore honours the
+    // single-writer lock — the source must be stopped (or isolated) first,
+    // exactly like any other second writer of that directory. Checked BEFORE
+    // forking the provider session, so a refused fork cannot orphan one.
+    const nextName =
+      opts.name?.trim().slice(0, 120) || `${source.name} (fork)`.slice(0, 120);
+    let workdir = source.workdir;
+    let worktreePath: string | null = null;
+    let worktreeBranch: string | null = null;
+    let baseBranch = source.base_branch;
+    if (source.worktree_path) {
+      const project = source.project_id ? getProject(this.db, source.project_id) : null;
+      const root = project?.root_path ?? source.workdir;
+      const wt = createWorktree(root, nextName, null);
+      workdir = wt.worktreePath;
+      worktreePath = wt.worktreePath;
+      worktreeBranch = wt.branch;
+      baseBranch = wt.baseBranch;
+    } else {
+      assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
+    }
+
+    // Only with a directory to write to does the provider session get forked:
+    // Claude's own session store on disk, or Codex through the live connection.
+    let forkedProviderId: string | null = null;
+    if (opts.native_fork !== false && source.provider_thread_id) {
+      if (source.runtime === "claude") {
+        try {
+          const forked = await this.claudeOffline()?.fork?.(source.workdir, source.provider_thread_id, {
+            ...(upTo ? { upToMessageId: upTo } : {}),
+            ...(opts.name?.trim() ? { title: opts.name.trim().slice(0, 120) } : {}),
+          });
+          forkedProviderId = forked?.sessionId ?? null;
+        } catch (err) {
+          logSessionSyncFailure("fork", source.id, err);
+        }
+      } else if (source.runtime === "codex") {
+        const live = this.live.get(threadId);
+        if (live?.adapter.forkProviderSession) {
+          try {
+            forkedProviderId = await live.adapter.forkProviderSession(
+              live.proc.conn,
+              live.providerThreadId,
+              upTo || null,
+            );
+          } catch (err) {
+            logSessionSyncFailure("fork", source.id, err);
+          }
+        }
+      }
+    }
+
+    const forked = insertThread(this.db, {
+      project_id: source.project_id,
+      name: nextName,
+      kind: "managed",
+      runtime: source.runtime,
+      state: "idle",
+      approval_mode: source.approval_mode,
+      workdir,
+      worktree_path: worktreePath,
+      worktree_branch: worktreeBranch,
+      base_branch: baseBranch,
+      model: source.model,
+      instructions: source.instructions,
+      extra_env: source.extra_env,
+      agent: source.agent ?? null,
+      ...(forkedProviderId ? { provider_thread_id: forkedProviderId } : {}),
+      parent_thread_id: source.id,
+    });
+
+    try {
+      // A native fork resumes the forked provider session; a fresh thread starts one.
+      await this.spawnAndAttach(forked, Boolean(forkedProviderId));
+    } catch (err) {
+      updateThread(this.db, forked.id, { state: "error" });
+      if (worktreePath) {
+        const project = source.project_id ? getProject(this.db, source.project_id) : null;
+        if (project?.root_path) {
+          cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+        }
+      }
+      throw err;
+    }
+
+    const updated = this.decorateThread(getThread(this.db, forked.id)!);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: {
+        action: "forked",
+        source_thread_id: source.id,
+        native: Boolean(forkedProviderId),
+        thread: updated,
+      },
+    });
+    return { thread: updated, native: Boolean(forkedProviderId) };
+  }
+
   async resolveApproval(
     threadId: string,
     approvalId: number,
@@ -1307,6 +1986,25 @@ export class ThreadManager {
           { err: errText(err), threadId, checkpointId },
           "native rewindFiles failed during rollbackCheckpoint; falling back to git snapshot",
         );
+      }
+    }
+    // Codex reverts its persisted conversation natively: dropping the
+    // checkpointed run's turn (and everything after) restores the dialogue to
+    // the moment the checkpoint was taken. Files come back via the Git snapshot
+    // below only when that is impossible.
+    if (live?.runtime === "codex" && live.adapter.revertThread && cp.run_id !== null) {
+      const run = listThreadRuns(this.db, threadId, 200).find((r) => r.id === cp.run_id);
+      if (run?.turn_id) {
+        try {
+          await live.adapter.revertThread(live.proc.conn, live.providerThreadId, run.turn_id);
+          this.recordRestore(thread, cp.id, cp.run_id, { mode: "native" });
+          return { ok: true, checkpoint_id: cp.id, mode: "native" };
+        } catch (err) {
+          logger.warn(
+            { err: errText(err), threadId, checkpointId },
+            "codex thread/revert failed during rollbackCheckpoint; falling back to git snapshot",
+          );
+        }
       }
     }
     rollbackToCheckpoint(thread.workdir, cp.ref_name);
@@ -1523,6 +2221,12 @@ export class ThreadManager {
     if (this.live.has(threadId)) {
       await this.stopThread(threadId);
     }
+    // Best-effort provider-side deletion: the runtime's own session file /
+    // thread record goes away with the Conflux row. A failure never blocks
+    // the local delete — the row is about to disappear either way.
+    if (thread.provider_thread_id) {
+      await this.deleteProviderSessionQuietly(thread);
+    }
     deleteThreadCheckpoints(thread.workdir, threadId);
     deleteThreadAttachments(this.resolveDataDir(), threadId);
     if (opts.removeWorktree && thread.worktree_path) {
@@ -1541,6 +2245,27 @@ export class ThreadManager {
       });
     }
     return deleted;
+  }
+
+  /** Provider-side session deletion; every failure is logged, never surfaced. */
+  private async deleteProviderSessionQuietly(thread: AgentThread): Promise<void> {
+    const live = this.live.get(thread.id);
+    if (live && live.adapter.deleteSession) {
+      try {
+        await live.adapter.deleteSession(live.proc.conn, live.providerThreadId);
+        return;
+      } catch (err) {
+        logSessionSyncFailure("delete", thread.id, err);
+        return;
+      }
+    }
+    if (thread.runtime === "claude") {
+      try {
+        await this.claudeOffline()?.remove?.(thread.workdir, thread.provider_thread_id!);
+      } catch (err) {
+        logSessionSyncFailure("delete", thread.id, err);
+      }
+    }
   }
 
   /** Clean up worktree after ensuring thread is stopped. */

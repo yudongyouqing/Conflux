@@ -84,6 +84,8 @@ import {
 import { ContextUsagePopover } from "./ContextUsagePopover";
 import { LiveActivityDock } from "./LiveActivityDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
+import { SubagentsPopover } from "./SubagentsPopover";
+import { SessionOpsBar } from "./SessionOpsBar";
 import { MarkdownText } from "./MarkdownText";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
@@ -2119,6 +2121,20 @@ export function AgentWorkbench({
     }
   };
 
+  // Ctrl+B semantics: foreground tasks go to the background and the turn goes on.
+  const handleBackgroundTasks = async (toolUseId?: string) => {
+    setActionError(null);
+    try {
+      const res = await api.backgroundThreadTasks(threadId, toolUseId);
+      if (!res.backgrounded) {
+        setActionNotice("没有可转后台的前台任务");
+      }
+      void qc.invalidateQueries({ queryKey: ["thread-detail", threadId] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleInterrupt = async () => {
     setActionError(null);
     try {
@@ -2684,6 +2700,12 @@ export function AgentWorkbench({
         threadLive={thread.live === true}
         backgroundTasks={detailQuery.data?.background_tasks}
         onStopTask={thread.kind === "managed" ? handleStopTask : undefined}
+        runtime={thread.runtime}
+        onBackgroundTasks={
+          thread.kind === "managed" && thread.runtime === "claude" && thread.live === true
+            ? handleBackgroundTasks
+            : undefined
+        }
       />
 
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
@@ -2990,7 +3012,23 @@ export function AgentWorkbench({
 
                 {/* Runtime SDK surfaces: context gauge and MCP health, live sessions only. */}
                 <ContextUsagePopover key={`ctx-${thread.id}`} threadId={thread.id} enabled={managedLive} compactDisabled={isBusy} />
-                <RuntimeMcpPopover key={`mcp-${thread.id}`} threadId={thread.id} enabled={managedLive} />
+                <RuntimeMcpPopover
+                  key={`mcp-${thread.id}`}
+                  threadId={thread.id}
+                  enabled={managedLive}
+                  runtime={thread.runtime}
+                />
+                {thread.runtime === "claude" && (
+                  <SubagentsPopover key={`subs-${thread.id}`} threadId={thread.id} enabled={managedLive} />
+                )}
+                {thread.kind === "managed" && (
+                  <SessionOpsBar
+                    key={`ops-${thread.id}`}
+                    thread={thread}
+                    live={managedLive}
+                    onSelectThread={onSelectThread}
+                  />
+                )}
               </div>
 
               {/* Action buttons */}

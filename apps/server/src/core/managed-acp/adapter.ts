@@ -121,6 +121,12 @@ export function defaultAcpLaunch(
       args = env.ACP_ARGS.split(/\s+/).filter(Boolean);
     }
   }
+  // Antigravity selects its main agent with a CLI flag; other ACP agents
+  // ignore the extra arg pair only if they never look at it.
+  const agent = spec.agent?.trim();
+  if (agent) {
+    args = [...args, "--agent", agent.slice(0, 128)];
+  }
 
   return {
     executable,

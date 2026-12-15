@@ -74,6 +74,9 @@ interface ThreadRow {
   active_turn_id: string | null;
   pid: number | null;
   mica_pane_id: number | null;
+  agent: string | null;
+  tag: string | null;
+  archived: number;
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
@@ -188,6 +191,9 @@ function rowToThread(
     active_turn_id: row.active_turn_id,
     pid: row.pid,
     mica_pane_id: row.mica_pane_id ?? null,
+    agent: row.agent ?? null,
+    tag: row.tag ?? null,
+    archived: row.archived === 1,
     parent_thread_id: row.parent_thread_id,
     last_synced_context_id: row.last_synced_context_id ?? 0,
     last_seen_at: row.last_seen_at,
@@ -240,7 +246,7 @@ function getStoreStmts(db: DB): StoreStatements {
         `SELECT t.*, p.name AS project_name
          FROM agent_threads t
          LEFT JOIN projects p ON p.id = t.project_id
-         WHERE t.dismissed_at IS NULL
+         WHERE t.dismissed_at IS NULL AND t.archived = 0
          ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
       ),
     };
@@ -367,9 +373,9 @@ export function getThreadOwnerToken(db: DB, id: string): string | null {
 
 export function listThreads(
   db: DB,
-  opts: { project_id?: number; kind?: ThreadKind } = {},
+  opts: { project_id?: number; kind?: ThreadKind; includeArchived?: boolean } = {},
 ): AgentThread[] {
-  if (opts.project_id === undefined && !opts.kind) {
+  if (opts.project_id === undefined && !opts.kind && !opts.includeArchived) {
     const rows = getStoreStmts(db).listAllThreads.all() as ThreadRow[];
     return hydrateThreads(db, rows);
   }
@@ -378,6 +384,10 @@ export function listThreads(
   // Soft-dismissed rows stay on disk (transcript + tombstone) but never show
   // up in list endpoints again until the user re-imports them.
   clauses.push("t.dismissed_at IS NULL");
+  // Archived rows are likewise hidden until the caller explicitly opts in.
+  if (!opts.includeArchived) {
+    clauses.push("t.archived = 0");
+  }
   if (opts.project_id !== undefined) {
     clauses.push("t.project_id = ?");
     params.push(opts.project_id);
@@ -505,6 +515,9 @@ export function insertThread(
     owner_token?: string | null;
     pid?: number | null;
     mica_pane_id?: number | null;
+    agent?: string | null;
+    tag?: string | null;
+    archived?: boolean;
     parent_thread_id?: string | null;
     last_synced_context_id?: number;
     last_seen_at?: string;
@@ -527,9 +540,10 @@ export function insertThread(
        worktree_path, worktree_branch, base_branch, pr_url, preview_url, external_session_id,
        origin, transcript_path, source_variant,
        model, instructions, extra_env,
-       provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id, parent_thread_id,
+       provider_thread_id, owner_token, active_turn_id, pid, mica_pane_id,
+       agent, tag, archived, parent_thread_id,
        last_synced_context_id, last_seen_at, heartbeat_at, presence_owner, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     input.project_id,
@@ -557,6 +571,9 @@ export function insertThread(
     input.owner_token ?? null,
     input.pid ?? null,
     input.mica_pane_id ?? null,
+    input.agent?.trim() || null,
+    input.tag ?? null,
+    input.archived === true ? 1 : 0,
     input.parent_thread_id ?? null,
     input.last_synced_context_id ?? 0,
     input.last_seen_at ?? now,
@@ -595,6 +612,9 @@ export function updateThread(
     active_turn_id: string | null;
     pid: number | null;
     mica_pane_id: number | null;
+    agent: string | null;
+    tag: string | null;
+    archived: boolean;
     last_synced_context_id: number;
     last_seen_at: string;
     presence_owner: string | null;
@@ -605,7 +625,8 @@ export function updateThread(
   for (const [key, val] of Object.entries(patch)) {
     if (val === undefined) continue;
     sets.push(`${key} = ?`);
-    params.push(val);
+    // SQLite has no boolean affinity; the flag columns are stored as 0/1.
+    params.push(typeof val === "boolean" ? (val ? 1 : 0) : val);
   }
   if (sets.length === 0) return getThread(db, id);
   sets.push("updated_at = ?");

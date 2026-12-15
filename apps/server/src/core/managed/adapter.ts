@@ -1,7 +1,12 @@
 import type {
   CliModelOption,
   PromptAttachmentMimeType,
+  RuntimeAgentDefinition,
+  RuntimeAgentInfo,
   RuntimeId,
+  RuntimeMcpPermissionMode,
+  RuntimeMcpResourceContent,
+  RuntimeMcpServerConfig,
   RuntimeMcpServerStatus,
   ThreadContextUsage,
   ThreadRewindFilesResponse,
@@ -45,6 +50,12 @@ export interface ManagedLaunchConfig {
     effort?: string | null;
     appendSystemPrompt?: string | null;
     resumeSessionId?: string | null;
+    /** Truncating resume: only replay messages up to (and including) this one. */
+    resumeSessionAt?: string | null;
+    /** Main agent to run the session as (Claude `options.agent`). */
+    agent?: string | null;
+    /** Extra subagent definitions (Claude `options.agents`). */
+    agents?: Record<string, RuntimeAgentDefinition> | null;
     mcpConfigPath?: string | null;
   };
 }
@@ -116,6 +127,33 @@ export interface DiscoveredModels {
   modelOptions?: CliModelOption[];
   activeModel?: string | null;
   activeEffort?: string | null;
+}
+
+/**
+ * SDK-level session operations that work on the provider's own session store
+ * (transcript files on disk) and therefore need no live connection. Used for
+ * best-effort metadata sync (rename/tag/archive) and native forks of stopped
+ * sessions. `workdir` narrows the store lookup the same way the SDK's
+ * `{ dir }` option does.
+ */
+export interface AdapterOfflineSession {
+  fork?(
+    workdir: string,
+    providerThreadId: string,
+    opts?: { upToMessageId?: string | null; title?: string },
+  ): Promise<{ sessionId: string } | null>;
+  rename?(workdir: string, providerThreadId: string, title: string): Promise<void>;
+  tag?(workdir: string, providerThreadId: string, tag: string | null): Promise<void>;
+  setArchived?(workdir: string, providerThreadId: string, archived: boolean): Promise<void>;
+  remove?(workdir: string, providerThreadId: string): Promise<void>;
+  /** Subagent transcript ids recorded for one session. */
+  listSubagents?(workdir: string, providerThreadId: string): Promise<string[]>;
+  /** One subagent's transcript, capped by the implementation. */
+  getSubagentMessages?(
+    workdir: string,
+    providerThreadId: string,
+    agentId: string,
+  ): Promise<unknown[]>;
 }
 
 export interface RuntimeAdapter {
@@ -242,7 +280,89 @@ export interface RuntimeAdapter {
   /** Stop one background task (subagent or background shell). */
   stopTask?(conn: AdapterConnection, providerThreadId: string, taskId: string): Promise<void>;
 
+  /**
+   * Background the live session's foreground tasks (Ctrl+B semantics). With a
+   * `toolUseId`, targets the single task that tool_use block started.
+   */
+  backgroundTasks?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    toolUseId?: string,
+  ): Promise<boolean>;
+
+  /** Subagent types the live session can invoke; null when the runtime cannot answer. */
+  listAgents?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<RuntimeAgentInfo[] | null>;
+
+  /** Replace the session's dynamically-managed MCP servers. */
+  mcpSetServers?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    servers: Record<string, RuntimeMcpServerConfig>,
+  ): Promise<{ added: string[]; removed: string[]; errors: Record<string, string> } | null>;
+
+  /** Pin (or clear) a per-server permission-mode override on the live session. */
+  mcpSetPermissionMode?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+    mode: RuntimeMcpPermissionMode,
+  ): Promise<{ warning?: string } | null>;
+
+  /** Start an OAuth login flow for one MCP server; returns the authorization URL. */
+  mcpOauthLogin?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+  ): Promise<{ authorizationUrl: string | null; loginId: string | null } | null>;
+
+  /** Read one MCP resource from a connected server. */
+  mcpReadResource?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+    uri: string,
+  ): Promise<RuntimeMcpResourceContent[] | null>;
+
+  /** Rename the provider-side session/thread through the live connection. */
+  renameSession?(conn: AdapterConnection, providerThreadId: string, name: string): Promise<void>;
+
+  /** Archive or unarchive the provider-side thread through the live connection. */
+  setSessionArchived?(conn: AdapterConnection, providerThreadId: string, archived: boolean): Promise<void>;
+
+  /** Delete the provider-side session/thread through the live connection. */
+  deleteSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
+
+  /**
+   * Revert the persisted conversation history to the prefix before one turn
+   * (Codex `thread/revert`). Does not revert local file changes.
+   */
+  revertThread?(conn: AdapterConnection, providerThreadId: string, beforeTurnId: string): Promise<void>;
+
+  /** Turn ids of the provider thread, newest first; used to anchor reverts. */
+  listTurns?(conn: AdapterConnection, providerThreadId: string): Promise<string[] | null>;
+
+  /** Run a shell command through the provider thread's own shell (unsandboxed). */
+  shellCommand?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    command: string,
+    timeoutMs?: number | null,
+  ): Promise<void>;
+
+  /** Fork the provider-side session and return the new provider session id. */
+  forkProviderSession?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    upToId?: string | null,
+  ): Promise<string | null>;
+
   interrupt(conn: AdapterConnection, providerThreadId: string, turnId: string): Promise<void>;
+
+  /** Disk/SDK-level session operations that need no live connection (Claude Agent SDK). */
+  offlineSession?: AdapterOfflineSession;
 
   formatApprovalResponse?(
     decision: ApprovalDecision,

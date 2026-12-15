@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
+  AgentDefinition as ClaudeAgentDefinition,
   Options as ClaudeSdkOptions,
   PermissionResult,
   Query as ClaudeSdkQuery,
@@ -10,6 +11,10 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import {
   splitModelEffort,
+  type RuntimeAgentInfo,
+  type RuntimeMcpPermissionMode,
+  type RuntimeMcpResourceContent,
+  type RuntimeMcpServerConfig,
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
   type ThreadContextUsage,
@@ -119,6 +124,89 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
       },
     );
   });
+}
+
+/** Project the SDK's `supportedAgents()` list onto the shared wire shape. */
+export function normalizeAgentInfo(list: unknown): RuntimeAgentInfo[] {
+  if (!Array.isArray(list)) return [];
+  const out: RuntimeAgentInfo[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const name = cappedText(raw.name, 128);
+    if (!name) continue;
+    out.push({
+      name,
+      ...(cappedText(raw.description, 500) ? { description: cappedText(raw.description, 500) } : {}),
+      ...(cappedText(raw.model, 128) ? { model: cappedText(raw.model, 128) } : {}),
+    });
+  }
+  return out;
+}
+
+/** Longest resource text/blob carried per item: resources are display payloads, not file transfers. */
+const MCP_RESOURCE_TEXT_CAP = 64 * 1024;
+const MCP_RESOURCE_BLOB_CAP = 256 * 1024;
+
+/** Project a resource-read response, dropping credentials-shaped metadata and capping payloads. */
+export function normalizeMcpResource(res: unknown): RuntimeMcpResourceContent[] {
+  const rec = isRecord(res) ? res : {};
+  const rawContents = Array.isArray(rec.contents) ? rec.contents : [];
+  const out: RuntimeMcpResourceContent[] = [];
+  for (const item of rawContents.slice(0, 50)) {
+    if (!isRecord(item)) continue;
+    const uri = cappedText(item.uri, 2048);
+    if (!uri) continue;
+    const text = cappedText(item.text, MCP_RESOURCE_TEXT_CAP);
+    const blob = cappedText(item.blob, MCP_RESOURCE_BLOB_CAP);
+    out.push({
+      uri,
+      ...(cappedText(item.mimeType, 128) ? { mime_type: cappedText(item.mimeType, 128) } : {}),
+      ...(text ? { text } : {}),
+      // An empty string is a legitimate empty resource; only absent stays absent.
+      ...(typeof item.text === "string" && !text ? { text: "" } : {}),
+      ...(blob ? { blob } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Validate an inbound dynamic MCP server config and project it onto the SDK's
+ * `McpServerConfig` shape. Unknown keys are dropped so a request can never
+ * smuggle arbitrary options into the CLI's server launcher.
+ */
+export function toSdkMcpServerConfig(
+  config: RuntimeMcpServerConfig,
+): NonNullable<ClaudeSdkOptions["mcpServers"]>[string] | null {
+  if (!isRecord(config)) return null;
+  const type = config.type === "sse" || config.type === "http" ? config.type : "stdio";
+  if (type === "stdio") {
+    const command = typeof config.command === "string" ? config.command.trim() : "";
+    if (!command || command.length > 512) return null;
+    const args = Array.isArray(config.args)
+      ? config.args.filter((a): a is string => typeof a === "string" && a.length <= 4096).slice(0, 128)
+      : [];
+    const env: Record<string, string> = {};
+    if (isRecord(config.env)) {
+      for (const [k, v] of Object.entries(config.env).slice(0, 64)) {
+        if (typeof v === "string" && k.length > 0 && k.length <= 256 && v.length <= 16 * 1024) {
+          env[k] = v;
+        }
+      }
+    }
+    return { type: "stdio", command, args, ...(Object.keys(env).length > 0 ? { env } : {}) };
+  }
+  const url = typeof config.url === "string" ? config.url.trim() : "";
+  if (!url || !/^https?:\/\//i.test(url) || url.length > 2048) return null;
+  const headers: Record<string, string> = {};
+  if (isRecord(config.headers)) {
+    for (const [k, v] of Object.entries(config.headers).slice(0, 64)) {
+      if (typeof v === "string" && k.length > 0 && k.length <= 256 && v.length <= 16 * 1024) {
+        headers[k] = v;
+      }
+    }
+  }
+  return { type, url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
 }
 
 /**
@@ -290,6 +378,29 @@ export class ClaudeSdkConnection implements ManagedConnection {
       ...(this.launch.sdkOptions?.resumeSessionId
         ? { resume: this.launch.sdkOptions.resumeSessionId }
         : {}),
+      ...(this.launch.sdkOptions?.resumeSessionAt
+        ? { resumeSessionAt: this.launch.sdkOptions.resumeSessionAt }
+        : {}),
+      ...(this.launch.sdkOptions?.agent
+        ? { agent: this.launch.sdkOptions.agent }
+        : {}),
+      ...(this.launch.sdkOptions?.agents && Object.keys(this.launch.sdkOptions.agents).length > 0
+        ? {
+            agents: Object.fromEntries(
+              Object.entries(this.launch.sdkOptions.agents).map(([name, def]) => [
+                name,
+                {
+                  description: def.description,
+                  prompt: def.prompt,
+                  ...(Array.isArray(def.tools) ? { tools: def.tools.slice(0, 256) } : {}),
+                  ...(def.model ? { model: def.model } : {}),
+                } satisfies ClaudeAgentDefinition,
+              ]),
+            ) as ClaudeSdkOptions["agents"],
+          }
+        : {}),
+      // One-line present-tense digests for running subagents (task_progress summaries).
+      agentProgressSummaries: true,
       ...(this.launch.sdkOptions?.appendSystemPrompt
         ? {
             systemPrompt: {
@@ -697,6 +808,70 @@ export class ClaudeSdkConnection implements ManagedConnection {
         q.toggleMcpServer(serverName, p.enabled === true),
       );
       return { ok: true };
+    }
+
+    if (method === "session/backgroundTasks") {
+      const toolUseId = typeof p.toolUseId === "string" && p.toolUseId ? p.toolUseId : undefined;
+      const backgrounded = await this.callSdk("backgroundTasks", (q) =>
+        q.backgroundTasks(toolUseId),
+      );
+      return { backgrounded: backgrounded === true };
+    }
+
+    if (method === "session/agents") {
+      const agents = normalizeAgentInfo(
+        await this.callSdk("supportedAgents", (q) => q.supportedAgents()),
+      );
+      return { agents };
+    }
+
+    if (method === "session/mcpSetServers") {
+      const raw = isRecord(p.servers) ? p.servers : {};
+      const servers: Record<string, NonNullable<ClaudeSdkOptions["mcpServers"]>[string]> = {};
+      for (const [name, config] of Object.entries(raw).slice(0, 64)) {
+        const mapped = toSdkMcpServerConfig(config as RuntimeMcpServerConfig);
+        if (!mapped) {
+          throw Object.assign(new Error(`invalid MCP server config: ${name}`), { statusCode: 400 });
+        }
+        servers[name] = mapped;
+      }
+      const res = await this.callSdk(
+        "setMcpServers",
+        (q) => q.setMcpServers(servers),
+        MCP_RECONNECT_TIMEOUT_MS,
+      );
+      return {
+        added: Array.isArray(res?.added) ? res.added.filter((n): n is string => typeof n === "string") : [],
+        removed: Array.isArray(res?.removed) ? res.removed.filter((n): n is string => typeof n === "string") : [],
+        errors: isRecord(res?.errors)
+          ? Object.fromEntries(
+              Object.entries(res.errors)
+                .slice(0, 64)
+                .map(([k, v]) => [k, cappedText(v, 500) ?? String(v).slice(0, 500)]),
+            )
+          : {},
+      };
+    }
+
+    if (method === "session/mcpPermissionMode") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      const mode = p.mode === "default" || p.mode === "auto" ? p.mode : null;
+      const res = await this.callSdk("setMcpPermissionModeOverride", (q) =>
+        q.setMcpPermissionModeOverride(serverName, mode as RuntimeMcpPermissionMode),
+      );
+      return { ...(cappedText(res?.warning, 500) ? { warning: cappedText(res?.warning, 500) } : {}) };
+    }
+
+    if (method === "session/mcpReadResource") {
+      const serverName = typeof p.serverName === "string" ? p.serverName : "";
+      const uri = typeof p.uri === "string" ? p.uri : "";
+      if (!serverName) throw Object.assign(new Error("serverName is required"), { statusCode: 400 });
+      if (!uri) throw Object.assign(new Error("uri is required"), { statusCode: 400 });
+      const res = await this.callSdk("readMcpResource", (q) =>
+        q.readMcpResource(serverName, uri),
+      );
+      return { contents: normalizeMcpResource(res) };
     }
 
     if (method === "session/reloadSkills") {

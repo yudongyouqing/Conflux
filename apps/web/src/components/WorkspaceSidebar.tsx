@@ -1,6 +1,8 @@
 import { memo, useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
 import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
+import { api } from "../api";
 import { useFederationNodes } from "../hooks";
 import {
   ConfluxLogo,
@@ -9,7 +11,7 @@ import {
 } from "./brand-icons";
 import { SessionRow, sessionPr } from "./SessionRow";
 
-type SidebarFilter = "all" | "calling" | "approval" | "locked";
+type SidebarFilter = "all" | "calling" | "approval" | "locked" | "archived";
 
 interface WorkspaceSidebarProps {
   collapsed: boolean;
@@ -326,7 +328,26 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return matching.filter((t) => t.remote_node_id === nodeFilter);
   }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds]);
 
+  // Archived sessions hide from the workspace tree; the filter fetches them
+  // on demand so idle clients never pay for the extra query.
+  const archivedQuery = useQuery({
+    queryKey: ["archived-threads"],
+    queryFn: api.listArchivedWorkspaceThreads,
+    enabled: filter === "archived",
+    staleTime: 10_000,
+    retry: false,
+  });
+
   const visibleThreads = useMemo(() => {
+    if (filter === "archived") {
+      const needleMatch = (t: AgentThread) =>
+        !needle ||
+        t.name.toLowerCase().includes(needle) ||
+        (t.workdir ?? "").toLowerCase().includes(needle);
+      return (archivedQuery.data?.threads ?? []).filter(
+        (t) => t.archived === true && needleMatch(t) && (nodeFilter === "all" || nodeFilter === "local" ? !t.remote_node_id : t.remote_node_id === nodeFilter),
+      );
+    }
     if (filter === "locked") {
       return scopedThreads.filter((t) => isThreadLocked(t));
     }
@@ -339,7 +360,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       );
     }
     return scopedThreads;
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
+  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds, archivedQuery.data, needle, nodeFilter]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
@@ -641,14 +662,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
 
-        {/* 4-Way Compact Filter */}
-        <div className="grid grid-cols-4 gap-1 px-3 pb-2">
+        {/* 5-Way Compact Filter (在线 / 已锁 / 通话 / 待批 / 归档) */}
+        <div className="grid grid-cols-5 gap-1 px-3 pb-2">
           {(
             [
               { id: "all", label: "在线", accent: false, dot: false },
               { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
               { id: "calling", label: "通话", accent: false, dot: false },
               { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
+              { id: "archived", label: "归档", accent: false, dot: false },
             ] as const
           ).map((item) => {
             const active = filter === item.id;

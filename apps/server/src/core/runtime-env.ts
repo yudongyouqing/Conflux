@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { RuntimeId, RuntimeSettings } from "@conflux/shared";
+import type { RuntimeAgentDefinition, RuntimeId, RuntimeSettings } from "@conflux/shared";
 import type { DB } from "./db.js";
 
 const SETTINGS_KEY = "runtime_settings";
@@ -150,6 +150,10 @@ export interface ThreadLaunchSpec {
   model: string | null;
   instructions: string | null;
   extra_env: string | null;
+  /** Main agent to run as (Claude `options.agent`, Antigravity `agy acp --agent`). */
+  agent?: string | null;
+  /** Extra subagent definitions for the runtime (Claude `options.agents`). */
+  agents?: Record<string, RuntimeAgentDefinition> | null;
 }
 
 export function buildThreadEnv(

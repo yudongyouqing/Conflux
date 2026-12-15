@@ -7,7 +7,9 @@ import {
   type ManagedDeliveryMode,
   type PromptAttachment,
   type PromptAttachmentMimeType,
+  type RuntimeAgentDefinition,
   type RuntimeId,
+  type RuntimeMcpServerConfig,
   type TakeoverMode,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
@@ -120,20 +122,22 @@ export function registerThreadRoutes(
   const gitStatusCacheKey = (workdir: string, baseBranch: string | null): string =>
     `${normalizePathKey(workdir)}\0${baseBranch ?? ""}`;
 
-  app.get<{ Querystring: { project_id?: string; kind?: "managed" | "external" } }>(
-    "/threads",
-    async (req, reply) => {
-      const manager = ctx.threadManager;
-      const opts = {
-        ...(req.query.project_id ? { project_id: resourceId(req.query.project_id) } : {}),
-        ...(req.query.kind ? { kind: req.query.kind } : {}),
-      };
-      const threads = manager ? manager.listDecoratedThreads(opts) : listThreads(db, opts);
-      const aggregator = getFederationAggregator(db);
-      const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
-      return reply.send({ threads: [...threads, ...remoteThreads] });
-    },
-  );
+  app.get<{
+    Querystring: { project_id?: string; kind?: "managed" | "external"; include_archived?: string };
+  }>("/threads", async (req, reply) => {
+    const manager = ctx.threadManager;
+    const opts = {
+      ...(req.query.project_id ? { project_id: resourceId(req.query.project_id) } : {}),
+      ...(req.query.kind ? { kind: req.query.kind } : {}),
+      ...(req.query.include_archived === "1" || req.query.include_archived === "true"
+        ? { includeArchived: true }
+        : {}),
+    };
+    const threads = manager ? manager.listDecoratedThreads(opts) : listThreads(db, opts);
+    const aggregator = getFederationAggregator(db);
+    const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+    return reply.send({ threads: [...threads, ...remoteThreads] });
+  });
 
   app.post<{
     Body: {
@@ -150,6 +154,8 @@ export function registerThreadRoutes(
       branch_name?: string | null;
       pr_number?: number | string | null;
       initial_prompt?: string | null;
+      agent?: string | null;
+      agents?: Record<string, RuntimeAgentDefinition> | null;
     };
   }>("/threads", async (req, reply) => {
     const thread = await requireManager().createAndStartThread(req.body);
@@ -394,6 +400,140 @@ export function registerThreadRoutes(
     "/threads/:id/tasks/:taskId/stop",
     async (req, reply) =>
       reply.send(await requireManager().stopBackgroundTask(req.params.id, req.params.taskId)),
+  );
+
+  app.post<{ Params: { id: string }; Body: { tool_use_id?: string } }>(
+    "/threads/:id/tasks/background",
+    async (req, reply) => {
+      const toolUseId = typeof req.body?.tool_use_id === "string" ? req.body.tool_use_id : undefined;
+      return reply.send(await requireManager().backgroundThreadTasks(req.params.id, toolUseId));
+    },
+  );
+
+  // ---- Subagents: definitions, live progress & transcript viewer ----
+  app.get<{ Params: { id: string } }>("/threads/:id/agents", async (req, reply) =>
+    reply.send(await requireManager().listThreadAgents(req.params.id)),
+  );
+
+  app.get<{ Params: { id: string } }>("/threads/:id/subagents", async (req, reply) =>
+    reply.send(await requireManager().listThreadSubagents(req.params.id)),
+  );
+
+  app.get<{ Params: { id: string; agentId: string } }>(
+    "/threads/:id/subagents/:agentId/messages",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().getThreadSubagentMessages(req.params.id, req.params.agentId),
+      ),
+  );
+
+  // ---- Dynamic MCP management, per-server permission override, OAuth & resources ----
+  app.put<{ Params: { id: string }; Body: { servers?: Record<string, RuntimeMcpServerConfig> } }>(
+    "/threads/:id/mcp/servers",
+    async (req, reply) => {
+      if (!req.body?.servers || typeof req.body.servers !== "object" || Array.isArray(req.body.servers)) {
+        return sendHttpError(reply, 400, "servers 必须为对象");
+      }
+      return reply.send(
+        await requireManager().setRuntimeMcpServers(req.params.id, req.body.servers),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string; name: string }; Body: { mode?: unknown } }>(
+    "/threads/:id/mcp/servers/:name/permission-mode",
+    async (req, reply) => {
+      const mode = req.body?.mode;
+      if (mode !== "default" && mode !== "auto" && mode !== null) {
+        return sendHttpError(reply, 400, "mode 必须为 default | auto | null");
+      }
+      return reply.send(
+        await requireManager().setRuntimeMcpPermissionMode(req.params.id, req.params.name, mode),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string; name: string } }>(
+    "/threads/:id/mcp/servers/:name/oauth-login",
+    async (req, reply) =>
+      reply.send(await requireManager().runtimeMcpOauthLogin(req.params.id, req.params.name)),
+  );
+
+  app.get<{ Params: { id: string; name: string }; Querystring: { uri?: string } }>(
+    "/threads/:id/mcp/servers/:name/resource",
+    async (req, reply) => {
+      if (!req.query?.uri?.trim()) return sendHttpError(reply, 400, "uri is required");
+      return reply.send(
+        await requireManager().readRuntimeMcpResource(
+          req.params.id,
+          req.params.name,
+          req.query.uri,
+        ),
+      );
+    },
+  );
+
+  // ---- SDK-native session operations ----
+  app.post<{ Params: { id: string }; Body: { tag?: string | null } }>(
+    "/threads/:id/tag",
+    async (req, reply) => {
+      const tag = req.body?.tag;
+      if (tag !== null && typeof tag !== "string") {
+        return sendHttpError(reply, 400, "tag 必须为字符串或 null");
+      }
+      return reply.send({
+        thread: await requireManager().tagThread(req.params.id, tag === undefined ? null : tag),
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { archived?: boolean } }>(
+    "/threads/:id/archive",
+    async (req, reply) => {
+      if (typeof req.body?.archived !== "boolean") {
+        return sendHttpError(reply, 400, "archived 必须为布尔值");
+      }
+      return reply.send({
+        thread: await requireManager().setThreadArchived(req.params.id, req.body.archived),
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { num_turns?: number } }>(
+    "/threads/:id/revert",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().revertThreadTurns(req.params.id, Number(req.body?.num_turns ?? 1)),
+      ),
+  );
+
+  app.post<{ Params: { id: string }; Body: { command?: string; timeout_ms?: number | null } }>(
+    "/threads/:id/shell",
+    async (req, reply) => {
+      if (typeof req.body?.command !== "string" || !req.body.command.trim()) {
+        return sendHttpError(reply, 400, "command is required");
+      }
+      return reply.send(
+        await requireManager().threadShellCommand(
+          req.params.id,
+          req.body.command,
+          req.body.timeout_ms ?? null,
+        ),
+      );
+    },
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: { native_fork?: boolean; up_to_message_id?: string | null; name?: string | null };
+  }>("/threads/:id/fork", async (req, reply) =>
+    reply.send(
+      await requireManager().forkThread(req.params.id, {
+        native_fork: req.body?.native_fork,
+        up_to_message_id: req.body?.up_to_message_id ?? null,
+        name: req.body?.name ?? null,
+      }),
+    ),
   );
 
   app.post<{ Params: { id: string }; Body: { user_message_id?: string; dry_run?: boolean } }>(
