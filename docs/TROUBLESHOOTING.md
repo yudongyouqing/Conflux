@@ -27,11 +27,11 @@
 
 ### 桌面壳状态与 MCP 会话在线
 
-桌面端已迁移到 Tauri v2（原 Electron 壳已退役，随之移除 Main/Renderer 私有 ping/pong 的 UI 响应检测）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
+桌面端已迁移到 Tauri v2（`apps/desktop-tauri`）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
 
 这套生命周期只描述桌面壳，不写入会话数据库，也不改变 Agent 会话状态。本地服务健康检查以 `http://127.0.0.1:9527/healthz` 为准；健康检查失败时桌面实例会给出启动错误提示，但不会回收 MCP 会话。
 
-MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍在通过 lease 续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查桌面/服务日志、本地服务健康端点和 MCP 宿主连接。
+MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio / Streamable HTTP 连接仍在续租。PID 探测、终端窗口可见性和窗口聚焦只用于辅助查找进程与 Resume，不能作为 Agent 会话存活的依据。遇到状态不一致时，先分别检查桌面/服务日志、本地服务健康端点和 MCP 宿主连接。
 
 ### Tailscale 联邦连不上排查清单
 
@@ -41,7 +41,7 @@ MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio 连接仍�
 2. **探测与密钥**：设置页「Tailscale 与多机联邦」的节点行点「测试」——`37ms · 版本` 即通；`密钥不符` 表示两端 `federation_secret` 不一致（密钥仅可打印 ASCII，两端留空表示不校验）；`失败` 表示网络不可达或目标不是本机/内网/Tailscale 地址（公网目标会被直接拒绝，防 SSRF）。
 3. **macOS App Store 版 Tailscale**：CLI 不在 PATH。检测按候选路径依次尝试 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH；`tailscale serve` 同样走这套候选，无需手工指定路径。
 4. **浏览器跨机访问**：经 `<machine>.<tailnet>.ts.net` 访问 Web 时，多级 MagicDNS 域名已在 CORS 信任列表；仍被拒时确认访问的域名确实以 `.ts.net` 结尾且带正确的端口。
-5. **远程会话的「异常」表现多为预期**：对端断线期间其线程显示「远程节点连接中断/重连中，屏幕已保护性锁定」，恢复后自动同步；远程线程的右侧 Git/文件/终端/预览面板只显示跨机说明卡片与 SSH 命令（这些操作都在来源机器上执行），不是本机故障。
+5. **远程会话的「异常」表现多为预期**：对端断线期间其线程显示「远程节点连接中断/重连中，屏幕已保护性锁定」，恢复后自动同步；远程线程的右侧 Git/文件/终端/预览面板显示跨机说明卡片与 SSH 命令（并支持只读 SSH 浏览），不是本机故障。
 
 ### Mica 桥接排查
 
@@ -61,9 +61,9 @@ Get-Process -Id <PID>
 
 如果占用者是本次启动遗留的 Conflux 桌面（Tauri 壳或其 server 子进程），关闭它后重试。不要在没有确认进程归属时结束进程，也不要连接一个未知服务；Conflux 会拒绝接管非本应用的监听端口。
 
-### 数据库被锁定
+### 数据库被锁定或损坏
 
-`DATA_LOCKED` / `SQLITE_BUSY` / `SQLITE_LOCKED` 通常表示另一个 Conflux、旧的 `muiltchat` 服务或备份程序正在使用数据库。关闭重复实例，等待文件操作结束后重试。不要删除 `data.db-wal` 或 `data.db-shm`，它们可能包含尚未合并的数据。
+`DATA_LOCKED` / `SQLITE_BUSY` / `SQLITE_LOCKED` 通常表示另一个 Conflux 进程或备份程序正在占用数据库。关闭重复实例，等待文件操作结束后重试。不要删除 `conflux-v2.db-wal` 或 `conflux-v2.db-shm`，它们可能包含尚未合并的数据。
 
 默认数据目录是：
 
@@ -72,29 +72,17 @@ Windows: %USERPROFILE%\.muiltchat
 macOS/Linux: ~/.muiltchat
 ```
 
-检查当前目录：
+Conflux v2 的数据库文件为该目录下的 `conflux-v2.db`（与旧版 v1 的 `data.db` 物理隔离，互不覆盖）。可通过 `--data-dir <path>` 或 `CONFLUX_HOME` 覆盖目录位置。
 
-```powershell
-npx tsx apps/server/src/index.ts path
-```
+遇到 `DATA_CORRUPT`（SQLite 报告数据库损坏）时：
 
-### 数据库损坏
-
-`DATA_CORRUPT` 表示 SQLite 报告数据库损坏或不是有效数据库。先停止所有 Conflux 进程，再完整备份数据目录，包括 `data.db`、`data.db-wal`、`data.db-shm` 和配置文件。不要覆盖原目录。
-
-如果服务仍能启动，先导出可读取的数据：
-
-```powershell
-npx tsx apps/server/src/index.ts data export --output .\conflux-backup.json
-```
-
-恢复时使用一份新的数据目录和事务导入：
-
-```powershell
-npx tsx apps/server/src/index.ts --data-dir .\conflux-recovered data import --file .\conflux-backup.json --conflict copy
-```
-
-导入失败会回滚当前事务。原目录和迁移源目录始终保留，确认恢复结果后再处理备份。
+1. 停止所有 Conflux 桌面端、server 与 MCP 进程。
+2. 完整备份整个数据目录（包含 `conflux-v2.db`、`conflux-v2.db-wal`、`conflux-v2.db-shm` 及密钥/配置文件），切勿覆盖原目录。
+3. 使用 `sqlite3` 检查或尝试导出恢复：
+   ```bash
+   sqlite3 ~/.muiltchat/conflux-v2.db "PRAGMA integrity_check;"
+   ```
+4. 如需轻装重启，可将 `--data-dir` 或 `CONFLUX_HOME` 指向新目录，首次启动会自动初始化全新的 `conflux-v2.db`。
 
 ### MCP 中看不到当前会话
 
@@ -117,38 +105,36 @@ Codex CLI 不读取 `.mcp.json`；其项目级挂载使用仓库根目录的 `.c
 
 修改配置后必须完全退出并重新启动 MCP 宿主（例如 Claude Code 或其他客户端），仅刷新网页不会重新建立 stdio 连接。确认使用的是当前仓库路径，并检查宿主的 stderr 日志；MCP 的 stdout 只应包含 JSON-RPC 数据。
 
-Conflux 中 MCP 会话显示为“在线”，表示对应的 MCP stdio 连接仍在续租租约；这不代表终端窗口当前可见或处于焦点，也不代表 Codex 或 Claude CLI 进程仍然存在。反过来，即使 Codex 或 Claude CLI 进程仍存在，也不能单独证明当前会话仍连接。关闭终端窗口后，如果 UI 短时间内仍显示“在线”，等待下一次服务 `liveness` 扫描。正常 `stdin` 断开仍会立即回收会话；强制结束宿主或 CLI 进程、以及断电时，服务无法收到正常断开信号，会在租约 TTL（Time to Live）内回收会话。
+Conflux 中 MCP 会话显示为“在线”，表示对应的 MCP 连接仍在续租；这不代表终端窗口当前可见或处于焦点，也不代表 CLI 进程仍然存在。反过来，即使 CLI 进程仍存在，也不能单独证明当前会话仍连接。关闭终端窗口后，如果 UI 短时间内仍显示“在线”，等待下一次服务 `liveness` 扫描。正常 `stdin` 断开会立即回收会话；强制结束或断电时会在租约 TTL 内回收。
 
-手动验证功能分支前，先关闭主工作树遗留的旧 server 和 MCP 宿主/连接，再启动当前工作树。否则 `dist/` 文件或 SQLite 数据库可能来自错误工作树，导致验证结果反映了错误的代码或数据。
+手动验证功能分支前，先关闭主工作树遗留的旧 server 和 MCP 宿主/连接，再启动当前工作树。否则 `dist/` 文件或 SQLite 数据库可能来自错误工作树。
 
-### Windows 桌面包缺少 better-sqlite3 native 模块
+### Tauri v2 桌面端构建与原生模块问题
 
-如果 `npm run package:desktop:dir` 输出 `Attempting to build a module with a space in the path`，请将仓库放到不含空格的路径（例如 `C:\src\Conflux`），并确认已安装 Visual Studio C++ Build Tools。node-gyp 在带空格的 Windows 工作路径下无法可靠构建 native 模块。
+- 确认已安装 [Rust 工具链](https://www.rust-lang.org/tools/install)；Windows 上还需安装 Visual Studio C++ Build Tools。
+- 如果在 Windows 上执行 `npm run build:desktop` 或 `npm run package:desktop` 时遇到 `Attempting to build a module with a space in the path`，请将仓库放到不含空格的路径（例如 `C:\src\Conflux`）。`node-gyp` 在带空格的 Windows 路径下无法可靠构建 `better-sqlite3`。
+- 验证桌面构建与打包产物可使用：
+  ```bash
+  npm run build:desktop     # 构建全部 workspace 与 Tauri v2 桌面二进制
+  npm run test:desktop      # 验证服务端资源暂存与 Rust 单元测试
+  npm run package:desktop   # 打包当前平台安装包（NSIS/MSI/DMG/AppImage）
+  npm run refresh:desktop   # 刷新本机已安装的本地桌面包
+  ```
+- 本机路径或工具链不满足时，使用 GitHub Actions 对应平台 runner 验证。
 
-打包完成后运行 `npm run verify:desktop-package` 检查目录包中的 SQLite native 模块及服务资源。本机路径或工具链不满足时，使用 GitHub Actions Windows runner 验证；其工作路径不含空格。
+### CLI 认证与 Provider API Key
 
-### Provider 或 API key 未配置
+Conflux 托管线程直接通过各运行时的原生协议驱动本地 CLI（Claude Agent SDK、Codex app-server、Antigravity `agy acp`）：
 
-内部智能体需要在启动服务前设置对应环境变量：
+- **CLI 原生登录（推荐）**：只要已在终端完成对应 CLI 的登录授权（如 `claude`、`codex` 或 `agy` 账号登录），Conflux 托管线程即可直接复用其本机 CLI 凭据，无需手动填写 API Key。
+- **环境变量 API Key（按需）**：若在无交互登录环境或使用 API 计费模式，可在启动服务前设置对应环境变量（例如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`）。
+- 设置页与接口只报告配置状态，不会回显完整密钥；插件密钥则使用 AES-256-GCM 加密落盘。切勿将真实密钥写入仓库、Issue 或日志。
 
-```powershell
-$env:OPENAI_API_KEY = "<your-openai-key>"
-# 或：$env:ANTHROPIC_API_KEY = "<your-anthropic-key>"
-npm run dev:server
-```
+### 从旧版 `muiltchat` / v1 迁移
 
-设置页和 `/settings` 只报告是否已配置，不会回显完整 key。不要把真实 key 写入仓库、Issue、日志或导出文件。
+Conflux v2 默认仍沿用 `~/.muiltchat` 数据目录，并在其中创建独立的 `conflux-v2.db`（不会改动或删除旧版 v1 的 `data.db`）。如需指定全新目录，停止服务后复制需要保留的文件，并通过 `CONFLUX_HOME` 或 `--data-dir` 启动即可。完整说明见 [迁移指南](MIGRATION.md)。
 
-### 迁移旧版 muiltchat 数据
-
-Conflux 默认继续读取 `~/.muiltchat`，不会在普通启动时自动移动或删除旧目录。需要新目录时，先停止服务，再显式执行：
-
-```powershell
-npx tsx apps/server/src/index.ts migrate --from "$env:USERPROFILE\.muiltchat" --to "$env:USERPROFILE\.conflux"
-npx tsx apps/server/src/index.ts migrate --status --to "$env:USERPROFILE\.conflux"
-```
-
-迁移只复制文件，源目录保持不变；成功后目标目录会写入 `.conflux-migration.json`。目标有冲突时命令会停止，不会覆盖现有文件。
+---
 
 ## English
 
@@ -168,63 +154,73 @@ Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time. T
 
 ### Desktop shell health and MCP session liveness
 
-The desktop app now runs on Tauri v2 (the old Electron shell is retired, and with it the private Main-to-Renderer ping/pong UI responsiveness check). The Tauri desktop instance is responsible for discovering or launching the local server child process, loading the window once the health checks pass, and reclaiming only the children it spawned on exit.
+The desktop app runs on Tauri v2 (`apps/desktop-tauri`). The Tauri desktop instance discovers or launches the local server child process, loads the window once health checks pass, and reclaims only the children it spawned on exit.
 
 This lifecycle describes only the desktop shell. It is not written to the session database and does not change Agent session state. Local service health is measured against `http://127.0.0.1:9527/healthz`; on failure the desktop instance surfaces a startup error but never reclaims MCP sessions.
 
-An MCP session is live only while the MCP stdio connection is shown as `connected` or `online` and continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive. When states disagree, check the desktop/service logs, the local service health endpoints, and the MCP host connection separately.
+An MCP session is live only while its MCP stdio or Streamable HTTP connection continues renewing its lease. PID detection, terminal visibility, and window focus are only helpers for locating a process and handling Resume; they are not proof that an Agent session is alive.
 
 ### Tailscale federation connectivity checklist
 
 Work through these in order:
 
 1. **Bind address**: the server binds `127.0.0.1` by default, so Tailnet peers cannot reach it. For cross-machine use start with `CONFLUX_HOST=0.0.0.0 conflux serve` (or `conflux serve -H 0.0.0.0`); the default port is 9527 and the local firewall must allow it.
-2. **Probe & secret**: in Settings → "Tailscale 与多机联邦", press 测试 on a node row — `37ms · version` means healthy; `密钥不符` means the two ends disagree on `federation_secret` (printable ASCII only; blank on both ends disables checking); `失败` means unreachable, or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
-3. **macOS App Store Tailscale**: the CLI is not on PATH. Detection tries `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH in order; `tailscale serve` uses the same candidate chain, no manual path needed.
-4. **Browser cross-machine access**: multi-level `<machine>.<tailnet>.ts.net` MagicDNS origins are on the CORS allow-list; if still blocked, confirm the hostname really ends with `.ts.net` and carries the right port.
-5. **"Broken" remote views are usually by design**: while a peer is offline its threads show the protective "远程节点连接中断/重连中" lock and resync on reconnect; the right-hand Git/Files/Terminal/Preview panes for federated threads show a cross-machine card with an SSH command (those operations run on the origin machine) — not a local fault.
+2. **Probe & secret**: in Settings → Federation, test the node row — latency + version means healthy; secret mismatch means the two ends disagree on `federation_secret` (printable ASCII only; blank on both ends disables checking); failure means unreachable or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
+3. **macOS App Store Tailscale**: the CLI is not on PATH. Detection tries `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH in order; `tailscale serve` uses the same candidate chain.
+4. **Browser cross-machine access**: multi-level `<machine>.<tailnet>.ts.net` MagicDNS origins are on the CORS allow-list; if still blocked, confirm the hostname ends with `.ts.net` and carries the right port.
+5. **Remote views**: while a peer is offline its threads show a protective lock and resync on reconnect; right-hand panels for federated threads show a cross-machine card with SSH commands (and read-only SSH peek where available) — this is by design.
 
 ### Mica bridge troubleshooting
 
 - Mica degrades gracefully end to end: a missing or non-running CLI never affects the embedded shell; configure `mica_path` in Settings when `mica` is not on PATH.
-- Pane binding: `MICA_PANE_ID` only takes effect via hooks / stdio MCP injection or the `X-Conflux-Mica-Pane-Id` header on Streamable HTTP MCP (remote hosts never inherit local env); bindings clear automatically when the pane closes; hook-free sessions are matched by `pane-matcher.ts` using title/cwd/idle heuristics — no match is a normal degradation, not an error.
+- Pane binding: `MICA_PANE_ID` only takes effect via hooks / stdio MCP injection or the `X-Conflux-Mica-Pane-Id` header on Streamable HTTP MCP (remote hosts never inherit local env); bindings clear automatically when the pane closes; hook-free sessions are matched by `pane-matcher.ts` using title/cwd/idle heuristics — no match is normal degradation.
 - Snapshots are read-only: `read_mica_snapshot` has no side effects; the non-zero-exit alert can send the snapshot to the current agent in one click.
 
 ### A port is already in use
 
-For `PORT_IN_USE`, inspect the listener with the PowerShell commands above. Stop the process only after confirming that it belongs to the current Conflux desktop run (the Tauri shell or its server child). Conflux does not attach to an unknown service on `5173` or `9527`.
+For `PORT_IN_USE`, inspect the listener with the commands above. Stop the process only after confirming that it belongs to the current Conflux desktop run (the Tauri shell or its server child). Conflux does not attach to an unknown service on `5173` or `9527`.
 
 ### The database is locked or corrupt
 
-`DATA_LOCKED`, `SQLITE_BUSY`, or `SQLITE_LOCKED` usually means that another Conflux/muiltchat process or a backup tool has the database open. Close the duplicate process and retry. Keep `data.db-wal` and `data.db-shm` alongside `data.db`.
+`DATA_LOCKED`, `SQLITE_BUSY`, or `SQLITE_LOCKED` usually means that another Conflux process or a backup tool has the database open. Close the duplicate process and retry. Keep `conflux-v2.db-wal` and `conflux-v2.db-shm` alongside `conflux-v2.db`.
 
-For `DATA_CORRUPT`, stop Conflux, make a complete copy of the data directory, and never overwrite the original. If the service can still start, export readable data and import it into a new directory using `--conflict copy`. Failed imports roll back as one transaction.
+The default data directory is `%USERPROFILE%\.muiltchat` on Windows and `~/.muiltchat` on macOS/Linux (override with `--data-dir` or `CONFLUX_HOME`). Conflux v2 stores state in `conflux-v2.db`, physically isolated from legacy v1 `data.db`.
 
-The default data directory is `%USERPROFILE%\.muiltchat` on Windows and `~/.muiltchat` on macOS/Linux. `npx tsx apps/server/src/index.ts path` prints the active directory.
+For `DATA_CORRUPT`: stop all Conflux processes, back up the entire data directory (`conflux-v2.db*` and key/config files) without overwriting the original, inspect with `sqlite3 ~/.muiltchat/conflux-v2.db "PRAGMA integrity_check;"`, or point `--data-dir` / `CONFLUX_HOME` at a fresh directory to reinitialize cleanly.
 
 ### The current MCP session is missing
 
 Keep exactly one Conflux server entry in the project `.mcp.json`. New projects should use the `conflux` key; older projects may keep the single `muiltchat` key. Fully exit and restart the MCP host after changing the file. Reloading the web page does not recreate a stdio connection.
 
-Codex CLI does not read `.mcp.json`. Its project-scope mount is the repo-root `.codex/config.toml` with a `[mcp_servers.conflux]` table (trusted projects only); see the "Codex CLI" section in the README for the contents.
+Codex CLI does not read `.mcp.json`. Its project-scope mount is the repo-root `.codex/config.toml` with a `[mcp_servers.conflux]` table (trusted projects only); see the README for details.
 
-Note: Codex CLI 0.147–0.154 has an MCP tool-catalog regression (upstream [#37567](https://github.com/openai/codex/issues/37567), [#23839](https://github.com/openai/codex/issues/23839)): servers connect, complete the handshake, and answer `tools/list`, but internal logs show `omitting pending optional MCP server` and the model request never includes MCP tools (built-in `functions__*` tools still appear). Diagnostics: the `logs` table in `~/.codex/logs_2.sqlite` (`target LIKE 'codex_mcp%'`), or capture the request body by pointing `model_providers.custom.base_url` at a local HTTP sink and inspecting `additional_tools`/`tools`. This is a Codex-side issue unrelated to the Conflux mount; downgrade to 0.146.0 to confirm or wait for an upstream fix.
+Note: Codex CLI 0.147–0.154 has an MCP tool-catalog regression (upstream [#37567](https://github.com/openai/codex/issues/37567), [#23839](https://github.com/openai/codex/issues/23839)): servers connect and answer `tools/list`, but internal logs show `omitting pending optional MCP server` and model requests omit MCP tools. Diagnostics: `~/.codex/logs_2.sqlite` (`target LIKE 'codex_mcp%'`). Downgrade to 0.146.0 or wait for an upstream fix.
 
-When Conflux shows an MCP session as `online`, the MCP stdio connection is still renewing its lease. This does not mean that the terminal window is visible or focused, and it does not mean that the Codex or Claude CLI process still exists. Conversely, an existing Codex or Claude CLI process alone does not prove that the current session is still connected. If the UI still shows `online` briefly after the terminal window closes, wait for the next service `liveness` scan. A normal `stdin` disconnect still reclaims the session immediately; forced termination of the host or CLI process, or a power loss, cannot send a normal disconnect, so the session is reclaimed within the lease TTL.
+Before manually verifying a feature branch, stop any old server and MCP host/connection from the main worktree, then start the current worktree so `dist/` and SQLite come from the intended checkout.
 
-Before manually verifying a feature branch, stop the old server and MCP host/connection from the main worktree, then start the current worktree. Otherwise the `dist/` files or SQLite database may come from the wrong worktree, so the verification may reflect the wrong code or data.
+### Tauri v2 desktop builds & native modules
 
-### Windows package is missing the better-sqlite3 native module
+- Ensure the [Rust toolchain](https://www.rust-lang.org/tools/install) is installed (plus Visual Studio C++ Build Tools on Windows).
+- If `npm run build:desktop` or `npm run package:desktop` fails on Windows with `Attempting to build a module with a space in the path`, move the checkout to a path without spaces (e.g., `C:\src\Conflux`) so `node-gyp` can rebuild `better-sqlite3`.
+- Supported desktop scripts:
+  ```bash
+  npm run build:desktop     # Build all workspaces and the Tauri v2 binary
+  npm run test:desktop      # Verify server staging and Rust unit tests
+  npm run package:desktop   # Build OS installers (NSIS/MSI/DMG/AppImage)
+  npm run refresh:desktop   # Refresh the locally installed desktop bundle
+  ```
 
-If `npm run package:desktop:dir` reports `Attempting to build a module with a space in the path`, move the checkout to a path without spaces (for example, `C:\src\Conflux`) and install Visual Studio C++ Build Tools. node-gyp cannot reliably build native modules from a Windows working path containing spaces.
+### CLI authentication vs API key env vars
 
-After packaging, run `npm run verify:desktop-package` to check the SQLite native module and server resources in the unpacked app. Use the GitHub Actions Windows runner when the local path or toolchain is unsuitable; its workspace path contains no spaces.
+Managed Conflux threads run native CLI protocols directly (Claude Agent SDK, Codex app-server, Antigravity `agy acp`):
 
-### Provider keys and migration
+- **CLI-auth sessions (recommended)**: once you have signed in locally with `claude`, `codex`, or `agy`, managed sessions automatically reuse your local CLI auth without requiring manual API keys.
+- **API key env vars (optional)**: for headless or API-billed setups, set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before starting the server.
+- Settings and API endpoints report configuration status only and never echo full secrets; plugin secrets are stored encrypted with AES-256-GCM. Never commit real keys or paste them into logs.
 
-Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` before starting the server. The UI and `/settings` expose configuration state only. Never commit real keys or put them in logs or export files.
+### Migrating from legacy `muiltchat` / v1
 
-Conflux keeps reading `~/.muiltchat` by default. Explicit migration is reversible: it copies the source, preserves the source directory, and writes `.conflux-migration.json` in the destination. Existing destination files are never overwritten.
+Conflux v2 continues reading `~/.muiltchat` by default and writes to `conflux-v2.db`, leaving any legacy v1 `data.db` untouched. See [MIGRATION.md](MIGRATION.md) for details.
 
 ## 诊断信息 / Diagnostic information
 

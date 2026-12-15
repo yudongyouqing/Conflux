@@ -5,10 +5,10 @@
 AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in isolated terminals. It is hard to see:
 
 - Which sessions are active across which machines and Git worktrees;
-- Who is modifying which files and which tool approvals are pending;
-- How to let two agents from different runtimes exchange context, diffs, and code review findings directly.
+- Who is modifying which files and which tool approvals or MCP elicitations are pending;
+- How to let agents from different runtimes exchange context, diffs, delegate bounded sub-tasks, and share custom tools safely.
 
-Conflux solves this with a **local-first** architecture: local SQLite WAL + Fastify core server + Tauri v2 desktop workbench, with all business rules centralized in one core layer.
+Conflux solves this with a **local-first** architecture: local SQLite WAL + Fastify core server + isolated Node.js Extension Host + Tauri v2 desktop workbench, with all business rules centralized in one core layer.
 
 ## System Layers
 
@@ -16,39 +16,56 @@ Conflux solves this with a **local-first** architecture: local SQLite WAL + Fast
 Clients
   ├── apps/desktop-tauri   Tauri v2 shell (Rust), tray, external-link boundary, server staging
   └── apps/web             Vite + React 18 + Tailwind + React Flow workspace
+                           (Workbench, Plugins Manager, Skill Manager, PR browser, Graph, Rooms, Workflows)
 
 Server (apps/server · Fastify)
   ├── HTTP API + SSE + OpenAPI (/docs)
-  ├── MCP Server (stdio & Streamable HTTP /mcp)
+  ├── MCP Server (stdio & Streamable HTTP /mcp — 9 built-in tools + dynamic ToolRegistry mirror)
   ├── conflux CLI
-  └── core/ (single source of business rules: threads / discovery / mica / federation / wake)
+  └── core/ (single source of business rules)
+        ├── managed-claude / managed-codex / managed-acp (native SDK protocol adapters)
+        ├── plugins + extension-host (isolated Node.js worker over JSON-RPC 2.0 + AES-256-GCM secrets)
+        ├── tools (ToolRegistry gateway: 3-tier risk approval, audit log, MCP sync, workflow tool nodes)
+        ├── skills + slash-commands (local multi-runtime skill manager & native / autocomplete)
+        ├── threads / delegation / discovery / mica / federation / workflows / rooms
         └── SQLite WAL (~/.muiltchat/conflux-v2.db)
 
-Shared Contracts & Guards
+Shared Contracts, SDK & Guards
   ├── packages/shared      Shared TypeScript contracts for server and web
+  ├── packages/plugin-sdk  Zero-dependency executable plugin SDK (@conflux/plugin-sdk)
   └── scripts/             Design token guards, invariant checks, secret scanner, capture rig & perf
 ```
 
-## Five Core Capabilities
+## Seven Core Capabilities
 
-### 1. Local Multi-Runtime Discovery
+### 1. Local Multi-Runtime Discovery & Full Native SDK Parity
 
-Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners parse JSONL transcripts incrementally by byte offset, aggregate 24h-active sessions, and support on-demand archive search and import.
+Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners pair with a unified `RuntimeAdapter` driving all three native protocols (Claude Agent SDK, Codex app-server, and Antigravity `agy acp`): live model discovery/switching, background tasks & subagents, dynamic MCP & OAuth, native session ops, MCP elicitation cards, account/rate-limit telemetry, and Codex native code review. See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
 
-### 2. Unified Workbench & Git Review
+### 2. Unified Workbench, Git & PR Review
 
 - Manage **managed threads** (direct directory / Git worktree / PR checkout) alongside **observed external sessions**;
-- Built-in right-hand Git inspector with inline diff annotations queued straight back to agents;
-- Global Approvals inbox, multi-agent Rooms, and DAG Workflows.
+- Built-in right-hand Git inspector and repository PR browser with inline diff annotations queued straight back to agents;
+- Global Approvals inbox, multi-agent Rooms, and DAG Workflows supporting structured JSON Schema outputs and tool nodes.
 
-### 3. MCP Peer Mesh (stdio + Streamable HTTP)
+### 3. Plugin System, Extension Host & Unified Tool Gateway
 
-Six focused tools for peer registration, liveness discovery, sync/async cross-session Q&A, configurable incoming call policies, and read-only terminal snapshots. See [MCP & CLI Integration](/en/guide/mcp-and-cli).
+- Multi-scope discovery (`builtin`, global `~/.muiltchat/plugins/`, and project `.conflux/plugins/` gated by Workspace Trust) powered by `@conflux/plugin-sdk`;
+- Executable plugins run in an env-scrubbed Node.js Extension Host child process, with all tools routed through `ToolRegistry` (`read` / `write` / `destructive` approval tiers, audit logging, and dynamic MCP mirroring);
+- Supports declarative/CSS UI theme plugins, declarative & Shadow DOM Web Component views, plugin `/` commands, and read-only event hooks (includes the built-in reference `conflux.github` plugin). See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
 
-### 4. Mica External Terminal Bridge
+### 4. Local Skill Manager & Native `/` Autocomplete
 
-Shell-free CLI control channel (`open` / `attach` / `split` / `focus` / `close` / read-only snapshots), live thread-state mirroring onto terminal tab badges, and one-click send-snapshot-to-agent recovery on non-zero exits.
+Discover, inspect, toggle, and deploy local skills across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/skills` (global and project scopes), surfaced alongside runtime commands and plugin commands in the composer's native `/` slash-command autocomplete.
 
-### 5. LAN / Tailscale Peer-to-Peer Federation
+### 5. MCP Peer Mesh & Multi-Agent Delegation
+
+Exposes **9 built-in tools** over `stdio` and Streamable HTTP (`/mcp`) — peer registration, discovery, cross-session Q&A, read-only Mica snapshots, and guardrailed worker delegation (`delegate_task`, `get_delegation_result`, `cancel_delegation` with optional isolated Git worktrees) — plus dynamic `conflux_tool__*` mirroring of enabled `ToolRegistry` tools. See [MCP & CLI Integration](/en/guide/mcp-and-cli).
+
+### 6. Mica External Terminal Bridge
+
+Shell-free CLI control channel (`open` / `attach` / `split` / `focus` / `close` / read-only snapshots), live thread-state mirroring onto terminal tab badges, one-click failure recovery, and remote SSH peek.
+
+### 7. LAN / Tailscale Peer-to-Peer Federation
 
 Real Tailscale status probing, opt-in `tailscale serve`, SSRF-guarded peer discovery, and per-node SSE aggregation (`remote::<node>::<id>`) with no central server. See [Federation & Mica Bridge](/en/guide/federation-and-mica).

@@ -62,5 +62,6 @@ Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` variables have been r
 ## Next Steps
 
 - Explore [Core Capabilities & Architecture](/en/guide/architecture)
+- Learn about [Plugins & Native SDK Parity](/en/guide/plugins-and-sdk)
 - Connect agents via [MCP & CLI Integration](/en/guide/mcp-and-cli)
 - Set up [Federation & Mica Bridge](/en/guide/federation-and-mica)

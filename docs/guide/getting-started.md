@@ -62,5 +62,6 @@ v0.3.0 起已移除旧版 `muiltchat` CLI 与 `MUILTCHAT_*` 环境变量，但�
 ## 下一步
 
 - 了解 [核心能力与架构](/guide/architecture)
-- 配置 [MCP 与 CLI 接入](/guide/mcp-and-cli) 让智能体之间互相呼叫
+- 探索 [插件系统与原生 SDK 能力](/guide/plugins-and-sdk)
+- 配置 [MCP 与 CLI 接入](/guide/mcp-and-cli) 让智能体之间互相呼叫与委派任务
 - 启用 [多机联邦与 Mica 桥接](/guide/federation-and-mica)

@@ -5,7 +5,6 @@ export default defineConfig({
   base: '/Conflux/',
   cleanUrls: true,
   lastUpdated: true,
-  ignoreDeadLinks: [/CHAT-FIRST-WORKSPACE/],
   srcExclude: [
     'issue-drafts/**',
     'intent/**',
@@ -56,6 +55,7 @@ export default defineConfig({
         nav: [
           { text: '快速开始', link: '/guide/getting-started' },
           { text: '核心架构', link: '/guide/architecture' },
+          { text: '插件与 SDK', link: '/guide/plugins-and-sdk' },
           { text: 'MCP 与联邦', link: '/guide/mcp-and-cli' },
           {
             text: '运维文档',
@@ -75,6 +75,7 @@ export default defineConfig({
             items: [
               { text: '快速开始', link: '/guide/getting-started' },
               { text: '核心能力与架构', link: '/guide/architecture' },
+              { text: '插件系统与原生 SDK', link: '/guide/plugins-and-sdk' },
               { text: 'MCP 与 CLI 接入', link: '/guide/mcp-and-cli' },
               { text: '多机联邦与 Mica 桥接', link: '/guide/federation-and-mica' },
             ],
@@ -121,6 +122,7 @@ export default defineConfig({
         nav: [
           { text: 'Quick Start', link: '/en/guide/getting-started' },
           { text: 'Architecture', link: '/en/guide/architecture' },
+          { text: 'Plugins & SDK', link: '/en/guide/plugins-and-sdk' },
           { text: 'MCP & Federation', link: '/en/guide/mcp-and-cli' },
           {
             text: 'Reference',
@@ -140,6 +142,7 @@ export default defineConfig({
             items: [
               { text: 'Quick Start', link: '/en/guide/getting-started' },
               { text: 'Core Capabilities & Architecture', link: '/en/guide/architecture' },
+              { text: 'Plugins & Native SDK Parity', link: '/en/guide/plugins-and-sdk' },
               { text: 'MCP & CLI Integration', link: '/en/guide/mcp-and-cli' },
               { text: 'Federation & Mica Bridge', link: '/en/guide/federation-and-mica' },
             ],
