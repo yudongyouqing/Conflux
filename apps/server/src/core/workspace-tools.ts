@@ -1,7 +1,7 @@
 import { exec } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
   WorkspaceFileContent,
   WorkspaceFileEntry,
@@ -25,13 +25,49 @@ const SKIP_TREE_DIRS = new Set([
   "target",
 ]);
 
+function isRelativeEscape(rel: string): boolean {
+  return (
+    rel === ".." ||
+    rel.startsWith("..") ||
+    isAbsolute(rel) ||
+    rel.includes(`..${process.platform === "win32" ? "\\" : "/"}`)
+  );
+}
+
 function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   const absRoot = resolve(workdir);
   const cleaned = subPath.trim().replace(/^[/\\]+/, "");
   const target = cleaned ? resolve(absRoot, cleaned) : absRoot;
   const rel = relative(absRoot, target);
-  if (rel.startsWith("..") || rel.includes(`..${process.platform === "win32" ? "\\" : "/"}`)) {
+  if (isRelativeEscape(rel)) {
     throw Object.assign(new Error("path escapes workspace directory"), { statusCode: 400 });
+  }
+  // Realpath confinement: prevent symlinks inside the workspace from escaping
+  // to arbitrary host files (e.g. /etc/passwd or ~/.muiltchat/plugin-secrets.key).
+  if (existsSync(absRoot)) {
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(absRoot);
+    } catch {
+      realRoot = absRoot;
+    }
+    let probe = target;
+    while (!existsSync(probe)) {
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      let realProbe: string;
+      try {
+        realProbe = realpathSync(probe);
+      } catch {
+        throw Object.assign(new Error("path escapes workspace directory"), { statusCode: 400 });
+      }
+      if (isRelativeEscape(relative(realRoot, realProbe))) {
+        throw Object.assign(new Error("path escapes workspace directory"), { statusCode: 400 });
+      }
+    }
   }
   return target;
 }

@@ -1,4 +1,5 @@
 import type {
+  ToolInvokeResponse,
   WorkflowDefinition,
   WorkflowRun,
   WorkflowRunStatus,
@@ -11,6 +12,8 @@ import { nowIso, type DB } from "./db.js";
 import { askThread } from "./messages.js";
 import { buildHandoffSummary } from "./handoff.js";
 import { publishLiveEvent } from "./event-bus.js";
+import { getToolRegistry } from "./tools.js";
+import { getProject } from "./projects.js";
 import { onThreadTurnFinalized } from "./threads/executor.js";
 import { logger } from "../log.js";
 
@@ -49,6 +52,9 @@ interface WorkflowStepRow {
   target_thread_id: string | null;
   prompt_template: string;
   include_handoff: number;
+  tool_name: string | null;
+  tool_input_json: string | null;
+  output_schema_json: string | null;
   status: string;
   message_id: number | null;
   output: string | null;
@@ -72,10 +78,29 @@ export function validateWorkflowSteps(rawSteps: WorkflowStepDefinition[]): Workf
       throw Object.assign(new Error(`duplicate step key: ${key}`), { statusCode: 400 });
     }
     seen.add(key);
-    const kind: WorkflowStepKind = s.kind === "human_gate" ? "human_gate" : "agent";
+    const kind: WorkflowStepKind =
+      s.kind === "human_gate" || s.kind === "tool" ? s.kind : "agent";
+    const toolName = typeof s.tool_name === "string" ? s.tool_name.trim() : "";
+    if (kind === "tool" && !toolName) {
+      throw Object.assign(new Error(`tool step "${key}" must declare a non-empty tool_name`), {
+        statusCode: 400,
+      });
+    }
+    if (toolName.length > 128) {
+      throw Object.assign(new Error(`step "${key}" tool_name exceeds 128 characters`), {
+        statusCode: 400,
+      });
+    }
+    const toolInputJson = typeof s.tool_input_json === "string" ? s.tool_input_json : "";
+    if (toolInputJson.length > 64 * 1024) {
+      throw Object.assign(new Error(`step "${key}" tool_input_json exceeds 64 KB`), {
+        statusCode: 400,
+      });
+    }
     const deps = Array.isArray(s.depends_on)
       ? [...new Set(s.depends_on.map((d) => String(d).trim()).filter(Boolean))]
       : [];
+    const outputSchema = sanitizeStepOutputSchema(key, kind, s.output_schema);
     return {
       key,
       title: String(s.title ?? key).trim() || key,
@@ -84,6 +109,9 @@ export function validateWorkflowSteps(rawSteps: WorkflowStepDefinition[]): Workf
       target_thread_id: s.target_thread_id ?? null,
       prompt_template: String(s.prompt_template ?? ""),
       include_handoff: Boolean(s.include_handoff),
+      ...(kind === "tool" ? { tool_name: toolName } : { tool_name: null }),
+      ...(kind === "tool" ? { tool_input_json: toolInputJson } : { tool_input_json: null }),
+      ...(kind === "agent" && outputSchema ? { output_schema: outputSchema } : { output_schema: null }),
     };
   });
 
@@ -158,7 +186,61 @@ function toStepState(row: WorkflowStepRow): WorkflowStepState {
     error: row.error,
     started_at: row.started_at,
     completed_at: row.completed_at,
+    tool_name: row.tool_name ?? null,
+    tool_input_json: row.tool_input_json ?? null,
+    output_schema: parseStepOutputSchema(row.output_schema_json),
   };
+}
+
+/** Decode a step's persisted JSON Schema; malformed rows read as "unset". */
+function parseStepOutputSchema(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Validate an agent step's optional structured-output schema: a plain JSON
+ * object bounded to 32 KB serialized. Non-agent steps never carry one.
+ */
+function sanitizeStepOutputSchema(
+  stepKey: string,
+  kind: WorkflowStepKind,
+  raw: unknown,
+): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (kind !== "agent") {
+    throw Object.assign(
+      new Error(`step "${stepKey}" output_schema 仅支持 agent 步骤`),
+      { statusCode: 400 },
+    );
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw Object.assign(new Error(`step "${stepKey}" output_schema 必须为 JSON 对象`), {
+      statusCode: 400,
+    });
+  }
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    throw Object.assign(
+      new Error(`step "${stepKey}" output_schema 必须为可序列化的 JSON 对象`),
+      { statusCode: 400 },
+    );
+  }
+  if (serialized.length > 32 * 1024) {
+    throw Object.assign(new Error(`step "${stepKey}" output_schema 超过 32 KB`), {
+      statusCode: 400,
+    });
+  }
+  return JSON.parse(serialized) as Record<string, unknown>;
 }
 
 export function createWorkflow(
@@ -302,8 +384,8 @@ export async function startWorkflowRun(
       const id = Number(res.lastInsertRowid);
       const stmt = db.prepare(
         `INSERT INTO workflow_steps
-         (run_id, step_key, title, kind, depends_on_json, target_thread_id, prompt_template, include_handoff, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+         (run_id, step_key, title, kind, depends_on_json, target_thread_id, prompt_template, include_handoff, tool_name, tool_input_json, output_schema_json, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
       );
       for (const step of wf.steps) {
         stmt.run(
@@ -315,11 +397,28 @@ export async function startWorkflowRun(
           step.target_thread_id ?? null,
           step.prompt_template,
           step.include_handoff ? 1 : 0,
+          step.tool_name ?? null,
+          step.tool_input_json ?? null,
+          step.output_schema ? JSON.stringify(step.output_schema) : null,
         );
       }
       return id;
     })
     .immediate();
+
+  publishLiveEvent({
+    type: "workflow.run.created",
+    project_id: projectId,
+    room_id: roomId,
+    workflow_run_id: runId,
+    payload: {
+      run_id: runId,
+      workflow_id: wf.id,
+      workflow_name: wf.name,
+      input: opts.input ?? null,
+      initiated_by: opts.initiated_by,
+    },
+  });
 
   return (await advanceWorkflowRun(db, runId))!;
 }
@@ -361,6 +460,30 @@ function renderStepPrompt(
   return parts.join("\n");
 }
 
+/**
+ * Temporary per-step snapshot of a target thread's prior `output_schema_json`
+ * so a structured-output workflow step never permanently poisons that thread.
+ */
+const savedStepOutputSchemas = new Map<
+  number,
+  { threadId: string; prevSchemaJson: string | null }
+>();
+
+function restoreStepOutputSchema(db: DB, stepId: number): void {
+  const saved = savedStepOutputSchemas.get(stepId);
+  if (!saved) return;
+  savedStepOutputSchemas.delete(stepId);
+  try {
+    db.prepare(`UPDATE agent_threads SET output_schema_json = ?, updated_at = ? WHERE id = ?`).run(
+      saved.prevSchemaJson,
+      nowIso(),
+      saved.threadId,
+    );
+  } catch {
+    // target thread may have been deleted
+  }
+}
+
 export async function advanceWorkflowRun(db: DB, runId: number): Promise<WorkflowRun | null> {
   const run = getWorkflowRun(db, runId);
   if (!run) return null;
@@ -385,6 +508,7 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
           step.id,
         );
         step.status = "skipped";
+        publishStepEvent(run, step, "skipped");
         continue;
       }
       const allDepsDone = step.depends_on.every((k) => byKey.get(k)?.status === "done");
@@ -395,17 +519,31 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
           `UPDATE workflow_steps SET status = 'waiting_human', started_at = COALESCE(started_at, ?) WHERE id = ?`,
         ).run(now, step.id);
         step.status = "waiting_human";
+        publishStepEvent(run, step, "waiting_human");
       } else {
         db.prepare(
           `UPDATE workflow_steps SET status = 'ready', started_at = COALESCE(started_at, ?) WHERE id = ?`,
         ).run(now, step.id);
         step.status = "ready";
+        publishStepEvent(run, step, "ready");
         toDispatch.push(step);
       }
     }
   }).immediate();
 
   for (const step of toDispatch) {
+    // A tool step's recursive advance may already have dispatched sibling
+    // steps captured in this batch; only steps still `ready` get dispatched.
+    const current = db
+      .prepare(`SELECT status FROM workflow_steps WHERE id = ?`)
+      .get(step.id) as { status: string } | undefined;
+    if (!current || current.status !== "ready") continue;
+    if (step.kind === "tool") {
+      // Deterministic tool steps run inline and recursively advance the DAG
+      // once their output/error lands, so downstream steps unblock immediately.
+      await runWorkflowToolStep(db, run, step, run.steps);
+      continue;
+    }
     if (!step.target_thread_id) {
       db.prepare(
         `UPDATE workflow_steps SET status = 'failed', error = ?, completed_at = ? WHERE id = ?`,
@@ -414,6 +552,22 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
     }
     const prompt = renderStepPrompt(db, run, step, run.steps);
     try {
+      // A structured-output step temporarily pins its schema on the target
+      // thread and restores the previous schema once the step finishes/fails.
+      if (step.output_schema && step.kind === "agent") {
+        const prevRow = db
+          .prepare(`SELECT output_schema_json FROM agent_threads WHERE id = ?`)
+          .get(step.target_thread_id) as { output_schema_json: string | null } | undefined;
+        savedStepOutputSchemas.set(step.id, {
+          threadId: step.target_thread_id,
+          prevSchemaJson: prevRow?.output_schema_json ?? null,
+        });
+        db.prepare(`UPDATE agent_threads SET output_schema_json = ?, updated_at = ? WHERE id = ?`).run(
+          JSON.stringify(step.output_schema),
+          nowIso(),
+          step.target_thread_id,
+        );
+      }
       const outcome = await askThread(db, {
         from_thread: run.initiated_by,
         to_thread: step.target_thread_id,
@@ -425,6 +579,7 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
          WHERE id = ? AND status = 'ready'`,
       ).run(outcome.message.id, nowIso(), step.id);
     } catch (err) {
+      restoreStepOutputSchema(db, step.id);
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn({ runId, stepKey: step.step_key, err: msg }, "workflow step dispatch failed");
       db.prepare(
@@ -467,7 +622,130 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
       steps: updated.steps.map((s) => ({ id: s.id, step_key: s.step_key, status: s.status })),
     },
   });
+  publishLiveEvent({
+    type: "workflow.run.updated",
+    project_id: updated.project_id,
+    room_id: updated.room_id,
+    workflow_run_id: updated.id,
+    payload: {
+      run_id: updated.id,
+      workflow_id: updated.workflow_id,
+      status: updated.status,
+      steps: updated.steps.map((s) => ({ id: s.id, step_key: s.step_key, status: s.status })),
+    },
+  });
   return updated;
+}
+
+function publishStepEvent(run: WorkflowRun, step: WorkflowStepState, status: string): void {
+  publishLiveEvent({
+    type: "workflow.step.updated",
+    project_id: run.project_id,
+    room_id: run.room_id,
+    workflow_run_id: run.id,
+    payload: {
+      run_id: run.id,
+      workflow_id: run.workflow_id,
+      step_id: step.id,
+      step_key: step.step_key,
+      status,
+    },
+  });
+}
+
+/** Escape a raw string for safe embedding inside a JSON template literal. */
+function escapeJsonText(value: string): string {
+  return JSON.stringify(value).slice(1, -1);
+}
+
+/**
+ * Interpolate `{{input}}` and `{{steps.<key>.output}}` inside one tool step's
+ * JSON input template. Substituted text is JSON-escaped so quoted placeholders
+ * always stay parseable; whole-value placeholders must be numeric/boolean text
+ * to embed unquoted.
+ */
+export function interpolateToolInputJson(
+  template: string,
+  run: Pick<WorkflowRun, "input">,
+  allSteps: WorkflowStepState[],
+): string {
+  const byKey = new Map(allSteps.map((s) => [s.step_key, s]));
+  let out = template.replace(/\{\{\s*input\s*\}\}/g, () => escapeJsonText(run.input ?? ""));
+  out = out.replace(/\{\{\s*steps\.([a-zA-Z0-9_-]+)\.output\s*\}\}/g, (_m, key: string) => {
+    return escapeJsonText(byKey.get(key)?.output ?? "");
+  });
+  return out;
+}
+
+/** Resolve the workdir tool steps execute against (project root of the run). */
+function resolveWorkflowWorkdir(db: DB, run: Pick<WorkflowRun, "project_id">): string | null {
+  if (run.project_id === null) return null;
+  const project = getProject(db, run.project_id);
+  return project?.root_path ?? null;
+}
+
+/** Execute one deterministic tool step through the ToolRegistry gateway. */
+async function runWorkflowToolStep(
+  db: DB,
+  run: WorkflowRun,
+  step: WorkflowStepState,
+  allSteps: WorkflowStepState[],
+): Promise<void> {
+  db.prepare(
+    `UPDATE workflow_steps SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ?`,
+  ).run(nowIso(), step.id);
+  publishStepEvent(run, step, "running");
+
+  let output: string | null = null;
+  let error: string | null = null;
+  const registry = getToolRegistry();
+  if (!registry) {
+    error = "TOOL_REGISTRY_UNAVAILABLE: 工具注册表未初始化，无法执行 tool 步骤";
+  } else {
+    const template = step.tool_input_json ?? "";
+    const interpolated = template.trim()
+      ? interpolateToolInputJson(template, run, allSteps)
+      : "{}";
+    let input: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(interpolated) as unknown;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("not an object");
+      }
+      input = parsed as Record<string, unknown>;
+    } catch {
+      error = `tool_input_json 插值后不是合法 JSON 对象：${interpolated.slice(0, 200)}`;
+    }
+    if (error === null) {
+      try {
+        const res: ToolInvokeResponse = await registry.invoke(step.tool_name ?? "", input, {
+          callerKind: "workflow",
+          workdir: resolveWorkflowWorkdir(db, run),
+        });
+        if (res.status === "succeeded") {
+          try {
+            output = JSON.stringify(res.output ?? null) ?? "null";
+          } catch {
+            output = String(res.output ?? "");
+          }
+        } else {
+          error = `${res.error_code ?? "TOOL_FAILED"}: ${res.error_message ?? res.status}`;
+        }
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  if (error !== null) {
+    logger.warn({ runId: run.id, stepKey: step.step_key, err: error }, "workflow tool step failed");
+  }
+  db.prepare(
+    `UPDATE workflow_steps SET status = ?, output = ?, error = ?, completed_at = ? WHERE id = ?`,
+  ).run(error === null ? "done" : "failed", output, error, nowIso(), step.id);
+  publishStepEvent(run, step, error === null ? "done" : "failed");
+  // Downstream steps unblock immediately after the tool outcome lands.
+  await advanceWorkflowRun(db, run.id);
 }
 
 export async function approveHumanGate(
@@ -514,6 +792,7 @@ export async function completeWorkflowStep(
     | undefined;
   if (!row) throw Object.assign(new Error("workflow step not found"), { statusCode: 404 });
   const nextStatus = input.status === "failed" ? "failed" : "done";
+  restoreStepOutputSchema(db, stepId);
   db.prepare(
     `UPDATE workflow_steps SET status = ?, output = ?, error = ?, completed_at = ? WHERE id = ?`,
   ).run(nextStatus, input.output ?? null, input.error ?? null, nowIso(), stepId);
@@ -523,6 +802,7 @@ export async function completeWorkflowStep(
 export function cancelWorkflowRun(db: DB, runId: number): WorkflowRun | null {
   const run = getWorkflowRun(db, runId);
   if (!run) return null;
+  for (const s of run.steps) restoreStepOutputSchema(db, s.id);
   const now = nowIso();
   db.transaction(() => {
     db.prepare(
@@ -567,11 +847,21 @@ let workflowHookInstalled = false;
 export function installWorkflowHooks(): void {
   if (workflowHookInstalled) return;
   workflowHookInstalled = true;
-  onThreadTurnFinalized(({ db, messageId, state, finalText, errorCode }) => {
+  onThreadTurnFinalized(({ db, messageId, state, finalText, errorCode, structuredOutput }) => {
     if (!db.open || !messageId) return;
+    // A turn that returned structured output (JSON Schema mode) is the step's
+    // authoritative result: the schema-conformant object, not the prose.
+    let output: string | null = finalText;
+    if (state === "completed" && structuredOutput !== null && structuredOutput !== undefined) {
+      try {
+        output = JSON.stringify(structuredOutput, null, 2);
+      } catch {
+        output = finalText;
+      }
+    }
     void onWorkflowStepMessageCompleted(db, messageId, {
       ok: state === "completed",
-      output: finalText,
+      output,
       error: state === "interrupted" ? "任务被中断" : errorCode,
     }).catch((err) => {
       logger.warn({ err, messageId }, "workflow auto-advance failed");

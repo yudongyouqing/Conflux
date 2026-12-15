@@ -96,7 +96,18 @@ export function normalizeThemeColors(value: unknown): ThemeColors | null {
 
 type StyleTarget = ThemeRoot;
 
-/** 把色板写入 CSS 变量；null = 清除覆盖，回到 :root 默认（汇流蓝） */
+function mixHexToChannels(hexA: string, hexB: string, weightB: number): string | null {
+  const a = hexToChannels(hexA)?.split(" ").map(Number);
+  const b = hexToChannels(hexB)?.split(" ").map(Number);
+  if (!a || !b) return null;
+  const w = Math.max(0, Math.min(1, weightB));
+  const r = Math.round(a[0] * (1 - w) + b[0] * w);
+  const g = Math.round(a[1] * (1 - w) + b[1] * w);
+  const bl = Math.round(a[2] * (1 - w) + b[2] * w);
+  return `${r} ${g} ${bl}`;
+}
+
+/** 把色板写入 CSS 变量；null = 清除覆盖，回到 :root 默认 */
 export function applyThemeColors(root: StyleTarget = document.documentElement, colors: ThemeColors | null): void {
   for (const key of COLOR_KEYS) {
     const varName = CSS_VAR[key];
@@ -107,16 +118,35 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
       else root.style.removeProperty(varName);
     }
   }
-  if (colors) root.style.setProperty("--tk-on-accent", accentForeground(colors));
-  else root.style.removeProperty("--tk-on-accent");
+  if (colors) {
+    const dark = isDarkPaper(colors);
+    // Derive rail & elevated surface directly from the active palette so custom
+    // themes (e.g. 森林树冠, 海洋深处, 终端蓝黑) tint the rail, floating composer,
+    // user bubbles, and pill controls coherently instead of falling back to neutral gray.
+    const rail = dark
+      ? mixHexToChannels(colors.paper, "#000000", 0.18)
+      : mixHexToChannels(colors.paper, colors.line, 0.38);
+    const elev = dark
+      ? mixHexToChannels(colors.surface, colors.lineStrong, 0.42)
+      : mixHexToChannels(colors.paper, colors.surface, 0.25);
+    if (rail) root.style.setProperty("--tk-rail", rail);
+    else root.style.removeProperty("--tk-rail");
+    if (elev) root.style.setProperty("--tk-elev", elev);
+    else root.style.removeProperty("--tk-elev");
+    root.style.setProperty("--tk-on-accent", accentForeground(colors));
+  } else {
+    root.style.removeProperty("--tk-rail");
+    root.style.removeProperty("--tk-elev");
+    root.style.removeProperty("--tk-on-accent");
+  }
   // Clear the temporary Frame-0 preload inline background once full CSS tokens are active.
   root.style.removeProperty("background-color");
 }
 
-// 内置预设：默认采用炭黑深色与浅色黑白单色主操作体系
+// 内置预设：默认采用暖炭黑深色与浅色黑白单色主操作体系
 export const BUILTIN_THEMES: CustomTheme[] = [
-  { name: "暗黑（默认）", colors: { ink: "#f4f4f5", paper: "#0d0d10", surface: "#111115", line: "#202027", lineStrong: "#2d2d37", accent: "#f4f4f5", accentDeep: "#ffffff", accentSoft: "#27272f" } },
-  { name: "浅色", colors: { ink: "#09090b", paper: "#f4f5f7", surface: "#ffffff", line: "#e4e5ea", lineStrong: "#cfd2dc", accent: "#18181b", accentDeep: "#09090b", accentSoft: "#e4e5ea" } },
+  { name: "暗黑（默认）", colors: { ink: "#eeeef2", paper: "#17171b", surface: "#1f1f24", line: "#2e2e36", lineStrong: "#40404c", accent: "#f4f4f8", accentDeep: "#ffffff", accentSoft: "#2f2f38" } },
+  { name: "浅色", colors: { ink: "#121216", paper: "#f9f9fb", surface: "#ffffff", line: "#eaebf0", lineStrong: "#d6d8e0", accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2" } },
   { name: "汇流蓝", colors: { ink: "#111827", paper: "#f7f8fa", surface: "#ffffff", line: "#e6e8ee", lineStrong: "#cdd2df", accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff" } },
   { name: "海洋深处", colors: { ink: "#0f2440", paper: "#eef4f8", surface: "#ffffff", line: "#d8e3ec", lineStrong: "#b9cbdc", accent: "#0e7490", accentDeep: "#0b5a6e", accentSoft: "#e0f2f7" } },
   { name: "森林树冠", colors: { ink: "#1d2a20", paper: "#f1f6f1", surface: "#ffffff", line: "#dce7dc", lineStrong: "#b9cdb9", accent: "#2f6b4f", accentDeep: "#24523c", accentSoft: "#e3f0e6" } },
@@ -177,8 +207,10 @@ export function getActiveCustomThemeName(storage: Storage = window.localStorage)
 }
 
 /** 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
- *  深色色板会联动 data-theme（原生控件 color-scheme 跟随）。 */
+ *  深色色板会联动 data-theme（原生控件 color-scheme 跟随）。
+ *  显式选择内置/自定义主题会同时退出插件主题（卸载插件 CSS）。 */
 export function setActiveCustomTheme(name: string | null, storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
+  clearActivePluginTheme(storage);
   if (name !== null) {
     const theme = listCustomThemes(storage).find((t) => t.name === name) ?? BUILTIN_THEMES.find((t) => t.name === name);
     if (!theme) return;
@@ -228,7 +260,146 @@ export function refreshTokenApplication(storage: Storage = window.localStorage, 
     return;
   }
   root.dataset.theme = "dark";
-  persistBootTheme(storage, "dark", "#09090b");
-  syncNativeChrome("dark", "#09090b");
+  persistBootTheme(storage, "dark", "#17171b");
+  syncNativeChrome("dark", "#17171b");
   applyThemeColors(root, null);
+}
+
+// ---- 插件主题：8 键色板 + 可选 styles.css 挂载 / 安全模式恢复 ----------------
+
+/** 插件自定义 CSS 的唯一挂载点（data-conflux-plugin-theme 记录来源主题） */
+export const PLUGIN_THEME_CSS_ID = "conflux-plugin-theme-css";
+
+/** 当前激活的插件主题 id 持久化键（仅存 id，主题数据每次从服务端拉取校验） */
+export const ACTIVE_PLUGIN_THEME_KEY = "conflux.active-plugin-theme";
+
+/** 与服务端 ResolvedPluginTheme 结构兼容的输入（不引入反向依赖） */
+export interface PluginThemeInput {
+  id: string;
+  label?: string;
+  appearance: "dark" | "light";
+  colors: ThemeColors;
+  css?: string | null;
+}
+
+/** 可注入的 DOM 文档（测试用 JSDOM 替身） */
+type PluginDoc = { createElement: (tag: string) => HTMLElement; getElementById: (id: string) => HTMLElement | null; head: HTMLElement };
+
+function pluginDoc(): PluginDoc {
+  return document;
+}
+
+/** 立即卸载插件主题 CSS（若挂载过）；不改动色板与偏好 */
+export function clearPluginThemeCss(doc: PluginDoc = pluginDoc()): void {
+  const el = doc.getElementById(PLUGIN_THEME_CSS_ID);
+  if (el) el.remove();
+}
+
+function mountPluginThemeCss(themeId: string, css: string, doc: PluginDoc): void {
+  clearPluginThemeCss(doc);
+  const style = doc.createElement("style");
+  style.id = PLUGIN_THEME_CSS_ID;
+  style.setAttribute("data-conflux-plugin-theme", themeId);
+  style.textContent = css;
+  doc.head.appendChild(style);
+}
+
+/** 读取持久化的激活插件主题 id（无则 null） */
+export function getActivePluginThemeId(storage: Storage = window.localStorage): string | null {
+  try {
+    return storage.getItem(ACTIVE_PLUGIN_THEME_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/** 应用一个插件主题：8 键色板 + 挂载安全 CSS；保留 Frame-0 预载与原生 chrome 同步 */
+export function applyPluginTheme(
+  theme: PluginThemeInput,
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): void {
+  try {
+    storage.setItem(ACTIVE_PLUGIN_THEME_KEY, theme.id);
+    storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+  } catch {
+    /* still apply in-memory for this session */
+  }
+  const mode = theme.appearance === "light" ? "light" : "dark";
+  root.dataset.theme = mode;
+  persistBootTheme(storage, mode, theme.colors.paper);
+  syncNativeChrome(mode, theme.colors.paper);
+  applyThemeColors(root, theme.colors);
+  if (typeof theme.css === "string" && theme.css.length > 0) {
+    mountPluginThemeCss(theme.id, theme.css, doc);
+  } else {
+    clearPluginThemeCss(doc);
+  }
+}
+
+/** 退出插件主题（卸载 CSS、清除持久化 id），回到内置主题应用逻辑 */
+export function setActivePluginTheme(
+  theme: PluginThemeInput | null,
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): void {
+  if (theme) {
+    applyPluginTheme(theme, storage, root, doc);
+    return;
+  }
+  clearActivePluginTheme(storage, doc);
+  refreshTokenApplication(storage, root);
+}
+
+function clearActivePluginTheme(storage: Storage, doc?: PluginDoc): void {
+  try {
+    storage.removeItem(ACTIVE_PLUGIN_THEME_KEY);
+  } catch {
+    /* ignore */
+  }
+  if (doc || typeof document !== "undefined") {
+    clearPluginThemeCss(doc ?? document);
+  }
+}
+
+/**
+ * 安全模式：一键卸载插件 CSS 并恢复内置默认主题（暗黑）。
+ * 同时清空插件主题与自定义主题偏好，保证回到已知可用状态。
+ */
+export function resetThemeSafeMode(
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): void {
+  clearPluginThemeCss(doc);
+  try {
+    storage.removeItem(ACTIVE_PLUGIN_THEME_KEY);
+    storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+  } catch {
+    /* ignore */
+  }
+  refreshTokenApplication(storage, root);
+}
+
+/**
+ * 启动/刷新时对账：持久化的插件主题 id 若仍存在于（且来自启用插件的）
+ * 服务端主题列表则重新应用，否则优雅回退并清除残留偏好。
+ */
+export function reconcilePersistedPluginTheme(
+  themes: PluginThemeInput[],
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): PluginThemeInput | null {
+  const persisted = getActivePluginThemeId(storage);
+  if (!persisted) return null;
+  const found = themes.find((t) => t.id === persisted);
+  if (!found) {
+    clearActivePluginTheme(storage, doc);
+    return null;
+  }
+  applyPluginTheme(found, storage, root, doc);
+  return found;
 }

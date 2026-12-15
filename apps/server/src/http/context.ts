@@ -9,6 +9,7 @@ import {
 import { logger } from "../log.js";
 import { WEB_CONSOLE_ID } from "@conflux/shared";
 import type { ThreadManager } from "../core/threads/executor.js";
+import type { ToolRegistry } from "../core/tools.js";
 
 export { WEB_CONSOLE_ID };
 
@@ -22,6 +23,8 @@ export interface ServerContext {
    * and the global only remembers the most recent one.
    */
   threadManager: ThreadManager | null;
+  /** The owning server's tool registry (same multi-server reasoning as above). */
+  toolRegistry: ToolRegistry | null;
   requireSession(req: { headers: Record<string, string | string[] | undefined> }): string;
   sendError(reply: FastifyReply, err: unknown, statusOverride?: number): FastifyReply;
   sendHttpError(reply: FastifyReply, status: number, message: string): FastifyReply;
@@ -42,7 +45,12 @@ export function resourceId(raw: string): number {
 
 export function createServerContext(
   db: DB,
-  opts: { dataDir: string; port: number; threadManager?: ThreadManager | null },
+  opts: {
+    dataDir: string;
+    port: number;
+    threadManager?: ThreadManager | null;
+    toolRegistry?: ToolRegistry | null;
+  },
 ): ServerContext {
   const { dataDir, port } = opts;
 
@@ -72,6 +80,7 @@ export function createServerContext(
     dataDir,
     port,
     threadManager: opts.threadManager ?? null,
+    toolRegistry: opts.toolRegistry ?? null,
     requireSession,
     sendError,
     sendHttpError,

@@ -1,0 +1,446 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ThreadContextUsageCategory, ThreadRateLimitInfo } from "@conflux/shared";
+import { AlertTriangle, Minimize2 } from "lucide-react";
+import { api } from "../api";
+import { useThreadAccount, useThreadContextUsage } from "../hooks";
+import { AnchoredPopover } from "./AnchoredPopover";
+
+export type ContextUsageTone = "default" | "warning" | "danger";
+
+/** Share of the context window that counts as "nearly full". */
+const WARNING_PERCENT = 75;
+const DANGER_PERCENT = 90;
+const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
+
+/** Ring color by how close the window is to full; the number beside it carries the same fact. */
+export function contextUsageTone(percent: number | null): ContextUsageTone {
+  if (percent === null || !Number.isFinite(percent)) return "default";
+  if (percent > DANGER_PERCENT) return "danger";
+  if (percent > WARNING_PERCENT) return "warning";
+  return "default";
+}
+
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens)) return "—";
+  if (tokens < 1000) return String(Math.round(tokens));
+  if (tokens < 10_000) return `${(tokens / 1000).toFixed(1)}K`;
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1000)}K`;
+  return `${(tokens / 1_000_000).toFixed(1)}M`;
+}
+
+/** Session cost as the runtime estimates it; tiny spends read as under a cent. */
+export function formatSessionCost(usd: number): string {
+  if (!Number.isFinite(usd)) return "—";
+  if (usd > 0 && usd < 0.005) return "<$0.01";
+  return `$${usd.toFixed(2)}`;
+}
+
+const RATE_LIMIT_LABELS: Record<string, string> = {
+  five_hour: "5 小时限额",
+  seven_day: "7 天限额",
+  seven_day_opus: "7 天 Opus 限额",
+  seven_day_sonnet: "7 天 Sonnet 限额",
+  seven_day_sonnet_only: "7 天 Sonnet 限额",
+  seven_day_overage_included: "7 天含超额限额",
+  overage: "超额额度",
+  primary: "套餐限额",
+  codex_primary: "Codex 主限额",
+  codex_secondary: "Codex 次限额",
+};
+
+export function rateLimitLabel(rateLimitType: string): string {
+  return RATE_LIMIT_LABELS[rateLimitType] ?? "套餐限额";
+}
+
+/** "03:20" style countdown to a reset time; "即将" when it is about to pass. */
+export function formatResetCountdown(resetsAt: number | null, nowMs: number): string | null {
+  if (resetsAt === null || !Number.isFinite(resetsAt)) return null;
+  const remaining = Math.max(0, resetsAt - nowMs);
+  const minutes = Math.floor(remaining / 60_000);
+  if (minutes < 1) return "即将重置";
+  if (minutes < 60) return `${minutes} 分钟后重置`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} 小时后重置`;
+  return `${Math.floor(hours / 24)} 天后重置`;
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  system_prompt: "系统提示",
+  system_tools: "内置工具",
+  mcp_tools: "MCP 工具",
+  mcp_instructions: "MCP 说明",
+  mcp_tools_deferred: "MCP 工具（延迟加载）",
+  system_tools_deferred: "内置工具（延迟加载）",
+  custom_agents: "自定义 Agent",
+  memory_files: "记忆文件",
+  skills: "Skills",
+  messages: "消息",
+  autocompact_buffer: "自动压缩预留",
+  compact_buffer: "压缩预留",
+  free_space: "剩余空间",
+};
+
+/** Categories in reading order: what fills the window (largest first), then reserves, then what is left. */
+export function orderedCategories(
+  categories: ThreadContextUsageCategory[] | undefined,
+): ThreadContextUsageCategory[] {
+  if (!categories || categories.length === 0) return [];
+  const rank = (c: ThreadContextUsageCategory) =>
+    c.kind === "used" ? 0 : c.kind === "buffer" ? 1 : c.kind === "deferred" ? 2 : 3;
+  return [...categories]
+    .filter((c) => c && typeof c.tokens === "number")
+    .sort((a, b) => rank(a) - rank(b) || b.tokens - a.tokens);
+}
+
+function TokenRow({ label, value }: { label: string; value: number | undefined }) {
+  return (
+    <>
+      <span className="text-2xs text-ink-muted">{label}</span>
+      <span className="text-right text-2xs tabular-nums text-ink">
+        {value === undefined ? "—" : formatTokenCount(value)}
+      </span>
+    </>
+  );
+}
+
+function CategoryBar({ category, contextWindow }: { category: ThreadContextUsageCategory; contextWindow: number | null }) {
+  const label = (category.id && CATEGORY_LABELS[category.id]) || category.name || "其他";
+  const share =
+    contextWindow && contextWindow > 0 ? Math.min(100, (category.tokens / contextWindow) * 100) : 0;
+  // Bar length is the magnitude; the label carries identity. Only the window's
+  // contents take the accent — reserves and out-of-window rows stay neutral.
+  const barClass =
+    category.kind === "used" ? "bg-accent" : category.kind === "buffer" ? "bg-ink/30" : "bg-ink/15";
+  return (
+    <div
+      className="flex items-center gap-2.5"
+      title={`${label}：${category.tokens.toLocaleString()} tokens`}
+    >
+      <span className="w-[92px] shrink-0 truncate text-2xs text-ink-muted">{label}</span>
+      <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-tile">
+        <span
+          className={`block h-full rounded-full ${barClass}`}
+          style={{ width: `${share}%` }}
+        />
+      </span>
+      <span className="w-[46px] shrink-0 text-right text-2xs tabular-nums text-ink">
+        {formatTokenCount(category.tokens)}
+      </span>
+    </div>
+  );
+}
+
+interface ContextUsagePopoverProps {
+  threadId: string;
+  /** False hides the pill entirely (thread stopped, or a runtime without usage reporting). */
+  enabled: boolean;
+  /** Compaction must wait while a turn is running. */
+  compactDisabled: boolean;
+}
+
+/**
+ * Composer pill showing how full the context window is, with a frosted-glass
+ * breakdown (token counters, category bars, session cost, rate-limit alerts)
+ * and a one-click native compaction action.
+ */
+export function ContextUsagePopover({ threadId, enabled, compactDisabled }: ContextUsagePopoverProps) {
+  const usageQuery = useThreadContextUsage(threadId, enabled);
+  const usage = usageQuery.data?.usage ?? null;
+  const supported = usageQuery.data?.supported ?? false;
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [compactState, setCompactState] = useState<"idle" | "working">("idle");
+  const [compactError, setCompactError] = useState<string | null>(null);
+  const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  // Account summary & plan rate limits (Codex account/read + Claude accountInfo).
+  // Lazy-fetch when the popover opens so switching threads never fires extra RPCs.
+  const accountQuery = useThreadAccount(threadId, enabled && open, open);
+  const account = accountQuery.data?.account ?? null;
+  const accountLimits = accountQuery.data?.rate_limits ?? [];
+  // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
+  // not sit frozen after the panel has been open for a while.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
+  const refetchUsageRef = useRef(usageQuery.refetch);
+  refetchUsageRef.current = usageQuery.refetch;
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    void refetchUsageRef.current();
+  }, [open, threadId]);
+  useEffect(() => {
+    if (!open || alertCount === 0) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [open, alertCount]);
+
+  const close = useCallback(() => setOpen(false), []);
+
+  const percent = usage?.percent_used ?? null;
+  const tone = contextUsageTone(percent);
+
+  const handleCompact = async () => {
+    if (compactState === "working") return;
+    setCompactState("working");
+    setCompactError(null);
+    setCompactNotice(null);
+    try {
+      const res = await api.compactThread(threadId);
+      if (res.supported) {
+        setCompactNotice(res.message ?? "已触发上下文压缩");
+      } else {
+        setCompactError(res.message ?? "当前运行时不支持压缩上下文");
+      }
+    } catch (err) {
+      setCompactError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompactState("idle");
+    }
+  };
+
+  if (!enabled || !usageQuery.data) return null;
+  if (!supported && !usage && !account && accountLimits.length === 0) return null;
+
+  const categories = orderedCategories(usage?.categories).slice(0, 10);
+  const usageRateLimits = usage?.rate_limits ?? [];
+  const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
+  // Avoid duplicating rate limits that are already rendered in the account block.
+  const rateLimits = usageRateLimits.filter((r) => !accountLimitTypes.has(r.rate_limit_type));
+  const alerts = rateLimits.filter((r) => r.status !== "allowed");
+  const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="context-usage-pill"
+        aria-label="上下文用量"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={
+          percent === null
+            ? "上下文用量"
+            : `上下文已使用 ${percent}%${usage?.context_window ? `（${formatTokenCount(usage.total_tokens)} / ${formatTokenCount(usage.context_window)} tokens）` : ""}`
+        }
+        onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (open) return;
+          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
+          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+        }`}
+      >
+        <svg aria-hidden="true" viewBox="0 0 18 18" className="h-[18px] w-[18px] -rotate-90">
+          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line" />
+          <circle
+            cx="9"
+            cy="9"
+            r="7"
+            fill="none"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={`${RING_CIRCUMFERENCE}`}
+            strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
+            className={tone === "danger" ? "stroke-danger" : tone === "warning" ? "stroke-warning" : "stroke-accent"}
+          />
+        </svg>
+        <span
+          data-testid="context-usage-percent"
+          className={`tabular-nums ${tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"}`}
+        >
+          {percent === null ? "用量" : `${Math.round(percent)}%`}
+        </span>
+      </button>
+
+      <AnchoredPopover
+        open={open}
+        onClose={close}
+        anchorRef={triggerRef}
+        ariaLabel="上下文用量"
+        testId="context-usage-popover"
+        align="right"
+        width={320}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <div
+              data-testid="context-usage-headline"
+              className={`text-base-plus font-semibold leading-tight tabular-nums ${
+                tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"
+              }`}
+            >
+              {percent === null ? "用量未知" : `上下文已用 ${Math.round(percent)}%`}
+            </div>
+            <div className="mt-0.5 text-2xs text-ink-muted">
+              {usage
+                ? `${formatTokenCount(usage.total_tokens)} tokens${
+                    usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
+                  }`
+                : "发送一条消息后开始统计"}
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="context-compact-btn"
+            disabled={compactDisabled || compactState === "working" || !usage}
+            onClick={() => void handleCompact()}
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+          >
+            <Minimize2 className="h-3 w-3" />
+            {compactState === "working" ? "压缩中…" : "压缩上下文"}
+          </button>
+        </div>
+
+        {compactError && (
+          <div role="alert" className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
+            无法压缩：{compactError}
+          </div>
+        )}
+        {compactNotice && !compactError && (
+          <div className="mt-2 rounded-lg bg-success-soft px-2.5 py-1.5 text-2xs text-success">
+            {compactNotice}
+          </div>
+        )}
+
+        {/* Account summary & live rate limits (rendered even before first token usage) */}
+        {(account || accountLimits.length > 0) && (
+          <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-account-block">
+            <div className="text-2xs font-medium text-ink-muted">账号与套餐</div>
+            {account && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs" data-testid="context-account-summary">
+                {account.email && (
+                  <span className="truncate text-ink" title={account.email}>
+                    {account.email}
+                  </span>
+                )}
+                {account.plan && <span className="rounded bg-elev px-1.5 text-ink-muted">{account.plan}</span>}
+                {account.workspace && (
+                  <span className="truncate text-ink-faint" title={account.workspace}>
+                    {account.workspace}
+                  </span>
+                )}
+                {account.auth_mode && (
+                  <span className="font-mono text-ink-faint" title="认证方式">
+                    {account.auth_mode}
+                  </span>
+                )}
+                {account.api_provider && (
+                  <span className="font-mono text-ink-faint" title="API 通道">
+                    {account.api_provider}
+                  </span>
+                )}
+                {!account.email && !account.plan && !account.workspace && !account.auth_mode && (
+                  <span className="text-ink-faint">已登录（运行时未提供详情）</span>
+                )}
+              </div>
+            )}
+            {accountLimits.length > 0 && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs" data-testid="context-account-rate-limits">
+                {accountLimits.map((limit) => {
+                  const rejected = limit.status === "rejected";
+                  const countdown = formatResetCountdown(limit.resets_at, nowMs);
+                  return (
+                    <span
+                      key={limit.rate_limit_type}
+                      className={`tabular-nums ${rejected ? "text-danger" : "text-ink-muted"}`}
+                    >
+                      {rateLimitLabel(limit.rate_limit_type)} {Math.round(limit.utilization ?? 0)}%
+                      {rejected ? "（已达上限" : ""}
+                      {countdown && rejected ? `，${countdown}` : ""}
+                      {rejected ? "）" : ""}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {usage && (
+          <>
+            <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1">
+              <TokenRow label="输入" value={usage.input_tokens} />
+              <TokenRow label="输出" value={usage.output_tokens} />
+              <TokenRow label="缓存读取" value={usage.cache_read_tokens} />
+              <TokenRow label="缓存写入" value={usage.cache_creation_tokens} />
+              {usage.cumulative_tokens !== undefined && (
+                <TokenRow label="会话累计" value={usage.cumulative_tokens} />
+              )}
+            </div>
+
+            {categories.length > 0 && (
+              <div className="mt-3 space-y-1.5" data-testid="context-usage-categories">
+                <div className="text-2xs font-medium text-ink-muted">上下文构成</div>
+                {categories.map((category) => (
+                  <CategoryBar
+                    key={category.id ?? category.name}
+                    category={category}
+                    contextWindow={usage.context_window}
+                  />
+                ))}
+              </div>
+            )}
+
+            {(usage.total_cost_usd !== undefined || rateLimits.length > 0) && (
+              <div className="mt-3 space-y-1.5 border-t border-line pt-2.5">
+                {usage.total_cost_usd !== undefined && (
+                  <div className="flex items-center justify-between text-2xs">
+                    <span className="text-ink-muted">本次会话花费</span>
+                    <span data-testid="context-session-cost" className="tabular-nums text-ink">
+                      {formatSessionCost(usage.total_cost_usd)}
+                    </span>
+                  </div>
+                )}
+                {alerts.map((limit) => (
+                  <RateLimitAlert key={limit.rate_limit_type} limit={limit} nowMs={nowMs} />
+                ))}
+                {alerts.length === 0 && healthy.length > 0 && (
+                  <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-ink-muted">
+                    {healthy.map((limit) => (
+                      <span key={limit.rate_limit_type} className="tabular-nums">
+                        {rateLimitLabel(limit.rate_limit_type)} {Math.round(limit.utilization ?? 0)}%
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {usage.model && (
+              <div className="mt-2 truncate text-2xs text-ink-faint" title={usage.model}>
+                {usage.model}
+              </div>
+            )}
+          </>
+        )}
+      </AnchoredPopover>
+    </>
+  );
+}
+
+function RateLimitAlert({ limit, nowMs }: { limit: ThreadRateLimitInfo; nowMs: number }) {
+  const rejected = limit.status === "rejected";
+  const countdown = formatResetCountdown(limit.resets_at, nowMs);
+  const utilization = limit.utilization !== null ? `已用 ${Math.round(limit.utilization)}%` : "";
+  return (
+    <div
+      role="alert"
+      data-testid="context-rate-limit-alert"
+      className={`flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-2xs ${
+        rejected ? "bg-danger-soft text-danger" : "bg-warning-soft text-warning"
+      }`}
+    >
+      <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
+      <span className="min-w-0 flex-1">
+        {rateLimitLabel(limit.rate_limit_type)}
+        {rejected ? "已达上限" : "接近上限"}
+        {utilization ? `，${utilization}` : ""}
+        {countdown ? `，${countdown}` : ""}
+      </span>
+    </div>
+  );
+}

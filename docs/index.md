@@ -20,18 +20,18 @@ hero:
       link: https://github.com/yudongyouqing/Conflux
 
 features:
-  - title: 本地多运行时自动发现
-    details: 内置 Claude Code、Codex CLI 与 Antigravity（AGY）扫描器，按字节偏移增量解析 JSONL transcript，自动聚合 24 小时活跃会话并支持历史归档按需检索导入。
-  - title: 统一工作台与 Git 审阅
-    details: 同屏管理直开目录、Git Worktree 或 PR Checkout 受管线程与外部观测会话；行内 Diff 批注一键回传智能体，配合审批收件箱、Rooms 与 DAG Workflows。
-  - title: MCP Peer Mesh 跨会话互问
-    details: 通过 stdio 与 Streamable HTTP（/mcp）提供 6 个核心工具，支持在线发现、同步/异步跨会话提问、自动或人工审批接听及只读终端快照。
-  - title: Mica 外部终端原生桥接
-    details: 无 shell 的 CLI 控制通道支持新建、附加、右侧分屏、聚焦与只读快照；线程状态实时同步到终端标签徽标，非零退出可一键回传快照给智能体排障。
-  - title: LAN / Tailscale 点对点联邦
-    details: 内置 Tailscale 状态探测、可选 tailscale serve、SSRF 护栏保护的对等节点探测与按节点 SSE 聚合，无需中心服务器即可跨机协作。
+  - title: 多运行时发现与原生 SDK 对齐
+    details: 全面打通 Claude Agent SDK、Codex app-server 与 Antigravity ACP：自动发现本地会话，支持实时模型切换、后台任务与子智能体、动态 MCP/OAuth、会话分叉回滚与原生代码审查。
+  - title: 统一工作台、Git 与 PR 审阅
+    details: 同屏管理直开目录、Git Worktree 或 PR Checkout 受管线程与外部会话；行内 Diff 批注一键回传智能体，内置仓库 PR 浏览器、Skill Manager、原生 / 斜杠补全与 DAG Workflows。
+  - title: MCP Peer Mesh 与任务委派
+    details: 通过 stdio 与 Streamable HTTP（/mcp）提供 9 个内置工具（同伴发现、互问、Mica 快照与隔离 Worktree 委派），并动态暴露 ToolRegistry 中已启用的插件工具。
+  - title: 插件系统与统一工具网关
+    details: 基于零依赖 @conflux/plugin-sdk 与独立 Node.js Extension Host，支持 CSS 主题、声明式/Shadow DOM 视图、插件命令、Workspace Trust 信任门禁与三级风险审批审计。
+  - title: Mica 终端桥与 LAN / Tailscale 联邦
+    details: 无 shell 的 Mica 分屏与标签徽标同步（含远程 SSH peek）；内置 Tailscale 状态探测、SSRF 护栏与可选 federation_secret 的点对点跨机联邦。
   - title: 隐私优先 · 单机 SQLite WAL
-    details: Tauri v2 桌面壳 + Fastify 本地服务，默认仅监听 127.0.0.1，全部会话索引与通话归档落在本地 SQLite WAL，支持脱敏 Bundle 导入导出。
+    details: Tauri v2 桌面壳 + Fastify 本地服务，默认仅监听 127.0.0.1；会话索引落在本地 SQLite WAL（conflux-v2.db），插件密钥使用 AES-256-GCM 加密存储。
 ---
 
 <div class="cfx-showcase">
@@ -85,8 +85,12 @@ features:
       <p>不会。Conflux 是严格的本地优先应用：默认仅监听 <code>127.0.0.1</code>，所有会话索引与通话归档都保存在本机 SQLite WAL（默认 <code>~/.muiltchat/conflux-v2.db</code>），零外部数据库、零遥测上报。</p>
     </details>
     <details class="cfx-faq-item">
-      <summary>支持哪些 AI 编程助手？需要改造现有工具吗？</summary>
-      <p>开箱支持 Claude Code、Codex CLI 与 Antigravity（AGY）的本机实时发现与只读 transcript 同步；配置项目根目录的 <code>.mcp.json</code> 或 <code>.codex/config.toml</code> 后，即可通过 MCP Peer Mesh 让不同运行时的会话互相提问与协作。</p>
+      <summary>支持哪些 AI 编程助手？需要手动配置 API Key 吗？</summary>
+      <p>开箱支持 Claude Code（Claude Agent SDK）、Codex CLI（app-server）与 Antigravity（<code>agy acp</code>）的本地发现与原生受管会话。已在本机 CLI 登录的账号可直接复用，无需额外填写 API Key；配置 <code>.mcp.json</code> 或 <code>.codex/config.toml</code> 后还可启用 9 个内置 MCP 协作与委派工具。</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>如何扩展插件与自定义工具？安全边界是什么？</summary>
+      <p>使用零依赖的 <code>@conflux/plugin-sdk</code> 即可编写可执行插件或 CSS 主题插件。可执行插件运行在环境变量已净化的独立 Node.js Extension Host 子进程中，项目级 <code>.conflux/plugins/</code> 默认需用户显式信任，所有工具调用均经过 <code>ToolRegistry</code> 的 <code>read</code> / <code>write</code> / <code>destructive</code> 三级风险审批与审计。</p>
     </details>
     <details class="cfx-faq-item">
       <summary>没有安装 Mica 终端或 Tailscale 也能使用吗？</summary>

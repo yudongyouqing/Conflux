@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { ManagedConnection } from "../managed/adapter.js";
+import { splitModelEffort, type CliModelOption } from "@conflux/shared";
+import { parseAcpSessionModels } from "../cli-probe.js";
+import type { ManagedConnection, TurnAttachment } from "../managed/adapter.js";
+import { readAttachmentBase64 } from "../threads/attachments.js";
 import {
   ManagedRpcConnection,
   RpcClosedError,
@@ -73,7 +76,7 @@ export function antigravityClientInfo(version?: string | null): {
     // Older agy releases restrict non-Gemini models to allowlisted editor names.
     return { name: "zed", version: "0.0.0" };
   }
-  return { name: "conflux", title: "Conflux", version: "0.3.1" };
+  return { name: "conflux", title: "Conflux", version: "0.4.0" };
 }
 
 export class AcpStreamConnection implements ManagedConnection {
@@ -91,6 +94,11 @@ export class AcpStreamConnection implements ManagedConnection {
   private turnChunkBuffer = "";
   private turnTextSegments: string[] = [];
   private initInfo: AcpInitializeInfo | null = null;
+  private discoveredModels: string[] = [];
+  private discoveredModelOptions: CliModelOption[] = [];
+  private activeModel: string | null = null;
+  private activeEffort: string | null = null;
+  private cachedCommands: Array<{ name: string; description?: string; argumentHint?: string }> = [];
   /** Remember native permission options per pending server request id so
    *  simple accept/decline decisions can pick the exact native optionId. */
   private pendingPermissionOptions = new Map<string, AcpPermissionOption[]>();
@@ -124,7 +132,7 @@ export class AcpStreamConnection implements ManagedConnection {
         clientInfo:
           this.runtime === "antigravity"
             ? antigravityClientInfo(typeof p.runtimeVersion === "string" ? p.runtimeVersion : null)
-            : { name: "conflux", title: "Conflux", version: "0.3.1" },
+            : { name: "conflux", title: "Conflux", version: "0.4.0" },
         // Keep fs.writeTextFile false: advertising writeTextFile causes agents
         // like agy to replace surgical diffs with full-file client writes.
         clientCapabilities: {
@@ -149,11 +157,25 @@ export class AcpStreamConnection implements ManagedConnection {
         cwd,
         mcpServers,
         ...(meta ? { _meta: meta } : {}),
-      })) as { sessionId?: string };
+      })) as {
+        sessionId?: string;
+        models?: {
+          currentModelId?: string;
+          availableModels?: Array<{ modelId?: string; id?: string }>;
+        };
+        configOptions?: Array<{
+          id?: string;
+          category?: string;
+          currentValue?: string;
+          options?: Array<{ value?: string }>;
+        }>;
+      };
       if (!res?.sessionId) throw new Error("ACP session/new returned no sessionId");
       this.sessionId = res.sessionId;
+      this.captureSessionModels(res);
       if (typeof p.model === "string" && p.model.trim()) {
-        await this.trySetSessionModel(res.sessionId, p.model.trim());
+        const ok = await this.trySetSessionModel(res.sessionId, p.model.trim());
+        if (ok) this.activeModel = p.model.trim();
       }
       return res;
     }
@@ -167,11 +189,17 @@ export class AcpStreamConnection implements ManagedConnection {
         (this.initInfo?.agentCapabilities as { loadSession?: unknown } | undefined)?.loadSession === true,
       );
       if (canLoad) {
-        await this.rpc.request("session/load", { sessionId: requested, cwd, mcpServers });
+        const loaded = (await this.rpc.request("session/load", { sessionId: requested, cwd, mcpServers })) as
+          | Record<string, unknown>
+          | undefined;
+        if (loaded) this.captureSessionModels(loaded);
       } else {
         // Agents without loadSession start a fresh runtime bound to the saved id
         // only when session/resume is supported; otherwise fail clearly.
-        await this.rpc.request("session/resume", { sessionId: requested, cwd, mcpServers });
+        const resumed = (await this.rpc.request("session/resume", { sessionId: requested, cwd, mcpServers })) as
+          | Record<string, unknown>
+          | undefined;
+        if (resumed) this.captureSessionModels(resumed);
       }
       this.sessionId = requested;
       return { sessionId: requested };
@@ -181,6 +209,16 @@ export class AcpStreamConnection implements ManagedConnection {
       const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
       if (!sid) throw new Error("ACP turn/start called before session creation");
       const text = typeof p.text === "string" ? p.text : "";
+      const promptBlocks = [
+        ...(Array.isArray(p.attachments)
+          ? (p.attachments as TurnAttachment[]).map((att) => ({
+              type: "image",
+              mimeType: att.mime_type,
+              data: readAttachmentBase64(att),
+            }))
+          : []),
+        { type: "text", text },
+      ];
       const turnId = `acp-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
       this.activeTurnId = turnId;
       this.cancelRequested = false;
@@ -195,13 +233,18 @@ export class AcpStreamConnection implements ManagedConnection {
           "session/prompt",
           {
             sessionId: sid,
-            prompt: [{ type: "text", text }],
+            prompt: promptBlocks,
           },
           { timeoutMs: 0 },
         )
         .then(
           (res) => {
-            const out = (res ?? {}) as { stopReason?: string };
+            const out = (res ?? {}) as {
+              stopReason?: string;
+              usage?: unknown;
+              _meta?: { antigravity?: { turnUsage?: unknown }; turnUsage?: unknown };
+            };
+            const turnUsage = out.usage ?? out._meta?.antigravity?.turnUsage ?? out._meta?.turnUsage ?? null;
             const cancelled = this.cancelRequested || out.stopReason === "cancelled";
             let finalText: string | null = null;
             if (this.activeTurnId === turnId) {
@@ -221,6 +264,7 @@ export class AcpStreamConnection implements ManagedConnection {
               stopReason: out.stopReason ?? "end_turn",
               errorMessage: null,
               ...(finalText ? { finalText } : {}),
+              ...(turnUsage && typeof turnUsage === "object" ? { usage: turnUsage } : {}),
             });
           },
           (err) => {
@@ -280,7 +324,72 @@ export class AcpStreamConnection implements ManagedConnection {
       const model = typeof p.model === "string" ? p.model.trim() : "";
       if (!sid || !model) return { ok: false };
       const ok = await this.trySetSessionModel(sid, model);
+      if (ok) {
+        const parsed = splitModelEffort(model);
+        if (parsed.model) this.activeModel = parsed.model;
+        if (parsed.effort) this.activeEffort = parsed.effort;
+      }
       return { ok };
+    }
+
+    if (method === "acp/set_mode") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      const mode = typeof p.mode === "string" ? p.mode.trim() : "";
+      if (!sid || !mode) return { ok: false };
+      try {
+        await this.rpc.request("session/set_config_option", {
+          sessionId: sid,
+          configId: "mode",
+          value: mode,
+        });
+        return { ok: true };
+      } catch {
+        try {
+          await this.rpc.request("session/set_mode", { sessionId: sid, modeId: mode });
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
+    }
+
+    if (method === "acp/models") {
+      return {
+        models: this.discoveredModels,
+        modelOptions: this.discoveredModelOptions,
+        activeModel: this.activeModel,
+        activeEffort: this.activeEffort,
+      };
+    }
+
+    if (method === "commands/list") {
+      return { commands: this.cachedCommands };
+    }
+
+    if (method === "acp/session_fork") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      if (!sid) throw new Error("ACP session/fork requires sessionId");
+      const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : process.cwd();
+      const mcpServers = Array.isArray(p.mcpServers) ? p.mcpServers : [];
+      const forked = (await this.rpc.request("session/fork", {
+        sessionId: sid,
+        cwd,
+        mcpServers,
+      })) as { sessionId?: string } | null;
+      return { sessionId: typeof forked?.sessionId === "string" ? forked.sessionId : null };
+    }
+
+    if (method === "acp/session_close") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      const caps = (this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> } | undefined)
+        ?.sessionCapabilities;
+      if (!sid || !caps || !("close" in caps)) return { ok: false };
+      try {
+        await this.rpc.request("session/close", { sessionId: sid }, { timeoutMs: 2_000 });
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
     }
 
     if (method === "acp/turn_cancel") {
@@ -353,22 +462,51 @@ export class AcpStreamConnection implements ManagedConnection {
     this.rpc.close(error);
   }
 
-  private async trySetSessionModel(sessionId: string, model: string): Promise<boolean> {
-    try {
-      await this.rpc.request("session/set_config_option", {
-        sessionId,
-        configId: "model",
-        value: model,
-      });
-      return true;
-    } catch {
+  private captureSessionModels(res: Record<string, unknown>): void {
+    const parsed = parseAcpSessionModels(res);
+    if (!parsed) return;
+    if (parsed.models.length > 0) this.discoveredModels = parsed.models;
+    if (parsed.modelOptions.length > 0) this.discoveredModelOptions = parsed.modelOptions;
+    if (parsed.defaultModel) this.activeModel = parsed.defaultModel;
+    if (parsed.defaultEffort) this.activeEffort = parsed.defaultEffort;
+  }
+
+  private async trySetSessionModel(sessionId: string, rawModel: string): Promise<boolean> {
+    const { model, effort } = splitModelEffort(rawModel);
+    let anyOk = false;
+    if (model) {
+      let modelOk: boolean;
       try {
-        await this.rpc.request("session/set_model", { sessionId, modelId: model });
-        return true;
+        await this.rpc.request("session/set_config_option", {
+          sessionId,
+          configId: "model",
+          value: model,
+        });
+        modelOk = true;
       } catch {
-        return false;
+        try {
+          await this.rpc.request("session/set_model", { sessionId, modelId: model });
+          modelOk = true;
+        } catch {
+          modelOk = false;
+        }
+      }
+      if (!modelOk) return false;
+      anyOk = true;
+    }
+    if (effort) {
+      try {
+        await this.rpc.request("session/set_config_option", {
+          sessionId,
+          configId: "thought_level",
+          value: effort,
+        });
+        anyOk = true;
+      } catch {
+        if (!model) return false;
       }
     }
+    return anyOk;
   }
 
   private pickPermissionOption(
@@ -397,6 +535,31 @@ export class AcpStreamConnection implements ManagedConnection {
         string,
         unknown
       > | null;
+      if (update) {
+        const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+        if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+          this.cachedCommands = update.availableCommands
+            .filter(
+              (c): c is Record<string, unknown> =>
+                Boolean(c && typeof c === "object" && typeof (c as { name?: unknown }).name === "string"),
+            )
+            .map((c) => {
+              const name = String(c.name).trim();
+              const description = typeof c.description === "string" ? c.description.trim() : undefined;
+              const input = c.input && typeof c.input === "object" ? (c.input as { hint?: unknown }) : null;
+              const argumentHint = typeof input?.hint === "string" ? input.hint.trim() : undefined;
+              return {
+                name,
+                ...(description ? { description } : {}),
+                ...(argumentHint ? { argumentHint } : {}),
+              };
+            })
+            .filter((c) => c.name.length > 0)
+            .slice(0, 200);
+        } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+          this.captureSessionModels({ configOptions: update.configOptions });
+        }
+      }
       if (this.activeTurnId && update) {
         const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
         if (kind === "agent_message_chunk") {

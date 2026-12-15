@@ -172,10 +172,16 @@ export function buildOriginalDirectoryWakePlan(input: {
   cwd: string;
   prompt: string;
   executableOverride?: string;
+  model?: string | null;
+  effort?: string | null;
+  approvalMode?: string | null;
 }): OriginalDirectoryWakeSpec {
   const sessionId = input.sessionId.trim();
   const prompt = input.prompt.trim();
   const cwd = resolve(input.cwd.trim());
+  const model = input.model?.trim() || "";
+  const effort = input.effort?.trim() || "";
+  const mode = input.approvalMode?.trim() || "";
   if (!sessionId) {
     throw Object.assign(new Error("session_id is required for original-directory wake"), {
       statusCode: 400,
@@ -194,22 +200,45 @@ export function buildOriginalDirectoryWakePlan(input: {
   }
 
   if (input.runtime === "codex") {
+    const args = ["exec"];
+    if (mode === "auto") args.push("--full-auto");
+    else if (mode === "read-only") args.push("-s", "read-only");
+    else if (mode === "full-access") args.push("-s", "danger-full-access", "-a", "never");
+    if (model) args.push("-m", model);
+    if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
+    args.push("resume", sessionId, prompt);
     return {
       executable: input.executableOverride?.trim() || "codex",
-      args: ["exec", "resume", sessionId, prompt],
+      args,
       cwd,
     };
   }
   if (input.runtime === "antigravity" || input.runtime === "acp") {
+    const args = ["chat", "--resume", sessionId];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+    if (mode && mode !== "ask" && mode !== "default") {
+      args.push("--mode", mode);
+    }
+    args.push(prompt);
     return {
       executable: input.executableOverride?.trim() || "agy",
-      args: ["chat", "--resume", sessionId, prompt],
+      args,
       cwd,
     };
   }
+  const args = ["--resume", sessionId];
+  if (model) args.push("--model", model);
+  if (effort) args.push("--effort", effort);
+  if (mode === "bypassPermissions") {
+    args.push("--dangerously-skip-permissions");
+  } else if (mode === "acceptEdits" || mode === "plan" || mode === "auto") {
+    args.push("--permission-mode", mode);
+  }
+  args.push("-p", prompt);
   return {
     executable: input.executableOverride?.trim() || "claude",
-    args: ["--resume", sessionId, "-p", prompt],
+    args,
     cwd,
   };
 }

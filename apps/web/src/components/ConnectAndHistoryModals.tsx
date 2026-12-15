@@ -112,7 +112,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
 
           <div>
             <div className="mb-1.5 text-2xs font-medium text-ink-muted">
-              1. 挂载 Remote Streamable HTTP MCP（4 个黄金工具）
+              1. 挂载 Remote Streamable HTTP MCP（9 个内置工具 + 动态插件工具）
             </div>
             <div className="relative overflow-x-auto rounded-lg border border-line bg-rail p-3 pr-20 font-mono text-2xs text-ink">
               <span>{commands[cli].mcp}</span>

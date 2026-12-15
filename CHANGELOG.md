@@ -2,6 +2,29 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
+## [0.5.0] - 2026-12-15
+
+### 插件系统与 Extension Host / Plugin System & Extension Host
+
+- 新增零依赖插件开发套件 `@conflux/plugin-sdk`（`packages/plugin-sdk`），支持预打包 ESM 可执行插件在独立隔离的 Node.js Extension Host 子进程（双向 JSON-RPC 2.0）中运行。
+- 新增本地多作用域插件发现（`builtin` / 全局 `~/.muiltchat/plugins/` / 项目级 `.conflux/plugins/`）与 Plugins Manager 管理界面；支持声明式及 CSS UI 主题插件、声明式视图与 Shadow DOM Web Component 视图、插件 `/` 斜杠命令以及只读事件钩子（`contributes.hooks.events`）。
+- 内置参考可执行插件 `conflux.github`（`github.list_prs`、`github.comment_pr`、`/github-pr` 命令与 PR 视图）。
+- 加固插件纵深安全边界：子进程环境变量白名单净化、项目级可执行插件 Workspace Trust 信任门禁、AES-256-GCM 加密插件密钥（前端仅掩码展示）、CSS 远程 `url()` / `@import` / `image-set()` 拦截与防转义绕过、网络权限前缀校验及 SSRF/符号链接/路径逃逸防护。
+
+### 统一工具系统 / Unified Tool System
+
+- 新增 `ToolRegistry` 统一工具网关：支持三级风险审批（`read` / `write` / `destructive`）、调用审计日志、动态同步暴露到 MCP Server（`conflux_tool__*` 命名空间，配置变更时推送 `sendToolListChanged`），并支持作为 Workflow DAG 中的工具节点直接编排。
+
+### 原生 SDK 全能力对齐 / Full Native SDK Parity
+
+- 全面打通 **Claude Agent SDK**、**Codex app-server** 与 **Antigravity ACP（`agy acp`）** 原生协议能力：实时模型发现与切换、后台任务与子智能体追踪（停止/切后台/子会话 transcript 查看）、动态 MCP 与 Codex MCP OAuth 登录及资源读取、原生会话操作（重命名/标签/归档/分叉/文件回滚/Codex 对话回退）、空闲预热（idle prewarm）、Prompt 建议、MCP Elicitation 交互表单卡片、账号与速率限制监控、Codex 原生代码审查（`review/start`）、预算/轮次/回退模型护栏、多目录与沙箱模式、Hook 可观测性，以及工作流结构化 JSON Schema 输出。
+
+### 本地技能管理、多智能体委派与工作台增强 / Skills, Delegation & Workbench
+
+- 新增本地 Skill Manager（统一扫描与部署 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills` 全局与项目技能）以及输入框原生 `/` 斜杠命令自动补全。
+- MCP Server 新增 3 个多智能体委派工具：`delegate_task`、`get_delegation_result`、`cancel_delegation`（支持只读审计模式与隔离 Git Worktree 并行编码，内置禁止 commit/push 护栏），使内置 MCP 工具总数达到 9 个（另加动态 `ToolRegistry` 插件工具）。
+- 新增仓库 Pull Request 浏览器、远程线程 Mica SSH 只读浏览（SSH peek）、设置页重构，以及中英双语 VitePress 官网与文档站。
+
 ## [0.4.0] - 2026-12-02
 
 ### Tauri v2 桌面迁移（取代 Electron）
@@ -27,7 +50,7 @@
 - 单聊复用既有消息问答路径；活动记录（原消息流）中外部会话通道保留边视图，涉及 Web 控制台的条目跳转工作界面对话。
 - 房间头部 [聊天|图谱] 相邻切换；房间图仅含成员与成员间真实通道，全局图谱可显式往返，视口与布局按范围记忆；隐藏视图不再轮询（含 inbox 预读、会话列表与助手页查询）。
 - 原 Agents 与运行时入口合并为统一「助手」页：编码助手（预设/实例/会话按 id 关联）、模型助手（独立对话）；类型化创建直达分类表单并定位新对象；停止/恢复仍以服务端校验为准。
-- 详见 [docs/CHAT-FIRST-WORKSPACE.md](docs/CHAT-FIRST-WORKSPACE.md)。
+- 详见 [核心能力与架构](https://yudongyouqing.github.io/Conflux/guide/architecture)。
 
 ## [0.3.1] - Unreleased / 未发布候选
 

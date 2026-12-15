@@ -27,7 +27,7 @@ AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in 
 **Conflux is a local-first desktop workspace** that brings local and remote AI coding sessions into one live topology and workbench. It discovers local multi-runtime sessions automatically, connects peers through a unified MCP Peer Mesh, integrates with external Mica terminal splits and tab badges, and federates across LAN / Tailscale peers — with no external database, message broker, or hosted control plane. Data stays in a local SQLite WAL database by default.
 
 > [!NOTE]
-> The public project name, CLI entry, and package names are `Conflux` (`conflux` / `@conflux/shared`). Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` environment variables have been removed; the default data directory remains `~/.muiltchat` (`conflux-v2.db`). See [MIGRATION.md](MIGRATION.md).
+> The public project name, CLI entry, and package names are `Conflux` (`conflux` / `@conflux/shared` / `@conflux/plugin-sdk`). Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` environment variables have been removed; the default data directory remains `~/.muiltchat` (`conflux-v2.db`). See [MIGRATION.md](MIGRATION.md).
 
 ## Visual Tour
 
@@ -56,11 +56,12 @@ AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in 
 
 ## Key Features
 
-- **Local multi-runtime discovery**: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners parse JSONL transcripts incrementally by byte offset, merge 24h-active sessions, and support on-demand archive search/import.
-- **Unified workbench & Git review**: Manage direct, Git worktree, or PR-checkout threads alongside observed external sessions; queue inline diff annotations to send back to agents; manage approvals, Rooms, and DAG Workflows.
-- **MCP Peer Mesh (stdio + Streamable HTTP)**: Six focused tools for peer registration, liveness discovery, synchronous or async cross-session Q&A, and read-only terminal snapshots with configurable incoming call policies.
-- **Mica external-terminal bridge**: Shell-free CLI control channel (`open` / `attach` / `split` / `focus` / `close` / read-only snapshots), live thread-state mirroring onto terminal tab badges, and one-click send-snapshot-to-agent recovery on non-zero exits.
-- **LAN / Tailscale peer-to-peer federation**: Real Tailscale status probing, opt-in `tailscale serve`, SSRF-guarded peer probing, and per-node SSE aggregation (`remote::<node>::<id>`) with no central server.
+- **Local discovery & Full Native SDK Parity**: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners plus native managed protocol adapters (Claude Agent SDK, Codex app-server, Antigravity `agy acp`) with live model discovery/switching, background tasks & subagents, dynamic MCP & OAuth, native session ops (rename/fork/rewind/revert), MCP elicitation cards, account/rate-limit monitoring, Codex native code review, and structured JSON Schema output.
+- **Unified workbench, Git & PR review**: Manage direct, Git worktree, or PR-checkout threads alongside observed external sessions; queue inline diff annotations back to agents; browse repository PRs; coordinate via global Approvals, Rooms, and DAG Workflows.
+- **MCP Peer Mesh & Multi-Agent Delegation (stdio + Streamable HTTP)**: **9 built-in tools** covering peer registration, liveness discovery, sync/async cross-session Q&A, read-only Mica snapshots, and guardrailed worker delegation (`delegate_task`, `get_delegation_result`, `cancel_delegation` with optional isolated Git worktrees), plus dynamic `conflux_tool__*` mirroring of enabled `ToolRegistry` plugin tools.
+- **Plugin System & Unified Tool Gateway (`@conflux/plugin-sdk`)**: Multi-scope plugin discovery (`builtin`, global, project `.conflux/plugins/` with workspace trust gating), isolated Node.js Extension Host (JSON-RPC 2.0), CSS theme plugins, declarative & Shadow DOM Web Component views, plugin `/` slash commands, read-only event hooks, and `ToolRegistry` 3-tier risk approval & audit log (ships with built-in reference `conflux.github` plugin).
+- **Local Skill Manager & native `/` autocomplete**: Inspect and deploy skills across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/skills` (global and project scopes) with native `/` slash-command autocomplete in the composer.
+- **Mica external-terminal bridge & LAN / Tailscale federation**: Shell-free Mica control channel (splits, live tab badges, remote SSH peek) and SSRF-guarded LAN / Tailscale peer-to-peer federation (`remote::<node>::<id>`) with optional `federation_secret` and zero central server.
 
 ## Quick Start
 
@@ -105,7 +106,8 @@ flowchart LR
         api["HTTP API + SSE + OpenAPI"]
         mcp["MCP (stdio & /mcp)"]
         cli["conflux CLI"]
-        core["core (threads / discovery / mica / federation)"]
+        core["core (threads / SDK adapters / plugins / tools / discovery / mica / federation)"]
+        exthost["Extension Host worker<br/>@conflux/plugin-sdk · JSON-RPC 2.0"]
         db[("SQLite · WAL<br/>~/.muiltchat/conflux-v2.db")]
     end
     desktop --> web
@@ -113,16 +115,18 @@ flowchart LR
     api --> core
     mcp --> core
     cli --> core
+    core <--> exthost
     core --> db
 ```
 
 ```text
 apps/
   desktop-tauri/  Tauri v2 desktop shell (Rust), tray, external-link boundary, and server staging
-  server/         Fastify API, SQLite core, session discovery, Mica bridge, federation, MCP, and CLI
-  web/            Vite + React + Tailwind + React Flow workspace
+  server/         Fastify API, SQLite core, native SDK adapters, Plugins & Extension Host, ToolRegistry, Skill Manager, discovery, Mica, federation, MCP, and CLI
+  web/            Vite + React + Tailwind + React Flow workspace (with Plugins Manager, Skills, PR browser)
 packages/
   shared/         Shared TypeScript contracts for server and web
+  plugin-sdk/     Zero-dependency executable plugin authoring SDK (@conflux/plugin-sdk)
 scripts/          Static guards (tokens / invariants / secrets), screenshot capture rig, E2E, and perf
 ```
 
@@ -155,7 +159,7 @@ startup_timeout_sec = 60
 > [!NOTE]
 > On Windows, use `command = "cmd"` and `args = ["/c", "npx", "tsx", "apps/server/src/index.ts", "mcp"]` when invoking `npx.cmd`. Fully restart the MCP host after editing config.
 
-### MCP Tools
+### MCP Tools (9 Built-in + Dynamic Plugin Tools)
 
 | Tool | Purpose |
 | --- | --- |
@@ -163,19 +167,24 @@ startup_timeout_sec = 60
 | `ask_peer` | Ask another online peer a question with optional diff context and sync wait |
 | `check_inbox` | Fetch pending peer questions addressed to the current session |
 | `reply_peer` | Reply to an incoming peer call and close the exchange |
-| `register_peer` | Explicitly register current session metadata (name, workdir, runtime) |
+| `register_peer` | Explicitly register current session metadata (name, workdir, runtime, incoming-call mode) |
 | `read_mica_snapshot` | Pull a read-only plain-text snapshot from a peer's bound Mica terminal pane |
+| `delegate_task` | Delegate a bounded coding or read-only audit task to a managed worker (optional isolated Git worktree, delta rework, strict no-commit/no-push guardrails) |
+| `get_delegation_result` | Inspect a delegated run's status, final message, touched files, unified diff, and read-only violations |
+| `cancel_delegation` | Abort an active delegated run without reverting or deleting files |
+| `conflux_tool__*` | Dynamic mirror of enabled, MCP-exposed `ToolRegistry` tools (e.g., `conflux_tool__github__list_prs`) |
 
 ### Common CLI Commands
 
 ```bash
-npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]   # Start local server with local discovery enabled
-npx tsx apps/server/src/index.ts status               # Inspect server and thread summary
-npx tsx apps/server/src/index.ts hook install claude  # Install Claude Code lifecycle hooks
-npx tsx apps/server/src/index.ts hook check           # Verify hook installation
-npx tsx apps/server/src/index.ts project ls           # List registered projects
-npx tsx apps/server/src/index.ts thread ls            # List threads
-npx tsx apps/server/src/index.ts workflow ls          # Inspect and run multi-agent DAG workflows
+npx tsx apps/server/src/index.ts serve [-H 0.0.0.0]               # Start local server with local discovery enabled
+npx tsx apps/server/src/index.ts status                           # Inspect probed CLIs, projects, and threads
+npx tsx apps/server/src/index.ts hook install <claude|codex|agy>  # Install original-directory lifecycle hooks
+npx tsx apps/server/src/index.ts hook check                       # Heartbeat session & check pending peer calls
+npx tsx apps/server/src/index.ts project ls                       # List registered projects
+npx tsx apps/server/src/index.ts thread ls                        # List threads
+npx tsx apps/server/src/index.ts workflow ls                      # Inspect and run multi-agent DAG workflows
+npx tsx apps/server/src/index.ts handoff <from> <to>              # Hand off thread context + shared memory
 ```
 
 ## Data & Configuration
@@ -191,8 +200,9 @@ Data directory precedence: `--data-dir` → `CONFLUX_HOME` → project-scoped `.
 ## Development & Verification
 
 ```bash
-npm run build                            # Build shared → server → web
+npm run build                            # Build shared → plugin-sdk → server → web
 npm run package:desktop                  # Package Tauri v2 installers for current OS
+npm run hooks:install                    # Run once per clone: auto-refresh desktop bundle after merges
 npm test -w apps/server                  # Server test suite
 npm run test:process-e2e -w apps/server  # Process-level E2E (run serially)
 npm test -w apps/web                     # Web unit tests
@@ -208,6 +218,7 @@ npm run capture:screens                  # Regenerate isolated README screenshot
 
 | Document | Contents |
 | --- | --- |
+| [Plugins & Native SDK Guide](en/guide/plugins-and-sdk.md) | `@conflux/plugin-sdk`, `ToolRegistry`, and Native SDK parity matrix |
 | [Machine setup](SETUP.md) | From-scratch dev environment checklist (bilingual) |
 | [Migration guide](MIGRATION.md) | Legacy directory and environment variable migration |
 | [Troubleshooting](TROUBLESHOOTING.md) | Ports, database, MCP, and data recovery |

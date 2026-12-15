@@ -1,0 +1,609 @@
+import { useCallback, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import type {
+  RuntimeId,
+  RuntimeMcpPermissionMode,
+  RuntimeMcpServerConfig,
+  RuntimeMcpServerState,
+  RuntimeMcpServerStatus,
+} from "@conflux/shared";
+import { Loader2, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { api } from "../api";
+import { useThreadRuntimeMcp } from "../hooks";
+import { AnchoredPopover } from "./AnchoredPopover";
+
+const STATE_LABELS: Record<RuntimeMcpServerState, string> = {
+  connected: "已连接",
+  failed: "连接失败",
+  "needs-auth": "需要授权",
+  pending: "连接中",
+  disabled: "已停用",
+};
+
+/** Permission-mode options for one server (Claude only). */
+const PERMISSION_MODE_OPTIONS: Array<{ value: RuntimeMcpPermissionMode; label: string }> = [
+  { value: null, label: "继承" },
+  { value: "default", label: "默认询问" },
+  { value: "auto", label: "自动分类" },
+];
+
+type DotTone = "success" | "warning" | "danger" | "muted";
+
+const DOT_CLASSES: Record<DotTone, string> = {
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-danger",
+  muted: "bg-ink/20",
+};
+
+/** One server's badge: status is written out, the dot only repeats it. */
+export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; dot: DotTone } {
+  switch (status) {
+    case "connected":
+      return { label: STATE_LABELS.connected, dot: "success" };
+    case "failed":
+      return { label: STATE_LABELS.failed, dot: "danger" };
+    case "needs-auth":
+      return { label: STATE_LABELS["needs-auth"], dot: "warning" };
+    case "pending":
+      return { label: STATE_LABELS.pending, dot: "warning" };
+    default:
+      return { label: STATE_LABELS.disabled, dot: "muted" };
+  }
+}
+
+export interface McpOverallHealth {
+  /** Servers that are up right now (disabled ones are neither up nor broken). */
+  connected: number;
+  /** Servers the user may need to act on (failed, pending, or waiting for auth). */
+  attention: number;
+  level: "ok" | "warning" | "danger" | "empty";
+}
+
+/** Roll-up for the pill's dot: green when everything is up, red on a failure, amber otherwise. */
+export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallHealth {
+  let connected = 0;
+  let attention = 0;
+  let failed = 0;
+  for (const server of servers) {
+    if (server.status === "connected") connected += 1;
+    else if (server.status === "disabled") continue;
+    else {
+      attention += 1;
+      if (server.status === "failed") failed += 1;
+    }
+  }
+  return {
+    connected,
+    attention,
+    level:
+      attention === 0
+        ? connected > 0
+          ? "ok"
+          : "empty"
+        : failed > 0
+          ? "danger"
+          : "warning",
+  };
+}
+
+const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
+  ok: "success",
+  danger: "danger",
+  warning: "warning",
+  empty: "muted",
+};
+
+interface RuntimeMcpPopoverProps {
+  threadId: string;
+  /** Only live managed sessions expose runtime MCP status. */
+  enabled: boolean;
+  /** Runtime of the thread: Claude gains dynamic servers + permission modes, Codex gains reload/OAuth. */
+  runtime?: RuntimeId | null;
+}
+
+/** One pending dynamic-server row of the "添加 MCP" form. */
+interface DraftServer {
+  name: string;
+  type: "stdio" | "http";
+  command: string;
+  url: string;
+}
+
+const EMPTY_DRAFT: DraftServer = { name: "", type: "stdio", command: "", url: "" };
+
+/**
+ * Composer pill with the live session's MCP health and a frosted-glass panel to
+ * reconnect/reload servers, enable/disable them, manage dynamic servers and
+ * per-server permission overrides (Claude), and start OAuth logins.
+ */
+export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopoverProps) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  // While the panel is open its status refreshes itself: connections can drop
+  // or come back without Conflux being told.
+  const mcpQuery = useThreadRuntimeMcp(threadId, enabled, open);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [draft, setDraft] = useState<DraftServer>(EMPTY_DRAFT);
+  // Names this panel added dynamically: only they can be removed again —
+  // servers from settings files or plugins are managed by their owners.
+  const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>({});
+  const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>({});
+
+  const isClaude = runtime === "claude";
+  const isCodex = runtime === "codex";
+  const close = useCallback(() => setOpen(false), []);
+
+  const servers = mcpQuery.data?.servers ?? [];
+  const supported = (mcpQuery.data?.supported ?? false) || servers.length > 0;
+  const health = mcpOverallHealth(servers);
+  const statusError = mcpQuery.data?.error ?? null;
+  // "Could not read the status" is its own state: not healthy, not "no servers".
+  const dotTone = statusError ? "muted" : HEALTH_DOT[health.level];
+
+  const refresh = () => void qc.invalidateQueries({ queryKey: ["thread-mcp-servers", threadId] });
+
+  const run = async (
+    key: string,
+    action: () => Promise<unknown>,
+    successMessage: string,
+  ): Promise<boolean> => {
+    if (busyKey !== null) return false;
+    setBusyKey(key);
+    setError(null);
+    setNotice(null);
+    try {
+      await action();
+      setNotice(successMessage);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setBusyKey(null);
+      refresh();
+    }
+  };
+
+  /** Replace the session's dynamic server set with the panel's current one. */
+  const applyDynamicServers = async (
+    next: Record<string, RuntimeMcpServerConfig>,
+    successMessage: string,
+  ): Promise<boolean> => {
+    return run(
+      "set-servers",
+      async () => {
+        const res = await api.setThreadMcpServers(threadId, next);
+        if (!res.supported) throw new Error("当前会话不支持动态设置 MCP 服务器");
+        if (res.error) throw new Error(res.error);
+        setDynamicServers(next);
+        const failed = Object.entries(res.errors);
+        if (failed.length > 0) {
+          setError(failed.map(([name, msg]) => `${name}: ${msg}`).join("；"));
+        }
+        return res;
+      },
+      successMessage,
+    );
+  };
+
+  const submitDraft = () => {
+    const name = draft.name.trim();
+    if (!name) {
+      setError("请输入服务器名称");
+      return;
+    }
+    const config: RuntimeMcpServerConfig =
+      draft.type === "stdio"
+        ? (() => {
+            const [command, ...args] = draft.command.trim().split(/\s+/).filter(Boolean);
+            return { type: "stdio", command, args };
+          })()
+        : { type: draft.type, url: draft.url.trim() };
+    if (config.type === "stdio" && !config.command) {
+      setError("请输入启动命令，例如 npx -y @modelcontextprotocol/server-filesystem");
+      return;
+    }
+    if (config.type !== "stdio" && !config.url?.trim()) {
+      setError("请输入服务器 URL");
+      return;
+    }
+    void applyDynamicServers(
+      { ...dynamicServers, [name]: config },
+      `已添加 ${name}`,
+    ).then((ok) => {
+      if (ok) {
+        setDraft(EMPTY_DRAFT);
+        setShowAddForm(false);
+      }
+    });
+  };
+
+  if (!enabled || !mcpQuery.data || !supported) return null;
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="runtime-mcp-pill"
+        data-health={health.level}
+        aria-label="MCP 服务器"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={
+          statusError
+            ? "MCP 服务器：暂时无法读取状态"
+            : servers.length === 0
+              ? "MCP 服务器：无"
+              : `MCP 服务器：${health.connected}/${servers.length} 已连接${
+                  health.attention > 0 ? `，${health.attention} 个需要处理` : ""
+                }`
+        }
+        onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (open) return;
+          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
+          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+        }`}
+      >
+        <Plug className="h-3.5 w-3.5" />
+        <span
+          data-testid="runtime-mcp-dot"
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_CLASSES[dotTone]}`}
+        />
+        <span>MCP</span>
+      </button>
+
+      <AnchoredPopover
+        open={open}
+        onClose={close}
+        anchorRef={triggerRef}
+        ariaLabel="MCP 服务器"
+        testId="runtime-mcp-popover"
+        align="right"
+        width={320}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-semibold text-ink">MCP 服务器</div>
+            <div className="mt-0.5 text-2xs text-ink-muted">
+              {statusError
+                ? "暂时无法读取状态"
+                : servers.length === 0
+                  ? "该会话没有 MCP 服务器"
+                  : `${health.connected} / ${servers.length} 已连接${
+                      health.attention > 0 ? `，${health.attention} 个需要处理` : ""
+                    }`}
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="mcp-reload-skills-btn"
+            disabled={busyKey !== null}
+            onClick={() =>
+              void run(
+                "skills",
+                () => api.reloadThreadSkills(threadId).then((res) => {
+                  if (!res.supported) throw new Error("当前会话不支持热重载 Skills");
+                  void qc.invalidateQueries({ queryKey: ["thread-commands", threadId] });
+                  return res;
+                }),
+                "Skills 已重载",
+              )
+            }
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong bg-paper px-2.5 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+          >
+            {busyKey === "skills" ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3 w-3" />
+            )}
+            重载 Skills
+          </button>
+        </div>
+
+        {statusError && (
+          <div
+            role="alert"
+            data-testid="runtime-mcp-status-error"
+            className="mt-2 flex items-start justify-between gap-2 rounded-lg bg-warning-soft px-2.5 py-1.5 text-2xs text-warning"
+          >
+            <span className="min-w-0 flex-1 break-all">无法读取 MCP 状态：{statusError}</span>
+            <button
+              type="button"
+              data-testid="mcp-retry-btn"
+              disabled={busyKey !== null || mcpQuery.isFetching}
+              onClick={refresh}
+              className="shrink-0 rounded-full px-2 font-medium text-ink underline-offset-2 transition-colors hover:text-ink-muted disabled:opacity-45"
+            >
+              重试
+            </button>
+          </div>
+        )}
+        {error && (
+          <div role="alert" className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
+            {error}
+          </div>
+        )}
+        {notice && !error && (
+          <div className="mt-2 rounded-lg bg-success-soft px-2.5 py-1.5 text-2xs text-success">{notice}</div>
+        )}
+
+        {servers.length > 0 && (
+          <ul className="mt-2.5 space-y-1" data-testid="runtime-mcp-server-list">
+            {servers.map((server) => {
+              const badge = mcpServerBadge(server.status);
+              const enabledOn = server.status !== "disabled";
+              const rowBusy = busyKey === server.name;
+              return (
+                <li
+                  key={server.name}
+                  data-testid={`runtime-mcp-server-${server.name}`}
+                  className="rounded-xl px-2.5 py-2 transition-colors hover:bg-tile"
+                >
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_CLASSES[badge.dot]}`}
+                    />
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink" title={server.name}>
+                      {server.name}
+                    </span>
+                    <span className="shrink-0 text-2xs text-ink-muted">{badge.label}</span>
+                    {isClaude && (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabledOn}
+                        aria-label={`${enabledOn ? "停用" : "启用"} ${server.name}`}
+                        data-testid={`mcp-toggle-${server.name}`}
+                        disabled={rowBusy}
+                        onClick={() =>
+                          void run(
+                            server.name,
+                            () => api.toggleThreadMcpServer(threadId, server.name, !enabledOn),
+                            `${server.name} 已${enabledOn ? "停用" : "启用"}`,
+                          )
+                        }
+                        className={`relative h-4 w-7 shrink-0 rounded-full transition-colors disabled:opacity-45 ${
+                          enabledOn ? "bg-accent" : "bg-tile-active"
+                        }`}
+                      >
+                        <span
+                          className={`absolute left-0.5 top-0.5 h-3 w-3 rounded-full transition-transform ${
+                            enabledOn ? "translate-x-3 bg-on-accent" : "translate-x-0 bg-ink"
+                          }`}
+                        />
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 pl-3.5">
+                    <span className="min-w-0 flex-1 truncate text-2xs text-ink-faint">
+                      {[
+                        server.tools && server.tools.length > 0 ? `${server.tools.length} 个工具` : null,
+                        server.source ? `来源 ${server.source}` : null,
+                        server.server_version ? `v${server.server_version}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join("，") || "无工具信息"}
+                    </span>
+                    {server.status === "needs-auth" && (
+                      <button
+                        type="button"
+                        data-testid={`mcp-oauth-${server.name}`}
+                        disabled={busyKey !== null}
+                        onClick={() =>
+                          void run(
+                            server.name,
+                            async () => {
+                              const res = await api.mcpServerOauthLogin(threadId, server.name);
+                              if (!res.supported) throw new Error("当前会话不支持 MCP OAuth 登录");
+                              if (res.authorization_url) {
+                                try {
+                                  const parsed = new URL(res.authorization_url);
+                                  if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+                                    window.open(parsed.href, "_blank", "noopener,noreferrer");
+                                  }
+                                } catch {
+                                  // ignore unsafe/malformed OAuth URL
+                                }
+                              }
+                              return res;
+                            },
+                            "已发起 OAuth 登录（请在浏览器完成授权）",
+                          )
+                        }
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-warning/60 px-2 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-45"
+                      >
+                        {rowBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plug className="h-3 w-3" />}
+                        OAuth 登录
+                      </button>
+                    )}
+                    {server.status !== "disabled" && (
+                      <button
+                        type="button"
+                        data-testid={`mcp-reconnect-${server.name}`}
+                        disabled={busyKey !== null}
+                        onClick={() =>
+                          void run(
+                            server.name,
+                            () => api.reconnectThreadMcpServer(threadId, server.name),
+                            isCodex ? `已重载 MCP 配置` : `${server.name} 已重连`,
+                          )
+                        }
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+                      >
+                        {rowBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                        {isCodex ? "重载配置" : "重连"}
+                      </button>
+                    )}
+                    {isClaude && dynamicServers[server.name] && (
+                      <button
+                        type="button"
+                        data-testid={`mcp-remove-${server.name}`}
+                        disabled={busyKey !== null}
+                        aria-label={`移除 ${server.name}`}
+                        onClick={() => {
+                          const next = { ...dynamicServers };
+                          delete next[server.name];
+                          void applyDynamicServers(next, `已移除 ${server.name}`);
+                        }}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-45"
+                      >
+                        {rowBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+                        移除
+                      </button>
+                    )}
+                  </div>
+                  {isClaude && server.status !== "disabled" && (
+                    <div className="mt-1 flex items-center gap-1.5 pl-3.5" data-testid={`mcp-permission-${server.name}`}>
+                      <span className="shrink-0 text-2xs text-ink-faint">权限</span>
+                      <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
+                        {PERMISSION_MODE_OPTIONS.map((opt) => {
+                          const active = (permissionModes[server.name] ?? null) === opt.value;
+                          return (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              data-testid={`mcp-permission-${server.name}-${opt.label}`}
+                              disabled={busyKey !== null}
+                              onClick={() =>
+                                void run(
+                                  `perm-${server.name}`,
+                                async () => {
+                                  const res = await api.setThreadMcpPermissionMode(
+                                    threadId,
+                                    server.name,
+                                    opt.value,
+                                  );
+                                  if (!res.supported) throw new Error("当前会话不支持按服务器设置权限模式");
+                                  setPermissionModes((prev) => ({ ...prev, [server.name]: opt.value }));
+                                  return res;
+                                },
+                                `${server.name} 权限已设为${opt.label}`,
+                                )
+                              }
+                              className={`px-1.5 py-0.5 text-2xs transition-colors ${
+                                active ? "bg-tile-active font-medium text-ink" : "text-ink-faint hover:text-ink"
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {server.error && (
+                    <div
+                      data-testid={`mcp-error-${server.name}`}
+                      className="mt-1 ml-3.5 line-clamp-2 whitespace-pre-wrap break-all font-mono text-2xs text-danger"
+                      title={server.error}
+                    >
+                      {server.error}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {isClaude && (
+          <div className="mt-2.5 border-t border-line/60 pt-2">
+            {showAddForm ? (
+              <div className="space-y-1.5" data-testid="mcp-add-form">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    data-testid="mcp-add-name"
+                    value={draft.name}
+                    onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+                    placeholder="名称（如 filesystem）"
+                    className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                  />
+                  <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
+                    {(["stdio", "http"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        data-testid={`mcp-add-type-${t}`}
+                        onClick={() => setDraft((d) => ({ ...d, type: t }))}
+                        className={`px-2 py-0.5 text-2xs transition-colors ${
+                          draft.type === t ? "bg-tile-active font-medium text-ink" : "text-ink-faint hover:text-ink"
+                        }`}
+                      >
+                        {t === "stdio" ? "命令" : "URL"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {draft.type === "stdio" ? (
+                  <input
+                    type="text"
+                    data-testid="mcp-add-command"
+                    value={draft.command}
+                    onChange={(e) => setDraft((d) => ({ ...d, command: e.target.value }))}
+                    placeholder="启动命令，如 npx -y @modelcontextprotocol/server-filesystem /tmp"
+                    className="h-7 w-full rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    data-testid="mcp-add-url"
+                    value={draft.url}
+                    onChange={(e) => setDraft((d) => ({ ...d, url: e.target.value }))}
+                    placeholder="https://example.com/mcp"
+                    className="h-7 w-full rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                  />
+                )}
+                <div className="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="mcp-add-cancel"
+                    onClick={() => {
+                      setShowAddForm(false);
+                      setDraft(EMPTY_DRAFT);
+                    }}
+                    className="h-6 rounded-full px-2 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mcp-add-submit"
+                    disabled={busyKey !== null}
+                    onClick={() => submitDraft()}
+                    className="inline-flex h-6 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+                  >
+                    {busyKey === "set-servers" ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                    添加
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="mcp-add-btn"
+                onClick={() => setShowAddForm(true)}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+              >
+                <Plus className="h-3 w-3" />
+                添加 MCP
+              </button>
+            )}
+          </div>
+        )}
+      </AnchoredPopover>
+    </>
+  );
+}

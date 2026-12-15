@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { RuntimeId, RuntimeSettings } from "@conflux/shared";
+import type {
+  RuntimeAgentDefinition,
+  RuntimeId,
+  RuntimeSettings,
+  ThinkingDisplayMode,
+} from "@conflux/shared";
 import type { DB } from "./db.js";
 
 const SETTINGS_KEY = "runtime_settings";
@@ -150,6 +155,24 @@ export interface ThreadLaunchSpec {
   model: string | null;
   instructions: string | null;
   extra_env: string | null;
+  /** Session approval/permission mode forwarded on launch (Claude `permissionMode`, Codex `approvalPolicy`). */
+  approval_mode?: string | null;
+  /** Main agent to run as (Claude `options.agent`, Antigravity `agy acp --agent`). */
+  agent?: string | null;
+  /** Extra subagent definitions for the runtime (Claude `options.agents`). */
+  agents?: Record<string, RuntimeAgentDefinition> | null;
+  /** Session guardrails (Claude `options.maxBudgetUsd` / `maxTurns` / `fallbackModel`). */
+  max_budget_usd?: number | null;
+  max_turns?: number | null;
+  fallback_model?: string | null;
+  /** Thinking display mode requested at launch (Claude `options.thinking.display`). */
+  thinking_display?: ThinkingDisplayMode | null;
+  /** Extra workspace directories (Claude `options.additionalDirectories`, ACP `--add-dir`). */
+  additional_directories?: string[] | null;
+  /** Runtime-level sandboxing (Claude `options.sandbox.enabled`, ACP `--sandbox`). */
+  sandbox_enabled?: boolean;
+  /** JSON Schema constraining final output (Claude `options.outputFormat`, ACP `--json-schema`). */
+  output_schema?: Record<string, unknown> | null;
 }
 
 export function buildThreadEnv(

@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 35;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -112,8 +112,15 @@ export function publicError(error: unknown, context: PublicErrorContext = {}): P
   if (rawStatus === 403 || /not owner|not the addressee/i.test(rawMessage)) {
     return { code: "FORBIDDEN", message: safePublicMessage(rawMessage, "无权执行此操作。") };
   }
+  if (value.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
+    return {
+      code: "BAD_REQUEST",
+      message: "请求体过大：请缩小内容后重试（图片单张不超过 10MB）。",
+    };
+  }
   if (
     rawStatus === 400 ||
+    rawStatus === 413 ||
     rawStatus === 422 ||
     /\bmissing\b|cannot ask yourself|must be /i.test(rawMessage)
   ) {
@@ -169,6 +176,17 @@ CREATE TABLE IF NOT EXISTS agent_threads (
   active_turn_id         TEXT,
   pid                    INTEGER,
   mica_pane_id           INTEGER,
+  agent                  TEXT,
+  tag                    TEXT,
+  archived               INTEGER NOT NULL DEFAULT 0,
+  -- Session guardrails & workspace scope (Claude options + ACP flags).
+  max_budget_usd         REAL,
+  max_turns              INTEGER,
+  fallback_model         TEXT,
+  thinking_display       TEXT,
+  additional_dirs_json   TEXT,
+  sandbox_enabled        INTEGER NOT NULL DEFAULT 0,
+  output_schema_json     TEXT,
   parent_thread_id       TEXT REFERENCES agent_threads(id) ON DELETE SET NULL,
   last_synced_context_id INTEGER NOT NULL DEFAULT 0,
   last_seen_at           TEXT NOT NULL,
@@ -203,6 +221,8 @@ CREATE TABLE IF NOT EXISTS thread_checkpoints (
   tree_sha   TEXT NOT NULL,
   commit_sha TEXT NOT NULL,
   summary    TEXT,
+  -- Runtime-assigned id of the user message that opened the turn; anchors file-level rewind.
+  provider_message_id TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON thread_checkpoints(thread_id, id DESC);
@@ -368,6 +388,9 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
   target_thread_id TEXT,
   prompt_template TEXT NOT NULL DEFAULT '',
   include_handoff INTEGER NOT NULL DEFAULT 0,
+  tool_name       TEXT,
+  tool_input_json TEXT,
+  output_schema_json TEXT,
   status          TEXT NOT NULL DEFAULT 'pending',
   message_id      INTEGER REFERENCES messages(id) ON DELETE SET NULL,
   output          TEXT,
@@ -447,6 +470,52 @@ CREATE TABLE IF NOT EXISTS delegations (
 );
 CREATE INDEX IF NOT EXISTS idx_delegations_thread_run ON delegations(thread_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_delegations_parent_created ON delegations(parent_thread_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS plugin_states (
+  plugin_id TEXT PRIMARY KEY,
+  scope     TEXT NOT NULL,
+  project_id INTEGER,
+  enabled   INTEGER NOT NULL DEFAULT 1,
+  trusted   INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_settings (
+  plugin_id  TEXT NOT NULL,
+  key        TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  is_secret  INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plugin_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS tool_policies (
+  tool_name      TEXT PRIMARY KEY,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  expose_to_mcp  INTEGER NOT NULL DEFAULT 1,
+  always_trusted INTEGER NOT NULL DEFAULT 0,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tool_invocations (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  tool_name      TEXT NOT NULL,
+  caller_kind    TEXT NOT NULL,
+  thread_id      TEXT,
+  status         TEXT NOT NULL,
+  decision        TEXT,
+  input_summary  TEXT,
+  output_summary TEXT,
+  error_message  TEXT,
+  error_code     TEXT,
+  duration_ms    INTEGER,
+  created_at     TEXT NOT NULL,
+  completed_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_tool ON tool_invocations(tool_name, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_status ON tool_invocations(status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_tool_invocations_thread ON tool_invocations(thread_id, id DESC);
 `;
 
 export function openDb(config: Config): DB {
@@ -509,6 +578,48 @@ export function openDb(config: Config): DB {
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
     }
+    // Main agent the thread runs as (Claude options.agent / agy acp --agent).
+    if (!threadCols.has("agent")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN agent TEXT`);
+    }
+    // Free-form user tag surfaced as a badge and synced to the SDK session.
+    if (!threadCols.has("tag")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN tag TEXT`);
+    }
+    // Soft archive: the row and transcript stay on disk but lists hide it.
+    if (!threadCols.has("archived")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
+    }
+    // Session guardrails (budget/turns/fallback/thinking display), extra
+    // workspace directories, runtime sandboxing and the optional structured-
+    // output schema — all nullable so pre-existing rows keep runtime defaults.
+    if (!threadCols.has("max_budget_usd")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN max_budget_usd REAL`);
+    }
+    if (!threadCols.has("max_turns")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN max_turns INTEGER`);
+    }
+    if (!threadCols.has("fallback_model")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN fallback_model TEXT`);
+    }
+    if (!threadCols.has("thinking_display")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN thinking_display TEXT`);
+    }
+    if (!threadCols.has("additional_dirs_json")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN additional_dirs_json TEXT`);
+    }
+    if (!threadCols.has("sandbox_enabled")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN sandbox_enabled INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!threadCols.has("output_schema_json")) {
+      db.exec(`ALTER TABLE agent_threads ADD COLUMN output_schema_json TEXT`);
+    }
+    const checkpointCols = new Set(
+      (db.pragma("table_info(thread_checkpoints)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!checkpointCols.has("provider_message_id")) {
+      db.exec(`ALTER TABLE thread_checkpoints ADD COLUMN provider_message_id TEXT`);
+    }
     const msgCols = new Set(
       (db.pragma("table_info(messages)") as Array<{ name: string }>).map((c) => c.name),
     );
@@ -517,6 +628,20 @@ export function openDb(config: Config): DB {
     }
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
+    }
+    const workflowStepCols = new Set(
+      (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    // Deterministic tool steps: namespaced tool + interpolated JSON input.
+    if (!workflowStepCols.has("tool_name")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_name TEXT`);
+    }
+    if (!workflowStepCols.has("tool_input_json")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
+    }
+    // Agent steps may pin a JSON Schema their final output is constrained to.
+    if (!workflowStepCols.has("output_schema_json")) {
+      db.exec(`ALTER TABLE workflow_steps ADD COLUMN output_schema_json TEXT`);
     }
     const edgeCols = new Set(
       (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),

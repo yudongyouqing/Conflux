@@ -350,6 +350,7 @@ test("claude session without sessions/*.json still resolves the real cwd from tr
           cwd: repo,
           timestamp: new Date().toISOString(),
         }),
+        ...Array.from({ length: 65 }, () => JSON.stringify({ type: "system", message: "tail" })),
       ].join("\n") + "\n",
     );
     touch(transcript);
@@ -409,6 +410,10 @@ test("coordinator layers 24h sessions into agent_threads, archives older ones, a
       "sessions older than 24h stay out of the main list",
     );
 
+    const catalog = coordinator.searchArchivedSessions("", undefined, 12, { includeRecent: true, catalog: true });
+    const passive = catalog.find(s => s.external_session_id === freshId);
+    assert.equal(passive?.already_imported, false, "passively observed sessions can still be imported");
+    assert.equal(passive?.online, true);
     const archived = coordinator.searchArchivedSessions("两天前");
     assert.ok(
       archived.some((s) => s.external_session_id === oldId),

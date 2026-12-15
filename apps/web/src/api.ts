@@ -21,9 +21,15 @@ import {
   type Graph,
   type HandoffResult,
   type IncomingCallMode,
+  type RuntimeAgentDefinition,
+  type RuntimeMcpPermissionMode,
+  type RuntimeMcpServerConfig,
+  type RuntimePrewarmResponse,
   type ManagedDeliveryMode,
   type Message,
   type MicaBadgeState,
+  type PromptAttachment,
+  type PromptAttachmentMimeType,
   type MicaDomainInfo,
   type MicaOpenMode,
   type MicaPaneInfo,
@@ -32,9 +38,29 @@ import {
   type MicaSplitDirection,
   type MicaStatusResponse,
   type PrDetailResponse,
+  type PrListResponse,
+  type PrSummary,
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
+  type CreatePluginThemeRequest,
+  type CreatePluginThemeResponse,
+  type DeletePluginResponse,
+  type PluginInventoryResponse,
+  type PluginCommandRunRequest,
+  type PluginCommandRunResponse,
+  type PluginCommandsResponse,
+  type PluginSettingsResponse,
+  type PluginViewRenderResponse,
+  type PluginViewsResponse,
+  type ReloadPluginResponse,
+  type TogglePluginRequest,
+  type TogglePluginResponse,
+  type TrustPluginRequest,
+  type TrustPluginResponse,
+  type UpdatePluginSettingsRequest,
+  type UpdatePluginThemeRequest,
+  type UpdatePluginThemeResponse,
   type Room,
   type RoomTask,
   type RuntimeId,
@@ -43,15 +69,46 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type ToolApprovalDecision,
+  type ToolApprovalDecideResponse,
+  type ToolInvokeRequest,
+  type ToolInvokeResponse,
+  type ToolInvocationsResponse,
+  type ToolInventoryResponse,
+  type PendingToolApproval,
+  type ToolPolicyUpdateRequest,
+  type ToolPolicyUpdateResponse,
   type ThreadApproval,
+  type ThreadAgentsResponse,
+  type ThreadBackgroundTasksResponse,
+  type ThreadCompactResponse,
+  type ThreadAccountResponse,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
   type ThreadCommandsResponse,
+  type ThreadContextUsageResponse,
   type ThreadDetailResponse,
+  type ThreadAttachmentUploadResponse,
   type ThreadEvent,
   type ThreadExportResponse,
+  type ThreadForkResponse,
+  type ThreadMcpOauthLoginResponse,
+  type ThreadMcpPermissionModeResponse,
+  type ThreadMcpResourceResponse,
+  type ThreadMcpServerActionResponse,
+  type ThreadMcpSetServersResponse,
+  type ThreadRevertResponse,
+  type ThreadReviewResponse,
+  type ThreadShellResponse,
+  type ThreadSubagentsResponse,
+  type ThreadMcpServersResponse,
+  type ThreadReloadSkillsResponse,
+  type ThreadRewindFilesRequest,
+  type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadStopTaskResponse,
   type ThreadTranscriptResponse,
+  type SubagentMessagesResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
   type WorkflowDefinition,
@@ -219,9 +276,60 @@ export const api = {
     branch_name?: string | null;
     pr_number?: number | string | null;
     initial_prompt?: string | null;
+    agent?: string | null;
+    agents?: Record<string, RuntimeAgentDefinition> | null;
+    max_budget_usd?: number | null;
+    max_turns?: number | null;
+    fallback_model?: string | null;
+    thinking_display?: string | null;
+    additional_dirs?: string[] | null;
+    sandbox_enabled?: boolean;
+    output_schema?: Record<string, unknown> | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
+  getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  startThreadReview: (
+    id: string,
+    target:
+      | { type: "uncommitted" }
+      | { type: "base_branch"; branch: string }
+      | { type: "commit"; sha: string }
+      | { type: "custom"; instructions: string },
+  ) =>
+    request<ThreadReviewResponse>(`/threads/${id}/review`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+  setThreadThinking: (
+    id: string,
+    body: {
+      max_thinking_tokens?: number | null;
+      thinking_display?: "summarized" | "omitted" | "highlights" | null;
+    },
+  ) =>
+    request<{ ok: boolean; supported: boolean; thread: AgentThread }>(`/threads/${id}/thinking`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  applyThreadFlagSettings: (id: string, settings: Record<string, unknown>) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/flag-settings`, {
+      method: "POST",
+      body: JSON.stringify({ settings }),
+    }),
+  respondElicitation: (
+    threadId: string,
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ) =>
+    request<{ ok: true }>(
+      `/threads/${threadId}/elicitations/${encodeURIComponent(requestId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action, ...(content ? { content } : {}) }),
+      },
+    ),
   deleteThread: (id: string, removeWorktree = false) =>
     request<{ ok: boolean }>(`/threads/${id}?remove_worktree=${removeWorktree ? "1" : "0"}`, {
       method: "DELETE",
@@ -232,7 +340,13 @@ export const api = {
     request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
   sendPrompt: (
     id: string,
-    body: { prompt: string; delivery_mode?: ManagedDeliveryMode; room_id?: number | null },
+    body: {
+      prompt: string;
+      delivery_mode?: ManagedDeliveryMode;
+      room_id?: number | null;
+      /** References to images already uploaded through `uploadThreadAttachment`. */
+      attachments?: PromptAttachment[];
+    },
   ) =>
     request<{ run: ThreadRun | null; steered?: boolean }>(`/threads/${id}/prompt`, {
       method: "POST",
@@ -258,6 +372,11 @@ export const api = {
     request<{ thread: AgentThread }>(`/threads/${id}/approval-mode`, {
       method: "POST",
       body: JSON.stringify({ approval_mode }),
+    }),
+  renameThread: (id: string, name: string) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/name`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
     }),
   forkAndHandoff: (
     id: string,
@@ -325,12 +444,13 @@ export const api = {
     q: string,
     runtime?: string,
     limit = 50,
-    opts?: { dir?: string; includeRecent?: boolean; days?: number },
+    opts?: { dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean },
   ) => {
     const qs = new URLSearchParams();
     if (q) qs.set("q", q);
     if (runtime) qs.set("runtime", runtime);
     if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.catalog) qs.set("catalog", "1");
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
@@ -375,8 +495,12 @@ export const api = {
     }),
   pushGitBranch: (threadId: string) =>
     request<GitPushResult>(`/threads/${threadId}/git/push`, { method: "POST" }),
-  getPrDetail: (threadId: string) =>
-    request<PrDetailResponse>(`/threads/${threadId}/git/pr-detail`),
+  listPulls: (threadId: string, limit: number) =>
+    request<PrListResponse>("/threads/" + threadId + "/git/pulls?limit=" + limit),
+  projectPull: (projectId: number, number: number) =>
+    request<PrSummary>("/projects/" + projectId + "/git/pulls/" + number),
+  getPrDetail: (threadId: string, number?: number) =>
+    request<PrDetailResponse>(`/threads/${threadId}/git/pr-detail` + (number ? "?number=" + number : "")),
   createWorktreePr: (
     threadId: string,
     body: { title?: string; body?: string; draft?: boolean } = {},
@@ -606,6 +730,89 @@ export const api = {
       body: JSON.stringify({ skill_dir }),
     }),
 
+  // Plugin System: discovery, enable/disable, UI theme create/edit/delete
+  listPlugins: () => request<PluginInventoryResponse>("/plugins"),
+  rescanPlugins: () => request<PluginInventoryResponse>("/plugins/rescan", { method: "POST" }),
+  togglePlugin: (id: string, body: TogglePluginRequest) =>
+    request<TogglePluginResponse>(`/plugins/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createPluginTheme: (body: CreatePluginThemeRequest) =>
+    request<CreatePluginThemeResponse>("/plugins/themes/create", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updatePluginTheme: (id: string, body: UpdatePluginThemeRequest) =>
+    request<UpdatePluginThemeResponse>(`/plugins/${encodeURIComponent(id)}/theme`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deletePlugin: (id: string) =>
+    request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  trustPlugin: (id: string, body: TrustPluginRequest) =>
+    request<TrustPluginResponse>(`/plugins/${encodeURIComponent(id)}/trust`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  reloadPlugin: (id: string) =>
+    request<ReloadPluginResponse>(`/plugins/${encodeURIComponent(id)}/reload`, { method: "POST" }),
+  getPluginSettings: (id: string) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`),
+  updatePluginSettings: (id: string, body: UpdatePluginSettingsRequest) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  // Plugin System: commands & lightweight views
+  listPluginCommands: () => request<PluginCommandsResponse>("/plugins/commands"),
+  runPluginCommand: (pluginId: string, name: string, body: PluginCommandRunRequest = {}) =>
+    request<PluginCommandRunResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/commands/${encodeURIComponent(name)}/run`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  listPluginViews: () => request<PluginViewsResponse>("/plugins/views"),
+  getPluginViewRender: (pluginId: string, viewId: string, workdir?: string | null) => {
+    const qs = new URLSearchParams();
+    if (workdir) qs.set("workdir", workdir);
+    return request<PluginViewRenderResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/render${
+        qs.toString() ? `?${qs.toString()}` : ""
+      }`,
+    );
+  },
+  pluginViewAssetUrl: (pluginId: string, viewId: string) =>
+    `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/asset`,
+
+  // Tool System: inventory, policy governance, invocation & 3-tier approvals
+  listTools: () => request<ToolInventoryResponse>("/tools"),
+  updateToolPolicy: (name: string, body: ToolPolicyUpdateRequest) =>
+    request<ToolPolicyUpdateResponse>(`/tools/${encodeURIComponent(name)}/policy`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  invokeTool: (name: string, body: ToolInvokeRequest) =>
+    request<ToolInvokeResponse>(`/tools/${encodeURIComponent(name)}/invoke`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listToolInvocations: (
+    opts: { tool_name?: string; status?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.tool_name !== undefined) qs.set("tool_name", opts.tool_name);
+    if (opts.status) qs.set("status", opts.status);
+    if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+    return request<ToolInvocationsResponse>(`/tools/invocations${qs.toString() ? `?${qs.toString()}` : ""}`);
+  },
+  listToolApprovals: () => request<{ approvals: PendingToolApproval[] }>("/tools/approvals"),
+  decideToolApproval: (id: number, decision: ToolApprovalDecision) =>
+    request<ToolApprovalDecideResponse>(`/tools/approvals/${id}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    }),
+
   // Native `/` Slash Commands & Skills discovery / execution
   getThreadCommands: (threadId: string) =>
     request<ThreadCommandsResponse>(`/threads/${threadId}/commands`),
@@ -614,4 +821,121 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+
+  // Context usage, compaction, runtime MCP & skills, background tasks, rewind
+  getThreadContextUsage: (id: string) =>
+    request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
+  compactThread: (id: string) =>
+    request<ThreadCompactResponse>(`/threads/${id}/compact`, { method: "POST" }),
+  getThreadMcpServers: (id: string) =>
+    request<ThreadMcpServersResponse>(`/threads/${id}/mcp-servers`),
+  reconnectThreadMcpServer: (id: string, name: string) =>
+    request<ThreadMcpServerActionResponse>(
+      `/threads/${id}/mcp-servers/${encodeURIComponent(name)}/reconnect`,
+      { method: "POST" },
+    ),
+  toggleThreadMcpServer: (id: string, name: string, enabled: boolean) =>
+    request<ThreadMcpServerActionResponse>(
+      `/threads/${id}/mcp-servers/${encodeURIComponent(name)}/toggle`,
+      { method: "POST", body: JSON.stringify({ enabled }) },
+    ),
+  reloadThreadSkills: (id: string) =>
+    request<ThreadReloadSkillsResponse>(`/threads/${id}/reload-skills`, { method: "POST" }),
+  stopThreadTask: (id: string, taskId: string) =>
+    request<ThreadStopTaskResponse>(`/threads/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {
+      method: "POST",
+    }),
+  /** One-click backgrounding of foreground tasks (Ctrl+B semantics). */
+  backgroundThreadTasks: (id: string, toolUseId?: string) =>
+    request<ThreadBackgroundTasksResponse>(`/threads/${id}/tasks/background`, {
+      method: "POST",
+      body: JSON.stringify(toolUseId ? { tool_use_id: toolUseId } : {}),
+    }),
+  getThreadAgents: (id: string) =>
+    request<ThreadAgentsResponse>(`/threads/${id}/agents`),
+  getThreadSubagents: (id: string) =>
+    request<ThreadSubagentsResponse>(`/threads/${id}/subagents`),
+  getThreadSubagentMessages: (id: string, agentId: string) =>
+    request<SubagentMessagesResponse>(
+      `/threads/${id}/subagents/${encodeURIComponent(agentId)}/messages`,
+    ),
+  setThreadMcpServers: (id: string, servers: Record<string, RuntimeMcpServerConfig>) =>
+    request<ThreadMcpSetServersResponse>(`/threads/${id}/mcp/servers`, {
+      method: "PUT",
+      body: JSON.stringify({ servers }),
+    }),
+  setThreadMcpPermissionMode: (
+    id: string,
+    name: string,
+    mode: RuntimeMcpPermissionMode,
+  ) =>
+    request<ThreadMcpPermissionModeResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/permission-mode`,
+      { method: "POST", body: JSON.stringify({ mode }) },
+    ),
+  mcpServerOauthLogin: (id: string, name: string) =>
+    request<ThreadMcpOauthLoginResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/oauth-login`,
+      { method: "POST" },
+    ),
+  readThreadMcpResource: (id: string, name: string, uri: string) =>
+    request<ThreadMcpResourceResponse>(
+      `/threads/${id}/mcp/servers/${encodeURIComponent(name)}/resource?uri=${encodeURIComponent(uri)}`,
+    ),
+  tagThread: (id: string, tag: string | null) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/tag`, {
+      method: "POST",
+      body: JSON.stringify({ tag }),
+    }),
+  setThreadArchived: (id: string, archived: boolean) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ archived }),
+    }),
+  revertThreadTurns: (id: string, numTurns = 1) =>
+    request<ThreadRevertResponse>(`/threads/${id}/revert`, {
+      method: "POST",
+      body: JSON.stringify({ num_turns: numTurns }),
+    }),
+  runThreadShell: (id: string, command: string, timeoutMs?: number | null) =>
+    request<ThreadShellResponse>(`/threads/${id}/shell`, {
+      method: "POST",
+      body: JSON.stringify({ command, ...(timeoutMs != null ? { timeout_ms: timeoutMs } : {}) }),
+    }),
+  forkThread: (
+    id: string,
+    body: { native_fork?: boolean; up_to_message_id?: string | null; name?: string | null } = {},
+  ) =>
+    request<ThreadForkResponse>(`/threads/${id}/fork`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listArchivedWorkspaceThreads: () =>
+    request<{ threads: AgentThread[] }>("/threads?include_archived=1"),
+  prewarmRuntime: (body: { cwd?: string; model?: string } = {}) =>
+    request<RuntimePrewarmResponse>("/runtime/prewarm", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  rewindThreadFiles: (id: string, body: ThreadRewindFilesRequest) =>
+    request<ThreadRewindFilesResponse>(`/threads/${id}/rewind-files`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  // Multimodal image attachments
+  uploadThreadAttachment: (
+    id: string,
+    attachment: { name?: string; mime_type: PromptAttachmentMimeType; data_base64: string },
+  ) =>
+    request<ThreadAttachmentUploadResponse>(`/threads/${id}/attachments`, {
+      method: "POST",
+      body: JSON.stringify({ attachment: { type: "image", ...attachment } }),
+    }),
+  /** Release an upload that was never sent. Images already part of history are kept. */
+  deleteThreadAttachment: (id: string, file: string) =>
+    request<{ ok: boolean; removed: boolean }>(
+      `/threads/${id}/attachments/${encodeURIComponent(file)}`,
+      { method: "DELETE" },
+    ),
 };

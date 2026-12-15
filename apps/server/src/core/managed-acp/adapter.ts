@@ -1,4 +1,5 @@
 import { dirname } from "node:path";
+import { clipTail, LIVE_TOOL_OUTPUT_MAX_CHARS, type ThreadContextUsage } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { DB } from "../db.js";
 import {
@@ -75,6 +76,72 @@ function extractUpdateText(update: Record<string, unknown>): string | null {
   return null;
 }
 
+/**
+ * Text and terminal output attached to a tool call (ACP `content` blocks plus
+ * the terminal blocks Antigravity emits), bounded to the tail.
+ */
+export function extractToolOutput(contentBlocks: unknown): { text: string; truncated: boolean } | null {
+  if (!Array.isArray(contentBlocks)) return null;
+  const parts: string[] = [];
+  for (const block of contentBlocks) {
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    const rec = block as Record<string, unknown>;
+    if (rec.type === "content" && rec.content && typeof rec.content === "object" && !Array.isArray(rec.content)) {
+      const inner = rec.content as Record<string, unknown>;
+      if (inner.type === "text" && typeof inner.text === "string" && inner.text) parts.push(inner.text);
+      continue;
+    }
+    if (typeof rec.output === "string" && rec.output) {
+      parts.push(rec.output);
+    } else if (typeof rec.text === "string" && rec.text && rec.type !== "diff") {
+      parts.push(rec.text);
+    }
+  }
+  if (parts.length === 0) return null;
+  return clipTail(parts.join("\n"), LIVE_TOOL_OUTPUT_MAX_CHARS);
+}
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Normalize ACP `usage_update` or Antigravity `_meta.antigravity.turnUsage`
+ * onto Conflux's shared `ThreadContextUsage` shape.
+ */
+export function normalizeAcpUsage(raw: unknown, updatedAt = new Date().toISOString()): ThreadContextUsage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const inputTokens = finiteCount(rec.inputTokens ?? rec.input_tokens ?? rec.promptTokens ?? rec.prompt_tokens);
+  const outputTokens = finiteCount(rec.outputTokens ?? rec.output_tokens ?? rec.completionTokens ?? rec.completion_tokens);
+  const cachedTokens = finiteCount(rec.cachedReadTokens ?? rec.cachedInputTokens ?? rec.cached_tokens);
+  const used = finiteCount(rec.used ?? rec.totalTokens ?? rec.total_tokens);
+  const totalTokens =
+    used ??
+    (inputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedTokens ?? 0)
+      : undefined);
+  const contextWindow = finiteCount(rec.size ?? rec.contextWindow ?? rec.context_window ?? rec.maxTokens);
+  if (totalTokens === undefined && contextWindow === undefined) return null;
+  const total = totalTokens ?? 0;
+  const max = contextWindow && contextWindow > 0 ? contextWindow : null;
+  const percentUsed =
+    max !== null ? Math.min(100, Math.round((total / max) * 1000) / 10) : null;
+  const costObj = rec.cost && typeof rec.cost === "object" ? (rec.cost as Record<string, unknown>) : null;
+  const costUsd = finiteCount(costObj?.amount ?? rec.costUsd ?? rec.total_cost_usd);
+  return {
+    total_tokens: total,
+    context_window: max,
+    percent_used: percentUsed,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cachedTokens,
+    total_cost_usd: costUsd,
+    categories: [],
+    updated_at: updatedAt,
+  };
+}
+
 export function defaultAcpLaunch(
   db: DB,
   spec: ThreadLaunchSpec,
@@ -95,6 +162,22 @@ export function defaultAcpLaunch(
       args = env.ACP_ARGS.split(/\s+/).filter(Boolean);
     }
   }
+  // Antigravity selects its main agent with a CLI flag; enforce identifier safety
+  // so a leading `-` can never inject arbitrary CLI flags.
+  const agent = spec.agent?.trim();
+  if (agent && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(agent)) {
+    args = [...args, "--agent", agent];
+  }
+  // Extra workspace directories: repeatable flag pairs, bounded and deduped.
+  const extraDirs = [...new Set((spec.additional_directories ?? []).map((d) => d.trim()).filter(Boolean))].slice(0, 16);
+  for (const dir of extraDirs) {
+    args = [...args, "--add-dir", dir.slice(0, 1024)];
+  }
+  if (spec.sandbox_enabled === true) {
+    args = [...args, "--sandbox"];
+  }
+  // Note: `agy acp` does not accept `--json-schema` (root `agy` print-mode only);
+  // passing it makes `agy acp` reject the flag and exit immediately.
 
   return {
     executable,
@@ -184,6 +267,9 @@ export function createAcpAdapter(opts: {
         sessionId: threadId,
         text: input.text,
         clientMessageId: input.clientMessageId,
+        ...(input.attachments && input.attachments.length > 0
+          ? { attachments: input.attachments }
+          : {}),
       })) as { turnId?: string };
       if (!started?.turnId) throw new Error("ACP turn/start returned no turnId");
       return started.turnId;
@@ -206,8 +292,57 @@ export function createAcpAdapter(opts: {
       return res?.ok === true;
     },
 
+    async setMode(conn, threadId, mode) {
+      const res = (await conn.request("acp/set_mode", { sessionId: threadId, mode })) as {
+        ok?: boolean;
+      };
+      return res?.ok === true;
+    },
+
+    async discoverModels(conn) {
+      try {
+        const res = (await conn.request("acp/models")) as {
+          models?: string[];
+          modelOptions?: Array<{ id: string; name?: string; efforts?: string[]; default_effort?: string | null }>;
+          activeModel?: string | null;
+          activeEffort?: string | null;
+        };
+        const models = Array.isArray(res?.models)
+          ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : [];
+        const modelOptions = Array.isArray(res?.modelOptions) ? res.modelOptions : undefined;
+        const activeModel =
+          typeof res?.activeModel === "string" && res.activeModel.trim()
+            ? res.activeModel.trim()
+            : null;
+        const activeEffort =
+          typeof res?.activeEffort === "string" && res.activeEffort.trim()
+            ? res.activeEffort.trim()
+            : null;
+        if (models.length === 0 && !activeModel && !activeEffort) return null;
+        return { models, modelOptions, activeModel, activeEffort };
+      } catch {
+        return null;
+      }
+    },
+
     async interrupt(conn, threadId, turnId) {
       await conn.request("acp/turn_cancel", { sessionId: threadId, turnId });
+    },
+
+    async closeSession(conn, threadId) {
+      await conn.request("acp/session_close", { sessionId: threadId });
+    },
+
+    async forkProviderSession(conn, threadId) {
+      try {
+        const res = (await conn.request("acp/session_fork", { sessionId: threadId })) as {
+          sessionId?: string | null;
+        } | null;
+        return typeof res?.sessionId === "string" && res.sessionId ? res.sessionId : null;
+      } catch {
+        return null;
+      }
     },
 
     formatApprovalResponse(decision, extra) {
@@ -271,6 +406,7 @@ export function createAcpAdapter(opts: {
         const status = typeof p.status === "string" ? p.status : "completed";
         const errorMessage = typeof p.errorMessage === "string" ? p.errorMessage : null;
         const finalText = typeof p.finalText === "string" && p.finalText.trim() ? p.finalText.trim() : null;
+        const usage = normalizeAcpUsage(p.usage);
         return {
           type: status === "failed" ? "error" : "status",
           payload: {
@@ -281,6 +417,7 @@ export function createAcpAdapter(opts: {
           turnId,
           agentText: finalText,
           turnCompleted: { turnId, status, errorMessage },
+          ...(usage ? { usage } : {}),
         };
       }
 
@@ -323,13 +460,26 @@ export function createAcpAdapter(opts: {
             (b): b is Record<string, unknown> =>
               Boolean(b && typeof b === "object" && (b as { type?: string }).type === "diff"),
           );
+          const output = extractToolOutput(contentBlocks);
+          const rawStatus = typeof update.status === "string" ? update.status : "";
+          const terminal =
+            rawStatus === "completed" ||
+            rawStatus === "failed" ||
+            rawStatus === "cancelled" ||
+            rawStatus === "canceled";
           return {
             type: "tool",
+            // Output streamed on a still-running tool is progress: publish it
+            // live only. The terminal update carries the final output and persists.
+            ...(kind === "tool_call_update" && !terminal && output ? { ephemeral: true } : {}),
             payload: {
               phase: kind === "tool_call" ? "start" : String(update.status ?? "update"),
               ...(typeof update.toolCallId === "string" ? { toolCallId: update.toolCallId } : {}),
               ...(typeof update.title === "string" ? { title: trimCap(update.title, 300) } : {}),
               ...(typeof update.kind === "string" ? { kind: update.kind } : {}),
+              ...(output
+                ? { output: output.text, ...(output.truncated ? { outputTruncated: true } : {}) }
+                : {}),
               ...(diffBlock
                 ? {
                     diff: {
@@ -356,6 +506,51 @@ export function createAcpAdapter(opts: {
             turnId,
             agentText: null,
             turnCompleted: null,
+          };
+        }
+
+        if (kind === "usage_update") {
+          const usage = normalizeAcpUsage(update);
+          if (!usage) return null;
+          return {
+            type: "status",
+            payload: { phase: "token_usage" },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
+            usage,
+          };
+        }
+
+        if (kind === "current_mode_update" && typeof update.currentModeId === "string" && update.currentModeId) {
+          return {
+            type: "status",
+            payload: {
+              phase: "runtime_notice",
+              modeId: update.currentModeId.slice(0, 64),
+              text: `模式已切换为 ${update.currentModeId.slice(0, 64)}`,
+            },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
+          };
+        }
+
+        if (kind === "session_info_update") {
+          const title = trimCap(update.title, 200);
+          if (!title) return null;
+          return {
+            type: "status",
+            payload: {
+              phase: "session_info_updated",
+              title,
+            },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
           };
         }
       }

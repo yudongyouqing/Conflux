@@ -1,4 +1,12 @@
+import { clipTail, type ThreadRateLimitInfo } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
+
+/** Upper bound for one streamed command-output chunk carried in a live frame. */
+const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
+/** Upper bound for one streamed turn-level diff snapshot. */
+const DIFF_MAX_CHARS = 64 * 1024;
+/** Upper bound for one streamed plan delta. */
+const PLAN_DELTA_MAX_CHARS = 16 * 1024;
 
 /**
  * Normalize official app-server notifications into Conflux's replayable
@@ -11,13 +19,151 @@ import type { ManagedEventType } from "../managed/adapter.js";
  * would duplicate it).
  */
 
-type EventBody = { type: ManagedEventType; payload: Record<string, unknown> };
+type EventBody = {
+  type: ManagedEventType;
+  payload: Record<string, unknown>;
+  /** High-frequency progress: published live only, never persisted. */
+  ephemeral?: true;
+};
+
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
+ * two windows (primary/secondary) become separate entries keyed by the limit
+ * id so the UI can label them; a snapshot reporting `rateLimitReachedType`
+ * reads as rejected, a high utilization as allowed_warning.
+ */
+function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
+  const p = (params ?? {}) as {
+    rateLimits?: unknown;
+  };
+  const snap = isRecord(p.rateLimits) ? p.rateLimits : isRecord(params) ? (params as Record<string, unknown>) : null;
+  if (!snap) return null;
+  const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
+  const reachedType =
+    typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0
+      ? snap.rateLimitReachedType
+      : null;
+  const out: ThreadRateLimitInfo[] = [];
+  for (const slot of ["primary", "secondary"] as const) {
+    const win = isRecord(snap[slot]) ? snap[slot] : null;
+    if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) continue;
+    const utilization = Math.max(0, Math.min(100, win.usedPercent));
+    const rawReset =
+      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
+        ? win.resetsAt
+        : null;
+    const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
+    out.push({
+      status:
+        reachedType !== null && (reachedType === slot || utilization >= 100)
+          ? "rejected"
+          : utilization >= 80
+            ? "allowed_warning"
+            : "allowed",
+      rate_limit_type: `${limitId}_${slot}`,
+      utilization,
+      resets_at: resetsAtMs,
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/** One `HookRunSummary` projected onto the canonical hook frame payload. */
+function hookEvent(params: unknown, phase: "started" | "completed"): EventBody | null {
+  const p = (params ?? {}) as { run?: unknown; threadId?: unknown; turnId?: unknown };
+  const run = isRecord(p.run) ? p.run : null;
+  if (!run) return null;
+  const hookId = typeof run.id === "string" ? run.id : "";
+  const hookName = typeof run.eventName === "string" ? run.eventName : "";
+  if (!hookId && !hookName) return null;
+  const payload: Record<string, unknown> = {
+    phase: "hook",
+    hookPhase: phase,
+    ...(hookId ? { hookId } : {}),
+    ...(hookName ? { hookName } : {}),
+  };
+  const statusMessage = typeof run.statusMessage === "string" ? run.statusMessage : "";
+  if (phase === "completed") {
+    if (typeof run.status === "string") payload.outcome = run.status;
+    if (statusMessage) payload.text = statusMessage.slice(0, 600);
+  } else if (statusMessage) {
+    payload.text = statusMessage.slice(0, 600);
+  }
+  return { type: "status", payload, ephemeral: true };
+}
+
+/**
+ * `thread/tokenUsage/updated` → token usage snapshot. `lastTokenUsage` is the
+ * context of the most recent request (what the window gauge measures) while the
+ * top-level total is the running sum across the session.
+ */
+function tokenUsageEvent(params: unknown): EventBody | null {
+  const p = (params ?? {}) as { tokenUsage?: unknown; token_usage?: unknown };
+  const usage = isRecord(p.tokenUsage)
+    ? p.tokenUsage
+    : isRecord(p.token_usage)
+      ? p.token_usage
+      : isRecord(params)
+        ? (params as Record<string, unknown>)
+        : null;
+  if (!usage) return null;
+  const last = isRecord(usage.lastTokenUsage)
+    ? usage.lastTokenUsage
+    : isRecord(usage.last_token_usage)
+      ? usage.last_token_usage
+      : null;
+  const inputTokens =
+    finiteCount(last?.inputTokens) ?? finiteCount(last?.input_tokens);
+  const outputTokens =
+    finiteCount(last?.outputTokens) ?? finiteCount(last?.output_tokens);
+  const cachedInputTokens =
+    finiteCount(last?.cachedInputTokens) ?? finiteCount(last?.cached_input_tokens);
+  const breakdown = [inputTokens, outputTokens, cachedInputTokens];
+  const totalTokens =
+    finiteCount(last?.totalTokens) ??
+    finiteCount(last?.total_tokens) ??
+    (breakdown.every((v) => v !== undefined)
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedInputTokens ?? 0)
+      : undefined);
+  const cumulativeTokens = finiteCount(usage.totalTokens) ?? finiteCount(usage.total_tokens);
+  const contextWindow =
+    finiteCount(usage.modelContextWindow) ??
+    finiteCount(usage.model_context_window) ??
+    finiteCount(usage.contextWindow);
+  if (totalTokens === undefined && cumulativeTokens === undefined && contextWindow === undefined) {
+    return null;
+  }
+  return {
+    type: "status",
+    payload: {
+      phase: "token_usage",
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      ...(cumulativeTokens !== undefined ? { cumulativeTokens } : {}),
+      ...(contextWindow !== undefined && contextWindow > 0 ? { contextWindow } : {}),
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    },
+    ephemeral: true,
+  };
+}
+
 
 /** Return the normalized event for a notification, or null to ignore. */
 export function normalizeNotification(method: string, params: unknown): EventBody | null {
   switch (method) {
     case "thread/started":
       return { type: "status", payload: { phase: "thread_started" } };
+    case "thread/compacted":
+      return { type: "status", payload: { phase: "compacted", text: "上下文已完成压缩" } };
     case "turn/started":
       return { type: "status", payload: { phase: "turn_started" } };
     case "turn/completed":
@@ -59,18 +205,286 @@ export function normalizeNotification(method: string, params: unknown): EventBod
       }
       return { type: "status", payload: { phase, itemId: item.id, itemType: item.type } };
     }
+    case "turn/plan/updated": {
+      const p = (params ?? {}) as {
+        explanation?: unknown;
+        plan?: Array<{ step?: unknown; status?: unknown }>;
+      };
+      const rawPlan = Array.isArray(p.plan) ? p.plan : [];
+      const entries = rawPlan
+        .filter((item): item is { step: string; status?: unknown } => typeof item?.step === "string" && item.step.trim().length > 0)
+        .map((item) => ({
+          content: item.step.trim(),
+          status: normalizeCodexPlanStatus(item.status),
+        }));
+      return {
+        type: "status",
+        payload: {
+          phase: "plan",
+          entries,
+          ...(typeof p.explanation === "string" && p.explanation.trim()
+            ? { explanation: p.explanation.trim() }
+            : {}),
+        },
+      };
+    }
     case "item/agentMessage/delta": {
       const p = params as { delta?: unknown } | null;
+      const delta = typeof p?.delta === "string" ? p.delta : "";
+      if (!delta) return null;
+      // Display-only: `item/completed` carries the whole message and is persisted.
+      return { type: "text", payload: { phase: "delta", delta }, ephemeral: true };
+    }
+    case "item/commandExecution/outputDelta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
       return {
-        type: "text",
-        payload: { phase: "delta", delta: typeof p?.delta === "string" ? p.delta : "" },
+        type: "tool",
+        payload: {
+          phase: "output_delta",
+          itemId,
+          delta: clipTail(delta, OUTPUT_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
+      };
+    }
+    case "thread/tokenUsage/updated":
+      return tokenUsageEvent(params);
+    case "turn/diff/updated": {
+      const p = (params ?? {}) as { diff?: unknown };
+      const diff = typeof p.diff === "string" ? p.diff : "";
+      if (!diff) return null;
+      return {
+        type: "tool",
+        payload: {
+          phase: "diff",
+          diff: clipTail(diff, DIFF_MAX_CHARS).text,
+          ...(diff.length > DIFF_MAX_CHARS ? { diffTruncated: true } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/fileChange/outputDelta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
+      return {
+        type: "tool",
+        payload: {
+          phase: "output_delta",
+          itemId,
+          delta: clipTail(delta, OUTPUT_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/fileChange/patchUpdated": {
+      const p = (params ?? {}) as {
+        itemId?: unknown;
+        item_id?: unknown;
+        changes?: Array<{ path?: unknown; kind?: unknown; diff?: unknown }>;
+      };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const changes = Array.isArray(p.changes) ? p.changes : [];
+      if (!itemId || changes.length === 0) return null;
+      const paths = changes
+        .filter((c) => typeof c?.path === "string" && c.path)
+        .map((c) => (c.path as string).slice(0, 500))
+        .slice(0, 100);
+      const joinedDiff = changes
+        .map((c) => (typeof c?.diff === "string" ? c.diff : ""))
+        .filter(Boolean)
+        .join("\n");
+      return {
+        type: "tool",
+        payload: {
+          phase: "patch_updated",
+          itemId,
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(joinedDiff ? { diff: clipTail(joinedDiff, DIFF_MAX_CHARS).text } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "item/plan/delta": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; delta?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const delta = typeof p.delta === "string" ? p.delta : "";
+      if (!itemId || !delta) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "plan_delta",
+          itemId,
+          delta: clipTail(delta, PLAN_DELTA_MAX_CHARS).text,
+        },
+        ephemeral: true,
+      };
+    }
+    case "hook/started":
+      return hookEvent(params, "started");
+    case "hook/completed":
+      return hookEvent(params, "completed");
+    case "model/rerouted": {
+      const p = (params ?? {}) as { fromModel?: unknown; toModel?: unknown; reason?: unknown };
+      const from = typeof p.fromModel === "string" ? p.fromModel : "";
+      const to = typeof p.toModel === "string" ? p.toModel : "";
+      if (!from && !to) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "model_notice",
+          noticeType: "rerouted",
+          text: from && to ? `模型已由 ${from} 重路由到 ${to}` : "模型已被服务端重路由",
+          ...(from ? { fromModel: from.slice(0, 128) } : {}),
+          ...(to ? { toModel: to.slice(0, 128) } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "guardianWarning": {
+      const p = (params ?? {}) as { message?: unknown };
+      const message = typeof p.message === "string" ? p.message.trim() : "";
+      if (!message) return null;
+      return {
+        type: "status",
+        payload: { phase: "guardian_warning", text: message.slice(0, 600) },
+        ephemeral: true,
+      };
+    }
+    case "item/autoApprovalReview/started":
+    case "item/autoApprovalReview/completed": {
+      const p = (params ?? {}) as {
+        reviewId?: unknown;
+        review?: { riskLevel?: unknown; rationale?: unknown; status?: unknown };
+      };
+      const reviewId = typeof p.reviewId === "string" ? p.reviewId : "";
+      if (!reviewId) return null;
+      const review = isRecord(p.review) ? p.review : null;
+      const riskLevel = typeof review?.riskLevel === "string" ? review.riskLevel : "";
+      const rationale = typeof review?.rationale === "string" ? review.rationale : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "auto_approval_review",
+          reviewPhase: method === "item/autoApprovalReview/started" ? "started" : "completed",
+          reviewId,
+          ...(riskLevel ? { riskLevel: riskLevel.slice(0, 32) } : {}),
+          ...(rationale ? { text: rationale.slice(0, 400) } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "autoApprovalReview/strictReviewRequired": {
+      const p = (params ?? {}) as { message?: unknown; rationale?: unknown };
+      const text =
+        typeof p.message === "string" && p.message.trim()
+          ? p.message.trim()
+          : typeof p.rationale === "string" && p.rationale.trim()
+            ? p.rationale.trim()
+            : "高风险操作需要严格审查确认";
+      return {
+        type: "status",
+        payload: { phase: "auto_approval_review", reviewPhase: "strict_required", text: text.slice(0, 400) },
+        ephemeral: true,
+      };
+    }
+    case "item/mcpToolCall/progress": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; message?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const message = typeof p.message === "string" ? p.message.trim() : "";
+      if (!itemId || !message) return null;
+      return {
+        type: "tool",
+        payload: { phase: "progress", itemId, name: message.slice(0, 200) },
+        ephemeral: true,
+      };
+    }
+    case "mcpServer/oauthLogin/completed": {
+      const p = (params ?? {}) as { name?: unknown; success?: unknown; error?: unknown };
+      const serverName = typeof p.name === "string" ? p.name.slice(0, 128) : "";
+      const success = p.success === true;
+      const errText = typeof p.error === "string" && p.error.trim() ? p.error.trim().slice(0, 300) : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "elicitation_complete",
+          serverName,
+          success,
+          text: success
+            ? `MCP ${serverName || "服务"} OAuth 授权已完成`
+            : `MCP ${serverName || "服务"} OAuth 授权失败${errText ? `：${errText}` : ""}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "mcpServer/startupStatus/updated": {
+      const p = (params ?? {}) as { name?: unknown; status?: unknown; error?: unknown };
+      const serverName = typeof p.name === "string" ? p.name.slice(0, 128) : "";
+      const status = typeof p.status === "string" ? p.status.slice(0, 64) : "";
+      if (!serverName && !status) return null;
+      const errText = typeof p.error === "string" && p.error.trim() ? ` (${p.error.trim().slice(0, 200)})` : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "mcp_status",
+          serverName,
+          status,
+          text: `MCP ${serverName || "服务"}: ${status || "updated"}${errText}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "warning":
+    case "configWarning":
+    case "deprecationNotice": {
+      const p = (params ?? {}) as { message?: unknown; summary?: unknown; details?: unknown };
+      const msg =
+        (typeof p.message === "string" && p.message.trim()) ||
+        (typeof p.summary === "string" && p.summary.trim()) ||
+        (typeof p.details === "string" && p.details.trim()) ||
+        "";
+      if (!msg) return null;
+      return {
+        type: "status",
+        payload: { phase: "runtime_notice", noticeKind: method, text: msg.slice(0, 600) },
+        ephemeral: true,
+      };
+    }
+    case "account/updated": {
+      const p = (params ?? {}) as { authMode?: unknown; planType?: unknown };
+      const authMode = typeof p.authMode === "string" ? p.authMode : "";
+      const planType = typeof p.planType === "string" ? p.planType : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "account_updated",
+          text: `账号状态已更新${planType ? ` (${planType})` : authMode ? ` (${authMode})` : ""}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "account/rateLimits/updated": {
+      const limits = rateLimitsFromSnapshot(params);
+      if (!limits) return null;
+      // The executor folds this into the live usage snapshot like Claude's
+      // rate_limit_event frames.
+      return {
+        type: "status",
+        payload: { phase: "rate_limit", rate_limits: limits },
+        ephemeral: true,
       };
     }
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta":
       // Reasoning stream is deliberately NOT persisted (privacy + replay
-      // size); acknowledging it as a status blip keeps ordering debuggable.
-      return { type: "status", payload: { phase: "reasoning_delta" } };
+      // size); the acknowledgement is live-only too, so a long reasoning pass
+      // cannot flood the event log with empty blips.
+      return { type: "status", payload: { phase: "reasoning_delta" }, ephemeral: true };
     case "error": {
       const p = params as { error?: { message?: unknown }; willRetry?: unknown } | null;
       return {
@@ -84,6 +498,13 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     default:
       return null;
   }
+}
+
+function normalizeCodexPlanStatus(raw: unknown): "pending" | "in_progress" | "completed" {
+  const s = typeof raw === "string" ? raw.toLowerCase().replace(/[^a-z]/g, "") : "";
+  if (s === "completed" || s === "done") return "completed";
+  if (s === "inprogress" || s === "running" || s === "active") return "in_progress";
+  return "pending";
 }
 
 function terminalEvent(params: unknown): EventBody {

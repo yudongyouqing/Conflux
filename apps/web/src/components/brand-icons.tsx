@@ -1,5 +1,5 @@
 /**
- * Brand and runtime glyphs (monochrome — parent supplies identity color).
+ * Brand and runtime glyphs. Antigravity uses its full-color brand mark.
  */
 
 export function ConfluxLogo({ size = 18, className }: { size?: number; className?: string }) {
@@ -39,12 +39,8 @@ export function OpenAIIcon({ size = 14, className }: { size?: number; className?
 }
 
 export function AntigravityIcon({ size = 14, className }: { size?: number; className?: string }) {
-  return (
-    <svg role="img" viewBox="0 0 24 24" width={size} height={size} className={className} fill="currentColor" aria-hidden="true">
-      <title>Antigravity</title>
-      <path d="M12 2L3 20.5h4.2l1.8-4h6l1.8 4H21L12 2zm0 6.7l2 4.5h-4l2-4.5z" />
-    </svg>
-  );
+  // Source: https://antigravity.google/assets/image/antigravity-logo.png
+  return <img src="/antigravity.png" width={size} height={size} className={className} alt="" />;
 }
 
 export function AcpIcon({ size = 14, className }: { size?: number; className?: string }) {
@@ -67,8 +63,8 @@ export function RuntimeGlyph({ runtime, size = 14, className }: { runtime: strin
 export function runtimeBaseLabel(runtime: string): string {
   if (runtime === "claude") return "Claude Code";
   if (runtime === "codex") return "Codex";
-  if (runtime === "antigravity") return "AGY";
-  if (runtime === "acp") return "ACP";
+  if (runtime === "antigravity") return "Antigravity";
+  if (runtime === "acp") return "自定义 ACP";
   return runtime;
 }
 
@@ -92,7 +88,7 @@ export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | nu
     if (sourceVariant === "antigravity-cli") return "AGY CLI";
     return "Antigravity";
   }
-  if (runtime === "acp") return "ACP";
+  if (runtime === "acp") return "自定义 ACP";
   return runtime;
 }
 

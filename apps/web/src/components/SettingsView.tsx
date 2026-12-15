@@ -1,10 +1,11 @@
+import { orderedAgents } from "../picker-utils";
 import { useEffect, useMemo, useState } from "react";
 import type {
   CliProbeEntry,
   DiscoveredProjectCandidate,
   Project,
+  ResolvedPluginTheme,
   RuntimeSettings,
-  TakeoverMode,
 } from "@conflux/shared";
 import {
   ArrowLeft,
@@ -15,9 +16,11 @@ import {
   Globe,
   Palette,
   Plus,
+  Puzzle,
   RefreshCw,
   Save,
   Search,
+  ShieldAlert,
   Terminal,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -28,7 +31,6 @@ import {
   useMicaStatus,
   useNetworkInfo,
   useSettings,
-  useTakeoverSettings,
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
 import { RuntimeBadge, RuntimeGlyph } from "./brand-icons";
@@ -38,6 +40,12 @@ type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "networ
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
   onSelectTheme: (themeName: string | null) => void;
+  /** Enabled plugin themes shown alongside built-ins; omit to hide the section. */
+  pluginThemes?: ResolvedPluginTheme[];
+  activePluginThemeId?: string | null;
+  onSelectPluginTheme?: (theme: ResolvedPluginTheme | null) => void;
+  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
+  onResetThemeSafeMode?: () => void;
   /** Project-directory curation props — provide all three to enable the Projects tab. */
   localHostname?: string;
   projects?: Project[];
@@ -96,6 +104,10 @@ function settingsEqual(a: RuntimeSettings | null, b: RuntimeSettings | null): bo
 export function SettingsView({
   cliProbes,
   onSelectTheme,
+  pluginThemes,
+  activePluginThemeId = null,
+  onSelectPluginTheme,
+  onResetThemeSafeMode,
   localHostname,
   projects,
   onRefreshWorkspace,
@@ -104,7 +116,6 @@ export function SettingsView({
   const qc = useQueryClient();
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
-  const takeoverQuery = useTakeoverSettings();
   const networkQuery = useNetworkInfo();
   const federationQuery = useFederationNodes();
 
@@ -112,17 +123,6 @@ export function SettingsView({
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
   );
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
-
-  const [takeoverMode, setTakeoverMode] = useState<TakeoverMode | null>(null);
-  const [takeoverSaving, setTakeoverSaving] = useState(false);
-  const effectiveTakeoverMode: TakeoverMode =
-    takeoverMode ?? takeoverQuery.data?.takeover_mode ?? "resume_wait";
-
-  useEffect(() => {
-    if (takeoverQuery.data?.takeover_mode && takeoverMode === null) {
-      setTakeoverMode(takeoverQuery.data.takeover_mode);
-    }
-  }, [takeoverQuery.data, takeoverMode]);
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
@@ -273,21 +273,6 @@ export function SettingsView({
     if (picked) {
       setCustomDirPath(picked);
       await handleAddCustomProject(picked);
-    }
-  };
-
-  const handleTakeoverModeChange = async (mode: TakeoverMode) => {
-    setTakeoverMode(mode);
-    setTakeoverSaving(true);
-    setNotice(null);
-    try {
-      await api.saveTakeoverSettings(mode);
-      void qc.invalidateQueries({ queryKey: ["takeover-settings"] });
-      setNotice(mode === "resume_wait" ? "接管策略：Resume 原会话" : "接管策略：Worktree 新开会话");
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTakeoverSaving(false);
     }
   };
 
@@ -653,6 +638,125 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
+
+                {/* Plugin themes contributed by enabled plugins */}
+                {pluginThemes && pluginThemes.length > 0 && (
+                  <div data-testid="settings-plugin-themes" className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
+                        插件主题
+                      </div>
+                      <span className="text-2xs text-ink-faint">来自已启用插件的 themes 贡献</span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                      {pluginThemes.map((theme) => {
+                        const selected = activePluginThemeId === theme.id;
+                        const c = theme.colors;
+                        return (
+                          <button
+                            key={theme.id}
+                            type="button"
+                            data-testid={`plugin-theme-preset-${theme.theme_id}`}
+                            onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
+                            className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                              selected
+                                ? "cfx-tactile border-accent bg-elev"
+                                : "border-line bg-paper hover:border-line-strong"
+                            }`}
+                          >
+                            <div
+                              aria-hidden="true"
+                              className="flex h-14 overflow-hidden rounded-md border border-line"
+                              style={{ background: c.surface }}
+                            >
+                              <div
+                                className="flex w-3 flex-col items-center gap-1 pt-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                                <span
+                                  className="h-1 w-1 rounded-full opacity-30"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div
+                                className="flex w-1/3 flex-col gap-1 p-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1 w-3/4 rounded-full opacity-45"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="h-1 w-full rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="h-1 w-2/3 rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div className="flex flex-1 flex-col justify-between p-1.5">
+                                <div className="space-y-1">
+                                  <span
+                                    className="block h-1 w-1/2 rounded-full opacity-50"
+                                    style={{ background: c.ink }}
+                                  />
+                                  <span
+                                    className="block h-1 w-5/6 rounded-full opacity-25"
+                                    style={{ background: c.ink }}
+                                  />
+                                </div>
+                                <span
+                                  className="h-1.5 w-6 self-end rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-1 px-0.5">
+                              <span className="truncate text-xs font-medium text-ink">
+                                {theme.label}
+                              </span>
+                              {selected && (
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                                  <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* One-click Safe Mode Reset for plugin theme recovery */}
+                {onResetThemeSafeMode && (
+                  <div
+                    data-testid="settings-theme-safe-mode"
+                    className="flex items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-ink">安全模式重置</div>
+                      <div className="mt-0.5 text-2xs text-ink-faint">
+                        插件自定义 CSS 破坏布局时，一键卸载并恢复内置默认主题。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="settings-theme-safe-mode-btn"
+                      onClick={onResetThemeSafeMode}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 text-2xs font-medium text-warning hover:bg-warning-soft/80"
+                    >
+                      <ShieldAlert className="h-3 w-3" />
+                      <span>重置默认主题</span>
+                    </button>
+                  </div>
+                )}
               </section>
             )}
 
@@ -807,76 +911,8 @@ export function SettingsView({
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">会话与护栏</h1>
                   <p className="mt-1 text-xs text-ink-faint">
-                    控制接管外部 CLI 会话的默认方式，以及多 Agent 自主互调的安全边界。
+                    控制多 Agent 自主互调的安全边界与防循环限制。
                   </p>
-                </div>
-
-                <div className="space-y-2.5">
-                  <div className="text-xs font-semibold text-ink">外部会话接管策略</div>
-                  <p className="text-2xs text-ink-faint">
-                    向本机探测到的 Claude / Codex / AGY 外部会话发消息时的默认动作。
-                  </p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-resume-wait"
-                      disabled={takeoverSaving}
-                      onClick={() => void handleTakeoverModeChange("resume_wait")}
-                      className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors ${
-                        effectiveTakeoverMode === "resume_wait"
-                          ? "cfx-tactile border-accent bg-elev"
-                          : "border-line bg-paper hover:border-line-strong"
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          effectiveTakeoverMode === "resume_wait"
-                            ? "border-accent"
-                            : "border-line-strong"
-                        }`}
-                      >
-                        {effectiveTakeoverMode === "resume_wait" && (
-                          <span className="h-2 w-2 rounded-full bg-accent" />
-                        )}
-                      </span>
-                      <div>
-                        <div className="text-xs font-medium text-ink">Resume 原会话</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                          沿用原目录与会话 ID 续聊；目标运行中时上锁等待结束，避免抢占。
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-worktree-fork"
-                      disabled={takeoverSaving}
-                      onClick={() => void handleTakeoverModeChange("worktree_fork")}
-                      className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors ${
-                        effectiveTakeoverMode === "worktree_fork"
-                          ? "cfx-tactile border-accent bg-elev"
-                          : "border-line bg-paper hover:border-line-strong"
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          effectiveTakeoverMode === "worktree_fork"
-                            ? "border-accent"
-                            : "border-line-strong"
-                        }`}
-                      >
-                        {effectiveTakeoverMode === "worktree_fork" && (
-                          <span className="h-2 w-2 rounded-full bg-accent" />
-                        )}
-                      </span>
-                      <div>
-                        <div className="text-xs font-medium text-ink">Worktree 新开会话</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                          在独立 Git Worktree 分叉新会话，不打扰正在运行的原终端。
-                        </div>
-                      </div>
-                    </button>
-                  </div>
                 </div>
 
                 {form && (
@@ -958,7 +994,7 @@ export function SettingsView({
                 </div>
 
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                  {cliProbes.map((p) => {
+                  {orderedAgents(cliProbes).map((p) => {
                     const pathKey = RUNTIME_PATH_KEYS[p.runtime];
                     const isOpen = Boolean(expandedRuntime[p.runtime]);
                     return (

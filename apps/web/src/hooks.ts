@@ -1,8 +1,38 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { MicaScreenFrame } from "@conflux/shared";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  AgentThread,
+  MicaScreenFrame,
+  ToolApprovalDecision,
+  ToolPolicyUpdateRequest,
+} from "@conflux/shared";
 import { api } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
+
+/**
+ * Warm React Query caches for a thread before the user finishes clicking it
+ * (triggered on sidebar hover / pointerdown and background warm-up).
+ */
+export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
+  void qc.prefetchQuery({
+    queryKey: ["thread-detail", thread.id],
+    queryFn: () => api.getThreadDetail(thread.id),
+    staleTime: 30_000,
+  });
+  if (thread.kind === "external" && thread.transcript_available) {
+    void qc.prefetchQuery({
+      queryKey: ["thread-transcript", thread.id],
+      queryFn: () => api.getThreadTranscript(thread.id),
+      staleTime: Infinity,
+    });
+  } else {
+    void qc.prefetchQuery({
+      queryKey: ["thread-events", thread.id],
+      queryFn: () => api.listThreadEvents(thread.id),
+      staleTime: 15_000,
+    });
+  }
+}
 
 /**
  * Use slow safety-net polling while `/live/events` SSE is connected (updates
@@ -58,7 +88,7 @@ export function useThreadDetail(threadId: string | null) {
     queryKey: ["thread-detail", threadId],
     queryFn: () => api.getThreadDetail(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 10_000,
+    staleTime: 30_000,
     refetchInterval,
   });
 }
@@ -69,7 +99,7 @@ export function useThreadEvents(threadId: string | null) {
     queryKey: ["thread-events", threadId],
     queryFn: () => api.listThreadEvents(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 5_000,
+    staleTime: 15_000,
     refetchInterval,
   });
 }
@@ -80,7 +110,7 @@ export function useThreadGitStatus(threadId: string | null) {
     queryKey: ["thread-git-status", threadId],
     queryFn: () => api.getGitStatus(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 10_000,
+    staleTime: 30_000,
     refetchInterval,
   });
 }
@@ -98,8 +128,8 @@ export function useThreadPrDetail(threadId: string | null) {
     queryKey: ["thread-pr-detail", threadId],
     queryFn: () => api.getPrDetail(threadId!),
     enabled: Boolean(threadId),
-    staleTime: 30_000,
-    refetchInterval: 30_000,
+    staleTime: 60_000,
+    refetchInterval: 60_000,
   });
 }
 
@@ -402,12 +432,179 @@ export function useSkillsInventory(enabled = true) {
   });
 }
 
+export function usePluginInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["plugins-inventory"],
+    queryFn: api.listPlugins,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+/** Masked settings view for one plugin (secret values never leave the server). */
+export function usePluginSettings(pluginId: string | null) {
+  return useQuery({
+    queryKey: ["plugin-settings", pluginId],
+    queryFn: () => api.getPluginSettings(pluginId as string),
+    enabled: pluginId !== null,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useToolInventory(enabled = true) {
+  return useQuery({
+    queryKey: ["tools-inventory"],
+    queryFn: api.listTools,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
+export function useToolApprovals(enabled = true) {
+  const refetchInterval = useAdaptiveRefetchInterval(30_000, 8_000);
+  return useQuery({
+    queryKey: ["tool-approvals"],
+    queryFn: api.listToolApprovals,
+    enabled,
+    staleTime: 5_000,
+    refetchInterval,
+    retry: false,
+  });
+}
+
+export function useToolInvocations(
+  opts: { tool_name?: string; status?: string; limit?: number } = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["tool-invocations", opts.tool_name ?? "", opts.status ?? "", opts.limit ?? 50],
+    queryFn: () => api.listToolInvocations(opts),
+    enabled,
+    staleTime: 5_000,
+    retry: false,
+  });
+}
+
+export function useUpdateToolPolicy() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { name: string; body: ToolPolicyUpdateRequest }) =>
+      api.updateToolPolicy(vars.name, vars.body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+    },
+  });
+}
+
+export function useInvokeTool() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { name: string; input: Record<string, unknown>; threadId?: string | null }) =>
+      api.invokeTool(vars.name, {
+        input: vars.input,
+        ...(vars.threadId ? { thread_id: vars.threadId } : {}),
+        async_approval: true,
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+      void qc.invalidateQueries({ queryKey: ["tool-approvals"] });
+      void qc.invalidateQueries({ queryKey: ["tool-invocations"] });
+    },
+  });
+}
+
+export function useDecideToolApproval() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (vars: { id: number; decision: ToolApprovalDecision }) =>
+      api.decideToolApproval(vars.id, vars.decision),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["tools-inventory"] });
+      void qc.invalidateQueries({ queryKey: ["tool-approvals"] });
+      void qc.invalidateQueries({ queryKey: ["tool-invocations"] });
+    },
+  });
+}
+
+/**
+ * Context-window usage, cost and rate limits. Live updates arrive as streamed
+ * frames that patch this cache directly; polling is only the SSE-outage fallback.
+ */
+export function useThreadContextUsage(threadId: string | null, enabled = true) {
+  const connected = useLiveEventsConnected();
+  return useQuery({
+    queryKey: ["thread-context-usage", threadId],
+    queryFn: () => api.getThreadContextUsage(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 5_000,
+    refetchInterval: connected ? false : 15_000,
+  });
+}
+
+/**
+ * Account summary and plan rate limits of the live session. Polled only while
+ * the account panel is open; the usage popover's own refresh button covers the rest.
+ */
+export function useThreadAccount(threadId: string | null, enabled = true, active = false) {
+  return useQuery({
+    queryKey: ["thread-account", threadId],
+    queryFn: () => api.getThreadAccount(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 15_000,
+    refetchInterval: active ? 30_000 : false,
+    retry: false,
+  });
+}
+
+/**
+ * Runtime MCP server states of a live session. Refreshed over SSE after a
+ * reconnect/toggle, and polled only while the panel is actually open.
+ */
+export function useThreadRuntimeMcp(threadId: string | null, enabled = true, active = false) {
+  return useQuery({
+    queryKey: ["thread-mcp-servers", threadId],
+    queryFn: () => api.getThreadMcpServers(threadId!),
+    enabled: Boolean(threadId) && enabled,
+    staleTime: 5_000,
+    refetchInterval: active ? 10_000 : false,
+    retry: false,
+  });
+}
+
 export function useThreadCommands(threadId: string | null, enabled = true) {
   return useQuery({
     queryKey: ["thread-commands", threadId],
     queryFn: () => api.getThreadCommands(threadId!),
     enabled: Boolean(threadId) && enabled,
+    staleTime: 60_000,
+  });
+}
+
+/** Lightweight views contributed by enabled executable plugins. */
+export function usePluginViews(enabled = true) {
+  return useQuery({
+    queryKey: ["plugin-views"],
+    queryFn: api.listPluginViews,
+    enabled,
     staleTime: 15_000,
+    retry: false,
+  });
+}
+
+/** Declarative view model for one plugin panel (re-rendered on demand). */
+export function usePluginViewModel(
+  key: { pluginId: string; viewId: string; workdir?: string | null } | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: ["plugin-view-model", key?.pluginId ?? "", key?.viewId ?? "", key?.workdir ?? ""],
+    queryFn: () => api.getPluginViewRender(key!.pluginId, key!.viewId, key?.workdir ?? null),
+    enabled: key !== null && enabled,
+    retry: false,
+    staleTime: 0,
   });
 }
 

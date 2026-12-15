@@ -14,7 +14,23 @@ export type ThreadKind = "managed" | "external";
 
 export type ThreadState = "idle" | "running" | "waiting_approval" | "stopped" | "error";
 
-export type ApprovalMode = "ask" | "auto";
+export type ApprovalMode =
+  | "ask"
+  | "auto"
+  | "default"
+  | "accept-edits"
+  | "acceptEdits"
+  | "plan"
+  | "bypassPermissions"
+  | "read-only"
+  | "full-access"
+  | (string & {});
+
+export interface CliModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
 
 export type IncomingCallMode = "auto" | "ask" | "dnd";
 
@@ -59,7 +75,7 @@ export type MessageStatus =
 
 export type RoomTaskStatus = "pending" | "running" | "done" | "failed";
 
-export type WorkflowStepKind = "agent" | "human_gate";
+export type WorkflowStepKind = "agent" | "human_gate" | "tool";
 
 export type WorkflowRunStatus =
   | "pending"
@@ -87,13 +103,23 @@ export type LiveEventType =
   | "room.message"
   | "room.task"
   | "workflow.updated"
+  | "workflow.run.created"
+  | "workflow.run.updated"
+  | "workflow.step.updated"
   | "context.updated"
   | "git.dirty"
   | "mica.updated"
   | "mica.screen_frame"
   | "session.lock_changed"
   | "transcript.delta"
-  | "federation.updated";
+  | "federation.updated"
+  | "plugin.updated"
+  | "tool.updated"
+  | "tool.approval.requested"
+  | "tool.approval.resolved"
+  | "tool.executed"
+  | "thread.elicitation.requested"
+  | "thread.elicitation.resolved";
 
 export interface Project {
   id: number;
@@ -185,6 +211,36 @@ export interface AgentThread {
   pending_approvals?: number;
   project_name?: string | null;
   room_ids?: number[];
+  /**
+   * Main agent the thread runs as, when the runtime supports one (Claude
+   * `options.agent`, Antigravity `agy acp --agent`). Null uses the runtime default.
+   */
+  agent?: string | null;
+  /**
+   * Extra subagent definitions handed to the runtime at session creation
+   * (Claude `options.agents`). Transient: present on creation responses, not
+   * persisted per turn.
+   */
+  agents?: Record<string, RuntimeAgentDefinition> | null;
+  /** Free-form user tag shown as a badge; null means untagged. */
+  tag?: string | null;
+  /** Soft archive flag: archived threads stay on disk but hide from lists. */
+  archived?: boolean;
+  /**
+   * Session guardrails (Claude `options.maxBudgetUsd` etc.). Null means the
+   * guardrail is off; the runtime's own defaults apply.
+   */
+  max_budget_usd?: number | null;
+  max_turns?: number | null;
+  fallback_model?: string | null;
+  /** How the runtime renders thinking blocks; `highlights` applies mid-session only. */
+  thinking_display?: ThinkingDisplayMode | null;
+  /** Extra workspace directories the runtime may access beyond `workdir`. */
+  additional_dirs?: string[] | null;
+  /** Runtime-level sandboxing (Claude `options.sandbox.enabled`). */
+  sandbox_enabled?: boolean;
+  /** Optional JSON Schema the runtime constrains final output to (Claude outputFormat). */
+  output_schema?: Record<string, unknown> | null;
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----
@@ -350,6 +406,7 @@ export interface ArchivedSessionSummary {
   last_activity_at: string;
   source_variant?: string | null;
   already_imported?: boolean;
+  online?: boolean;
 }
 
 export interface AgentTemplate {
@@ -415,6 +472,48 @@ export interface ThreadCheckpoint {
   commit_sha: string;
   summary: string | null;
   created_at: string;
+  /**
+   * Runtime-assigned id of the user message that opened the checkpointed turn.
+   * Present only when the live runtime exposes one; it anchors file-level rewind.
+   */
+  provider_message_id?: string | null;
+}
+
+export interface CliModelOption {
+  id: string;
+  name?: string;
+  efforts?: string[];
+  default_effort?: string | null;
+}
+
+/**
+ * Split a persisted `model` string (`"gemini-4-neon@high"` or `"@high"` or `"gpt-6.3-astra"`)
+ * into its base model id and optional reasoning/thinking effort level.
+ */
+export function splitModelEffort(raw: string | null | undefined): {
+  model: string;
+  effort: string;
+} {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { model: "", effort: "" };
+  const idx = trimmed.lastIndexOf("@");
+  if (idx < 0) return { model: trimmed, effort: "" };
+  return {
+    model: trimmed.slice(0, idx).trim(),
+    effort: trimmed.slice(idx + 1).trim(),
+  };
+}
+
+/**
+ * Combine an optional base model id and optional reasoning/thinking effort into
+ * the single persisted `thread.model` string (empty string means runtime default).
+ */
+export function joinModelEffort(model: string | null | undefined, effort: string | null | undefined): string {
+  const m = (model ?? "").trim();
+  const e = (effort ?? "").trim();
+  if (!m && !e) return "";
+  if (!e) return m;
+  return `${m}@${e}`;
 }
 
 export interface ThreadDetailResponse {
@@ -423,6 +522,458 @@ export interface ThreadDetailResponse {
   pending_approvals: ThreadApproval[];
   checkpoints: ThreadCheckpoint[];
   queued_run_ids: number[];
+  /** Live model list reported by the runtime SDK (falls back to CLI probe catalog when absent). */
+  available_models?: string[];
+  /** Per-model metadata including supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
+  /** Active/default model reported by the runtime SDK when thread.model is unset. */
+  active_model?: string | null;
+  /** Active/default reasoning/thinking effort reported by the runtime SDK. */
+  active_effort?: string | null;
+  /** Background tasks (subagents, background shells) still running in the live session. */
+  background_tasks?: LiveBackgroundTask[];
+  /** Pending MCP elicitations awaiting user input on the live session. */
+  pending_elicitations?: ThreadElicitation[];
+}
+
+// ---- Context window usage, session cost & plan rate limits ----
+
+/** One row of the runtime's context-usage breakdown (system prompt, tools, messages, ...). */
+export interface ThreadContextUsageCategory {
+  /** Stable row id where the runtime provides one (`system_prompt`, `mcp_tools`, `messages`, `free_space`, ...). */
+  id?: string;
+  /** Display label as the runtime renders it. */
+  name: string;
+  tokens: number;
+  kind: "used" | "free" | "buffer" | "deferred";
+}
+
+/** Latest known state of one plan rate-limit window. */
+export interface ThreadRateLimitInfo {
+  status: "allowed" | "allowed_warning" | "rejected";
+  /** Which meter the window belongs to (`five_hour`, `seven_day`, ...). */
+  rate_limit_type: string;
+  /** Share of the window used, 0-100; null when the runtime did not report it. */
+  utilization: number | null;
+  /** Epoch milliseconds when the window resets; null when unknown. */
+  resets_at: number | null;
+}
+
+/** Latest context-window occupancy, token counters and session cost for a thread. */
+export interface ThreadContextUsage {
+  /** Tokens currently occupying the context window (the last request's context). */
+  total_tokens: number;
+  /** Tokens consumed across the whole session, when the runtime reports a running total. */
+  cumulative_tokens?: number;
+  /** Model context window the occupancy is measured against; null when unknown. */
+  context_window: number | null;
+  /** `total_tokens / context_window * 100`; null when the window is unknown. */
+  percent_used: number | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  /** Running session cost in USD as estimated by the runtime. */
+  total_cost_usd?: number;
+  /** Category breakdown, when the runtime reports one. */
+  categories?: ThreadContextUsageCategory[];
+  /** Plan rate-limit windows, most recently reported. */
+  rate_limits?: ThreadRateLimitInfo[];
+  /** Model the usage was computed for. */
+  model?: string | null;
+  updated_at: string;
+}
+
+/** Longest live tool/command output kept in memory and in event payloads (tail is kept). */
+export const LIVE_TOOL_OUTPUT_MAX_CHARS = 8 * 1024;
+
+/** Keep the last `max` characters of a streaming buffer so unbounded output stays bounded. */
+export function clipTail(text: string, max: number): { text: string; truncated: boolean } {
+  if (text.length <= max) return { text, truncated: false };
+  return { text: text.slice(text.length - max), truncated: true };
+}
+
+export interface ThreadContextUsageResponse {
+  thread_id: string;
+  /** False when the runtime cannot report usage (stopped thread, older CLI, unsupported engine). */
+  supported: boolean;
+  usage: ThreadContextUsage | null;
+}
+
+// ---- MCP elicitation, account info & native review ----
+
+/** How a runtime renders thinking blocks to the host. */
+export type ThinkingDisplayMode = "summarized" | "omitted" | "highlights";
+
+/** One pending MCP elicitation (structured user-input request) on a live session. */
+export interface ThreadElicitation {
+  request_id: string;
+  runtime: RuntimeId;
+  server_name: string;
+  message: string;
+  /** `form` asks for structured input; `url` asks the user to finish a flow in a browser. */
+  mode: "form" | "url";
+  url?: string | null;
+  /** JSON Schema of the requested input (form mode only). */
+  requested_schema?: Record<string, unknown> | null;
+  turn_id?: string | null;
+  created_at: string;
+}
+
+/** Action taken on a pending elicitation. */
+export type ElicitationAction = "accept" | "decline" | "cancel";
+
+/** Authenticated account summary, normalized across runtimes. */
+export interface ThreadAccountSummary {
+  email?: string | null;
+  organization?: string | null;
+  /** Plan / subscription label as the runtime reports it (`pro`, `free`, ChatGPT planType, ...). */
+  plan?: string | null;
+  /** How the session authenticated (`apiKey`, `chatgpt`, OAuth token source, ...). */
+  auth_mode?: string | null;
+  /** Claude API backend (`firstParty`, `bedrock`, `vertex`, ...). */
+  api_provider?: string | null;
+  /** Codex workspace display name, when the account reports one. */
+  workspace?: string | null;
+}
+
+export interface ThreadAccountResponse {
+  thread_id: string;
+  /** False when the runtime cannot report account info (stopped thread, unsupported engine). */
+  supported: boolean;
+  account: ThreadAccountSummary | null;
+  /** Plan rate-limit windows as the runtime last reported them. */
+  rate_limits: ThreadRateLimitInfo[];
+  /** Codex token usage summary, when the runtime reports one. */
+  usage?: Record<string, unknown> | null;
+}
+
+/** Target of a native Codex code review. */
+export type ThreadReviewTarget =
+  | { type: "uncommitted" }
+  | { type: "base_branch"; branch: string }
+  | { type: "commit"; sha: string }
+  | { type: "custom"; instructions: string };
+
+export interface ThreadReviewResponse {
+  thread_id: string;
+  turn_id: string | null;
+  /** Provider thread that runs the review; inline reviews reuse the source thread. */
+  review_thread_id: string | null;
+  ok: boolean;
+  supported: boolean;
+  message?: string;
+}
+
+export interface ThreadCompactResponse {
+  /** False when the runtime has no native compact command; `message` says why. */
+  supported: boolean;
+  message?: string;
+}
+
+/**
+ * High-frequency progress frame (token deltas, command output, tool ticks) that
+ * travels over live SSE only and is never written to the persisted event log —
+ * the complete block or result that follows it is the durable record. Carried
+ * on `thread.event` envelopes as `payload.event` with `payload.ephemeral === true`.
+ * Frames are not replayed after a reconnect.
+ */
+export interface ThreadLiveFrame extends ThreadEvent {
+  ephemeral: true;
+  /**
+   * Negative, unique and decreasing per thread: never the id of a persisted row.
+   * `seq` of the newest persisted event this frame follows is in `after_seq`.
+   */
+  seq: number;
+  /** `seq` of the persisted event this frame follows (0 when it follows none). */
+  after_seq: number;
+}
+
+// ---- Runtime MCP servers & hot reload ----
+
+export type RuntimeMcpServerState = "connected" | "failed" | "needs-auth" | "pending" | "disabled";
+
+/** Connection state of one MCP server as reported by the live runtime. Never carries its config. */
+export interface RuntimeMcpServerStatus {
+  name: string;
+  status: RuntimeMcpServerState;
+  error?: string;
+  scope?: string;
+  source?: string;
+  server_version?: string | null;
+  tools?: string[];
+}
+
+/** Inbound configuration for one dynamically-managed MCP server. Secrets flow in, never back out. */
+export interface RuntimeMcpServerConfig {
+  type?: "stdio" | "sse" | "http";
+  /** stdio only: executable to launch. */
+  command?: string;
+  /** stdio only: arguments for the executable. */
+  args?: string[];
+  /** stdio only: extra environment for the child process. */
+  env?: Record<string, string>;
+  /** sse/http only: endpoint URL. */
+  url?: string;
+  /** sse/http only: request headers (may carry credentials). */
+  headers?: Record<string, string>;
+}
+
+export interface ThreadMcpServersResponse {
+  thread_id: string;
+  /** False when the runtime cannot report MCP status (stopped thread, unsupported engine). */
+  supported: boolean;
+  servers: RuntimeMcpServerStatus[];
+  /** Set when the runtime supports MCP status but could not be queried right now. */
+  error?: string;
+}
+
+export interface ThreadMcpServerActionResponse {
+  ok: boolean;
+  supported: boolean;
+}
+
+/** Result of a dynamic `setMcpServers` call: what the runtime actually added and removed. */
+export interface ThreadMcpSetServersResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  added: string[];
+  removed: string[];
+  /** Per-server connection errors, keyed by server name. */
+  errors: Record<string, string>;
+  error?: string;
+}
+
+/** Per-server permission-mode override pinned on the live session ("default" | "auto" | null = inherit). */
+export type RuntimeMcpPermissionMode = "default" | "auto" | null;
+
+export interface ThreadMcpPermissionModeResponse {
+  ok: boolean;
+  supported: boolean;
+  /** Informational warning, e.g. the server name matches nothing the runtime knows. */
+  warning?: string;
+}
+
+export interface ThreadMcpOauthLoginResponse {
+  ok: boolean;
+  supported: boolean;
+  /** URL the user must open in a browser to finish the OAuth flow. */
+  authorization_url?: string | null;
+  /** Identifies this login attempt across the response and its completion notification. */
+  login_id?: string | null;
+  error?: string;
+}
+
+/** One MCP resource content item; the blob stays base64 exactly as the server sent it. */
+export interface RuntimeMcpResourceContent {
+  uri: string;
+  mime_type?: string | null;
+  text?: string | null;
+  /** Base64 payload for binary items. */
+  blob?: string | null;
+}
+
+export interface ThreadMcpResourceResponse {
+  ok: boolean;
+  supported: boolean;
+  contents: RuntimeMcpResourceContent[];
+  error?: string;
+}
+
+export interface ThreadReloadSkillsResponse {
+  supported: boolean;
+  ok: boolean;
+  skills: string[];
+  commands: Array<{ name: string; description?: string; argumentHint?: string }>;
+  /** True when the runtime also reloaded plugins in the same call. */
+  plugins_reloaded?: boolean;
+  error?: string;
+}
+
+// ---- Background tasks (subagents, background shells) ----
+
+export interface LiveBackgroundTask {
+  task_id: string;
+  description: string;
+  task_type?: string | null;
+  subagent_type?: string | null;
+  status: "running" | "completed" | "failed" | "stopped";
+  /** Epoch milliseconds when the task registered; null when unknown. */
+  started_at_ms: number | null;
+  last_tool_name?: string | null;
+  summary?: string | null;
+  usage?: { total_tokens: number; tool_uses: number; duration_ms: number } | null;
+  tool_use_id?: string | null;
+  is_background?: boolean | null;
+}
+
+export interface ThreadStopTaskResponse {
+  ok: boolean;
+  /** False when the runtime cannot stop individual tasks. */
+  supported: boolean;
+}
+
+/** One-click backgrounding of the live session's foreground tasks (Ctrl+B semantics). */
+export interface ThreadBackgroundTasksResponse {
+  thread_id: string;
+  supported: boolean;
+  /** True when at least one task was backgrounded. */
+  backgrounded: boolean;
+}
+
+// ---- Subagents (definitions, live progress and transcripts) ----
+
+/** A subagent type the live runtime can invoke via its Task/Agent tool. */
+export interface RuntimeAgentInfo {
+  name: string;
+  description?: string;
+  /** Model alias, full id, or "inherit". */
+  model?: string | null;
+}
+
+/**
+ * A subagent definition handed to the runtime at session creation. Mirrors the
+ * subset of the Claude Agent SDK `AgentDefinition` Conflux accepts from users.
+ */
+export interface RuntimeAgentDefinition {
+  description: string;
+  prompt: string;
+  tools?: string[];
+  model?: string | null;
+}
+
+export interface ThreadAgentsResponse {
+  thread_id: string;
+  supported: boolean;
+  agents: RuntimeAgentInfo[];
+}
+
+/** One subagent run of a session, joined with what the live task tracker knows about it. */
+export interface SubagentSummary {
+  agent_id: string;
+  /** Subagent type name (e.g. "general-purpose"), when known. */
+  agent_type?: string | null;
+  description?: string | null;
+  /** Live status when the subagent still runs in the current process; null for historical ones. */
+  status?: "running" | "completed" | "failed" | "stopped" | null;
+  summary?: string | null;
+  last_tool_name?: string | null;
+  started_at_ms?: number | null;
+}
+
+export interface ThreadSubagentsResponse {
+  thread_id: string;
+  supported: boolean;
+  subagents: SubagentSummary[];
+}
+
+/** One user/assistant message of a subagent transcript, projected for display. */
+export interface SubagentMessage {
+  type: "user" | "assistant" | "system";
+  uuid: string;
+  /** The runtime's own message object; contents are capped server-side. */
+  message: unknown;
+}
+
+export interface SubagentMessagesResponse {
+  thread_id: string;
+  agent_id: string;
+  messages: SubagentMessage[];
+}
+
+// ---- SDK-native session operations (tag, archive, revert, shell, native fork) ----
+
+/** Codex-native turn revert: replaces persisted history with the prefix before a turn. */
+export interface ThreadRevertResponse {
+  ok: boolean;
+  supported: boolean;
+  /** Number of turns the runtime actually dropped. */
+  reverted_turns?: number;
+  error?: string;
+}
+
+export interface ThreadShellResponse {
+  ok: boolean;
+  supported: boolean;
+  error?: string;
+}
+
+export interface ThreadForkRequest {
+  /** Use the provider's native fork (Claude forkSession / Codex thread/fork) instead of a fresh session. */
+  native_fork?: boolean;
+  /** Claude message uuid / Codex turn id to fork up to (inclusive); null copies everything. */
+  up_to_message_id?: string | null;
+  name?: string | null;
+}
+
+export interface ThreadForkResponse {
+  thread: AgentThread;
+  /** True when the provider session itself was forked; false means a fresh session was started. */
+  native: boolean;
+}
+
+// ---- Claude idle process prewarm ----
+
+export interface RuntimePrewarmResponse {
+  ok: boolean;
+  /** True when a spare CLI process is (already) parked and ready to claim. */
+  prewarmed: boolean;
+  reason?: string;
+}
+
+// ---- File-level rewind to a user message ----
+
+export interface ThreadRewindFilesRequest {
+  user_message_id: string;
+  dry_run?: boolean;
+}
+
+export interface ThreadRewindFilesResponse {
+  /** False when the live runtime offers no file-level rewind. */
+  supported: boolean;
+  can_rewind: boolean;
+  dry_run: boolean;
+  files_changed?: string[];
+  insertions?: number;
+  deletions?: number;
+  skipped_links?: number;
+  error?: string;
+}
+
+// ---- Multimodal image attachments ----
+
+/** Image MIME types accepted as prompt attachments. */
+export const PROMPT_ATTACHMENT_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+export type PromptAttachmentMimeType = (typeof PROMPT_ATTACHMENT_MIME_TYPES)[number];
+
+/** Maximum decoded size of one image attachment. */
+export const PROMPT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Maximum number of image attachments per prompt. */
+export const PROMPT_ATTACHMENT_MAX_COUNT = 4;
+
+export interface PromptAttachment {
+  type: "image";
+  /** Server-assigned id (the UUID stem of the stored file). */
+  id?: string;
+  name?: string;
+  mime_type: string;
+  /** Inbound only: raw base64 image bytes. Never stored in timeline events. */
+  data_base64?: string;
+  /** Server-assigned URL of the stored image. */
+  url?: string;
+  size_bytes?: number;
+}
+
+export interface ThreadAttachmentUploadResponse {
+  attachments: PromptAttachment[];
 }
 
 export interface GitFileChange {
@@ -496,6 +1047,24 @@ export interface PrReviewComment {
   body: string;
   created_at?: string | null;
   url?: string | null;
+}
+
+export interface PrSummary {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  headRefName: string;
+  baseRefName: string;
+  isDraft: boolean;
+  updatedAt: string;
+  workspaceId?: string;
+}
+
+export interface PrListResponse {
+  directory: string;
+  pulls: PrSummary[];
+  more: boolean;
 }
 
 export interface PrDetailInfo {
@@ -606,6 +1175,16 @@ export interface CliProbeEntry {
   resolved_path: string | null;
   version: string | null;
   models: string[];
+  /** Per-model metadata including display name and supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
+  /** Actual default model reported by the runtime SDK when no explicit model is chosen. */
+  default_model?: string | null;
+  /** Actual default reasoning/thinking effort reported by the runtime SDK. */
+  default_effort?: string | null;
+  /** Native execution/permission modes supported by this runtime (e.g. Default / Accept Edits / Plan / Auto). */
+  modes?: CliModeOption[];
+  /** Default execution/permission mode reported by the runtime SDK. */
+  default_mode?: string | null;
   supports_steer: boolean;
 }
 
@@ -685,6 +1264,19 @@ export interface WorkflowStepDefinition {
   target_thread_id?: string | null;
   prompt_template: string;
   include_handoff?: boolean;
+  /** Tool step only: dotted namespaced tool invoked through the ToolRegistry. */
+  tool_name?: string | null;
+  /**
+   * Tool step only: JSON object template interpolated with `{{input}}` and
+   * `{{steps.<key>.output}}` before invocation. Empty string means `{}`.
+   */
+  tool_input_json?: string | null;
+  /**
+   * Agent step only: plain JSON Schema the agent's final output is constrained
+   * to (Claude `options.outputFormat`, ACP `--json-schema`). Runtimes without
+   * structured-output support ignore it.
+   */
+  output_schema?: Record<string, unknown> | null;
 }
 
 export interface WorkflowDefinition {
@@ -714,6 +1306,10 @@ export interface WorkflowStepState {
   error: string | null;
   started_at: string | null;
   completed_at: string | null;
+  tool_name: string | null;
+  tool_input_json: string | null;
+  /** JSON Schema this agent step's output is constrained to, when one was set. */
+  output_schema?: Record<string, unknown> | null;
 }
 
 export interface WorkflowRun {
@@ -1063,7 +1659,7 @@ export interface ToggleSkillRequest {
 
 // ---- Native `/` Slash Commands & Skills Autocomplete ----
 
-export type SlashCommandSource = "runtime" | "skill" | "host";
+export type SlashCommandSource = "runtime" | "skill" | "host" | "plugin";
 
 export interface SlashCommandItem {
   name: string;
@@ -1072,6 +1668,8 @@ export interface SlashCommandItem {
   source: SlashCommandSource;
   scope?: SkillScope | null;
   native_rpc?: boolean;
+  /** Contributing plugin id (present when source is "plugin"). */
+  plugin_id?: string | null;
 }
 
 export interface ThreadCommandsResponse {
@@ -1089,4 +1687,553 @@ export interface ThreadCommandExecuteResponse {
   handled: boolean;
   mode: "native_rpc" | "prompt";
   message?: string;
+}
+
+// ---- Plugin System: manifests, inventory & UI theme contributions ----
+
+export type PluginScope = "builtin" | "global" | "project";
+
+export type PluginKind = "declarative" | "executable";
+
+/** 8-key semantic palette, structurally identical to the web ThemeColors contract. */
+export interface PluginThemePalette {
+  ink: string;
+  paper: string;
+  surface: string;
+  line: string;
+  lineStrong: string;
+  accent: string;
+  accentDeep: string;
+  accentSoft: string;
+}
+
+export interface PluginThemeContribution {
+  id: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Optional relative CSS file inside the plugin directory, e.g. "styles.css". */
+  cssFile?: string;
+}
+
+/** Declared plugin setting; `type: "secret"` values are encrypted at rest. */
+export interface PluginSettingDefinition {
+  key: string;
+  label?: string;
+  type: "string" | "number" | "boolean" | "secret";
+  description?: string;
+  required?: boolean;
+  default?: unknown;
+  /** Environment variable consulted when no stored value exists (secrets). */
+  envFallback?: string;
+  /**
+   * When true, the current string value extends the plugin's allowed network
+   * prefixes (e.g. a user-configured GitHub Enterprise `apiBaseUrl`).
+   */
+  extendsNetworkPermission?: boolean;
+}
+
+/** Tool contribution declared by an executable plugin manifest. */
+export interface PluginToolContribution {
+  /** Dotted namespaced identifier, e.g. "github.list_prs". */
+  name: string;
+  title: string;
+  description: string;
+  riskLevel: ToolRiskLevel;
+  exposeToMcp?: boolean;
+  /** JSON Schema (object) validated by the gateway before invocation. */
+  inputSchema: Record<string, unknown>;
+  /** Per-tool execution timeout override in milliseconds. */
+  timeoutMs?: number;
+}
+
+// ---- Plugin System: commands, lightweight views & read-only event hooks ----
+
+/** Events executable plugins may subscribe to via `contributes.hooks.events`. */
+export const PLUGIN_HOOK_EVENT_ALLOWLIST = [
+  "thread.updated",
+  "workflow.run.created",
+  "workflow.run.updated",
+  "workflow.step.updated",
+  "tool.executed",
+  "plugin.updated",
+] as const;
+
+export type PluginHookEvent = (typeof PLUGIN_HOOK_EVENT_ALLOWLIST)[number];
+
+/** Command contribution declared by an executable plugin manifest. */
+export interface PluginCommandContribution {
+  /** Slash/palette name without the leading slash, e.g. "github-pr". */
+  name: string;
+  title: string;
+  description?: string;
+  argumentHint?: string;
+  /** Surfaced in `/` slash commands and the palette when not false. */
+  slashCommand?: boolean;
+  /**
+   * Dotted namespaced tool executed through the ToolRegistry
+   * (`callerKind: "command"`) when no registered handler exists.
+   */
+  toolName?: string;
+}
+
+/** Where a contributed plugin panel is surfaced. */
+export type PluginViewLocation = "right-inspector" | "plugins-panel";
+
+/** How a contributed plugin panel renders. */
+export type PluginViewRendererKind = "declarative" | "web-component";
+
+/** Lightweight UI panel contribution declared by an executable plugin manifest. */
+export interface PluginViewContribution {
+  /** Stable id unique inside the plugin, e.g. "github.prs". */
+  id: string;
+  title: string;
+  location: PluginViewLocation;
+  renderer: PluginViewRendererKind;
+  /** web-component only: ESM file inside the plugin directory defining the element. */
+  uiFile?: string;
+  /** web-component only: custom element tag, e.g. "github-prs-panel". */
+  tagName?: string;
+  icon?: string;
+}
+
+/** Read-only event subscriptions declared by an executable plugin manifest. */
+export interface PluginHooksContribution {
+  events: PluginHookEvent[];
+}
+
+/** Declarative view model primitives rendered natively by the web console. */
+export interface PluginViewListItem {
+  label: string;
+  description?: string;
+  badge?: string;
+  href?: string;
+}
+
+export interface PluginListSection {
+  type: "list";
+  title?: string;
+  items: PluginViewListItem[];
+}
+
+export interface PluginTableSection {
+  type: "table";
+  title?: string;
+  columns: string[];
+  rows: Array<Array<string | number | null>>;
+}
+
+export interface PluginKvSection {
+  type: "kv";
+  title?: string;
+  entries: Array<{ key: string; value: string }>;
+}
+
+export interface PluginMarkdownSection {
+  type: "markdown";
+  title?: string;
+  markdown: string;
+}
+
+export interface PluginEmptySection {
+  type: "empty";
+  title?: string;
+  message: string;
+}
+
+export type PluginViewSection =
+  | PluginListSection
+  | PluginTableSection
+  | PluginKvSection
+  | PluginMarkdownSection
+  | PluginEmptySection;
+
+/** Action button wired to a plugin command or tool invocation. */
+export interface PluginViewAction {
+  id: string;
+  label: string;
+  /** Plugin command to run (`POST /plugins/:id/commands/:name/run`). */
+  command?: string;
+  /** Tool to invoke through the gateway instead of a command. */
+  tool?: string;
+  input?: Record<string, unknown>;
+}
+
+/** Zero-JS view model returned by `view.render` for declarative panels. */
+export interface PluginDeclarativeViewModel {
+  title?: string;
+  subtitle?: string;
+  sections: PluginViewSection[];
+  actions?: PluginViewAction[];
+}
+
+/** One enabled plugin's command as aggregated over HTTP. */
+export interface PluginCommandInfo {
+  plugin_id: string;
+  plugin_name: string;
+  name: string;
+  title: string;
+  description: string | null;
+  argument_hint: string | null;
+  slash_command: boolean;
+  tool_name: string | null;
+}
+
+export interface PluginCommandsResponse {
+  commands: PluginCommandInfo[];
+}
+
+export interface PluginCommandRunRequest {
+  /** Raw argument text handed to the handler (or parsed as tool input JSON). */
+  args?: string;
+  /** Calling thread whose workdir scopes the command execution. */
+  thread_id?: string | null;
+}
+
+export interface PluginCommandRunResponse {
+  plugin_id: string;
+  command: string;
+  mode: "handler" | "tool";
+  ok: boolean;
+  output: unknown;
+  message: string | null;
+}
+
+/** One enabled plugin's view contribution as aggregated over HTTP. */
+export interface PluginViewInfo extends PluginViewContribution {
+  plugin_id: string;
+  plugin_name: string;
+}
+
+export interface PluginViewsResponse {
+  views: PluginViewInfo[];
+}
+
+export interface PluginViewRenderResponse {
+  plugin_id: string;
+  view_id: string;
+  model: PluginDeclarativeViewModel | null;
+}
+
+export interface PluginManifest {
+  /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  kind: PluginKind;
+  /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
+  main?: string;
+  /**
+   * Declared capabilities, e.g. "network:https://api.github.com",
+   * "secrets:read", "workspace:git-remote". Enforced by the Extension Host.
+   */
+  permissions?: string[];
+  /** Reserved activation triggers, e.g. "onStartup" (metadata in this phase). */
+  activationEvents?: string[];
+  contributes?: {
+    themes?: PluginThemeContribution[];
+    settings?: PluginSettingDefinition[];
+    tools?: PluginToolContribution[];
+    commands?: PluginCommandContribution[];
+    views?: PluginViewContribution[];
+    hooks?: PluginHooksContribution;
+  };
+}
+
+/** Non-fatal issue captured while loading a plugin (manifest or asset problems). */
+export interface PluginValidationIssue {
+  code:
+    | "MANIFEST_PARSE"
+    | "MANIFEST_INVALID"
+    | "THEME_INVALID"
+    | "CSS_FILE_INVALID"
+    | "CSS_UNSAFE"
+    | "CSS_TOO_LARGE"
+    | "PERMISSIONS_INVALID"
+    | "SETTINGS_INVALID"
+    | "TOOLS_INVALID"
+    | "COMMANDS_INVALID"
+    | "VIEWS_INVALID"
+    | "HOOKS_INVALID";
+  message: string;
+}
+
+export interface PluginInventoryEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  author: string | null;
+  kind: PluginKind;
+  scope: PluginScope;
+  project_id: number | null;
+  project_name: string | null;
+  /** Absolute plugin directory; empty string for virtual built-in plugins. */
+  dir: string;
+  /** Absolute manifest path; empty string for virtual built-in plugins. */
+  manifest_path: string;
+  main: string | null;
+  enabled: boolean;
+  valid: boolean;
+  issues: PluginValidationIssue[];
+  theme_count: number;
+  tool_count: number;
+  settings_count: number;
+  command_count: number;
+  view_count: number;
+  /** Declared manifest permissions (informational for the UI). */
+  permissions: string[];
+  /**
+   * Workspace trust flag. Project-local executable plugins default to false
+   * and never activate until the user explicitly trusts them.
+   */
+  trusted: boolean;
+  /** True when this plugin is gated behind the workspace trust approval. */
+  trust_required: boolean;
+  /** Last Extension Host activation/crash error, cleared on success. */
+  last_error: string | null;
+  /** Theme palette + styles.css editing is allowed (global/project, never builtin). */
+  writable: boolean;
+}
+
+/** A theme contributed by an enabled plugin, with sanitized CSS ready to mount. */
+export interface ResolvedPluginTheme {
+  /** Globally unique: "<pluginId>:<themeId>". */
+  id: string;
+  theme_id: string;
+  plugin_id: string;
+  plugin_scope: PluginScope;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Sanitized custom CSS content, or null when absent/blocked (see css_issues). */
+  css: string | null;
+  css_issues: PluginValidationIssue[];
+}
+
+export interface PluginInventoryResponse {
+  plugins: PluginInventoryEntry[];
+  themes: ResolvedPluginTheme[];
+  scanned_at: string;
+}
+
+export interface TogglePluginRequest {
+  enabled: boolean;
+}
+
+export interface TogglePluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+export interface TrustPluginRequest {
+  trusted: boolean;
+}
+
+export interface TrustPluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+/** Hot-reload outcome: deactivate + re-import the ESM entry with a cache buster. */
+export interface ReloadPluginResponse {
+  plugin: PluginInventoryEntry;
+  reloaded: boolean;
+  registered_tools: string[];
+}
+
+/**
+ * One declared setting as shown over HTTP. Secret keys NEVER carry a value —
+ * only `configured` and `source` ("stored" | "env" | "none").
+ */
+export interface PluginSettingView {
+  key: string;
+  label: string;
+  type: PluginSettingDefinition["type"];
+  description: string | null;
+  required: boolean;
+  default?: unknown;
+  env_fallback: string | null;
+  extends_network_permission: boolean;
+  /** Present for non-secret settings: current persisted or default value. */
+  value?: unknown;
+  /** Present for secret settings only. */
+  configured?: boolean;
+  source?: "stored" | "env" | "none";
+}
+
+export interface PluginSettingsResponse {
+  plugin_id: string;
+  settings: PluginSettingView[];
+}
+
+export interface UpdatePluginSettingsRequest {
+  /** Secret values are encrypted before storage; null/"" clears a key. */
+  values: Record<string, unknown>;
+}
+
+export interface CreatePluginThemeRequest {
+  id: string;
+  name: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  css?: string;
+}
+
+export interface CreatePluginThemeResponse {
+  plugin: PluginInventoryEntry;
+  theme: ResolvedPluginTheme;
+}
+
+export interface UpdatePluginThemeRequest {
+  themeId: string;
+  label?: string;
+  appearance?: "dark" | "light";
+  colors?: PluginThemePalette;
+  css?: string;
+}
+
+export interface UpdatePluginThemeResponse {
+  theme: ResolvedPluginTheme;
+}
+
+export interface DeletePluginResponse {
+  deleted: string;
+}
+
+// ---- Tool System: unified registry, 3-tier approval governance & MCP exposure ----
+
+export type ToolSource = "builtin" | "plugin" | "mcp_external";
+
+export type ToolRiskLevel = "read" | "write" | "destructive";
+
+export type ToolCallerKind = "mcp" | "workflow" | "ui" | "command" | "plugin";
+
+export type ToolApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";
+
+export type ToolInvocationStatus =
+  | "pending_approval"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "denied"
+  | "timed_out";
+
+/** Registry view of one tool: registration defaults merged with persisted policy overrides. */
+export interface ToolDescriptor {
+  /** Dotted namespaced name, e.g. "conflux.workspace.list_files". */
+  name: string;
+  /** Namespaced MCP identifier (`conflux_tool__<sanitized>`), stable across renames of external servers. */
+  mcp_name: string;
+  title: string;
+  description: string;
+  source: ToolSource;
+  plugin_id?: string | null;
+  risk_level: ToolRiskLevel;
+  /** JSON Schema (object) validated by the zero-dependency gateway validator. */
+  input_schema: Record<string, unknown>;
+  expose_to_mcp: boolean;
+  enabled: boolean;
+  always_trusted: boolean;
+}
+
+export interface ToolPolicyUpdateRequest {
+  enabled?: boolean;
+  expose_to_mcp?: boolean;
+  always_trusted?: boolean;
+}
+
+export interface ToolPolicyUpdateResponse {
+  tool: ToolDescriptor;
+}
+
+/** A tool invocation currently waiting for a human decision in the Approval Inbox. */
+export interface PendingToolApproval {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  title: string;
+  description: string;
+  risk_level: ToolRiskLevel | null;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  thread_name: string | null;
+  input_summary: string | null;
+  created_at: string;
+}
+
+/** One audited `tool_invocations` row. */
+export interface ToolInvocationRecord {
+  id: number;
+  tool_name: string;
+  mcp_name: string;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  status: ToolInvocationStatus;
+  decision: ToolApprovalDecision | null;
+  input_summary: string | null;
+  output_summary: string | null;
+  error_message: string | null;
+  error_code: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ToolInventoryResponse {
+  tools: ToolDescriptor[];
+  pending_approvals: PendingToolApproval[];
+  listed_at: string;
+}
+
+export interface ToolInvocationsResponse {
+  invocations: ToolInvocationRecord[];
+  more: boolean;
+}
+
+export interface ToolApprovalsResponse {
+  approvals: PendingToolApproval[];
+}
+
+export interface ToolInvokeRequest {
+  input?: Record<string, unknown>;
+  /** Calling thread whose workdir backs the built-in workspace tools and scopes session approvals. */
+  thread_id?: string | null;
+  /** Return immediately with the pending approval instead of blocking on the 3-tier wait. */
+  async_approval?: boolean;
+}
+
+/** Final gateway result envelope: succeeded/failed/denied/timed_out, or pending_approval in async mode. */
+export interface ToolInvokeResponse {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  status: ToolInvocationStatus;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  decision: ToolApprovalDecision | null;
+  /** Raw tool output (JSON value), or the truncated string when the 64 KB cap applied. */
+  output: unknown;
+  output_summary: string | null;
+  truncated: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  duration_ms: number;
+  created_at: string;
+  completed_at: string | null;
+  /** Present only in `async_approval` mode while waiting for a human decision. */
+  approval: PendingToolApproval | null;
+}
+
+export interface ToolApprovalDecideRequest {
+  decision: ToolApprovalDecision;
+}
+
+export interface ToolApprovalDecideResponse {
+  invocation_id: number;
+  tool_name: string;
+  decision: ToolApprovalDecision;
+  /** Current persisted status right after the decision (denied, or running→…). */
+  status: ToolInvocationStatus;
 }

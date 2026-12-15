@@ -1,4 +1,20 @@
-import type { RuntimeId } from "@conflux/shared";
+import type {
+  CliModelOption,
+  ElicitationAction,
+  PromptAttachmentMimeType,
+  RuntimeAgentDefinition,
+  RuntimeAgentInfo,
+  RuntimeId,
+  RuntimeMcpPermissionMode,
+  RuntimeMcpResourceContent,
+  RuntimeMcpServerConfig,
+  RuntimeMcpServerStatus,
+  ThreadAccountResponse,
+  ThreadContextUsage,
+  ThreadElicitation,
+  ThreadReviewTarget,
+  ThreadRewindFilesResponse,
+} from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import type { RpcHandlers, RpcOptions, RpcTransport } from "../managed-codex/rpc.js";
 import type { ApprovalDecision, ApprovalKind, ApprovalResponseExtra } from "../managed-codex/approvals.js";
@@ -35,9 +51,25 @@ export interface ManagedLaunchConfig {
   /** Optional metadata for SDK-backed adapters (e.g. Claude Agent SDK). */
   sdkOptions?: {
     model?: string | null;
+    effort?: string | null;
     appendSystemPrompt?: string | null;
     resumeSessionId?: string | null;
+    /** Truncating resume: only replay messages up to (and including) this one. */
+    resumeSessionAt?: string | null;
+    /** Main agent to run the session as (Claude `options.agent`). */
+    agent?: string | null;
+    /** Extra subagent definitions (Claude `options.agents`). */
+    agents?: Record<string, RuntimeAgentDefinition> | null;
     mcpConfigPath?: string | null;
+    maxBudgetUsd?: number | null;
+    maxTurns?: number | null;
+    fallbackModel?: string | null;
+    thinkingDisplay?: "summarized" | "omitted" | null;
+    additionalDirectories?: string[] | null;
+    sandboxEnabled?: boolean;
+    outputSchema?: Record<string, unknown> | null;
+    /** Initial permission mode (Claude `options.permissionMode`). */
+    permissionMode?: string | null;
   };
 }
 
@@ -58,6 +90,13 @@ export interface NormalizedHistoryTurn {
 
 export type ManagedEventType = "text" | "thinking" | "tool" | "approval" | "status" | "error";
 
+/** Image attachment handed to a runtime, resolved to a trusted absolute path by the server. */
+export interface TurnAttachment {
+  path: string;
+  mime_type: PromptAttachmentMimeType;
+  name: string;
+}
+
 export interface NormalizedNotification {
   type: ManagedEventType;
   payload: Record<string, unknown>;
@@ -68,6 +107,15 @@ export interface NormalizedNotification {
     status: string;
     errorMessage: string | null;
   } | null;
+  /**
+   * High-frequency progress (token deltas, command output, tool ticks). The
+   * executor publishes it over live SSE only and never writes it to the
+   * persisted event log: the complete block or result that follows is the
+   * durable record, so streaming cannot bloat `thread_events` or duplicate text.
+   */
+  ephemeral?: boolean;
+  /** Latest context usage when this notification carries one. */
+  usage?: ThreadContextUsage;
 }
 
 export type CanonicalApprovalKind = ApprovalKind;
@@ -80,11 +128,50 @@ export type ServerRequestClassification =
       sanitized: Record<string, unknown>;
       turnId: string | null;
     }
+  | {
+      kind: "elicitation";
+      /** Normalized elicitation the host renders as an input form / URL notice. */
+      elicitation: ThreadElicitation;
+    }
   | { kind: "refuse"; reason: string };
 
 export interface ManagedSessionContext {
   db?: unknown;
   threadId?: string;
+}
+
+export interface DiscoveredModels {
+  models: string[];
+  modelOptions?: CliModelOption[];
+  activeModel?: string | null;
+  activeEffort?: string | null;
+}
+
+/**
+ * SDK-level session operations that work on the provider's own session store
+ * (transcript files on disk) and therefore need no live connection. Used for
+ * best-effort metadata sync (rename/tag/archive) and native forks of stopped
+ * sessions. `workdir` narrows the store lookup the same way the SDK's
+ * `{ dir }` option does.
+ */
+export interface AdapterOfflineSession {
+  fork?(
+    workdir: string,
+    providerThreadId: string,
+    opts?: { upToMessageId?: string | null; title?: string },
+  ): Promise<{ sessionId: string } | null>;
+  rename?(workdir: string, providerThreadId: string, title: string): Promise<void>;
+  tag?(workdir: string, providerThreadId: string, tag: string | null): Promise<void>;
+  setArchived?(workdir: string, providerThreadId: string, archived: boolean): Promise<void>;
+  remove?(workdir: string, providerThreadId: string): Promise<void>;
+  /** Subagent transcript ids recorded for one session. */
+  listSubagents?(workdir: string, providerThreadId: string): Promise<string[]>;
+  /** One subagent's transcript, capped by the implementation. */
+  getSubagentMessages?(
+    workdir: string,
+    providerThreadId: string,
+    agentId: string,
+  ): Promise<unknown[]>;
 }
 
 export interface RuntimeAdapter {
@@ -125,8 +212,33 @@ export interface RuntimeAdapter {
   startTurn(
     conn: AdapterConnection,
     providerThreadId: string,
-    input: { text: string; clientMessageId?: string | number },
+    input: {
+      text: string;
+      clientMessageId?: string | number;
+      /** Validated image files already persisted server-side; paths are absolute and trusted. */
+      attachments?: TurnAttachment[];
+      /** Current thread model/effort/policy overrides for runtimes that accept per-turn params (e.g. Codex). */
+      model?: string | null;
+      effort?: string | null;
+      approvalMode?: string | null;
+      outputSchema?: Record<string, unknown> | null;
+      sandboxEnabled?: boolean;
+      additionalDirectories?: string[] | null;
+    },
   ): Promise<string>;
+
+  /** Best-effort graceful session close before terminating the child process (e.g. ACP `session/close`). */
+  closeSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
+
+  /**
+   * Runtime-assigned id of the user message behind a turn. Only runtimes that
+   * expose one implement this; it anchors native file-level rewind.
+   */
+  turnUserMessageId?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    turnId: string,
+  ): Promise<string | null>;
 
   steerTurn?(
     conn: AdapterConnection,
@@ -138,7 +250,186 @@ export interface RuntimeAdapter {
   /** Optional live same-engine model switch without restarting the child process. */
   setModel?(conn: AdapterConnection, providerThreadId: string, model: string): Promise<boolean>;
 
+  /** Optional live execution/permission mode switch without restarting the child process. */
+  setMode?(conn: AdapterConnection, providerThreadId: string, mode: string): Promise<boolean>;
+
+  /** Optional live SDK model discovery (available models + active default model). */
+  discoverModels?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<DiscoveredModels | null>;
+
+  /** Live context-window usage, cost and rate limits; null when unavailable. */
+  getContextUsage?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<ThreadContextUsage | null>;
+
+  /** MCP server connection states of the live session; null when unavailable. */
+  mcpStatus?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<RuntimeMcpServerStatus[] | null>;
+
+  /** Reconnect one MCP server. Resolves on success, rejects with a reason otherwise. */
+  mcpReconnect?(conn: AdapterConnection, providerThreadId: string, serverName: string): Promise<void>;
+
+  /** Enable or disable one MCP server. Resolves on success, rejects with a reason otherwise. */
+  mcpToggle?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+    enabled: boolean,
+  ): Promise<void>;
+
+  /**
+   * Reload skills (and plugins where supported) from disk in the running session.
+   * `idle` is false while a turn runs: then only skills are reloaded, because
+   * swapping the tool list mid-turn invalidates the prompt cache.
+   */
+  reloadSkills?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    idle?: boolean,
+  ): Promise<{
+    skills: string[];
+    commands: Array<{ name: string; description?: string; argumentHint?: string }>;
+    pluginsReloaded: boolean;
+  } | null>;
+
+  /** Restore tracked files to their state at a user message. */
+  rewindFiles?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    userMessageId: string,
+    dryRun: boolean,
+  ): Promise<ThreadRewindFilesResponse | null>;
+
+  /** Stop one background task (subagent or background shell). */
+  stopTask?(conn: AdapterConnection, providerThreadId: string, taskId: string): Promise<void>;
+
+  /**
+   * Background the live session's foreground tasks (Ctrl+B semantics). With a
+   * `toolUseId`, targets the single task that tool_use block started.
+   */
+  backgroundTasks?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    toolUseId?: string,
+  ): Promise<boolean>;
+
+  /** Subagent types the live session can invoke; null when the runtime cannot answer. */
+  listAgents?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<RuntimeAgentInfo[] | null>;
+
+  /** Replace the session's dynamically-managed MCP servers. */
+  mcpSetServers?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    servers: Record<string, RuntimeMcpServerConfig>,
+  ): Promise<{ added: string[]; removed: string[]; errors: Record<string, string> } | null>;
+
+  /** Pin (or clear) a per-server permission-mode override on the live session. */
+  mcpSetPermissionMode?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+    mode: RuntimeMcpPermissionMode,
+  ): Promise<{ warning?: string } | null>;
+
+  /** Start an OAuth login flow for one MCP server; returns the authorization URL. */
+  mcpOauthLogin?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+  ): Promise<{ authorizationUrl: string | null; loginId: string | null } | null>;
+
+  /** Read one MCP resource from a connected server. */
+  mcpReadResource?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    serverName: string,
+    uri: string,
+  ): Promise<RuntimeMcpResourceContent[] | null>;
+
+  /** Account summary and plan rate limits of the live session; null when unsupported. */
+  getAccountInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<Omit<ThreadAccountResponse, "thread_id"> | null>;
+
+  /** Start a native code review on the live session (Codex `review/start`). */
+  startReview?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    target: ThreadReviewTarget,
+  ): Promise<{ turnId: string | null; reviewThreadId: string | null }>;
+
+  /** Answer a pending elicitation with the runtime's own wire response shape. */
+  formatElicitationResponse?(
+    action: ElicitationAction,
+    content: Record<string, unknown> | undefined,
+  ): unknown;
+
+  /** Adjust thinking budget / display mid-session (Claude `setMaxThinkingTokens`). */
+  setThinking?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts: {
+      maxThinkingTokens?: number | null;
+      thinkingDisplay?: "summarized" | "omitted" | "highlights" | null;
+      /** Which params the request actually carries (omitted ones stay untouched). */
+      touchTokens: boolean;
+      touchDisplay: boolean;
+    },
+  ): Promise<boolean>;
+
+  /** Merge settings into the runtime's flag-settings layer (Claude `applyFlagSettings`). */
+  applyFlagSettings?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Rename the provider-side session/thread through the live connection. */
+  renameSession?(conn: AdapterConnection, providerThreadId: string, name: string): Promise<void>;
+
+  /** Archive or unarchive the provider-side thread through the live connection. */
+  setSessionArchived?(conn: AdapterConnection, providerThreadId: string, archived: boolean): Promise<void>;
+
+  /** Delete the provider-side session/thread through the live connection. */
+  deleteSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
+
+  /**
+   * Revert the persisted conversation history to the prefix before one turn
+   * (Codex `thread/revert`). Does not revert local file changes.
+   */
+  revertThread?(conn: AdapterConnection, providerThreadId: string, beforeTurnId: string): Promise<void>;
+
+  /** Turn ids of the provider thread, newest first; used to anchor reverts. */
+  listTurns?(conn: AdapterConnection, providerThreadId: string): Promise<string[] | null>;
+
+  /** Run a shell command through the provider thread's own shell (unsandboxed). */
+  shellCommand?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    command: string,
+    timeoutMs?: number | null,
+  ): Promise<void>;
+
+  /** Fork the provider-side session and return the new provider session id. */
+  forkProviderSession?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    upToId?: string | null,
+  ): Promise<string | null>;
+
   interrupt(conn: AdapterConnection, providerThreadId: string, turnId: string): Promise<void>;
+
+  /** Disk/SDK-level session operations that need no live connection (Claude Agent SDK). */
+  offlineSession?: AdapterOfflineSession;
 
   formatApprovalResponse?(
     decision: ApprovalDecision,

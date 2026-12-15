@@ -56,16 +56,16 @@ body,
 :root {
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-spring: cubic-bezier(0.2, 0, 0, 1);
-  --tk-ink: 9 9 11;
-  --tk-rail: 236 238 242;
-  --tk-paper: 244 245 247;
+  --tk-ink: 18 18 22;
+  --tk-rail: 243 243 246;
+  --tk-paper: 249 249 251;
   --tk-surface: 255 255 255;
-  --tk-elev: 246 247 249;
-  --tk-line: 228 229 234;
-  --tk-line-strong: 207 210 220;
-  --tk-accent: 24 24 27;
-  --tk-accent-deep: 9 9 11;
-  --tk-accent-soft: 228 229 234;
+  --tk-elev: 244 244 247;
+  --tk-line: 234 235 240;
+  --tk-line-strong: 214 216 224;
+  --tk-accent: 18 18 22;
+  --tk-accent-deep: 0 0 0;
+  --tk-accent-soft: 236 237 242;
   --tk-on-accent: 255 255 255;
   --tk-success: 21 128 61;
   --tk-success-soft: 220 252 231;
@@ -81,25 +81,25 @@ body,
    * 下因 --tk-ink 变近白而糊成乳白雾）。 */
   --tk-scrim: 9 9 11;
   /* 主题感知海拔阴影：浅色柔和中性，深色更深并给浮层加顶部高光边。 */
-  --shadow-card: 0 1px 2px rgb(23 24 39 / 0.07);
-  --shadow-raised: 0 6px 20px rgb(23 24 39 / 0.1), 0 1px 3px rgb(23 24 39 / 0.06);
-  --shadow-overlay: 0 16px 40px rgb(23 24 39 / 0.2), 0 2px 6px rgb(23 24 39 / 0.1);
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.05);
+  --shadow-raised: 0 6px 24px rgb(15 23 42 / 0.07), 0 1px 3px rgb(15 23 42 / 0.04);
+  --shadow-overlay: 0 18px 44px rgb(15 23 42 / 0.16), 0 2px 8px rgb(15 23 42 / 0.08);
   color-scheme: light;
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --tk-ink: 244 244 245;
-  --tk-rail: 9 9 11;
-  --tk-paper: 13 13 16;
-  --tk-surface: 17 17 21;
-  --tk-elev: 23 23 28;
-  --tk-line: 32 32 39;
-  --tk-line-strong: 45 45 55;
-  --tk-accent: 244 244 245;
+  --tk-ink: 238 238 242;
+  --tk-rail: 20 20 23;
+  --tk-paper: 23 23 27;
+  --tk-surface: 31 31 36;
+  --tk-elev: 43 43 50;
+  --tk-line: 46 46 54;
+  --tk-line-strong: 64 64 76;
+  --tk-accent: 244 244 248;
   --tk-accent-deep: 255 255 255;
-  --tk-accent-soft: 39 39 47;
-  --tk-on-accent: 9 9 11;
+  --tk-accent-soft: 47 47 56;
+  --tk-on-accent: 18 18 22;
   --tk-success: 34 197 94;
   --tk-success-soft: 20 44 30;
   --tk-warning: 245 158 11;
@@ -110,12 +110,16 @@ html[data-theme="dark"] {
   --tk-info: 129 140 248;
   --tk-info-soft: 30 33 62;
   --tk-neutral: 161 161 170;
-  --tk-neutral-soft: 32 32 39;
+  --tk-neutral-soft: 39 39 46;
   --tk-scrim: 0 0 0;
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.45);
-  --shadow-raised: 0 6px 20px rgb(0 0 0 / 0.5), 0 1px 3px rgb(0 0 0 / 0.4);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.32);
+  --shadow-raised:
+    0 8px 28px rgb(0 0 0 / 0.36),
+    0 1px 3px rgb(0 0 0 / 0.28),
+    inset 0 1px 0 rgb(255 255 255 / 0.04);
   --shadow-overlay:
-    0 16px 40px rgb(0 0 0 / 0.62), 0 2px 6px rgb(0 0 0 / 0.45),
+    0 18px 46px rgb(0 0 0 / 0.56),
+    0 2px 8px rgb(0 0 0 / 0.4),
     inset 0 1px 0 rgb(255 255 255 / 0.06);
 }
 
@@ -572,8 +576,42 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
   app-region: drag;
 }
 
+.cfx-titlebar-no-drag {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 [data-mac-titlebar="true"] {
-  --cfx-titlebar-h: 36px;
+  --cfx-titlebar-h: 40px;
+}
+
+/* Keep the task title readable when both the sidebar and right controls are visible. */
+@media (max-width: 1000px) {
+  .session-header-info {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 6px;
+  }
+  .session-header-info > strong {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .session-header-info > div {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .session-pr {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .session-branch {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: start;
+    max-width: 100%;
+    margin-left: 0;
+    padding: 0;
+  }
 }
 
 /* Responsive mobile sidebar slide-over */
@@ -591,4 +629,26 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
     width: auto;
     z-index: 35;
   }
+}
+
+/* Shared archive and pull request pickers adapt to the panel, including split panes. */
+.picker-filters {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.picker-filters > * { flex: 1 1 0; }
+.picker-filters > :first-child { flex: 1.5 1 0; }
+.picker-field {
+  @apply flex h-8 min-w-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-left text-xs text-ink focus-within:ring-1 focus-within:ring-ink/25;
+}
+.picker-field svg { flex-shrink: 0; }
+.picker-menu { right: 0; width: min(350px, 100cqw); }
+@container (max-width: 600px) {
+  .picker-filters > :first-child { flex-basis: 100%; }
+  .picker-filters > :nth-child(2) .picker-menu { left: 0; right: auto; }
+}
+.picker-row {
+  @apply flex w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs hover:bg-tile-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink/30;
 }

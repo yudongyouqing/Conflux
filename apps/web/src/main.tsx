@@ -10,6 +10,7 @@ const queryClient = new QueryClient({
     queries: {
       refetchOnWindowFocus: false,
       retry: 1,
+      gcTime: 30 * 60_000,
     },
   },
 });
@@ -23,11 +24,12 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
 );
 
 // Idle warm-up after first paint: pull the lazy secondary-view chunks and the
-// settings payload so opening Settings / Skills / Graph never pays the cold
-// Suspense-fallback or network round-trip cost.
+// settings payload so opening Settings / Skills / Plugins / Graph never pays the
+// cold Suspense-fallback or network round-trip cost.
 const warmUpSecondaryViews = (): void => {
   void import("./components/SettingsView");
   void import("./components/SkillsView");
+  void import("./components/PluginsView");
   void import("./components/LiveMeshGraph");
   void queryClient.prefetchQuery({
     queryKey: ["settings"],

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { ManagedConnection } from "../managed/adapter.js";
+import type { ManagedConnection, TurnAttachment } from "../managed/adapter.js";
+import { buildClaudeUserContent } from "./sdk-connection.js";
 import {
   RPC_DEFAULT_TIMEOUT_MS,
   RPC_MAX_FRAME_BYTES,
@@ -125,12 +126,16 @@ export class ClaudeStreamConnection implements ManagedConnection {
 
     if (method === "turn/start") {
       const text = typeof p.text === "string" ? p.text : "";
+      const attachments = Array.isArray(p.attachments)
+        ? (p.attachments as TurnAttachment[])
+        : [];
+      const content = buildClaudeUserContent(text, attachments);
       const turnId = `claude-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
       this.activeTurnId = turnId;
       this.interruptRequested = false;
       this.sendFrame({
         type: "user",
-        message: { role: "user", content: text },
+        message: { role: "user", content },
         ...(this.observedSessionId ? { session_id: this.observedSessionId } : {}),
         parent_tool_use_id: null,
       });
@@ -312,7 +317,23 @@ export class ClaudeStreamConnection implements ManagedConnection {
       return;
     }
 
-    // 3. Streamed turn notifications (assistant / user tool_result / result / system)
+    // 3. Live progress frames: streaming deltas, tool ticks, rate-limit changes.
+    if (msg.type === "stream_event" || msg.type === "tool_progress") {
+      this.handlers.onNotification?.(`claude/${msg.type}`, {
+        ...msg,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+    if (msg.type === "rate_limit_event") {
+      this.handlers.onNotification?.("claude/rate_limit", {
+        ...msg,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
+    // 4. Streamed turn notifications (assistant / user tool_result / result / system)
     if (msg.type === "assistant") {
       this.handlers.onNotification?.("claude/assistant", {
         ...msg,

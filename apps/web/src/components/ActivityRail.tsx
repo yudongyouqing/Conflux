@@ -5,13 +5,14 @@ import {
   PanelLeft,
   PanelLeftClose,
   PanelLeftOpen,
+  Puzzle,
   Search,
   Settings,
   Sparkles,
 } from "lucide-react";
 import { ConfluxLogo } from "./brand-icons";
 
-export type MainScreen = "workspace" | "graph" | "skills" | "settings";
+export type MainScreen = "workspace" | "graph" | "skills" | "plugins" | "settings";
 
 interface ActivityRailProps {
   screen: MainScreen;
@@ -37,9 +38,9 @@ export const ActivityRail = memo(function ActivityRail({
   onToggleSidebar,
 }: ActivityRailProps) {
   const btnCls = (active: boolean) =>
-    `relative flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+    `relative flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
       active
-        ? "cfx-tactile bg-tile-active text-ink before:absolute before:-left-[7px] before:top-[7px] before:bottom-[7px] before:w-[2.5px] before:rounded-full before:bg-ink"
+        ? "bg-tile-active text-ink shadow-card"
         : "text-ink-faint hover:bg-tile-hover hover:text-ink"
     }`;
 
@@ -62,14 +63,14 @@ export const ActivityRail = memo(function ActivityRail({
     <nav
       data-testid="activity-rail"
       aria-label="主功能导航"
-      className="flex w-12 shrink-0 select-none flex-col items-center gap-2 border-r border-line bg-rail py-3"
+      className="flex w-12 shrink-0 select-none flex-col items-center gap-1.5 border-r border-line/60 bg-rail py-3"
     >
       <button
         type="button"
         title="Conflux · 返回工作区"
         data-testid="rail-brand-logo"
         onClick={() => onSelectScreen("workspace")}
-        className="mb-1 flex h-8 w-8 items-center justify-center rounded-lg bg-accent text-on-accent hover:bg-accent-deep transition-colors"
+        className="mb-1.5 flex h-8 w-8 items-center justify-center rounded-xl bg-accent text-on-accent hover:bg-accent-deep transition-colors"
       >
         <ConfluxLogo size={18} />
       </button>
@@ -131,6 +132,17 @@ export const ActivityRail = memo(function ActivityRail({
         className={btnCls(screen === "skills")}
       >
         <Sparkles className="h-4 w-4" />
+      </button>
+
+      <button
+        type="button"
+        data-testid="rail-plugins-btn"
+        title="插件与主题管理"
+        aria-label="插件与主题管理"
+        onClick={() => onSelectScreen("plugins")}
+        className={btnCls(screen === "plugins")}
+      >
+        <Puzzle className="h-4 w-4" />
       </button>
 
       {onOpenCommandPalette && (

@@ -1,16 +1,17 @@
 import { memo, useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
-import { Download, Lock, MoreVertical, Plus, X } from "lucide-react";
+import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
+import { api } from "../api";
 import { useFederationNodes } from "../hooks";
 import {
   ConfluxLogo,
-  RuntimeBadge,
   RuntimeGlyph,
   runtimeBaseLabel,
-  sourceVariantTag,
 } from "./brand-icons";
+import { SessionRow, sessionPr } from "./SessionRow";
 
-type SidebarFilter = "all" | "calling" | "approval" | "locked";
+type SidebarFilter = "all" | "calling" | "approval" | "locked" | "archived";
 
 interface WorkspaceSidebarProps {
   collapsed: boolean;
@@ -27,6 +28,10 @@ interface WorkspaceSidebarProps {
   onOpenImportSessions?: (dirPath?: string | null) => void;
   /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
   onDismissThread?: (threadId: string) => void;
+  /** Inline double-click rename of a local session. */
+  onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
+  /** Prefetch thread detail + transcript/events on hover/pointerdown for instant switching. */
+  onPrefetchThread?: (thread: AgentThread) => void;
   /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
@@ -93,23 +98,6 @@ function baseWorkdirKey(thread: AgentThread, projectsById: Map<number, Project>)
     return thread.workdir.slice(0, wtIdx).replace(/[\\/]+$/, "");
   }
   return thread.workdir;
-}
-
-function extractPrNumber(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const match = url.match(/\/pull\/(\d+)/);
-  return match ? `#${match[1]}` : null;
-}
-
-function extractPreviewPort(url: string | null | undefined): string | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url);
-    return parsed.port ? `:${parsed.port}` : null;
-  } catch {
-    const m = url.match(/:(\d{2,5})/);
-    return m ? `:${m[1]}` : null;
-  }
 }
 
 const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string }> = [
@@ -217,11 +205,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onRemoveProject,
   onOpenImportSessions,
   onDismissThread,
+  onRenameThread,
+  onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
 }: WorkspaceSidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>("all");
-  const [closedGroups, setClosedGroups] = useState<Record<string, boolean>>({});
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const [searchClosed, setSearchClosed] = useState<Record<string, boolean>>({});
+  const [normalClosed, setNormalClosed] = useState<Record<string, boolean>>({});
+  const closedGroups = needle ? searchClosed : normalClosed;
+  const setClosedGroups = needle ? setSearchClosed : setNormalClosed;
   const [showOtherDirs, setShowOtherDirs] = useState<Record<string, boolean>>({});
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
@@ -320,14 +315,39 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         callPartnerByThread.has(t.id) ||
         pendingCallThreadIds.has(t.id),
     );
-    if (nodeFilter === "all") return meaningful;
+    const matching = needle ? meaningful.filter(t => {
+      const pr = sessionPr(t);
+      return [t.name, t.workdir, t.project_name, t.worktree_branch, t.base_branch,
+        runtimeBaseLabel(t.runtime), t.runtime, t.source_variant, pr && "PR #" + pr]
+        .some(value => value?.toLowerCase().includes(needle));
+    }) : meaningful;
+    if (nodeFilter === "all") return matching;
     if (nodeFilter === "local") {
-      return meaningful.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id);
+      return matching.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id);
     }
-    return meaningful.filter((t) => t.remote_node_id === nodeFilter);
-  }, [threads, activeThreadId, nodeFilter, callPartnerByThread, pendingCallThreadIds]);
+    return matching.filter((t) => t.remote_node_id === nodeFilter);
+  }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds]);
+
+  // Archived sessions hide from the workspace tree; the filter fetches them
+  // on demand so idle clients never pay for the extra query.
+  const archivedQuery = useQuery({
+    queryKey: ["archived-threads"],
+    queryFn: api.listArchivedWorkspaceThreads,
+    enabled: filter === "archived",
+    staleTime: 10_000,
+    retry: false,
+  });
 
   const visibleThreads = useMemo(() => {
+    if (filter === "archived") {
+      const needleMatch = (t: AgentThread) =>
+        !needle ||
+        t.name.toLowerCase().includes(needle) ||
+        (t.workdir ?? "").toLowerCase().includes(needle);
+      return (archivedQuery.data?.threads ?? []).filter(
+        (t) => t.archived === true && needleMatch(t) && (nodeFilter === "all" || nodeFilter === "local" ? !t.remote_node_id : t.remote_node_id === nodeFilter),
+      );
+    }
     if (filter === "locked") {
       return scopedThreads.filter((t) => isThreadLocked(t));
     }
@@ -340,7 +360,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       );
     }
     return scopedThreads;
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
+  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds, archivedQuery.data, needle, nodeFilter]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
@@ -454,7 +474,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     };
 
     // Ensure registered local projects show up even before their first workspace is created
-    if (filter === "all" && (nodeFilter === "all" || nodeFilter === "local")) {
+    if (!needle && filter === "all" && (nodeFilter === "all" || nodeFilter === "local")) {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
         if (!hostEntry) {
@@ -575,6 +595,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return ordered;
   }, [
     visibleThreads,
+    needle,
     projects,
     projectsById,
     projectsByPath,
@@ -588,6 +609,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const singleLocalHost = hostTree.length === 1 && !hostTree[0].isRemote;
 
+  function sessionRow(thread: AgentThread, inbox: boolean, project: string) {
+    const isRemote = thread.remote_node_id || thread.id.startsWith("remote::");
+    return (
+      <SessionRow
+        key={thread.id}
+        thread={thread}
+        project={project}
+        inbox={inbox}
+        active={thread.id === activeThreadId}
+        detailed={false}
+        online={isServerOnline(thread)}
+        locked={isThreadLocked(thread)}
+        pending={(thread.pending_approvals ?? 0) + Number(pendingCallThreadIds.has(thread.id))}
+        call={callPartnerByThread.get(thread.id)}
+        onSelect={onSelectThread}
+        onDismiss={inbox || isRemote ? undefined : onDismissThread}
+        onRename={isRemote ? undefined : onRenameThread}
+        onPrefetch={onPrefetchThread}
+      />
+    );
+  }
+
   const toggleGroup = (key: string) => {
     setClosedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -595,31 +638,39 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   return (
     <aside
       data-testid="workspace-sidebar"
-      className={`cfx-sidebar border-r border-line bg-paper ${collapsed ? "is-collapsed" : ""}`}
+      className={`cfx-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
         {/* Top Header */}
-        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
-          <span className="text-xs font-semibold text-ink-muted">工作区</span>
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3.5">
+          <span className="text-[13px] font-semibold tracking-tight text-ink">工作区</span>
           <button
             type="button"
             data-testid="sidebar-new-workspace-btn"
             onClick={() => onOpenNewWorkspace()}
-            className="cfx-tactile-primary inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
+            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
           >
-            <Plus className="h-3 w-3" />
+            <Plus className="h-3.5 w-3.5" />
             <span>新建</span>
           </button>
         </div>
 
-        {/* 4-Way Compact Filter */}
-        <div className="grid grid-cols-4 gap-1 border-b border-line px-2 py-1.5">
+        <label className="mx-3 mb-2 flex h-8 shrink-0 items-center gap-2 rounded-xl border border-transparent bg-elev/80 px-2.5 text-ink-muted transition-colors focus-within:border-line-strong focus-within:bg-surface">
+          <Search size={14} className="shrink-0 opacity-70" />
+          <input type="search" aria-label="搜索会话或 PR" placeholder="搜索会话或 PR" value={query}
+            onChange={event => { setQuery(event.target.value); setSearchClosed({}); }}
+            className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
+        </label>
+
+        {/* 5-Way Compact Filter (在线 / 已锁 / 通话 / 待批 / 归档) */}
+        <div className="grid grid-cols-5 gap-1 px-3 pb-2">
           {(
             [
               { id: "all", label: "在线", accent: false, dot: false },
               { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
               { id: "calling", label: "通话", accent: false, dot: false },
               { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
+              { id: "archived", label: "归档", accent: false, dot: false },
             ] as const
           ).map((item) => {
             const active = filter === item.id;
@@ -629,12 +680,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 type="button"
                 data-testid={`sidebar-filter-${item.id}`}
                 onClick={() => setFilter(item.id)}
-                className={`inline-flex h-6 items-center justify-center gap-1 rounded-[5px] border text-2xs transition-colors ${
+                className={`inline-flex h-6 items-center justify-center gap-1 rounded-lg text-2xs transition-colors ${
                   active
-                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
+                    ? "bg-elev font-semibold text-ink shadow-card"
                     : item.accent
-                      ? "border-transparent text-warning hover:bg-tile-hover"
-                      : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                      ? "text-warning hover:bg-tile-hover"
+                      : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                 }`}
               >
                 <span>{item.label}</span>
@@ -705,110 +756,17 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 </span>
               </div>
               <div className="space-y-0.5">
-                {liveInboxThreads.map((thread) => {
-                  const active = thread.id === activeThreadId;
-                  const callInfo = callPartnerByThread.get(thread.id);
-                  const hasPendingCall = pendingCallThreadIds.has(thread.id);
-                  const pendingTotal = (thread.pending_approvals ?? 0) + (hasPendingCall ? 1 : 0);
-                  const isLocked = isThreadLocked(thread);
-                  const isWaitingChoice =
-                    isLocked && thread.lock?.reason === "waiting_user_input";
-                  const variantTag = sourceVariantTag(thread.source_variant);
-                  const isRemote = Boolean(thread.remote_node_id || thread.id.startsWith("remote::"));
-                  const dirLabel =
-                    (thread.project_id ? projectsById.get(thread.project_id)?.name : null) ||
-                    dirDisplayName(baseWorkdirKey(thread, projectsById));
-                  const dotCls =
-                    pendingTotal > 0 || thread.state === "waiting_approval" || isWaitingChoice
-                      ? "bg-warning animate-pulse"
-                      : callInfo
-                        ? "bg-info animate-pulse"
-                        : thread.state === "error"
-                          ? "bg-danger"
-                          : "bg-success";
-                  return (
-                    <button
-                      key={`inbox-${thread.id}`}
-                      type="button"
-                      data-testid={`inbox-thread-${thread.id}`}
-                      onClick={() => onSelectThread(thread.id)}
-                      className={`flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
-                        active
-                          ? "border-line-strong bg-tile-active text-ink"
-                          : "border-transparent bg-elev/60 text-ink hover:bg-tile-hover"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-                          <span className="relative inline-flex shrink-0">
-                            <RuntimeBadge
-                              runtime={thread.runtime}
-                              sourceVariant={thread.source_variant}
-                              size="sm"
-                            />
-                            <span
-                              className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-paper ${dotCls}`}
-                            />
-                          </span>
-                          <span className={`truncate ${active ? "font-semibold" : ""}`}>
-                            {thread.name}
-                          </span>
-                        </span>
-                        {pendingTotal > 0 ? (
-                          <span
-                            data-testid={`inbox-approval-badge-${thread.id}`}
-                            className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                          >
-                            待批 {pendingTotal}
-                          </span>
-                        ) : isLocked ? (
-                          <span
-                            data-testid={`inbox-lock-badge-${thread.id}`}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                          >
-                            <Lock className="h-2.5 w-2.5 animate-pulse" />
-                            {isWaitingChoice ? "等待选择" : "运行"}
-                          </span>
-                        ) : callInfo ? (
-                          <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
-                            互调
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
-                        <span className="truncate">{dirLabel}</span>
-                        <span>·</span>
-                        <span className="shrink-0">
-                          {runtimeBaseLabel(thread.runtime)}
-                        </span>
-                        {variantTag && (
-                          <span
-                            data-testid={`source-variant-badge-${thread.id}`}
-                            className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
-                              variantTag === "App" || variantTag === "IDE"
-                                ? "bg-info-soft text-info"
-                                : "bg-tile text-ink-faint"
-                            }`}
-                          >
-                            {variantTag}
-                          </span>
-                        )}
-                        {isRemote && thread.host && (
-                          <>
-                            <span>·</span>
-                            <span className="shrink-0 text-info">{thread.host}</span>
-                          </>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
+                {liveInboxThreads.map(thread =>
+                  sessionRow(thread, true, dirDisplayName(baseWorkdirKey(thread, projectsById))),
+                )}
               </div>
             </section>
           )}
 
           {/* ZONE 2: Project Workspaces Tree */}
-          {curatedProjectsOnly && projects.length === 0 && filter === "all" && (nodeFilter === "all" || nodeFilter === "local") ? (
+          {needle && !hostTree.length && !liveInboxThreads.length ? (
+            <div className="py-5 text-center text-xs text-ink-faint">没有匹配的会话</div>
+          ) : curatedProjectsOnly && projects.length === 0 && filter === "all" && (nodeFilter === "all" || nodeFilter === "local") ? (
             <section className="space-y-1.5" aria-label="项目工作区">
               <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
                 <span>项目工作区</span>
@@ -842,7 +800,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             const primaryDirs = allDirs.filter((d) => !d.isNoise);
             const noiseDirs = allDirs.filter((d) => d.isNoise);
             const otherOpen =
-              filter !== "all" || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
+              Boolean(needle) || filter !== "all" || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
 
             const renderDirGroup = (dirGroup: (typeof allDirs)[number]) => {
               const dirKey = `dir:${hostGroup.host}:${dirGroup.dirPath}`;
@@ -885,7 +843,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           onOpenNewWorkspace(dirGroup.dirPath);
                         }
                       }}
-                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] font-medium text-ink transition-colors ${
+                      className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[13px] font-semibold text-ink transition-colors ${
                         !hostGroup.isRemote
                           ? anyPopoverOpen
                             ? "pr-14"
@@ -990,20 +948,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             </button>
                           );
                         })}
-                        <div className="my-1 border-t border-line" />
-                        <button
-                          type="button"
-                          role="menuitem"
-                          data-testid={`quick-launch-advanced-${dirGroup.dirName}`}
-                          onClick={() => {
-                            setOpenQuickLaunchDirKey(null);
-                            onOpenNewWorkspace(dirGroup.dirPath);
-                          }}
-                          className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
-                        >
-                          <Plus className="h-3.5 w-3.5 text-ink-faint" />
-                          <span>高级新建 / Worktree…</span>
-                        </button>
                       </div>
                     )}
                     {menuOpen && hasOverflowMenu && (
@@ -1050,164 +994,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     <div className="cfx-acc-body">
                       <div className="cfx-acc-inner">
                         <div className="space-y-0.5 pt-0.5">
-                          {dirGroup.threads.map((thread) => {
-                            const active = thread.id === activeThreadId;
-                            const callInfo = callPartnerByThread.get(thread.id);
-                            const hasPendingCall = pendingCallThreadIds.has(thread.id);
-                            const pendingTotal =
-                              (thread.pending_approvals ?? 0) + (hasPendingCall ? 1 : 0);
-                            const prNum = extractPrNumber(thread.pr_url);
-                            const previewPort = extractPreviewPort(thread.preview_url);
-                            const isLocked = isThreadLocked(thread);
-                            const isOnline = isServerOnline(thread);
-                            const canDismiss = Boolean(!hostGroup.isRemote && onDismissThread);
-                            const dotCls =
-                              pendingTotal > 0 || thread.state === "waiting_approval"
-                                ? "bg-warning animate-pulse"
-                                : callInfo
-                                  ? "bg-info animate-pulse"
-                                  : thread.state === "error"
-                                    ? "bg-danger"
-                                    : isOnline
-                                      ? "bg-success"
-                                      : "bg-neutral/50";
-
-                            return (
-                              <div key={thread.id} className="group/row relative">
-                                <button
-                                  type="button"
-                                  data-testid={`sidebar-thread-${thread.id}`}
-                                  onClick={() => onSelectThread(thread.id)}
-                                  className={`flex w-full flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left transition-colors ${
-                                    canDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""
-                                  } ${
-                                    active
-                                      ? "border-line-strong bg-tile-active text-ink"
-                                      : isOnline || isLocked || thread.kind === "managed"
-                                        ? "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-                                        : "border-transparent bg-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium">
-                                      <span className="relative inline-flex shrink-0">
-                                        <RuntimeBadge
-                                          runtime={thread.runtime}
-                                          sourceVariant={thread.source_variant}
-                                          size="sm"
-                                          className={!isOnline && !isLocked && !active ? "opacity-75" : ""}
-                                        />
-                                        <span
-                                          className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full ring-1 ring-rail ${dotCls}`}
-                                        />
-                                      </span>
-                                      <span
-                                        className={`truncate ${
-                                          active ? "font-semibold text-ink" : ""
-                                        }`}
-                                      >
-                                        {thread.name}
-                                      </span>
-                                    </span>
-
-                                    {pendingTotal > 0 ? (
-                                      <span
-                                        data-testid={`sidebar-approval-badge-${thread.id}`}
-                                        className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                                      >
-                                        待批 {pendingTotal}
-                                      </span>
-                                    ) : isLocked ? (
-                                      <span
-                                        data-testid={`sidebar-lock-badge-${thread.id}`}
-                                        title={
-                                          thread.lock?.reason === "waiting_user_input"
-                                            ? "会话正在等待用户选择/输入，输入区已锁定"
-                                            : "会话运行中，输入区已锁定"
-                                        }
-                                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-medium text-warning"
-                                      >
-                                        <Lock className="h-2.5 w-2.5 animate-pulse" />
-                                        {thread.lock?.reason === "waiting_user_input"
-                                          ? "等待选择"
-                                          : "运行"}
-                                      </span>
-                                    ) : hostGroup.isRemote ? (
-                                      <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
-                                        远程
-                                      </span>
-                                    ) : null}
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 pl-6 font-mono text-2xs text-ink-faint">
-                                    <span className="shrink-0">
-                                      {runtimeBaseLabel(thread.runtime)}
-                                    </span>
-                                    {(() => {
-                                      const tag = sourceVariantTag(thread.source_variant);
-                                      if (!tag) return null;
-                                      return (
-                                        <span
-                                          data-testid={`sidebar-source-variant-${thread.id}`}
-                                          className={`shrink-0 rounded px-1 py-0.2 font-mono text-2xs ${
-                                            tag === "App" || tag === "IDE"
-                                              ? "bg-info-soft text-info"
-                                              : "bg-tile text-ink-faint"
-                                          }`}
-                                        >
-                                          {tag}
-                                        </span>
-                                      );
-                                    })()}
-                                    {(thread.worktree_branch || thread.base_branch) && (
-                                      <>
-                                        <span>·</span>
-                                        <span className="truncate">
-                                          {thread.worktree_branch || thread.base_branch}
-                                        </span>
-                                      </>
-                                    )}
-                                    {prNum && (
-                                      <>
-                                        <span>·</span>
-                                        <span className="text-warning">PR {prNum}</span>
-                                      </>
-                                    )}
-                                    {previewPort && (
-                                      <>
-                                        <span>·</span>
-                                        <span>{previewPort}</span>
-                                      </>
-                                    )}
-                                  </div>
-
-                                  {callInfo && (
-                                    <div className="flex items-center justify-between gap-1 pl-6 text-2xs text-info">
-                                      <span className="truncate">⇄ {callInfo.partnerName}</span>
-                                      <span className="shrink-0 font-mono">
-                                        hop {callInfo.hop}/5
-                                      </span>
-                                    </div>
-                                  )}
-                                </button>
-                                {canDismiss && (
-                                  <button
-                                    type="button"
-                                    data-testid={`sidebar-dismiss-thread-${thread.id}`}
-                                    aria-label="从列表移除会话"
-                                    title="从侧边栏移除（不删除本机记录文件，可随时重新导入）"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onDismissThread!(thread.id);
-                                    }}
-                                    className="pointer-events-none absolute right-1.5 top-2 inline-flex h-5 w-5 items-center justify-center rounded text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
-                                  >
-                                    <X aria-hidden="true" className="h-3 w-3" />
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
+                          {dirGroup.threads.map(thread => sessionRow(thread, false, dirGroup.dirName))}
                         </div>
                       </div>
                     </div>

@@ -20,18 +20,18 @@ hero:
       link: https://github.com/yudongyouqing/Conflux
 
 features:
-  - title: Local Multi-Runtime Discovery
-    details: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners parse JSONL transcripts incrementally by byte offset, aggregate 24h-active sessions, and support on-demand archive import.
-  - title: Unified Workbench & Git Review
-    details: Manage direct, Git worktree, or PR-checkout threads alongside observed external sessions. Queue inline diff annotations back to agents, with global Approvals, Rooms, and DAG Workflows.
-  - title: MCP Peer Mesh (stdio + HTTP)
-    details: Six focused MCP tools enable peer registration, liveness discovery, sync/async cross-session Q&A, configurable incoming call policies, and read-only terminal snapshots.
-  - title: Mica External Terminal Bridge
-    details: Shell-free CLI control channel for open, attach, right-split, focus, close, and read-only snapshots. Mirrors live thread state onto tab badges with one-click failure recovery.
-  - title: LAN / Tailscale Federation
-    details: Real Tailscale status probing, opt-in tailscale serve, SSRF-guarded peer discovery, and per-node SSE aggregation — cross-machine collaboration without a central server.
+  - title: Multi-Runtime Discovery & Native SDK Parity
+    details: Full native protocol parity across Claude Agent SDK, Codex app-server, and Antigravity ACP — live model discovery/switching, background tasks & subagents, dynamic MCP/OAuth, native session ops, and Codex code review.
+  - title: Unified Workbench, Git & PR Review
+    details: Manage direct, Git worktree, or PR-checkout threads alongside external sessions. Queue inline diff annotations, browse repository PRs, manage local Skills, use native / slash autocomplete, and orchestrate DAG Workflows.
+  - title: MCP Peer Mesh & Multi-Agent Delegation
+    details: 9 built-in MCP tools (stdio + Streamable HTTP) for peer discovery, cross-session Q&A, Mica snapshots, and worktree-isolated delegation, plus dynamic conflux_tool__* exposure from ToolRegistry.
+  - title: Plugin System & Unified Tool Gateway
+    details: Author plugins with zero-dependency @conflux/plugin-sdk inside an isolated Node.js Extension Host — CSS themes, declarative/Shadow DOM views, plugin commands, workspace trust gating, and 3-tier risk approval.
+  - title: Mica Terminal Bridge & LAN / Tailscale Federation
+    details: Shell-free Mica splits, live tab badges, and remote SSH peek; SSRF-guarded LAN / Tailscale peer-to-peer federation with optional federation_secret and no central server.
   - title: Local-First SQLite WAL
-    details: Tauri v2 desktop shell + Fastify local server bound to 127.0.0.1 by default. All session indexes and peer call archives stay in local SQLite WAL with secret-free bundle export/import.
+    details: Tauri v2 desktop shell + Fastify local server bound to 127.0.0.1 by default. State stays in local SQLite WAL (conflux-v2.db) with AES-256-GCM encrypted plugin secrets.
 ---
 
 <div class="cfx-showcase">
@@ -85,8 +85,12 @@ features:
       <p>No. Conflux is strictly local-first: the server binds to <code>127.0.0.1</code> by default, stores all session indexes and call archives in local SQLite WAL (<code>~/.muiltchat/conflux-v2.db</code>), and ships with zero telemetry or hosted control plane.</p>
     </details>
     <details class="cfx-faq-item">
-      <summary>Which AI coding agents are supported out of the box?</summary>
-      <p>Conflux automatically discovers local Claude Code, Codex CLI, and Antigravity (AGY) sessions and streams read-only transcripts. Adding Conflux to <code>.mcp.json</code> or <code>.codex/config.toml</code> unlocks cross-session Q&amp;A over the MCP Peer Mesh.</p>
+      <summary>Which AI coding agents are supported? Do I need manual API keys?</summary>
+      <p>Conflux supports Claude Code (Claude Agent SDK), Codex CLI (app-server), and Antigravity (<code>agy acp</code>) for both local discovery and managed native sessions. Existing local CLI sign-ins work automatically without manual API keys. Adding Conflux to <code>.mcp.json</code> or <code>.codex/config.toml</code> unlocks all 9 built-in MCP collaboration and delegation tools.</p>
+    </details>
+    <details class="cfx-faq-item">
+      <summary>How do plugins and custom tools work safely?</summary>
+      <p>Build executable or CSS theme plugins using the zero-dependency <code>@conflux/plugin-sdk</code>. Executable plugins run inside an env-scrubbed Node.js Extension Host child process, project-local <code>.conflux/plugins/</code> require explicit Workspace Trust, and every tool call passes through <code>ToolRegistry</code> 3-tier risk approval (<code>read</code> / <code>write</code> / <code>destructive</code>) and audit logging.</p>
     </details>
     <details class="cfx-faq-item">
       <summary>Are Mica terminal or Tailscale required?</summary>

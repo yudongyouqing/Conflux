@@ -38,6 +38,10 @@ import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
+import {
+  disposePrewarmedClaude,
+  prewarmClaudeIdleProcess,
+} from "../core/managed-claude/prewarm.js";
 import { pruneStaleEmptyExternalShells } from "../core/threads/store.js";
 import {
   backfillLegacySourceVariants,
@@ -45,6 +49,15 @@ import {
 } from "../core/discovery/source-backfill.js";
 import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
+import { registerPluginRoutes } from "./routes/plugins.js";
+import { registerToolRoutes } from "./routes/tools.js";
+import {
+  createToolRegistry,
+  getToolRegistry,
+  setToolRegistry,
+} from "../core/tools.js";
+import { ExtensionHost } from "../core/extension-host.js";
+import { PluginSecretsStore } from "../core/plugin-secrets.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -74,6 +87,17 @@ export interface HttpServerOptions {
   };
   /** Override user home directory for local skill discovery/management (used by tests). */
   skillsHomeDir?: string;
+  /** Override user home directory for global plugin discovery; falls back to skillsHomeDir. */
+  pluginsHomeDir?: string;
+  /**
+   * Extension Host (isolated executable-plugin worker). Auto-sync activates
+   * eligible plugins on startup; only the user-facing serve entry opts in so
+   * tests never fork workers unintentionally.
+   */
+  extensionHostOptions?: {
+    autoSync?: boolean;
+    crashBackoffMs?: number;
+  };
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
@@ -109,7 +133,32 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
-  const threadManager = new ThreadManager(db, opts.threadManagerOptions);
+  // Tool System: the owning server mints the process-shared registry so /tools
+  // routes and /mcp Streamable HTTP sessions execute through one gateway.
+  const toolRegistry = createToolRegistry(db);
+  setToolRegistry(toolRegistry);
+
+  // Plugin System: encrypted settings store + isolated Extension Host worker
+  // bridging activated executable plugins into the tool registry.
+  const pluginSecrets = new PluginSecretsStore(config.dataDir);
+  const extensionHost = new ExtensionHost({
+    db,
+    toolRegistry,
+    secrets: pluginSecrets,
+    ...(opts.pluginsHomeDir !== undefined
+      ? { homeDir: opts.pluginsHomeDir }
+      : opts.skillsHomeDir !== undefined
+        ? { homeDir: opts.skillsHomeDir }
+        : {}),
+    ...(opts.extensionHostOptions?.crashBackoffMs !== undefined
+      ? { crashBackoffMs: opts.extensionHostOptions.crashBackoffMs }
+      : {}),
+  });
+
+  const threadManager = new ThreadManager(db, {
+    ...opts.threadManagerOptions,
+    dataDir: opts.threadManagerOptions?.dataDir ?? config.dataDir,
+  });
   setThreadManager(threadManager);
   threadManager.startQueuePolling();
   installRoomOrchestrationHooks();
@@ -172,12 +221,17 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
+    // Kill the extension host worker before its sdk handlers lose the db.
+    await extensionHost.dispose();
     federation.stop();
     setFederationAggregator(db, null);
     discovery.stop();
     setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
+    if (getToolRegistry() === toolRegistry) setToolRegistry(null);
     await stopMicaBridge();
+    // Release the parked Claude spare process with everything else it holds.
+    await disposePrewarmedClaude();
     await threadManager.shutdown();
     stopWalCheckpoint(db);
     if (db.open) db.close();
@@ -215,6 +269,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     // The owning manager travels with the context so every route file talks
     // to THIS server's executor even when several servers share a process.
     threadManager,
+    toolRegistry,
   });
   app.setNotFoundHandler((req, reply) =>
     ctx.sendError(reply, httpError(404, `route not found: ${req.method} ${req.url}`)),
@@ -236,6 +291,16 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // cannot disambiguate two servers living in one process (tests, tooling).
   registerFederationRoutes(app, ctx, { threadManager });
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
+  const pluginsHomeDir = opts.pluginsHomeDir ?? opts.skillsHomeDir;
+  registerPluginRoutes(app, ctx, {
+    ...(pluginsHomeDir ? { homeDir: pluginsHomeDir } : {}),
+    extensionHost,
+    secrets: pluginSecrets,
+    toolRegistry,
+  });
+  // The registry travels explicitly: two servers in one process (tests) must
+  // never route /tools through the other server's gateway.
+  registerToolRoutes(app, ctx, { toolRegistry });
 
   try {
     await app.listen({ host, port });
@@ -257,6 +322,17 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // when running as an interactive server (tests leave discovery disabled).
   if (discovery.opts.enabled) {
     void probeLocalClisAsync(db);
+    // Park a spare Claude CLI process so the next session skips spawn and MCP
+    // handshakes. Strictly test-disabled and never blocking: a refusal or an
+    // old CLI lands at debug level, startup has already succeeded by now.
+    void prewarmClaudeIdleProcess().catch(() => {});
+  }
+  // Activate eligible executable plugins (builtin github tool etc.) once the
+  // socket is live; failures land in plugin_states.last_error, never fatal.
+  if (opts.extensionHostOptions?.autoSync) {
+    void extensionHost.syncAll().catch((err) => {
+      logger.warn({ err }, "extension host startup sync failed");
+    });
   }
 
   logger.info({ webDist, host, port, dbPath: config.dbPath }, "conflux v2 http server listening");
