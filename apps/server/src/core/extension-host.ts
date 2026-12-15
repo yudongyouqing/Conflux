@@ -1,5 +1,5 @@
 import { execFile, fork, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
@@ -64,9 +64,112 @@ const COMMAND_INVOKE_TIMEOUT_MS = 5 * 60_000;
 const VIEW_RENDER_TIMEOUT_MS = 60_000;
 const HTTP_FETCH_TIMEOUT_MS = 30_000;
 const HTTP_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const HTTP_MAX_REDIRECTS = 5;
 const DISPOSE_GRACE_MS = 1_500;
 const MAX_BACKOFF_MS = 30_000;
 const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const HOST_PROBE_KEY = "__host_probe__";
+/**
+ * Minimal environment allowlist for forked plugin workers.
+ * Host secrets (GITHUB_TOKEN, ANTHROPIC_API_KEY, CONFLUX_API_TOKEN, etc.) are
+ * never inherited by plugin workers; secrets flow solely via sdk.secrets.get.
+ */
+const WORKER_ENV_ALLOWLIST = [
+  "PATH",
+  "Path",
+  "PATHEXT",
+  "HOME",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "USERPROFILE",
+  "USER",
+  "USERNAME",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NODE_ENV",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "APPDATA",
+  "LOCALAPPDATA",
+] as const;
+
+function buildSafeWorkerEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of WORKER_ENV_ALLOWLIST) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  return env;
+}
+
+/** Stream a Fetch response body with a strict byte ceiling (cancels reader early). */
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore stream cancel errors
+        }
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+}
+
+function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "authorization" || lower === "cookie" || lower === "proxy-authorization") {
+      continue;
+    }
+    next[k] = v;
+  }
+  return next;
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length" || lower === "content-type") continue;
+    next[k] = v;
+  }
+  return next;
+}
 
 export interface ExtensionHostOptions {
   db: DB;
@@ -133,6 +236,19 @@ interface ActivePluginState {
   hookEvents: Set<string>;
 }
 
+interface WorkerSlot {
+  slotKey: string;
+  child: ChildProcess | null;
+  peer: RpcPeer | null;
+  spawnPromise: Promise<void> | null;
+  expectingExit: boolean;
+}
+
+interface CrashBackoffState {
+  lastCrashAt: number;
+  consecutiveFailures: number;
+}
+
 /** Filter a manifest's hook events down to the delivery allowlist. */
 function declaredHookEvents(manifest: PluginManifest): Set<string> {
   const events = manifest.contributes?.hooks?.events ?? [];
@@ -146,14 +262,11 @@ export class ExtensionHost {
   private readonly pluginOpts: PluginManagerOptions;
   private readonly baseBackoffMs: number;
 
-  private child: ChildProcess | null = null;
-  private peer: RpcPeer | null = null;
-  private spawnPromise: Promise<void> | null = null;
+  /** Per-plugin isolated worker processes (plus `__host_probe__` for lazy pings). */
+  private readonly workers = new Map<string, WorkerSlot>();
+  private readonly crashStates = new Map<string, CrashBackoffState>();
   private readonly activePlugins = new Map<string, ActivePluginState>();
   private disposed = false;
-  private expectingExit = false;
-  private lastCrashAt = 0;
-  private consecutiveFailures = 0;
   private readonly unsubscribeEvents: () => void;
 
   constructor(opts: ExtensionHostOptions) {
@@ -169,11 +282,13 @@ export class ExtensionHost {
   }
 
   private dispatchEventToPlugins(ev: LiveEventEnvelope): void {
-    if (this.disposed || this.activePlugins.size === 0 || !this.peer) return;
+    if (this.disposed || this.activePlugins.size === 0) return;
     for (const [pluginId, state] of this.activePlugins) {
       if (!state.hookEvents.has(ev.type)) continue;
+      const slot = this.workers.get(pluginId);
+      if (!slot?.peer || !slot.child?.connected) continue;
       try {
-        this.peer.notify("hook.event", {
+        slot.peer.notify("hook.event", {
           pluginId,
           event: ev.type,
           payload: ev.payload,
@@ -194,22 +309,40 @@ export class ExtensionHost {
     return join(__dirname, `extension-host-worker${ext}`);
   }
 
-  private currentBackoffMs(): number {
-    if (this.consecutiveFailures <= 0) return 0;
-    return Math.min(this.baseBackoffMs * 2 ** (this.consecutiveFailures - 1), MAX_BACKOFF_MS);
+  private currentBackoffMs(slotKey: string): number {
+    const state = this.crashStates.get(slotKey);
+    if (!state || state.consecutiveFailures <= 0) return 0;
+    return Math.min(this.baseBackoffMs * 2 ** (state.consecutiveFailures - 1), MAX_BACKOFF_MS);
   }
 
-  private logWorkerLine(level: "debug" | "warn", line: string): void {
+  private recordCrash(slotKey: string): void {
+    const prev = this.crashStates.get(slotKey);
+    this.crashStates.set(slotKey, {
+      lastCrashAt: Date.now(),
+      consecutiveFailures: (prev?.consecutiveFailures ?? 0) + 1,
+    });
+  }
+
+  private resetCrashState(slotKey: string): void {
+    const prev = this.crashStates.get(slotKey);
+    if (prev) prev.consecutiveFailures = 0;
+  }
+
+  private logWorkerLine(slotKey: string, level: "debug" | "warn", line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     if (level === "warn") {
-      logger.warn({ module: "extension-host-worker" }, trimmed);
+      logger.warn({ module: "extension-host-worker", plugin: slotKey }, trimmed);
     } else {
-      logger.debug({ module: "extension-host-worker" }, trimmed);
+      logger.debug({ module: "extension-host-worker", plugin: slotKey }, trimmed);
     }
   }
 
-  private pipeWorkerStream(stream: NodeJS.ReadableStream | null | undefined, level: "debug" | "warn"): void {
+  private pipeWorkerStream(
+    slotKey: string,
+    stream: NodeJS.ReadableStream | null | undefined,
+    level: "debug" | "warn",
+  ): void {
     if (!stream) return;
     let buffer = "";
     stream.setEncoding("utf8");
@@ -217,132 +350,171 @@ export class ExtensionHost {
       buffer += chunk;
       let idx = buffer.indexOf("\n");
       while (idx >= 0) {
-        this.logWorkerLine(level, buffer.slice(0, idx).replace(/\r$/, ""));
+        this.logWorkerLine(slotKey, level, buffer.slice(0, idx).replace(/\r$/, ""));
         buffer = buffer.slice(idx + 1);
         idx = buffer.indexOf("\n");
       }
       if (buffer.length > 8192) {
-        this.logWorkerLine(level, buffer);
+        this.logWorkerLine(slotKey, level, buffer);
         buffer = "";
       }
     });
     stream.on("end", () => {
-      if (buffer.trim()) this.logWorkerLine(level, buffer);
+      if (buffer.trim()) this.logWorkerLine(slotKey, level, buffer);
     });
   }
 
-  private handleWorkerRequest = async (
-    method: string,
-    params: Record<string, unknown> | undefined,
-  ): Promise<unknown> => {
-    switch (method) {
-      case "sdk.secrets.get":
-        return this.handleSdkSecretsGet((params ?? {}) as unknown as SdkSecretsGetParams);
-      case "sdk.settings.get":
-        return this.handleSdkSettingsGet((params ?? {}) as unknown as SdkSettingsGetParams);
-      case "sdk.workspace.getGitRemoteRepo":
-        return this.handleSdkGetGitRemoteRepo(
-          (params ?? {}) as unknown as SdkWorkspaceGetGitRemoteRepoParams,
+  private createWorkerRequestHandler(boundPluginId: string) {
+    return async (
+      method: string,
+      params: Record<string, unknown> | undefined,
+    ): Promise<unknown> => {
+      if (boundPluginId === HOST_PROBE_KEY) {
+        throw makeErr("PLUGIN_IDENTITY_MISMATCH: 探针进程禁止调用插件 SDK", {
+          errorCode: "PLUGIN_IDENTITY_MISMATCH",
+        });
+      }
+      const claimed = params?.pluginId;
+      if (claimed !== undefined && claimed !== boundPluginId) {
+        throw makeErr(
+          `PLUGIN_IDENTITY_MISMATCH: 插件进程 ${boundPluginId} 越权伪造身份 ${String(claimed)}`,
+          { errorCode: "PLUGIN_IDENTITY_MISMATCH" },
         );
-      case "sdk.http.fetch":
-        return this.handleSdkHttpFetch((params ?? {}) as unknown as SdkHttpFetchParams);
-      default:
-        throw makeErr(`未知 sdk 方法：${method}`);
-    }
-  };
+      }
+      const scopedParams = { ...(params ?? {}), pluginId: boundPluginId };
+      switch (method) {
+        case "sdk.secrets.get":
+          return this.handleSdkSecretsGet(scopedParams as unknown as SdkSecretsGetParams);
+        case "sdk.settings.get":
+          return this.handleSdkSettingsGet(scopedParams as unknown as SdkSettingsGetParams);
+        case "sdk.workspace.getGitRemoteRepo":
+          return this.handleSdkGetGitRemoteRepo(
+            scopedParams as unknown as SdkWorkspaceGetGitRemoteRepoParams,
+          );
+        case "sdk.http.fetch":
+          return this.handleSdkHttpFetch(scopedParams as unknown as SdkHttpFetchParams);
+        default:
+          throw makeErr(`未知 sdk 方法：${method}`);
+      }
+    };
+  }
 
-  private handleWorkerNotification = (method: string, params: Record<string, unknown> | undefined): void => {
-    if (method !== "sdk.log") return;
-    const p = (params ?? {}) as unknown as SdkLogParams;
-    const message = String(p?.message ?? "");
-    const bound = { module: "extension-host-plugin", plugin: p?.pluginId ?? "unknown" };
-    switch (p?.level) {
-      case "error":
-        logger.error(bound, message);
-        break;
-      case "warn":
-        logger.warn(bound, message);
-        break;
-      case "info":
-        logger.info(bound, message);
-        break;
-      default:
-        logger.debug(bound, message);
-    }
-  };
+  private createWorkerNotificationHandler(boundPluginId: string) {
+    return (method: string, params: Record<string, unknown> | undefined): void => {
+      if (method !== "sdk.log") return;
+      const p = (params ?? {}) as unknown as SdkLogParams;
+      const message = String(p?.message ?? "");
+      const bound = { module: "extension-host-plugin", plugin: boundPluginId };
+      switch (p?.level) {
+        case "error":
+          logger.error(bound, message);
+          break;
+        case "warn":
+          logger.warn(bound, message);
+          break;
+        case "info":
+          logger.info(bound, message);
+          break;
+        default:
+          logger.debug(bound, message);
+      }
+    };
+  }
 
-  /** Fork the worker (lazily, once) and handshake with `host.ping`. */
-  private async ensureWorker(): Promise<void> {
+  /** Fork an isolated worker for `slotKey` (lazily) and handshake with `host.ping`. */
+  private async ensureWorkerFor(slotKey: string): Promise<WorkerSlot> {
     if (this.disposed) throw makeErr("EXTENSION_HOST_DISPOSED: 扩展宿主已关闭");
-    if (this.child && this.child.connected && this.peer) return;
-    if (this.spawnPromise) {
-      await this.spawnPromise;
-      return;
+    let slot = this.workers.get(slotKey);
+    if (slot?.child && slot.child.connected && slot.peer) return slot;
+    if (slot?.spawnPromise) {
+      await slot.spawnPromise;
+      const ready = this.workers.get(slotKey);
+      if (!ready?.child || !ready.peer) {
+        throw makeErr(`EXTENSION_HOST_SPAWN_FAILED: worker 启动失败（${slotKey}）`);
+      }
+      return ready;
     }
-    const sinceCrash = Date.now() - this.lastCrashAt;
-    const backoff = this.currentBackoffMs();
-    if (this.lastCrashAt > 0 && sinceCrash < backoff) {
+
+    const crash = this.crashStates.get(slotKey);
+    const backoff = this.currentBackoffMs(slotKey);
+    const sinceCrash = crash ? Date.now() - crash.lastCrashAt : Infinity;
+    if (crash && crash.lastCrashAt > 0 && sinceCrash < backoff) {
       throw makeErr(
         `EXTENSION_HOST_BACKOFF: 工作进程刚崩溃，${Math.ceil((backoff - sinceCrash) / 100) / 10} 秒后可重试`,
       );
     }
 
-    this.spawnPromise = (async () => {
+    if (!slot) {
+      slot = { slotKey, child: null, peer: null, spawnPromise: null, expectingExit: false };
+      this.workers.set(slotKey, slot);
+    } else {
+      // Refresh insertion order so workerPid() without args tracks the latest spawned worker.
+      this.workers.delete(slotKey);
+      this.workers.set(slotKey, slot);
+    }
+
+    const currentSlot = slot;
+    currentSlot.spawnPromise = (async () => {
       const entry = this.workerEntryPath();
       if (!existsSync(entry)) {
         throw makeErr(`EXTENSION_HOST_ENTRY_MISSING: 找不到 worker 入口：${entry}`);
       }
-      this.expectingExit = false;
-      // fork() never spawns through a shell; stdio keeps MCP stdout clean.
+      currentSlot.expectingExit = false;
+      // fork() never spawns through a shell; scrubbed env blocks host secret leakage;
+      // stdio keeps MCP stdout clean.
       const worker = fork(entry, [], {
         stdio: ["ignore", "pipe", "pipe", "ipc"],
+        env: buildSafeWorkerEnv(),
       });
-      this.child = worker;
+      currentSlot.child = worker;
       const peer = new RpcPeer(
         (msg: RpcMessage) => {
           if (!worker.connected) throw makeErr("RPC_PEER_CLOSED: worker 通道已关闭");
           worker.send(msg);
         },
-        { onRequest: this.handleWorkerRequest, onNotification: this.handleWorkerNotification },
+        {
+          onRequest: this.createWorkerRequestHandler(slotKey),
+          onNotification: this.createWorkerNotificationHandler(slotKey),
+        },
       );
-      this.peer = peer;
+      currentSlot.peer = peer;
       worker.on("message", (msg: unknown) => peer.handleMessage(msg));
       worker.on("error", (err) => {
-        logger.error({ err }, "extension host worker process error");
+        logger.error({ err, plugin: slotKey }, "extension host worker process error");
       });
       worker.on("exit", (code, signal) => {
-        // Stale exit from a worker this host already replaced: ignore, the
-        // current child owns the registry/tool state now.
-        if (this.child !== worker) return;
-        if (this.disposed || this.expectingExit) return;
-        this.handleUnexpectedExit(code, signal);
+        // Stale exit from a worker this slot already replaced: ignore.
+        if (currentSlot.child !== worker) return;
+        if (this.disposed || currentSlot.expectingExit) return;
+        this.handleUnexpectedExit(slotKey, currentSlot, code, signal);
       });
-      this.pipeWorkerStream(worker.stdout, "debug");
-      this.pipeWorkerStream(worker.stderr, "warn");
+      this.pipeWorkerStream(slotKey, worker.stdout, "debug");
+      this.pipeWorkerStream(slotKey, worker.stderr, "warn");
       try {
         await peer.request("host.ping", {}, 30_000);
-        this.consecutiveFailures = 0;
-        logger.info({ pid: worker.pid }, "extension host worker spawned");
+        this.resetCrashState(slotKey);
+        logger.info({ pid: worker.pid, plugin: slotKey }, "extension host worker spawned");
       } catch (err) {
-        this.teardownChild();
-        this.consecutiveFailures += 1;
-        this.lastCrashAt = Date.now();
+        this.teardownSlotSync(currentSlot);
+        this.workers.delete(slotKey);
+        this.recordCrash(slotKey);
         throw err instanceof Error ? err : makeErr(String(err));
       }
     })();
 
     try {
-      await this.spawnPromise;
+      await currentSlot.spawnPromise;
+      return currentSlot;
     } finally {
-      this.spawnPromise = null;
+      currentSlot.spawnPromise = null;
     }
   }
 
-  private teardownChild(): void {
-    const child = this.child;
-    this.child = null;
-    this.peer?.failAll("extension host worker closed");
-    this.peer = null;
+  private teardownSlotSync(slot: WorkerSlot): ChildProcess | null {
+    const child = slot.child;
+    slot.child = null;
+    slot.peer?.failAll("extension host worker closed");
+    slot.peer = null;
     if (child && child.connected) {
       try {
         child.disconnect();
@@ -350,31 +522,67 @@ export class ExtensionHost {
         // already disconnected
       }
     }
+    return child;
   }
 
-  private handleUnexpectedExit(code: number | null, signal: string | null): void {
-    const reason = `extension host worker 意外退出（code=${code ?? "null"} signal=${signal ?? "null"}）`;
-    logger.warn({ code, signal }, reason);
-    this.teardownChild();
-    this.consecutiveFailures += 1;
-    this.lastCrashAt = Date.now();
-    for (const [pluginId, state] of [...this.activePlugins]) {
-      // Tools were backed by the dead worker: drop them from the registry so
-      // the MCP tool list shrinks immediately (sendToolListChanged fires).
-      for (const name of state.tools) {
+  private async killSlot(slot: WorkerSlot): Promise<void> {
+    slot.expectingExit = true;
+    const child = this.teardownSlotSync(slot);
+    if (!child) return;
+    if (child.exitCode === null && !child.killed) {
+      await new Promise<void>((resolveDispose) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already dead
+          }
+          resolveDispose();
+        }, DISPOSE_GRACE_MS);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolveDispose();
+        });
         try {
-          this.registry.unregister(name);
+          child.kill();
         } catch {
-          // already gone
+          clearTimeout(timer);
+          resolveDispose();
         }
-      }
-      this.activePlugins.delete(pluginId);
-      this.setPluginError(pluginId, reason);
-      publishLiveEvent({
-        type: "plugin.updated",
-        payload: { plugin_id: pluginId, action: "host_crashed", error: reason },
       });
     }
+    logger.info({ pid: child.pid, plugin: slot.slotKey }, "extension host worker disposed");
+  }
+
+  private handleUnexpectedExit(
+    slotKey: string,
+    slot: WorkerSlot,
+    code: number | null,
+    signal: string | null,
+  ): void {
+    const reason = `extension host worker 意外退出（code=${code ?? "null"} signal=${signal ?? "null"}）`;
+    logger.warn({ code, signal, plugin: slotKey }, reason);
+    this.teardownSlotSync(slot);
+    this.workers.delete(slotKey);
+    this.recordCrash(slotKey);
+    if (slotKey === HOST_PROBE_KEY) return;
+    const state = this.activePlugins.get(slotKey);
+    if (!state) return;
+    // Tools were backed by the dead worker: drop only this plugin's tools so
+    // sibling plugins keep running undisturbed while MCP tool list shrinks.
+    for (const name of state.tools) {
+      try {
+        this.registry.unregister(name);
+      } catch {
+        // already gone
+      }
+    }
+    this.activePlugins.delete(slotKey);
+    this.setPluginError(slotKey, reason);
+    publishLiveEvent({
+      type: "plugin.updated",
+      payload: { plugin_id: slotKey, action: "host_crashed", error: reason },
+    });
   }
 
   private setPluginError(pluginId: string, message: string): void {
@@ -416,13 +624,20 @@ export class ExtensionHost {
   // -- public host API -----------------------------------------------------------
 
   async ping(): Promise<{ ok: true; pid: number }> {
-    await this.ensureWorker();
-    const res = (await this.peer!.request("host.ping", {}, 15_000)) as { ok: true; pid: number };
+    const existing = [...this.workers.values()].reverse().find((s) => s.child?.connected && s.peer);
+    const slot = existing ?? (await this.ensureWorkerFor(HOST_PROBE_KEY));
+    const res = (await slot.peer!.request("host.ping", {}, 15_000)) as { ok: true; pid: number };
     return res;
   }
 
-  workerPid(): number | null {
-    return this.child?.pid ?? null;
+  workerPid(pluginId?: string): number | null {
+    if (pluginId !== undefined) {
+      return this.workers.get(pluginId)?.child?.pid ?? null;
+    }
+    for (const slot of [...this.workers.values()].reverse()) {
+      if (slot.child?.pid) return slot.child.pid;
+    }
+    return null;
   }
 
   isPluginActive(pluginId: string): boolean {
@@ -433,7 +648,7 @@ export class ExtensionHost {
     return [...this.activePlugins.keys()];
   }
 
-  /** Resolve + confine the ESM entry of an executable plugin. */
+  /** Resolve + confine (lexically AND via realpath) the ESM entry of an executable plugin. */
   private resolveEntryPath(plugin: DiscoveredPlugin): string {
     const manifest = plugin.manifest!;
     const entryPath = resolve(plugin.entry.dir, manifest.main ?? "");
@@ -446,7 +661,20 @@ export class ExtensionHost {
         `PLUGIN_ENTRY_INVALID: 插件入口不存在或越出插件目录：${manifest.main ?? ""}`,
       );
     }
-    return entryPath;
+    let dirReal: string;
+    let entryReal: string;
+    try {
+      dirReal = realpathSync(plugin.entry.dir);
+      entryReal = realpathSync(entryPath);
+    } catch {
+      throw makeErr(`PLUGIN_ENTRY_INVALID: 插件入口无法解析：${manifest.main ?? ""}`);
+    }
+    if (!isPathInside(entryReal, dirReal)) {
+      throw makeErr(
+        `PLUGIN_ENTRY_INVALID: 插件入口符号链接越出插件目录：${manifest.main ?? ""}`,
+      );
+    }
+    return entryReal;
   }
 
   async activatePlugin(plugin: DiscoveredPlugin): Promise<string[]> {
@@ -458,7 +686,7 @@ export class ExtensionHost {
     }
     const manifest = plugin.manifest!;
     const entryPath = this.resolveEntryPath(plugin);
-    await this.ensureWorker();
+    const slot = await this.ensureWorkerFor(plugin.entry.id);
     const params: PluginActivateParams = {
       pluginId: plugin.entry.id,
       entryPath,
@@ -467,7 +695,7 @@ export class ExtensionHost {
     };
     let result: PluginActivateResult;
     try {
-      result = (await this.peer!.request(
+      result = (await slot.peer!.request(
         "plugin.activate",
         params as unknown as Record<string, unknown>,
         ACTIVATE_TIMEOUT_MS,
@@ -479,6 +707,12 @@ export class ExtensionHost {
         type: "plugin.updated",
         payload: { plugin_id: plugin.entry.id, action: "activation_failed", error: message },
       });
+      // Tear down the failed worker slot so broken module state does not linger.
+      const failedSlot = this.workers.get(plugin.entry.id);
+      if (failedSlot) {
+        this.workers.delete(plugin.entry.id);
+        await this.killSlot(failedSlot);
+      }
       throw makeErr(message);
     }
     const registered = this.registerPluginTools(plugin, new Set(result.registeredTools ?? []));
@@ -549,23 +783,34 @@ export class ExtensionHost {
 
   async deactivatePlugin(pluginId: string): Promise<void> {
     const wasActive = this.activePlugins.has(pluginId);
-    if (!wasActive) return;
-    if (this.peer && this.child?.connected) {
+    const slot = this.workers.get(pluginId);
+    if (!wasActive && !slot) return;
+    if (slot?.peer && slot.child?.connected) {
       try {
-        await this.peer.request("plugin.deactivate", { pluginId }, 10_000);
+        await slot.peer.request("plugin.deactivate", { pluginId }, 10_000);
       } catch (err) {
         logger.warn({ err, pluginId }, "plugin.deactivate rpc failed; continuing local cleanup");
       }
     }
-    this.unregisterPluginTools(pluginId);
-    this.activePlugins.delete(pluginId);
-    publishLiveEvent({
-      type: "plugin.updated",
-      payload: { plugin_id: pluginId, action: "deactivated" },
-    });
+    if (wasActive) {
+      this.unregisterPluginTools(pluginId);
+      this.activePlugins.delete(pluginId);
+    }
+    // Terminate this plugin's isolated worker process so memory, timers, and
+    // ESM sub-module caches are completely released (hot reload starts fresh).
+    if (slot) {
+      this.workers.delete(pluginId);
+      await this.killSlot(slot);
+    }
+    if (wasActive) {
+      publishLiveEvent({
+        type: "plugin.updated",
+        payload: { plugin_id: pluginId, action: "deactivated" },
+      });
+    }
   }
 
-  /** Execute one plugin tool inside the worker; throws on plugin errors. */
+  /** Execute one plugin tool inside its isolated worker; throws on plugin errors. */
   async invokeTool(
     pluginId: string,
     toolName: string,
@@ -577,14 +822,14 @@ export class ExtensionHost {
         errorCode: "PLUGIN_NOT_ACTIVE",
       });
     }
-    await this.ensureWorker();
+    const slot = await this.ensureWorkerFor(pluginId);
     const params: ToolInvokeParams = {
       pluginId,
       toolName,
       input,
       context: { workdir, callerKind: "plugin" },
     };
-    const result = (await this.peer!.request(
+    const result = (await slot.peer!.request(
       "tool.invoke",
       params as unknown as Record<string, unknown>,
       TOOL_INVOKE_TIMEOUT_MS,
@@ -601,7 +846,7 @@ export class ExtensionHost {
 
   /**
    * Execute one plugin command handler registered via
-   * `ctx.commands.register(name, fn)` inside the worker.
+   * `ctx.commands.register(name, fn)` inside its isolated worker.
    */
   async invokeCommand(
     pluginId: string,
@@ -615,14 +860,14 @@ export class ExtensionHost {
         errorCode: "PLUGIN_NOT_ACTIVE",
       });
     }
-    await this.ensureWorker();
+    const slot = await this.ensureWorkerFor(pluginId);
     const params: CommandInvokeParams = {
       pluginId,
       commandName,
       args: args ?? "",
       context: { workdir: context.workdir, threadId: context.threadId },
     };
-    return (await this.peer!.request(
+    return (await slot.peer!.request(
       "command.invoke",
       params as unknown as Record<string, unknown>,
       COMMAND_INVOKE_TIMEOUT_MS,
@@ -641,9 +886,9 @@ export class ExtensionHost {
         errorCode: "PLUGIN_NOT_ACTIVE",
       });
     }
-    await this.ensureWorker();
+    const slot = await this.ensureWorkerFor(pluginId);
     const params: ViewRenderParams = { pluginId, viewId, context: { workdir: context.workdir } };
-    const result = (await this.peer!.request(
+    const result = (await slot.peer!.request(
       "view.render",
       params as unknown as Record<string, unknown>,
       VIEW_RENDER_TIMEOUT_MS,
@@ -801,39 +1046,79 @@ export class ExtensionHost {
 
   private async handleSdkHttpFetch(params: SdkHttpFetchParams): Promise<SdkHttpFetchResult> {
     const manifest = this.pluginManifestOrThrow(params.pluginId);
-    let target: URL;
+    let currentUrl: URL;
     try {
-      target = new URL(params.url);
+      currentUrl = new URL(params.url);
     } catch {
       throw makeErr(`PLUGIN_HTTP_URL_INVALID: 非法 URL：${params.url}`);
     }
-    if (target.protocol !== "http:" && target.protocol !== "https:") {
-      throw makeErr(`PLUGIN_HTTP_URL_INVALID: 仅允许 http(s) URL：${target.protocol}`);
+    if (currentUrl.protocol !== "http:" && currentUrl.protocol !== "https:") {
+      throw makeErr(`PLUGIN_HTTP_URL_INVALID: 仅允许 http(s) URL：${currentUrl.protocol}`);
     }
-    const method = (params.method ?? "GET").toUpperCase();
+    let method = (params.method ?? "GET").toUpperCase();
     if (!ALLOWED_HTTP_METHODS.has(method)) {
       throw makeErr(`PLUGIN_HTTP_METHOD_INVALID: 不允许的 HTTP 方法：${method}`);
     }
     const allowed = this.allowedNetworkPrefixes(params.pluginId, manifest);
-    const granted = allowed.some((prefix) => urlMatchesPrefix(target.href, prefix));
-    if (!granted) {
-      throw makeErr(
-        `PLUGIN_PERMISSION_DENIED: 目标 ${target.origin} 不在插件声明的 network 权限内（${allowed.join("、") || "无"}）`,
-      );
-    }
-    const headers: Record<string, string> = {};
+    const assertAllowed = (url: URL, isRedirect: boolean) => {
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw makeErr(`PLUGIN_HTTP_URL_INVALID: 仅允许 http(s) URL：${url.protocol}`);
+      }
+      if (!allowed.some((prefix) => urlMatchesPrefix(url.href, prefix))) {
+        throw makeErr(
+          `PLUGIN_PERMISSION_DENIED: ${isRedirect ? "重定向目标" : "目标"} ${url.origin} 不在插件声明的 network 权限内（${allowed.join("、") || "无"}）`,
+        );
+      }
+    };
+    assertAllowed(currentUrl, false);
+
+    let headers: Record<string, string> = {};
     for (const [key, value] of Object.entries(params.headers ?? {})) {
       if (typeof value === "string") headers[key] = value;
     }
-    const res = await fetch(target.href, {
-      method,
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      ...(params.body !== undefined && method !== "GET" && method !== "HEAD"
-        ? { body: params.body }
-        : {}),
-      signal: AbortSignal.timeout(HTTP_FETCH_TIMEOUT_MS),
-    });
-    const bodyText = (await res.text()).slice(0, HTTP_MAX_BODY_BYTES);
+    let body = params.body;
+    const deadline = Date.now() + HTTP_FETCH_TIMEOUT_MS;
+    let res: Response;
+
+    for (let redirects = 0; ; redirects += 1) {
+      const remainingMs = Math.max(1, deadline - Date.now());
+      res = await fetch(currentUrl.href, {
+        method,
+        redirect: "manual",
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(body !== undefined && method !== "GET" && method !== "HEAD" ? { body } : {}),
+        signal: AbortSignal.timeout(remainingMs),
+      });
+      if (!REDIRECT_STATUS_CODES.has(res.status)) break;
+      const location = res.headers.get("location");
+      if (!location) break;
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore cancel errors on redirect body
+      }
+      if (redirects >= HTTP_MAX_REDIRECTS) {
+        throw makeErr(`PLUGIN_HTTP_REDIRECT_LIMIT: 重定向次数超过上限（${HTTP_MAX_REDIRECTS}）`);
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl.href);
+      } catch {
+        throw makeErr(`PLUGIN_HTTP_URL_INVALID: 重定向目标 URL 非法：${location}`);
+      }
+      assertAllowed(nextUrl, true);
+      if (nextUrl.origin !== currentUrl.origin) {
+        headers = stripCrossOriginHeaders(headers);
+      }
+      if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === "POST")) {
+        method = "GET";
+        body = undefined;
+        headers = stripBodyHeaders(headers);
+      }
+      currentUrl = nextUrl;
+    }
+
+    const bodyText = await readBoundedResponseText(res, HTTP_MAX_BODY_BYTES);
     const responseHeaders: Record<string, string> = {};
     res.headers.forEach((value, key) => {
       responseHeaders[key] = value;
@@ -847,32 +1132,12 @@ export class ExtensionHost {
     if (this.disposed) return;
     this.disposed = true;
     this.unsubscribeEvents();
-    const child = this.child;
     for (const pluginId of [...this.activePlugins.keys()]) {
       this.unregisterPluginTools(pluginId);
       this.activePlugins.delete(pluginId);
     }
-    if (!child) return;
-    this.expectingExit = true;
-    this.teardownChild();
-    if (child.exitCode === null && !child.killed) {
-      await new Promise<void>((resolveDispose) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolveDispose();
-        }, DISPOSE_GRACE_MS);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolveDispose();
-        });
-        try {
-          child.kill();
-        } catch {
-          clearTimeout(timer);
-          resolveDispose();
-        }
-      });
-    }
-    logger.info({ pid: child.pid }, "extension host worker disposed");
+    const slots = [...this.workers.values()];
+    this.workers.clear();
+    await Promise.all(slots.map((slot) => this.killSlot(slot)));
   }
 }

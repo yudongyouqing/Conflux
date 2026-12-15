@@ -11,17 +11,47 @@
  */
 import { definePlugin } from "@conflux/plugin-sdk";
 
+const GITHUB_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+
+function validateSegment(value, label) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || !GITHUB_SEGMENT_RE.test(trimmed)) {
+    throw new Error(`${label} 包含非法字符（仅允许字母、数字、._-，且不能为 . 或 ..）`);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+function parseOwnerRepoPair(raw) {
+  const parts = String(raw ?? "").trim().split("/");
+  if (parts.length !== 2) return null;
+  const owner = validateSegment(parts[0], "owner");
+  const repo = validateSegment(parts[1], "repo");
+  return `${owner}/${repo}`;
+}
+
 /** Resolve owner/repo: explicit input > plugin setting > workspace origin remote. */
 async function resolveOwnerRepo(input, ctx, workdir) {
-  if (typeof input.owner === "string" && input.owner.trim() && typeof input.repo === "string" && input.repo.trim()) {
-    return `${input.owner.trim()}/${input.repo.trim()}`;
+  const hasOwner = typeof input.owner === "string" && input.owner.trim() !== "";
+  const hasRepo = typeof input.repo === "string" && input.repo.trim() !== "";
+  if (hasOwner || hasRepo) {
+    if (!hasOwner || !hasRepo) {
+      throw new Error("owner 和 repo 必须同时提供");
+    }
+    const owner = validateSegment(input.owner, "owner");
+    const repo = validateSegment(input.repo, "repo");
+    return `${owner}/${repo}`;
   }
   const fallback = await ctx.settings.get("defaultOwnerRepo");
-  if (typeof fallback === "string" && /^[\w.-]+\/[\w.-]+$/.test(fallback.trim())) {
-    return fallback.trim();
+  if (typeof fallback === "string" && fallback.trim()) {
+    const parsed = parseOwnerRepoPair(fallback);
+    if (parsed) return parsed;
   }
   const fromRemote = await ctx.workspace.getGitRemoteRepo(workdir);
-  if (fromRemote) return fromRemote;
+  if (fromRemote) {
+    const parsed = parseOwnerRepoPair(fromRemote);
+    if (parsed) return parsed;
+  }
   throw new Error("无法确定目标仓库：请传入 owner/repo，或配置 defaultOwnerRepo，或在 git 工作区内调用");
 }
 
@@ -203,7 +233,7 @@ export default definePlugin({
         additionalProperties: false,
       },
       async handler(input, ctx) {
-        if (typeof input.number !== "number" || !Number.isInteger(input.number) || input.number < 1) {
+        if (typeof input.number !== "number" || !Number.isSafeInteger(input.number) || input.number < 1) {
           return { error: "number 必须是正整数 PR 编号" };
         }
         if (typeof input.body !== "string" || !input.body.trim()) {

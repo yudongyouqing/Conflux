@@ -80,8 +80,6 @@ interface ActivePluginRecord {
 }
 
 const activePlugins = new Map<string, ActivePluginRecord>();
-/** Workdir of the invocation currently being served (null outside one). */
-let currentWorkdir: string | null = null;
 
 /**
  * Native dynamic import through the global scope so TypeScript/esbuild cannot
@@ -117,8 +115,8 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-/** Build the host-mediated PluginContext handed to plugin code. */
-function buildPluginContext(pluginId: string): Record<string, unknown> {
+/** Build the host-mediated PluginContext handed to plugin code (invocation-scoped workdir). */
+function buildPluginContext(pluginId: string, invocationWorkdir: string | null = null): Record<string, unknown> {
   const callHost = peer.request.bind(peer);
   return {
     pluginId,
@@ -154,7 +152,7 @@ function buildPluginContext(pluginId: string): Record<string, unknown> {
           "sdk.workspace.getGitRemoteRepo",
           {
             pluginId,
-            workdir: workdir ?? currentWorkdir ?? null,
+            workdir: workdir ?? invocationWorkdir ?? null,
           } satisfies SdkWorkspaceGetGitRemoteRepoParams,
           REQUEST_TIMEOUT_MS,
         )) as SdkWorkspaceGetGitRemoteRepoResult;
@@ -310,15 +308,9 @@ async function handleHostRequest(
     if (!record) throw new Error(`PLUGIN_NOT_ACTIVE: 插件未激活：${p?.pluginId}`);
     const tool = p.toolName ? record.tools.get(p.toolName) : undefined;
     if (!tool) throw new Error(`TOOL_NOT_FOUND: 插件 ${p.pluginId} 未提供工具：${p?.toolName}`);
-    const ctx = buildPluginContext(p.pluginId);
-    const previousWorkdir = currentWorkdir;
-    currentWorkdir = p.context?.workdir ?? null;
-    try {
-      const raw = await tool.handler(asRecord(p.input), ctx);
-      return normalizeToolResult(raw);
-    } finally {
-      currentWorkdir = previousWorkdir;
-    }
+    const ctx = buildPluginContext(p.pluginId, p.context?.workdir ?? null);
+    const raw = await tool.handler(asRecord(p.input), ctx);
+    return normalizeToolResult(raw);
   }
 
   if (method === "command.invoke") {
@@ -327,15 +319,9 @@ async function handleHostRequest(
     if (!record) throw new Error(`PLUGIN_NOT_ACTIVE: 插件未激活：${p?.pluginId}`);
     const command = p.commandName ? record.commands.get(p.commandName) : undefined;
     if (!command) throw new Error(`COMMAND_NOT_FOUND: 插件 ${p.pluginId} 未注册命令：${p?.commandName}`);
-    const ctx = buildPluginContext(p.pluginId);
-    const previousWorkdir = currentWorkdir;
-    currentWorkdir = p.context?.workdir ?? null;
-    try {
-      const raw = await command.handler(String(p.args ?? ""), ctx);
-      return normalizeCommandResult(raw);
-    } finally {
-      currentWorkdir = previousWorkdir;
-    }
+    const ctx = buildPluginContext(p.pluginId, p.context?.workdir ?? null);
+    const raw = await command.handler(String(p.args ?? ""), ctx);
+    return normalizeCommandResult(raw);
   }
 
   if (method === "view.render") {
@@ -344,15 +330,9 @@ async function handleHostRequest(
     if (!record) throw new Error(`PLUGIN_NOT_ACTIVE: 插件未激活：${p?.pluginId}`);
     const view = p.viewId ? record.views.get(p.viewId) : undefined;
     if (!view) throw new Error(`VIEW_NOT_FOUND: 插件 ${p.pluginId} 未注册视图：${p?.viewId}`);
-    const ctx = buildPluginContext(p.pluginId);
-    const previousWorkdir = currentWorkdir;
-    currentWorkdir = p.context?.workdir ?? null;
-    try {
-      const model = await view.render({ workdir: p.context?.workdir ?? null }, ctx);
-      return { model: asRecord(model) } satisfies ViewRenderResult;
-    } finally {
-      currentWorkdir = previousWorkdir;
-    }
+    const ctx = buildPluginContext(p.pluginId, p.context?.workdir ?? null);
+    const model = await view.render({ workdir: p.context?.workdir ?? null }, ctx);
+    return { model: asRecord(model) } satisfies ViewRenderResult;
   }
 
   throw new Error(`未知方法：${method}`);
@@ -433,6 +413,14 @@ process.on("disconnect", () => {
 
 process.on("uncaughtException", (err) => {
   logToHost("worker", "error", `uncaught exception: ${err instanceof Error ? err.message : String(err)}`);
+});
+
+process.on("unhandledRejection", (reason) => {
+  logToHost(
+    "worker",
+    "error",
+    `unhandled rejection: ${reason instanceof Error ? reason.message : String(reason)}`,
+  );
 });
 
 logToHost("worker", "debug", `extension host worker ready (pid ${process.pid})`);

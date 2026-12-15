@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type {
   CreatePluginThemeRequest,
   PluginCommandContribution,
@@ -41,6 +41,7 @@ import { nowIso } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { logger } from "../log.js";
 import { listProjects } from "./projects.js";
+import { isSafeManifestDefaultNetworkUrl } from "./plugin-secrets.js";
 
 export interface PluginManagerOptions {
   /** Override user home directory (used by tests to avoid touching real ~). */
@@ -68,8 +69,28 @@ const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]*$/;
 const THEME_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 /** Strips block comments first so tokens hidden inside comments cannot dodge the guards. */
 const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+/** Decodes CSS backslash escapes (\69 mport, \75 rl, etc.) before static checks. */
+const CSS_ESCAPE_RE = /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\n\r\f0-9a-fA-F])/g;
 const CSS_IMPORT_RE = /@import\b/i;
 const CSS_REMOTE_URL_RE = /url\(\s*['"]?\s*(?:(?:https?:)?\/\/)/i;
+const CSS_REMOTE_IMAGE_SET_RE = /image-set\(\s*[^)]*['"]\s*(?:(?:https?:)?\/\/)/i;
+
+function decodeCssEscapes(css: string): string {
+  return css.replace(CSS_ESCAPE_RE, (_match, hex: string | undefined, ch: string | undefined) => {
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex, 16);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return "";
+        }
+      }
+      return "";
+    }
+    return ch ?? "";
+  });
+}
 
 /** Theme resolution priority when the same plugin id ships in several scopes. */
 const SCOPE_PRIORITY: Record<PluginScope, number> = { builtin: 0, global: 1, project: 2 };
@@ -126,11 +147,11 @@ function validThemeColors(value: unknown): PluginThemePalette | null {
 
 export function sanitizePluginCss(css: string): { css: string | null; issues: PluginValidationIssue[] } {
   const issues: PluginValidationIssue[] = [];
-  const stripped = css.replace(CSS_COMMENT_RE, " ");
+  const stripped = decodeCssEscapes(css.replace(CSS_COMMENT_RE, " "));
   if (CSS_IMPORT_RE.test(stripped)) {
     issues.push(issue("CSS_UNSAFE", "样式表包含 @import 规则，已被安全拦截"));
   }
-  if (CSS_REMOTE_URL_RE.test(stripped)) {
+  if (CSS_REMOTE_URL_RE.test(stripped) || CSS_REMOTE_IMAGE_SET_RE.test(stripped)) {
     issues.push(issue("CSS_UNSAFE", "样式表包含外部远程 url(http/https/…) 引用，已被安全拦截"));
   }
   return { css: issues.length === 0 ? css : null, issues };
@@ -263,10 +284,22 @@ function validateSettingContribution(
   if (src.extendsNetworkPermission === true && type === "secret") {
     return { setting: null, message: `设置 ${key} 不能对 secret 类型声明 extendsNetworkPermission（密钥不是 URL 前缀）` };
   }
+  if (src.extendsNetworkPermission === true && type !== "string") {
+    return { setting: null, message: `设置 ${key} 声明 extendsNetworkPermission 时 type 必须是 string` };
+  }
   if (src.default !== undefined && type !== "secret") {
     const defaultType = Array.isArray(src.default) ? "array" : typeof src.default;
     if (defaultType !== "object" && defaultType !== type) {
       return { setting: null, message: `设置 ${key} 的 default 类型必须与 type 一致` };
+    }
+    if (
+      src.extendsNetworkPermission === true &&
+      (typeof src.default !== "string" || !isSafeManifestDefaultNetworkUrl(src.default))
+    ) {
+      return {
+        setting: null,
+        message: `设置 ${key} 声明了 extendsNetworkPermission，其 manifest default 必须是公网 https:// URL`,
+      };
     }
   }
   return {
@@ -832,6 +865,8 @@ function builtinPluginsRoot(): string {
 }
 
 interface PluginStateRow {
+  scope: string;
+  project_id: number | null;
   enabled: boolean;
   trusted: boolean;
   last_error: string | null;
@@ -839,9 +874,11 @@ interface PluginStateRow {
 
 function loadPluginStateRows(db: DB): Map<string, PluginStateRow> {
   const rows = db
-    .prepare(`SELECT plugin_id, enabled, trusted, last_error FROM plugin_states`)
+    .prepare(`SELECT plugin_id, scope, project_id, enabled, trusted, last_error FROM plugin_states`)
     .all() as Array<{
     plugin_id: string;
+    scope: string;
+    project_id: number | null;
     enabled: number;
     trusted: number;
     last_error: string | null;
@@ -849,7 +886,13 @@ function loadPluginStateRows(db: DB): Map<string, PluginStateRow> {
   return new Map(
     rows.map((r) => [
       r.plugin_id,
-      { enabled: r.enabled === 1, trusted: r.trusted === 1, last_error: r.last_error ?? null },
+      {
+        scope: r.scope ?? "",
+        project_id: r.project_id ?? null,
+        enabled: r.enabled === 1,
+        trusted: r.trusted === 1,
+        last_error: r.last_error ?? null,
+      },
     ]),
   );
 }
@@ -920,6 +963,7 @@ function scanDirectory(
     return [];
   }
 
+  const rootReal = realPathOrNull(rootDir) ?? resolve(rootDir);
   const out: LoadedPlugin[] = [];
   for (const entryName of entries) {
     if (entryName.startsWith(".")) continue;
@@ -933,7 +977,7 @@ function scanDirectory(
     if (lst.isSymbolicLink()) {
       // Followed symlinks must still resolve inside the scanned root.
       const real = realPathOrNull(fullDir);
-      if (!real || !isPathInside(real, rootDir)) {
+      if (!real || !isPathInside(real, rootReal)) {
         logger.warn({ fullDir }, "skipping plugin symlink escaping plugins root");
         continue;
       }
@@ -941,11 +985,18 @@ function scanDirectory(
       continue;
     }
 
+    const dirReal = realPathOrNull(fullDir);
+    if (!dirReal) continue;
     const manifestPath = join(fullDir, MANIFEST_FILE);
     if (!existsSync(manifestPath)) continue;
+    const manifestReal = realPathOrNull(manifestPath);
+    if (!manifestReal || !isPathInside(manifestReal, dirReal)) {
+      logger.warn({ manifestPath }, "skipping plugin manifest symlink escaping plugin directory");
+      continue;
+    }
 
     try {
-      const raw = readFileSync(manifestPath, "utf8");
+      const raw = readFileSync(manifestReal, "utf8");
       const { manifest, issues } = validatePluginManifest(raw);
       const id = manifest?.id ?? entryName;
       const cssByTheme = new Map<string, { css: string | null; issues: PluginValidationIssue[] }>();
@@ -967,6 +1018,14 @@ function scanDirectory(
       const kind = manifest?.kind ?? "declarative";
       const trustRequired = kind === "executable" && scope === "project";
       const state = states.get(id);
+      // Scope-bound trust: a project plugin must never inherit a builtin/global
+      // plugin's trusted=1 row by colliding on plugin_id.
+      const stateMatchesScope =
+        state !== undefined &&
+        state.scope === scope &&
+        (state.project_id ?? null) === (projectId ?? null);
+      const stateMatchesGeneral =
+        state !== undefined && (stateMatchesScope || state.scope === "");
       out.push({
         entry: {
           id,
@@ -981,7 +1040,7 @@ function scanDirectory(
           dir: fullDir,
           manifest_path: manifestPath,
           main: manifest?.main ?? null,
-          enabled: state?.enabled ?? true,
+          enabled: stateMatchesGeneral ? state.enabled : true,
           valid: manifest !== null && issues.length === 0,
           issues,
           theme_count: manifest?.contributes?.themes?.length ?? 0,
@@ -990,9 +1049,9 @@ function scanDirectory(
           command_count: manifest?.contributes?.commands?.length ?? 0,
           view_count: manifest?.contributes?.views?.length ?? 0,
           permissions: manifest?.permissions ?? [],
-          trusted: state?.trusted ?? defaultTrusted(scope),
+          trusted: stateMatchesScope ? state.trusted : defaultTrusted(scope),
           trust_required: trustRequired,
-          last_error: state?.last_error ?? null,
+          last_error: stateMatchesGeneral ? state.last_error : null,
           writable: manifest !== null && scope !== "builtin",
         },
         manifest,
@@ -1007,10 +1066,14 @@ function scanDirectory(
 
 function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
   const states = loadPluginStateRows(db);
-  const loaded: LoadedPlugin[] = [
+  const builtins: LoadedPlugin[] = [
     ...scanBuiltin(states),
     // Real pre-bundled plugins shipped next to the compiled core (read-only).
     ...scanDirectory(builtinPluginsRoot(), "builtin", null, null, states),
+  ];
+  const builtinIds = new Set(builtins.map((p) => p.entry.id));
+
+  const external: LoadedPlugin[] = [
     ...scanDirectory(globalPluginsRoot(opts), "global", null, null, states),
   ];
 
@@ -1021,11 +1084,25 @@ function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
     const key = normKey(root);
     if (seenRoots.has(key)) continue;
     seenRoots.add(key);
-    loaded.push(
+    external.push(
       ...scanDirectory(join(root, ".conflux", "plugins"), "project", proj.id, proj.name, states),
     );
   }
-  return loaded;
+
+  // Prevent global/project plugins from shadowing reserved builtin plugin IDs
+  // (which would hijack builtin trust, secrets, or tools).
+  for (const plugin of external) {
+    if (builtinIds.has(plugin.entry.id)) {
+      plugin.entry.valid = false;
+      plugin.entry.trusted = false;
+      plugin.entry.trust_required = true;
+      plugin.entry.issues.push(
+        issue("MANIFEST_INVALID", `不允许覆盖内置插件 ID：${plugin.entry.id}`),
+      );
+    }
+  }
+
+  return [...builtins, ...external];
 }
 
 /** Full discovery result (inventory entries + parsed manifests). */
@@ -1033,17 +1110,24 @@ export function listDiscoveredPlugins(db: DB, opts: PluginManagerOptions = {}): 
   return scanPlugins(db, opts).map(({ entry, manifest }) => ({ entry, manifest }));
 }
 
-/** Look up one discovered plugin by id (most specific scope wins on duplicates). */
+function pickWinningPlugin<T extends { entry: PluginInventoryEntry }>(matches: T[]): T | null {
+  if (matches.length === 0) return null;
+  // Builtin plugins can never be shadowed by global/project plugins sharing their id.
+  const builtin = matches.find((p) => p.entry.scope === "builtin" && p.entry.valid);
+  if (builtin) return builtin;
+  return [...matches].sort(
+    (a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope],
+  )[0];
+}
+
+/** Look up one discovered plugin by id (builtin wins over shadow; else most specific scope). */
 export function findDiscoveredPlugin(
   db: DB,
   pluginId: string,
   opts: PluginManagerOptions = {},
 ): DiscoveredPlugin | null {
   const matches = listDiscoveredPlugins(db, opts).filter((p) => p.entry.id === pluginId);
-  if (matches.length === 0) return null;
-  return matches.sort(
-    (a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope],
-  )[0];
+  return pickWinningPlugin(matches);
 }
 
 /**
@@ -1107,7 +1191,7 @@ export function listPluginInventory(
 // Command / view aggregation (enabled plugins only)
 // ---------------------------------------------------------------------------
 
-/** Enabled + valid discovered plugins, most specific scope first per id. */
+/** Enabled, valid, AND activation-eligible (trusted) executable plugins. */
 function enabledExecutablePlugins(db: DB, opts: PluginManagerOptions): Array<{
   entry: PluginInventoryEntry;
   manifest: PluginManifest;
@@ -1118,8 +1202,8 @@ function enabledExecutablePlugins(db: DB, opts: PluginManagerOptions): Array<{
   );
   for (const plugin of loaded) {
     if (byId.has(plugin.entry.id)) continue;
-    if (!plugin.entry.enabled || !plugin.entry.valid || !plugin.manifest) continue;
-    if (plugin.manifest.kind !== "executable") continue;
+    if (!plugin.manifest) continue;
+    if (!pluginActivationEligible({ entry: plugin.entry, manifest: plugin.manifest })) continue;
     byId.set(plugin.entry.id, { entry: plugin.entry, manifest: plugin.manifest });
   }
   return [...byId.values()].sort((a, b) => a.entry.id.localeCompare(b.entry.id));
@@ -1172,9 +1256,7 @@ function findLoadedPlugin(
   opts: PluginManagerOptions = {},
 ): LoadedPlugin | null {
   const matches = scanPlugins(db, opts).filter((p) => p.entry.id === pluginId);
-  if (matches.length === 0) return null;
-  // Same id shipped in several scopes: the most specific scope wins.
-  return matches.sort((a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope])[0];
+  return pickWinningPlugin(matches);
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1318,8 @@ export function trustPlugin(
     `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(plugin_id) DO UPDATE SET
+       scope = excluded.scope,
+       project_id = excluded.project_id,
        trusted = excluded.trusted,
        updated_at = excluded.updated_at`,
   ).run(
@@ -1389,9 +1473,23 @@ export function updatePluginTheme(
     if (!isSafeRelativePath(target.cssFile)) {
       throw makeHttpErr(400, `cssFile 非法：${target.cssFile}`);
     }
+    const dirReal = realPathOrNull(found.entry.dir);
+    if (!dirReal) {
+      throw makeHttpErr(400, "插件目录不存在");
+    }
     const cssPath = resolve(found.entry.dir, target.cssFile);
     if (!isPathInside(cssPath, found.entry.dir)) {
       throw makeHttpErr(400, `cssFile 解析后越出插件目录：${target.cssFile}`);
+    }
+    const parentReal = realPathOrNull(dirname(cssPath));
+    if (!parentReal || !isPathInside(parentReal, dirReal)) {
+      throw makeHttpErr(400, `cssFile 目录符号链接越出插件目录：${target.cssFile}`);
+    }
+    if (existsSync(cssPath)) {
+      const existingReal = realPathOrNull(cssPath);
+      if (!existingReal || !isPathInside(existingReal, dirReal)) {
+        throw makeHttpErr(400, `cssFile 符号链接越出插件目录：${target.cssFile}`);
+      }
     }
     writeFileAtomic(cssPath, cssPayload);
   }
@@ -1438,6 +1536,10 @@ export function deletePlugin(
 
   rmSync(found.entry.dir, { recursive: true, force: true });
   db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ?`).run(pluginId);
+  db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
+  for (const tool of found.manifest?.contributes?.tools ?? []) {
+    db.prepare(`DELETE FROM tool_policies WHERE tool_name = ?`).run(tool.name);
+  }
   publishLiveEvent({ type: "plugin.updated", payload: { plugin_id: pluginId, action: "deleted" } });
   return { deleted: found.entry.dir };
 }

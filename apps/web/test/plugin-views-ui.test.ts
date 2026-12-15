@@ -197,6 +197,49 @@ describe("PluginViewRenderer (declarative)", () => {
       assert.match(view.getByTestId("plugin-view-declarative-github.prs").textContent ?? "", /视图加载失败/);
     });
   });
+
+  it("blocks javascript: and data: href schemes in declarative list items", async () => {
+    const modelWithUnsafeHref: PluginViewRenderResponse = {
+      plugin_id: "conflux.github",
+      view_id: "github.prs",
+      model: {
+        title: "Unsafe Link Guard",
+        sections: [
+          {
+            type: "list",
+            items: [
+              { label: "XSS link", href: "javascript:alert(1)" },
+              { label: "Data link", href: "data:text/html,<script>alert(1)</script>" },
+              { label: "Safe link", href: "https://github.com/octo/demo/pull/1" },
+            ],
+          },
+        ],
+      },
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/views/github.prs/render")) return jsonRes(modelWithUnsafeHref);
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginViewRenderer, {
+          pluginId: "conflux.github",
+          view: DECLARATIVE_VIEW,
+        }),
+      ),
+    );
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-view-list-item-2"));
+    });
+    assert.equal(view.getByTestId("plugin-view-list-item-0").querySelector("a"), null);
+    assert.equal(view.getByTestId("plugin-view-list-item-1").querySelector("a"), null);
+    const safeAnchor = view.getByTestId("plugin-view-list-item-2").querySelector("a") as HTMLAnchorElement;
+    assert.ok(safeAnchor);
+    assert.equal(safeAnchor.href, "https://github.com/octo/demo/pull/1");
+    assert.equal(safeAnchor.rel, "noopener noreferrer");
+  });
 });
 
 // ---------------------------------------------------------------------------
