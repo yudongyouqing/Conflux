@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { clipTail, LIVE_TOOL_OUTPUT_MAX_CHARS } from "@conflux/shared";
+import { clipTail, LIVE_TOOL_OUTPUT_MAX_CHARS, type ThreadContextUsage } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { DB } from "../db.js";
 import {
@@ -101,6 +101,47 @@ export function extractToolOutput(contentBlocks: unknown): { text: string; trunc
   return clipTail(parts.join("\n"), LIVE_TOOL_OUTPUT_MAX_CHARS);
 }
 
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Normalize ACP `usage_update` or Antigravity `_meta.antigravity.turnUsage`
+ * onto Conflux's shared `ThreadContextUsage` shape.
+ */
+export function normalizeAcpUsage(raw: unknown, updatedAt = new Date().toISOString()): ThreadContextUsage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const inputTokens = finiteCount(rec.inputTokens ?? rec.input_tokens ?? rec.promptTokens ?? rec.prompt_tokens);
+  const outputTokens = finiteCount(rec.outputTokens ?? rec.output_tokens ?? rec.completionTokens ?? rec.completion_tokens);
+  const cachedTokens = finiteCount(rec.cachedReadTokens ?? rec.cachedInputTokens ?? rec.cached_tokens);
+  const used = finiteCount(rec.used ?? rec.totalTokens ?? rec.total_tokens);
+  const totalTokens =
+    used ??
+    (inputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedTokens ?? 0)
+      : undefined);
+  const contextWindow = finiteCount(rec.size ?? rec.contextWindow ?? rec.context_window ?? rec.maxTokens);
+  if (totalTokens === undefined && contextWindow === undefined) return null;
+  const total = totalTokens ?? 0;
+  const max = contextWindow && contextWindow > 0 ? contextWindow : null;
+  const percentUsed =
+    max !== null ? Math.min(100, Math.round((total / max) * 1000) / 10) : null;
+  const costObj = rec.cost && typeof rec.cost === "object" ? (rec.cost as Record<string, unknown>) : null;
+  const costUsd = finiteCount(costObj?.amount ?? rec.costUsd ?? rec.total_cost_usd);
+  return {
+    total_tokens: total,
+    context_window: max,
+    percent_used: percentUsed,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cachedTokens,
+    total_cost_usd: costUsd,
+    categories: [],
+    updated_at: updatedAt,
+  };
+}
+
 export function defaultAcpLaunch(
   db: DB,
   spec: ThreadLaunchSpec,
@@ -135,12 +176,8 @@ export function defaultAcpLaunch(
   if (spec.sandbox_enabled === true) {
     args = [...args, "--sandbox"];
   }
-  if (spec.output_schema && typeof spec.output_schema === "object") {
-    const serialized = JSON.stringify(spec.output_schema);
-    if (Buffer.byteLength(serialized, "utf8") <= 32 * 1024) {
-      args = [...args, "--json-schema", serialized];
-    }
-  }
+  // Note: `agy acp` does not accept `--json-schema` (root `agy` print-mode only);
+  // passing it makes `agy acp` reject the flag and exit immediately.
 
   return {
     executable,
@@ -293,6 +330,21 @@ export function createAcpAdapter(opts: {
       await conn.request("acp/turn_cancel", { sessionId: threadId, turnId });
     },
 
+    async closeSession(conn, threadId) {
+      await conn.request("acp/session_close", { sessionId: threadId });
+    },
+
+    async forkProviderSession(conn, threadId) {
+      try {
+        const res = (await conn.request("acp/session_fork", { sessionId: threadId })) as {
+          sessionId?: string | null;
+        } | null;
+        return typeof res?.sessionId === "string" && res.sessionId ? res.sessionId : null;
+      } catch {
+        return null;
+      }
+    },
+
     formatApprovalResponse(decision, extra) {
       return {
         decision,
@@ -354,6 +406,7 @@ export function createAcpAdapter(opts: {
         const status = typeof p.status === "string" ? p.status : "completed";
         const errorMessage = typeof p.errorMessage === "string" ? p.errorMessage : null;
         const finalText = typeof p.finalText === "string" && p.finalText.trim() ? p.finalText.trim() : null;
+        const usage = normalizeAcpUsage(p.usage);
         return {
           type: status === "failed" ? "error" : "status",
           payload: {
@@ -364,6 +417,7 @@ export function createAcpAdapter(opts: {
           turnId,
           agentText: finalText,
           turnCompleted: { turnId, status, errorMessage },
+          ...(usage ? { usage } : {}),
         };
       }
 
@@ -452,6 +506,51 @@ export function createAcpAdapter(opts: {
             turnId,
             agentText: null,
             turnCompleted: null,
+          };
+        }
+
+        if (kind === "usage_update") {
+          const usage = normalizeAcpUsage(update);
+          if (!usage) return null;
+          return {
+            type: "status",
+            payload: { phase: "token_usage" },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
+            usage,
+          };
+        }
+
+        if (kind === "current_mode_update" && typeof update.currentModeId === "string" && update.currentModeId) {
+          return {
+            type: "status",
+            payload: {
+              phase: "runtime_notice",
+              modeId: update.currentModeId.slice(0, 64),
+              text: `模式已切换为 ${update.currentModeId.slice(0, 64)}`,
+            },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
+          };
+        }
+
+        if (kind === "session_info_update") {
+          const title = trimCap(update.title, 200);
+          if (!title) return null;
+          return {
+            type: "status",
+            payload: {
+              phase: "session_info_updated",
+              title,
+            },
+            turnId,
+            agentText: null,
+            turnCompleted: null,
+            ephemeral: true,
           };
         }
       }

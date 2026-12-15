@@ -164,6 +164,15 @@ export function readClaudeTranscriptTurns(
   }
 }
 
+function claudeLaunchPermissionMode(mode: string | null | undefined): string | null {
+  const m = typeof mode === "string" ? mode.trim() : "";
+  if (!m || m === "ask" || m === "default") return null;
+  if (m === "accept-edits" || m === "acceptEdits") return "acceptEdits";
+  if (m === "auto" || m === "full-access" || m === "bypassPermissions") return "bypassPermissions";
+  if (m === "plan" || m === "dontAsk") return m;
+  return null;
+}
+
 export function defaultClaudeLaunch(
   db: DB,
   spec: ThreadLaunchSpec,
@@ -244,6 +253,7 @@ export function defaultClaudeLaunch(
           : null,
       sandboxEnabled: spec.sandbox_enabled === true,
       outputSchema: spec.output_schema ?? null,
+      permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
     },
   };
 }
@@ -937,6 +947,61 @@ export const claudeAdapter: RuntimeAdapter = {
       };
     }
 
+    if (method === "claude/conversation_reset") {
+      const trigger = trimCap(p.trigger, 64);
+      const newConversationId = trimCap(p.new_conversation_id, 128);
+      return {
+        type: "status",
+        payload: {
+          phase: "conversation_reset",
+          text: "会话上下文已重置",
+          ...(trigger ? { trigger } : {}),
+          ...(newConversationId ? { newConversationId } : {}),
+        },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+      };
+    }
+
+    if (method === "claude/auth_status") {
+      const errText = trimCap(p.error, 400);
+      const lines = Array.isArray(p.output)
+        ? p.output.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(-3)
+        : [];
+      const text = errText
+        ? `认证异常：${errText}`
+        : p.isAuthenticating === true
+          ? lines[0]?.slice(0, 300) || "正在进行 Claude 认证…"
+          : lines[0]?.slice(0, 300) || "";
+      if (!text) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "auth_status",
+          isAuthenticating: p.isAuthenticating === true,
+          text,
+        },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
+      };
+    }
+
+    if (method === "claude/tool_use_summary") {
+      const summary = trimCap(p.summary, 400);
+      if (!summary) return null;
+      return {
+        type: "status",
+        payload: { phase: "tool_use_summary", text: summary },
+        turnId,
+        agentText: null,
+        turnCompleted: null,
+        ephemeral: true,
+      };
+    }
+
     if (method === "claude/context_usage") {
       // Occupancy read from message_start / message_delta while the reply streams.
       if (!isThreadContextUsage(p.usage)) return null;
@@ -1182,6 +1247,155 @@ export const claudeAdapter: RuntimeAdapter = {
         subtype === "task_updated"
       ) {
         return taskEvent(p, subtype, turnId);
+      }
+      if (subtype === "commands_changed") {
+        const count = Array.isArray(p.commands) ? p.commands.length : 0;
+        return {
+          type: "status",
+          payload: { phase: "commands_changed", count },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "background_tasks_changed") {
+        const rawTasks = Array.isArray(p.tasks) ? p.tasks : [];
+        const tasks = rawTasks
+          .filter(
+            (t): t is Record<string, unknown> =>
+              isRecord(t) && t.ambient !== true && typeof t.task_id === "string" && t.task_id.length > 0,
+          )
+          .slice(0, 64)
+          .map((t) => ({
+            taskId: String(t.task_id).slice(0, 128),
+            taskType: typeof t.task_type === "string" ? t.task_type.slice(0, 64) : "background",
+            description: trimCap(t.description, 500) ?? "",
+            ...(typeof t.subagent_type === "string" && t.subagent_type
+              ? { subagentType: t.subagent_type.slice(0, 120) }
+              : {}),
+            ...(typeof t.parent_task_id === "string" && t.parent_task_id
+              ? { parentTaskId: t.parent_task_id.slice(0, 128) }
+              : {}),
+          }));
+        return {
+          type: "status",
+          payload: { phase: "background_tasks_changed", tasks },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "session_state_changed" && typeof p.state === "string" && p.state) {
+        return {
+          type: "status",
+          payload: { phase: "session_state", state: p.state.slice(0, 32) },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "permission_denied") {
+        const toolName = trimCap(p.tool_name, 120) ?? "tool";
+        const reason = trimCap(p.decision_reason ?? p.message, 400);
+        const reasonType = trimCap(p.decision_reason_type, 64);
+        return {
+          type: "status",
+          payload: {
+            phase: "permission_denied",
+            toolName,
+            ...(typeof p.tool_use_id === "string" ? { toolUseId: p.tool_use_id } : {}),
+            ...(reasonType ? { decisionReasonType: reasonType } : {}),
+            text: reason ? `${toolName} 被拒绝：${reason}` : `${toolName} 权限被拒绝`,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "informational") {
+        const content = trimCap(p.content, 600);
+        if (!content) return null;
+        return {
+          type: "status",
+          payload: {
+            phase: "runtime_notice",
+            level: typeof p.level === "string" ? p.level.slice(0, 32) : "info",
+            ...(p.prevent_continuation === true ? { preventContinuation: true } : {}),
+            text: content,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "local_command_output") {
+        const content = trimCap(p.content, 1200);
+        if (!content) return null;
+        return {
+          type: "status",
+          payload: { phase: "local_command_output", text: content },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "notification") {
+        const text = trimCap(p.text, 600);
+        if (!text) return null;
+        return {
+          type: "status",
+          payload: {
+            phase: "runtime_notice",
+            priority: typeof p.priority === "string" ? p.priority.slice(0, 32) : "medium",
+            text,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "session_writes_lost") {
+        const errorCode = trimCap(p.error_code, 32) ?? "ENOSPC";
+        const lost = Array.isArray(p.lost)
+          ? p.lost.filter((v): v is string => typeof v === "string").slice(0, 8)
+          : [];
+        return {
+          type: "status",
+          payload: {
+            phase: "session_writes_lost",
+            errorCode,
+            lost,
+            text: `磁盘空间或配额不足 (${errorCode})，部分会话记录未保存`,
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
+      }
+      if (subtype === "thinking_tokens") {
+        const estimated = finiteCount(p.estimated_tokens);
+        const delta = finiteCount(p.estimated_tokens_delta);
+        if (estimated === undefined && delta === undefined) return null;
+        return {
+          type: "status",
+          payload: {
+            phase: "thinking_tokens",
+            ...(estimated !== undefined ? { estimatedTokens: estimated } : {}),
+            ...(delta !== undefined ? { estimatedTokensDelta: delta } : {}),
+          },
+          turnId,
+          agentText: null,
+          turnCompleted: null,
+          ephemeral: true,
+        };
       }
       return null;
     }

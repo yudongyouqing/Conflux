@@ -68,6 +68,8 @@ export interface ManagedLaunchConfig {
     additionalDirectories?: string[] | null;
     sandboxEnabled?: boolean;
     outputSchema?: Record<string, unknown> | null;
+    /** Initial permission mode (Claude `options.permissionMode`). */
+    permissionMode?: string | null;
   };
 }
 
@@ -215,8 +217,18 @@ export interface RuntimeAdapter {
       clientMessageId?: string | number;
       /** Validated image files already persisted server-side; paths are absolute and trusted. */
       attachments?: TurnAttachment[];
+      /** Current thread model/effort/policy overrides for runtimes that accept per-turn params (e.g. Codex). */
+      model?: string | null;
+      effort?: string | null;
+      approvalMode?: string | null;
+      outputSchema?: Record<string, unknown> | null;
+      sandboxEnabled?: boolean;
+      additionalDirectories?: string[] | null;
     },
   ): Promise<string>;
+
+  /** Best-effort graceful session close before terminating the child process (e.g. ACP `session/close`). */
+  closeSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
 
   /**
    * Runtime-assigned id of the user message behind a turn. Only runtimes that

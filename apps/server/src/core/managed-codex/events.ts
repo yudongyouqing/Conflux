@@ -162,6 +162,8 @@ export function normalizeNotification(method: string, params: unknown): EventBod
   switch (method) {
     case "thread/started":
       return { type: "status", payload: { phase: "thread_started" } };
+    case "thread/compacted":
+      return { type: "status", payload: { phase: "compacted", text: "上下文已完成压缩" } };
     case "turn/started":
       return { type: "status", payload: { phase: "turn_started" } };
     case "turn/completed":
@@ -372,6 +374,96 @@ export function normalizeNotification(method: string, params: unknown): EventBod
           reviewId,
           ...(riskLevel ? { riskLevel: riskLevel.slice(0, 32) } : {}),
           ...(rationale ? { text: rationale.slice(0, 400) } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "autoApprovalReview/strictReviewRequired": {
+      const p = (params ?? {}) as { message?: unknown; rationale?: unknown };
+      const text =
+        typeof p.message === "string" && p.message.trim()
+          ? p.message.trim()
+          : typeof p.rationale === "string" && p.rationale.trim()
+            ? p.rationale.trim()
+            : "高风险操作需要严格审查确认";
+      return {
+        type: "status",
+        payload: { phase: "auto_approval_review", reviewPhase: "strict_required", text: text.slice(0, 400) },
+        ephemeral: true,
+      };
+    }
+    case "item/mcpToolCall/progress": {
+      const p = (params ?? {}) as { itemId?: unknown; item_id?: unknown; message?: unknown };
+      const itemId = typeof p.itemId === "string" ? p.itemId : typeof p.item_id === "string" ? p.item_id : "";
+      const message = typeof p.message === "string" ? p.message.trim() : "";
+      if (!itemId || !message) return null;
+      return {
+        type: "tool",
+        payload: { phase: "progress", itemId, name: message.slice(0, 200) },
+        ephemeral: true,
+      };
+    }
+    case "mcpServer/oauthLogin/completed": {
+      const p = (params ?? {}) as { name?: unknown; success?: unknown; error?: unknown };
+      const serverName = typeof p.name === "string" ? p.name.slice(0, 128) : "";
+      const success = p.success === true;
+      const errText = typeof p.error === "string" && p.error.trim() ? p.error.trim().slice(0, 300) : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "elicitation_complete",
+          serverName,
+          success,
+          text: success
+            ? `MCP ${serverName || "服务"} OAuth 授权已完成`
+            : `MCP ${serverName || "服务"} OAuth 授权失败${errText ? `：${errText}` : ""}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "mcpServer/startupStatus/updated": {
+      const p = (params ?? {}) as { name?: unknown; status?: unknown; error?: unknown };
+      const serverName = typeof p.name === "string" ? p.name.slice(0, 128) : "";
+      const status = typeof p.status === "string" ? p.status.slice(0, 64) : "";
+      if (!serverName && !status) return null;
+      const errText = typeof p.error === "string" && p.error.trim() ? ` (${p.error.trim().slice(0, 200)})` : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "mcp_status",
+          serverName,
+          status,
+          text: `MCP ${serverName || "服务"}: ${status || "updated"}${errText}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "warning":
+    case "configWarning":
+    case "deprecationNotice": {
+      const p = (params ?? {}) as { message?: unknown; summary?: unknown; details?: unknown };
+      const msg =
+        (typeof p.message === "string" && p.message.trim()) ||
+        (typeof p.summary === "string" && p.summary.trim()) ||
+        (typeof p.details === "string" && p.details.trim()) ||
+        "";
+      if (!msg) return null;
+      return {
+        type: "status",
+        payload: { phase: "runtime_notice", noticeKind: method, text: msg.slice(0, 600) },
+        ephemeral: true,
+      };
+    }
+    case "account/updated": {
+      const p = (params ?? {}) as { authMode?: unknown; planType?: unknown };
+      const authMode = typeof p.authMode === "string" ? p.authMode : "";
+      const planType = typeof p.planType === "string" ? p.planType : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "account_updated",
+          text: `账号状态已更新${planType ? ` (${planType})` : authMode ? ` (${authMode})` : ""}`,
         },
         ephemeral: true,
       };

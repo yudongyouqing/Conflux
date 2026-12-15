@@ -95,6 +95,14 @@ const NOTICE_PHASES = new Set([
   "auto_approval_review",
   "elicitation_complete",
   "plan_delta",
+  "permission_denied",
+  "runtime_notice",
+  "local_command_output",
+  "conversation_reset",
+  "auth_status",
+  "session_writes_lost",
+  "mcp_status",
+  "tool_use_summary",
 ]);
 
 function noticeText(phase: string, payload: Record<string, unknown>): string {
@@ -111,6 +119,12 @@ function noticeText(phase: string, payload: Record<string, unknown>): string {
       return `Hook ${typeof payload.hookName === "string" ? payload.hookName : ""} ${
         payload.hookPhase === "completed" ? "完成" : "运行中"
       }`;
+    case "permission_denied":
+      return `${typeof payload.toolName === "string" ? payload.toolName : "工具"} 权限被拒绝`;
+    case "conversation_reset":
+      return "会话上下文已重置";
+    case "session_writes_lost":
+      return "磁盘空间或配额不足，部分会话记录未保存";
     default:
       return phase;
   }

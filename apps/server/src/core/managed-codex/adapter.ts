@@ -138,6 +138,18 @@ export function defaultCodexLaunch(db: DB, spec: ThreadLaunchSpec): ManagedLaunc
   };
 }
 
+/** Map Conflux's approval/permission mode onto Codex app-server's `AskForApproval`. */
+export function codexApprovalPolicy(mode: string | null | undefined): "on-request" | "untrusted" | "never" | null {
+  const m = typeof mode === "string" ? mode.trim() : "";
+  if (!m) return null;
+  if (m === "never" || m === "auto" || m === "bypassPermissions" || m === "full-access") return "never";
+  if (m === "untrusted" || m === "plan") return "untrusted";
+  if (m === "on-request" || m === "ask" || m === "default" || m === "accept-edits" || m === "acceptEdits") {
+    return "on-request";
+  }
+  return null;
+}
+
 export const codexAdapter: RuntimeAdapter = {
   runtime: "codex",
   label: "Codex",
@@ -180,10 +192,12 @@ export const codexAdapter: RuntimeAdapter = {
     // no CLI flag for this, managed mode must not lose it.
     const instructions = developerInstructions(agent);
     const { model: baseModel, effort } = splitModelEffort(agent.model);
+    const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
     const started = (await conn.request("thread/start", {
       cwd,
       ...(baseModel ? { model: baseModel } : {}),
-      ...(effort ? { reasoningEffort: effort } : {}),
+      ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
       ...(agent.sandbox_enabled === true ? { sandbox: "workspace-write" } : {}),
     })) as { thread?: { id?: string } };
@@ -197,8 +211,10 @@ export const codexAdapter: RuntimeAdapter = {
     // launcher re-appends them on every resume: editing the preset between
     // crash and recovery takes effect on the resumed thread.
     const instructions = developerInstructions(agent);
+    const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
     const resumed = (await conn.request("thread/resume", {
       threadId,
+      ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
     })) as {
       thread?: {
@@ -228,6 +244,21 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async startTurn(conn, threadId, input) {
+    const parsedModel = input.model ? splitModelEffort(input.model) : { model: "", effort: "" };
+    const model = parsedModel.model || undefined;
+    const effort = (input.effort?.trim() || parsedModel.effort || "").trim() || undefined;
+    const approvalPolicy = codexApprovalPolicy(input.approvalMode);
+    const extraDirs = (input.additionalDirectories ?? []).map((d) => d.trim()).filter(Boolean).slice(0, 16);
+    const sandboxPolicy =
+      input.sandboxEnabled === true && extraDirs.length > 0
+        ? {
+            type: "workspaceWrite" as const,
+            writableRoots: extraDirs,
+            networkAccess: false,
+            excludeTmpdirEnvVar: false,
+            excludeSlashTmp: false,
+          }
+        : undefined;
     const turn = (await conn.request("turn/start", {
       threadId,
       input: [
@@ -239,10 +270,28 @@ export const codexAdapter: RuntimeAdapter = {
       ...(input.clientMessageId !== undefined
         ? { clientUserMessageId: String(input.clientMessageId) }
         : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
+      ...(sandboxPolicy ? { sandboxPolicy } : {}),
+      ...(input.outputSchema && typeof input.outputSchema === "object"
+        ? { outputSchema: input.outputSchema }
+        : {}),
     })) as { turn?: { id?: string } };
     const turnId = turn?.turn?.id;
     if (!turnId) throw new Error("turn/start returned no turn id");
     return turnId;
+  },
+
+  async setModel() {
+    // Codex applies `model` and `effort` natively on the next `turn/start`
+    // ("for this turn and subsequent turns"), so no process restart is needed.
+    return true;
+  },
+
+  async setMode(_conn, _threadId, mode) {
+    // Codex applies `approvalPolicy` natively on the next `turn/start`.
+    return codexApprovalPolicy(mode) !== null;
   },
 
   async steerTurn(conn, threadId, turnId, input) {

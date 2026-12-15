@@ -76,7 +76,7 @@ export function antigravityClientInfo(version?: string | null): {
     // Older agy releases restrict non-Gemini models to allowlisted editor names.
     return { name: "zed", version: "0.0.0" };
   }
-  return { name: "conflux", title: "Conflux", version: "0.3.1" };
+  return { name: "conflux", title: "Conflux", version: "0.4.0" };
 }
 
 export class AcpStreamConnection implements ManagedConnection {
@@ -98,6 +98,7 @@ export class AcpStreamConnection implements ManagedConnection {
   private discoveredModelOptions: CliModelOption[] = [];
   private activeModel: string | null = null;
   private activeEffort: string | null = null;
+  private cachedCommands: Array<{ name: string; description?: string; argumentHint?: string }> = [];
   /** Remember native permission options per pending server request id so
    *  simple accept/decline decisions can pick the exact native optionId. */
   private pendingPermissionOptions = new Map<string, AcpPermissionOption[]>();
@@ -131,7 +132,7 @@ export class AcpStreamConnection implements ManagedConnection {
         clientInfo:
           this.runtime === "antigravity"
             ? antigravityClientInfo(typeof p.runtimeVersion === "string" ? p.runtimeVersion : null)
-            : { name: "conflux", title: "Conflux", version: "0.3.1" },
+            : { name: "conflux", title: "Conflux", version: "0.4.0" },
         // Keep fs.writeTextFile false: advertising writeTextFile causes agents
         // like agy to replace surgical diffs with full-file client writes.
         clientCapabilities: {
@@ -238,7 +239,12 @@ export class AcpStreamConnection implements ManagedConnection {
         )
         .then(
           (res) => {
-            const out = (res ?? {}) as { stopReason?: string };
+            const out = (res ?? {}) as {
+              stopReason?: string;
+              usage?: unknown;
+              _meta?: { antigravity?: { turnUsage?: unknown }; turnUsage?: unknown };
+            };
+            const turnUsage = out.usage ?? out._meta?.antigravity?.turnUsage ?? out._meta?.turnUsage ?? null;
             const cancelled = this.cancelRequested || out.stopReason === "cancelled";
             let finalText: string | null = null;
             if (this.activeTurnId === turnId) {
@@ -258,6 +264,7 @@ export class AcpStreamConnection implements ManagedConnection {
               stopReason: out.stopReason ?? "end_turn",
               errorMessage: null,
               ...(finalText ? { finalText } : {}),
+              ...(turnUsage && typeof turnUsage === "object" ? { usage: turnUsage } : {}),
             });
           },
           (err) => {
@@ -353,6 +360,36 @@ export class AcpStreamConnection implements ManagedConnection {
         activeModel: this.activeModel,
         activeEffort: this.activeEffort,
       };
+    }
+
+    if (method === "commands/list") {
+      return { commands: this.cachedCommands };
+    }
+
+    if (method === "acp/session_fork") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      if (!sid) throw new Error("ACP session/fork requires sessionId");
+      const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : process.cwd();
+      const mcpServers = Array.isArray(p.mcpServers) ? p.mcpServers : [];
+      const forked = (await this.rpc.request("session/fork", {
+        sessionId: sid,
+        cwd,
+        mcpServers,
+      })) as { sessionId?: string } | null;
+      return { sessionId: typeof forked?.sessionId === "string" ? forked.sessionId : null };
+    }
+
+    if (method === "acp/session_close") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      const caps = (this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> } | undefined)
+        ?.sessionCapabilities;
+      if (!sid || !caps || !("close" in caps)) return { ok: false };
+      try {
+        await this.rpc.request("session/close", { sessionId: sid }, { timeoutMs: 2_000 });
+        return { ok: true };
+      } catch {
+        return { ok: false };
+      }
     }
 
     if (method === "acp/turn_cancel") {
@@ -498,6 +535,31 @@ export class AcpStreamConnection implements ManagedConnection {
         string,
         unknown
       > | null;
+      if (update) {
+        const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
+        if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+          this.cachedCommands = update.availableCommands
+            .filter(
+              (c): c is Record<string, unknown> =>
+                Boolean(c && typeof c === "object" && typeof (c as { name?: unknown }).name === "string"),
+            )
+            .map((c) => {
+              const name = String(c.name).trim();
+              const description = typeof c.description === "string" ? c.description.trim() : undefined;
+              const input = c.input && typeof c.input === "object" ? (c.input as { hint?: unknown }) : null;
+              const argumentHint = typeof input?.hint === "string" ? input.hint.trim() : undefined;
+              return {
+                name,
+                ...(description ? { description } : {}),
+                ...(argumentHint ? { argumentHint } : {}),
+              };
+            })
+            .filter((c) => c.name.length > 0)
+            .slice(0, 200);
+        } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+          this.captureSessionModels({ configOptions: update.configOptions });
+        }
+      }
       if (this.activeTurnId && update) {
         const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
         if (kind === "agent_message_chunk") {

@@ -322,6 +322,7 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
     additional_directories: thread.additional_dirs ?? null,
     sandbox_enabled: thread.sandbox_enabled === true,
     output_schema: thread.output_schema ?? null,
+    approval_mode: thread.approval_mode ?? null,
   };
 }
 
@@ -806,6 +807,13 @@ export class ThreadManager {
       live.submitting = false;
       live.submittingRunId = null;
       live.liveApprovals.clear();
+      if (live.adapter.closeSession) {
+        try {
+          await live.adapter.closeSession(live.proc.conn, live.providerThreadId);
+        } catch {
+          // Best-effort graceful close before SIGTERM.
+        }
+      }
       live.proc.kill();
       await live.proc.exited;
     }
@@ -1089,7 +1097,9 @@ export class ThreadManager {
     threadId: string,
   ): Promise<Array<{ name: string; description?: string; argumentHint?: string }>> {
     const live = this.live.get(threadId);
-    if (!live || live.runtime !== "claude") return [];
+    if (!live || (live.runtime !== "claude" && live.runtime !== "antigravity" && live.runtime !== "acp")) {
+      return [];
+    }
     try {
       const res = (await live.proc.conn.request("commands/list")) as {
         commands?: Array<{ name?: string; description?: string; argumentHint?: string }>;
@@ -3151,6 +3161,13 @@ export class ThreadManager {
         text: effectivePrompt,
         clientMessageId: claimed.id,
         ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
+        model: thread.model,
+        approvalMode: thread.approval_mode,
+        ...(thread.output_schema ? { outputSchema: thread.output_schema } : {}),
+        ...(thread.sandbox_enabled ? { sandboxEnabled: true } : {}),
+        ...(thread.additional_dirs && thread.additional_dirs.length > 0
+          ? { additionalDirectories: thread.additional_dirs }
+          : {}),
       });
       live.submitting = false;
       live.submittingRunId = null;
@@ -3394,6 +3411,16 @@ export class ThreadManager {
         live.contextUsage = { ...live.contextUsage, categories: [], updated_at: nowIso() };
         this.publishUsageFrame(live);
       }
+      if (payload.phase === "conversation_reset" && live.contextUsage) {
+        live.contextUsage = {
+          ...live.contextUsage,
+          total_tokens: 0,
+          percent_used: live.contextUsage.context_window ? 0 : null,
+          categories: [],
+          updated_at: nowIso(),
+        };
+        this.publishUsageFrame(live);
+      }
     }
 
     const ev = appendThreadEvent(this.db, {
@@ -3453,6 +3480,9 @@ export class ThreadManager {
     }
     if (normalized.type === "status" && (phase === "task_progress" || phase === "task_updated")) {
       this.updateTrackedTask(live, payload);
+    }
+    if (normalized.type === "status" && phase === "background_tasks_changed") {
+      this.reconcileBackgroundTasks(live, payload.tasks);
     }
 
     if (normalized.type === "text" && phase === "delta") {
@@ -3689,6 +3719,53 @@ export class ThreadManager {
       });
     } else if (phase === "task_completed") {
       live.tasks.delete(taskId);
+    }
+  }
+
+  /**
+   * Level-triggered reconciliation from Claude's `background_tasks_changed`:
+   * preserves foreground tasks, drops stale background entries missing from the
+   * authoritative snapshot, and adds newly registered background tasks.
+   */
+  private reconcileBackgroundTasks(live: LiveThreadProcess, rawTasks: unknown): void {
+    if (!Array.isArray(rawTasks)) return;
+    const seen = new Set<string>();
+    const now = Date.now();
+    for (const entry of rawTasks) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const taskId = strField(rec, "taskId");
+      if (!taskId) continue;
+      seen.add(taskId);
+      const existing = live.tasks.get(taskId);
+      if (existing) {
+        existing.is_background = true;
+        if (typeof rec.description === "string" && rec.description) {
+          existing.description = rec.description;
+        }
+        if (typeof rec.subagentType === "string" && rec.subagentType) {
+          existing.subagent_type = rec.subagentType;
+        }
+      } else {
+        live.tasks.set(taskId, {
+          task_id: taskId,
+          description: typeof rec.description === "string" ? rec.description : "",
+          task_type: strField(rec, "taskType") ?? null,
+          subagent_type: strField(rec, "subagentType") ?? null,
+          status: "running",
+          started_at_ms: now,
+          last_tool_name: null,
+          summary: null,
+          usage: null,
+          tool_use_id: null,
+          is_background: true,
+        });
+      }
+    }
+    for (const [id, task] of [...live.tasks.entries()]) {
+      if (task.is_background && !seen.has(id)) {
+        live.tasks.delete(id);
+      }
     }
   }
 

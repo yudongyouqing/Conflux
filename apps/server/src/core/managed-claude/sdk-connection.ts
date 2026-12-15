@@ -524,6 +524,14 @@ export class ClaudeSdkConnection implements ManagedConnection {
             },
           }
         : {}),
+      ...(this.launch.sdkOptions?.permissionMode
+        ? {
+            permissionMode: this.launch.sdkOptions.permissionMode as ClaudeSdkOptions["permissionMode"],
+            ...(this.launch.sdkOptions.permissionMode === "bypassPermissions"
+              ? { allowDangerouslySkipPermissions: true }
+              : {}),
+          }
+        : {}),
       ...(this.launch.sdkOptions?.appendSystemPrompt
         ? {
             systemPrompt: {
@@ -697,6 +705,39 @@ export class ClaudeSdkConnection implements ManagedConnection {
       return;
     }
 
+    if (rec.type === "conversation_reset") {
+      if (this.contextUsage) {
+        this.contextUsage = {
+          ...this.contextUsage,
+          total_tokens: 0,
+          percent_used: this.contextUsage.context_window ? 0 : null,
+          categories: [],
+          updated_at: nowIso(),
+        };
+      }
+      this.handlers.onNotification?.("claude/conversation_reset", {
+        ...rec,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
+    if (rec.type === "auth_status") {
+      this.handlers.onNotification?.("claude/auth_status", {
+        ...rec,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
+    if (rec.type === "tool_use_summary") {
+      this.handlers.onNotification?.("claude/tool_use_summary", {
+        ...rec,
+        turnId: this.activeTurnId,
+      });
+      return;
+    }
+
     if (rec.type === "system") {
       if (rec.subtype === "init") {
         if (typeof rec.model === "string" && rec.model.trim()) {
@@ -712,6 +753,13 @@ export class ClaudeSdkConnection implements ManagedConnection {
             }));
           }
         }
+      }
+      if (rec.subtype === "commands_changed" && Array.isArray(rec.commands)) {
+        const next = rec.commands.filter(
+          (c): c is SlashCommand =>
+            Boolean(c && typeof c === "object" && typeof (c as { name?: unknown }).name === "string"),
+        );
+        this.cachedCommands = next;
       }
       if (rec.subtype === "compact_boundary" && this.contextUsage) {
         this.contextUsage = { ...this.contextUsage, categories: [], updated_at: nowIso() };
@@ -1015,6 +1063,21 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (method === "session/accountInfo") {
       const info = await this.callSdk("accountInfo", (q) => q.accountInfo());
       return { account: info ?? null };
+    }
+
+    if (method === "session/initResult") {
+      const init = await this.callSdk("initializationResult", (q) => q.initializationResult());
+      return {
+        outputStyle: typeof init?.output_style === "string" ? init.output_style : null,
+        availableOutputStyles: Array.isArray(init?.available_output_styles)
+          ? init.available_output_styles.filter((s): s is string => typeof s === "string").slice(0, 64)
+          : [],
+      };
+    }
+
+    if (method === "session/reloadOutputStyles") {
+      await this.callSdk("reloadOutputStyles", (q) => q.reloadOutputStyles());
+      return { ok: true };
     }
 
     if (method === "session/setThinking") {
