@@ -1,5 +1,14 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeSync,
+} from "node:fs";
 import { join } from "node:path";
 import type {
   PluginSettingDefinition,
@@ -24,8 +33,36 @@ const KEY_FILE_NAME = "plugin-secrets.key";
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
-const ENVELOPE_PREFIX = "v1";
+const ENVELOPE_V1 = "v1";
+const ENVELOPE_V2 = "v2";
 const MAX_SECRET_BYTES = 16 * 1024;
+
+function isLoopbackOrLinkLocalHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1" || h === "0.0.0.0" || h === "::") {
+    return true;
+  }
+  if (/^127\./.test(h) || /^169\.254\./.test(h) || /^fe80:/i.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Manifest `default` values on `extendsNetworkPermission` settings may only
+ * auto-grant safe public `https:` origins (never `http:`, loopback, or cloud
+ * metadata IPs) so an untrusted manifest cannot silently grant itself localhost.
+ */
+export function isSafeManifestDefaultNetworkUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return false;
+    if (isLoopbackOrLinkLocalHost(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface ResolvedSecret {
   value: string | null;
@@ -52,28 +89,44 @@ export class PluginSecretsStore {
     this.dataDir = dataDir;
   }
 
-  /** Load (or create) the AES-256 key with 0600 permissions. */
+  /** Load (or atomically create with 0600 permissions) the AES-256 key. */
   private loadKey(): Buffer {
     if (this.key) return this.key;
     const keyPath = join(this.dataDir, KEY_FILE_NAME);
-    if (existsSync(keyPath)) {
+    const readExisting = (): Buffer => {
       const raw = readFileSync(keyPath);
       if (raw.byteLength === KEY_BYTES) {
         this.key = raw;
         return raw;
       }
       throw new Error(`插件密钥文件长度非法（${raw.byteLength} 字节，期望 ${KEY_BYTES}），已拒绝解密`);
-    }
+    };
+    if (existsSync(keyPath)) return readExisting();
+
     mkdirSync(this.dataDir, { recursive: true });
     const fresh = randomBytes(KEY_BYTES);
-    const tmp = `${keyPath}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(tmp, fresh);
+    let fd: number | null = null;
     try {
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, keyPath);
+      // Atomic exclusive create with 0600: eliminates both the world-readable
+      // umask window and concurrent startup key-overwrite races.
+      fd = openSync(
+        keyPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+        0o600,
+      );
+      let written = 0;
+      while (written < fresh.byteLength) {
+        written += writeSync(fd, fresh, written, fresh.byteLength - written);
+      }
     } catch (err) {
-      rmSync(tmp, { force: true });
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        // Another Conflux process created the key first; adopt it instead of clobbering.
+        return readExisting();
+      }
       throw err;
+    } finally {
+      if (fd !== null) closeSync(fd);
     }
     try {
       chmodSync(keyPath, 0o600);
@@ -85,20 +138,31 @@ export class PluginSecretsStore {
     return fresh;
   }
 
-  /** AES-256-GCM encrypt → `v1.<iv>.<tag>.<ciphertext>` (base64url parts). */
-  encrypt(plaintext: string): string {
+  /**
+   * AES-256-GCM encrypt:
+   * - When `aad` (e.g. `pluginId:key`) is supplied -> `v2.<iv>.<tag>.<ct>` with GCM AAD binding.
+   * - Otherwise -> `v1.<iv>.<tag>.<ct>`.
+   */
+  encrypt(plaintext: string, aad?: string): string {
     const key = this.loadKey();
     const iv = randomBytes(IV_BYTES);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
+    if (aad !== undefined) {
+      cipher.setAAD(Buffer.from(aad, "utf8"));
+    }
     const ct = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     if (tag.byteLength !== TAG_BYTES) throw new Error("AES-GCM auth tag 长度非法");
-    return [ENVELOPE_PREFIX, b64url(iv), b64url(tag), b64url(ct)].join(".");
+    const prefix = aad !== undefined ? ENVELOPE_V2 : ENVELOPE_V1;
+    return [prefix, b64url(iv), b64url(tag), b64url(ct)].join(".");
   }
 
-  /** Decrypt a `v1` envelope; returns null for foreign/corrupt payloads. */
-  decrypt(envelope: string): string | null {
-    if (!envelope.startsWith(`${ENVELOPE_PREFIX}.`)) return null;
+  /** Decrypt a `v2` (AAD-bound) or legacy `v1` envelope; returns null on tamper/corrupt payloads. */
+  decrypt(envelope: string, aad?: string): string | null {
+    const isV2 = envelope.startsWith(`${ENVELOPE_V2}.`);
+    const isV1 = envelope.startsWith(`${ENVELOPE_V1}.`);
+    if (!isV2 && !isV1) return null;
+    if (isV2 && aad === undefined) return null;
     const parts = envelope.split(".");
     if (parts.length !== 4) return null;
     try {
@@ -108,6 +172,9 @@ export class PluginSecretsStore {
       const ct = Buffer.from(parts[3], "base64url");
       if (iv.byteLength !== IV_BYTES || tag.byteLength !== TAG_BYTES) return null;
       const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      if (isV2 && aad !== undefined) {
+        decipher.setAAD(Buffer.from(aad, "utf8"));
+      }
       decipher.setAuthTag(tag);
       return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
     } catch {
@@ -134,14 +201,14 @@ export class PluginSecretsStore {
     ).run(pluginId, key, valueJson, isSecret ? 1 : 0, nowIso());
   }
 
-  /** Persist one setting; secrets are transparently encrypted. */
+  /** Persist one setting; secrets are transparently encrypted with plugin/key AAD. */
   setSetting(db: DB, pluginId: string, key: string, value: unknown, isSecret: boolean): void {
     if (isSecret) {
       if (typeof value !== "string") throw makeHttpErr(400, `密钥设置 ${key} 的值必须是字符串`);
       if (Buffer.byteLength(value, "utf8") > MAX_SECRET_BYTES) {
         throw makeHttpErr(400, `密钥设置 ${key} 超过 16 KB 上限`);
       }
-      this.upsertRow(db, pluginId, key, JSON.stringify(this.encrypt(value)), true);
+      this.upsertRow(db, pluginId, key, JSON.stringify(this.encrypt(value, `${pluginId}:${key}`)), true);
       return;
     }
     let json: string;
@@ -155,6 +222,10 @@ export class PluginSecretsStore {
 
   deleteSetting(db: DB, pluginId: string, key: string): void {
     db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ? AND key = ?`).run(pluginId, key);
+  }
+
+  deleteAllForPlugin(db: DB, pluginId: string): void {
+    db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
   }
 
   /** Plain (non-secret) setting value; secret rows are never decrypted here. */
@@ -179,7 +250,7 @@ export class PluginSecretsStore {
     } catch {
       return null;
     }
-    return typeof envelope === "string" ? this.decrypt(envelope) : null;
+    return typeof envelope === "string" ? this.decrypt(envelope, `${pluginId}:${key}`) : null;
   }
 
   /**
@@ -283,8 +354,11 @@ export class PluginSecretsStore {
     for (const def of defs) {
       if (def.extendsNetworkPermission !== true || def.type !== "string") continue;
       const { value, exists } = this.getSetting(db, pluginId, def.key);
-      const raw = exists ? value : def.default;
-      if (typeof raw === "string" && raw.trim() !== "") out.push(raw.trim());
+      if (exists) {
+        if (typeof value === "string" && value.trim() !== "") out.push(value.trim());
+      } else if (typeof def.default === "string" && isSafeManifestDefaultNetworkUrl(def.default)) {
+        out.push(def.default.trim());
+      }
     }
     return out;
   }

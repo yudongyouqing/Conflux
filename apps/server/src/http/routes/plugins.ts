@@ -261,7 +261,9 @@ export function registerPluginRoutes(
         return ctx.sendHttpError(reply, 400, "trusted 必须是布尔值");
       }
       const result = trustPlugin(db, req.params.id ?? "", body, opts);
-      if (body.trusted && opts.extensionHost) {
+      // Sync on BOTH trust grant and trust revocation so revoking trust
+      // immediately deactivates the running plugin and unregisters its tools.
+      if (opts.extensionHost) {
         await opts.extensionHost.syncPlugin(result.plugin.id);
       }
       return result;
@@ -324,6 +326,10 @@ export function registerPluginRoutes(
   );
 
   app.delete<{ Params: { id: string } }>("/plugins/:id", async (req) => {
-    return deletePlugin(db, req.params.id ?? "", opts);
+    const pluginId = req.params.id ?? "";
+    if (opts.extensionHost) {
+      await opts.extensionHost.deactivatePlugin(pluginId);
+    }
+    return deletePlugin(db, pluginId, opts);
   });
 }

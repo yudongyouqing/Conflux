@@ -276,6 +276,8 @@ export interface ToolHandlerContext {
   /** Resolved calling thread workdir; built-in workspace tools require it. */
   workdir: string | null;
   callerKind: ToolCallerKind;
+  /** Aborted when the gateway execution timeout fires. */
+  signal?: AbortSignal;
 }
 
 export type ToolHandler = (
@@ -818,6 +820,7 @@ export class ToolRegistry {
         workdir,
         decision: null,
         createdAt,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       });
     }
 
@@ -878,6 +881,7 @@ export class ToolRegistry {
         workdir,
         decision,
         createdAt,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       });
     };
 
@@ -911,6 +915,7 @@ export class ToolRegistry {
     workdir: string | null;
     decision: ToolApprovalDecision;
     createdAt: string;
+    timeoutMs?: number;
   }): Promise<ToolInvokeResponse> {
     const { invocationId, descriptor, threadId, callerKind } = args;
     if (args.decision === "deny") {
@@ -926,18 +931,41 @@ export class ToolRegistry {
         args.createdAt,
       );
     }
+    // Re-check liveness and enabled policy after the approval wait: if the tool
+    // was disabled or its plugin was deactivated/untrusted while waiting, fail closed.
+    const currentReg = this.registrations.get(descriptor.name);
+    const currentDesc = currentReg ? this.getDescriptor(descriptor.name) : null;
+    if (!currentReg || !currentDesc || !currentDesc.enabled) {
+      return this.denyInvocation(
+        invocationId,
+        descriptor.name,
+        descriptor.mcp_name,
+        callerKind,
+        threadId,
+        args.decision,
+        "TOOL_DISABLED_OR_UNREGISTERED",
+        "审批期间工具已被禁用或卸载，本次调用已中止",
+        args.createdAt,
+      );
+    }
     if (args.decision === "allow_session") {
       this.sessionAllowed.add(sessionAllowanceKey(threadId, descriptor.name));
     }
     if (args.decision === "allow_always") {
+      const defaultExposeToMcp = currentReg.defaults?.expose_to_mcp === false ? 0 : 1;
       this.db
         .prepare(
           `INSERT INTO tool_policies (tool_name, enabled, expose_to_mcp, always_trusted, updated_at)
-           VALUES (?, 1, 1, 1, ?)
+           VALUES (?, 1, ?, 1, ?)
            ON CONFLICT(tool_name) DO UPDATE SET
              always_trusted = 1, updated_at = excluded.updated_at`,
         )
-        .run(descriptor.name, nowIso());
+        .run(descriptor.name, defaultExposeToMcp, nowIso());
+      this.notifyToolsChanged();
+      publishLiveEvent({
+        type: "tool.updated",
+        payload: { tool_name: descriptor.name, always_trusted: true },
+      });
     }
     publishLiveEvent({
       type: "tool.approval.resolved",
@@ -946,14 +974,15 @@ export class ToolRegistry {
     });
     return await this.runApprovedTool({
       invocationId: args.invocationId,
-      registration: args.registration,
-      descriptor: args.descriptor,
+      registration: currentReg,
+      descriptor: currentDesc,
       input: args.input,
       callerKind: args.callerKind,
       threadId: args.threadId,
       workdir: args.workdir,
       decision: args.decision,
       createdAt: args.createdAt,
+      ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
     });
   }
 
@@ -967,6 +996,7 @@ export class ToolRegistry {
     workdir: string | null;
     decision: ToolApprovalDecision | null;
     createdAt: string;
+    timeoutMs?: number;
   }): Promise<ToolInvokeResponse> {
     const { invocationId, registration, descriptor } = args;
     if (args.decision !== null) {
@@ -977,8 +1007,9 @@ export class ToolRegistry {
     const startedAt = Date.now();
     const timeoutMs = Math.max(
       100,
-      registration.timeoutMs ?? this.defaultTimeoutMs,
+      args.timeoutMs ?? registration.timeoutMs ?? this.defaultTimeoutMs,
     );
+    const ac = new AbortController();
     try {
       const raw = await withTimeout(
         Promise.resolve(
@@ -987,6 +1018,7 @@ export class ToolRegistry {
             threadId: args.threadId,
             workdir: args.workdir,
             callerKind: args.callerKind,
+            signal: ac.signal,
           }),
         ),
         timeoutMs,
@@ -1034,6 +1066,9 @@ export class ToolRegistry {
       };
     } catch (err) {
       const timedOut = err === EXECUTION_TIMEOUT_SENTINEL;
+      if (timedOut) {
+        ac.abort(new Error(`tool execution timed out after ${timeoutMs}ms`));
+      }
       const errorCode = timedOut
         ? "EXECUTION_TIMEOUT"
         : ((err as { errorCode?: unknown }).errorCode as string | undefined) ?? "EXECUTION_FAILED";
