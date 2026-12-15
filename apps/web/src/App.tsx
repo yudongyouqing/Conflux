@@ -9,10 +9,11 @@ import {
   Globe,
   MessageSquare,
   Terminal,
+  Wrench,
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { AgentThread, IncomingCallMode, RuntimeId } from "@conflux/shared";
+import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
   prefetchThreadData,
@@ -21,12 +22,21 @@ import {
   useMeshCalls,
   useMicaDomains,
   useNetworkInfo,
+  usePluginInventory,
   useThreadGitStatus,
   useThreadPrDetail,
+  useToolApprovals,
   useWorkspaceTree,
 } from "./hooks";
 import { useLiveEvents } from "./use-live-events";
-import { BUILTIN_THEMES, setActiveCustomTheme } from "./theme";
+import {
+  BUILTIN_THEMES,
+  getActivePluginThemeId,
+  reconcilePersistedPluginTheme,
+  resetThemeSafeMode,
+  setActiveCustomTheme,
+  setActivePluginTheme,
+} from "./theme";
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
@@ -48,6 +58,9 @@ const LiveMeshGraph = lazy(() =>
 );
 const SkillsView = lazy(() =>
   import("./components/SkillsView").then((m) => ({ default: m.SkillsView })),
+);
+const PluginsView = lazy(() =>
+  import("./components/PluginsView").then((m) => ({ default: m.PluginsView })),
 );
 const SettingsView = lazy(() =>
   import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
@@ -156,6 +169,10 @@ export default function App() {
   const federationNodesQuery = useFederationNodes();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
+  const toolApprovalsQuery = useToolApprovals(true);
+  const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
+  const pluginsQuery = usePluginInventory(true);
+  const pluginThemes = useMemo(() => pluginsQuery.data?.themes ?? [], [pluginsQuery.data]);
 
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
@@ -169,6 +186,12 @@ export default function App() {
 
   const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
+  );
+
+  // Plugin theme state: id persisted via the theme engine, reconciled against
+  // the live inventory so a disabled/removed plugin gracefully falls back.
+  const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
+    typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
 
   // Auto-select first live session, falling back to managed or readable history
@@ -343,6 +366,7 @@ export default function App() {
     setIsDark((prev) => {
       const nextDark = !prev;
       setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
+      setActivePluginThemeId(null);
       return nextDark;
     });
   }, [suppressThemeTransitionFrame]);
@@ -351,10 +375,42 @@ export default function App() {
     (themeName: string | null) => {
       suppressThemeTransitionFrame();
       setActiveCustomTheme(themeName);
+      setActivePluginThemeId(null);
       setIsDark(document.documentElement.dataset.theme !== "light");
     },
     [suppressThemeTransitionFrame],
   );
+
+  // Plugin theme reconcile-once: re-apply the persisted plugin theme id when the
+  // inventory arrives, or gracefully clear it if the plugin no longer contributes.
+  const hasReconciledRef = useRef(false);
+  useEffect(() => {
+    if (hasReconciledRef.current) return;
+    if (pluginsQuery.isLoading) return;
+    hasReconciledRef.current = true;
+    const applied = reconcilePersistedPluginTheme(pluginThemes);
+    if (applied) {
+      setActivePluginThemeId(applied.id);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    }
+  }, [pluginsQuery.isLoading, pluginThemes]);
+
+  const handleApplyPluginTheme = useCallback(
+    (theme: ResolvedPluginTheme | null) => {
+      suppressThemeTransitionFrame();
+      setActivePluginTheme(theme);
+      setActivePluginThemeId(theme ? theme.id : null);
+      setIsDark(document.documentElement.dataset.theme !== "light");
+    },
+    [suppressThemeTransitionFrame],
+  );
+
+  const handleResetThemeSafeMode = useCallback(() => {
+    suppressThemeTransitionFrame();
+    resetThemeSafeMode();
+    setActivePluginThemeId(null);
+    setIsDark(true);
+  }, [suppressThemeTransitionFrame]);
 
   const setToolDockMode = useCallback(
     (nextMode: ToolDockMode) => {
@@ -671,40 +727,60 @@ export default function App() {
         )}
       </div>
 
-      {/* Right Controls: Incoming Call Mode (when mesh/calls active) + Single Split Toggle */}
-      {activeThread && (
-        <div className="cfx-titlebar-no-drag flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
-          {showCallModeBtn && (
-            <button
-              type="button"
-              data-testid="topbar-call-mode-btn"
-              title="切换来电策略"
-              onClick={() => void handleCycleActiveCallMode()}
-              className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
-                activeThread.incoming_call_mode ?? "auto",
-              )}`}
-            >
-              {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
-            </button>
-          )}
-
+      {/* Right Controls: Tool approvals + Incoming Call Mode (when mesh/calls active) + Single Split Toggle */}
+      <div className="cfx-titlebar-no-drag flex shrink-0 items-center gap-2">
+        {pendingToolApprovals.length > 0 && (
           <button
             type="button"
-            data-testid="split-toggle-btn"
-            aria-pressed={isSplit}
-            title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
-            onClick={() => setToolDockMode(isSplit ? "top" : "side")}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
-              isSplit
-                ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
-                : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
-            }`}
+            data-testid="topbar-tool-approvals-btn"
+            onClick={() => setScreen("plugins")}
+            title="工具系统待审批（跳转到插件管理台的工具系统页签）"
+            className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
           >
-            <Columns2 className="h-3.5 w-3.5" />
-            <span>分屏</span>
+            <Wrench className="h-3.5 w-3.5" />
+            <span>工具审批</span>
+            <span
+              data-testid="topbar-tool-approvals-count"
+              className="font-mono tabular-nums"
+            >
+              {pendingToolApprovals.length}
+            </span>
           </button>
-        </div>
-      )}
+        )}
+        {activeThread && (
+          <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
+            {showCallModeBtn && (
+              <button
+                type="button"
+                data-testid="topbar-call-mode-btn"
+                title="切换来电策略"
+                onClick={() => void handleCycleActiveCallMode()}
+                className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+                  activeThread.incoming_call_mode ?? "auto",
+                )}`}
+              >
+                {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="split-toggle-btn"
+              aria-pressed={isSplit}
+              title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
+              onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+                isSplit
+                  ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                  : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span>分屏</span>
+            </button>
+          </div>
+        )}
+      </div>
     </>
   );
 
@@ -1006,12 +1082,28 @@ export default function App() {
             </Suspense>
           )}
 
+          {/* SCREEN B3: PLUGIN & THEME MANAGER */}
+          {screen === "plugins" && (
+            <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载插件管理台...</div>}>
+              <PluginsView
+                onBackToWorkspace={() => setScreen("workspace")}
+                onApplyPluginTheme={handleApplyPluginTheme}
+                onResetThemeSafeMode={handleResetThemeSafeMode}
+                activePluginThemeId={activePluginThemeId}
+              />
+            </Suspense>
+          )}
+
           {/* SCREEN C: SETTINGS (incl. project directory curation) */}
           {screen === "settings" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载设置...</div>}>
               <SettingsView
                 cliProbes={cliProbes}
                 onSelectTheme={handleApplyThemeChoice}
+                pluginThemes={pluginThemes}
+                activePluginThemeId={activePluginThemeId}
+                onSelectPluginTheme={handleApplyPluginTheme}
+                onResetThemeSafeMode={handleResetThemeSafeMode}
                 localHostname={localHostname}
                 projects={projects}
                 onOpenImportModal={handleOpenImportSessions}
@@ -1124,6 +1216,7 @@ export default function App() {
             onToggleSplit={() => handleToggleSplit()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleTheme={handleToggleTheme}
+            onResetThemeSafeMode={handleResetThemeSafeMode}
           />
         )}
       </Suspense>

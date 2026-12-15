@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RuntimeId } from "@conflux/shared";
-import { createMcpServer, ensureMcpThread } from "../../mcp/server.js";
+import { createMcpServer, disposeMcpToolBridge, ensureMcpThread } from "../../mcp/server.js";
 import { parseMicaPaneId } from "../../core/mica/pane-id.js";
 import {
   getThread,
@@ -47,6 +47,7 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
     const entry = sessions.get(sessionId);
     if (!entry) return;
     sessions.delete(sessionId);
+    disposeMcpToolBridge(entry.server);
     try {
       if (db.open) {
         // Conditional stop keyed on the registration generation: a reconnect
@@ -122,9 +123,11 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
 
     // Streamable HTTP /mcp always shares THIS server's ThreadManager so
     // delegation tools spawn workers on the owning executor — critical when
-    // several servers live in one process (tests, tooling).
+    // several servers live in one process (tests, tooling). Same reasoning
+    // for the ToolRegistry: /mcp tool invocations audit into this server's db.
     const server = createMcpServer(db, peerId, { allowMicaEnv: false }, {
       threadManager: ctx.threadManager ?? getThreadManager(),
+      toolRegistry: ctx.toolRegistry,
     });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { AgentThread, TranscriptSearchHit } from "@conflux/shared";
+import type { AgentThread, PluginCommandInfo, TranscriptSearchHit } from "@conflux/shared";
 import { api } from "../api";
 import {
   Columns2,
@@ -11,10 +11,13 @@ import {
   Network,
   PanelLeft,
   Plus,
+  Puzzle,
   Search,
   Settings,
+  ShieldAlert,
   Sparkles,
   Terminal,
+  Zap,
 } from "lucide-react";
 import type { MainScreen } from "./ActivityRail";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
@@ -36,11 +39,13 @@ export interface CommandPaletteProps {
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
+  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
+  onResetThemeSafeMode: () => void;
 }
 
 interface PaletteItem {
   id: string;
-  group: "工作区与会话" | "会话内容命中" | "当前工作区工具" | "快捷操作";
+  group: "工作区与会话" | "会话内容命中" | "当前工作区工具" | "插件命令" | "快捷操作";
   title: string;
   subtitle?: string;
   keywords: string;
@@ -78,14 +83,41 @@ export function CommandPalette({
   onToggleSplit,
   onToggleSidebar,
   onToggleTheme,
+  onResetThemeSafeMode,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<TranscriptSearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [commandNotice, setCommandNotice] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const mac = useMemo(() => isMacPlatform(), []);
   const modKey = mac ? "⌘" : "Ctrl+";
+  // Plugin commands load with a plain fetch while the palette is open (the
+  // palette intentionally stays react-query-free: several tests render it
+  // without a QueryClientProvider and idle traffic stays zero).
+  const [pluginCommands, setPluginCommands] = useState<PluginCommandInfo[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .listPluginCommands()
+      .then((res) => {
+        if (!cancelled) setPluginCommands(res.commands ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setPluginCommands([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!commandNotice) return;
+    const timer = window.setTimeout(() => setCommandNotice(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [commandNotice]);
 
   useEffect(() => {
     if (!open) return;
@@ -163,6 +195,33 @@ export function CommandPalette({
           },
         });
       }
+    }
+
+    // Commands contributed by enabled executable plugins.
+    for (const command of pluginCommands) {
+      items.push({
+        id: `plugin-command-${command.plugin_id}-${command.name}`,
+        group: "插件命令",
+        title: command.title || command.name,
+        subtitle: `${command.plugin_name} · /${command.name}${
+          command.argument_hint ? ` ${command.argument_hint}` : ""
+        }`,
+        keywords: `${command.name} ${command.title} ${command.description ?? ""} ${command.plugin_id} ${command.plugin_name} plugin 插件 命令`,
+        badge: "插件",
+        icon: Zap,
+        onRun: () => {
+          void api
+            .runPluginCommand(command.plugin_id, command.name, { args: "" })
+            .then((res) => {
+              setCommandNotice(
+                res.ok ? (res.message ?? "插件命令已执行") : (res.message ?? "插件命令执行失败"),
+              );
+            })
+            .catch((err: unknown) => {
+              setCommandNotice(err instanceof Error ? err.message : String(err));
+            });
+        },
+      });
     }
 
     items.push(
@@ -252,6 +311,30 @@ export function CommandPalette({
         },
       },
       {
+        id: "action-plugins",
+        group: "快捷操作",
+        title: "打开插件管理",
+        subtitle: "发现、启用/禁用插件并在线创建、编辑 UI 主题",
+        keywords: "plugins plugin 插件 主题 theme 管理",
+        icon: Puzzle,
+        onRun: () => {
+          onSelectScreen("plugins");
+          onClose();
+        },
+      },
+      {
+        id: "action-theme-safe-mode",
+        group: "快捷操作",
+        title: "重置默认主题（安全模式）",
+        subtitle: "立即卸载插件主题 CSS 并恢复内置默认主题",
+        keywords: "safe mode reset theme safe 恢复 默认 主题 安全模式 重置",
+        icon: ShieldAlert,
+        onRun: () => {
+          onResetThemeSafeMode();
+          onClose();
+        },
+      },
+      {
         id: "action-settings",
         group: "快捷操作",
         title: "打开系统设置",
@@ -273,6 +356,7 @@ export function CommandPalette({
     isSplit,
     sidebarCollapsed,
     modKey,
+    pluginCommands,
     onSelectThread,
     onSelectTool,
     onSelectScreen,
@@ -281,6 +365,7 @@ export function CommandPalette({
     onToggleSplit,
     onToggleSidebar,
     onToggleTheme,
+    onResetThemeSafeMode,
     onClose,
   ]);
 
@@ -464,10 +549,18 @@ export function CommandPalette({
 
         {/* Footer Hints */}
         <div className="flex items-center justify-between border-t border-line bg-paper/70 px-3.5 py-1.5 text-2xs text-ink-faint">
-          <div className="flex items-center gap-3">
-            <span>↑↓ 选择</span>
-            <span>↵ 执行</span>
-            <span>Esc 关闭</span>
+          <div className="flex min-w-0 items-center gap-3">
+            {commandNotice ? (
+              <span data-testid="palette-plugin-command-notice" className="truncate text-info">
+                {commandNotice}
+              </span>
+            ) : (
+              <>
+                <span>↑↓ 选择</span>
+                <span>↵ 执行</span>
+                <span>Esc 关闭</span>
+              </>
+            )}
           </div>
           <span className="font-mono">{modKey}K</span>
         </div>

@@ -8,6 +8,7 @@ import type {
 } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { listSkillInventory, type SkillManagerOptions } from "./skills.js";
+import { listPluginCommands } from "./plugins.js";
 
 export interface RuntimeReportedCommand {
   name: string;
@@ -124,7 +125,8 @@ function runtimeToSkillAgent(runtime: RuntimeId): SkillAgent | null {
 
 /**
  * Aggregate runtime-native commands, enabled local skills matching the thread's
- * runtime and project (reusing Skill Manager's inventory), and Conflux host commands.
+ * runtime and project (reusing Skill Manager's inventory), commands contributed
+ * by enabled executable plugins, and Conflux host commands.
  */
 export function listThreadSlashCommands(
   db: DB,
@@ -185,7 +187,21 @@ export function listThreadSlashCommands(
     });
   }
 
-  // 4. Conflux host commands
+  // 4. Commands contributed by enabled executable plugins (`slashCommand !== false`).
+  for (const pluginCommand of listPluginCommands(db, { homeDir: opts.homeDir })) {
+    if (!pluginCommand.slash_command) continue;
+    addCommand({
+      name: pluginCommand.name,
+      description: pluginCommand.description?.trim() || pluginCommand.title,
+      ...(pluginCommand.argument_hint?.trim()
+        ? { argument_hint: pluginCommand.argument_hint.trim() }
+        : {}),
+      source: "plugin",
+      plugin_id: pluginCommand.plugin_id,
+    });
+  }
+
+  // 5. Conflux host commands
   for (const hostCmd of HOST_COMMANDS) {
     addCommand(hostCmd);
   }

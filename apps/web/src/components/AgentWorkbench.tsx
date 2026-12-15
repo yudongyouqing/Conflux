@@ -1612,6 +1612,23 @@ export function AgentWorkbench({
             return;
           }
         }
+        // Plugin-contributed commands execute through the Extension Host /
+        // ToolRegistry instead of being sent to the runtime as a prompt.
+        const pluginCommand = (commandsQuery.data?.commands ?? []).find(
+          (c) => c.source === "plugin" && c.name.toLowerCase() === cmdName,
+        );
+        if (pluginCommand?.plugin_id) {
+          setPrompt("");
+          setSlashQuery(null);
+          const runRes = await api.runPluginCommand(pluginCommand.plugin_id, cmdName, {
+            args: cmdArgs,
+            thread_id: threadId,
+          });
+          setActionNotice(
+            runRes.ok ? (runRes.message ?? `已执行插件命令 /${cmdName}`) : (runRes.message ?? "插件命令执行失败"),
+          );
+          return;
+        }
       }
 
       if (thread?.kind === "external") {
@@ -2212,7 +2229,9 @@ export function AgentWorkbench({
                         ? "bg-accent-soft text-accent"
                         : cmd.source === "skill"
                           ? "bg-info-soft text-info"
-                          : "bg-elev text-ink-muted"
+                          : cmd.source === "plugin"
+                            ? "bg-success-soft text-success"
+                            : "bg-elev text-ink-muted"
                     }`}
                   >
                     {cmd.source === "host"
@@ -2221,7 +2240,9 @@ export function AgentWorkbench({
                         ? cmd.scope === "project"
                           ? "项目 Skill"
                           : "Skill"
-                        : "原生"}
+                        : cmd.source === "plugin"
+                          ? "插件"
+                          : "原生"}
                   </span>
                 </button>
               ))}

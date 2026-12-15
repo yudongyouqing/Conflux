@@ -75,7 +75,7 @@ export type MessageStatus =
 
 export type RoomTaskStatus = "pending" | "running" | "done" | "failed";
 
-export type WorkflowStepKind = "agent" | "human_gate";
+export type WorkflowStepKind = "agent" | "human_gate" | "tool";
 
 export type WorkflowRunStatus =
   | "pending"
@@ -103,13 +103,21 @@ export type LiveEventType =
   | "room.message"
   | "room.task"
   | "workflow.updated"
+  | "workflow.run.created"
+  | "workflow.run.updated"
+  | "workflow.step.updated"
   | "context.updated"
   | "git.dirty"
   | "mica.updated"
   | "mica.screen_frame"
   | "session.lock_changed"
   | "transcript.delta"
-  | "federation.updated";
+  | "federation.updated"
+  | "plugin.updated"
+  | "tool.updated"
+  | "tool.approval.requested"
+  | "tool.approval.resolved"
+  | "tool.executed";
 
 export interface Project {
   id: number;
@@ -775,6 +783,13 @@ export interface WorkflowStepDefinition {
   target_thread_id?: string | null;
   prompt_template: string;
   include_handoff?: boolean;
+  /** Tool step only: dotted namespaced tool invoked through the ToolRegistry. */
+  tool_name?: string | null;
+  /**
+   * Tool step only: JSON object template interpolated with `{{input}}` and
+   * `{{steps.<key>.output}}` before invocation. Empty string means `{}`.
+   */
+  tool_input_json?: string | null;
 }
 
 export interface WorkflowDefinition {
@@ -804,6 +819,8 @@ export interface WorkflowStepState {
   error: string | null;
   started_at: string | null;
   completed_at: string | null;
+  tool_name: string | null;
+  tool_input_json: string | null;
 }
 
 export interface WorkflowRun {
@@ -1153,7 +1170,7 @@ export interface ToggleSkillRequest {
 
 // ---- Native `/` Slash Commands & Skills Autocomplete ----
 
-export type SlashCommandSource = "runtime" | "skill" | "host";
+export type SlashCommandSource = "runtime" | "skill" | "host" | "plugin";
 
 export interface SlashCommandItem {
   name: string;
@@ -1162,6 +1179,8 @@ export interface SlashCommandItem {
   source: SlashCommandSource;
   scope?: SkillScope | null;
   native_rpc?: boolean;
+  /** Contributing plugin id (present when source is "plugin"). */
+  plugin_id?: string | null;
 }
 
 export interface ThreadCommandsResponse {
@@ -1179,4 +1198,553 @@ export interface ThreadCommandExecuteResponse {
   handled: boolean;
   mode: "native_rpc" | "prompt";
   message?: string;
+}
+
+// ---- Plugin System: manifests, inventory & UI theme contributions ----
+
+export type PluginScope = "builtin" | "global" | "project";
+
+export type PluginKind = "declarative" | "executable";
+
+/** 8-key semantic palette, structurally identical to the web ThemeColors contract. */
+export interface PluginThemePalette {
+  ink: string;
+  paper: string;
+  surface: string;
+  line: string;
+  lineStrong: string;
+  accent: string;
+  accentDeep: string;
+  accentSoft: string;
+}
+
+export interface PluginThemeContribution {
+  id: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Optional relative CSS file inside the plugin directory, e.g. "styles.css". */
+  cssFile?: string;
+}
+
+/** Declared plugin setting; `type: "secret"` values are encrypted at rest. */
+export interface PluginSettingDefinition {
+  key: string;
+  label?: string;
+  type: "string" | "number" | "boolean" | "secret";
+  description?: string;
+  required?: boolean;
+  default?: unknown;
+  /** Environment variable consulted when no stored value exists (secrets). */
+  envFallback?: string;
+  /**
+   * When true, the current string value extends the plugin's allowed network
+   * prefixes (e.g. a user-configured GitHub Enterprise `apiBaseUrl`).
+   */
+  extendsNetworkPermission?: boolean;
+}
+
+/** Tool contribution declared by an executable plugin manifest. */
+export interface PluginToolContribution {
+  /** Dotted namespaced identifier, e.g. "github.list_prs". */
+  name: string;
+  title: string;
+  description: string;
+  riskLevel: ToolRiskLevel;
+  exposeToMcp?: boolean;
+  /** JSON Schema (object) validated by the gateway before invocation. */
+  inputSchema: Record<string, unknown>;
+  /** Per-tool execution timeout override in milliseconds. */
+  timeoutMs?: number;
+}
+
+// ---- Plugin System: commands, lightweight views & read-only event hooks ----
+
+/** Events executable plugins may subscribe to via `contributes.hooks.events`. */
+export const PLUGIN_HOOK_EVENT_ALLOWLIST = [
+  "thread.updated",
+  "workflow.run.created",
+  "workflow.run.updated",
+  "workflow.step.updated",
+  "tool.executed",
+  "plugin.updated",
+] as const;
+
+export type PluginHookEvent = (typeof PLUGIN_HOOK_EVENT_ALLOWLIST)[number];
+
+/** Command contribution declared by an executable plugin manifest. */
+export interface PluginCommandContribution {
+  /** Slash/palette name without the leading slash, e.g. "github-pr". */
+  name: string;
+  title: string;
+  description?: string;
+  argumentHint?: string;
+  /** Surfaced in `/` slash commands and the palette when not false. */
+  slashCommand?: boolean;
+  /**
+   * Dotted namespaced tool executed through the ToolRegistry
+   * (`callerKind: "command"`) when no registered handler exists.
+   */
+  toolName?: string;
+}
+
+/** Where a contributed plugin panel is surfaced. */
+export type PluginViewLocation = "right-inspector" | "plugins-panel";
+
+/** How a contributed plugin panel renders. */
+export type PluginViewRendererKind = "declarative" | "web-component";
+
+/** Lightweight UI panel contribution declared by an executable plugin manifest. */
+export interface PluginViewContribution {
+  /** Stable id unique inside the plugin, e.g. "github.prs". */
+  id: string;
+  title: string;
+  location: PluginViewLocation;
+  renderer: PluginViewRendererKind;
+  /** web-component only: ESM file inside the plugin directory defining the element. */
+  uiFile?: string;
+  /** web-component only: custom element tag, e.g. "github-prs-panel". */
+  tagName?: string;
+  icon?: string;
+}
+
+/** Read-only event subscriptions declared by an executable plugin manifest. */
+export interface PluginHooksContribution {
+  events: PluginHookEvent[];
+}
+
+/** Declarative view model primitives rendered natively by the web console. */
+export interface PluginViewListItem {
+  label: string;
+  description?: string;
+  badge?: string;
+  href?: string;
+}
+
+export interface PluginListSection {
+  type: "list";
+  title?: string;
+  items: PluginViewListItem[];
+}
+
+export interface PluginTableSection {
+  type: "table";
+  title?: string;
+  columns: string[];
+  rows: Array<Array<string | number | null>>;
+}
+
+export interface PluginKvSection {
+  type: "kv";
+  title?: string;
+  entries: Array<{ key: string; value: string }>;
+}
+
+export interface PluginMarkdownSection {
+  type: "markdown";
+  title?: string;
+  markdown: string;
+}
+
+export interface PluginEmptySection {
+  type: "empty";
+  title?: string;
+  message: string;
+}
+
+export type PluginViewSection =
+  | PluginListSection
+  | PluginTableSection
+  | PluginKvSection
+  | PluginMarkdownSection
+  | PluginEmptySection;
+
+/** Action button wired to a plugin command or tool invocation. */
+export interface PluginViewAction {
+  id: string;
+  label: string;
+  /** Plugin command to run (`POST /plugins/:id/commands/:name/run`). */
+  command?: string;
+  /** Tool to invoke through the gateway instead of a command. */
+  tool?: string;
+  input?: Record<string, unknown>;
+}
+
+/** Zero-JS view model returned by `view.render` for declarative panels. */
+export interface PluginDeclarativeViewModel {
+  title?: string;
+  subtitle?: string;
+  sections: PluginViewSection[];
+  actions?: PluginViewAction[];
+}
+
+/** One enabled plugin's command as aggregated over HTTP. */
+export interface PluginCommandInfo {
+  plugin_id: string;
+  plugin_name: string;
+  name: string;
+  title: string;
+  description: string | null;
+  argument_hint: string | null;
+  slash_command: boolean;
+  tool_name: string | null;
+}
+
+export interface PluginCommandsResponse {
+  commands: PluginCommandInfo[];
+}
+
+export interface PluginCommandRunRequest {
+  /** Raw argument text handed to the handler (or parsed as tool input JSON). */
+  args?: string;
+  /** Calling thread whose workdir scopes the command execution. */
+  thread_id?: string | null;
+}
+
+export interface PluginCommandRunResponse {
+  plugin_id: string;
+  command: string;
+  mode: "handler" | "tool";
+  ok: boolean;
+  output: unknown;
+  message: string | null;
+}
+
+/** One enabled plugin's view contribution as aggregated over HTTP. */
+export interface PluginViewInfo extends PluginViewContribution {
+  plugin_id: string;
+  plugin_name: string;
+}
+
+export interface PluginViewsResponse {
+  views: PluginViewInfo[];
+}
+
+export interface PluginViewRenderResponse {
+  plugin_id: string;
+  view_id: string;
+  model: PluginDeclarativeViewModel | null;
+}
+
+export interface PluginManifest {
+  /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  kind: PluginKind;
+  /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
+  main?: string;
+  /**
+   * Declared capabilities, e.g. "network:https://api.github.com",
+   * "secrets:read", "workspace:git-remote". Enforced by the Extension Host.
+   */
+  permissions?: string[];
+  /** Reserved activation triggers, e.g. "onStartup" (metadata in this phase). */
+  activationEvents?: string[];
+  contributes?: {
+    themes?: PluginThemeContribution[];
+    settings?: PluginSettingDefinition[];
+    tools?: PluginToolContribution[];
+    commands?: PluginCommandContribution[];
+    views?: PluginViewContribution[];
+    hooks?: PluginHooksContribution;
+  };
+}
+
+/** Non-fatal issue captured while loading a plugin (manifest or asset problems). */
+export interface PluginValidationIssue {
+  code:
+    | "MANIFEST_PARSE"
+    | "MANIFEST_INVALID"
+    | "THEME_INVALID"
+    | "CSS_FILE_INVALID"
+    | "CSS_UNSAFE"
+    | "CSS_TOO_LARGE"
+    | "PERMISSIONS_INVALID"
+    | "SETTINGS_INVALID"
+    | "TOOLS_INVALID"
+    | "COMMANDS_INVALID"
+    | "VIEWS_INVALID"
+    | "HOOKS_INVALID";
+  message: string;
+}
+
+export interface PluginInventoryEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  author: string | null;
+  kind: PluginKind;
+  scope: PluginScope;
+  project_id: number | null;
+  project_name: string | null;
+  /** Absolute plugin directory; empty string for virtual built-in plugins. */
+  dir: string;
+  /** Absolute manifest path; empty string for virtual built-in plugins. */
+  manifest_path: string;
+  main: string | null;
+  enabled: boolean;
+  valid: boolean;
+  issues: PluginValidationIssue[];
+  theme_count: number;
+  tool_count: number;
+  settings_count: number;
+  command_count: number;
+  view_count: number;
+  /** Declared manifest permissions (informational for the UI). */
+  permissions: string[];
+  /**
+   * Workspace trust flag. Project-local executable plugins default to false
+   * and never activate until the user explicitly trusts them.
+   */
+  trusted: boolean;
+  /** True when this plugin is gated behind the workspace trust approval. */
+  trust_required: boolean;
+  /** Last Extension Host activation/crash error, cleared on success. */
+  last_error: string | null;
+  /** Theme palette + styles.css editing is allowed (global/project, never builtin). */
+  writable: boolean;
+}
+
+/** A theme contributed by an enabled plugin, with sanitized CSS ready to mount. */
+export interface ResolvedPluginTheme {
+  /** Globally unique: "<pluginId>:<themeId>". */
+  id: string;
+  theme_id: string;
+  plugin_id: string;
+  plugin_scope: PluginScope;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  /** Sanitized custom CSS content, or null when absent/blocked (see css_issues). */
+  css: string | null;
+  css_issues: PluginValidationIssue[];
+}
+
+export interface PluginInventoryResponse {
+  plugins: PluginInventoryEntry[];
+  themes: ResolvedPluginTheme[];
+  scanned_at: string;
+}
+
+export interface TogglePluginRequest {
+  enabled: boolean;
+}
+
+export interface TogglePluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+export interface TrustPluginRequest {
+  trusted: boolean;
+}
+
+export interface TrustPluginResponse {
+  plugin: PluginInventoryEntry;
+}
+
+/** Hot-reload outcome: deactivate + re-import the ESM entry with a cache buster. */
+export interface ReloadPluginResponse {
+  plugin: PluginInventoryEntry;
+  reloaded: boolean;
+  registered_tools: string[];
+}
+
+/**
+ * One declared setting as shown over HTTP. Secret keys NEVER carry a value —
+ * only `configured` and `source` ("stored" | "env" | "none").
+ */
+export interface PluginSettingView {
+  key: string;
+  label: string;
+  type: PluginSettingDefinition["type"];
+  description: string | null;
+  required: boolean;
+  default?: unknown;
+  env_fallback: string | null;
+  extends_network_permission: boolean;
+  /** Present for non-secret settings: current persisted or default value. */
+  value?: unknown;
+  /** Present for secret settings only. */
+  configured?: boolean;
+  source?: "stored" | "env" | "none";
+}
+
+export interface PluginSettingsResponse {
+  plugin_id: string;
+  settings: PluginSettingView[];
+}
+
+export interface UpdatePluginSettingsRequest {
+  /** Secret values are encrypted before storage; null/"" clears a key. */
+  values: Record<string, unknown>;
+}
+
+export interface CreatePluginThemeRequest {
+  id: string;
+  name: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: PluginThemePalette;
+  css?: string;
+}
+
+export interface CreatePluginThemeResponse {
+  plugin: PluginInventoryEntry;
+  theme: ResolvedPluginTheme;
+}
+
+export interface UpdatePluginThemeRequest {
+  themeId: string;
+  label?: string;
+  appearance?: "dark" | "light";
+  colors?: PluginThemePalette;
+  css?: string;
+}
+
+export interface UpdatePluginThemeResponse {
+  theme: ResolvedPluginTheme;
+}
+
+export interface DeletePluginResponse {
+  deleted: string;
+}
+
+// ---- Tool System: unified registry, 3-tier approval governance & MCP exposure ----
+
+export type ToolSource = "builtin" | "plugin" | "mcp_external";
+
+export type ToolRiskLevel = "read" | "write" | "destructive";
+
+export type ToolCallerKind = "mcp" | "workflow" | "ui" | "command" | "plugin";
+
+export type ToolApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";
+
+export type ToolInvocationStatus =
+  | "pending_approval"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "denied"
+  | "timed_out";
+
+/** Registry view of one tool: registration defaults merged with persisted policy overrides. */
+export interface ToolDescriptor {
+  /** Dotted namespaced name, e.g. "conflux.workspace.list_files". */
+  name: string;
+  /** Namespaced MCP identifier (`conflux_tool__<sanitized>`), stable across renames of external servers. */
+  mcp_name: string;
+  title: string;
+  description: string;
+  source: ToolSource;
+  plugin_id?: string | null;
+  risk_level: ToolRiskLevel;
+  /** JSON Schema (object) validated by the zero-dependency gateway validator. */
+  input_schema: Record<string, unknown>;
+  expose_to_mcp: boolean;
+  enabled: boolean;
+  always_trusted: boolean;
+}
+
+export interface ToolPolicyUpdateRequest {
+  enabled?: boolean;
+  expose_to_mcp?: boolean;
+  always_trusted?: boolean;
+}
+
+export interface ToolPolicyUpdateResponse {
+  tool: ToolDescriptor;
+}
+
+/** A tool invocation currently waiting for a human decision in the Approval Inbox. */
+export interface PendingToolApproval {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  title: string;
+  description: string;
+  risk_level: ToolRiskLevel | null;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  thread_name: string | null;
+  input_summary: string | null;
+  created_at: string;
+}
+
+/** One audited `tool_invocations` row. */
+export interface ToolInvocationRecord {
+  id: number;
+  tool_name: string;
+  mcp_name: string;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  status: ToolInvocationStatus;
+  decision: ToolApprovalDecision | null;
+  input_summary: string | null;
+  output_summary: string | null;
+  error_message: string | null;
+  error_code: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ToolInventoryResponse {
+  tools: ToolDescriptor[];
+  pending_approvals: PendingToolApproval[];
+  listed_at: string;
+}
+
+export interface ToolInvocationsResponse {
+  invocations: ToolInvocationRecord[];
+  more: boolean;
+}
+
+export interface ToolApprovalsResponse {
+  approvals: PendingToolApproval[];
+}
+
+export interface ToolInvokeRequest {
+  input?: Record<string, unknown>;
+  /** Calling thread whose workdir backs the built-in workspace tools and scopes session approvals. */
+  thread_id?: string | null;
+  /** Return immediately with the pending approval instead of blocking on the 3-tier wait. */
+  async_approval?: boolean;
+}
+
+/** Final gateway result envelope: succeeded/failed/denied/timed_out, or pending_approval in async mode. */
+export interface ToolInvokeResponse {
+  invocation_id: number;
+  tool_name: string;
+  mcp_name: string;
+  status: ToolInvocationStatus;
+  caller_kind: ToolCallerKind;
+  thread_id: string | null;
+  decision: ToolApprovalDecision | null;
+  /** Raw tool output (JSON value), or the truncated string when the 64 KB cap applied. */
+  output: unknown;
+  output_summary: string | null;
+  truncated: boolean;
+  error_code: string | null;
+  error_message: string | null;
+  duration_ms: number;
+  created_at: string;
+  completed_at: string | null;
+  /** Present only in `async_approval` mode while waiting for a human decision. */
+  approval: PendingToolApproval | null;
+}
+
+export interface ToolApprovalDecideRequest {
+  decision: ToolApprovalDecision;
+}
+
+export interface ToolApprovalDecideResponse {
+  invocation_id: number;
+  tool_name: string;
+  decision: ToolApprovalDecision;
+  /** Current persisted status right after the decision (denied, or running→…). */
+  status: ToolInvocationStatus;
 }

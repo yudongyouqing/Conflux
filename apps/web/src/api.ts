@@ -37,6 +37,24 @@ import {
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
+  type CreatePluginThemeRequest,
+  type CreatePluginThemeResponse,
+  type DeletePluginResponse,
+  type PluginInventoryResponse,
+  type PluginCommandRunRequest,
+  type PluginCommandRunResponse,
+  type PluginCommandsResponse,
+  type PluginSettingsResponse,
+  type PluginViewRenderResponse,
+  type PluginViewsResponse,
+  type ReloadPluginResponse,
+  type TogglePluginRequest,
+  type TogglePluginResponse,
+  type TrustPluginRequest,
+  type TrustPluginResponse,
+  type UpdatePluginSettingsRequest,
+  type UpdatePluginThemeRequest,
+  type UpdatePluginThemeResponse,
   type Room,
   type RoomTask,
   type RuntimeId,
@@ -45,6 +63,15 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type ToolApprovalDecision,
+  type ToolApprovalDecideResponse,
+  type ToolInvokeRequest,
+  type ToolInvokeResponse,
+  type ToolInvocationsResponse,
+  type ToolInventoryResponse,
+  type PendingToolApproval,
+  type ToolPolicyUpdateRequest,
+  type ToolPolicyUpdateResponse,
   type ThreadApproval,
   type ThreadCommandExecuteRequest,
   type ThreadCommandExecuteResponse,
@@ -616,6 +643,89 @@ export const api = {
     request<{ deleted: string }>("/skills/deployment", {
       method: "DELETE",
       body: JSON.stringify({ skill_dir }),
+    }),
+
+  // Plugin System: discovery, enable/disable, UI theme create/edit/delete
+  listPlugins: () => request<PluginInventoryResponse>("/plugins"),
+  rescanPlugins: () => request<PluginInventoryResponse>("/plugins/rescan", { method: "POST" }),
+  togglePlugin: (id: string, body: TogglePluginRequest) =>
+    request<TogglePluginResponse>(`/plugins/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  createPluginTheme: (body: CreatePluginThemeRequest) =>
+    request<CreatePluginThemeResponse>("/plugins/themes/create", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updatePluginTheme: (id: string, body: UpdatePluginThemeRequest) =>
+    request<UpdatePluginThemeResponse>(`/plugins/${encodeURIComponent(id)}/theme`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  deletePlugin: (id: string) =>
+    request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  trustPlugin: (id: string, body: TrustPluginRequest) =>
+    request<TrustPluginResponse>(`/plugins/${encodeURIComponent(id)}/trust`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  reloadPlugin: (id: string) =>
+    request<ReloadPluginResponse>(`/plugins/${encodeURIComponent(id)}/reload`, { method: "POST" }),
+  getPluginSettings: (id: string) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`),
+  updatePluginSettings: (id: string, body: UpdatePluginSettingsRequest) =>
+    request<PluginSettingsResponse>(`/plugins/${encodeURIComponent(id)}/settings`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  // Plugin System: commands & lightweight views
+  listPluginCommands: () => request<PluginCommandsResponse>("/plugins/commands"),
+  runPluginCommand: (pluginId: string, name: string, body: PluginCommandRunRequest = {}) =>
+    request<PluginCommandRunResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/commands/${encodeURIComponent(name)}/run`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  listPluginViews: () => request<PluginViewsResponse>("/plugins/views"),
+  getPluginViewRender: (pluginId: string, viewId: string, workdir?: string | null) => {
+    const qs = new URLSearchParams();
+    if (workdir) qs.set("workdir", workdir);
+    return request<PluginViewRenderResponse>(
+      `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/render${
+        qs.toString() ? `?${qs.toString()}` : ""
+      }`,
+    );
+  },
+  pluginViewAssetUrl: (pluginId: string, viewId: string) =>
+    `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/asset`,
+
+  // Tool System: inventory, policy governance, invocation & 3-tier approvals
+  listTools: () => request<ToolInventoryResponse>("/tools"),
+  updateToolPolicy: (name: string, body: ToolPolicyUpdateRequest) =>
+    request<ToolPolicyUpdateResponse>(`/tools/${encodeURIComponent(name)}/policy`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  invokeTool: (name: string, body: ToolInvokeRequest) =>
+    request<ToolInvokeResponse>(`/tools/${encodeURIComponent(name)}/invoke`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listToolInvocations: (
+    opts: { tool_name?: string; status?: string; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.tool_name !== undefined) qs.set("tool_name", opts.tool_name);
+    if (opts.status) qs.set("status", opts.status);
+    if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+    return request<ToolInvocationsResponse>(`/tools/invocations${qs.toString() ? `?${qs.toString()}` : ""}`);
+  },
+  listToolApprovals: () => request<{ approvals: PendingToolApproval[] }>("/tools/approvals"),
+  decideToolApproval: (id: number, decision: ToolApprovalDecision) =>
+    request<ToolApprovalDecideResponse>(`/tools/approvals/${id}/decide`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
     }),
 
   // Native `/` Slash Commands & Skills discovery / execution
