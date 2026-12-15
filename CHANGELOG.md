@@ -2,7 +2,7 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
-## [Unreleased]
+## [0.5.0] - 2026-12-15
 
 ### 插件系统与 Extension Host / Plugin System & Extension Host
 
