@@ -18,8 +18,10 @@ import {
 import { normalizeNotification as normalizeCodexNotification } from "../core/managed-codex/events.js";
 import {
   codexAdapter,
+  codexApprovalPolicy,
 } from "../core/managed-codex/adapter.js";
-import { defaultAcpLaunch } from "../core/managed-acp/adapter.js";
+import { antigravityAdapter, defaultAcpLaunch, normalizeAcpUsage } from "../core/managed-acp/adapter.js";
+import { AcpStreamConnection } from "../core/managed-acp/connection.js";
 import type { RuntimeAdapter } from "../core/managed/adapter.js";
 import {
   resetLiveEventBusForTest,
@@ -166,28 +168,20 @@ function makeSdkManager(
 ) {
   const adapter: RuntimeAdapter = {
     ...claudeAdapter,
-    defaultLaunch: (_db, spec) => ({
-      executable: "claude",
-      args: [],
-      env: {},
-      cwd: spec.workdir,
-      sdkOptions: {
-        model: spec.model,
-        effort: null,
-        appendSystemPrompt: spec.instructions,
-        resumeSessionId: null,
-        agent: spec.agent ?? null,
-        agents: spec.agents ?? null,
-        maxBudgetUsd: spec.max_budget_usd ?? null,
-        maxTurns: spec.max_turns ?? null,
-        fallbackModel: spec.fallback_model ?? null,
-        thinkingDisplay:
-          spec.thinking_display && spec.thinking_display !== "omitted" ? "summarized" : spec.thinking_display ?? null,
-        additionalDirectories: spec.additional_directories ?? null,
-        sandboxEnabled: spec.sandbox_enabled === true,
-        outputSchema: spec.output_schema ?? null,
-      },
-    }),
+    defaultLaunch: (launchDb, spec, opts) => {
+      const base = claudeAdapter.defaultLaunch(launchDb, spec, opts);
+      return {
+        ...base,
+        executable: "claude",
+        args: [],
+        env: {},
+        cwd: spec.workdir,
+        sdkOptions: {
+          ...base.sdkOptions,
+          mcpConfigPath: null,
+        },
+      };
+    },
     spawnProcess: (launch, handlers) =>
       spawnClaudeSdkProcess(launch, handlers, async () => mock.queryFn),
   };
@@ -722,7 +716,7 @@ test("Item 10: thinking and flag-settings control requests reach the live SDK", 
   }
 });
 
-test("Item 11: ACP launch carries --add-dir, --sandbox and --json-schema", () => {
+test("Item 11: ACP launch carries --add-dir and --sandbox without unsupported --json-schema", () => {
   process.env.ACP_COMMAND = "/bin/fake-agent";
   const db = { name: null, prepare: () => ({ get: () => undefined }) } as unknown as Parameters<
     typeof defaultAcpLaunch
@@ -744,12 +738,7 @@ test("Item 11: ACP launch carries --add-dir, --sandbox and --json-schema", () =>
   assert.notEqual(addDirIdx, -1);
   assert.deepEqual(args.slice(addDirIdx, addDirIdx + 4), ["--add-dir", "/repo/a", "--add-dir", "/repo/b"]);
   assert.ok(args.includes("--sandbox"));
-  const schemaIdx = args.indexOf("--json-schema");
-  assert.notEqual(schemaIdx, -1);
-  assert.deepEqual(JSON.parse(args[schemaIdx + 1] as string), {
-    type: "object",
-    properties: { n: { type: "number" } },
-  });
+  assert.equal(args.includes("--json-schema"), false, "agy acp rejects --json-schema");
   delete process.env.ACP_COMMAND;
 });
 
@@ -1003,4 +992,226 @@ test("Item 7: aborting the SDK elicitation signal settles the callback with canc
   } finally {
     cleanup();
   }
+});
+
+test("Wave 2: Codex thread/start uses config.model_reasoning_effort and turn/start forwards overrides", async () => {
+  const seen: Array<[string, Record<string, unknown>]> = [];
+  const conn = {
+    request: async (method: string, params?: unknown) => {
+      seen.push([method, (params ?? {}) as Record<string, unknown>]);
+      if (method === "thread/start") return { thread: { id: "cx-w2" } };
+      if (method === "turn/start") return { turn: { id: "turn-w2" } };
+      return {};
+    },
+    respond: () => {},
+  };
+
+  assert.equal(codexApprovalPolicy("ask"), "on-request");
+  assert.equal(codexApprovalPolicy("auto"), "never");
+  assert.equal(codexApprovalPolicy("plan"), "untrusted");
+
+  const tid = await codexAdapter.startThread(
+    conn as never,
+    {
+      id: "t-cx",
+      name: "cx",
+      runtime: "codex",
+      workdir: "/repo",
+      model: "gpt-5.4@high",
+      approval_mode: "auto",
+      sandbox_enabled: true,
+      instructions: null,
+      extra_env: null,
+    },
+    "/repo",
+  );
+  assert.equal(tid, "cx-w2");
+  const startParams = seen[0][1];
+  assert.equal(startParams.model, "gpt-5.4");
+  assert.equal("reasoningEffort" in startParams, false);
+  assert.deepEqual(startParams.config, { model_reasoning_effort: "high" });
+  assert.equal(startParams.approvalPolicy, "never");
+  assert.equal(startParams.sandbox, "workspace-write");
+
+  await codexAdapter.startTurn(conn as never, tid, {
+    text: "run",
+    model: "gpt-5.4@xhigh",
+    approvalMode: "ask",
+    sandboxEnabled: true,
+    additionalDirectories: ["/extra"],
+    outputSchema: { type: "object" },
+  });
+  const turnParams = seen[1][1];
+  assert.equal(turnParams.model, "gpt-5.4");
+  assert.equal(turnParams.effort, "xhigh");
+  assert.equal(turnParams.approvalPolicy, "on-request");
+  assert.deepEqual(turnParams.outputSchema, { type: "object" });
+  assert.deepEqual((turnParams.sandboxPolicy as { writableRoots?: string[] }).writableRoots, ["/extra"]);
+  assert.equal(await codexAdapter.setModel!(conn as never, tid, "gpt-5.4@low"), true);
+  assert.equal(await codexAdapter.setMode!(conn as never, tid, "auto"), true);
+
+  // Wave 2 Codex notifications
+  assert.equal(normalizeCodexNotification("thread/compacted", {})?.payload.phase, "compacted");
+  assert.equal(
+    normalizeCodexNotification("mcpServer/oauthLogin/completed", { name: "gh", success: true })?.payload.phase,
+    "elicitation_complete",
+  );
+  assert.equal(
+    normalizeCodexNotification("mcpServer/startupStatus/updated", { name: "gh", status: "ready" })?.payload.phase,
+    "mcp_status",
+  );
+  assert.equal(
+    normalizeCodexNotification("autoApprovalReview/strictReviewRequired", { message: "need confirm" })?.payload.reviewPhase,
+    "strict_required",
+  );
+  assert.equal(
+    normalizeCodexNotification("warning", { message: "heads up" })?.payload.phase,
+    "runtime_notice",
+  );
+});
+
+test("Wave 2: Claude launch permissionMode, commands_changed, background_tasks_changed, and notices", async () => {
+  const { db, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock);
+  const dataDir = mkdtempSync(join(tmpdir(), "parity2-w2-"));
+  try {
+    const thread = await manager.createAndStartThread({
+      runtime: "claude",
+      name: "w2-claude",
+      workdir: dataDir,
+      approval_mode: "auto",
+    });
+    await waitFor(() => mock.options(), "sdk options");
+    assert.equal(mock.options()!.permissionMode, "bypassPermissions");
+    assert.equal(mock.options()!.allowDangerouslySkipPermissions, true);
+
+    // Mid-session commands_changed refreshes live command list.
+    mock.push({
+      type: "system",
+      subtype: "commands_changed",
+      commands: [{ name: "deploy", description: "Ship it", argumentHint: "[env]" }],
+    });
+    await waitFor(async () => (await manager.listLiveRuntimeCommands(thread.id)).some((c) => c.name === "deploy"), "commands_changed");
+
+    // Level-triggered background_tasks_changed reconciles live tasks and skips ambient entries.
+    mock.push({
+      type: "system",
+      subtype: "background_tasks_changed",
+      tasks: [
+        { task_id: "bg-1", task_type: "local_agent", subagent_type: "explorer", description: "Scan" },
+        { task_id: "amb-1", task_type: "watcher", description: "Ignore me", ambient: true },
+      ],
+    });
+    await waitFor(
+      () => (manager.getThreadDetail(thread.id)?.background_tasks ?? []).some((t) => t.task_id === "bg-1"),
+      "bg-1 added",
+    );
+    assert.equal(
+      (manager.getThreadDetail(thread.id)?.background_tasks ?? []).some((t) => t.task_id === "amb-1"),
+      false,
+    );
+
+    mock.push({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+    await waitFor(
+      () => (manager.getThreadDetail(thread.id)?.background_tasks ?? []).length === 0,
+      "bg-1 cleared",
+    );
+
+    // Additional Claude notification normalizers
+    assert.equal(
+      claudeAdapter.normalizeNotification("claude/system", { subtype: "permission_denied", tool_name: "Bash" })?.payload.phase,
+      "permission_denied",
+    );
+    assert.equal(
+      claudeAdapter.normalizeNotification("claude/conversation_reset", { trigger: "clear" })?.payload.phase,
+      "conversation_reset",
+    );
+    assert.equal(
+      claudeAdapter.normalizeNotification("claude/system", { subtype: "local_command_output", content: "ok" })?.payload.phase,
+      "local_command_output",
+    );
+    assert.equal(
+      claudeAdapter.normalizeNotification("claude/system", { subtype: "session_writes_lost", error_code: "ENOSPC", lost: ["transcript"] })?.payload.phase,
+      "session_writes_lost",
+    );
+    await manager.shutdown();
+  } finally {
+    cleanup();
+  }
+});
+
+test("Wave 2: ACP usage, available_commands_update, session/fork, and session/close", async () => {
+  const sent: Array<{ id?: number; method?: string; params?: unknown }> = [];
+  const conn = new AcpStreamConnection(
+    {
+      write: (line: string) => {
+        const msg = JSON.parse(line) as { id?: number; method?: string; params?: unknown };
+        sent.push(msg);
+        if (msg.method === "initialize") {
+          queueMicrotask(() =>
+            conn.handleChunk(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: 1,
+                  agentCapabilities: { sessionCapabilities: { fork: {}, close: {} } },
+                },
+              })}\n`,
+            ),
+          );
+        } else if (msg.method === "session/fork") {
+          queueMicrotask(() =>
+            conn.handleChunk(
+              `${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-fork-2" } })}\n`,
+            ),
+          );
+        } else if (msg.method === "session/close") {
+          queueMicrotask(() =>
+            conn.handleChunk(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} })}\n`),
+          );
+        }
+      },
+      close: () => {},
+    },
+    {},
+    {},
+    "antigravity",
+  );
+
+  await conn.request("acp/initialize");
+  assert.equal((sent[0].params as { clientInfo?: { version?: string } }).clientInfo?.version, "0.4.0");
+
+  conn.handleChunk(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "Plan work", input: { hint: "<goal>" } }],
+        },
+      },
+    })}\n`,
+  );
+  const cmds = (await conn.request("commands/list")) as { commands: Array<{ name: string; argumentHint?: string }> };
+  assert.equal(cmds.commands[0]?.name, "plan");
+  assert.equal(cmds.commands[0]?.argumentHint, "<goal>");
+
+  const forked = await antigravityAdapter.forkProviderSession!(conn, "acp-1");
+  assert.equal(forked, "acp-fork-2");
+  await antigravityAdapter.closeSession!(conn, "acp-1");
+  assert.ok(sent.some((m) => m.method === "session/close"));
+
+  const usage = normalizeAcpUsage({ inputTokens: 1200, outputTokens: 300, contextWindow: 100000 });
+  assert.equal(usage?.total_tokens, 1500);
+  assert.equal(usage?.context_window, 100000);
+  const usageEv = antigravityAdapter.normalizeNotification("acp/session_update", {
+    update: { sessionUpdate: "usage_update", used: 5000, size: 200000 },
+  });
+  assert.equal(usageEv?.usage?.total_tokens, 5000);
+  conn.close();
 });
