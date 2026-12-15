@@ -13,9 +13,11 @@ import {
   X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
+import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
+  prefetchThreadData,
+  useFederationNodes,
   useGraph,
   useMeshCalls,
   useMicaDomains,
@@ -164,6 +166,7 @@ export default function App() {
   const treeQuery = useWorkspaceTree();
   const graphQuery = useGraph(screen === "graph");
   const networkQuery = useNetworkInfo();
+  const federationNodesQuery = useFederationNodes();
   const activeCallsQuery = useMeshCalls("active");
   const allCallsQuery = useMeshCalls("all");
   const toolApprovalsQuery = useToolApprovals(true);
@@ -174,10 +177,12 @@ export default function App() {
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
+  const federationNodes = federationNodesQuery.data?.nodes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
   const network = networkQuery.data;
   const localHostname = network?.hostname ?? "localhost";
+  const showCallModeBtn = federationNodes.length > 0 || activeCalls.length > 0;
 
   const [, setIsDark] = useState<boolean>(() =>
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
@@ -274,8 +279,58 @@ export default function App() {
   );
   const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
-  const gitStatus = useThreadGitStatus(activeThread?.id ?? null);
-  const prDetail = useThreadPrDetail(activeThread?.id ?? null);
+  // Debounce secondary Git/PR subprocess queries when rapidly switching chats
+  // with the Git panel closed so they never contend with first-frame paint.
+  const gitPaneVisible = isSplit ? rightTool === "git" : leftTab === "git";
+  const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
+    activeThread?.id ?? null,
+  );
+  useEffect(() => {
+    const targetId = activeThread?.id ?? null;
+    if (!targetId || gitPaneVisible || deferredMetaThreadId === null) {
+      setDeferredMetaThreadId(targetId);
+      return;
+    }
+    const timer = window.setTimeout(() => setDeferredMetaThreadId(targetId), 150);
+    return () => window.clearTimeout(timer);
+  }, [activeThread?.id, gitPaneVisible, deferredMetaThreadId]);
+
+  const gitStatus = useThreadGitStatus(deferredMetaThreadId);
+  const prDetail = useThreadPrDetail(deferredMetaThreadId);
+
+  // Background-warm the top 3 live/recent threads once workspace-tree lands so
+  // the user's first clicks open from memory with 0ms wait.
+  const prewarmedRef = useRef(false);
+  useEffect(() => {
+    if (prewarmedRef.current || threads.length <= 1) return;
+    prewarmedRef.current = true;
+    const candidates = threads
+      .filter((t) => t.id !== activeThreadId && !t.remote_node_id && !t.id.startsWith("remote::"))
+      .slice(0, 3);
+    if (candidates.length === 0) return;
+    const run = () => {
+      for (const candidate of candidates) {
+        prefetchThreadData(qc, candidate);
+      }
+    };
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === "function") {
+      const id = w.requestIdleCallback(run, { timeout: 800 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(run, 350);
+    return () => window.clearTimeout(timer);
+  }, [threads, activeThreadId, qc]);
+
+  const handlePrefetchThread = useCallback(
+    (thread: AgentThread) => {
+      prefetchThreadData(qc, thread);
+    },
+    [qc],
+  );
 
   const changedCount = gitStatus.data?.files.length ?? 0;
   const diffTotals = useMemo(() => {
@@ -416,6 +471,17 @@ export default function App() {
     [qc],
   );
 
+  const handleRenameThread = useCallback(
+    async (threadId: string, name: string) => {
+      await api.renameThread(threadId, name);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+      ]);
+    },
+    [qc],
+  );
+
   const handleQuickCreateSession = useCallback(
     async (workdir: string, runtime: RuntimeId) => {
       const res = await api.createThread({
@@ -525,6 +591,37 @@ export default function App() {
   const headerSource = activeThread?.kind === "external" ? sourceVariantTag(activeThread.source_variant) : null;
   const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
+  const [headerRenaming, setHeaderRenaming] = useState(false);
+  const [headerNameDraft, setHeaderNameDraft] = useState("");
+  const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRenameCommittedRef = useRef(false);
+  useEffect(() => {
+    setHeaderRenaming(false);
+  }, [activeThreadId]);
+  useEffect(() => {
+    if (!headerRenaming) return;
+    headerRenameInputRef.current?.focus();
+    headerRenameInputRef.current?.select();
+  }, [headerRenaming]);
+  const startHeaderRename = () => {
+    if (!activeThread || activeIsRemote) return;
+    headerRenameCommittedRef.current = false;
+    setHeaderNameDraft(activeThread.name);
+    setHeaderRenaming(true);
+  };
+  const commitHeaderRename = () => {
+    if (headerRenameCommittedRef.current) return;
+    headerRenameCommittedRef.current = true;
+    setHeaderRenaming(false);
+    const trimmed = headerNameDraft.trim();
+    if (activeThread && trimmed && trimmed !== activeThread.name) {
+      void handleRenameThread(activeThread.id, trimmed);
+    }
+  };
+  const cancelHeaderRename = () => {
+    headerRenameCommittedRef.current = true;
+    setHeaderRenaming(false);
+  };
   useEffect(() => {
     if (!copyStatus) return;
     const timer = window.setTimeout(() => setCopyStatus(""), 1800);
@@ -544,12 +641,159 @@ export default function App() {
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
+  const workspaceHeaderInner = (
+    <>
+      <div
+        data-testid="workspace-top-tabstrip"
+        data-tauri-drag-region={isMacDesktop ? "" : undefined}
+        className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1"
+      >
+        {headerRenaming && activeThread && !activeIsRemote ? (
+          <input
+            ref={headerRenameInputRef}
+            type="text"
+            maxLength={120}
+            aria-label="重命名当前会话"
+            data-testid="header-rename-input"
+            value={headerNameDraft}
+            onChange={(e) => setHeaderNameDraft(e.target.value)}
+            onBlur={commitHeaderRename}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitHeaderRename();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelHeaderRename();
+              }
+            }}
+            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus:outline-none"
+          />
+        ) : (
+          <strong
+            data-testid="header-thread-title"
+            onDoubleClick={activeThread && !activeIsRemote ? startHeaderRename : undefined}
+            className={`min-w-0 truncate text-sm font-semibold text-ink ${
+              activeThread && !activeIsRemote ? "cfx-titlebar-no-drag cursor-text" : ""
+            }`}
+            title={
+              activeThread
+                ? activeIsRemote
+                  ? activeThread.name
+                  : `${activeThread.name}（双击重命名）`
+                : undefined
+            }
+          >
+            {activeThread ? activeThread.name : "未选择工作区"}
+          </strong>
+        )}
+        {activeThread && (
+          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 py-0.5 text-2xs font-medium text-ink-muted">
+            <RuntimeGlyph runtime={activeThread.runtime} size={14} />
+            <span>{runtimeBaseLabel(activeThread.runtime)}</span>
+            {headerSource && (
+              <span className="text-ink-faint">· {headerSource}</span>
+            )}
+          </div>
+        )}
+        {activeThread && (
+          <button
+            type="button"
+            data-testid="header-branch"
+            disabled={!headerBranch}
+            title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
+            onClick={() => void copyBranch()}
+            className="cfx-titlebar-no-drag session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded-full px-2.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover"
+          >
+            <GitBranch className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
+            {headerBranch && (copyStatus === "已复制" ? <Check size={13} /> : <Copy size={13} />)}
+            <span role="status" className="shrink-0">{copyStatus}</span>
+          </button>
+        )}
+        {headerPr && !activeIsRemote && (
+          <button
+            type="button"
+            data-testid="header-open-pr"
+            title="打开 Git & PR 面板"
+            className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
+            onClick={() => {
+              if (window.innerWidth < 768) handleSelectToolFromPalette("git");
+              else handlePopToolToSide("git");
+            }}
+          >
+            <GitPullRequest size={14} />PR #{headerPr}
+          </button>
+        )}
+      </div>
+
+      {/* Right Controls: Tool approvals + Incoming Call Mode (when mesh/calls active) + Single Split Toggle */}
+      <div className="cfx-titlebar-no-drag flex shrink-0 items-center gap-2">
+        {pendingToolApprovals.length > 0 && (
+          <button
+            type="button"
+            data-testid="topbar-tool-approvals-btn"
+            onClick={() => setScreen("plugins")}
+            title="工具系统待审批（跳转到插件管理台的工具系统页签）"
+            className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            <span>工具审批</span>
+            <span
+              data-testid="topbar-tool-approvals-count"
+              className="font-mono tabular-nums"
+            >
+              {pendingToolApprovals.length}
+            </span>
+          </button>
+        )}
+        {activeThread && (
+          <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
+            {showCallModeBtn && (
+              <button
+                type="button"
+                data-testid="topbar-call-mode-btn"
+                title="切换来电策略"
+                onClick={() => void handleCycleActiveCallMode()}
+                className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+                  activeThread.incoming_call_mode ?? "auto",
+                )}`}
+              >
+                {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="split-toggle-btn"
+              aria-pressed={isSplit}
+              title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
+              onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+                isSplit
+                  ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                  : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
+              }`}
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span>分屏</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </>
+  );
+
   return (
     <div
       data-mac-titlebar={isMacDesktop ? "true" : undefined}
       className="flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
     >
-      {isMacDesktop && <MacOsTitlebar activeTitle={activeThread?.name} />}
+      {isMacDesktop && (
+        <MacOsTitlebar activeTitle={activeThread?.name}>
+          {screen === "workspace" ? workspaceHeaderInner : undefined}
+        </MacOsTitlebar>
+      )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail
@@ -580,6 +824,8 @@ export default function App() {
           onRemoveProject={(id) => void handleRemoveProject(id)}
           onOpenImportSessions={handleOpenImportSessions}
           onDismissThread={(id) => void handleDismissThread(id)}
+          onRenameThread={handleRenameThread}
+          onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
         />
 
@@ -591,99 +837,14 @@ export default function App() {
               hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
             }`}
           >
-          {/* SCREEN A: WORKSPACE (TWO-ROW HEADER <-> SIDE SPLIT DOCKING) */}
+          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER <-> SIDE SPLIT DOCKING) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5">
-                <div data-testid="workspace-top-tabstrip" className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1">
-                  <strong className="min-w-0 truncate text-sm font-semibold text-ink" title={activeThread?.name}>
-                    {activeThread ? activeThread.name : "未选择工作区"}
-                  </strong>
-                  {activeThread && (
-                    <div className="inline-flex shrink-0 items-center gap-1.5 text-xs text-ink-muted">
-                      <RuntimeGlyph runtime={activeThread.runtime} size={16} />
-                      {runtimeBaseLabel(activeThread.runtime)}
-                      {headerSource && (
-                        <span className="rounded bg-tile px-1.5 py-0.5 text-2xs font-medium">{headerSource}</span>
-                      )}
-                    </div>
-                  )}
-                  {activeThread && (
-                    <button type="button" data-testid="header-branch" disabled={!headerBranch}
-                      title={headerBranch ? "复制分支名 · " + headerBranch : activeThread.workdir}
-                      onClick={() => void copyBranch()}
-                      className="session-branch ml-auto inline-flex min-w-0 max-w-[38%] items-center gap-1.5 rounded px-1.5 py-1 text-xs text-ink-muted enabled:hover:bg-tile-hover">
-                      <GitBranch className="h-3.5 w-3.5 shrink-0" />
-                      <span className="truncate">{headerProject}{headerBranch && " / " + headerBranch}</span>
-                      {headerBranch && (copyStatus === "已复制" ? <Check size={13} /> : <Copy size={13} />)}
-                      <span role="status" className="shrink-0">{copyStatus}</span>
-                    </button>
-                  )}
-                  {headerPr && !activeIsRemote && (
-                    <button type="button" data-testid="header-open-pr" title="打开 Git & PR 面板"
-                      className="session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-                      onClick={() => {
-                        if (window.innerWidth < 768) handleSelectToolFromPalette("git");
-                        else handlePopToolToSide("git");
-                      }}>
-                      <GitPullRequest size={14} />PR #{headerPr}
-                    </button>
-                  )}
-                </div>
-
-                {/* Right Controls: Pending tool approvals inbox + Incoming Call Mode + Single Split Toggle */}
-                <div className="flex shrink-0 items-center gap-2">
-                {pendingToolApprovals.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="topbar-tool-approvals-btn"
-                    onClick={() => setScreen("plugins")}
-                    title="工具系统待审批（跳转到插件管理台的工具系统页签）"
-                    className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
-                  >
-                    <Wrench className="h-3.5 w-3.5" />
-                    <span>工具审批</span>
-                    <span
-                      data-testid="topbar-tool-approvals-count"
-                      className="font-mono tabular-nums"
-                    >
-                      {pendingToolApprovals.length}
-                    </span>
-                  </button>
-                )}
-                {activeThread && (
-                  <div className="flex shrink-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-2">
-                    <button
-                      type="button"
-                      data-testid="topbar-call-mode-btn"
-                      title="切换来电策略"
-                      onClick={() => void handleCycleActiveCallMode()}
-                      className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
-                        activeThread.incoming_call_mode ?? "auto",
-                      )}`}
-                    >
-                      {incomingModeLabel(activeThread.incoming_call_mode ?? "auto", true)}
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="split-toggle-btn"
-                      aria-pressed={isSplit}
-                      title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
-                      onClick={() => setToolDockMode(isSplit ? "top" : "side")}
-                      className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors ${
-                        isSplit
-                          ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                          : "border-line bg-rail text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
-                      }`}
-                    >
-                      <Columns2 className="h-3.5 w-3.5" />
-                      <span>分屏</span>
-                    </button>
-                  </div>
-                )}
-                </div>
-              </header>
+              {!isMacDesktop && (
+                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
+                  {workspaceHeaderInner}
+                </header>
+              )}
 
               {/* Row 2 (36px): Dedicated Tool Strip — smoothly collapses when docked to right split */}
               {activeThread && (
@@ -693,22 +854,22 @@ export default function App() {
                   className="cfx-tool-row-wrap shrink-0"
                 >
                   <div className="cfx-tool-row-inner">
-                    <div className="flex h-9 items-center gap-1 overflow-x-auto px-2.5">
+                    <div className="flex h-10 items-center gap-1 overflow-x-auto px-3.5">
                       <button
                         type="button"
                         data-testid="top-tab-chat"
                         onClick={() => setLeftTab("chat")}
-                        className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-2xs transition-colors ${
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs transition-colors ${
                           leftTab === "chat"
-                            ? "border-line-strong bg-surface font-semibold text-ink"
-                            : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
+                            ? "bg-elev font-medium text-ink shadow-card"
+                            : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                         }`}
                       >
                         <MessageSquare className="h-3.5 w-3.5" />
                         <span>对话</span>
                       </button>
 
-                      <span className="mx-1 h-4 w-px shrink-0 bg-line-strong" />
+                      <span className="mx-1 h-3.5 w-px shrink-0 bg-line" />
 
                       {toolTabDefs.map((tab) => {
                         const Icon = tab.icon;
@@ -716,10 +877,10 @@ export default function App() {
                         return (
                           <div
                             key={tab.id}
-                            className={`group inline-flex shrink-0 items-center rounded-md border transition-colors ${
+                            className={`group inline-flex shrink-0 items-center rounded-full transition-colors ${
                               active
-                                ? "border-line-strong bg-surface"
-                                : "border-transparent hover:bg-tile-hover"
+                                ? "bg-elev shadow-card"
+                                : "hover:bg-tile-hover"
                             }`}
                           >
                             <button
@@ -729,8 +890,8 @@ export default function App() {
                                 setLeftTab(tab.id);
                                 setRightTool(tab.id);
                               }}
-                              className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap px-2 text-2xs transition-colors ${
-                                active ? "font-semibold text-ink" : "text-ink-faint group-hover:text-ink"
+                              className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap px-2.5 text-xs transition-colors ${
+                                active ? "font-medium text-ink" : "text-ink-faint group-hover:text-ink"
                               }`}
                             >
                               <Icon className="h-3.5 w-3.5" />
@@ -958,7 +1119,7 @@ export default function App() {
       {/* 4. Bottom 24px Status Bar */}
       <footer
         data-testid="workspace-statusbar"
-        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line bg-rail px-2.5 font-mono text-2xs text-ink-faint"
+        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
       >
         <div className="flex items-center gap-3 overflow-hidden">
           <span className="truncate">

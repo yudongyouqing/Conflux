@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  AgentThread,
-  ApprovalMode,
-  CliProbeEntry,
-  Project,
-  PrSummary,
-  RuntimeId,
-  WorkspaceCreateMode,
+import {
+  joinModelEffort,
+  type AgentThread,
+  type ApprovalMode,
+  type CliProbeEntry,
+  type Project,
+  type PrSummary,
+  type RuntimeId,
+  type WorkspaceCreateMode,
 } from "@conflux/shared";
-import { ChevronRight, FolderOpen, GitBranch, GitPullRequest, X } from "lucide-react";
+import { Brain, ChevronRight, Cpu, FolderOpen, GitBranch, GitPullRequest, Shield, X } from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
+import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph } from "./brand-icons";
 import { isMacPlatform } from "./CommandPalette";
 
@@ -48,6 +50,7 @@ export function NewWorkspaceModal({
   const [branchName, setBranchName] = useState("");
   const [prNumber, setPrNumber] = useState("");
   const [model, setModel] = useState("");
+  const [effort, setEffort] = useState("");
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>("ask");
   const [initialPrompt, setInitialPrompt] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -75,8 +78,10 @@ export function NewWorkspaceModal({
     );
     const pickedRuntime = available?.id ?? "claude";
     setRuntime(pickedRuntime);
-    const probe = cliProbes.find((p) => p.runtime === pickedRuntime);
-    setModel(probe?.models[0] ?? "");
+    setModel("");
+    setEffort("");
+    const pickedProbe = cliProbes.find((p) => p.runtime === pickedRuntime);
+    setApprovalMode((pickedProbe?.default_mode as ApprovalMode | undefined) ?? "ask");
   }, [open, defaultDir, defaultPrNumber, projects, cliProbes]);
 
   useEffect(() => {
@@ -152,7 +157,7 @@ export function NewWorkspaceModal({
         workdir: workdir.trim(),
         name: name.trim() || undefined,
         runtime,
-        model: model.trim() || null,
+        model: joinModelEffort(model, effort) || null,
         approval_mode: approvalMode,
         workspace_mode: mode,
         use_worktree: mode === "worktree",
@@ -186,25 +191,25 @@ export function NewWorkspaceModal({
         role="dialog"
         aria-modal="true"
         aria-label="新建工作区"
-        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
+        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
       >
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
-          <h2 className="text-sm font-semibold text-ink">新建工作区</h2>
+        <div className="flex items-center justify-between px-5 pt-4 pb-2">
+          <h2 className="text-[15px] font-semibold tracking-tight text-ink">新建工作区</h2>
           <button
             type="button"
             aria-label="关闭"
             onClick={onClose}
-            className="rounded-md p-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted hover:bg-tile-hover hover:text-ink"
           >
             <X aria-hidden="true" className="h-4 w-4" />
           </button>
         </div>
 
-        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain p-4">
+        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain px-5 pb-5 pt-2">
           {/* Engine Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">引擎</label>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-3 gap-2">
               {PRIMARY_RUNTIMES.map((item) => {
                 const probe = cliProbes.find((p) => p.runtime === item.id);
                 const selected = runtime === item.id;
@@ -215,12 +220,14 @@ export function NewWorkspaceModal({
                     data-testid={`engine-card-${item.id}`}
                     onClick={() => {
                       setRuntime(item.id);
-                      setModel(probe?.models[0] ?? "");
+                      setModel("");
+                      setEffort("");
+                      setApprovalMode((probe?.default_mode as ApprovalMode | undefined) ?? "ask");
                     }}
-                    className={`flex flex-col items-center justify-center gap-0.5 rounded-lg border py-2 text-xs transition-colors ${
+                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-all ${
                       selected
-                        ? "border-line-strong bg-tile-active font-semibold text-ink"
-                        : "border-line bg-elev text-ink-muted hover:border-line-strong hover:text-ink"
+                        ? "border-line-strong bg-tile-active font-semibold text-ink shadow-card"
+                        : "border-transparent bg-elev/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
                     }`}
                   >
                     <span className="inline-flex items-center gap-1.5">
@@ -347,13 +354,13 @@ export function NewWorkspaceModal({
           )}
 
           {/* Progressive Disclosure: Advanced Options */}
-          <div className="rounded-lg border border-line bg-paper/60">
+          <div className="rounded-2xl border border-line/70 bg-elev/50">
             <button
               type="button"
               data-testid="new-workspace-advanced-toggle"
               aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
-              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-2xs font-medium text-ink-muted transition-colors hover:text-ink"
+              className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-2xs font-medium text-ink-muted transition-colors hover:text-ink"
             >
               <span className="inline-flex items-center gap-1.5">
                 <ChevronRight
@@ -363,11 +370,12 @@ export function NewWorkspaceModal({
                 />
                 <span>高级选项</span>
               </span>
-              <span className="truncate font-mono text-2xs text-ink-faint">
+              <span className="truncate text-2xs text-ink-faint">
                 {[
                   name.trim() || "自动命名",
-                  model || "默认模型",
-                  approvalMode === "auto" ? "Auto" : "Ask",
+                  model || activeProbe?.default_model || activeProbe?.models[0] || "默认模型",
+                  effort ? (effort === "xhigh" ? "XHigh" : effort.charAt(0).toUpperCase() + effort.slice(1)) : null,
+                  activeProbe?.modes?.find((m) => m.id === approvalMode)?.name ?? (approvalMode === "auto" ? "Auto" : "Ask"),
                   initialPrompt.trim() ? "含首条指令" : null,
                 ]
                   .filter(Boolean)
@@ -377,48 +385,98 @@ export function NewWorkspaceModal({
 
             <div className="cfx-acc-group" data-open={showAdvanced ? "true" : "false"}>
               <div className="cfx-acc-inner">
-                <div className="space-y-3 border-t border-line px-3 pb-3 pt-2.5">
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="mb-1 block text-2xs font-medium text-ink-muted">
-                        名称（可选）
-                      </label>
-                      <input
-                        type="text"
-                        data-testid="new-agent-name-input"
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="留空按引擎与目录命名"
-                        className="h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 text-xs text-ink focus:border-ink"
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-2xs font-medium text-ink-muted">
-                        模型 / 权限
-                      </label>
-                      <div className="flex gap-1.5">
-                        <select
-                          value={model}
-                          onChange={(e) => setModel(e.target.value)}
-                          className="h-8 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink"
-                        >
-                          <option value="">默认模型</option>
-                          {(activeProbe?.models ?? []).map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => setApprovalMode((m) => (m === "ask" ? "auto" : "ask"))}
-                          className="h-8 shrink-0 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink-muted hover:text-ink"
-                          title="切换命令/写文件审批模式"
-                        >
-                          {approvalMode === "auto" ? "Auto" : "Ask"}
-                        </button>
-                      </div>
-                    </div>
+                <div className="space-y-3 border-t border-line/60 px-3.5 pb-3.5 pt-3">
+                  <div>
+                    <label className="mb-1 block text-2xs font-medium text-ink-muted">
+                      名称（可选）
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="new-agent-name-input"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="留空按引擎与目录命名"
+                      className="h-8 w-full rounded-xl border border-line-strong/80 bg-surface px-3 text-xs text-ink focus:border-ink focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
+                      模型、思考强度与权限
+                    </label>
+                    {(() => {
+                      const opts = activeProbe?.model_options ?? [];
+                      const optById = new Map(opts.map((o) => [o.id, o]));
+                      const probeModels = activeProbe?.models ?? [];
+                      const effModelId = model || activeProbe?.default_model || probeModels[0] || "";
+                      const effOpt = effModelId ? optById.get(effModelId) : undefined;
+                      const effortLevels = effOpt?.efforts ?? [];
+                      const defaultEffort = effOpt?.default_effort ?? activeProbe?.default_effort ?? null;
+                      const displayedEffort =
+                        effort ||
+                        (defaultEffort && effortLevels.includes(defaultEffort)
+                          ? defaultEffort
+                          : (effortLevels[0] ?? ""));
+                      const runtimeModes =
+                        activeProbe?.modes && activeProbe.modes.length > 0
+                          ? activeProbe.modes
+                          : [
+                              { id: "ask", name: "Ask" },
+                              { id: "auto", name: "Auto" },
+                            ];
+                      const currentMode = runtimeModes.some((m) => m.id === approvalMode)
+                        ? approvalMode
+                        : (activeProbe?.default_mode ?? runtimeModes[0]?.id ?? "ask");
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {probeModels.length > 0 && (
+                            <PillSelect
+                              ariaLabel="选择模型"
+                              placement="bottom"
+                              icon={<Cpu className="h-3.5 w-3.5" />}
+                              options={probeModels.map((m) => ({
+                                value: m,
+                                label: optById.get(m)?.name ?? m,
+                              }))}
+                              value={effModelId}
+                              onChange={(nextBase) => {
+                                setModel(nextBase);
+                                const nextOpt = nextBase ? optById.get(nextBase) : undefined;
+                                if (effort && nextOpt?.efforts && !nextOpt.efforts.includes(effort)) {
+                                  setEffort("");
+                                }
+                              }}
+                            />
+                          )}
+                          {effortLevels.length > 0 && (
+                            <PillSelect
+                              testId="new-workspace-effort-select"
+                              ariaLabel="思考强度"
+                              title="思考强度"
+                              placement="bottom"
+                              icon={<Brain className="h-3.5 w-3.5" />}
+                              options={effortLevels.map((lvl) => ({
+                                value: lvl,
+                                label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1),
+                              }))}
+                              value={displayedEffort}
+                              onChange={(nextEffort) => setEffort(nextEffort)}
+                            />
+                          )}
+                          <PillSelect
+                            ariaLabel="执行权限模式"
+                            placement="bottom"
+                            icon={<Shield className="h-3.5 w-3.5" />}
+                            options={runtimeModes.map((m) => ({
+                              value: m.id,
+                              label: m.name,
+                              description: m.description,
+                            }))}
+                            value={currentMode}
+                            onChange={(nextMode) => setApprovalMode(nextMode as ApprovalMode)}
+                          />
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div>
@@ -431,7 +489,7 @@ export function NewWorkspaceModal({
                       value={initialPrompt}
                       onChange={(e) => setInitialPrompt(e.target.value)}
                       placeholder="创建后立即发送给该 Agent 的任务…"
-                      className="w-full resize-none rounded-md border border-line-strong bg-elev px-2.5 py-1.5 text-xs text-ink focus:border-ink"
+                      className="w-full resize-none rounded-xl border border-line-strong/80 bg-surface px-3 py-2 text-xs text-ink focus:border-ink focus:outline-none"
                     />
                   </div>
                 </div>
@@ -440,15 +498,15 @@ export function NewWorkspaceModal({
           </div>
 
           {error && (
-            <div className="rounded-md bg-danger-soft px-3 py-2 text-xs text-danger">{error}</div>
+            <div className="rounded-xl bg-danger-soft px-3.5 py-2 text-xs text-danger">{error}</div>
           )}
 
-          <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+          <div className="flex items-center justify-end gap-2 pt-1">
             <button
               type="button"
               data-testid="new-workspace-cancel-btn"
               onClick={onClose}
-              className="h-7 rounded-md px-3 text-xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+              className="h-8 rounded-full px-3.5 text-xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
             >
               取消
             </button>
@@ -456,7 +514,7 @@ export function NewWorkspaceModal({
               type="submit"
               disabled={submitting || !canSubmit}
               data-testid="new-agent-submit-btn"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
               <span>{submitting ? "创建中…" : target?.workspaceId ? "打开工作区" : "创建并进入"}</span>
               <span className="font-mono text-2xs opacity-80">{mac ? "⌘↵" : "Ctrl+↵"}</span>

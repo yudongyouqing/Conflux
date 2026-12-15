@@ -87,10 +87,12 @@ export class PeerProber {
     if (this.opts.detector && this.opts.autoDiscovery?.() !== false) {
       try {
         const snapshot = await this.opts.detector.status();
-        for (const peer of snapshot.peers) {
-          if (!peer.online) continue;
-          // Both plain HTTP and a served HTTPS URL are worth one cheap probe.
-          urls.add(`http://${peer.tailscale_ip}:${this.opts.ownPort()}`);
+        if (snapshot.running) {
+          for (const peer of snapshot.peers) {
+            if (!peer.online) continue;
+            // Both plain HTTP and a served HTTPS URL are worth one cheap probe.
+            urls.add(`http://${peer.tailscale_ip}:${this.opts.ownPort()}`);
+          }
         }
       } catch {
         // Tailscale state unavailable: manual peers still work.

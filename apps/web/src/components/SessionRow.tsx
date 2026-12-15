@@ -16,6 +16,8 @@ interface SessionRowProps {
   call?: { partnerName: string; hop: number };
   onSelect: (id: string) => void;
   onDismiss?: (id: string) => void;
+  onRename?: (id: string, name: string) => Promise<void> | void;
+  onPrefetch?: (thread: AgentThread) => void;
 }
 
 export function sessionPr(thread: AgentThread) {
@@ -36,18 +38,45 @@ export function SessionRow({
   call,
   onSelect,
   onDismiss,
+  onRename,
+  onPrefetch,
 }: SessionRowProps) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(thread.name);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const committedRef = useRef(false);
   const timer = useRef<number>();
+  const prefetchTimer = useRef<number>();
   const hide = () => {
     window.clearTimeout(timer.current);
+    window.clearTimeout(prefetchTimer.current);
     setAnchor(null);
   };
   const show = (target: HTMLButtonElement) => {
+    if (editing) return;
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setAnchor(target.getBoundingClientRect()), 400);
+    if (onPrefetch && !active) {
+      window.clearTimeout(prefetchTimer.current);
+      prefetchTimer.current = window.setTimeout(() => onPrefetch(thread), 50);
+    }
   };
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+      window.clearTimeout(prefetchTimer.current);
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!editing) setDraftName(thread.name);
+  }, [editing, thread.name]);
+  useEffect(() => {
+    if (!editing) return;
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [editing]);
   useEffect(() => {
     if (!anchor) return;
     window.addEventListener("scroll", hide, true);
@@ -59,7 +88,31 @@ export function SessionRow({
   }, [anchor]);
 
   const region = inbox ? "inbox" : "sidebar";
-  const remote = thread.remote_node_id || thread.id.startsWith("remote::");
+  const remote = Boolean(thread.remote_node_id || thread.id.startsWith("remote::"));
+  const canRename = Boolean(onRename && !remote);
+  const startRename = () => {
+    if (!canRename) return;
+    hide();
+    committedRef.current = false;
+    setDraftName(thread.name);
+    setEditing(true);
+  };
+  const commitRename = () => {
+    if (committedRef.current) return;
+    committedRef.current = true;
+    setEditing(false);
+    const trimmed = draftName.trim();
+    if (trimmed && trimmed !== thread.name) {
+      void onRename?.(thread.id, trimmed);
+    } else {
+      setDraftName(thread.name);
+    }
+  };
+  const cancelRename = () => {
+    committedRef.current = true;
+    setEditing(false);
+    setDraftName(thread.name);
+  };
   const waiting = thread.lock?.reason === "waiting_user_input";
   const pr = sessionPr(thread);
   const agent = runtimeBaseLabel(thread.runtime);
@@ -82,6 +135,48 @@ export function SessionRow({
   const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop + "/5";
   return (
     <div className="group/row relative min-w-0">
+      {editing ? (
+        <div className="flex min-h-[36px] w-full items-center gap-2.5 rounded-xl bg-tile-active px-2.5 py-1 text-left text-[13px] font-medium text-ink">
+          <span
+            className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"
+            data-runtime-badge={thread.runtime}
+          >
+            <RuntimeGlyph
+              runtime={thread.runtime}
+              size={16}
+              className={
+                thread.runtime === "claude"
+                  ? "text-orange-500"
+                  : thread.runtime === "acp"
+                    ? "text-violet-400"
+                    : "text-ink"
+              }
+            />
+          </span>
+          <input
+            ref={inputRef}
+            type="text"
+            maxLength={120}
+            aria-label="重命名会话"
+            data-testid={region + "-rename-input-" + thread.id}
+            value={draftName}
+            onChange={(e) => setDraftName(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onBlur={commitRename}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitRename();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelRename();
+              }
+            }}
+            className="min-w-0 flex-1 rounded-lg border border-accent bg-elev px-2 py-0.5 text-[13px] font-medium text-ink focus:outline-none"
+          />
+        </div>
+      ) : (
       <button
         type="button"
         aria-current={active ? "true" : undefined}
@@ -98,6 +193,9 @@ export function SessionRow({
         data-testid={region + "-thread-" + thread.id}
         onMouseEnter={(e) => show(e.currentTarget)}
         onMouseLeave={hide}
+        onPointerDown={() => {
+          if (onPrefetch && !active) onPrefetch(thread);
+        }}
         onFocus={(e) => {
           if (e.currentTarget.matches(":focus-visible")) show(e.currentTarget);
         }}
@@ -109,9 +207,15 @@ export function SessionRow({
           hide();
           onSelect(thread.id);
         }}
-        className={`flex min-h-[35px] w-full items-center gap-2 rounded-md border px-2 py-1 text-left text-[12.5px] transition-colors
+        onDoubleClick={(e) => {
+          if (!canRename) return;
+          e.preventDefault();
+          e.stopPropagation();
+          startRename();
+        }}
+        className={`flex min-h-[36px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors
           ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
-          ${active ? "border-line-strong bg-tile-active font-semibold text-ink" : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
+          ${active ? "bg-tile-active font-medium text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
       >
         <span
           className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"
@@ -164,7 +268,8 @@ export function SessionRow({
           ) : null}
         </span>
       </button>
-      {onDismiss && (
+      )}
+      {onDismiss && !editing && (
         <button
           type="button"
           data-testid={"sidebar-dismiss-thread-" + thread.id}

@@ -6,7 +6,6 @@ import type {
   Project,
   ResolvedPluginTheme,
   RuntimeSettings,
-  TakeoverMode,
 } from "@conflux/shared";
 import {
   ArrowLeft,
@@ -32,7 +31,6 @@ import {
   useMicaStatus,
   useNetworkInfo,
   useSettings,
-  useTakeoverSettings,
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
 import { RuntimeBadge, RuntimeGlyph } from "./brand-icons";
@@ -118,7 +116,6 @@ export function SettingsView({
   const qc = useQueryClient();
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
-  const takeoverQuery = useTakeoverSettings();
   const networkQuery = useNetworkInfo();
   const federationQuery = useFederationNodes();
 
@@ -126,17 +123,6 @@ export function SettingsView({
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
   );
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
-
-  const [takeoverMode, setTakeoverMode] = useState<TakeoverMode | null>(null);
-  const [takeoverSaving, setTakeoverSaving] = useState(false);
-  const effectiveTakeoverMode: TakeoverMode =
-    takeoverMode ?? takeoverQuery.data?.takeover_mode ?? "resume_wait";
-
-  useEffect(() => {
-    if (takeoverQuery.data?.takeover_mode && takeoverMode === null) {
-      setTakeoverMode(takeoverQuery.data.takeover_mode);
-    }
-  }, [takeoverQuery.data, takeoverMode]);
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
@@ -287,21 +273,6 @@ export function SettingsView({
     if (picked) {
       setCustomDirPath(picked);
       await handleAddCustomProject(picked);
-    }
-  };
-
-  const handleTakeoverModeChange = async (mode: TakeoverMode) => {
-    setTakeoverMode(mode);
-    setTakeoverSaving(true);
-    setNotice(null);
-    try {
-      await api.saveTakeoverSettings(mode);
-      void qc.invalidateQueries({ queryKey: ["takeover-settings"] });
-      setNotice(mode === "resume_wait" ? "接管策略：Resume 原会话" : "接管策略：Worktree 新开会话");
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTakeoverSaving(false);
     }
   };
 
@@ -940,76 +911,8 @@ export function SettingsView({
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">会话与护栏</h1>
                   <p className="mt-1 text-xs text-ink-faint">
-                    控制接管外部 CLI 会话的默认方式，以及多 Agent 自主互调的安全边界。
+                    控制多 Agent 自主互调的安全边界与防循环限制。
                   </p>
-                </div>
-
-                <div className="space-y-2.5">
-                  <div className="text-xs font-semibold text-ink">外部会话接管策略</div>
-                  <p className="text-2xs text-ink-faint">
-                    向本机探测到的 Claude / Codex / AGY 外部会话发消息时的默认动作。
-                  </p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-resume-wait"
-                      disabled={takeoverSaving}
-                      onClick={() => void handleTakeoverModeChange("resume_wait")}
-                      className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors ${
-                        effectiveTakeoverMode === "resume_wait"
-                          ? "cfx-tactile border-accent bg-elev"
-                          : "border-line bg-paper hover:border-line-strong"
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          effectiveTakeoverMode === "resume_wait"
-                            ? "border-accent"
-                            : "border-line-strong"
-                        }`}
-                      >
-                        {effectiveTakeoverMode === "resume_wait" && (
-                          <span className="h-2 w-2 rounded-full bg-accent" />
-                        )}
-                      </span>
-                      <div>
-                        <div className="text-xs font-medium text-ink">Resume 原会话</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                          沿用原目录与会话 ID 续聊；目标运行中时上锁等待结束，避免抢占。
-                        </div>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="takeover-mode-worktree-fork"
-                      disabled={takeoverSaving}
-                      onClick={() => void handleTakeoverModeChange("worktree_fork")}
-                      className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-left transition-colors ${
-                        effectiveTakeoverMode === "worktree_fork"
-                          ? "cfx-tactile border-accent bg-elev"
-                          : "border-line bg-paper hover:border-line-strong"
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                          effectiveTakeoverMode === "worktree_fork"
-                            ? "border-accent"
-                            : "border-line-strong"
-                        }`}
-                      >
-                        {effectiveTakeoverMode === "worktree_fork" && (
-                          <span className="h-2 w-2 rounded-full bg-accent" />
-                        )}
-                      </span>
-                      <div>
-                        <div className="text-xs font-medium text-ink">Worktree 新开会话</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                          在独立 Git Worktree 分叉新会话，不打扰正在运行的原终端。
-                        </div>
-                      </div>
-                    </button>
-                  </div>
                 </div>
 
                 {form && (

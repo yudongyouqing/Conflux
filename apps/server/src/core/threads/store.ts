@@ -134,6 +134,7 @@ interface CheckpointRow {
   tree_sha: string;
   commit_sha: string;
   summary: string | null;
+  provider_message_id: string | null;
   created_at: string;
 }
 
@@ -164,7 +165,7 @@ function rowToThread(
     kind: (row.kind === "external" ? "external" : "managed") as ThreadKind,
     runtime: (isValidRuntime(row.runtime) ? row.runtime : "claude") as RuntimeId,
     state: row.state as ThreadState,
-    approval_mode: (row.approval_mode === "auto" ? "auto" : "ask") as ApprovalMode,
+    approval_mode: (row.approval_mode?.trim() || "ask") as ApprovalMode,
     incoming_call_mode: isValidIncomingCallMode(row.incoming_call_mode)
       ? row.incoming_call_mode
       : "auto",
@@ -341,6 +342,7 @@ function toCheckpoint(row: CheckpointRow): ThreadCheckpoint {
     tree_sha: row.tree_sha,
     commit_sha: row.commit_sha,
     summary: row.summary,
+    provider_message_id: row.provider_message_id ?? null,
     created_at: row.created_at,
   };
 }
@@ -1221,6 +1223,34 @@ export function recordThreadCheckpoint(
       nowIso(),
     );
   return getThreadCheckpoint(db, Number(res.lastInsertRowid))!;
+}
+
+/** Record the runtime's user-message id for a checkpoint once its turn has been submitted. */
+export function setThreadCheckpointProviderMessage(
+  db: DB,
+  checkpointId: number,
+  providerMessageId: string,
+): ThreadCheckpoint | null {
+  const res = db
+    .prepare(`UPDATE thread_checkpoints SET provider_message_id = ? WHERE id = ?`)
+    .run(providerMessageId, checkpointId);
+  return res.changes ? getThreadCheckpoint(db, checkpointId) : null;
+}
+
+/** Latest checkpoint of a thread opened by a given runtime user message. */
+export function findThreadCheckpointByProviderMessage(
+  db: DB,
+  threadId: string,
+  providerMessageId: string,
+): ThreadCheckpoint | null {
+  const row = db
+    .prepare(
+      `SELECT * FROM thread_checkpoints
+       WHERE thread_id = ? AND provider_message_id = ?
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(threadId, providerMessageId) as CheckpointRow | undefined;
+  return row ? toCheckpoint(row) : null;
 }
 
 export function getThreadCheckpoint(db: DB, id: number): ThreadCheckpoint | null {

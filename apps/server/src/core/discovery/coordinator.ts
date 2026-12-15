@@ -2,12 +2,13 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type {
-  AgentThread,
-  ArchivedSessionSummary,
-  RuntimeId,
-  SessionLockState,
-  ThreadState,
+import {
+  splitModelEffort,
+  type AgentThread,
+  type ArchivedSessionSummary,
+  type RuntimeId,
+  type SessionLockState,
+  type ThreadState,
 } from "@conflux/shared";
 import type { DB } from "../db.js";
 import { logger } from "../../log.js";
@@ -983,6 +984,8 @@ export class DiscoveryCoordinator {
           workdir: thread.workdir,
           name: `${thread.name} · worktree`,
           runtime: thread.runtime,
+          model: thread.model ?? undefined,
+          approval_mode: thread.approval_mode,
           use_worktree: true,
           ...(forkPrompt ? { initial_prompt: forkPrompt } : {}),
         });
@@ -1006,6 +1009,7 @@ export class DiscoveryCoordinator {
       return { ok: false, status: 409, reason: "会话正在运行中，已上锁保护；待本轮结束后重试。", lock };
     }
     const sessionId = thread.external_session_id?.trim() || thread.id;
+    const { model: baseModel, effort } = splitModelEffort(thread.model);
     let plan;
     try {
       plan = buildOriginalDirectoryWakePlan({
@@ -1014,6 +1018,9 @@ export class DiscoveryCoordinator {
         cwd: thread.workdir,
         prompt,
         executableOverride: this.resolveExecutable(thread.runtime),
+        model: baseModel || null,
+        effort: effort || null,
+        approvalMode: thread.approval_mode,
       });
     } catch (err) {
       const e = err as { statusCode?: number; message?: string };

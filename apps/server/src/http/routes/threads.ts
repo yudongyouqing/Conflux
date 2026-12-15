@@ -1,12 +1,15 @@
-import { existsSync } from "node:fs";
+import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, openSync } from "node:fs";
 import type { FastifyInstance } from "fastify";
-import type {
-  ApprovalMode,
-  GitStatusResponse,
-  ManagedDeliveryMode,
-  RuntimeId,
-  TakeoverMode,
-  WorkspaceCreateMode,
+import {
+  PROMPT_ATTACHMENT_MAX_BYTES,
+  type ApprovalMode,
+  type GitStatusResponse,
+  type ManagedDeliveryMode,
+  type PromptAttachment,
+  type PromptAttachmentMimeType,
+  type RuntimeId,
+  type TakeoverMode,
+  type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { logger } from "../../log.js";
@@ -53,6 +56,12 @@ import {
   updateThread,
 } from "../../core/threads/store.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
+import {
+  ATTACHMENT_UPLOAD_BODY_LIMIT,
+  persistAttachment,
+  persistPromptAttachments,
+  resolveAttachmentFile,
+} from "../../core/threads/attachments.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
 /**
@@ -61,6 +70,14 @@ import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
  * thread coalesces rapid cursor polls into a single indexing pass.
  */
 const pendingTranscriptIndexSyncs = new Set<string>();
+
+const ATTACHMENT_CONTENT_TYPES: Record<PromptAttachmentMimeType, string> = {
+  "image/png": "image/png",
+  "image/jpeg": "image/jpeg",
+  "image/webp": "image/webp",
+  "image/gif": "image/gif",
+};
+
 
 export function registerThreadRoutes(
   app: FastifyInstance,
@@ -210,16 +227,186 @@ export function registerThreadRoutes(
 
   app.post<{
     Params: { id: string };
-    Body: { prompt: string; delivery_mode?: ManagedDeliveryMode; room_id?: number | null };
+    Body: {
+      prompt?: string;
+      delivery_mode?: ManagedDeliveryMode;
+      room_id?: number | null;
+      attachments?: PromptAttachment[];
+    };
   }>("/threads/:id/prompt", async (req, reply) => {
-    if (!req.body?.prompt?.trim()) return sendHttpError(reply, 400, "prompt is required");
+    const thread = getThread(db, req.params.id);
+    if (!thread) return sendHttpError(reply, 404, "thread not found");
+    const promptText = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    const hasAttachments = Array.isArray(req.body?.attachments)
+      ? req.body.attachments.length > 0
+      : Boolean(req.body?.attachments);
+    if (!promptText && !hasAttachments) {
+      return sendHttpError(reply, 400, "prompt is required");
+    }
+    // Checked before anything is written: only managed sessions accept images.
+    if (hasAttachments && thread.kind !== "managed") {
+      return sendHttpError(reply, 400, "外部终端会话不支持图片附件");
+    }
+    // Images are validated and written to disk first; only their metadata
+    // (never the bytes) travels on into the run and the timeline.
+    let attachments: PromptAttachment[];
+    try {
+      attachments = persistPromptAttachments(ctx.dataDir, thread.id, req.body?.attachments);
+    } catch (err) {
+      return ctx.sendError(reply, err);
+    }
+    if (!promptText && attachments.length === 0) {
+      return sendHttpError(reply, 400, "prompt is required");
+    }
+    // An image-only message gets a short default prompt inside the executor.
     const res = await requireManager().enqueuePrompt(req.params.id, {
-      prompt: req.body.prompt.trim(),
-      deliveryMode: req.body.delivery_mode,
-      roomId: req.body.room_id ?? null,
+      prompt: promptText,
+      deliveryMode: req.body?.delivery_mode,
+      roomId: req.body?.room_id ?? null,
+      attachments,
     });
     return reply.send(res);
   });
+
+  // ---- Multimodal image attachments ----
+  // One image per request: the route's body limit is sized for a single
+  // maximum-size image as base64, so the global limit stays untouched.
+  app.post<{
+    Params: { id: string };
+    Body: { attachment?: PromptAttachment; attachments?: PromptAttachment[] };
+  }>(
+    "/threads/:id/attachments",
+    { bodyLimit: ATTACHMENT_UPLOAD_BODY_LIMIT },
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      if (thread.kind !== "managed") {
+        return sendHttpError(reply, 400, "外部终端会话不支持附件");
+      }
+      const incoming = Array.isArray(req.body?.attachments)
+        ? req.body!.attachments
+        : req.body?.attachment
+          ? [req.body.attachment]
+          : [];
+      if (incoming.length !== 1) {
+        return sendHttpError(reply, 400, "每次请求请上传一张图片");
+      }
+      try {
+        const stored = persistAttachment(ctx.dataDir, thread.id, incoming[0]);
+        // Each upload is also the moment to collect earlier ones that were
+        // never sent; failing to collect must never fail the upload.
+        try {
+          requireManager().pruneOrphanAttachments(thread.id);
+        } catch {
+          // best-effort garbage collection
+        }
+        return reply.code(201).send({ attachments: [stored] });
+      } catch (err) {
+        return ctx.sendError(reply, err);
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string; file: string } }>(
+    "/threads/:id/attachments/:file",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const file = resolveAttachmentFile(ctx.dataDir, thread.id, req.params.file);
+      if (!file) return sendHttpError(reply, 404, "attachment not found");
+      let fd: number;
+      try {
+        // The real path was confined above; O_NOFOLLOW keeps the last component
+        // from being swapped for a symlink between that check and this open.
+        fd = openSync(file.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+        const stat = fstatSync(fd);
+        if (!stat.isFile() || stat.size <= 0 || stat.size > PROMPT_ATTACHMENT_MAX_BYTES) {
+          closeSync(fd);
+          return sendHttpError(reply, 404, "attachment not found");
+        }
+      } catch {
+        return sendHttpError(reply, 404, "attachment not found");
+      }
+      const stream = createReadStream(file.path, { fd });
+      // A read error after the reply started can only drop the connection.
+      stream.on("error", () => reply.raw.destroy());
+      return reply
+        .type(ATTACHMENT_CONTENT_TYPES[file.mime_type])
+        // Served as an inert image in its own right: never sniffable, never
+        // scriptable, and not readable by other origins.
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", "sandbox; default-src 'none'")
+        .header("Cross-Origin-Resource-Policy", "same-origin")
+        .header("Content-Disposition", "inline")
+        .header("Cache-Control", "private, max-age=3600")
+        .send(stream);
+    },
+  );
+
+  // Releases an upload that was never sent (for example when a later image of
+  // the same message failed to upload). An image that is part of history is kept.
+  app.delete<{ Params: { id: string; file: string } }>(
+    "/threads/:id/attachments/:file",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const removed = requireManager().deleteUnsentAttachment(thread.id, req.params.file);
+      return reply.send({ ok: true, removed });
+    },
+  );
+
+  // ---- Context window usage, compaction, runtime MCP, skills & background tasks ----
+  app.get<{ Params: { id: string } }>("/threads/:id/context-usage", async (req, reply) =>
+    reply.send(await requireManager().getContextUsage(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/compact", async (req, reply) =>
+    reply.send(await requireManager().compactThread(req.params.id)),
+  );
+
+  app.get<{ Params: { id: string } }>("/threads/:id/mcp-servers", async (req, reply) =>
+    reply.send(await requireManager().getRuntimeMcpServers(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string; name: string } }>(
+    "/threads/:id/mcp-servers/:name/reconnect",
+    async (req, reply) =>
+      reply.send(await requireManager().reconnectRuntimeMcpServer(req.params.id, req.params.name)),
+  );
+
+  app.post<{ Params: { id: string; name: string }; Body: { enabled?: unknown } }>(
+    "/threads/:id/mcp-servers/:name/toggle",
+    async (req, reply) => {
+      if (typeof req.body?.enabled !== "boolean") {
+        return sendHttpError(reply, 400, "enabled 必须为布尔值");
+      }
+      return reply.send(
+        await requireManager().toggleRuntimeMcpServer(req.params.id, req.params.name, req.body.enabled),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/reload-skills", async (req, reply) =>
+    reply.send(await requireManager().reloadRuntimeSkills(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string; taskId: string } }>(
+    "/threads/:id/tasks/:taskId/stop",
+    async (req, reply) =>
+      reply.send(await requireManager().stopBackgroundTask(req.params.id, req.params.taskId)),
+  );
+
+  app.post<{ Params: { id: string }; Body: { user_message_id?: string; dry_run?: boolean } }>(
+    "/threads/:id/rewind-files",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().rewindFiles(
+          req.params.id,
+          req.body?.user_message_id ?? "",
+          req.body?.dry_run === true,
+        ),
+      ),
+  );
 
   app.post<{ Params: { id: string }; Body: { text: string } }>(
     "/threads/:id/steer",
@@ -250,9 +437,17 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string }; Body: { approval_mode: ApprovalMode } }>(
     "/threads/:id/approval-mode",
     async (req, reply) => {
-      const mode = req.body?.approval_mode === "auto" ? "auto" : "ask";
+      const mode = (typeof req.body?.approval_mode === "string" && req.body.approval_mode.trim()
+        ? req.body.approval_mode.trim()
+        : "ask") as ApprovalMode;
       return reply.send({ thread: requireManager().setApprovalMode(req.params.id, mode) });
     },
+  );
+
+  app.post<{ Params: { id: string }; Body: { name?: string } }>(
+    "/threads/:id/name",
+    async (req, reply) =>
+      reply.send({ thread: requireManager().renameThread(req.params.id, req.body?.name ?? "") }),
   );
 
   app.post<{

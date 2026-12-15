@@ -257,8 +257,8 @@ describe("Phase 5: transcript pair cards, filter, truncation & smart scroll", ()
       assert.ok(view.getByTestId("thread-transcript-view"));
     });
 
-    // Truncation banner for has_more_before.
-    assert.ok(view.getByTestId("transcript-truncated-banner"), "tail-window truncation must be surfaced");
+    // Manual truncation banner is removed in favor of automatic top-scroll loading.
+    assert.equal(view.queryByTestId("transcript-truncated-banner"), null);
 
     // One paired card (not two separate tool rows) with the error badge.
     const pairCards = view.getAllByTestId("transcript-tool-pair-card");

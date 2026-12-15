@@ -5,12 +5,15 @@ import type {
   Graph,
   LiveEventEnvelope,
   SessionLockState,
+  ThreadContextUsageResponse,
   ThreadDetailResponse,
+  ThreadLiveFrame,
   ThreadTranscriptResponse,
   TranscriptItem,
   WorkspaceTreeResponse,
 } from "@conflux/shared";
 import { apiUrl } from "./api";
+import { clearAllLiveOverlays, clearLiveOverlay, dispatchLiveFrame } from "./live-overlay";
 
 const COALESCE_INVALIDATE_MS = 150;
 
@@ -109,17 +112,21 @@ export function applyLiveEventToCache(
         (typeof parsed.payload.thread_id === "string" ? parsed.payload.thread_id : null);
 
       if (action === "deleted" && tid) {
+        clearLiveOverlay(tid);
         qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
           prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
         );
         qc.setQueryData<Graph>(["graph"], (prev) => removeThreadFromGraph(prev, tid));
         qc.removeQueries({ queryKey: ["thread-detail", tid], exact: true });
+        qc.removeQueries({ queryKey: ["thread-context-usage", tid], exact: true });
+        qc.removeQueries({ queryKey: ["thread-mcp-servers", tid], exact: true });
         break;
       }
 
       if (action === "dismissed" && tid) {
         // Soft dismiss mirrors delete on the client: drop the row from the
         // tree/graph caches immediately; the server keeps the transcript.
+        clearLiveOverlay(tid);
         qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
           prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
         );
@@ -145,6 +152,23 @@ export function applyLiveEventToCache(
         }
         scheduleInvalidate(["archive-sessions"]);
         break;
+      }
+
+      // Runtime-side changes that only touch one thread's secondary panels:
+      // refresh those panels instead of the whole workspace tree.
+      if ((action === "runtime_mcp_updated" || action === "runtime_skills_reloaded") && tid) {
+        scheduleInvalidate(["thread-mcp-servers", tid]);
+        if (action === "runtime_skills_reloaded") scheduleInvalidate(["thread-commands", tid]);
+        break;
+      }
+
+      if (action === "task_stopped" && tid) {
+        scheduleInvalidate(["thread-detail", tid]);
+        break;
+      }
+
+      if ((action === "stopped" || action === "process_exited") && tid) {
+        clearLiveOverlay(tid);
       }
 
       if (action === "presence_offline" && tid) {
@@ -222,12 +246,31 @@ export function applyLiveEventToCache(
       break;
     }
 
-    case "thread.event":
-      if (parsed.thread_id) {
-        scheduleInvalidate(["thread-events", parsed.thread_id]);
-        scheduleInvalidate(["thread-detail", parsed.thread_id]);
+    case "thread.event": {
+      const tid = parsed.thread_id;
+      if (!tid) break;
+      if (parsed.payload.ephemeral === true) {
+        // A streamed frame is a transient view over the persisted tail: fold it
+        // into the live overlay instead of refetching the event log per delta.
+        const frame = parsed.payload.event as ThreadLiveFrame | undefined;
+        if (!frame || typeof frame !== "object" || frame.ephemeral !== true) break;
+        dispatchLiveFrame(tid, frame);
+        if (
+          frame.type === "status" &&
+          frame.payload?.phase === "token_usage" &&
+          qc.getQueryData(["thread-context-usage", tid]) !== undefined
+        ) {
+          const usage = frame.payload.usage as ThreadContextUsageResponse["usage"];
+          qc.setQueryData<ThreadContextUsageResponse>(["thread-context-usage", tid], (prev) =>
+            prev ? { ...prev, supported: true, usage } : prev,
+          );
+        }
+        break;
       }
+      scheduleInvalidate(["thread-events", tid]);
+      scheduleInvalidate(["thread-detail", tid]);
       break;
+    }
 
     case "approval.updated":
       scheduleInvalidate(["workspace-tree"]);
@@ -392,6 +435,9 @@ export function useLiveEvents(enabled = true): void {
         setLiveConnected(true);
         if (hadDisconnect) {
           hadDisconnect = false;
+          // Streamed frames are not replayed, so whatever accumulated before
+          // the gap is incomplete; start the transient layer over.
+          clearAllLiveOverlays();
           // Reconcile full state once after an SSE outage so missed deltas heal.
           scheduleInvalidate(["workspace-tree"]);
           scheduleInvalidate(["graph"]);

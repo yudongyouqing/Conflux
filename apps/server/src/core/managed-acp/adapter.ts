@@ -1,4 +1,5 @@
 import { dirname } from "node:path";
+import { clipTail, LIVE_TOOL_OUTPUT_MAX_CHARS } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { DB } from "../db.js";
 import {
@@ -73,6 +74,31 @@ function extractUpdateText(update: Record<string, unknown>): string | null {
   }
   if (typeof update.text === "string" && update.text.length > 0) return update.text;
   return null;
+}
+
+/**
+ * Text and terminal output attached to a tool call (ACP `content` blocks plus
+ * the terminal blocks Antigravity emits), bounded to the tail.
+ */
+export function extractToolOutput(contentBlocks: unknown): { text: string; truncated: boolean } | null {
+  if (!Array.isArray(contentBlocks)) return null;
+  const parts: string[] = [];
+  for (const block of contentBlocks) {
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    const rec = block as Record<string, unknown>;
+    if (rec.type === "content" && rec.content && typeof rec.content === "object" && !Array.isArray(rec.content)) {
+      const inner = rec.content as Record<string, unknown>;
+      if (inner.type === "text" && typeof inner.text === "string" && inner.text) parts.push(inner.text);
+      continue;
+    }
+    if (typeof rec.output === "string" && rec.output) {
+      parts.push(rec.output);
+    } else if (typeof rec.text === "string" && rec.text && rec.type !== "diff") {
+      parts.push(rec.text);
+    }
+  }
+  if (parts.length === 0) return null;
+  return clipTail(parts.join("\n"), LIVE_TOOL_OUTPUT_MAX_CHARS);
 }
 
 export function defaultAcpLaunch(
@@ -184,6 +210,9 @@ export function createAcpAdapter(opts: {
         sessionId: threadId,
         text: input.text,
         clientMessageId: input.clientMessageId,
+        ...(input.attachments && input.attachments.length > 0
+          ? { attachments: input.attachments }
+          : {}),
       })) as { turnId?: string };
       if (!started?.turnId) throw new Error("ACP turn/start returned no turnId");
       return started.turnId;
@@ -204,6 +233,40 @@ export function createAcpAdapter(opts: {
         ok?: boolean;
       };
       return res?.ok === true;
+    },
+
+    async setMode(conn, threadId, mode) {
+      const res = (await conn.request("acp/set_mode", { sessionId: threadId, mode })) as {
+        ok?: boolean;
+      };
+      return res?.ok === true;
+    },
+
+    async discoverModels(conn) {
+      try {
+        const res = (await conn.request("acp/models")) as {
+          models?: string[];
+          modelOptions?: Array<{ id: string; name?: string; efforts?: string[]; default_effort?: string | null }>;
+          activeModel?: string | null;
+          activeEffort?: string | null;
+        };
+        const models = Array.isArray(res?.models)
+          ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+          : [];
+        const modelOptions = Array.isArray(res?.modelOptions) ? res.modelOptions : undefined;
+        const activeModel =
+          typeof res?.activeModel === "string" && res.activeModel.trim()
+            ? res.activeModel.trim()
+            : null;
+        const activeEffort =
+          typeof res?.activeEffort === "string" && res.activeEffort.trim()
+            ? res.activeEffort.trim()
+            : null;
+        if (models.length === 0 && !activeModel && !activeEffort) return null;
+        return { models, modelOptions, activeModel, activeEffort };
+      } catch {
+        return null;
+      }
     },
 
     async interrupt(conn, threadId, turnId) {
@@ -323,13 +386,26 @@ export function createAcpAdapter(opts: {
             (b): b is Record<string, unknown> =>
               Boolean(b && typeof b === "object" && (b as { type?: string }).type === "diff"),
           );
+          const output = extractToolOutput(contentBlocks);
+          const rawStatus = typeof update.status === "string" ? update.status : "";
+          const terminal =
+            rawStatus === "completed" ||
+            rawStatus === "failed" ||
+            rawStatus === "cancelled" ||
+            rawStatus === "canceled";
           return {
             type: "tool",
+            // Output streamed on a still-running tool is progress: publish it
+            // live only. The terminal update carries the final output and persists.
+            ...(kind === "tool_call_update" && !terminal && output ? { ephemeral: true } : {}),
             payload: {
               phase: kind === "tool_call" ? "start" : String(update.status ?? "update"),
               ...(typeof update.toolCallId === "string" ? { toolCallId: update.toolCallId } : {}),
               ...(typeof update.title === "string" ? { title: trimCap(update.title, 300) } : {}),
               ...(typeof update.kind === "string" ? { kind: update.kind } : {}),
+              ...(output
+                ? { output: output.text, ...(output.truncated ? { outputTruncated: true } : {}) }
+                : {}),
               ...(diffBlock
                 ? {
                     diff: {

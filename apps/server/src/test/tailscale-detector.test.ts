@@ -134,7 +134,9 @@ test("serve commands run the resolved binary (injected candidate path), never a 
   // Default resolution prefers an installed concrete path over the bare name.
   const resolved = resolveTailscaleBinary();
   assert.ok(
-    resolved === "tailscale" || resolved === "tailscale.exe" || resolved.includes("tailscale"),
+    resolved === "tailscale" ||
+      resolved === "tailscale.exe" ||
+      resolved.toLowerCase().includes("tailscale"),
     `unexpected default binary: ${resolved}`,
   );
 
@@ -156,4 +158,23 @@ test("serve commands run the resolved binary (injected candidate path), never a 
     { bin: "/opt/custom/ts", args: ["serve", "--bg", "9527"] },
     "enable must invoke the resolved binary, not the hardcoded name",
   );
+});
+
+test("macOS detector avoids spawning Tailscale.app when no Tailscale interface is active", async () => {
+  const calls: string[] = [];
+  const detector = createTailscaleDetector({
+    platform: "darwin",
+    candidateBinaries: ["/Applications/Tailscale.app/Contents/MacOS/Tailscale"],
+    localApiStatus: null,
+    hasActiveInterface: () => false,
+    exec: async (bin) => {
+      calls.push(bin);
+      return { stdout: "{}" };
+    },
+  });
+  const snap = await detector.status();
+  assert.equal(snap.installed, true);
+  assert.equal(snap.running, false);
+  assert.equal(snap.backend_state, "Stopped");
+  assert.deepEqual(calls, [], "must not spawn Tailscale.app bundle executable when tunnel interface is down");
 });

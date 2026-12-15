@@ -14,7 +14,23 @@ export type ThreadKind = "managed" | "external";
 
 export type ThreadState = "idle" | "running" | "waiting_approval" | "stopped" | "error";
 
-export type ApprovalMode = "ask" | "auto";
+export type ApprovalMode =
+  | "ask"
+  | "auto"
+  | "default"
+  | "accept-edits"
+  | "acceptEdits"
+  | "plan"
+  | "bypassPermissions"
+  | "read-only"
+  | "full-access"
+  | (string & {});
+
+export interface CliModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
 
 export type IncomingCallMode = "auto" | "ask" | "dnd";
 
@@ -424,6 +440,48 @@ export interface ThreadCheckpoint {
   commit_sha: string;
   summary: string | null;
   created_at: string;
+  /**
+   * Runtime-assigned id of the user message that opened the checkpointed turn.
+   * Present only when the live runtime exposes one; it anchors file-level rewind.
+   */
+  provider_message_id?: string | null;
+}
+
+export interface CliModelOption {
+  id: string;
+  name?: string;
+  efforts?: string[];
+  default_effort?: string | null;
+}
+
+/**
+ * Split a persisted `model` string (`"gemini-4-neon@high"` or `"@high"` or `"gpt-6.3-astra"`)
+ * into its base model id and optional reasoning/thinking effort level.
+ */
+export function splitModelEffort(raw: string | null | undefined): {
+  model: string;
+  effort: string;
+} {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return { model: "", effort: "" };
+  const idx = trimmed.lastIndexOf("@");
+  if (idx < 0) return { model: trimmed, effort: "" };
+  return {
+    model: trimmed.slice(0, idx).trim(),
+    effort: trimmed.slice(idx + 1).trim(),
+  };
+}
+
+/**
+ * Combine an optional base model id and optional reasoning/thinking effort into
+ * the single persisted `thread.model` string (empty string means runtime default).
+ */
+export function joinModelEffort(model: string | null | undefined, effort: string | null | undefined): string {
+  const m = (model ?? "").trim();
+  const e = (effort ?? "").trim();
+  if (!m && !e) return "";
+  if (!e) return m;
+  return `${m}@${e}`;
 }
 
 export interface ThreadDetailResponse {
@@ -432,6 +490,219 @@ export interface ThreadDetailResponse {
   pending_approvals: ThreadApproval[];
   checkpoints: ThreadCheckpoint[];
   queued_run_ids: number[];
+  /** Live model list reported by the runtime SDK (falls back to CLI probe catalog when absent). */
+  available_models?: string[];
+  /** Per-model metadata including supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
+  /** Active/default model reported by the runtime SDK when thread.model is unset. */
+  active_model?: string | null;
+  /** Active/default reasoning/thinking effort reported by the runtime SDK. */
+  active_effort?: string | null;
+  /** Background tasks (subagents, background shells) still running in the live session. */
+  background_tasks?: LiveBackgroundTask[];
+}
+
+// ---- Context window usage, session cost & plan rate limits ----
+
+/** One row of the runtime's context-usage breakdown (system prompt, tools, messages, ...). */
+export interface ThreadContextUsageCategory {
+  /** Stable row id where the runtime provides one (`system_prompt`, `mcp_tools`, `messages`, `free_space`, ...). */
+  id?: string;
+  /** Display label as the runtime renders it. */
+  name: string;
+  tokens: number;
+  kind: "used" | "free" | "buffer" | "deferred";
+}
+
+/** Latest known state of one plan rate-limit window. */
+export interface ThreadRateLimitInfo {
+  status: "allowed" | "allowed_warning" | "rejected";
+  /** Which meter the window belongs to (`five_hour`, `seven_day`, ...). */
+  rate_limit_type: string;
+  /** Share of the window used, 0-100; null when the runtime did not report it. */
+  utilization: number | null;
+  /** Epoch milliseconds when the window resets; null when unknown. */
+  resets_at: number | null;
+}
+
+/** Latest context-window occupancy, token counters and session cost for a thread. */
+export interface ThreadContextUsage {
+  /** Tokens currently occupying the context window (the last request's context). */
+  total_tokens: number;
+  /** Tokens consumed across the whole session, when the runtime reports a running total. */
+  cumulative_tokens?: number;
+  /** Model context window the occupancy is measured against; null when unknown. */
+  context_window: number | null;
+  /** `total_tokens / context_window * 100`; null when the window is unknown. */
+  percent_used: number | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  /** Running session cost in USD as estimated by the runtime. */
+  total_cost_usd?: number;
+  /** Category breakdown, when the runtime reports one. */
+  categories?: ThreadContextUsageCategory[];
+  /** Plan rate-limit windows, most recently reported. */
+  rate_limits?: ThreadRateLimitInfo[];
+  /** Model the usage was computed for. */
+  model?: string | null;
+  updated_at: string;
+}
+
+/** Longest live tool/command output kept in memory and in event payloads (tail is kept). */
+export const LIVE_TOOL_OUTPUT_MAX_CHARS = 8 * 1024;
+
+/** Keep the last `max` characters of a streaming buffer so unbounded output stays bounded. */
+export function clipTail(text: string, max: number): { text: string; truncated: boolean } {
+  if (text.length <= max) return { text, truncated: false };
+  return { text: text.slice(text.length - max), truncated: true };
+}
+
+export interface ThreadContextUsageResponse {
+  thread_id: string;
+  /** False when the runtime cannot report usage (stopped thread, older CLI, unsupported engine). */
+  supported: boolean;
+  usage: ThreadContextUsage | null;
+}
+
+export interface ThreadCompactResponse {
+  /** False when the runtime has no native compact command; `message` says why. */
+  supported: boolean;
+  message?: string;
+}
+
+/**
+ * High-frequency progress frame (token deltas, command output, tool ticks) that
+ * travels over live SSE only and is never written to the persisted event log —
+ * the complete block or result that follows it is the durable record. Carried
+ * on `thread.event` envelopes as `payload.event` with `payload.ephemeral === true`.
+ * Frames are not replayed after a reconnect.
+ */
+export interface ThreadLiveFrame extends ThreadEvent {
+  ephemeral: true;
+  /**
+   * Negative, unique and decreasing per thread: never the id of a persisted row.
+   * `seq` of the newest persisted event this frame follows is in `after_seq`.
+   */
+  seq: number;
+  /** `seq` of the persisted event this frame follows (0 when it follows none). */
+  after_seq: number;
+}
+
+// ---- Runtime MCP servers & hot reload ----
+
+export type RuntimeMcpServerState = "connected" | "failed" | "needs-auth" | "pending" | "disabled";
+
+/** Connection state of one MCP server as reported by the live runtime. Never carries its config. */
+export interface RuntimeMcpServerStatus {
+  name: string;
+  status: RuntimeMcpServerState;
+  error?: string;
+  scope?: string;
+  source?: string;
+  server_version?: string | null;
+  tools?: string[];
+}
+
+export interface ThreadMcpServersResponse {
+  thread_id: string;
+  /** False when the runtime cannot report MCP status (stopped thread, unsupported engine). */
+  supported: boolean;
+  servers: RuntimeMcpServerStatus[];
+  /** Set when the runtime supports MCP status but could not be queried right now. */
+  error?: string;
+}
+
+export interface ThreadMcpServerActionResponse {
+  ok: boolean;
+  supported: boolean;
+}
+
+export interface ThreadReloadSkillsResponse {
+  supported: boolean;
+  ok: boolean;
+  skills: string[];
+  commands: Array<{ name: string; description?: string; argumentHint?: string }>;
+  /** True when the runtime also reloaded plugins in the same call. */
+  plugins_reloaded?: boolean;
+  error?: string;
+}
+
+// ---- Background tasks (subagents, background shells) ----
+
+export interface LiveBackgroundTask {
+  task_id: string;
+  description: string;
+  task_type?: string | null;
+  status: "running" | "completed" | "failed" | "stopped";
+  /** Epoch milliseconds when the task registered; null when unknown. */
+  started_at_ms: number | null;
+  last_tool_name?: string | null;
+  summary?: string | null;
+  usage?: { total_tokens: number; tool_uses: number; duration_ms: number } | null;
+  tool_use_id?: string | null;
+  is_background?: boolean | null;
+}
+
+export interface ThreadStopTaskResponse {
+  ok: boolean;
+  /** False when the runtime cannot stop individual tasks. */
+  supported: boolean;
+}
+
+// ---- File-level rewind to a user message ----
+
+export interface ThreadRewindFilesRequest {
+  user_message_id: string;
+  dry_run?: boolean;
+}
+
+export interface ThreadRewindFilesResponse {
+  /** False when the live runtime offers no file-level rewind. */
+  supported: boolean;
+  can_rewind: boolean;
+  dry_run: boolean;
+  files_changed?: string[];
+  insertions?: number;
+  deletions?: number;
+  skipped_links?: number;
+  error?: string;
+}
+
+// ---- Multimodal image attachments ----
+
+/** Image MIME types accepted as prompt attachments. */
+export const PROMPT_ATTACHMENT_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+export type PromptAttachmentMimeType = (typeof PROMPT_ATTACHMENT_MIME_TYPES)[number];
+
+/** Maximum decoded size of one image attachment. */
+export const PROMPT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Maximum number of image attachments per prompt. */
+export const PROMPT_ATTACHMENT_MAX_COUNT = 4;
+
+export interface PromptAttachment {
+  type: "image";
+  /** Server-assigned id (the UUID stem of the stored file). */
+  id?: string;
+  name?: string;
+  mime_type: string;
+  /** Inbound only: raw base64 image bytes. Never stored in timeline events. */
+  data_base64?: string;
+  /** Server-assigned URL of the stored image. */
+  url?: string;
+  size_bytes?: number;
+}
+
+export interface ThreadAttachmentUploadResponse {
+  attachments: PromptAttachment[];
 }
 
 export interface GitFileChange {
@@ -633,6 +904,16 @@ export interface CliProbeEntry {
   resolved_path: string | null;
   version: string | null;
   models: string[];
+  /** Per-model metadata including display name and supported reasoning/thinking effort levels. */
+  model_options?: CliModelOption[];
+  /** Actual default model reported by the runtime SDK when no explicit model is chosen. */
+  default_model?: string | null;
+  /** Actual default reasoning/thinking effort reported by the runtime SDK. */
+  default_effort?: string | null;
+  /** Native execution/permission modes supported by this runtime (e.g. Default / Accept Edits / Plan / Auto). */
+  modes?: CliModeOption[];
+  /** Default execution/permission mode reported by the runtime SDK. */
+  default_mode?: string | null;
   supports_steer: boolean;
 }
 
