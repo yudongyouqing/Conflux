@@ -1,4 +1,4 @@
-import { clipTail, type ThreadRateLimitInfo } from "@conflux/shared";
+import { clipTail, type ThreadGoalInfo, type ThreadRateLimitInfo } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
 import { normalizeCodexRateLimitSnapshot } from "./rate-limits.js";
 
@@ -33,6 +33,39 @@ function finiteCount(value: unknown): number | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const GOAL_STATUSES = new Set([
+  "active",
+  "paused",
+  "blocked",
+  "usageLimited",
+  "budgetLimited",
+  "complete",
+]);
+
+/**
+ * Project the app-server's `ThreadGoal` onto the shared wire shape. An
+ * unreadable or goal-less payload yields null (callers render "no goal set").
+ */
+export function normalizeCodexThreadGoal(raw: unknown): ThreadGoalInfo | null {
+  if (!isRecord(raw)) return null;
+  const objective = typeof raw.objective === "string" ? raw.objective.trim().slice(0, 2000) : "";
+  if (!objective) return null;
+  const rawStatus = typeof raw.status === "string" ? raw.status : "";
+  const status: ThreadGoalInfo["status"] = GOAL_STATUSES.has(rawStatus)
+    ? (rawStatus as ThreadGoalInfo["status"])
+    : "active";
+  const tokenBudget = finiteCount(raw.tokenBudget);
+  return {
+    objective,
+    status,
+    token_budget: tokenBudget !== undefined ? Math.floor(tokenBudget) : null,
+    tokens_used: finiteCount(raw.tokensUsed) ?? 0,
+    time_used_seconds: finiteCount(raw.timeUsedSeconds) ?? 0,
+    created_at: finiteCount(raw.createdAt) ?? 0,
+    updated_at: finiteCount(raw.updatedAt) ?? 0,
+  };
 }
 
 /**
@@ -604,6 +637,27 @@ export function normalizeNotification(method: string, params: unknown): EventBod
           text: "Codex 会话已被删除",
         },
         ephemeral: true,
+      };
+    case "thread/goal/updated": {
+      const p = (params ?? {}) as { goal?: unknown };
+      const goal = normalizeCodexThreadGoal(p.goal);
+      if (!goal) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "goal_updated",
+          goal,
+          text: `会话目标已更新：${goal.objective.slice(0, 120)}`,
+        },
+      };
+    }
+    case "thread/goal/cleared":
+      return {
+        type: "status",
+        payload: {
+          phase: "goal_cleared",
+          text: "会话目标已清除",
+        },
       };
     case "app/list/updated":
       return {

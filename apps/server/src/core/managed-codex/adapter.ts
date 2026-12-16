@@ -9,6 +9,7 @@ import {
   type CodexPermissionProfile,
   type CodexPluginSummary,
   type ElicitationAction,
+  type ProviderSessionSummary,
   type ProviderTurnItemEntry,
   type ProviderTurnSummary,
   type RuntimeHookEntry,
@@ -41,7 +42,7 @@ import type {
   RuntimeAdapter,
   ServerRequestClassification,
 } from "../managed/adapter.js";
-import { normalizeNotification as normalizeCodexNotification, mergeFinalText } from "./events.js";
+import { normalizeNotification as normalizeCodexNotification, mergeFinalText, normalizeCodexThreadGoal } from "./events.js";
 import { parseCodexModelList, type CodexModelListEntry } from "../cli-probe.js";
 import { normalizeCodexRateLimitsResponse, normalizeCodexRateLimitWindow } from "./rate-limits.js";
 import { sanitizeApprovalPayload, type ApprovalKind } from "./approvals.js";
@@ -61,6 +62,69 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function cappedText(value: unknown, cap: number): string | undefined {
   return typeof value === "string" && value.trim() ? value.slice(0, cap) : undefined;
+}
+
+/**
+ * True when the app-server answered an RPC with "no such method" (JSON-RPC
+ * -32601 or its textual variants): the call is unsupported on that build, not
+ * failed, so callers degrade gracefully instead of surfacing an error.
+ */
+export function isUnsupportedCodexRpc(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as Error & { code?: unknown }).code;
+  if (code === -32601) return true;
+  return /unknown method|method not found|no such method/i.test(err.message);
+}
+
+/** Upper bound for one injected context payload (matches CLI paste guards). */
+const INJECT_TEXT_MAX_BYTES = 32 * 1024;
+
+/**
+ * Wrap plain text as the standard Responses API message item expected by
+ * `thread/inject_items`, capped so one inject cannot flood the context.
+ */
+export function codexInjectTextItems(text: string): Array<Record<string, unknown>> {
+  const buf = Buffer.from(text, "utf8");
+  let clipped = text;
+  if (buf.length > INJECT_TEXT_MAX_BYTES) {
+    // Back off past any UTF-8 continuation bytes so we never split a multi-byte character.
+    let end = INJECT_TEXT_MAX_BYTES;
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+    clipped = buf.subarray(0, end).toString("utf8");
+  }
+  return [
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: clipped }],
+    },
+  ];
+}
+
+/** Project a Codex app-server `Thread` record onto the shared session summary. */
+function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = cappedText(raw.id, 128);
+  if (!id) return null;
+  const title = cappedText(raw.name ?? raw.title, 200);
+  const preview = cappedText(raw.preview, 500);
+  const git = isRecord(raw.gitInfo) ? raw.gitInfo : null;
+  const branch = cappedText(git?.branch, 200);
+  const cwd = cappedText(raw.cwd, 1024);
+  // Codex `Thread.createdAt`/`updatedAt` are Unix seconds; normalize to ms to match ProviderSessionSummary.
+  const stampMs = (v: unknown) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return 0;
+    return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
+  };
+  return {
+    session_id: id,
+    summary: title ?? preview ?? "",
+    last_modified: stampMs(raw.updatedAt) || stampMs(raw.createdAt),
+    ...(title ? { custom_title: title } : {}),
+    ...(preview ? { first_prompt: preview } : {}),
+    ...(branch ? { git_branch: branch } : {}),
+    ...(cwd ? { cwd } : {}),
+  };
 }
 
 /** Map the app-server's connection state onto the shared runtime-neutral one. */
@@ -472,8 +536,65 @@ export const codexAdapter: RuntimeAdapter = {
     await conn.request("thread/name/set", { threadId, name });
   },
 
+  async archiveProviderSession(conn, threadId) {
+    try {
+      await conn.request("thread/archive", { threadId });
+      return true;
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return false;
+      throw err;
+    }
+  },
+
+  async unarchiveProviderSession(conn, threadId) {
+    try {
+      await conn.request("thread/unarchive", { threadId });
+      return true;
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return false;
+      throw err;
+    }
+  },
+
   async setSessionArchived(conn, threadId, archived) {
-    await conn.request(archived ? "thread/archive" : "thread/unarchive", { threadId });
+    const ok = await (archived
+      ? this.archiveProviderSession!(conn, threadId)
+      : this.unarchiveProviderSession!(conn, threadId));
+    if (!ok) {
+      throw new Error(`thread/${archived ? "" : "un"}archive is not supported by this app-server`);
+    }
+  },
+
+  async getProviderSessionInfo(conn, threadId, opts = {}) {
+    let info: ProviderSessionSummary | null;
+    try {
+      // Lightweight metadata read: turns hydrate through thread/turns/list.
+      const res = (await conn.request("thread/read", {
+        threadId,
+        includeTurns: false,
+      })) as { thread?: unknown };
+      info = codexThreadToSummary(res?.thread);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return null;
+      throw err;
+    }
+    let sessions: ProviderSessionSummary[] | undefined;
+    try {
+      const list = (await conn.request("thread/list", {
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        limit: 20,
+        useStateDbOnly: true,
+      })) as { data?: unknown };
+      const rows = Array.isArray(list?.data)
+        ? list.data
+            .map((t) => codexThreadToSummary(t))
+            .filter((s): s is ProviderSessionSummary => s !== null)
+        : [];
+      if (rows.length > 0) sessions = rows;
+    } catch {
+      // The sibling listing is supplemental metadata only.
+    }
+    return { info, ...(sessions ? { sessions } : {}) };
   },
 
   async deleteSession(conn, threadId) {
@@ -482,6 +603,39 @@ export const codexAdapter: RuntimeAdapter = {
 
   async revertThread(conn, threadId, beforeTurnId) {
     await conn.request("thread/revert", { threadId, beforeTurnId });
+  },
+
+  // ---- Native thread goal (thread/goal/get|set|clear) & context injection ----
+  async getGoal(conn, threadId) {
+    const res = (await conn.request("thread/goal/get", { threadId })) as { goal?: unknown };
+    return normalizeCodexThreadGoal(res?.goal);
+  },
+
+  async setGoal(conn, threadId, input) {
+    // The schema REQUIRES `origin: "user"` on every write: "Missing provenance
+    // does not supply user authorization", so it is stamped unconditionally.
+    const res = (await conn.request("thread/goal/set", {
+      threadId,
+      ...(input.objective !== undefined ? { objective: input.objective } : {}),
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+      origin: "user",
+    })) as { goal?: unknown };
+    const goal = normalizeCodexThreadGoal(res?.goal);
+    if (!goal) throw new Error("thread/goal/set returned no goal");
+    return goal;
+  },
+
+  async clearGoal(conn, threadId) {
+    const res = (await conn.request("thread/goal/clear", {
+      threadId,
+      origin: "user",
+    })) as { cleared?: boolean };
+    return res?.cleared !== false;
+  },
+
+  async injectItems(conn, threadId, items) {
+    await conn.request("thread/inject_items", { threadId, items });
   },
 
   async listTurns(conn, threadId) {

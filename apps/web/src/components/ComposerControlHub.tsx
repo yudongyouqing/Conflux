@@ -6,19 +6,23 @@ import type {
   CodexExperimentalFeature,
   CodexPermissionProfile,
   CodexPluginSummary,
+  CodexThreadGoalStatus,
   RuntimeHookEntry,
   RuntimeSkillInfo,
+  ThreadGoalInfo,
   WindowsSandboxReadinessState,
 } from "@conflux/shared";
 import {
   Archive,
   ArchiveRestore,
+  Crosshair,
   FolderPlus,
   GitFork,
   Loader2,
   RefreshCw,
   SlidersHorizontal,
   SquareCode,
+  Syringe,
   Tag,
   TerminalSquare,
   Trash2,
@@ -47,6 +51,22 @@ const THINKING_BUDGET_PRESETS: Array<{ value: number | null; label: string; key:
   { value: 16384, label: "16k", key: "16384" },
   { value: 32768, label: "32k", key: "32768" },
 ];
+
+/** Goal lifecycle states exposed for manual control (Codex reports more). */
+const GOAL_STATUS_OPTIONS: Array<{ value: CodexThreadGoalStatus; label: string }> = [
+  { value: "active", label: "进行中" },
+  { value: "paused", label: "已暂停" },
+  { value: "complete", label: "已完成" },
+];
+
+const GOAL_STATUS_LABELS: Record<CodexThreadGoalStatus, string> = {
+  active: "进行中",
+  paused: "已暂停",
+  blocked: "受阻",
+  usageLimited: "用量受限",
+  budgetLimited: "预算受限",
+  complete: "已完成",
+};
 
 interface ComposerControlHubProps {
   thread: AgentThread;
@@ -120,6 +140,12 @@ export function ComposerControlHub({
   const [revertTurns, setRevertTurns] = useState(1);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteWithWorktree, setDeleteWithWorktree] = useState(false);
+  // Codex native goal & context injection state
+  const [goalInfo, setGoalInfo] = useState<ThreadGoalInfo | null>(null);
+  const [goalObjective, setGoalObjective] = useState("");
+  const [goalStatus, setGoalStatus] = useState<CodexThreadGoalStatus>("active");
+  const [goalBudget, setGoalBudget] = useState("");
+  const [injectText, setInjectText] = useState("");
 
   const isClaude = thread.runtime === "claude";
   const isCodex = thread.runtime === "codex";
@@ -170,6 +196,11 @@ export function ComposerControlHub({
     setRevertTurns(1);
     setDeleteArmed(false);
     setDeleteWithWorktree(false);
+    setGoalInfo(null);
+    setGoalObjective("");
+    setGoalStatus("active");
+    setGoalBudget("");
+    setInjectText("");
   }, [thread.id]);
 
   useEffect(() => {
@@ -224,6 +255,29 @@ export function ComposerControlHub({
       cancelled = true;
     };
   }, [open, live, tab, isClaude, isCodex, thread.id]);
+
+  // Lazy-fetch the native Codex goal when the session tab opens on a live thread.
+  useEffect(() => {
+    if (!open || !live || tab !== "session" || !isCodex) return;
+    let cancelled = false;
+    void api
+      .getThreadGoal(thread.id)
+      .then((res) => {
+        if (cancelled) return;
+        setGoalInfo(res.goal);
+        if (res.goal) {
+          setGoalObjective(res.goal.objective);
+          setGoalStatus(res.goal.status);
+          setGoalBudget(res.goal.token_budget !== null ? String(res.goal.token_budget) : "");
+        }
+      })
+      .catch(() => {
+        // The section simply renders its empty state.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, live, tab, isCodex, thread.id]);
 
   const refreshThread = () => {
     void qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
@@ -358,6 +412,56 @@ export function ComposerControlHub({
       await api.startThreadReview(thread.id, target);
       setOpen(false);
     });
+
+  const saveGoal = () =>
+    void run("goal-save", async () => {
+      const budgetRaw = goalBudget.trim();
+      const budgetNum = budgetRaw ? Number(budgetRaw) : null;
+      if (budgetRaw && (!Number.isInteger(budgetNum) || (budgetNum ?? 0) < 0)) {
+        setError("Token 预算须为非负整数");
+        return;
+      }
+      const res = await api.setThreadGoal(thread.id, {
+        objective: goalObjective.trim() || null,
+        status: goalStatus,
+        token_budget: budgetNum,
+      });
+      if (!res.supported) {
+        setNotice("当前会话不支持原生会话目标");
+        return;
+      }
+      setGoalInfo(res.goal);
+      setNotice(res.goal ? "会话目标已保存" : "会话目标已更新");
+    });
+
+  const clearGoal = () =>
+    void run("goal-clear", async () => {
+      const res = await api.clearThreadGoal(thread.id);
+      if (!res.supported) {
+        setNotice("当前会话不支持原生会话目标");
+        return;
+      }
+      setGoalInfo(null);
+      setGoalObjective("");
+      setGoalStatus("active");
+      setGoalBudget("");
+      setNotice(res.cleared ? "会话目标已清除" : "当前没有设置会话目标");
+    });
+
+  const injectContext = () => {
+    const text = injectText.trim();
+    if (!text) return;
+    void run("inject", async () => {
+      const res = await api.injectThreadContext(thread.id, text);
+      if (!res.supported) {
+        setNotice("当前会话不支持注入上下文");
+        return;
+      }
+      // Cleared only after the server accepted it.
+      setInjectText("");
+      setNotice("上下文已注入，下轮对话生效");
+    });
+  };
 
   return (
     <>
@@ -1376,9 +1480,116 @@ export function ComposerControlHub({
               </div>
             )}
 
-            {/* Codex native shell & code review */}
+            {/* Codex native goal, context injection, shell & code review */}
             {isCodex && live && (
               <div className="space-y-2 border-t border-line pt-2.5">
+                <div className="space-y-1.5" data-testid="codex-goal-section">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-ink-muted">
+                      <Crosshair className="h-3.5 w-3.5" />
+                      <span>会话目标</span>
+                    </div>
+                    {goalInfo && (
+                      <span
+                        className="shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 text-accent"
+                        data-testid="codex-goal-status-badge"
+                      >
+                        {GOAL_STATUS_LABELS[goalInfo.status]}
+                        {goalInfo.token_budget !== null
+                          ? ` · ${goalInfo.tokens_used.toLocaleString()}/${goalInfo.token_budget.toLocaleString()} tok`
+                          : ` · ${goalInfo.tokens_used.toLocaleString()} tok`}
+                      </span>
+                    )}
+                  </div>
+                  {goalInfo && (
+                    <div className="truncate text-ink-faint" title={goalInfo.objective}>
+                      {goalInfo.objective}
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    data-testid="codex-goal-objective-input"
+                    value={goalObjective}
+                    maxLength={2000}
+                    onChange={(e) => setGoalObjective(e.target.value)}
+                    placeholder="目标描述（Objective），Codex 会围绕它推进"
+                    className="h-7 w-full rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      data-testid="codex-goal-status-select"
+                      aria-label="目标状态"
+                      value={goalStatus}
+                      disabled={busy !== null}
+                      onChange={(e) => setGoalStatus(e.target.value as CodexThreadGoalStatus)}
+                      className="h-7 shrink-0 rounded-lg border border-line-strong bg-surface px-1.5 text-ink focus:border-ink focus:outline-none"
+                    >
+                      {!GOAL_STATUS_OPTIONS.some((opt) => opt.value === goalStatus) && (
+                        <option value={goalStatus}>{GOAL_STATUS_LABELS[goalStatus]}</option>
+                      )}
+                      {GOAL_STATUS_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      data-testid="codex-goal-budget-input"
+                      value={goalBudget}
+                      min={0}
+                      onChange={(e) => setGoalBudget(e.target.value)}
+                      placeholder="Token 预算（可选）"
+                      className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="codex-goal-save-btn"
+                      disabled={busy !== null || !goalObjective.trim()}
+                      onClick={saveGoal}
+                      className="h-7 shrink-0 rounded-lg border border-line-strong bg-paper px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                    >
+                      {busy === "goal-save" ? "保存中…" : "保存"}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="codex-goal-clear-btn"
+                      disabled={busy !== null || !goalInfo}
+                      onClick={clearGoal}
+                      className="h-7 shrink-0 rounded-lg border border-line bg-surface px-2.5 text-ink-muted hover:text-danger disabled:opacity-45"
+                    >
+                      清除
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Syringe className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                  <input
+                    type="text"
+                    data-testid="codex-inject-input"
+                    value={injectText}
+                    onChange={(e) => setInjectText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && injectText.trim()) {
+                        e.preventDefault();
+                        injectContext();
+                      }
+                    }}
+                    placeholder="注入上下文（下轮生效），回车注入"
+                    className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="codex-inject-btn"
+                    disabled={busy !== null || !injectText.trim()}
+                    onClick={injectContext}
+                    className="h-7 shrink-0 rounded-lg border border-line-strong bg-paper px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                  >
+                    {busy === "inject" ? "注入中…" : "注入"}
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1.5">
                   <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                   <input

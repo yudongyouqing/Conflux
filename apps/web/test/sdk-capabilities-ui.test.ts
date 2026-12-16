@@ -39,6 +39,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { LiveActivityDock, deriveLiveActivity } = await import("../src/components/LiveActivityDock.tsx");
+const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
 const {
   contextUsageTone,
   formatResetCountdown,
@@ -1253,5 +1254,142 @@ describe("image attachments in the composer", () => {
     assert.equal(Boolean(view2.queryByTestId("composer-attach-btn")), false);
     assert.equal(Boolean(view2.queryByTestId("composer-attach-input")), false);
     view2.unmount();
+  });
+});
+
+describe("Codex native thread goal & context injection (ComposerControlHub session tab)", () => {
+  const goalPayload = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    objective: "完成发布",
+    status: "active",
+    token_budget: 50000,
+    tokens_used: 1200,
+    time_used_seconds: 30,
+    created_at: 1700000000,
+    updated_at: 1700000123,
+    ...overrides,
+  });
+
+  it("renders the goal section only for live Codex threads and round-trips set/clear/inject", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, goal: goalPayload() });
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, goal: goalPayload(call.body as Record<string, unknown>) });
+      }
+      if (call.method === "DELETE" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, cleared: true });
+      }
+      if (call.method === "POST" && call.url.endsWith(`/threads/${TID}/inject`)) {
+        return json({ thread_id: TID, supported: true, ok: true });
+      }
+      return undefined;
+    });
+
+    // Claude threads never see the Codex goal controls.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    assert.equal(screen.queryByTestId("codex-goal-section"), null, "claude threads have no goal section");
+    assert.equal(screen.queryByTestId("codex-inject-input"), null, "claude threads have no inject input");
+    cleanup();
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    await screen.findByTestId("codex-goal-section");
+
+    // The loaded goal hydrates the editor: objective text + status badge.
+    await waitFor(() =>
+      assert.equal(
+        (screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value,
+        "完成发布",
+      ),
+    );
+    assert.ok(screen.getByTestId("codex-goal-status-badge").textContent?.includes("进行中"));
+
+    // Editing + save PUTs objective, status and token budget together.
+    fireEvent.change(screen.getByTestId("codex-goal-objective-input"), { target: { value: "冲刺发布" } });
+    fireEvent.change(screen.getByTestId("codex-goal-status-select"), { target: { value: "paused" } });
+    fireEvent.change(screen.getByTestId("codex-goal-budget-input"), { target: { value: "80000" } });
+    fireEvent.click(screen.getByTestId("codex-goal-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/goal`)).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/goal`))?.body,
+      { objective: "冲刺发布", status: "paused", token_budget: 80000 },
+    );
+
+    // Clear removes the goal server-side and resets the editor.
+    fireEvent.click(screen.getByTestId("codex-goal-clear-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "DELETE" && c.url.endsWith(`/threads/${TID}/goal`)).length,
+        1,
+      ),
+    );
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value, ""),
+    );
+
+    // Context injection posts the typed text once and clears the input on success.
+    fireEvent.change(screen.getByTestId("codex-inject-input"), { target: { value: "记住：npm test" } });
+    fireEvent.click(screen.getByTestId("codex-inject-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "POST" && c.url.endsWith(`/threads/${TID}/inject`)).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.method === "POST" && c.url.endsWith(`/threads/${TID}/inject`))?.body,
+      { text: "记住：npm test" },
+    );
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-inject-input") as HTMLInputElement).value, ""),
+    );
+  });
+
+  it("keeps the goal section in its empty state when the runtime cannot answer", async () => {
+    mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: false, goal: null });
+      }
+      return undefined;
+    });
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    await screen.findByTestId("codex-goal-section");
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value, ""),
+    );
+    // Nothing to clear yet, so the clear control stays disabled.
+    assert.equal((screen.getByTestId("codex-goal-clear-btn") as HTMLButtonElement).disabled, true);
   });
 });

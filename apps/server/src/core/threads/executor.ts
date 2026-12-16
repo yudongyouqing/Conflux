@@ -10,6 +10,7 @@ import {
   type ApprovalMode,
   type CliModelOption,
   type CodexConfigEdit,
+  type CodexThreadGoalStatus,
   type ElicitationAction,
   type ForkHandoffResult,
   type LiveBackgroundTask,
@@ -34,8 +35,12 @@ import {
   type ThreadElicitation,
   type ThreadEventType,
   type ThreadForkResponse,
+  type ThreadGoalClearResponse,
+  type ThreadGoalInfo,
+  type ThreadGoalResponse,
   type ThreadGuardianApproveResponse,
   type ThreadHooksResponse,
+  type ThreadInjectResponse,
   type ThreadLiveFrame,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
@@ -84,7 +89,7 @@ import type {
   RuntimeAdapter,
   TurnEmbeddedContext,
 } from "../managed/adapter.js";
-import { codexAdapter } from "../managed-codex/adapter.js";
+import { codexAdapter, codexInjectTextItems, isUnsupportedCodexRpc } from "../managed-codex/adapter.js";
 import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
 import { sanitizeElicitationContent, sanitizeFlagSettings } from "../managed-claude/sdk-connection.js";
 import {
@@ -1921,6 +1926,27 @@ export class ThreadManager {
         return { thread_id: threadId, supported: true, info, sessions };
       }
     }
+    // Live Codex sessions answer through thread/read (+ best-effort thread/list)
+    // instead of an offline SDK store; null means the vintage cannot answer.
+    if (live && live.adapter.getProviderSessionInfo) {
+      try {
+        const res = await live.adapter.getProviderSessionInfo(
+          live.proc.conn,
+          live.providerThreadId,
+          { cwd: thread.workdir },
+        );
+        if (res) {
+          return {
+            thread_id: threadId,
+            supported: true,
+            info: res.info,
+            ...(res.sessions ? { sessions: res.sessions } : {}),
+          };
+        }
+      } catch {
+        // fall through to the unsupported answer below
+      }
+    }
     const providerId = thread.provider_thread_id;
     if (!providerId || thread.runtime !== "claude") {
       return { thread_id: threadId, supported: false, info: null };
@@ -3009,18 +3035,43 @@ export class ThreadManager {
     if (!thread) throw errorWithStatus("thread not found", 404);
     // Sync archive/unarchive on a live provider connection BEFORE stopThread
     // tears down the transport (Codex thread/archive requires a live RPC pipe).
+    // Boolean-returning archive methods report an unsupported vintage as `false`
+    // instead of throwing, so the Conflux DB archive below never fails on it.
     const liveBeforeStop = this.live.get(threadId);
     let syncedOnLive = false;
-    if (liveBeforeStop && liveBeforeStop.adapter.setSessionArchived) {
-      syncedOnLive = true;
-      try {
-        await liveBeforeStop.adapter.setSessionArchived(
-          liveBeforeStop.proc.conn,
-          liveBeforeStop.providerThreadId,
-          archived,
-        );
-      } catch (err) {
-        logSessionSyncFailure("archive", threadId, err);
+    if (liveBeforeStop) {
+      const archiveRpc = archived
+        ? liveBeforeStop.adapter.archiveProviderSession
+        : liveBeforeStop.adapter.unarchiveProviderSession;
+      if (archiveRpc) {
+        syncedOnLive = true;
+        try {
+          const ok = await archiveRpc.call(
+            liveBeforeStop.adapter,
+            liveBeforeStop.proc.conn,
+            liveBeforeStop.providerThreadId,
+          );
+          if (!ok) {
+            logSessionSyncFailure(
+              "archive",
+              threadId,
+              new Error(`provider ${archived ? "archive" : "unarchive"} rpc unsupported`),
+            );
+          }
+        } catch (err) {
+          logSessionSyncFailure("archive", threadId, err);
+        }
+      } else if (liveBeforeStop.adapter.setSessionArchived) {
+        syncedOnLive = true;
+        try {
+          await liveBeforeStop.adapter.setSessionArchived(
+            liveBeforeStop.proc.conn,
+            liveBeforeStop.providerThreadId,
+            archived,
+          );
+        } catch (err) {
+          logSessionSyncFailure("archive", threadId, err);
+        }
       }
     }
     if (archived && this.live.has(threadId)) {
@@ -3100,6 +3151,136 @@ export class ThreadManager {
       payload: { action: "turns_reverted", reverted_turns: count },
     });
     return { ok: true, supported: true, reverted_turns: count };
+  }
+
+  /** Read the native Codex thread goal (`thread/goal/get`). */
+  async getThreadGoal(threadId: string): Promise<ThreadGoalResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.getGoal) {
+      return { thread_id: threadId, supported: false, goal: null };
+    }
+    try {
+      const goal = await live.adapter.getGoal(live.proc.conn, live.providerThreadId);
+      return { thread_id: threadId, supported: true, goal };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, goal: null };
+      }
+      throw errorWithStatus(`读取会话目标失败：${errText(err)}`, 409);
+    }
+  }
+
+  /**
+   * Set or update the native Codex thread goal (`thread/goal/set`). The adapter
+   * stamps the mandatory `origin: "user"` provenance on the wire request.
+   */
+  async setThreadGoal(
+    threadId: string,
+    input: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
+  ): Promise<ThreadGoalResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const objective =
+      input.objective === undefined ? undefined : input.objective === null ? null : input.objective.trim();
+    if (objective !== undefined && objective !== null && !objective) {
+      throw errorWithStatus("objective 不能为空字符串", 400);
+    }
+    if (objective !== undefined && objective !== null && objective.length > 2000) {
+      throw errorWithStatus("objective 过长（最多 2000 字符）", 400);
+    }
+    const budget = input.token_budget;
+    if (
+      budget !== undefined &&
+      budget !== null &&
+      (typeof budget !== "number" || !Number.isInteger(budget) || budget < 0)
+    ) {
+      throw errorWithStatus("token_budget 必须为非负整数或 null", 400);
+    }
+    if (objective === undefined && input.status === undefined && budget === undefined) {
+      throw errorWithStatus("至少提供 objective、status 或 token_budget 之一", 400);
+    }
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.setGoal) {
+      return { thread_id: threadId, supported: false, goal: null };
+    }
+    let goal: ThreadGoalInfo;
+    try {
+      goal = await live.adapter.setGoal(live.proc.conn, live.providerThreadId, {
+        ...(objective !== undefined ? { objective } : {}),
+        ...(input.status ? { status: input.status } : {}),
+        ...(budget !== undefined ? { tokenBudget: budget } : {}),
+      });
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, goal: null };
+      }
+      throw errorWithStatus(`保存会话目标失败：${errText(err)}`, 409);
+    }
+    return { thread_id: threadId, supported: true, goal };
+  }
+
+  /** Clear the native Codex thread goal (`thread/goal/clear`). */
+  async clearThreadGoal(threadId: string): Promise<ThreadGoalClearResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.clearGoal) {
+      return { thread_id: threadId, supported: false, cleared: false };
+    }
+    try {
+      const cleared = await live.adapter.clearGoal(live.proc.conn, live.providerThreadId);
+      return { thread_id: threadId, supported: true, cleared };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, cleared: false };
+      }
+      throw errorWithStatus(`清除会话目标失败：${errText(err)}`, 409);
+    }
+  }
+
+  /**
+   * Inject live context text into the running Codex thread
+   * (`thread/inject_items`): the text rides the next model request without
+   * starting a turn. A persisted `inject` status event keeps the audit trail.
+   */
+  async injectThreadContext(threadId: string, text: string): Promise<ThreadInjectResponse> {
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) throw errorWithStatus("text is required", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.injectItems) {
+      return { thread_id: threadId, supported: false, ok: false };
+    }
+    try {
+      await live.adapter.injectItems(
+        live.proc.conn,
+        live.providerThreadId,
+        codexInjectTextItems(clean),
+      );
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, ok: false };
+      }
+      throw errorWithStatus(`注入上下文失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: {
+        phase: "inject",
+        text: `已注入上下文（${clean.length} 字符）：${clipTail(clean, 200).text}`,
+      },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, ok: true };
   }
 
   /** Run a shell command through the provider thread's own shell (Codex). */

@@ -4,6 +4,7 @@ import {
   PROMPT_ATTACHMENT_MAX_BYTES,
   type ApprovalMode,
   type CodexConfigEdit,
+  type CodexThreadGoalStatus,
   type GitStatusResponse,
   type ManagedDeliveryMode,
   type PromptAttachment,
@@ -968,6 +969,75 @@ export function registerThreadRoutes(
       return reply.send({
         thread: await requireManager().setThreadArchived(req.params.id, req.body.archived),
       });
+    },
+  );
+
+  // ---- Codex native thread goal (thread/goal/get|set|clear) ----
+  const GOAL_STATUSES: CodexThreadGoalStatus[] = [
+    "active",
+    "paused",
+    "blocked",
+    "usageLimited",
+    "budgetLimited",
+    "complete",
+  ];
+
+  app.get<{ Params: { id: string } }>("/threads/:id/goal", async (req, reply) =>
+    reply.send(await requireManager().getThreadGoal(req.params.id)),
+  );
+
+  app.put<{
+    Params: { id: string };
+    Body: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null };
+  }>("/threads/:id/goal", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改会话目标");
+    }
+    const body = req.body ?? {};
+    if (
+      body.objective !== undefined &&
+      body.objective !== null &&
+      typeof body.objective !== "string"
+    ) {
+      return sendHttpError(reply, 400, "objective 必须为字符串或 null");
+    }
+    if (body.status !== undefined && body.status !== null && !GOAL_STATUSES.includes(body.status)) {
+      return sendHttpError(reply, 400, `status 必须为 ${GOAL_STATUSES.join(" | ")} 或 null`);
+    }
+    if (
+      body.token_budget !== undefined &&
+      body.token_budget !== null &&
+      (typeof body.token_budget !== "number" || !Number.isInteger(body.token_budget) || body.token_budget < 0)
+    ) {
+      return sendHttpError(reply, 400, "token_budget 必须为非负整数或 null");
+    }
+    return reply.send(
+      await requireManager().setThreadGoal(req.params.id, {
+        ...(body.objective !== undefined ? { objective: body.objective } : {}),
+        ...(body.status !== undefined ? { status: body.status } : {}),
+        ...(body.token_budget !== undefined ? { token_budget: body.token_budget } : {}),
+      }),
+    );
+  });
+
+  app.delete<{ Params: { id: string } }>("/threads/:id/goal", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可清除会话目标");
+    }
+    return reply.send(await requireManager().clearThreadGoal(req.params.id));
+  });
+
+  // ---- Codex live context injection (thread/inject_items) ----
+  app.post<{ Params: { id: string }; Body: { text?: string } }>(
+    "/threads/:id/inject",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可注入上下文");
+      }
+      if (typeof req.body?.text !== "string" || !req.body.text.trim()) {
+        return sendHttpError(reply, 400, "text is required");
+      }
+      return reply.send(await requireManager().injectThreadContext(req.params.id, req.body.text));
     },
   );
 

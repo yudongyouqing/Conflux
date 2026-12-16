@@ -5,6 +5,7 @@ import type {
   CodexExperimentalFeature,
   CodexPermissionProfile,
   CodexPluginSummary,
+  CodexThreadGoalStatus,
   ElicitationAction,
   PromptAttachmentMimeType,
   ProviderTurnItemEntry,
@@ -22,6 +23,7 @@ import type {
   ThreadAuthMethodInfo,
   ThreadContextUsage,
   ThreadElicitation,
+  ThreadGoalInfo,
   ThreadReviewTarget,
   ThreadRewindFilesResponse,
   ThreadSettingsSource,
@@ -637,6 +639,27 @@ export interface RuntimeAdapter {
   /** Archive or unarchive the provider-side thread through the live connection. */
   setSessionArchived?(conn: AdapterConnection, providerThreadId: string, archived: boolean): Promise<void>;
 
+  /**
+   * Archive the provider-side thread natively (Codex `thread/archive`). True on
+   * success; false when the app-server build predates the RPC so the caller can
+   * degrade without treating it as a hard failure.
+   */
+  archiveProviderSession?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Unarchive the provider-side thread natively (Codex `thread/unarchive`); see `archiveProviderSession`. */
+  unarchiveProviderSession?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /**
+   * Authoritative session metadata for one provider thread through the live
+   * connection (Codex `thread/read` + best-effort `thread/list`). Null when the
+   * runtime cannot answer (unsupported RPC vintage).
+   */
+  getProviderSessionInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts?: { cwd?: string },
+  ): Promise<{ info: ProviderSessionSummary | null; sessions?: ProviderSessionSummary[] } | null>;
+
   /** Delete the provider-side session/thread through the live connection. */
   deleteSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
 
@@ -645,6 +668,34 @@ export interface RuntimeAdapter {
    * (Codex `thread/revert`). Does not revert local file changes.
    */
   revertThread?(conn: AdapterConnection, providerThreadId: string, beforeTurnId: string): Promise<void>;
+
+  /** Read the thread's native goal (Codex `thread/goal/get`); null when none is set. */
+  getGoal?(conn: AdapterConnection, providerThreadId: string): Promise<ThreadGoalInfo | null>;
+
+  /**
+   * Set or update the thread's native goal (Codex `thread/goal/set`). The
+   * adapter is responsible for stamping the mandatory `origin: "user"`
+   * provenance on the wire request.
+   */
+  setGoal?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    input: {
+      objective?: string | null;
+      status?: CodexThreadGoalStatus | null;
+      tokenBudget?: number | null;
+    },
+  ): Promise<ThreadGoalInfo>;
+
+  /** Clear the thread's native goal (Codex `thread/goal/clear`, `origin: "user"`). */
+  clearGoal?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Inject context items into the live thread's next request (Codex `thread/inject_items`). */
+  injectItems?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    items: Array<Record<string, unknown>>,
+  ): Promise<void>;
 
   /** Turn ids of the provider thread, newest first; used to anchor reverts. */
   listTurns?(conn: AdapterConnection, providerThreadId: string): Promise<string[] | null>;

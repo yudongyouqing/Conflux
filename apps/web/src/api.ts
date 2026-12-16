@@ -92,6 +92,9 @@ import {
   type ThreadEvent,
   type ThreadExportResponse,
   type ThreadForkResponse,
+  type ThreadGoalClearResponse,
+  type ThreadGoalResponse,
+  type ThreadInjectResponse,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
   type ThreadMcpResourceResponse,
@@ -114,6 +117,7 @@ import {
   type ThreadProviderTurnsResponse,
   type ThreadResetCreditResponse,
   type ThreadRuntimeSkillsResponse,
+  type CodexThreadGoalStatus,
   type ThreadWindowsSandboxResponse,
   type CodexConfigEdit,
   type ProviderSessionInfoResponse,
@@ -321,6 +325,22 @@ export const api = {
     request<ThreadReviewResponse>(`/threads/${id}/review`, {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+  getThreadGoal: (id: string) => request<ThreadGoalResponse>(`/threads/${id}/goal`),
+  setThreadGoal: (
+    id: string,
+    body: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
+  ) =>
+    request<ThreadGoalResponse>(`/threads/${id}/goal`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearThreadGoal: (id: string) =>
+    request<ThreadGoalClearResponse>(`/threads/${id}/goal`, { method: "DELETE" }),
+  injectThreadContext: (id: string, text: string) =>
+    request<ThreadInjectResponse>(`/threads/${id}/inject`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
     }),
   setThreadThinking: (
     id: string,

@@ -938,6 +938,48 @@ export interface ThreadReinitializeResponse {
   message?: string | null;
 }
 
+/** Lifecycle status of a Codex native thread goal (`ThreadGoal.status`). */
+export type CodexThreadGoalStatus =
+  | "active"
+  | "paused"
+  | "blocked"
+  | "usageLimited"
+  | "budgetLimited"
+  | "complete";
+
+/** Native Codex thread goal (`thread/goal/get|set|clear`) on the shared wire shape. */
+export interface ThreadGoalInfo {
+  objective: string;
+  status: CodexThreadGoalStatus;
+  token_budget: number | null;
+  tokens_used: number;
+  time_used_seconds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Result of reading one thread's native goal (`GET /threads/:id/goal`). */
+export interface ThreadGoalResponse {
+  thread_id: string;
+  supported: boolean;
+  goal: ThreadGoalInfo | null;
+}
+
+/** Result of clearing one thread's native goal (`DELETE /threads/:id/goal`). */
+export interface ThreadGoalClearResponse {
+  thread_id: string;
+  supported: boolean;
+  cleared: boolean;
+}
+
+/** Result of injecting live context into a thread (`POST /threads/:id/inject`). */
+export interface ThreadInjectResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
+}
+
 /**
  * High-frequency progress frame (token deltas, command output, tool ticks) that
  * travels over live SSE only and is never written to the persisted event log —

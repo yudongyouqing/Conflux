@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { WEB_CONSOLE_ID } from "@conflux/shared";
-import { codexAdapter } from "../core/managed-codex/adapter.js";
+import { codexAdapter, codexInjectTextItems } from "../core/managed-codex/adapter.js";
 import { normalizeNotification } from "../core/managed-codex/events.js";
 import type { ManagedConnection, ManagedProcessLike, RuntimeAdapter } from "../core/managed/adapter.js";
 import type { RpcHandlers } from "../core/managed-codex/rpc.js";
@@ -24,9 +24,11 @@ async function getFreePort(): Promise<number> {
   });
 }
 
-function createFakeCodexAdapter() {
+function createFakeCodexAdapter(opts: { unsupported?: string[] } = {}) {
   const requests: Array<{ method: string; params: unknown }> = [];
   let activeHandlers: RpcHandlers | null = null;
+  // Server-side state for the native goal RPCs (thread/goal/get|set|clear).
+  let goal: Record<string, unknown> | null = null;
 
   const adapter: RuntimeAdapter = {
     ...codexAdapter,
@@ -40,6 +42,9 @@ function createFakeCodexAdapter() {
         generation: 1,
         async request(method: string, params?: unknown) {
           requests.push({ method, params });
+          if (opts.unsupported?.includes(method)) {
+            throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
+          }
           switch (method) {
             case "initialize":
               return { userAgent: "codex-test/0.177.4" };
@@ -193,6 +198,67 @@ function createFakeCodexAdapter() {
                 data: [{ id: "app-gh", name: "GitHub", description: "GH connector", isAccessible: true, isEnabled: true }],
                 nextCursor: null,
               };
+            case "thread/archive":
+            case "thread/unarchive":
+              return {};
+            case "thread/read": {
+              const p = params as { threadId?: string };
+              return {
+                thread: {
+                  id: p.threadId,
+                  name: "官方联调会话",
+                  preview: "先跑一次全量测试",
+                  cwd: "/tmp/repo",
+                  gitInfo: { branch: "feat/codex-governance" },
+                  createdAt: 1700000000,
+                  updatedAt: 1700000123,
+                },
+              };
+            }
+            case "thread/list":
+              return {
+                data: [
+                  {
+                    id: "codex-thr-1",
+                    name: "官方联调会话",
+                    preview: "先跑一次全量测试",
+                    cwd: "/tmp/repo",
+                    gitInfo: { branch: "feat/codex-governance" },
+                    createdAt: 1700000000,
+                    updatedAt: 1700000123,
+                  },
+                  {
+                    id: "codex-thr-2",
+                    name: null,
+                    preview: "Sibling preview prompt",
+                    cwd: "/tmp/repo",
+                    createdAt: 1700000001,
+                    updatedAt: 1700000002,
+                  },
+                ],
+                nextCursor: null,
+              };
+            case "thread/goal/get":
+              return { goal };
+            case "thread/goal/set": {
+              const p = params as Record<string, unknown>;
+              goal = {
+                threadId: p.threadId,
+                objective: p.objective,
+                status: p.status ?? "active",
+                tokenBudget: p.tokenBudget ?? null,
+                tokensUsed: 4321,
+                timeUsedSeconds: 120,
+                createdAt: 1700000000,
+                updatedAt: 1700000123,
+              };
+              return { goal };
+            }
+            case "thread/goal/clear":
+              goal = null;
+              return { cleared: true };
+            case "thread/inject_items":
+              return {};
             default:
               return {};
           }
@@ -262,6 +328,26 @@ test("Codex events: normalizes C1, C2, C3, C6, C7, C8 notifications cleanly", ()
   assert.equal(normalizeNotification("thread/unarchived", { threadId: "t1" })?.payload.noticeKind, "thread_unarchived");
   assert.equal(normalizeNotification("thread/deleted", { threadId: "t1" })?.payload.noticeKind, "thread_deleted");
   assert.equal(normalizeNotification("app/list/updated", {})?.payload.noticeKind, "app_list_updated");
+
+  const goalUpdated = normalizeNotification("thread/goal/updated", {
+    threadId: "t1",
+    goal: {
+      threadId: "t1",
+      objective: "Ship the release",
+      status: "budgetLimited",
+      tokenBudget: 100000,
+      tokensUsed: 100000,
+      timeUsedSeconds: 60,
+      createdAt: 1700000000,
+      updatedAt: 1700000123,
+    },
+  });
+  assert.equal(goalUpdated?.payload.phase, "goal_updated");
+  assert.equal((goalUpdated?.payload.goal as { objective?: string }).objective, "Ship the release");
+  assert.equal((goalUpdated?.payload.goal as { status?: string }).status, "budgetLimited");
+  assert.equal(normalizeNotification("thread/goal/cleared", { threadId: "t1" })?.payload.phase, "goal_cleared");
+  // A malformed/empty goal payload is dropped instead of polluting the timeline.
+  assert.equal(normalizeNotification("thread/goal/updated", { threadId: "t1", goal: null }), null);
 });
 
 test("HTTP & Executor: Codex C1-C8 routes, validation, console-only 403 gates, and notification sync", async () => {
@@ -490,6 +576,336 @@ test("HTTP & Executor: Codex C1-C8 routes, validation, console-only 403 gates, a
       body: JSON.stringify({ plugin_id: "codex.git" }),
     });
     assert.equal(uninstallRes.status, 200);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Codex thread governance: archive/unarchive sync, thread/read+list metadata, native goal & inject", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "codex-governance-"));
+  const fake = createFakeCodexAdapter();
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: { adapters: { codex: fake.adapter }, liveFrameIntervalMs: 0 },
+  });
+
+  const consoleHeaders = { "content-type": "application/json", "x-session-id": WEB_CONSOLE_ID };
+  const agentHeaders = { "content-type": "application/json", "x-session-id": "other-agent" };
+  // Fastify rejects an empty body when content-type is json, so DELETEs go bare.
+  const consoleDeleteHeaders = { "x-session-id": WEB_CONSOLE_ID };
+  const agentDeleteHeaders = { "x-session-id": "other-agent" };
+
+  try {
+    const created = await fetch(`${baseUrl}/threads`, {
+      method: "POST",
+      headers: consoleHeaders,
+      body: JSON.stringify({ runtime: "codex", workdir: dataDir }),
+    });
+    assert.equal(created.status, 201);
+    const thread = ((await created.json()) as { thread: { id: string } }).thread;
+
+    // thread/read (includeTurns: false) + thread/list metadata over the wire.
+    const providerSession = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/provider-session`, { headers: consoleHeaders })
+    ).json()) as {
+      supported: boolean;
+      info: {
+        session_id: string;
+        summary: string;
+        last_modified: number;
+        custom_title?: string;
+        first_prompt?: string;
+        git_branch?: string;
+        cwd?: string;
+      } | null;
+      sessions?: Array<{ session_id: string; summary: string; first_prompt?: string; last_modified: number }>;
+    };
+    assert.equal(providerSession.supported, true);
+    assert.equal(providerSession.info?.session_id, "codex-thr-1");
+    assert.equal(providerSession.info?.custom_title, "官方联调会话");
+    assert.equal(providerSession.info?.first_prompt, "先跑一次全量测试");
+    assert.equal(providerSession.info?.last_modified, 1700000123000, "Unix seconds normalized to ms");
+    assert.equal(providerSession.info?.git_branch, "feat/codex-governance");
+    const sibling = providerSession.sessions?.find((s) => s.session_id === "codex-thr-2");
+    assert.ok(sibling);
+    assert.equal(sibling.summary, "Sibling preview prompt", "untitled thread falls back to preview");
+    assert.equal(sibling.last_modified, 1700000002000);
+    const readReq = fake.requests.find((r) => r.method === "thread/read");
+    assert.deepEqual(readReq?.params, { threadId: "codex-thr-1", includeTurns: false });
+    const listReq = fake.requests.find((r) => r.method === "thread/list");
+    assert.deepEqual(listReq?.params, { cwd: dataDir, limit: 20, useStateDbOnly: true });
+
+    // Native goal: read (none yet), write with origin provenance, clear.
+    const goalEmpty = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, { headers: consoleHeaders })
+    ).json()) as { supported: boolean; goal: unknown };
+    assert.equal(goalEmpty.supported, true);
+    assert.equal(goalEmpty.goal, null);
+
+    const goalForbidden = await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+      method: "PUT",
+      headers: agentHeaders,
+      body: JSON.stringify({ objective: "x" }),
+    });
+    assert.equal(goalForbidden.status, 403);
+
+    const goalBadStatus = await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+      method: "PUT",
+      headers: consoleHeaders,
+      body: JSON.stringify({ objective: "x", status: "wat" }),
+    });
+    assert.equal(goalBadStatus.status, 400);
+    const goalBadBudget = await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+      method: "PUT",
+      headers: consoleHeaders,
+      body: JSON.stringify({ objective: "x", token_budget: 1.5 }),
+    });
+    assert.equal(goalBadBudget.status, 400);
+
+    const goalSet = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+        method: "PUT",
+        headers: consoleHeaders,
+        body: JSON.stringify({
+          objective: "完成 Codex 原生目标联调",
+          status: "paused",
+          token_budget: 120000,
+        }),
+      })
+    ).json()) as {
+      supported: boolean;
+      goal: { objective: string; status: string; token_budget: number | null; tokens_used: number } | null;
+    };
+    assert.equal(goalSet.supported, true);
+    assert.equal(goalSet.goal?.objective, "完成 Codex 原生目标联调");
+    assert.equal(goalSet.goal?.status, "paused");
+    assert.equal(goalSet.goal?.token_budget, 120000);
+    assert.equal(goalSet.goal?.tokens_used, 4321);
+    const goalSetReq = fake.requests.find((r) => r.method === "thread/goal/set");
+    assert.equal((goalSetReq?.params as { origin?: string })?.origin, "user", "goal/set must carry user provenance");
+
+    // Clearing token_budget explicitly sends tokenBudget: null so the server clears it.
+    const goalClearBudget = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+        method: "PUT",
+        headers: consoleHeaders,
+        body: JSON.stringify({ objective: "完成 Codex 原生目标联调", status: "active", token_budget: null }),
+      })
+    ).json()) as { supported: boolean; goal: { token_budget: number | null } | null };
+    assert.equal(goalClearBudget.supported, true);
+    assert.equal(goalClearBudget.goal?.token_budget, null);
+    const goalSetReqs = fake.requests.filter((r) => r.method === "thread/goal/set");
+    assert.equal((goalSetReqs[1]?.params as { tokenBudget?: unknown })?.tokenBudget, null);
+
+    // UTF-8 safety: clipping a 40KB CJK inject payload never splits a multi-byte char.
+    const bigCjkItems = codexInjectTextItems("中".repeat(12000));
+    const clippedText = ((bigCjkItems[0]?.content as Array<{ text?: string }>)?.[0]?.text) ?? "";
+    assert.ok(Buffer.byteLength(clippedText, "utf8") <= 32 * 1024);
+    assert.ok(!clippedText.includes("\uFFFD"), "UTF-8 boundary must not produce replacement chars");
+
+    // Runtime-pushed goal updates persist as replayable status events.
+    fake.emitNotification("thread/goal/updated", {
+      threadId: "codex-thr-1",
+      goal: {
+        threadId: "codex-thr-1",
+        objective: "完成 Codex 原生目标联调",
+        status: "active",
+        tokenBudget: 120000,
+        tokensUsed: 5000,
+        timeUsedSeconds: 42,
+        createdAt: 1700000000,
+        updatedAt: 1700000123,
+      },
+    });
+    const eventsAfterGoal = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/events?limit=100`, { headers: consoleHeaders })
+    ).json()) as { events: Array<{ type: string; payload: Record<string, unknown> }> };
+    const goalEvent = eventsAfterGoal.events.find((e) => e.payload.phase === "goal_updated");
+    assert.ok(goalEvent, "goal_updated event is persisted");
+    assert.equal((goalEvent.payload.goal as { status?: string }).status, "active");
+
+    const goalClearForbidden = await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+      method: "DELETE",
+      headers: agentDeleteHeaders,
+    });
+    assert.equal(goalClearForbidden.status, 403);
+    const goalCleared = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+        method: "DELETE",
+        headers: consoleDeleteHeaders,
+      })
+    ).json()) as { supported: boolean; cleared: boolean };
+    assert.equal(goalCleared.supported, true);
+    assert.equal(goalCleared.cleared, true);
+    const goalClearReq = fake.requests.find((r) => r.method === "thread/goal/clear");
+    assert.equal((goalClearReq?.params as { origin?: string })?.origin, "user", "goal/clear must carry user provenance");
+    fake.emitNotification("thread/goal/cleared", { threadId: "codex-thr-1" });
+    const eventsAfterClear = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/events?limit=100`, { headers: consoleHeaders })
+    ).json()) as { events: Array<{ payload: Record<string, unknown> }> };
+    assert.ok(eventsAfterClear.events.some((e) => e.payload.phase === "goal_cleared"));
+
+    // Live context injection: Responses-API message item + audit trail event.
+    const injectBlank = await fetch(`${baseUrl}/threads/${thread.id}/inject`, {
+      method: "POST",
+      headers: consoleHeaders,
+      body: JSON.stringify({ text: "   " }),
+    });
+    assert.equal(injectBlank.status, 400);
+    const injectForbidden = await fetch(`${baseUrl}/threads/${thread.id}/inject`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({ text: "note" }),
+    });
+    assert.equal(injectForbidden.status, 403);
+
+    const injectOk = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/inject`, {
+        method: "POST",
+        headers: consoleHeaders,
+        body: JSON.stringify({ text: "注意：运行 npm test 验证" }),
+      })
+    ).json()) as { supported: boolean; ok: boolean };
+    assert.equal(injectOk.supported, true);
+    assert.equal(injectOk.ok, true);
+    const injectReq = fake.requests.find((r) => r.method === "thread/inject_items");
+    assert.deepEqual(injectReq?.params, {
+      threadId: "codex-thr-1",
+      items: [
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "注意：运行 npm test 验证" }],
+        },
+      ],
+    });
+    const eventsAfterInject = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/events?limit=100`, { headers: consoleHeaders })
+    ).json()) as { events: Array<{ payload: Record<string, unknown> }> };
+    assert.ok(
+      eventsAfterInject.events.some((e) => e.payload.phase === "inject"),
+      "inject event is persisted",
+    );
+
+    // Archive/unarchive sync through the live pipe (unarchive first: the live
+    // process is torn down once the thread is archived).
+    const unarchiveRes = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/archive`, {
+        method: "POST",
+        headers: consoleHeaders,
+        body: JSON.stringify({ archived: false }),
+      })
+    ).json()) as { thread: { archived: boolean } };
+    assert.equal(unarchiveRes.thread.archived, false);
+    assert.deepEqual(fake.requests.find((r) => r.method === "thread/unarchive")?.params, {
+      threadId: "codex-thr-1",
+    });
+
+    const archiveRes = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/archive`, {
+        method: "POST",
+        headers: consoleHeaders,
+        body: JSON.stringify({ archived: true }),
+      })
+    ).json()) as { thread: { archived: boolean } };
+    assert.equal(archiveRes.thread.archived, true);
+    assert.deepEqual(fake.requests.find((r) => r.method === "thread/archive")?.params, {
+      threadId: "codex-thr-1",
+    });
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Codex thread governance degrades gracefully when the app-server predates the RPCs", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "codex-governance-old-"));
+  const unsupported = [
+    "thread/archive",
+    "thread/unarchive",
+    "thread/read",
+    "thread/list",
+    "thread/goal/get",
+    "thread/goal/set",
+    "thread/goal/clear",
+    "thread/inject_items",
+  ];
+  const fake = createFakeCodexAdapter({ unsupported });
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: { adapters: { codex: fake.adapter }, liveFrameIntervalMs: 0 },
+  });
+
+  const consoleHeaders = { "content-type": "application/json", "x-session-id": WEB_CONSOLE_ID };
+  const consoleDeleteHeaders = { "x-session-id": WEB_CONSOLE_ID };
+
+  try {
+    const created = await fetch(`${baseUrl}/threads`, {
+      method: "POST",
+      headers: consoleHeaders,
+      body: JSON.stringify({ runtime: "codex", workdir: dataDir }),
+    });
+    assert.equal(created.status, 201);
+    const thread = ((await created.json()) as { thread: { id: string } }).thread;
+
+    const providerSession = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/provider-session`, { headers: consoleHeaders })
+    ).json()) as { supported: boolean; info: unknown };
+    assert.equal(providerSession.supported, false);
+    assert.equal(providerSession.info, null);
+
+    const goal = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, { headers: consoleHeaders })
+    ).json()) as { supported: boolean; goal: unknown };
+    assert.equal(goal.supported, false);
+    assert.equal(goal.goal, null);
+
+    const goalSet = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+        method: "PUT",
+        headers: consoleHeaders,
+        body: JSON.stringify({ objective: "x" }),
+      })
+    ).json()) as { supported: boolean };
+    assert.equal(goalSet.supported, false);
+
+    const goalCleared = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/goal`, {
+        method: "DELETE",
+        headers: consoleDeleteHeaders,
+      })
+    ).json()) as { supported: boolean; cleared: boolean };
+    assert.equal(goalCleared.supported, false);
+    assert.equal(goalCleared.cleared, false);
+
+    const inject = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/inject`, {
+        method: "POST",
+        headers: consoleHeaders,
+        body: JSON.stringify({ text: "note" }),
+      })
+    ).json()) as { supported: boolean; ok: boolean };
+    assert.equal(inject.supported, false);
+    assert.equal(inject.ok, false);
+
+    // The Conflux DB archive NEVER fails just because the provider RPC is missing.
+    const archiveRes = await fetch(`${baseUrl}/threads/${thread.id}/archive`, {
+      method: "POST",
+      headers: consoleHeaders,
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(archiveRes.status, 200);
+    const archived = (await archiveRes.json()) as { thread: { archived: boolean } };
+    assert.equal(archived.thread.archived, true);
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true });
