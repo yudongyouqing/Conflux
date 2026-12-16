@@ -469,6 +469,17 @@ export interface RuntimeAdapter {
   /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
   reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
 
+  /**
+   * Re-send the session's initialize request on the live connection (Claude
+   * `Query.reinitialize()`): re-reads CLI config/hooks and refreshes init
+   * metadata. `ok: false` means the runtime advertised the call but refused it
+   * (e.g. an older CLI without the control method).
+   */
+  reinitialize?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ ok: boolean; message?: string }>;
+
   /** Runtime auth methods & logout capability (ACP D1 / Codex C1). */
   getAuthInfo?(
     conn: AdapterConnection,

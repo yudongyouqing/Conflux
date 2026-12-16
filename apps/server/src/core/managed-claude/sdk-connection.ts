@@ -14,6 +14,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import {
   splitModelEffort,
+  type CliModelOption,
   type RuntimeAgentInfo,
   type RuntimeMcpPermissionMode,
   type RuntimeMcpResourceContent,
@@ -407,6 +408,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private interruptRequested = false;
   private cachedCommands: SlashCommand[] = [];
   private cachedModels: string[] = [];
+  private cachedModelOptions: CliModelOption[] = [];
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
   private pendingElicitations = new Map<string, PendingElicitation>();
@@ -1061,7 +1063,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
           const list = await q.supportedModels();
           if (Array.isArray(list)) {
             const parsed = parseClaudeSdkModelList(list);
-            if (parsed.models.length > 0) this.cachedModels = parsed.models;
+            if (parsed.models.length > 0) {
+              this.cachedModels = parsed.models;
+              this.cachedModelOptions = parsed.modelOptions;
+            }
             if (!this.observedModel && parsed.defaultModel) {
               this.observedModel = parsed.defaultModel;
             }
@@ -1072,8 +1077,32 @@ export class ClaudeSdkConnection implements ManagedConnection {
       }
       return {
         models: this.cachedModels,
+        modelOptions: this.cachedModelOptions,
         activeModel: this.observedModel,
       };
+    }
+
+    if (method === "session/reinitialize") {
+      // A fresh initialize request (`Query.reinitialize()`): the CLI re-reads
+      // its config/hooks and answers with a fresh init payload whose model and
+      // command lists refresh the caches. The agent list is always fetched
+      // live through `session/agents`, so it needs no cache update here.
+      const init = await this.callSdk("reinitialize", (q) => q.reinitialize());
+      if (Array.isArray(init?.models)) {
+        const parsed = parseClaudeSdkModelList(init.models);
+        if (parsed.models.length > 0) {
+          this.cachedModels = parsed.models;
+          this.cachedModelOptions = parsed.modelOptions;
+        }
+      }
+      if (Array.isArray(init?.commands)) {
+        const next = init.commands.filter(
+          (c): c is SlashCommand =>
+            Boolean(c && typeof c === "object" && typeof (c as { name?: unknown }).name === "string"),
+        );
+        if (next.length > 0) this.cachedCommands = next;
+      }
+      return { ok: true };
     }
 
     if (method === "commands/list") {

@@ -595,6 +595,67 @@ describe("context usage gauge", () => {
     view.unmount();
   });
 
+  it("shows the Claude reinitialize control on live sessions and surfaces its result notice", async () => {
+    let reinitCalls = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: makeThread(), runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: true, usage });
+      if (call.url.endsWith("/reinitialize") && call.method === "POST") {
+        reinitCalls += 1;
+        return json({ thread_id: TID, supported: true, ok: true, message: "已重载 Claude 会话配置（reinitialize）" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const btn = screen.getByTestId("claude-reinitialize-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, false);
+    fireEvent.click(btn);
+    await waitFor(() => assert.equal(reinitCalls, 1));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("claude-reinitialize-notice").textContent ?? "", /已重载 Claude 会话配置/),
+    );
+    view.unmount();
+  });
+
+  it("enables AGY conversation compaction for stopped antigravity threads next to the connect action", async () => {
+    const stopped = makeThread({ runtime: "antigravity", live: false, state: "stopped", model: "gemini-4-carbon" });
+    let compactCalls = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: stopped, runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: false, usage: null });
+      if (call.url.endsWith("/compact") && call.method === "POST") {
+        compactCalls += 1;
+        return json({ supported: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [stopped] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.ok(view.getByTestId("context-usage-pill")));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const popover = screen.getByTestId("context-usage-popover");
+
+    // Both actions stay discoverable: wake the session OR compact it in place.
+    assert.ok(screen.getByTestId("context-activate-btn"));
+    const compactBtn = screen.getByTestId("context-compact-btn") as HTMLButtonElement;
+    assert.equal(compactBtn.disabled, false, "an AGY conversation compacts without a live session or usage data");
+    assert.equal(Boolean(screen.queryByTestId("claude-reinitialize-btn")), false, "reinitialize stays Claude-only");
+
+    fireEvent.click(compactBtn);
+    await waitFor(() => assert.equal(compactCalls, 1));
+    await waitFor(() => assert.match(popover.textContent ?? "", /已触发 Antigravity 原生上下文压缩/));
+    view.unmount();
+  });
+
   it("renders plan-limit meters with countdowns, credits surfaces, and consumes a reset credit", async () => {
     const resets5h = Date.now() + 2.5 * 3_600_000;
     const resets7d = Date.now() + 76 * 3_600_000;

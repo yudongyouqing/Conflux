@@ -98,6 +98,7 @@ import {
   type ThreadMcpServerActionResponse,
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
+  type ThreadReinitializeResponse,
   type ThreadReviewResponse,
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
@@ -984,6 +985,8 @@ export const api = {
     request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
   compactThread: (id: string) =>
     request<ThreadCompactResponse>(`/threads/${id}/compact`, { method: "POST" }),
+  reinitializeThread: (id: string) =>
+    request<ThreadReinitializeResponse>(`/threads/${id}/reinitialize`, { method: "POST" }),
   getThreadMcpServers: (id: string) =>
     request<ThreadMcpServersResponse>(`/threads/${id}/mcp-servers`),
   reconnectThreadMcpServer: (id: string, name: string) =>

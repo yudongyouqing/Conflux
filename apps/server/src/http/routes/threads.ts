@@ -830,6 +830,11 @@ export function registerThreadRoutes(
     reply.send(await requireManager().compactThread(req.params.id)),
   );
 
+  // ---- Claude session reinitialize (Query.reinitialize()) ----
+  app.post<{ Params: { id: string } }>("/threads/:id/reinitialize", async (req, reply) =>
+    reply.send(await requireManager().reinitializeThread(req.params.id)),
+  );
+
   app.get<{ Params: { id: string } }>("/threads/:id/mcp-servers", async (req, reply) =>
     reply.send(await requireManager().getRuntimeMcpServers(req.params.id)),
   );

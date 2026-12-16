@@ -9,6 +9,7 @@ import type {
   ThreadRateLimitInfo,
 } from "@conflux/shared";
 import { splitModelEffort } from "@conflux/shared";
+import { getDiscoveredModelContextWindow } from "../cli-probe.js";
 import { normalizeCodexRateLimitSnapshot } from "../managed-codex/rate-limits.js";
 
 const TAIL_READ_BYTES = 256 * 1024;
@@ -117,6 +118,13 @@ function inferContextWindow(
   const m = (model ?? "").toLowerCase();
   if (betas?.some((b) => b.includes("context-1m")) || m.includes("[1m]") || m.includes("1m")) {
     return 1_000_000;
+  }
+  // A window the runtime itself advertised for this model beats every guess;
+  // occupancy beyond it still means the real window is larger (1M behind a
+  // smaller advertised figure), so the escalation guard stays.
+  const discovered = getDiscoveredModelContextWindow(runtime, model);
+  if (discovered !== null) {
+    return observedTokens > discovered ? 1_000_000 : discovered;
   }
   if (runtime === "claude") {
     // Models like Claude 1M beta or compatible 1M proxies (e.g. GLM-5) exceed 200K.

@@ -50,6 +50,7 @@ import {
   type ThreadProviderTurnsResponse,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
+  type ThreadReinitializeResponse,
   type ThreadResetCreditResponse,
   type ThreadReviewResponse,
   type ThreadReviewTarget,
@@ -93,7 +94,7 @@ import {
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
 import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
-import { readAgyCliUsage, type AgyCliUsage } from "../managed-acp/agy-usage.js";
+import { compactAgyConversation, readAgyCliUsage, type AgyCliUsage } from "../managed-acp/agy-usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import { resolveRuntimeExecutable, type ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
@@ -276,6 +277,15 @@ export interface ThreadManagerOptions {
    * cache; tests inject a fake so no `agy` binary is ever spawned.
    */
   agyUsageReader?: (opts?: { executable?: string; force?: boolean }) => Promise<AgyCliUsage | null>;
+  /**
+   * Runner for `agy conversations compact --yes <id>` (used by idle AND stopped
+   * Antigravity threads). Defaults to the real CLI helper; tests inject a fake
+   * so no `agy` binary is ever spawned.
+   */
+  agyCompactRunner?: (
+    conversationId: string,
+    opts?: { executable?: string },
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -1388,15 +1398,20 @@ export class ThreadManager {
   }
 
   /**
-   * Compact the live session's context with the runtime's own mechanism.
+   * Compact the session's context with the runtime's own mechanism.
    * Codex exposes a control RPC; Claude compacts through its `/compact`
    * command, which has to run as a real turn so the executor keeps exclusive
-   * control of the session for as long as the compaction works.
+   * control of the session for as long as the compaction works. Antigravity
+   * shrinks the conversation through its own CLI, so idle/live AND
+   * stopped/observed threads can all compact.
    */
   async compactThread(threadId: string): Promise<{ supported: boolean; message: string }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
+    if (thread.runtime === "antigravity") {
+      return this.compactAgyThread(thread, live ?? null);
+    }
     if (!live) throw errorWithStatus("会话未运行，无法压缩上下文", 409);
     if (live.activeTurn || live.submitting) {
       throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再压缩上下文", 409);
@@ -1409,6 +1424,92 @@ export class ThreadManager {
       return { supported: true, message: "已触发 Claude 原生上下文压缩 (/compact)" };
     }
     throw errorWithStatus("当前运行时不支持原生上下文压缩", 409);
+  }
+
+  /**
+   * `agy conversations compact --yes <id>` works on the CLI's own conversation
+   * store, so the thread needs no live ACP session — only its conversation id.
+   */
+  private async compactAgyThread(
+    thread: AgentThread,
+    live: LiveThreadProcess | null,
+  ): Promise<{ supported: boolean; message: string }> {
+    if (live && (live.activeTurn || live.submitting)) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再压缩上下文", 409);
+    }
+    const conversationId = (
+      live?.providerThreadId ??
+      thread.provider_thread_id ??
+      thread.external_session_id ??
+      ""
+    ).trim();
+    if (!conversationId) {
+      return { supported: false, message: "当前 Antigravity 会话缺少会话 ID，无法压缩" };
+    }
+    const runner = this.opts.agyCompactRunner ?? compactAgyConversation;
+    let res: { ok: boolean; message: string };
+    try {
+      res = await runner(conversationId, {
+        executable: resolveRuntimeExecutable(this.db, "antigravity"),
+      });
+    } catch (err) {
+      throw errorWithStatus(`触发 Antigravity 会话压缩失败：${errText(err)}`, 409);
+    }
+    if (!res.ok) {
+      throw errorWithStatus(res.message, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId: thread.id,
+      runId: live?.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "compact", text: res.message },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live?.projectId ?? thread.project_id,
+      thread_id: thread.id,
+      payload: { event: ev },
+    });
+    return { supported: true, message: res.message };
+  }
+
+  /**
+   * Re-send the live session's initialize request (Claude `Query.reinitialize()`):
+   * the CLI re-reads its config/hooks and answers fresh init metadata. Only a
+   * live runtime that advertises the control method can answer.
+   */
+  async reinitializeThread(threadId: string): Promise<ThreadReinitializeResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        ok: false,
+        message: "会话未运行，无法重载会话配置",
+      };
+    }
+    if (live.activeTurn || live.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再重载会话", 409);
+    }
+    if (!live.adapter.reinitialize) {
+      return { thread_id: threadId, supported: false, ok: false, message: "当前运行时不支持会话重载" };
+    }
+    try {
+      const res = await live.adapter.reinitialize(live.proc.conn, live.providerThreadId);
+      // The init response refreshed the connection's model/option caches; let
+      // the executor's discovery layer pick them up (context windows included).
+      if (res.ok) void this.refreshDiscoveredModels(live);
+      return {
+        thread_id: threadId,
+        supported: true,
+        ok: res.ok,
+        ...(res.message ? { message: res.message } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`重载会话失败：${errText(err)}`, 409);
+    }
   }
 
   private async compactCodexThread(live: LiveThreadProcess): Promise<string> {

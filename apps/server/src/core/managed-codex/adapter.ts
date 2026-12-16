@@ -42,6 +42,7 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { normalizeNotification as normalizeCodexNotification, mergeFinalText } from "./events.js";
+import { parseCodexModelList, type CodexModelListEntry } from "../cli-probe.js";
 import { normalizeCodexRateLimitsResponse, normalizeCodexRateLimitWindow } from "./rate-limits.js";
 import { sanitizeApprovalPayload, type ApprovalKind } from "./approvals.js";
 
@@ -211,21 +212,17 @@ export const codexAdapter: RuntimeAdapter = {
   async discoverModels(conn) {
     try {
       const res = (await conn.request("model/list", {})) as {
-        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
-        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
+        data?: CodexModelListEntry[];
+        models?: CodexModelListEntry[];
       };
       const raw = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
-      const models: string[] = [];
-      let activeModel: string | null = null;
-      for (const item of raw) {
-        if (item?.hidden) continue;
-        const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
-        if (!id) continue;
-        models.push(id);
-        if (item.isDefault && !activeModel) activeModel = id;
-      }
-      if (models.length === 0 && !activeModel) return null;
-      return { models, activeModel };
+      const parsed = parseCodexModelList(raw);
+      if (parsed.models.length === 0 && !parsed.defaultModel) return null;
+      return {
+        models: parsed.models,
+        ...(parsed.modelOptions.length > 0 ? { modelOptions: parsed.modelOptions } : {}),
+        activeModel: parsed.defaultModel,
+      };
     } catch {
       return null;
     }

@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentThread } from "@conflux/shared";
 import {
+  getDiscoveredModelContextWindow,
+  parseAcpSessionModels,
+  recordDiscoveredRuntimeModels,
+} from "../core/cli-probe.js";
+import {
   readOfflineContextUsage,
   readOfflineMcpServers,
 } from "../core/threads/offline-telemetry.js";
@@ -162,6 +167,131 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
     assert.equal(agyUsage.percent_used, 20.8);
     assert.equal(agyUsage.cache_read_tokens, 80_000);
     assert.equal(agyUsage.cache_creation_tokens, 3_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("discovered context windows feed offline telemetry before the hardcoded defaults", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-discovered-"));
+  try {
+    // An ACP session advertises per-model windows: the parser keeps them on the
+    // discovered options without inventing numbers for rows that lack one.
+    const parsed = parseAcpSessionModels({
+      configOptions: [
+        {
+          id: "model",
+          currentValue: "gemini-4-carbon",
+          options: [
+            { value: "gemini-4-carbon", name: "Carbon", contextWindow: 655_360 },
+            { value: "gemini-4-neon", name: "Neon" },
+          ],
+        },
+      ],
+    })!;
+    assert.deepEqual(
+      parsed.modelOptions.map((o) => [o.id, o.context_window ?? null]),
+      [
+        ["gemini-4-carbon", 655_360],
+        ["gemini-4-neon", null],
+      ],
+    );
+
+    // recordDiscoveredRuntimeModels → getDiscoveredModelContextWindow: effort
+    // suffixes resolve to the base id, unknown models and other runtimes do not.
+    recordDiscoveredRuntimeModels("antigravity", ["gemini-4-carbon"], null, parsed.modelOptions, null);
+    assert.equal(getDiscoveredModelContextWindow("antigravity", "gemini-4-carbon@high"), 655_360);
+    assert.equal(getDiscoveredModelContextWindow("antigravity", "gemini-4-carbon"), 655_360);
+    assert.equal(getDiscoveredModelContextWindow("antigravity", "gemini-4-neon"), null);
+    assert.equal(getDiscoveredModelContextWindow("antigravity", "gemini-unknown"), null);
+    assert.equal(getDiscoveredModelContextWindow("claude", "gemini-4-carbon"), null);
+    assert.equal(getDiscoveredModelContextWindow("antigravity", null), null);
+
+    // readOfflineContextUsage: the discovered window replaces the hardcoded
+    // 1M default for that model, and an effort-suffixed thread.model matches too.
+    const carbonPath = join(root, "agy-carbon.jsonl");
+    writeFileSync(
+      carbonPath,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-16T04:00:00Z",
+        model: "gemini-4-carbon",
+        input_tokens: 60_000,
+        output_tokens: 5_360,
+      }),
+    );
+    const carbonUsage = readOfflineContextUsage(
+      makeThread({ runtime: "antigravity", transcript_path: carbonPath, model: "gemini-4-carbon@high" }),
+      { homeDir: root },
+    );
+    assert.ok(carbonUsage);
+    assert.equal(carbonUsage.context_window, 655_360);
+    assert.equal(carbonUsage.percent_used, 10);
+
+    // A model without a discovered window keeps the hardcoded default …
+    const neonPath = join(root, "agy-neon.jsonl");
+    writeFileSync(
+      neonPath,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-16T04:00:00Z",
+        model: "gemini-4-neon",
+        input_tokens: 60_000,
+        output_tokens: 5_360,
+      }),
+    );
+    const neonUsage = readOfflineContextUsage(
+      makeThread({ runtime: "antigravity", transcript_path: neonPath }),
+      { homeDir: root },
+    );
+    assert.equal(neonUsage?.context_window, 1_000_000);
+
+    // … while occupancy beyond a discovered window still escalates to 1M.
+    const overflowPath = join(root, "agy-overflow.jsonl");
+    writeFileSync(
+      overflowPath,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-16T04:00:00Z",
+        model: "gemini-4-carbon",
+        input_tokens: 700_000,
+        output_tokens: 5_360,
+      }),
+    );
+    const overflow = readOfflineContextUsage(
+      makeThread({ runtime: "antigravity", transcript_path: overflowPath }),
+      { homeDir: root },
+    );
+    assert.equal(overflow?.context_window, 1_000_000);
+
+    // An explicit 1M beta outranks the discovered window (the Claude parser is
+    // the one that threads `sdk_config.betas` into the inference).
+    const betaPath = join(root, "claude-beta.jsonl");
+    writeFileSync(
+      betaPath,
+      JSON.stringify({
+        type: "assistant",
+        message: { model: "claude-test-carbon", usage: { input_tokens: 1000, output_tokens: 100 } },
+      }),
+    );
+    recordDiscoveredRuntimeModels("claude", ["claude-test-carbon"], null, [
+      { id: "claude-test-carbon", context_window: 400_000 },
+    ]);
+    const beta = readOfflineContextUsage(
+      makeThread({
+        runtime: "claude",
+        transcript_path: betaPath,
+        sdk_config: { betas: ["context-1m-2025-08-07"] } as AgentThread["sdk_config"],
+      }),
+      { homeDir: root },
+    );
+    assert.equal(beta?.context_window, 1_000_000);
+    // Without the beta the same discovered window applies to the Claude path.
+    const claudeDiscovered = readOfflineContextUsage(
+      makeThread({ runtime: "claude", transcript_path: betaPath }),
+      { homeDir: root },
+    );
+    assert.equal(claudeDiscovered?.context_window, 400_000);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

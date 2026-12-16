@@ -21,7 +21,7 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
-import type { LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
+import type { CliModelOption, LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
 import { createInvisibleCheckpoint, resolveGitBinary } from "../core/git-worktree.js";
 import { claudeAdapter } from "../core/managed-claude/adapter.js";
 import {
@@ -48,6 +48,7 @@ import {
 } from "../core/managed-codex/adapter.js";
 import { antigravityAdapter, defaultAcpLaunch, extractToolOutput } from "../core/managed-acp/adapter.js";
 import {
+  compactAgyConversation,
   parseAgyCliUsageJson,
   readAgyCliUsage,
   setAgyUsageRunnerForTest,
@@ -137,6 +138,7 @@ const ALL_SDK_METHODS = [
   "setMcpServers",
   "setMcpPermissionModeOverride",
   "readMcpResource",
+  "reinitialize",
 ] as const;
 
 function createMockSdk(): MockSdk {
@@ -201,6 +203,7 @@ function createMockSdk(): MockSdk {
       invoke("setMcpPermissionModeOverride", [name, mode], {}),
     readMcpResource: (server: unknown, uri: unknown) =>
       invoke("readMcpResource", [server, uri], { contents: [] }),
+    reinitialize: () => invoke("reinitialize", [], undefined),
   };
 
   const queryFn: ClaudeSdkQueryFn = ({ prompt, options }) => {
@@ -2214,6 +2217,265 @@ test("compact uses the Codex control RPC, runs Claude /compact as a real turn, a
   }
 });
 
+test("session/reinitialize refreshes init metadata (models with context windows, commands) and degrades on older CLIs", async () => {
+  const mock = createMockSdk();
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    {},
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+
+    mock.answer("reinitialize", {
+      commands: [{ name: "review", description: "Review stuff", argumentHint: "" }],
+      agents: [],
+      models: [{ value: "claude-opus-4-6", displayName: "Opus", contextWindow: 200_000 }],
+      output_style: "default",
+      available_output_styles: ["default"],
+      account: { email: "dev@example.com" },
+    });
+    assert.deepEqual(await conn.request("session/reinitialize"), { ok: true });
+    assert.equal(mock.calls("reinitialize").length, 1);
+
+    // The fresh init payload refreshed the model and command caches.
+    const models = (await conn.request("session/models")) as {
+      models: string[];
+      modelOptions: CliModelOption[];
+      activeModel: string | null;
+    };
+    assert.deepEqual(models.models, ["claude-opus-4-6"]);
+    assert.deepEqual(models.modelOptions, [{ id: "claude-opus-4-6", name: "Opus", context_window: 200_000 }]);
+    mock.drop("supportedCommands");
+    const commands = (await conn.request("commands/list")) as { commands: Array<{ name: string }> };
+    assert.deepEqual(commands.commands.map((c) => c.name), ["review"]);
+
+    // Older CLI without the control method: an explicit SDK_UNSUPPORTED answer.
+    mock.drop("reinitialize");
+    await assert.rejects(
+      () => conn.request("session/reinitialize"),
+      (err: unknown) => (err as { code?: string }).code === "SDK_UNSUPPORTED",
+    );
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("reinitializeThread runs the live Claude control method, guards active turns and degrades when unsupported", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  resetLiveEventBusForTest();
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "reinit", workdir: dataDir });
+
+    // While a turn runs, reinitialize must wait.
+    const busy = await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => mock.userMessages().length === 1, "prompt");
+    await assert.rejects(
+      () => manager.reinitializeThread(thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+    mock.push({ type: "result", subtype: "success", is_error: false, result: "ok" });
+    await waitFor(() => listThreadRuns(db, thread.id).find((x) => x.id === busy.run!.id)?.state === "completed", "busy run");
+
+    // Happy path: the adapter answer carries the shared wire shape.
+    const res = await manager.reinitializeThread(thread.id);
+    assert.deepEqual(res, {
+      thread_id: thread.id,
+      supported: true,
+      ok: true,
+      message: "已重载 Claude 会话配置（reinitialize）",
+    });
+    assert.equal(mock.calls("reinitialize").length, 1);
+
+    // Older CLI: the runtime advertises the adapter but the CLI refuses it.
+    mock.drop("reinitialize");
+    const legacy = await manager.reinitializeThread(thread.id);
+    assert.equal(legacy.supported, true);
+    assert.equal(legacy.ok, false);
+    assert.match(legacy.message ?? "", /不支持会话重载/);
+
+    // A stopped session has no live query to re-initialize.
+    await manager.stopThread(thread.id);
+    const stopped = await manager.reinitializeThread(thread.id);
+    assert.deepEqual(
+      { ...stopped, message: stopped.message ?? "" },
+      { thread_id: thread.id, supported: false, ok: false, message: "会话未运行，无法重载会话配置" },
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+
+  // A live runtime whose adapter lacks reinitialize (Codex) answers unsupported.
+  const codexDb = makeDb();
+  const codex = codexFakeAdapter();
+  const codexManager = new ThreadManager(codexDb.db, {
+    adapters: { codex: codex.adapter },
+    dataDir: codexDb.dataDir,
+  });
+  try {
+    const thread = await codexManager.createAndStartThread({ runtime: "codex", name: "reinit-codex", workdir: codexDb.dataDir });
+    const res = await codexManager.reinitializeThread(thread.id);
+    assert.equal(res.supported, false);
+    assert.equal(res.ok, false);
+    assert.match(res.message ?? "", /不支持会话重载/);
+  } finally {
+    await codexManager.shutdown();
+    codexDb.cleanup();
+  }
+});
+
+test("compactAgyConversation rejects flag-shaped ids, always passes --yes, and maps CLI outcomes", async () => {
+  const runs: Array<{ executable: string; args: string[]; opts?: { timeoutMs?: number } }> = [];
+  const runner = {
+    exec: async (executable: string, args: string[], opts?: { timeoutMs?: number }) => {
+      runs.push({ executable, args, opts });
+      return { stdout: "compacted", stderr: "", code: 0 } as const;
+    },
+  };
+
+  // A leading `-` (or any non-token shape) can never inject CLI flags: the
+  // runner is not even reached.
+  for (const bad of ["--delete-backups", "-y", "", "  ", "a b", "a/b", "x".repeat(129)]) {
+    const res = await compactAgyConversation(bad, { runner });
+    assert.equal(res.ok, false, `${bad} must be refused`);
+    assert.match(res.message, /无效的 Antigravity 会话 ID/);
+  }
+  assert.equal(runs.length, 0, "an invalid id never spawns the CLI");
+
+  // Happy path: exactly `conversations compact --yes <id>` with a bounded 30s timeout.
+  const ok = await compactAgyConversation("conv-7f:2a.b", { runner, executable: "agy-custom" });
+  assert.deepEqual(ok, { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" });
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0]!.args, ["conversations", "compact", "--yes", "conv-7f:2a.b"]);
+  assert.equal(runs[0]!.opts?.timeoutMs, 30_000);
+  assert.equal(runs[0]!.executable, "agy-custom");
+  // Default executable resolves to the same fallback as the usage reader.
+  await compactAgyConversation("conv-1", { runner });
+  assert.equal(runs[1]!.executable, "agy");
+
+  // A non-zero exit surfaces the CLI's own error line; a missing binary answers null.
+  const failed = await compactAgyConversation("conv-2", {
+    runner: { exec: async () => ({ stdout: "", stderr: "Error: conversation is active\nsecond line", code: 1 }) },
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.message, "Antigravity 会话压缩失败：second line");
+  const missing = await compactAgyConversation("conv-3", {
+    runner: { exec: async () => null },
+  });
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /无法运行 Antigravity CLI/);
+
+  // Without an injected runner the real one never spawns under tests.
+  const guarded = await compactAgyConversation("conv-4");
+  assert.equal(guarded.ok, false);
+  assert.match(guarded.message, /不执行/);
+});
+
+test("compactThread compacts stopped and live Antigravity threads through the AGY CLI runner", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const compacts: Array<[string, { executable?: string } | undefined]> = [];
+  const manager = new ThreadManager(db, {
+    liveFrameIntervalMs: 0,
+    dataDir,
+    agyCompactRunner: async (conversationId, opts) => {
+      compacts.push([conversationId, opts]);
+      return { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" };
+    },
+  });
+  try {
+    // A stopped/observed thread with a provider conversation id still compacts.
+    const stopped = insertThread(db, {
+      project_id: null,
+      name: "agy-stopped",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: join(dataDir, "repo"),
+      provider_thread_id: "agy-conv-stopped",
+    });
+    const res = await manager.compactThread(stopped.id);
+    assert.deepEqual(res, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.equal(compacts.length, 1);
+    assert.equal(compacts[0]![0], "agy-conv-stopped");
+    assert.equal(typeof compacts[0]![1]?.executable, "string", "the resolved runtime executable rides along");
+    assert.ok(
+      listThreadEvents(db, stopped.id).some((e) => e.type === "status" && e.payload.phase === "compact"),
+      "a successful compact appends a durable status event",
+    );
+
+    // Without a conversation id there is nothing to hand the CLI.
+    const noId = insertThread(db, {
+      project_id: null,
+      name: "agy-no-id",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: join(dataDir, "repo"),
+    });
+    assert.deepEqual(await manager.compactThread(noId.id), {
+      supported: false,
+      message: "当前 Antigravity 会话缺少会话 ID，无法压缩",
+    });
+    assert.equal(compacts.length, 1, "no CLI call without an id");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+
+  // A live AGY session compacts by its provider thread id and refuses mid-turn.
+  const agyDb = makeDb();
+  const agy = agyFakeAdapter();
+  const liveManager = new ThreadManager(agyDb.db, {
+    adapters: { antigravity: agy.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir: agyDb.dataDir,
+    agyCompactRunner: async (conversationId) =>
+      conversationId === "agy-conv-live"
+        ? { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" }
+        : { ok: false, message: "unknown conversation" },
+  });
+  try {
+    const thread = await liveManager.createAndStartThread({
+      runtime: "antigravity",
+      name: "agy-live",
+      workdir: agyDb.dataDir,
+    });
+    await liveManager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => agy.requests().includes("acp/turn_start"), "turn start");
+    await assert.rejects(
+      () => liveManager.compactThread(thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+      "an active AGY turn must not compact concurrently",
+    );
+
+    // Turn completes: the live session's provider thread id reaches the CLI.
+    agy.handlers()!.onNotification?.("acp/turn_completed", { turnId: "turn-1", status: "completed" });
+    await waitFor(
+      () => (listThreadRuns(agyDb.db, thread.id)[0]?.state === "completed" ? true : undefined),
+      "turn completion",
+    );
+    const done = await liveManager.compactThread(thread.id);
+    assert.deepEqual(done, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.ok(
+      listThreadEvents(agyDb.db, thread.id).some((e) => e.type === "status" && e.payload.phase === "compact"),
+    );
+  } finally {
+    await liveManager.shutdown();
+    agyDb.cleanup();
+  }
+});
+
 test("checkpoints record the runtime user-message id and rewind through it, falling back to the Git snapshot", async () => {
   const { db, cleanup } = makeDb();
   const repo = makeGitProject();
@@ -3475,6 +3737,46 @@ function makeTmpDir(prefix: string): { dataDir: string; cleanup: () => void } {
  * params from `requests()` / `params()`. The optional stubs shape the native
  * session-op responses (turn list, MCP inventory, fork result).
  */
+/**
+ * In-memory Antigravity adapter: one ACP session (`agy-conv-live`) whose
+ * turns complete only when the test pushes `acp/turn_completed`.
+ */
+function agyFakeAdapter() {
+  let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
+  const requests: string[] = [];
+  const adapter: RuntimeAdapter = {
+    ...antigravityAdapter,
+    defaultLaunch: (_db, spec) => ({ executable: "agy", args: ["acp"], env: {}, cwd: spec.workdir }),
+    spawnProcess: (_launch, rpcHandlers) => {
+      handlers = rpcHandlers;
+      let exited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exitedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        exited = r;
+      });
+      return {
+        child: { pid: 4300 },
+        conn: {
+          generation: 1,
+          handleChunk: () => {},
+          handleEnd: () => {},
+          close: () => exited({ code: 0, signal: "SIGTERM" }),
+          respond: () => {},
+          request: async (method: string) => {
+            requests.push(method);
+            if (method === "acp/session_new") return { sessionId: "agy-conv-live" };
+            if (method === "acp/turn_start") return { turnId: "turn-1" };
+            return {};
+          },
+        },
+        exited: exitedPromise,
+        stderrTail: () => "",
+        kill: () => exited({ code: 0, signal: "SIGTERM" }),
+      };
+    },
+  };
+  return { adapter, handlers: () => handlers, requests: () => requests };
+}
+
 function codexFakeAdapter(options: {
   turns?: string[];
   mcpServers?: unknown[];

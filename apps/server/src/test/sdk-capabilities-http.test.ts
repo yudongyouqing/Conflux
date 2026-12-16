@@ -132,6 +132,10 @@ function createMockSdk() {
           contents: [{ uri: String(uri), mimeType: "text/plain", text: "resource body" }],
         };
       },
+      reinitialize: async () => {
+        record("reinitialize", []);
+        return answers.get("reinitialize");
+      },
     });
     return query as never;
   };
@@ -154,6 +158,43 @@ function sdkAdapter(mock: ReturnType<typeof createMockSdk>): RuntimeAdapter {
     spawnProcess: (launch, handlers) =>
       spawnClaudeSdkProcess(launch, handlers, async () => mock.queryFn),
   };
+}
+
+/** In-memory Antigravity adapter: one ACP session (`agy-conv-live`). */
+function agyFakeAdapter() {
+  let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
+  const requests: string[] = [];
+  const adapter: RuntimeAdapter = {
+    ...antigravityAdapter,
+    defaultLaunch: (_db, spec) => ({ executable: "agy", args: ["acp"], env: {}, cwd: spec.workdir }),
+    spawnProcess: (_launch, rpcHandlers) => {
+      handlers = rpcHandlers;
+      let exited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exitedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        exited = r;
+      });
+      return {
+        child: { pid: 4300 },
+        conn: {
+          generation: 1,
+          handleChunk: () => {},
+          handleEnd: () => {},
+          close: () => exited({ code: 0, signal: "SIGTERM" }),
+          respond: () => {},
+          request: async (method: string) => {
+            requests.push(method);
+            if (method === "acp/session_new") return { sessionId: "agy-conv-live" };
+            if (method === "acp/turn_start") return { turnId: "turn-1" };
+            return {};
+          },
+        },
+        exited: exitedPromise,
+        stderrTail: () => "",
+        kill: () => exited({ code: 0, signal: "SIGTERM" }),
+      };
+    },
+  };
+  return { adapter, handlers: () => handlers, requests: () => requests };
 }
 
 /** Subscribe to one SSE stream; `events` fills in as frames arrive and `done` settles when it closes. */
@@ -546,6 +587,84 @@ test("HTTP: context usage, compact, runtime MCP, skills reload, task stop and re
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("HTTP: Claude reinitialize maps the live control method; AGY compact serves idle and stopped conversations", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-reinit-"));
+  // Separate workdirs: one directory admits only one live writer thread.
+  const agyDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-reinit-agy-"));
+  const mock = createMockSdk();
+  const agy = agyFakeAdapter();
+  const compacts: Array<[string, { executable?: string } | undefined]> = [];
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: {
+      adapters: { claude: sdkAdapter(mock), antigravity: agy.adapter },
+      liveFrameIntervalMs: 0,
+      agyCompactRunner: async (conversationId, opts) => {
+        compacts.push([conversationId, opts]);
+        return { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" };
+      },
+    },
+  });
+  const readJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
+  try {
+    // ---- Claude reinitialize ----
+    assert.equal((await post(`${baseUrl}/threads/missing/reinitialize`)).status, 404);
+    const thread = (await readJson<{ thread: { id: string } }>(
+      await post(`${baseUrl}/threads`, { runtime: "claude", name: "reinit", workdir: dataDir }),
+    )).thread;
+    const root = `${baseUrl}/threads/${thread.id}`;
+    const reinit = await readJson<{ thread_id: string; supported: boolean; ok: boolean; message?: string | null }>(
+      await post(`${root}/reinitialize`),
+    );
+    assert.deepEqual(reinit, {
+      thread_id: thread.id,
+      supported: true,
+      ok: true,
+      message: "已重载 Claude 会话配置（reinitialize）",
+    });
+    assert.equal(mock.calls.reinitialize.length, 1);
+
+    // A running turn is a conflict, not a silent queue.
+    await post(`${root}/prompt`, { prompt: "work" });
+    await waitFor(() => mock.userMessages.length === 1, "prompt delivered");
+    assert.equal((await post(`${root}/reinitialize`)).status, 409);
+    mock.push({ type: "result", subtype: "success", is_error: false, result: "ok" });
+
+    // ---- Antigravity compact ----
+    assert.equal((await post(`${baseUrl}/threads/missing/compact`)).status, 404);
+    const agyThread = (await readJson<{ thread: { id: string } }>(
+      await post(`${baseUrl}/threads`, { runtime: "antigravity", name: "agy", workdir: agyDir }),
+    )).thread;
+    const agyRoot = `${baseUrl}/threads/${agyThread.id}`;
+    assert.equal(compacts.length, 0, "thread startup alone never compacts");
+
+    // While the ACP turn runs, the CLI compaction is a conflict.
+    await post(`${agyRoot}/prompt`, { prompt: "work" });
+    await waitFor(() => agy.requests().includes("acp/turn_start"), "turn start");
+    assert.equal((await post(`${agyRoot}/compact`)).status, 409);
+    agy.handlers()!.onNotification?.("acp/turn_completed", { turnId: "turn-1", status: "completed" });
+
+    // Stopping the session keeps the conversation id: a stopped thread still compacts.
+    await post(`${agyRoot}/stop`);
+    const compact = await readJson<{ supported: boolean; message?: string }>(await post(`${agyRoot}/compact`));
+    assert.deepEqual(compact, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.equal(compacts.length, 1);
+    assert.equal(compacts[0]![0], "agy-conv-live", "the persisted provider conversation id reaches the CLI");
+    assert.equal(typeof compacts[0]![1]?.executable, "string", "the resolved runtime executable rides along");
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(agyDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

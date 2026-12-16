@@ -5,7 +5,7 @@ import type {
   ThreadContextUsageCategory,
   ThreadRateLimitInfo,
 } from "@conflux/shared";
-import { AlertTriangle, KeyRound, LogOut, Minimize2 } from "lucide-react";
+import { AlertTriangle, KeyRound, LogOut, Minimize2, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -206,6 +206,9 @@ export function ContextUsagePopover({
   const [compactState, setCompactState] = useState<"idle" | "working">("idle");
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const [reinitState, setReinitState] = useState<"idle" | "working">("idle");
+  const [reinitError, setReinitError] = useState<string | null>(null);
+  const [reinitNotice, setReinitNotice] = useState<string | null>(null);
   const [activating, setActivating] = useState(false);
   // Account summary & plan rate limits (Codex account/read + Claude accountInfo
   // + offline transcript limits for stopped threads). Lazy-fetch when the
@@ -245,6 +248,8 @@ export function ContextUsagePopover({
     setPendingLogin(null);
     setApiKeyDraft({});
     setResetCreditNotice(null);
+    setReinitError(null);
+    setReinitNotice(null);
   }, [threadId]);
   useEffect(() => {
     if (!open) return;
@@ -320,6 +325,26 @@ export function ContextUsagePopover({
     }
   };
 
+  /** Claude reinitialize: re-send the session's initialize request on the live CLI. */
+  const handleReinitialize = async () => {
+    if (reinitState === "working") return;
+    setReinitState("working");
+    setReinitError(null);
+    setReinitNotice(null);
+    try {
+      const res = await api.reinitializeThread(threadId);
+      if (res.ok) {
+        setReinitNotice(res.message ?? "已重载会话配置");
+      } else {
+        setReinitError(res.message ?? "当前会话不支持重载");
+      }
+    } catch (err) {
+      setReinitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReinitState("idle");
+    }
+  };
+
   const handleActivate = async () => {
     if (!onActivate || activating) return;
     setActivating(true);
@@ -371,9 +396,30 @@ export function ContextUsagePopover({
 
   if (!enabled) return null;
 
-  // Only Claude and Codex expose a native compaction RPC; Antigravity/ACP
-  // threads would only ever see the button error out.
-  const supportsNativeCompact = runtime == null || runtime === "claude" || runtime === "codex";
+  // Claude and Codex expose a native compaction RPC; Antigravity compacts its
+  // own conversations through the CLI (idle/live or stopped). Other ACP
+  // agents would only ever see the button error out.
+  const supportsNativeCompact =
+    runtime == null || runtime === "claude" || runtime === "codex" || runtime === "antigravity";
+  // `agy conversations compact` works on the CLI's conversation store, so an
+  // Antigravity thread needs neither a live session nor prior usage data.
+  const agyCompact = runtime === "antigravity";
+  const compactBtn = (
+    <button
+      type="button"
+      data-testid="context-compact-btn"
+      disabled={
+        compactDisabled ||
+        compactState === "working" ||
+        (!agyCompact && (!isLive || !usage))
+      }
+      onClick={() => void handleCompact()}
+      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+    >
+      <Minimize2 className="h-3 w-3" />
+      {compactState === "working" ? "压缩中…" : "压缩上下文"}
+    </button>
+  );
   const categories = orderedCategories(usage?.categories).slice(0, 10);
   const usageRateLimits = usage?.rate_limits ?? [];
   const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
@@ -515,26 +561,35 @@ export function ContextUsagePopover({
             </div>
           </div>
           {!isLive && canActivate && onActivate ? (
-            <button
-              type="button"
-              data-testid="context-activate-btn"
-              disabled={activating}
-              onClick={() => void handleActivate()}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
-            >
-              {activating ? "连接中…" : "连接会话"}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {agyCompact && compactBtn}
+              <button
+                type="button"
+                data-testid="context-activate-btn"
+                disabled={activating}
+                onClick={() => void handleActivate()}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+              >
+                {activating ? "连接中…" : "连接会话"}
+              </button>
+            </div>
           ) : supportsNativeCompact ? (
-            <button
-              type="button"
-              data-testid="context-compact-btn"
-              disabled={!isLive || compactDisabled || compactState === "working" || !usage}
-              onClick={() => void handleCompact()}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
-            >
-              <Minimize2 className="h-3 w-3" />
-              {compactState === "working" ? "压缩中…" : "压缩上下文"}
-            </button>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {runtime === "claude" && (
+                <button
+                  type="button"
+                  data-testid="claude-reinitialize-btn"
+                  disabled={!isLive || reinitState === "working"}
+                  title="重新发送 initialize 请求，重载 CLI 配置与 Hooks"
+                  onClick={() => void handleReinitialize()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line bg-elev px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {reinitState === "working" ? "重载中…" : "重载会话"}
+                </button>
+              )}
+              {compactBtn}
+            </div>
           ) : null}
         </div>
 
@@ -546,6 +601,19 @@ export function ContextUsagePopover({
         {compactNotice && !compactError && (
           <div className="mt-2 rounded-lg bg-success-soft px-2.5 py-1.5 text-2xs text-success">
             {compactNotice}
+          </div>
+        )}
+        {reinitError && (
+          <div role="alert" className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
+            无法重载：{reinitError}
+          </div>
+        )}
+        {reinitNotice && !reinitError && (
+          <div
+            data-testid="claude-reinitialize-notice"
+            className="mt-2 rounded-lg bg-success-soft px-2.5 py-1.5 text-2xs text-success"
+          >
+            {reinitNotice}
           </div>
         )}
 

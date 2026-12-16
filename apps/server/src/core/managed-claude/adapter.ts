@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   splitModelEffort,
+  type CliModelOption,
   type ElicitationAction,
   type RuntimeMcpResourceContent,
   type ThreadAccountResponse,
@@ -403,19 +404,40 @@ export const claudeAdapter: RuntimeAdapter = {
     try {
       const res = (await conn.request("session/models")) as {
         models?: string[];
+        modelOptions?: CliModelOption[];
         activeModel?: string | null;
       };
       const models = Array.isArray(res?.models)
         ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
         : [];
+      const modelOptions = Array.isArray(res?.modelOptions)
+        ? res.modelOptions.filter((o): o is CliModelOption => Boolean(o && typeof o.id === "string" && o.id.trim()))
+        : undefined;
       const activeModel =
         typeof res?.activeModel === "string" && res.activeModel.trim()
           ? res.activeModel.trim()
           : null;
       if (models.length === 0 && !activeModel) return null;
-      return { models, activeModel };
+      return {
+        models,
+        ...(modelOptions && modelOptions.length > 0 ? { modelOptions } : {}),
+        activeModel,
+      };
     } catch {
       return null;
+    }
+  },
+
+  async reinitialize(conn, _providerThreadId) {
+    try {
+      const res = (await conn.request("session/reinitialize")) as { ok?: boolean };
+      if (res?.ok !== true) return { ok: false, message: "Claude 会话重载未完成" };
+      return { ok: true, message: "已重载 Claude 会话配置（reinitialize）" };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return { ok: false, message: "当前 Claude CLI 不支持会话重载（reinitialize），请升级 CLI 后重试" };
+      }
+      throw err;
     }
   },
 

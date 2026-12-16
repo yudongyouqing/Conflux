@@ -2,6 +2,7 @@ import { dirname } from "node:path";
 import {
   clipTail,
   LIVE_TOOL_OUTPUT_MAX_CHARS,
+  type CliModelOption,
   type ProviderSessionSummary,
   type ThreadAccountResponse,
   type ThreadAccountSummary,
@@ -357,7 +358,7 @@ export function createAcpAdapter(opts: {
       try {
         const res = (await conn.request("acp/models")) as {
           models?: string[];
-          modelOptions?: Array<{ id: string; name?: string; efforts?: string[]; default_effort?: string | null }>;
+          modelOptions?: CliModelOption[];
           activeModel?: string | null;
           activeEffort?: string | null;
         };

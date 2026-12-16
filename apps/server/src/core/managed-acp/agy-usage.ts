@@ -30,18 +30,22 @@ export interface AgyUsageRunResult {
 
 /** Injectable exec seam; `null` means the CLI could not be run at all. */
 export interface AgyUsageRunner {
-  exec(executable: string, args: string[]): Promise<AgyUsageRunResult | null>;
+  exec(
+    executable: string,
+    args: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<AgyUsageRunResult | null>;
 }
 
 export function createDefaultAgyUsageRunner(): AgyUsageRunner {
   return {
-    exec(executable, args) {
+    exec(executable, args, opts) {
       return new Promise((resolve) => {
         execFile(
           executable,
           args,
           {
-            timeout: AGY_USAGE_TIMEOUT_MS,
+            timeout: opts?.timeoutMs ?? AGY_USAGE_TIMEOUT_MS,
             windowsHide: true,
             shell: false,
             encoding: "utf8",
@@ -271,4 +275,53 @@ export async function readAgyCliUsage(
   const value = run ? parseAgyCliUsageJson(run.stdout) : null;
   if (useCache) cache.set(executable, { at: Date.now(), value });
   return value;
+}
+
+/** `agy conversations compact` legitimately takes longer than a usage read. */
+const AGY_COMPACT_TIMEOUT_MS = 30_000;
+/**
+ * Conversation ids are opaque tokens. The leading `[a-zA-Z0-9]` plus this
+ * character class mean a crafted id can never start with `-` and inject CLI
+ * flags into the compact invocation.
+ */
+const AGY_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+
+/**
+ * Shrink one Antigravity conversation through `agy conversations compact
+ * --yes <id>` (the original survives as a backup). `--yes` skips the CLI's
+ * interactive confirmation so a headless call can never hang on a prompt.
+ * Never throws: every failure answers `{ ok: false, message }`.
+ */
+export async function compactAgyConversation(
+  conversationId: string,
+  opts: { executable?: string; runner?: AgyUsageRunner } = {},
+): Promise<{ ok: boolean; message: string }> {
+  const id = (conversationId ?? "").trim();
+  if (!AGY_CONVERSATION_ID_RE.test(id)) {
+    return { ok: false, message: "无效的 Antigravity 会话 ID，已拒绝压缩" };
+  }
+  const executable = opts.executable?.trim() || defaultAgyExecutable();
+  // Same test guard as `readAgyCliUsage`: the real runner never spawns under
+  // tests; injected runners still run.
+  const runner = opts.runner ?? (isTestRun() ? null : (defaultRunnerInstance ??= createDefaultAgyUsageRunner()));
+  if (!runner) {
+    return { ok: false, message: "当前环境不执行 Antigravity CLI，无法压缩会话" };
+  }
+  const run = await runner.exec(executable, ["conversations", "compact", "--yes", id], {
+    timeoutMs: AGY_COMPACT_TIMEOUT_MS,
+  });
+  if (!run) {
+    return { ok: false, message: "无法运行 Antigravity CLI（未安装、超时或不可执行）" };
+  }
+  if (run.code !== 0) {
+    const detail =
+      (run.stderr.trim() || run.stdout.trim()).split(/\r?\n/).filter(Boolean).at(-1) ?? "";
+    return {
+      ok: false,
+      message: detail
+        ? `Antigravity 会话压缩失败：${detail.slice(0, 200)}`
+        : "Antigravity 会话压缩失败",
+    };
+  }
+  return { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" };
 }

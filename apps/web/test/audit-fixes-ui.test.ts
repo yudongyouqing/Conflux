@@ -306,7 +306,7 @@ describe("audit fixes: auth controls for logged-out users", () => {
     });
   });
 
-  it("hides the compact button for runtimes without native compaction", async () => {
+  it("hides the compact button for runtimes without native compaction and shows it for Antigravity", async () => {
     mockFetch((call) => {
       if (call.url.endsWith("/context-usage")) {
         return json({
@@ -323,6 +323,26 @@ describe("audit fixes: auth controls for logged-out users", () => {
         enabled: true,
         live: true,
         compactDisabled: false,
+        runtime: "acp",
+      }),
+      makeQc(),
+    );
+    await screen.findByTestId("context-usage-pill");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("context-usage-pill"));
+    });
+    await screen.findByTestId("context-usage-popover");
+    assert.equal(screen.queryByTestId("context-compact-btn"), null, "generic ACP agents expose no compaction path");
+    cleanup();
+
+    // Antigravity compacts its own conversations through the CLI, so the
+    // control stays available there.
+    wrap(
+      React.createElement(ContextUsagePopover, {
+        threadId: TID,
+        enabled: true,
+        live: true,
+        compactDisabled: false,
         runtime: "antigravity",
       }),
       makeQc(),
@@ -332,7 +352,7 @@ describe("audit fixes: auth controls for logged-out users", () => {
       fireEvent.click(screen.getByTestId("context-usage-pill"));
     });
     await screen.findByTestId("context-usage-popover");
-    assert.equal(screen.queryByTestId("context-compact-btn"), null, "AGY has no compaction RPC");
+    assert.ok(screen.getByTestId("context-compact-btn"));
   });
 });
 

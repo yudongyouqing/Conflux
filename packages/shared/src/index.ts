@@ -704,6 +704,8 @@ export interface CliModelOption {
   name?: string;
   efforts?: string[];
   default_effort?: string | null;
+  /** Context window the runtime itself advertised for this model; null/absent when it did not. */
+  context_window?: number | null;
 }
 
 /**
@@ -926,6 +928,14 @@ export interface ThreadCompactResponse {
   /** False when the runtime has no native compact command; `message` says why. */
   supported: boolean;
   message?: string;
+}
+
+/** Result of re-sending a live session's initialize request (`POST /threads/:id/reinitialize`). */
+export interface ThreadReinitializeResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
 }
 
 /**
