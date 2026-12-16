@@ -261,6 +261,8 @@ export interface ThreadSdkConfig {
   plugin_dirs?: string[];
   /** Skill names preloaded into the agent (`options.skills`). */
   skills?: string[];
+  /** Named Codex permission profile id (`permissions`, mutually exclusive with `sandbox`). */
+  permission_profile?: string | null;
 }
 
 export type ThreadSettingsSource = "localSettings" | "userSettings";
@@ -295,6 +297,168 @@ export interface ThreadAuthInfoResponse {
   supported: boolean;
   methods: ThreadAuthMethodInfo[];
   can_logout: boolean;
+}
+
+export interface ThreadAuthLoginResponse {
+  ok: boolean;
+  supported: boolean;
+  auth_url?: string | null;
+  verification_url?: string | null;
+  user_code?: string | null;
+  login_id?: string | null;
+  error?: string;
+}
+
+export interface ThreadGuardianApproveResponse {
+  ok: boolean;
+  supported: boolean;
+  review_id?: string | null;
+  error?: string;
+}
+
+/** Explicit skill invocation reference sent on a turn (`UserInput { type: "skill" }`). */
+export interface TurnSkillReference {
+  name: string;
+  path: string;
+}
+
+/** Native runtime skill entry reported by Codex `skills/list`. */
+export interface RuntimeSkillInfo {
+  name: string;
+  description: string;
+  path: string;
+  scope: string;
+  enabled: boolean;
+  plugin_id?: string | null;
+}
+
+export interface ThreadRuntimeSkillsResponse {
+  thread_id: string;
+  supported: boolean;
+  skills: RuntimeSkillInfo[];
+  errors?: string[];
+}
+
+/** One paginated turn summary returned by Codex `thread/turns/list` (C4). */
+export interface ProviderTurnSummary {
+  id: string;
+  status: string;
+  error_message: string | null;
+  final_text: string | null;
+  item_count: number;
+  started_at?: number | null;
+  completed_at?: number | null;
+  duration_ms?: number | null;
+}
+
+export interface ThreadProviderTurnsResponse {
+  thread_id: string;
+  supported: boolean;
+  turns: ProviderTurnSummary[];
+  next_cursor: string | null;
+  backwards_cursor: string | null;
+}
+
+export interface ProviderTurnItemEntry {
+  turn_id: string;
+  item: Record<string, unknown>;
+  output_deferred?: boolean;
+  started_at_ms?: number | null;
+  completed_at_ms?: number | null;
+}
+
+export interface ThreadProviderItemsResponse {
+  thread_id: string;
+  supported: boolean;
+  items: ProviderTurnItemEntry[];
+  next_cursor: string | null;
+  backwards_cursor: string | null;
+}
+
+export interface CodexExperimentalFeature {
+  name: string;
+  stage: string;
+  display_name: string | null;
+  description: string | null;
+  enabled: boolean;
+  default_enabled: boolean;
+}
+
+export interface CodexPermissionProfile {
+  id: string;
+  description: string | null;
+  allowed: boolean;
+}
+
+export interface CodexConfigEdit {
+  key_path: string;
+  value: unknown;
+  merge_strategy?: "replace" | "upsert";
+}
+
+export interface ThreadCodexConfigResponse {
+  thread_id: string;
+  supported: boolean;
+  config: Record<string, unknown> | null;
+  experimental_features: CodexExperimentalFeature[];
+  permission_profiles: CodexPermissionProfile[];
+}
+
+export type WindowsSandboxReadinessState = "ready" | "notConfigured" | "updateRequired";
+
+export interface ThreadWindowsSandboxResponse {
+  thread_id: string;
+  supported: boolean;
+  status: WindowsSandboxReadinessState | null;
+}
+
+export interface ThreadMcpToolCallResponse {
+  ok: boolean;
+  supported: boolean;
+  is_error?: boolean;
+  content?: unknown[];
+  structured_content?: unknown;
+  error?: string;
+}
+
+export interface RuntimeHookEntry {
+  cwd: string;
+  hooks: Array<Record<string, unknown>>;
+  warnings?: string[];
+  errors?: string[];
+}
+
+export interface ThreadHooksResponse {
+  thread_id: string;
+  supported: boolean;
+  entries: RuntimeHookEntry[];
+}
+
+export interface CodexPluginSummary {
+  id: string;
+  name: string;
+  description?: string | null;
+  version?: string | null;
+  installed: boolean;
+  enabled?: boolean;
+  marketplace_name?: string | null;
+  marketplace_path?: string | null;
+}
+
+export interface CodexAppSummary {
+  id: string;
+  name: string;
+  description?: string | null;
+  is_accessible: boolean;
+  is_enabled: boolean;
+  installed?: boolean;
+}
+
+export interface ThreadCodexPluginsResponse {
+  thread_id: string;
+  supported: boolean;
+  plugins: CodexPluginSummary[];
+  apps: CodexAppSummary[];
 }
 
 // ---- Local session discovery, transcript sync & unified execution lock ----

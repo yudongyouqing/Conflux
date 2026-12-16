@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { AgentThread } from "@conflux/shared";
+import type {
+  AgentThread,
+  CodexAppSummary,
+  CodexExperimentalFeature,
+  CodexPermissionProfile,
+  CodexPluginSummary,
+  RuntimeSkillInfo,
+  WindowsSandboxReadinessState,
+} from "@conflux/shared";
 import {
   Archive,
   ArchiveRestore,
@@ -67,8 +75,17 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
   const [fastMode, setFastMode] = useState(false);
   const [effortLevel, setEffortLevel] = useState<string | null>(null);
   const [thinkingBudget, setThinkingBudget] = useState<number | null>(null);
+  const [codexOpen, setCodexOpen] = useState(false);
+  const [codexFeatures, setCodexFeatures] = useState<CodexExperimentalFeature[]>([]);
+  const [codexProfiles, setCodexProfiles] = useState<CodexPermissionProfile[]>([]);
+  const [codexSkills, setCodexSkills] = useState<RuntimeSkillInfo[]>([]);
+  const [codexSandboxStatus, setCodexSandboxStatus] = useState<WindowsSandboxReadinessState | null>(null);
+  const [codexPlugins, setCodexPlugins] = useState<CodexPluginSummary[]>([]);
+  const [codexApps, setCodexApps] = useState<CodexAppSummary[]>([]);
+  const [codexHookCount, setCodexHookCount] = useState<number>(0);
   const tagInputRef = useRef<HTMLInputElement>(null);
   const tuningRef = useRef<HTMLSpanElement>(null);
+  const codexRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     setEditingTag(false);
@@ -84,9 +101,59 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
     setFastMode(false);
     setEffortLevel(null);
     setThinkingBudget(null);
+    setCodexOpen(false);
+    setCodexFeatures([]);
+    setCodexProfiles([]);
+    setCodexSkills([]);
+    setCodexSandboxStatus(null);
+    setCodexPlugins([]);
+    setCodexApps([]);
+    setCodexHookCount(0);
     setError(null);
     setNotice(null);
   }, [thread.id]);
+
+  useEffect(() => {
+    if (!codexOpen) return;
+    let cancelled = false;
+    void Promise.all([
+      api.getThreadCodexConfig(thread.id).catch(() => null),
+      api.listThreadRuntimeSkills(thread.id).catch(() => null),
+      api.getThreadWindowsSandbox(thread.id).catch(() => null),
+      api.listThreadCodexPlugins(thread.id).catch(() => null),
+      api.listThreadHooks(thread.id).catch(() => null),
+    ]).then(([cfg, skills, sandbox, plugins, hooks]) => {
+      if (cancelled) return;
+      if (cfg?.supported) {
+        setCodexFeatures(cfg.experimental_features);
+        setCodexProfiles(cfg.permission_profiles);
+      }
+      if (skills?.supported) setCodexSkills(skills.skills);
+      if (sandbox?.supported) setCodexSandboxStatus(sandbox.status);
+      if (plugins?.supported) {
+        setCodexPlugins(plugins.plugins);
+        setCodexApps(plugins.apps);
+      }
+      if (hooks?.supported) {
+        setCodexHookCount(hooks.entries.reduce((acc, e) => acc + e.hooks.length, 0));
+      }
+    });
+    const onOutside = (e: MouseEvent) => {
+      if (codexRef.current && !codexRef.current.contains(e.target as Node)) {
+        setCodexOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCodexOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [codexOpen, thread.id]);
 
   useEffect(() => {
     if (!tuningOpen) return;
@@ -501,6 +568,238 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
             评审
           </button>
         ))}
+
+      {/* Codex native config, skills, experimental features, sandbox & plugins popover (C3/C5/C6/C7/C8) */}
+      {isCodex && live && (
+        <span ref={codexRef} className="relative inline-flex items-center">
+          <button
+            type="button"
+            data-testid="codex-config-btn"
+            aria-expanded={codexOpen}
+            title="Codex 原生配置：实验特性、权限预设、原生技能、Windows 沙箱与插件"
+            onClick={() => setCodexOpen((v) => !v)}
+            className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+              codexOpen
+                ? "bg-accent/15 text-accent"
+                : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <SlidersHorizontal className="h-3 w-3" />
+            <span>配置</span>
+          </button>
+
+          {codexOpen && (
+            <div
+              data-testid="codex-config-popover"
+              className="absolute bottom-9 right-0 z-40 max-h-96 w-80 space-y-3 overflow-y-auto rounded-2xl border border-line-strong bg-elev p-3.5 shadow-card"
+            >
+              {/* C3: Native Codex Skills */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-2xs font-semibold text-ink">
+                    原生技能 ({codexSkills.length})
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="codex-reload-skills-btn"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      void run("codex-skills", async () => {
+                        const res = await api.listThreadRuntimeSkills(thread.id, true);
+                        if (res.supported) setCodexSkills(res.skills);
+                        setNotice(`已刷新 ${res.skills.length} 个 Codex 技能`);
+                      })
+                    }
+                    className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${busy === "codex-skills" ? "animate-spin" : ""}`} />
+                    刷新
+                  </button>
+                </div>
+                {codexSkills.length > 0 ? (
+                  <div className="max-h-28 space-y-1 overflow-y-auto">
+                    {codexSkills.slice(0, 12).map((s) => (
+                      <div key={s.path} className="flex items-center justify-between gap-2 text-2xs">
+                        <span className="truncate text-ink" title={s.description || s.path}>
+                          {s.name}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid={`codex-skill-toggle-${s.name}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(`skill-${s.name}`, async () => {
+                              const next = !s.enabled;
+                              await api.toggleThreadRuntimeSkill(thread.id, {
+                                path: s.path,
+                                enabled: next,
+                              });
+                              setCodexSkills((prev) =>
+                                prev.map((item) =>
+                                  item.path === s.path ? { ...item, enabled: next } : item,
+                                ),
+                              );
+                              setNotice(`${s.name}：${next ? "已启用" : "已禁用"}`);
+                            })
+                          }
+                          className={`h-5 shrink-0 rounded-full border px-2 text-2xs transition-colors disabled:opacity-45 ${
+                            s.enabled
+                              ? "border-accent/40 bg-accent/15 text-accent"
+                              : "border-line bg-surface text-ink-faint"
+                          }`}
+                        >
+                          {s.enabled ? "启用" : "禁用"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-2xs text-ink-faint">当前工作区未发现 Codex 技能</div>
+                )}
+              </div>
+
+              {/* C5: Experimental Features & Permission Profiles */}
+              {(codexFeatures.length > 0 || codexProfiles.length > 0) && (
+                <div className="space-y-1.5 border-t border-line pt-2.5">
+                  <div className="text-2xs font-semibold text-ink">
+                    实验特性 ({codexFeatures.length})
+                  </div>
+                  {codexFeatures.length > 0 && (
+                    <div className="max-h-28 space-y-1 overflow-y-auto">
+                      {codexFeatures.slice(0, 10).map((f) => (
+                        <div key={f.name} className="flex items-center justify-between gap-2 text-2xs">
+                          <span className="truncate text-ink" title={f.description ?? f.name}>
+                            {f.display_name ?? f.name}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`codex-feature-toggle-${f.name}`}
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void run(`feat-${f.name}`, async () => {
+                                const next = !f.enabled;
+                                await api.setThreadExperimentalFeatures(thread.id, { [f.name]: next });
+                                setCodexFeatures((prev) =>
+                                  prev.map((item) =>
+                                    item.name === f.name ? { ...item, enabled: next } : item,
+                                  ),
+                                );
+                                setNotice(`特性 ${f.name}：${next ? "已开启" : "已关闭"}`);
+                              })
+                            }
+                            className={`h-5 shrink-0 rounded-full border px-2 text-2xs transition-colors disabled:opacity-45 ${
+                              f.enabled
+                                ? "border-accent/40 bg-accent/15 text-accent"
+                                : "border-line bg-surface text-ink-faint"
+                            }`}
+                          >
+                            {f.enabled ? "开" : "关"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {codexProfiles.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {codexProfiles.map((p) => (
+                        <span
+                          key={p.id}
+                          title={p.description ?? p.id}
+                          className="rounded border border-line bg-surface px-1.5 py-0.5 font-mono text-2xs text-ink-muted"
+                        >
+                          {p.id}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* C6: Windows Sandbox Readiness */}
+              {codexSandboxStatus && (
+                <div className="flex items-center justify-between gap-2 border-t border-line pt-2.5 text-2xs">
+                  <span className="text-ink-muted">Windows 沙箱：{codexSandboxStatus}</span>
+                  {codexSandboxStatus !== "ready" && (
+                    <button
+                      type="button"
+                      data-testid="codex-windows-sandbox-setup-btn"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void run("win-sandbox", async () => {
+                          await api.startThreadWindowsSandboxSetup(thread.id, "unelevated");
+                          setNotice("已触发 Windows 沙箱初始化");
+                        })
+                      }
+                      className="h-5 rounded-full border border-accent/40 bg-accent/15 px-2 text-2xs text-accent hover:bg-accent/25 disabled:opacity-45"
+                    >
+                      初始化
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* C7/C8: Plugins, Apps & Hooks summary */}
+              {(codexPlugins.length > 0 || codexApps.length > 0 || codexHookCount > 0) && (
+                <div className="space-y-1.5 border-t border-line pt-2.5 text-2xs">
+                  <div className="flex items-center justify-between text-ink-muted">
+                    <span>
+                      Codex 插件 {codexPlugins.length} · 应用 {codexApps.length} · Hooks {codexHookCount}
+                    </span>
+                  </div>
+                  {codexPlugins.slice(0, 6).map((p) => (
+                    <div key={p.id} className="flex items-center justify-between gap-2">
+                      <span className="truncate text-ink" title={p.description ?? p.id}>
+                        {p.name}
+                      </span>
+                      {p.installed ? (
+                        <button
+                          type="button"
+                          data-testid={`codex-plugin-uninstall-${p.id}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(`uninstall-${p.id}`, async () => {
+                              await api.uninstallThreadCodexPlugin(thread.id, p.id);
+                              setCodexPlugins((prev) =>
+                                prev.map((x) => (x.id === p.id ? { ...x, installed: false } : x)),
+                              );
+                              setNotice(`已卸载 ${p.name}`);
+                            })
+                          }
+                          className="h-5 shrink-0 rounded-full border border-line bg-surface px-2 text-2xs text-danger/80 hover:text-danger disabled:opacity-45"
+                        >
+                          卸载
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`codex-plugin-install-${p.id}`}
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(`install-${p.id}`, async () => {
+                              await api.installThreadCodexPlugin(thread.id, {
+                                plugin_name: p.name,
+                                marketplace_path: p.marketplace_path ?? null,
+                                remote_marketplace_name: p.marketplace_name ?? null,
+                              });
+                              setCodexPlugins((prev) =>
+                                prev.map((x) => (x.id === p.id ? { ...x, installed: true } : x)),
+                              );
+                              setNotice(`已安装 ${p.name}`);
+                            })
+                          }
+                          className="h-5 shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 text-2xs text-accent disabled:opacity-45"
+                        >
+                          安装
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </span>
+      )}
 
       {/* Claude live thinking display switch + tuning popover (A1/A2/A3) */}
       {isClaude && live ? (

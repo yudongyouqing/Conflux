@@ -541,3 +541,100 @@ describe("live events cache: elicitation envelopes", () => {
     ]);
   });
 });
+
+describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip", () => {
+  it("opens the Codex config popover and toggles native skills and experimental features", async () => {
+    const calls = mockFetch(({ url }) => {
+      if (url.endsWith("/codex/config")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          config: {},
+          experimental_features: [
+            {
+              name: "guardian_strict",
+              stage: "beta",
+              display_name: "Guardian Strict",
+              description: "Strict review",
+              enabled: false,
+              default_enabled: false,
+            },
+          ],
+          permission_profiles: [{ id: "readonly-audit", description: "Read only", allowed: true }],
+        });
+      }
+      if (url.includes("/runtime-skills")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          skills: [
+            {
+              name: "review-pr",
+              description: "PR review",
+              path: "/tmp/skills/review-pr/SKILL.md",
+              scope: "user",
+              enabled: true,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/codex/windows-sandbox")) {
+        return json({ thread_id: TID, supported: true, status: "notConfigured" });
+      }
+      if (url.includes("/codex/plugins")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          plugins: [{ id: "codex.git", name: "Git Helper", installed: true }],
+          apps: [],
+        });
+      }
+      if (url.endsWith("/hooks")) {
+        return json({ thread_id: TID, supported: true, entries: [] });
+      }
+      return json({ ok: true, supported: true });
+    });
+
+    wrap(
+      React.createElement(SessionOpsBar, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("codex-config-btn"));
+    await screen.findByTestId("codex-config-popover");
+    const skillBtn = await screen.findByTestId("codex-skill-toggle-review-pr");
+    fireEvent.click(skillBtn);
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/runtime-skills/toggle") && c.method === "POST")),
+    );
+
+    const featBtn = await screen.findByTestId("codex-feature-toggle-guardian_strict");
+    fireEvent.click(featBtn);
+    await waitFor(() =>
+      assert.ok(
+        calls.some((c) => c.url.endsWith("/codex/experimental-features") && c.method === "POST"),
+      ),
+    );
+  });
+
+  it("carries reviewId and canApprove on denied Guardian auto_approval_review notices", () => {
+    const overlay = reduceLiveFrame(
+      emptyLiveOverlay(),
+      frame(-1, 0, "status", {
+        phase: "auto_approval_review",
+        reviewPhase: "completed",
+        reviewId: "rev-denied-42",
+        reviewStatus: "denied",
+        canApprove: true,
+        text: "Guardian 拒绝了高风险命令",
+      }),
+    );
+    assert.equal(overlay.notices.length, 1);
+    assert.equal(overlay.notices[0]?.reviewId, "rev-denied-42");
+    assert.equal(overlay.notices[0]?.canApprove, true);
+  });
+});

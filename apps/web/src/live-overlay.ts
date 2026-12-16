@@ -32,6 +32,9 @@ export interface LiveNotice {
   phase: string;
   text: string;
   at: number;
+  /** Present on denied Codex Guardian review notices so the UI can offer one-click approval (C2). */
+  reviewId?: string;
+  canApprove?: boolean;
 }
 
 /** A text or thinking block still being streamed; replaced by its complete persisted block. */
@@ -240,8 +243,17 @@ export function reduceLiveFrame(overlay: LiveThreadOverlay, frame: ThreadLiveFra
     const text = noticeText(phase, payload);
     if (!text) return overlay;
     const id = `${frame.seq}`;
+    const reviewId = typeof payload.reviewId === "string" && payload.reviewId ? payload.reviewId : undefined;
+    const canApprove = payload.canApprove === true && Boolean(reviewId);
     const notices = overlay.notices.filter((n) => n.id !== id);
-    notices.push({ id, phase, text, at: Date.now() });
+    notices.push({
+      id,
+      phase,
+      text,
+      at: Date.now(),
+      ...(reviewId ? { reviewId } : {}),
+      ...(canApprove ? { canApprove: true } : {}),
+    });
     return { ...overlay, notices: notices.slice(-NOTICE_CACHE_LIMIT) };
   }
 
