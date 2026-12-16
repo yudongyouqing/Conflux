@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  ProviderSessionInfoResponse,
   ThreadAuthInfoResponse,
   ThreadContextUsageCategory,
   ThreadRateLimitInfo,
@@ -180,6 +181,7 @@ export function ContextUsagePopover({
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [authInfo, setAuthInfo] = useState<ThreadAuthInfoResponse | null>(null);
+  const [providerSession, setProviderSession] = useState<ProviderSessionInfoResponse | null>(null);
   const [authBusy, setAuthBusy] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingLogin, setPendingLogin] = useState<{
@@ -193,6 +195,7 @@ export function ContextUsagePopover({
   refetchUsageRef.current = usageQuery.refetch;
   useEffect(() => {
     setAuthInfo(null);
+    setProviderSession(null);
     setAuthNotice(null);
     setPendingLogin(null);
   }, [threadId]);
@@ -216,6 +219,21 @@ export function ContextUsagePopover({
       cancelled = true;
     };
   }, [open, threadId, isLive]);
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .getProviderSessionInfo(threadId)
+      .then((res) => {
+        if (!cancelled) setProviderSession(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, threadId]);
   useEffect(() => {
     if (!open || alertCount === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -629,6 +647,32 @@ export function ContextUsagePopover({
               </div>
             )}
           </>
+        )}
+
+        {providerSession?.supported && (providerSession.info || (providerSession.sessions?.length ?? 0) > 0) && (
+          <div
+            data-testid="context-provider-session"
+            className="mt-3 space-y-1 border-t border-line pt-2.5 text-2xs text-ink-muted"
+          >
+            <div className="font-medium text-ink-muted">官方会话元信息</div>
+            {providerSession.info && (
+              <div className="space-y-0.5">
+                {(providerSession.info.custom_title || providerSession.info.summary) && (
+                  <div className="truncate text-ink">
+                    {providerSession.info.custom_title || providerSession.info.summary}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-ink-faint">
+                  <span>{providerSession.info.session_id.slice(0, 12)}</span>
+                  {providerSession.info.git_branch && <span>⎇ {providerSession.info.git_branch}</span>}
+                  {providerSession.info.tag && <span>#{providerSession.info.tag}</span>}
+                </div>
+              </div>
+            )}
+            {!providerSession.info && providerSession.sessions && providerSession.sessions.length > 0 && (
+              <div className="text-ink-faint">发现 {providerSession.sessions.length} 条原会话记录</div>
+            )}
+          </div>
         )}
       </AnchoredPopover>
     </>

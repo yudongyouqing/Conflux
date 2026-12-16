@@ -259,6 +259,8 @@ export function SettingsView({
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [prewarming, setPrewarming] = useState(false);
+  const [prewarmStatus, setPrewarmStatus] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedRuntime, setExpandedRuntime] = useState<Record<string, boolean>>({});
   const [activeThemeName, setActiveThemeName] = useState<string>(
@@ -1160,6 +1162,31 @@ export function SettingsView({
                               />
                               <span>{p.available ? (p.version ?? "可用") : "未配置"}</span>
                             </span>
+                            {p.runtime === "claude" && p.available && (
+                              <button
+                                type="button"
+                                data-testid="runtime-prewarm-claude-btn"
+                                disabled={prewarming}
+                                onClick={() => {
+                                  setPrewarming(true);
+                                  setPrewarmStatus(null);
+                                  void api
+                                    .prewarmRuntime()
+                                    .then((res) =>
+                                      setPrewarmStatus(
+                                        res.prewarmed ? "已预热" : res.reason || "已跳过",
+                                      ),
+                                    )
+                                    .catch((err) =>
+                                      setPrewarmStatus(err instanceof Error ? err.message : String(err)),
+                                    )
+                                    .finally(() => setPrewarming(false));
+                                }}
+                                className="h-6 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                              >
+                                {prewarming ? "预热中…" : prewarmStatus ? `预热·${prewarmStatus}` : "预热"}
+                              </button>
+                            )}
                             {form && pathKey && (
                               <button
                                 type="button"

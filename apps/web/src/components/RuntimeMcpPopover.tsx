@@ -149,6 +149,12 @@ export function RuntimeMcpPopover({
   // servers from settings files or plugins are managed by their owners.
   const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>({});
   const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>({});
+  const [inspectServer, setInspectServer] = useState<string | null>(null);
+  const [resourceUri, setResourceUri] = useState("");
+  const [resourceOutput, setResourceOutput] = useState<string | null>(null);
+  const [toolName, setToolName] = useState("");
+  const [toolArgs, setToolArgs] = useState("{}");
+  const [toolOutput, setToolOutput] = useState<string | null>(null);
 
   const isClaude = runtime === "claude";
   const isCodex = runtime === "codex";
@@ -471,6 +477,32 @@ export function RuntimeMcpPopover({
                         OAuth 登录
                       </button>
                     )}
+                    {server.status === "connected" && isLive && (
+                      <button
+                        type="button"
+                        data-testid={`mcp-inspect-${server.name}`}
+                        onClick={() => {
+                          if (inspectServer === server.name) {
+                            setInspectServer(null);
+                          } else {
+                            setInspectServer(server.name);
+                            setResourceUri("");
+                            setResourceOutput(null);
+                            const firstTool = server.tools?.[0];
+                            setToolName(
+                              typeof firstTool === "string"
+                                ? firstTool
+                                : ((firstTool as { name?: string } | undefined)?.name ?? ""),
+                            );
+                            setToolArgs("{}");
+                            setToolOutput(null);
+                          }
+                        }}
+                        className="inline-flex h-6 shrink-0 items-center rounded-full border border-line-strong px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                      >
+                        {inspectServer === server.name ? "收起" : isCodex ? "工具/资源" : "读资源"}
+                      </button>
+                    )}
                     {server.status !== "disabled" && (
                       <button
                         type="button"
@@ -553,6 +585,130 @@ export function RuntimeMcpPopover({
                       title={server.error}
                     >
                       {server.error}
+                    </div>
+                  )}
+                  {inspectServer === server.name && server.status === "connected" && isLive && (
+                    <div
+                      data-testid={`mcp-inspector-${server.name}`}
+                      className="mt-2 ml-3.5 space-y-2 rounded-lg border border-line bg-surface p-2 text-2xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="font-medium text-ink-muted">读取 MCP 资源 (URI)</div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            data-testid={`mcp-resource-uri-${server.name}`}
+                            value={resourceUri}
+                            onChange={(e) => setResourceUri(e.target.value)}
+                            placeholder="resource://..."
+                            className="h-6 min-w-0 flex-1 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            data-testid={`mcp-resource-read-${server.name}`}
+                            disabled={busyKey !== null || !resourceUri.trim()}
+                            onClick={() =>
+                              void run(
+                                `res-${server.name}`,
+                                async () => {
+                                  const res = await api.readThreadMcpResource(
+                                    threadId,
+                                    server.name,
+                                    resourceUri.trim(),
+                                  );
+                                  if (!res.supported) throw new Error("当前会话不支持读取 MCP 资源");
+                                  if (res.error) throw new Error(res.error);
+                                  const text = res.contents
+                                    .map((c) => c.text ?? (c.blob ? `[binary ${c.blob.length} chars]` : c.uri))
+                                    .join("\n");
+                                  setResourceOutput(text || "(空内容)");
+                                  return res;
+                                },
+                                "已读取资源",
+                              )
+                            }
+                            className="h-6 shrink-0 rounded border border-line-strong bg-paper px-2 text-2xs text-ink hover:bg-tile-hover disabled:opacity-45"
+                          >
+                            读取
+                          </button>
+                        </div>
+                        {resourceOutput !== null && (
+                          <pre
+                            data-testid={`mcp-resource-output-${server.name}`}
+                            className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-elev p-1.5 font-mono text-2xs text-ink-muted"
+                          >
+                            {resourceOutput}
+                          </pre>
+                        )}
+                      </div>
+
+                      {isCodex && (
+                        <div className="space-y-1 border-t border-line pt-2">
+                          <div className="font-medium text-ink-muted">直接调用 MCP 工具</div>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              data-testid={`mcp-tool-name-${server.name}`}
+                              value={toolName}
+                              onChange={(e) => setToolName(e.target.value)}
+                              placeholder="工具名称…"
+                              className="h-6 min-w-0 flex-1 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              data-testid={`mcp-tool-call-${server.name}`}
+                              disabled={busyKey !== null || !toolName.trim()}
+                              onClick={() =>
+                                void run(
+                                  `call-${server.name}`,
+                                  async () => {
+                                    let parsedArgs: unknown = {};
+                                    if (toolArgs.trim()) {
+                                      try {
+                                        parsedArgs = JSON.parse(toolArgs);
+                                      } catch {
+                                        throw new Error("参数必须为合法 JSON");
+                                      }
+                                    }
+                                    const res = await api.callThreadMcpTool(
+                                      threadId,
+                                      server.name,
+                                      toolName.trim(),
+                                      parsedArgs,
+                                    );
+                                    if (!res.supported) throw new Error("当前会话不支持直接调用 MCP 工具");
+                                    if (res.error) throw new Error(res.error);
+                                    setToolOutput(
+                                      JSON.stringify(res.structured_content ?? res.content ?? res, null, 2),
+                                    );
+                                    return res;
+                                  },
+                                  `已调用 ${toolName.trim()}`,
+                                )
+                              }
+                              className="h-6 shrink-0 rounded bg-accent px-2 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                            >
+                              调用
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            data-testid={`mcp-tool-args-${server.name}`}
+                            value={toolArgs}
+                            onChange={(e) => setToolArgs(e.target.value)}
+                            placeholder='JSON 参数，如 {"query":"test"}'
+                            className="h-6 w-full rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                          />
+                          {toolOutput !== null && (
+                            <pre
+                              data-testid={`mcp-tool-output-${server.name}`}
+                              className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-elev p-1.5 font-mono text-2xs text-ink-muted"
+                            >
+                              {toolOutput}
+                            </pre>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </li>

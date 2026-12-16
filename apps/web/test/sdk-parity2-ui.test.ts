@@ -38,6 +38,10 @@ const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@test
 const { ElicitationCard, parseFormFields } = await import("../src/components/ElicitationCard.tsx");
 const { SessionOpsBar } = await import("../src/components/SessionOpsBar.tsx");
 const { ContextUsagePopover } = await import("../src/components/ContextUsagePopover.tsx");
+const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.tsx");
+const { SubagentsPopover } = await import("../src/components/SubagentsPopover.tsx");
+const { CodexProviderHistoryPanel } = await import("../src/components/CodexProviderHistoryPanel.tsx");
+const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { StepSchemaEditor } = await import("../src/components/WorkflowView.tsx");
 const { applyLiveEventToCache } = await import("../src/use-live-events.ts");
 const {
@@ -684,5 +688,171 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     );
     const dirCall = calls.find((c) => c.url.endsWith("/additional-dirs"));
     assert.deepEqual(dirCall?.body, { additional_dirs: ["/tmp/extra"] });
+  });
+
+  it("closes all 8 remaining SDK frontend surfaces (agents defs, MCP resource/tool call, Codex config write, provider session, Codex lazy turns/items, Claude prewarm, advanced sdk_config)", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/subagents")) {
+        return json({ thread_id: TID, supported: true, subagents: [] });
+      }
+      if (call.url.endsWith("/agents")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          agents: [{ name: "code-reviewer", description: "Reviews PR diffs", model: "claude-sonnet-4-6" }],
+        });
+      }
+      if (call.url.endsWith("/mcp-servers")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          servers: [{ name: "docs", status: "connected", tools: ["search_docs"] }],
+        });
+      }
+      if (call.url.includes("/mcp/servers/docs/resource")) {
+        return json({
+          ok: true,
+          supported: true,
+          contents: [{ uri: "resource://readme", text: "Hello MCP Resource" }],
+        });
+      }
+      if (call.url.endsWith("/mcp/tools/call")) {
+        return json({ ok: true, supported: true, content: [{ type: "text", text: "tool-result-42" }] });
+      }
+      if (call.url.endsWith("/codex/config") && call.method === "POST") {
+        return json({ ok: true, supported: true });
+      }
+      if (call.url.endsWith("/codex/config")) {
+        return json({ thread_id: TID, supported: true, config: {}, experimental_features: [], permission_profiles: [] });
+      }
+      if (call.url.endsWith("/context-usage")) {
+        return json({ thread_id: TID, supported: false, usage: null });
+      }
+      if (call.url.endsWith("/provider-session")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          info: { session_id: "sess-abc123456", summary: "Fix ACL", git_branch: "dev", last_modified: 1700000000 },
+        });
+      }
+      if (call.url.includes("/provider-turns")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          turns: [{ id: "turn-1", status: "completed", error_message: null, final_text: "Done", item_count: 1 }],
+          next_cursor: null,
+          backwards_cursor: null,
+        });
+      }
+      if (call.url.includes("/provider-items")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          items: [{ turn_id: "turn-1", item: { type: "agentMessage", text: "Paged turn item" } }],
+          next_cursor: null,
+          backwards_cursor: null,
+        });
+      }
+      if (call.url.endsWith("/runtime/prewarm")) {
+        return json({ ok: true, prewarmed: true });
+      }
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread() });
+      }
+      if (call.url.includes("/federation/nodes")) {
+        return json({ nodes: [], settings: { manual_peers: [], has_secret: false, auto_discovery: true } });
+      }
+      if (call.url.includes("/mica/status")) {
+        return json({ available: false, running: false, executable: "mica", panes: [] });
+      }
+      return json({ ok: true, supported: false, skills: [], plugins: [], apps: [], entries: [], settings: {} });
+    });
+
+    // #1 SubagentsPopover: available Agent definitions tab
+    wrap(React.createElement(SubagentsPopover, { threadId: TID, enabled: true }), makeQc());
+    const subPill = await screen.findByTestId("subagents-pill");
+    fireEvent.click(subPill);
+    fireEvent.click(await screen.findByTestId("subagents-tab-defs"));
+    await screen.findByTestId("subagent-def-code-reviewer");
+    cleanup();
+
+    // #2 & #3 RuntimeMcpPopover: read MCP resource & call Codex MCP tool
+    wrap(React.createElement(RuntimeMcpPopover, { threadId: TID, enabled: true, runtime: "codex" }), makeQc());
+    fireEvent.click(await screen.findByTestId("runtime-mcp-pill"));
+    fireEvent.click(await screen.findByTestId("mcp-inspect-docs"));
+    fireEvent.change(screen.getByTestId("mcp-resource-uri-docs"), { target: { value: "resource://readme" } });
+    fireEvent.click(screen.getByTestId("mcp-resource-read-docs"));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("mcp-resource-output-docs").textContent ?? "", /Hello MCP Resource/),
+    );
+    fireEvent.click(screen.getByTestId("mcp-tool-call-docs"));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("mcp-tool-output-docs").textContent ?? "", /tool-result-42/),
+    );
+    cleanup();
+
+    // #4 SessionOpsBar Codex config write
+    wrap(
+      React.createElement(SessionOpsBar, { thread: makeThread({ runtime: "codex" }), live: true, onSelectThread: () => {} }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("codex-config-btn"));
+    fireEvent.change(await screen.findByTestId("codex-config-key-input"), { target: { value: "approval_policy" } });
+    fireEvent.change(screen.getByTestId("codex-config-value-input"), { target: { value: '"on-request"' } });
+    fireEvent.click(screen.getByTestId("codex-config-write-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/codex/config") && c.method === "POST")),
+    );
+    cleanup();
+
+    // #5 ContextUsagePopover provider session metadata
+    wrap(React.createElement(ContextUsagePopover, { threadId: TID, enabled: true, compactDisabled: false }), makeQc());
+    fireEvent.click(await screen.findByTestId("context-usage-pill"));
+    const meta = await screen.findByTestId("context-provider-session");
+    assert.match(meta.textContent ?? "", /Fix ACL/);
+    cleanup();
+
+    // #6 CodexProviderHistoryPanel lazy turns + items
+    wrap(React.createElement(CodexProviderHistoryPanel, { threadId: TID }), makeQc());
+    fireEvent.click(screen.getByTestId("codex-provider-history-btn"));
+    const turnRow = await screen.findByTestId("codex-turn-row-turn-1");
+    fireEvent.click(turnRow);
+    await waitFor(() =>
+      assert.match(screen.getByTestId("codex-turn-items-turn-1").textContent ?? "", /Paged turn item/),
+    );
+    cleanup();
+
+    // #7 SettingsView Claude prewarm button
+    wrap(
+      React.createElement(SettingsView, {
+        cliProbes: [{ runtime: "claude", label: "Claude Code", executable: "claude", available: true, version: "2.1.0", resolved_path: "/usr/local/bin/claude", models: [] }],
+        onSelectTheme: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("settings-nav-runtimes"));
+    fireEvent.click(await screen.findByTestId("runtime-prewarm-claude-btn"));
+    await waitFor(() => assert.ok(calls.some((c) => c.url.endsWith("/runtime/prewarm") && c.method === "POST")));
+    cleanup();
+
+    // #8 SessionOpsBar Claude advanced sdk_config editor
+    wrap(
+      React.createElement(SessionOpsBar, { thread: makeThread({ runtime: "claude" }), live: true, onSelectThread: () => {} }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
+    fireEvent.change(await screen.findByTestId("tuning-allowed-tools-input"), { target: { value: "Read, Grep" } });
+    fireEvent.change(screen.getByTestId("tuning-task-budget-input"), { target: { value: "50000" } });
+    fireEvent.click(screen.getByTestId("tuning-save-advanced-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/sdk-config") &&
+            c.method === "PUT" &&
+            (c.body as { sdk_config?: { task_budget_tokens?: number } })?.sdk_config?.task_budget_tokens === 50000,
+        ),
+      ),
+    );
   });
 });

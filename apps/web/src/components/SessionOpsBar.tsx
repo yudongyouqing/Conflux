@@ -96,6 +96,12 @@ export function SessionOpsBar({
   const [codexPlugins, setCodexPlugins] = useState<CodexPluginSummary[]>([]);
   const [codexApps, setCodexApps] = useState<CodexAppSummary[]>([]);
   const [codexHookCount, setCodexHookCount] = useState<number>(0);
+  const [codexCfgKey, setCodexCfgKey] = useState("");
+  const [codexCfgVal, setCodexCfgVal] = useState("");
+  const [allowedToolsDraft, setAllowedToolsDraft] = useState("");
+  const [disallowedToolsDraft, setDisallowedToolsDraft] = useState("");
+  const [taskBudgetDraft, setTaskBudgetDraft] = useState("");
+  const [planInstrDraft, setPlanInstrDraft] = useState("");
   const [dirsOpen, setDirsOpen] = useState(false);
   const [dirInput, setDirInput] = useState("");
   const tagInputRef = useRef<HTMLInputElement>(null);
@@ -125,6 +131,14 @@ export function SessionOpsBar({
     setCodexPlugins([]);
     setCodexApps([]);
     setCodexHookCount(0);
+    setCodexCfgKey("");
+    setCodexCfgVal("");
+    setAllowedToolsDraft((thread.sdk_config?.allowed_tools ?? []).join(", "));
+    setDisallowedToolsDraft((thread.sdk_config?.disallowed_tools ?? []).join(", "));
+    setTaskBudgetDraft(
+      thread.sdk_config?.task_budget_tokens ? String(thread.sdk_config.task_budget_tokens) : "",
+    );
+    setPlanInstrDraft(thread.sdk_config?.plan_mode_instructions ?? "");
     setDirsOpen(false);
     setDirInput("");
     setError(null);
@@ -350,6 +364,54 @@ export function SessionOpsBar({
       await api.updateThreadSdkConfig(thread.id, { betas: nextBetas });
       refreshThread();
       setNotice(next ? "已开启 1M 上下文（下次会话连接生效）" : "已关闭 1M 上下文");
+    });
+  };
+
+  const saveAdvancedSdkConfig = () => {
+    const parseList = (raw: string) =>
+      raw
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const allowed = parseList(allowedToolsDraft);
+    const disallowed = parseList(disallowedToolsDraft);
+    const budgetRaw = taskBudgetDraft.trim();
+    const budgetNum = budgetRaw ? Number(budgetRaw) : null;
+    if (budgetRaw && (!Number.isInteger(budgetNum) || (budgetNum ?? 0) < 1000)) {
+      setError("任务预算须为 >= 1000 的整数");
+      return;
+    }
+    void run("adv-sdk", async () => {
+      await api.updateThreadSdkConfig(thread.id, {
+        allowed_tools: allowed.length > 0 ? allowed : null,
+        disallowed_tools: disallowed.length > 0 ? disallowed : null,
+        task_budget_tokens: budgetNum,
+        plan_mode_instructions: planInstrDraft.trim() || null,
+      });
+      refreshThread();
+      setNotice("已保存高级 SDK 配置（下次连接生效）");
+    });
+  };
+
+  const writeCodexConfigEntry = () => {
+    const keyPath = codexCfgKey.trim();
+    if (!keyPath) return;
+    let parsedValue: unknown = codexCfgVal.trim();
+    if (codexCfgVal.trim()) {
+      try {
+        parsedValue = JSON.parse(codexCfgVal.trim());
+      } catch {
+        parsedValue = codexCfgVal.trim();
+      }
+    }
+    void run("codex-cfg-write", async () => {
+      const res = await api.writeThreadCodexConfig(thread.id, [{ key_path: keyPath, value: parsedValue }]);
+      if (!res.supported) setNotice("当前会话不支持写入 Codex 配置");
+      else {
+        setCodexCfgKey("");
+        setCodexCfgVal("");
+        setNotice(`已写入配置 ${keyPath}`);
+      }
     });
   };
 
@@ -1020,6 +1082,42 @@ export function SessionOpsBar({
                   ))}
                 </div>
               )}
+
+              {/* C5: Write native Codex config entry */}
+              <details data-testid="codex-config-write-section" className="border-t border-line pt-2.5 text-2xs">
+                <summary className="cursor-pointer select-none font-semibold text-ink-muted hover:text-ink">
+                  写入原生配置项 (config/write)
+                </summary>
+                <div className="mt-2 space-y-1.5">
+                  <input
+                    type="text"
+                    data-testid="codex-config-key-input"
+                    value={codexCfgKey}
+                    onChange={(e) => setCodexCfgKey(e.target.value)}
+                    placeholder="key_path，如 model_reasoning_effort"
+                    className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      data-testid="codex-config-value-input"
+                      value={codexCfgVal}
+                      onChange={(e) => setCodexCfgVal(e.target.value)}
+                      placeholder='JSON 或文本值，如 "high" 或 true'
+                      className="h-6 min-w-0 flex-1 rounded border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="codex-config-write-btn"
+                      disabled={!live || busy !== null || !codexCfgKey.trim()}
+                      onClick={writeCodexConfigEntry}
+                      className="h-6 shrink-0 rounded bg-accent px-2 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                    >
+                      写入
+                    </button>
+                  </div>
+                </div>
+              </details>
             </div>
           )}
         </span>
@@ -1280,6 +1378,58 @@ export function SessionOpsBar({
                     </button>
                   </div>
                 </div>
+
+                {/* B2/B6: Advanced persisted SDK config (tool lists, task budget, plan instructions) */}
+                <details data-testid="claude-advanced-sdk-section" className="border-t border-line pt-2.5 text-2xs">
+                  <summary className="cursor-pointer select-none font-semibold text-ink-muted hover:text-ink">
+                    高级 SDK 配置（工具限制 / 预算 / Plan）
+                  </summary>
+                  <div className="mt-2 space-y-1.5">
+                    <input
+                      type="text"
+                      data-testid="tuning-allowed-tools-input"
+                      value={allowedToolsDraft}
+                      onChange={(e) => setAllowedToolsDraft(e.target.value)}
+                      placeholder="允许工具白名单（逗号分隔，如 Read,Grep）"
+                      className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      data-testid="tuning-disallowed-tools-input"
+                      value={disallowedToolsDraft}
+                      onChange={(e) => setDisallowedToolsDraft(e.target.value)}
+                      placeholder="禁用工具黑名单（逗号分隔，如 Bash,Write）"
+                      className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                    />
+                    <input
+                      type="number"
+                      data-testid="tuning-task-budget-input"
+                      value={taskBudgetDraft}
+                      onChange={(e) => setTaskBudgetDraft(e.target.value)}
+                      placeholder="单任务 Token 预算（如 200000）"
+                      className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                    />
+                    <textarea
+                      rows={2}
+                      data-testid="tuning-plan-instructions-input"
+                      value={planInstrDraft}
+                      onChange={(e) => setPlanInstrDraft(e.target.value)}
+                      placeholder="Plan 模式附加指令…"
+                      className="w-full resize-none rounded border border-line bg-surface px-2 py-1 text-2xs text-ink focus:border-ink focus:outline-none"
+                    />
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        data-testid="tuning-save-advanced-btn"
+                        disabled={busy !== null}
+                        onClick={saveAdvancedSdkConfig}
+                        className="h-6 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                      >
+                        保存高级配置
+                      </button>
+                    </div>
+                  </div>
+                </details>
               </div>
             )}
           </span>

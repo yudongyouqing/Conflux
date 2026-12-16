@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { SubagentMessage, SubagentSummary } from "@conflux/shared";
+import type { RuntimeAgentInfo, SubagentMessage, SubagentSummary } from "@conflux/shared";
 import { Bot, ChevronRight, Loader2 } from "lucide-react";
 import { api } from "../api";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -55,6 +55,7 @@ interface SubagentsPopoverProps {
 export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [tab, setTab] = useState<"runs" | "defs">("runs");
   const [selected, setSelected] = useState<string | null>(null);
   const [messages, setMessages] = useState<SubagentMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
@@ -69,6 +70,13 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
     enabled: Boolean(threadId) && enabled,
     staleTime: 5_000,
     refetchInterval: open ? 10_000 : false,
+    retry: false,
+  });
+  const agentsQuery = useQuery({
+    queryKey: ["thread-agents", threadId],
+    queryFn: () => api.getThreadAgents(threadId),
+    enabled: Boolean(threadId) && enabled && open,
+    staleTime: 15_000,
     retry: false,
   });
 
@@ -105,14 +113,22 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   };
 
   const subagents: SubagentSummary[] = subagentsQuery.data?.subagents ?? [];
+  const agents: RuntimeAgentInfo[] = agentsQuery.data?.agents ?? [];
   const runningCount = subagents.filter((s) => s.status === "running").length;
   // The surface only exists once the runtime has answered at least once (or
   // the panel is open and the answer is on its way).
-  const supported = subagents.length > 0 || subagentsQuery.data?.supported === true || open;
+  const supported =
+    subagents.length > 0 ||
+    agents.length > 0 ||
+    subagentsQuery.data?.supported === true ||
+    open;
 
   if (!enabled || !supported) return null;
 
-  const refresh = () => void qc.invalidateQueries({ queryKey: ["thread-subagents", threadId] });
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["thread-subagents", threadId] });
+    void qc.invalidateQueries({ queryKey: ["thread-agents", threadId] });
+  };
 
   const subTooltipDetail =
     subagents.length === 0
@@ -193,7 +209,61 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
           </div>
         )}
 
-        {subagents.length > 0 && (
+        <div className="mt-2.5 flex items-center gap-1 border-b border-line pb-2">
+          <button
+            type="button"
+            data-testid="subagents-tab-runs"
+            onClick={() => setTab("runs")}
+            className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+              tab === "runs" ? "bg-tile-active text-ink" : "text-ink-muted hover:text-ink"
+            }`}
+          >
+            运行记录 ({subagents.length})
+          </button>
+          <button
+            type="button"
+            data-testid="subagents-tab-defs"
+            onClick={() => setTab("defs")}
+            className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+              tab === "defs" ? "bg-tile-active text-ink" : "text-ink-muted hover:text-ink"
+            }`}
+          >
+            可用定义 ({agents.length})
+          </button>
+        </div>
+
+        {tab === "defs" ? (
+          agentsQuery.isFetching && agents.length === 0 ? (
+            <div className="mt-2.5 flex items-center gap-1.5 text-2xs text-ink-faint">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              正在读取可用 Agent 定义…
+            </div>
+          ) : agents.length === 0 ? (
+            <div className="mt-2.5 text-2xs text-ink-faint">当前会话未上报自定义 Agent 定义</div>
+          ) : (
+            <ul className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto" data-testid="subagent-defs-list">
+              {agents.map((ag) => (
+                <li
+                  key={ag.name}
+                  data-testid={`subagent-def-${ag.name}`}
+                  className="rounded-xl border border-line bg-surface px-2.5 py-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-xs font-medium text-ink">{ag.name}</span>
+                    {ag.model && (
+                      <span className="shrink-0 rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-muted">
+                        {ag.model}
+                      </span>
+                    )}
+                  </div>
+                  {ag.description && (
+                    <p className="mt-1 line-clamp-2 text-2xs leading-relaxed text-ink-muted">{ag.description}</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )
+        ) : subagents.length > 0 && (
           <ul className="mt-2.5 max-h-44 space-y-1 overflow-y-auto" data-testid="subagents-list">
             {subagents.map((sub) => {
               const badge = subagentStatusBadge(sub);

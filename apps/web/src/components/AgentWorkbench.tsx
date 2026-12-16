@@ -84,6 +84,7 @@ import {
   UserAttachmentThumbs,
   type PendingAttachment,
 } from "./ComposerAttachments";
+import { CodexProviderHistoryPanel } from "./CodexProviderHistoryPanel";
 import { ContextUsagePopover } from "./ContextUsagePopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
@@ -2449,6 +2450,10 @@ export function AgentWorkbench({
                 有什么我可以帮你的？输入 <span className="font-mono text-ink">@</span> 引用项目文件，<span className="font-mono text-ink">/</span> 调用命令。
               </p>
             </div>
+          )}
+
+          {thread.runtime === "codex" && Boolean(thread.provider_thread_id) && managedLive && (
+            <CodexProviderHistoryPanel key={`codex-hist-${thread.id}`} threadId={thread.id} />
           )}
 
           {!showTranscript && timeline.length > 0 && (
