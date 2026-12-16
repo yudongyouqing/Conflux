@@ -32,7 +32,13 @@ import type {
 } from "../managed/adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
+import { getToolRegistry } from "../tools.js";
+import { logger } from "../../log.js";
 import { claimPrewarmedClaude } from "./prewarm.js";
+import {
+  CONFLUX_SDK_MCP_SERVER_NAME,
+  createConfluxSdkMcpServer,
+} from "./sdk-mcp-bridge.js";
 import {
   contextUsageFromResult,
   contextUsageFromSdkQuery,
@@ -422,6 +428,8 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private sawStreamUsageInTurn = false;
   /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
   private userMessageByTurn = new Map<string, string>();
+  /** Teardown callback of the in-process SDK MCP tool bridge, when attached. */
+  private disposeSdkToolBridge: (() => void) | null = null;
 
   private resolveExited!: (res: { code: number | null; signal: NodeJS.Signals | null }) => void;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -450,10 +458,56 @@ export class ClaudeSdkConnection implements ManagedConnection {
     return this.stderrChunks.join("");
   }
 
+  /**
+   * Merge the in-process Conflux ToolRegistry bridge (`conflux_sdk_tools`,
+   * created via `createSdkMcpServer`) into the session's MCP server map so
+   * `enabled && expose_to_mcp` tools are callable without an external MCP hop.
+   * A user-defined server of the same name always wins, and any bridge failure
+   * only logs a warning — session startup must never break on the bridge.
+   */
+  private async mergeInProcessToolBridge(
+    mcpServers: ClaudeSdkOptions["mcpServers"],
+  ): Promise<ClaudeSdkOptions["mcpServers"]> {
+    if (this.launch.sdkOptions?.disableInProcessTools === true) return mcpServers;
+    const registry = getToolRegistry();
+    if (!registry) return mcpServers;
+    const merged: NonNullable<ClaudeSdkOptions["mcpServers"]> = { ...(mcpServers ?? {}) };
+    if (merged[CONFLUX_SDK_MCP_SERVER_NAME]) return mcpServers;
+    try {
+      const { config, dispose } = await createConfluxSdkMcpServer(registry, () =>
+        this.launch.sdkOptions?.confluxThreadId ?? this.observedSessionId ?? "claude-sdk",
+      );
+      if (this.closed) {
+        dispose();
+        return mcpServers;
+      }
+      this.teardownToolBridge();
+      merged[CONFLUX_SDK_MCP_SERVER_NAME] = config;
+      this.disposeSdkToolBridge = dispose;
+      return merged;
+    } catch (err) {
+      logger.warn({ err }, "claude sdk: failed to attach in-process tool bridge");
+      return mcpServers;
+    }
+  }
+
+  /** Detach the in-process tool bridge's registry listeners (idempotent). */
+  private teardownToolBridge(): void {
+    const dispose = this.disposeSdkToolBridge;
+    this.disposeSdkToolBridge = null;
+    try {
+      dispose?.();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+
   private async ensureQueryStarted(): Promise<ClaudeSdkQuery> {
     if (this.sdkQuery) return this.sdkQuery;
     const queryFn = await this.queryLoader();
-    const mcpServers = readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath);
+    const mcpServers = await this.mergeInProcessToolBridge(
+      readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath),
+    );
 
     const options: ClaudeSdkOptions = {
       cwd: this.launch.cwd,
@@ -704,10 +758,16 @@ export class ClaudeSdkConnection implements ManagedConnection {
       },
     };
 
-    const q =
-      (this.usesDefaultSdk
-        ? claimPrewarmedClaude({ prompt: this.inputChannel, options })
-        : null) ?? queryFn({ prompt: this.inputChannel, options });
+    let q: ClaudeSdkQuery;
+    try {
+      q =
+        (this.usesDefaultSdk
+          ? claimPrewarmedClaude({ prompt: this.inputChannel, options })
+          : null) ?? queryFn({ prompt: this.inputChannel, options });
+    } catch (err) {
+      this.teardownToolBridge();
+      throw err;
+    }
     this.sdkQuery = q;
     void this.consumeStream(q);
     return q;
@@ -922,6 +982,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (!this.closed) {
       this.closed = true;
       this.inputChannel.close();
+      this.teardownToolBridge();
       for (const [, pending] of this.pendingApprovals) {
         pending.resolve({ behavior: "deny", message: "Claude SDK session ended" });
       }
@@ -1494,6 +1555,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (this.closed) return;
     this.closed = true;
     this.inputChannel.close();
+    this.teardownToolBridge();
     for (const [, pending] of this.pendingApprovals) {
       pending.resolve({ behavior: "deny", message: "Claude SDK session closed" });
     }

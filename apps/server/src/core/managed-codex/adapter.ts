@@ -6,8 +6,13 @@ import {
   type CodexAppSummary,
   type CodexConfigEdit,
   type CodexExperimentalFeature,
+  type CodexGatewayAuth,
+  type CodexModelProviderCapabilities,
+  type CodexModelProviderPatch,
+  type CodexModelProviderSummary,
   type CodexPermissionProfile,
   type CodexPluginSummary,
+  type CodexProviderSettings,
   type ElicitationAction,
   type ProviderSessionSummary,
   type ProviderTurnItemEntry,
@@ -124,6 +129,68 @@ function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
     ...(preview ? { first_prompt: preview } : {}),
     ...(branch ? { git_branch: branch } : {}),
     ...(cwd ? { cwd } : {}),
+  };
+}
+
+/**
+ * Project a Codex `CustomGatewayAuth` onto the shared wire shape. `envKey` is
+ * the NAME of an environment variable; a raw secret never travels this path.
+ */
+function normalizeCodexGatewayAuth(raw: unknown): CodexGatewayAuth | null {
+  if (!isRecord(raw)) return null;
+  if (raw.mode === "none") return { mode: "none" };
+  if (raw.mode === "environmentVariable") {
+    const envKey = cappedText(raw.envKey, 256);
+    return envKey ? { mode: "environmentVariable", env_key: envKey } : null;
+  }
+  if (raw.mode === "externallyConfigured") {
+    const envKey = cappedText(raw.envKey, 256);
+    return { mode: "externallyConfigured", env_key: envKey ?? null };
+  }
+  return null;
+}
+
+/**
+ * Project a Codex `ProviderSettings` discriminated union onto the shared wire
+ * shape. Unknown or malformed settings degrade to the neutral `openai` entry so
+ * one bad row can never fail the whole provider list.
+ */
+function normalizeCodexProviderSettings(raw: unknown): CodexProviderSettings {
+  if (!isRecord(raw)) return { type: "openai" };
+  switch (raw.type) {
+    case "customGateway": {
+      const auth = normalizeCodexGatewayAuth(raw.auth);
+      return { type: "customGateway", ...(auth ? { auth } : {}) };
+    }
+    case "bedrock":
+      return {
+        type: "bedrock",
+        profile: cappedText(raw.profile, 256) ?? null,
+        region: cappedText(raw.region, 128) ?? null,
+      };
+    case "gcp":
+      return {
+        type: "gcp",
+        credential_file: cappedText(raw.credentialFile, 1024) ?? null,
+        location: cappedText(raw.location, 128) ?? null,
+        project_id: cappedText(raw.projectId, 256) ?? null,
+      };
+    default:
+      return { type: "openai" };
+  }
+}
+
+/** Project one `modelProvider/list` row onto the shared provider summary. */
+function normalizeCodexModelProvider(raw: unknown): CodexModelProviderSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = cappedText(raw.id, 128);
+  if (!id) return null;
+  return {
+    id,
+    name: cappedText(raw.name, 200) ?? id,
+    base_url: cappedText(raw.baseUrl, 2048) ?? null,
+    can_edit: raw.canEdit === true,
+    settings: normalizeCodexProviderSettings(raw.settings),
   };
 }
 
@@ -1478,6 +1545,71 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
+  // ---- Model providers (modelProvider/list | default/set | config/write) ----
+  async listModelProviders(conn) {
+    const res = (await conn.request("modelProvider/list", {})) as {
+      defaultProviderId?: unknown;
+      canChangeDefault?: unknown;
+      data?: unknown;
+    };
+    const providers = (Array.isArray(res?.data) ? res.data : [])
+      .map((p) => normalizeCodexModelProvider(p))
+      .filter((p): p is CodexModelProviderSummary => p !== null);
+    // Capabilities ride a sibling RPC that older app-servers may not expose:
+    // failing or malformed capability reads degrade to null, never fail the list.
+    let capabilities: CodexModelProviderCapabilities | null = null;
+    try {
+      const caps = (await conn.request("modelProvider/capabilities/read", {})) as {
+        imageGeneration?: unknown;
+        webSearch?: unknown;
+      };
+      if (typeof caps?.imageGeneration === "boolean" && typeof caps?.webSearch === "boolean") {
+        capabilities = { image_generation: caps.imageGeneration, web_search: caps.webSearch };
+      }
+    } catch {
+      // Optional on builds without dynamic-provider capabilities.
+    }
+    return {
+      defaultProviderId: cappedText(res?.defaultProviderId, 128) ?? "",
+      canChangeDefault: res?.canChangeDefault === true,
+      providers,
+      capabilities,
+    };
+  },
+
+  async setDefaultModelProvider(conn, providerId) {
+    await conn.request("modelProvider/default/set", { providerId });
+  },
+
+  async writeModelProviderConfig(conn, patch: CodexModelProviderPatch) {
+    // The official ProviderSettingsPatch schema is additionalProperties: false,
+    // so only explicitly-present keys travel — omitted fields preserve the
+    // stored value, and an explicit null clears a nullable field.
+    let settings: Record<string, unknown>;
+    if (patch.type === "customGateway") {
+      settings = { type: "customGateway" };
+      if ("provider_id" in patch) settings.providerId = patch.provider_id ?? null;
+      if ("name" in patch && patch.name !== undefined) settings.name = patch.name;
+      if ("base_url" in patch) settings.baseUrl = patch.base_url ?? null;
+      if ("env_key" in patch) settings.envKey = patch.env_key ?? null;
+    } else if (patch.type === "bedrock") {
+      settings = { type: "bedrock", providerId: patch.provider_id };
+      if ("profile" in patch) settings.profile = patch.profile ?? null;
+      if ("region" in patch) settings.region = patch.region ?? null;
+    } else {
+      settings = { type: "gcp", providerId: "gcp" };
+      if ("credential_file" in patch) settings.credentialFile = patch.credential_file ?? null;
+      if ("location" in patch) settings.location = patch.location ?? null;
+      if ("project_id" in patch) settings.projectId = patch.project_id ?? null;
+    }
+    const res = (await conn.request("modelProvider/config/write", { settings })) as {
+      provider?: unknown;
+    };
+    const provider = normalizeCodexModelProvider(res?.provider);
+    if (!provider) throw new Error("modelProvider/config/write returned no provider");
+    return provider;
+  },
+
   respond(conn: AdapterConnection, rpcId, result) {
     conn.respond(rpcId, result);
   },
@@ -1516,6 +1648,51 @@ export const codexAdapter: RuntimeAdapter = {
       };
       return { kind: "elicitation", elicitation };
     }
+    if (method === "item/tool/call") {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
+        return { kind: "refuse", reason: "thread mismatch" };
+      }
+      // A dynamic tool call only makes sense inside the turn that requested it.
+      if (!ctx.activeTurnId || (typeof p.turnId === "string" && p.turnId !== ctx.activeTurnId)) {
+        return { kind: "refuse", reason: "no matching active turn" };
+      }
+      const tool = typeof p.tool === "string" ? p.tool.trim() : "";
+      const callId = typeof p.callId === "string" ? p.callId.trim() : "";
+      if (!tool || tool.length > 256 || !callId || callId.length > 256) {
+        return { kind: "refuse", reason: "invalid dynamic tool call" };
+      }
+      // `arguments` arrives as a plain object in JSON-RPC, but stringified JSON
+      // is tolerated: parse it when it yields a plain object, else degrade to {}.
+      let args: Record<string, unknown>;
+      if (isRecord(p.arguments)) {
+        args = p.arguments;
+      } else if (typeof p.arguments === "string") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(p.arguments);
+        } catch {
+          parsed = null;
+        }
+        args = isRecord(parsed) ? parsed : {};
+      } else {
+        args = {};
+      }
+      return {
+        kind: "tool_call",
+        toolCall: {
+          callId,
+          tool,
+          namespace:
+            typeof p.namespace === "string" && p.namespace ? p.namespace.slice(0, 128) : null,
+          arguments: args,
+          turnId: typeof p.turnId === "string" ? p.turnId : null,
+          supportedResultFormat:
+            p.supportedResultFormat === "structuredContent" ? "structuredContent" : null,
+        },
+      };
+    }
+
     const kind: ApprovalKind | null =
       method === "item/commandExecution/requestApproval" ||
       method === "item/permissions/requestApproval"

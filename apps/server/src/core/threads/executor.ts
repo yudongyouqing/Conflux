@@ -10,6 +10,10 @@ import {
   type ApprovalMode,
   type CliModelOption,
   type CodexConfigEdit,
+  type CodexModelProviderDefaultResponse,
+  type CodexModelProviderPatch,
+  type CodexModelProviderWriteResponse,
+  type CodexModelProvidersResponse,
   type CodexThreadGoalStatus,
   type ElicitationAction,
   type ForkHandoffResult,
@@ -70,6 +74,7 @@ import {
   type ThreadAgentsResponse,
   type ThreadWindowsSandboxResponse,
   type ThinkingDisplayMode,
+  type ToolDescriptor,
   type TurnSkillReference,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
@@ -99,6 +104,7 @@ import {
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
 import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
+import { getToolRegistry, toMcpToolName } from "../tools.js";
 import { compactAgyConversation, readAgyCliUsage, type AgyCliUsage } from "../managed-acp/agy-usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import { resolveRuntimeExecutable, type ThreadLaunchSpec } from "../runtime-env.js";
@@ -346,6 +352,99 @@ function promptWithAttachments(prompt: string, attachmentCount: number): string 
 
 function errText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+/**
+ * Strictly validate one `PUT /threads/:id/codex/model-providers` body against
+ * the official `ProviderSettingsPatch` union: only known keys survive, every
+ * nullable field must be string-or-null, `base_url` must be http(s) when set,
+ * and Bedrock/GCP accept exactly their fixed provider ids. Key presence (not
+ * value) decides what travels to the app-server: absent = preserve, null = clear.
+ */
+function validateCodexProviderPatch(raw: unknown): CodexModelProviderPatch {
+  const body = raw as Record<string, unknown> | null | undefined;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw errorWithStatus("settings 必须为对象", 400);
+  }
+  for (const key of Object.keys(body)) {
+    if (!["type", "provider_id", "name", "base_url", "env_key", "profile", "region", "credential_file", "location", "project_id"].includes(key)) {
+      throw errorWithStatus(`未知的模型提供商配置字段：${key}`, 400);
+    }
+  }
+  // `undefined` = key absent (preserve); null = explicit clear; string = value.
+  const optStr = (key: string, maxLen: number): string | null | undefined => {
+    const v = body[key];
+    if (v === undefined) return undefined;
+    if (v === null) return null;
+    if (typeof v !== "string") throw errorWithStatus(`${key} 必须为字符串或 null`, 400);
+    if (v.length > maxLen) throw errorWithStatus(`${key} 过长（最多 ${maxLen} 字符）`, 400);
+    return v;
+  };
+  // Non-nullable optional string (`name` on the official patch schema).
+  const optStrNotNull = (key: string, maxLen: number): string | undefined => {
+    const v = body[key];
+    if (v === undefined) return undefined;
+    if (typeof v !== "string") throw errorWithStatus(`${key} 必须为字符串`, 400);
+    if (v.length > maxLen) throw errorWithStatus(`${key} 过长（最多 ${maxLen} 字符）`, 400);
+    return v;
+  };
+  const type = body.type;
+  if (type === "customGateway") {
+    const providerId = optStr("provider_id", 128);
+    if (providerId !== undefined && providerId !== null && !providerId.trim()) {
+      throw errorWithStatus("provider_id 不能为空字符串（新建议改为 null）", 400);
+    }
+    const name = optStrNotNull("name", 200);
+    if (name !== undefined && !name.trim()) {
+      throw errorWithStatus("name 不能为空字符串", 400);
+    }
+    const baseUrl = optStr("base_url", 2048);
+    if (baseUrl !== null && baseUrl !== undefined && !/^https?:\/\//i.test(baseUrl)) {
+      throw errorWithStatus("base_url 必须以 http:// 或 https:// 开头（清空请传 null）", 400);
+    }
+    const envKey = optStr("env_key", 256);
+    if (envKey !== null && envKey !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
+      throw errorWithStatus("env_key 必须是环境变量名（仅字母数字下划线，清空请传 null）", 400);
+    }
+    return {
+      type: "customGateway",
+      ...(providerId !== undefined ? { provider_id: providerId } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(baseUrl !== undefined ? { base_url: baseUrl } : {}),
+      ...(envKey !== undefined ? { env_key: envKey } : {}),
+    };
+  }
+  if (type === "bedrock") {
+    const providerId = optStr("provider_id", 64);
+    if (providerId !== "amazon-bedrock" && providerId !== "amazon-bedrock-runtime") {
+      throw errorWithStatus("bedrock 的 provider_id 必须是 amazon-bedrock 或 amazon-bedrock-runtime", 400);
+    }
+    const profile = optStr("profile", 256);
+    const region = optStr("region", 128);
+    return {
+      type: "bedrock",
+      provider_id: providerId,
+      ...(profile !== undefined ? { profile } : {}),
+      ...(region !== undefined ? { region } : {}),
+    };
+  }
+  if (type === "gcp") {
+    const providerId = optStr("provider_id", 64);
+    if (providerId !== "gcp") {
+      throw errorWithStatus("gcp 的 provider_id 必须是 gcp", 400);
+    }
+    const credentialFile = optStr("credential_file", 1024);
+    const location = optStr("location", 128);
+    const projectId = optStr("project_id", 256);
+    return {
+      type: "gcp",
+      provider_id: "gcp",
+      ...(credentialFile !== undefined ? { credential_file: credentialFile } : {}),
+      ...(location !== undefined ? { location } : {}),
+      ...(projectId !== undefined ? { project_id: projectId } : {}),
+    };
+  }
+  throw errorWithStatus("settings.type 必须是 customGateway | bedrock | gcp", 400);
 }
 
 function defaultAdapters(): Record<RuntimeId, RuntimeAdapter> {
@@ -3283,6 +3382,118 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, ok: true };
   }
 
+  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+  /** List Codex model providers and the active provider's capabilities. */
+  async getCodexModelProviders(threadId: string): Promise<CodexModelProvidersResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.listModelProviders) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        default_provider_id: null,
+        can_change_default: false,
+        providers: [],
+        capabilities: null,
+      };
+    }
+    try {
+      const res = await live.adapter.listModelProviders(live.proc.conn);
+      return {
+        thread_id: threadId,
+        supported: true,
+        default_provider_id: res.defaultProviderId || null,
+        can_change_default: res.canChangeDefault,
+        providers: res.providers,
+        capabilities: res.capabilities,
+      };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return {
+          thread_id: threadId,
+          supported: false,
+          default_provider_id: null,
+          can_change_default: false,
+          providers: [],
+          capabilities: null,
+        };
+      }
+      throw errorWithStatus(`读取模型提供商失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Switch the session's default model provider (`modelProvider/default/set`). */
+  async setCodexDefaultModelProvider(
+    threadId: string,
+    providerId: string,
+  ): Promise<CodexModelProviderDefaultResponse> {
+    const clean = typeof providerId === "string" ? providerId.trim() : "";
+    if (!clean || clean.length > 128) throw errorWithStatus("provider_id 不能为空", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.setDefaultModelProvider) {
+      return { thread_id: threadId, supported: false, ok: false, default_provider_id: null };
+    }
+    try {
+      await live.adapter.setDefaultModelProvider(live.proc.conn, clean);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, ok: false, default_provider_id: null };
+      }
+      throw errorWithStatus(`切换默认模型提供商失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "model_provider_default", providerId: clean },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, ok: true, default_provider_id: clean };
+  }
+
+  /** Create or update one model provider config (`modelProvider/config/write`). */
+  async writeCodexModelProviderConfig(
+    threadId: string,
+    settings: unknown,
+  ): Promise<CodexModelProviderWriteResponse> {
+    const patch = validateCodexProviderPatch(settings);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.writeModelProviderConfig) {
+      return { thread_id: threadId, supported: false, provider: null };
+    }
+    let provider;
+    try {
+      provider = await live.adapter.writeModelProviderConfig(live.proc.conn, patch);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, provider: null };
+      }
+      throw errorWithStatus(`写入模型提供商配置失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "model_provider_written", providerId: provider.id },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, provider };
+  }
+
   /** Run a shell command through the provider thread's own shell (Codex). */
   async threadShellCommand(
     threadId: string,
@@ -4527,6 +4738,15 @@ export class ThreadManager {
       return;
     }
 
+    if (cls.kind === "tool_call") {
+      // The registry round-trip (approval waits included) is async and slow;
+      // the frame pump must never block or leak an unhandled rejection on it.
+      this.handleDynamicToolCall(live, rpcId, cls.toolCall).catch((err) => {
+        logger.error({ err, threadId: live.threadId }, "dynamic tool call dispatch failed");
+      });
+      return;
+    }
+
     const active = live.activeTurn;
     if (!active) return;
     const thread = getThread(this.db, live.threadId);
@@ -4632,6 +4852,132 @@ export class ThreadManager {
         room_id: run?.room_id ?? null,
         payload: { action: "waiting_approval", thread: this.decorateThread(getThread(this.db, live.threadId)!) },
       });
+    }
+  }
+
+  /**
+   * Resolve one inbound Codex `item/tool/call` ServerRequest against the
+   * Conflux ToolRegistry: policy-gated dispatch (`enabled && expose_to_mcp`),
+   * invocation through the gateway with `callerKind: "mcp"`, a strictly-shaped
+   * `DynamicToolCallResponse` reply, and a persisted `dynamic_tool_call` status
+   * event for timeline auditability. Every failure path answers the RPC with
+   * `{ errorMessage, success: false }` — the runtime must never hang on us.
+   */
+  private async handleDynamicToolCall(
+    live: LiveThreadProcess,
+    rpcId: number | string,
+    toolCall: {
+      callId: string;
+      tool: string;
+      namespace: string | null;
+      arguments: Record<string, unknown>;
+      turnId: string | null;
+      supportedResultFormat: "structuredContent" | null;
+    },
+  ): Promise<void> {
+    let descriptor: ToolDescriptor | null = null;
+    let wireReply:
+      | { errorMessage: string; success: false }
+      | {
+          structuredContent?: unknown;
+          contentItems?: Array<{ type: "inputText"; text: string }>;
+          success: true;
+        };
+    try {
+      const registry = getToolRegistry();
+      if (!registry) {
+        wireReply = { errorMessage: "Conflux tool registry is unavailable", success: false };
+      } else {
+        // Accept the bare name, the MCP-mirrored name, and (when the runtime
+        // namespaces the call) the namespaced dotted form of either.
+        const namespaced = toolCall.namespace ? `${toolCall.namespace}.${toolCall.tool}` : null;
+        descriptor =
+          registry
+            .listTools()
+            .find(
+              (t) =>
+                t.name === toolCall.tool ||
+                t.mcp_name === toolCall.tool ||
+                (namespaced !== null &&
+                  (t.name === namespaced || t.mcp_name === toMcpToolName(namespaced))),
+            ) ?? null;
+        if (!descriptor || !descriptor.enabled || !descriptor.expose_to_mcp) {
+          const display = toolCall.namespace ? `${toolCall.namespace}.${toolCall.tool}` : toolCall.tool;
+          wireReply = {
+            errorMessage: descriptor
+              ? `Conflux tool not available (disabled or not exposed to MCP): ${descriptor.name}`
+              : `Conflux tool not found or not exposed: ${display}`,
+            success: false,
+          };
+        } else {
+          const res = await registry.invoke(descriptor.name, toolCall.arguments, {
+            callerKind: "mcp",
+            threadId: live.threadId,
+          });
+          if (res.status === "succeeded") {
+            wireReply =
+              toolCall.supportedResultFormat === "structuredContent"
+                ? { structuredContent: res.output ?? null, success: true }
+                : {
+                    contentItems: [
+                      {
+                        type: "inputText",
+                        text:
+                          typeof res.output === "string"
+                            ? res.output
+                            : JSON.stringify(res.output ?? null),
+                      },
+                    ],
+                    success: true,
+                  };
+          } else {
+            wireReply = {
+              errorMessage: res.error_message || `Tool ${descriptor.name} ${res.status}`,
+              success: false,
+            };
+          }
+        }
+      }
+    } catch (err) {
+      wireReply = {
+        errorMessage: err instanceof Error ? err.message : String(err),
+        success: false,
+      };
+    }
+
+    // Durable audit trail; a logging failure must never block the protocol reply.
+    try {
+      const ev = appendThreadEvent(this.db, {
+        threadId: live.threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: {
+          phase: "dynamic_tool_call",
+          tool: descriptor?.name ?? toolCall.tool,
+          callId: toolCall.callId,
+          success: wireReply.success,
+          text: wireReply.success
+            ? `动态工具调用成功：${descriptor?.name ?? toolCall.tool}`
+            : `动态工具调用失败：${wireReply.errorMessage}`,
+        },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: live.threadId,
+        payload: { event: ev },
+      });
+    } catch (err) {
+      logger.warn({ err, threadId: live.threadId }, "dynamic tool call audit event failed");
+    }
+
+    // The registry round-trip can outlive the session: only a still-registered
+    // live process may write to its connection.
+    if (this.live.get(live.threadId) === live) {
+      try {
+        live.adapter.respond(live.proc.conn, rpcId, wireReply);
+      } catch (err) {
+        logger.warn({ err, threadId: live.threadId }, "dynamic tool call reply failed");
+      }
     }
   }
 

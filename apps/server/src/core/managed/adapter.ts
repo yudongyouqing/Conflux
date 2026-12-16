@@ -3,6 +3,9 @@ import type {
   CodexAppSummary,
   CodexConfigEdit,
   CodexExperimentalFeature,
+  CodexModelProviderCapabilities,
+  CodexModelProviderPatch,
+  CodexModelProviderSummary,
   CodexPermissionProfile,
   CodexPluginSummary,
   CodexThreadGoalStatus,
@@ -102,6 +105,10 @@ export interface ManagedLaunchConfig {
     pluginDirs?: string[] | null;
     /** Preloaded skill names (`options.skills`). */
     skills?: string[] | null;
+    /** Owning Conflux thread id; anchors the in-process SDK MCP tool bridge. */
+    confluxThreadId?: string | null;
+    /** Opt out of the in-process SDK MCP tool bridge (`conflux_sdk_tools`). */
+    disableInProcessTools?: boolean;
   };
 }
 
@@ -164,6 +171,21 @@ export type ServerRequestClassification =
       kind: "elicitation";
       /** Normalized elicitation the host renders as an input form / URL notice. */
       elicitation: ThreadElicitation;
+    }
+  | {
+      kind: "tool_call";
+      /**
+       * Inbound dynamic tool call (Codex `item/tool/call`): the runtime asks the
+       * host to execute a Conflux ToolRegistry tool inside the active turn.
+       */
+      toolCall: {
+        callId: string;
+        tool: string;
+        namespace: string | null;
+        arguments: Record<string, unknown>;
+        turnId: string | null;
+        supportedResultFormat: "structuredContent" | null;
+      };
     }
   | { kind: "refuse"; reason: string };
 
@@ -619,6 +641,32 @@ export interface RuntimeAdapter {
 
   /** Uninstall a Codex native plugin (`plugin/uninstall`, C8). */
   uninstallCodexPlugin?(conn: AdapterConnection, pluginId: string): Promise<boolean>;
+
+  /**
+   * List Codex model providers plus the best-effort capabilities of the active
+   * provider (`modelProvider/list` + `modelProvider/capabilities/read`).
+   */
+  listModelProviders?(
+    conn: AdapterConnection,
+  ): Promise<{
+    defaultProviderId: string;
+    canChangeDefault: boolean;
+    providers: CodexModelProviderSummary[];
+    capabilities: CodexModelProviderCapabilities | null;
+  }>;
+
+  /** Set the default model provider (`modelProvider/default/set`). */
+  setDefaultModelProvider?(conn: AdapterConnection, providerId: string): Promise<void>;
+
+  /**
+   * Write a model-provider config patch (`modelProvider/config/write`). The
+   * adapter converts the snake_case patch to the exact camelCase
+   * `ProviderSettingsPatch` wire shape (unknown keys strictly omitted).
+   */
+  writeModelProviderConfig?(
+    conn: AdapterConnection,
+    patch: CodexModelProviderPatch,
+  ): Promise<CodexModelProviderSummary>;
 
   /** List live provider sessions (ACP `session/list`, D4). */
   listProviderSessions?(

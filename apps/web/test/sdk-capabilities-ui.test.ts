@@ -1393,3 +1393,236 @@ describe("Codex native thread goal & context injection (ComposerControlHub sessi
     assert.equal((screen.getByTestId("codex-goal-clear-btn") as HTMLButtonElement).disabled, true);
   });
 });
+
+describe("Codex model providers (ComposerControlHub tuning tab)", () => {
+  const providersPayload = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    thread_id: TID,
+    supported: true,
+    default_provider_id: "openai",
+    can_change_default: true,
+    providers: [
+      { id: "openai", name: "OpenAI", base_url: null, can_edit: false, settings: { type: "openai" } },
+      {
+        id: "gw-1",
+        name: "Internal Gateway",
+        base_url: "https://gw.internal/v1",
+        can_edit: true,
+        settings: {
+          type: "customGateway",
+          auth: { mode: "environmentVariable", env_key: "GW_API_KEY" },
+        },
+      },
+      {
+        id: "amazon-bedrock",
+        name: "Amazon Bedrock",
+        base_url: null,
+        can_edit: false,
+        settings: { type: "bedrock", profile: null, region: "us-east-1" },
+      },
+    ],
+    capabilities: { image_generation: false, web_search: true },
+    ...overrides,
+  });
+
+  it("loads providers on the tuning tab, renders badges + rows, and switches the default", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json(providersPayload());
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/codex/model-providers/default`)) {
+        return json(
+          providersPayload({
+            default_provider_id: (call.body as { provider_id?: string }).provider_id ?? null,
+          }),
+        );
+      }
+      return undefined;
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    // tuning is the default tab; the section loads lazily once opened.
+    await screen.findByTestId("codex-model-providers-section");
+
+    // Capability badge: only the reported one renders.
+    assert.ok(screen.getByTestId("codex-provider-cap-web-search"));
+    assert.equal(screen.queryByTestId("codex-provider-cap-image-generation"), null);
+
+    // Provider rows: name, id, base_url and env var name are shown; the
+    // current default is badged and its switch button disabled.
+    assert.ok(screen.getByTestId("codex-provider-row-openai").textContent?.includes("OpenAI"));
+    assert.ok(screen.getByTestId("codex-provider-row-gw-1").textContent?.includes("https://gw.internal/v1"));
+    assert.ok(screen.getByTestId("codex-provider-row-gw-1").textContent?.includes("GW_API_KEY"));
+    assert.equal(
+      (screen.getByTestId("codex-provider-default-btn-openai") as HTMLButtonElement).disabled,
+      true,
+      "already-default provider cannot be re-set",
+    );
+
+    fireEvent.click(screen.getByTestId("codex-provider-default-btn-gw-1"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter(
+          (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers/default`),
+        ).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find(
+        (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers/default`),
+      )?.body,
+      { provider_id: "gw-1" },
+    );
+  });
+
+  it("edits an existing customGateway and creates a new one without ever sending raw secrets", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json(providersPayload());
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          provider: {
+            id: "gw-2",
+            name: "Gateway Two",
+            base_url: "https://gw2.internal/v1",
+            can_edit: true,
+            settings: { type: "customGateway", auth: { mode: "none" } },
+          },
+        });
+      }
+      return undefined;
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("codex-model-providers-section");
+
+    // Edit an existing gateway: the editor hydrates from the provider row.
+    fireEvent.click(screen.getByTestId("codex-provider-edit-btn-gw-1"));
+    await waitFor(() =>
+      assert.equal(
+        (screen.getByTestId("codex-provider-name-input") as HTMLInputElement).value,
+        "Internal Gateway",
+      ),
+    );
+    assert.equal(
+      (screen.getByTestId("codex-provider-baseurl-input") as HTMLInputElement).value,
+      "https://gw.internal/v1",
+    );
+    assert.equal(
+      (screen.getByTestId("codex-provider-envkey-input") as HTMLInputElement).value,
+      "GW_API_KEY",
+    );
+
+    fireEvent.change(screen.getByTestId("codex-provider-name-input"), { target: { value: "Renamed GW" } });
+    fireEvent.change(screen.getByTestId("codex-provider-envkey-input"), { target: { value: "GW2_API_KEY" } });
+    fireEvent.click(screen.getByTestId("codex-provider-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+          .length,
+        1,
+      ),
+    );
+    const editBody = calls.find(
+      (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`),
+    )?.body as Record<string, unknown>;
+    assert.deepEqual(editBody, {
+      settings: {
+        type: "customGateway",
+        provider_id: "gw-1",
+        name: "Renamed GW",
+        base_url: "https://gw.internal/v1",
+        env_key: "GW2_API_KEY",
+      },
+    });
+    assert.ok(!JSON.stringify(editBody).includes("sk-"), "raw secrets never travel the wire");
+
+    // Create a brand-new gateway: no provider_id means "create new".
+    fireEvent.change(screen.getByTestId("codex-provider-name-input"), { target: { value: "Gateway Two" } });
+    fireEvent.change(screen.getByTestId("codex-provider-baseurl-input"), {
+      target: { value: "https://gw2.internal/v1" },
+    });
+    fireEvent.change(screen.getByTestId("codex-provider-envkey-input"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("codex-provider-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+          .length,
+        2,
+      ),
+    );
+    const createBody = calls
+      .filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+      .map((c) => c.body as Record<string, unknown>)[1];
+    assert.deepEqual(createBody, {
+      settings: {
+        type: "customGateway",
+        name: "Gateway Two",
+        base_url: "https://gw2.internal/v1",
+        env_key: null,
+      },
+    });
+  });
+
+  it("stays hidden on Claude threads and when the runtime reports unsupported", async () => {
+    mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json({
+          thread_id: TID,
+          supported: false,
+          default_provider_id: null,
+          can_change_default: false,
+          providers: [],
+          capabilities: null,
+        });
+      }
+      return undefined;
+    });
+
+    // Claude threads never fetch or render the provider section.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(screen.queryByTestId("codex-model-providers-section"), null);
+    cleanup();
+
+    // Codex threads hide the section when supported: false.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(screen.queryByTestId("codex-model-providers-section"), null);
+  });
+});

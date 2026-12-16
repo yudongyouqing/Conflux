@@ -980,6 +980,99 @@ export interface ThreadInjectResponse {
   message?: string | null;
 }
 
+// ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+/**
+ * Custom gateway auth declared by a Codex provider. `env_key` is the NAME of an
+ * environment variable the gateway reads its credential from — never a raw
+ * secret, which Conflux refuses to accept, persist, or echo anywhere.
+ */
+export type CodexGatewayAuth =
+  | { mode: "none" }
+  | { mode: "environmentVariable"; env_key: string }
+  | { mode: "externallyConfigured"; env_key?: string | null };
+
+/** snake_case mirror of Codex `ProviderSettings` (discriminated union on `type`). */
+export type CodexProviderSettings =
+  | { type: "openai" }
+  | { type: "customGateway"; auth?: CodexGatewayAuth }
+  | { type: "bedrock"; profile?: string | null; region?: string | null }
+  | {
+      type: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** One provider row of Codex `modelProvider/list`. */
+export interface CodexModelProviderSummary {
+  id: string;
+  name: string;
+  base_url: string | null;
+  can_edit: boolean;
+  settings: CodexProviderSettings;
+}
+
+/** Capabilities the active default provider reports (`modelProvider/capabilities/read`). */
+export interface CodexModelProviderCapabilities {
+  image_generation: boolean;
+  web_search: boolean;
+}
+
+/** Result of `GET /threads/:id/codex/model-providers`. */
+export interface CodexModelProvidersResponse {
+  thread_id: string;
+  supported: boolean;
+  default_provider_id: string | null;
+  can_change_default: boolean;
+  providers: CodexModelProviderSummary[];
+  capabilities: CodexModelProviderCapabilities | null;
+}
+
+/**
+ * snake_case mirror of Codex `ProviderSettingsPatch`. The official schema is
+ * `additionalProperties: false` with omitted-fields-preserve semantics: absent
+ * keys are never sent, and an explicit `null` clears a nullable field.
+ */
+export type CodexModelProviderPatch =
+  | {
+      type: "customGateway";
+      /** Omit or pass null to create a new custom provider. */
+      provider_id?: string | null;
+      name?: string;
+      base_url?: string | null;
+      /** Environment variable NAME only — never a raw secret. */
+      env_key?: string | null;
+    }
+  | {
+      type: "bedrock";
+      provider_id: "amazon-bedrock" | "amazon-bedrock-runtime";
+      profile?: string | null;
+      region?: string | null;
+    }
+  | {
+      type: "gcp";
+      provider_id: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** Result of `PUT /threads/:id/codex/model-providers/default`. */
+export interface CodexModelProviderDefaultResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  default_provider_id: string | null;
+}
+
+/** Result of `PUT /threads/:id/codex/model-providers`. */
+export interface CodexModelProviderWriteResponse {
+  thread_id: string;
+  supported: boolean;
+  provider: CodexModelProviderSummary | null;
+}
+
 /**
  * High-frequency progress frame (token deltas, command output, tool ticks) that
  * travels over live SSE only and is never written to the persisted event log —

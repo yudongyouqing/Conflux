@@ -4,6 +4,7 @@ import {
   PROMPT_ATTACHMENT_MAX_BYTES,
   type ApprovalMode,
   type CodexConfigEdit,
+  type CodexModelProviderPatch,
   type CodexThreadGoalStatus,
   type GitStatusResponse,
   type ManagedDeliveryMode,
@@ -770,6 +771,39 @@ export function registerThreadRoutes(
       return reply.send(await requireManager().uninstallThreadCodexPlugin(req.params.id, pluginId));
     },
   );
+
+  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+  app.get<{ Params: { id: string } }>("/threads/:id/codex/model-providers", async (req, reply) =>
+    reply.send(await requireManager().getCodexModelProviders(req.params.id)),
+  );
+
+  app.put<{
+    Params: { id: string };
+    Body: { provider_id?: string };
+  }>("/threads/:id/codex/model-providers/default", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可切换默认模型提供商");
+    }
+    const providerId = typeof req.body?.provider_id === "string" ? req.body.provider_id.trim() : "";
+    if (!providerId) return sendHttpError(reply, 400, "provider_id 不能为空");
+    return reply.send(await requireManager().setCodexDefaultModelProvider(req.params.id, providerId));
+  });
+
+  app.put<{
+    Params: { id: string };
+    Body: { settings?: CodexModelProviderPatch };
+  }>("/threads/:id/codex/model-providers", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改模型提供商配置");
+    }
+    if (!req.body?.settings || typeof req.body.settings !== "object" || Array.isArray(req.body.settings)) {
+      return sendHttpError(reply, 400, "settings 必须为对象");
+    }
+    return reply.send(
+      await requireManager().writeCodexModelProviderConfig(req.params.id, req.body.settings),
+    );
+  });
 
   app.put<{ Params: { id: string }; Body: { additional_dirs?: string[] } }>(
     "/threads/:id/additional-dirs",

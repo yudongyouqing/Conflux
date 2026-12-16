@@ -6,6 +6,10 @@ import {
   type ApprovalMode,
   type ArchivedSessionSummary,
   type CliProbeEntry,
+  type CodexModelProviderDefaultResponse,
+  type CodexModelProviderPatch,
+  type CodexModelProviderWriteResponse,
+  type CodexModelProvidersResponse,
   type ContextEntry,
   type ContextKind,
   type DeploySkillRequest,
@@ -478,6 +482,18 @@ export const api = {
     request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/plugins/uninstall`, {
       method: "POST",
       body: JSON.stringify({ plugin_id: pluginId }),
+    }),
+  getCodexModelProviders: (id: string) =>
+    request<CodexModelProvidersResponse>(`/threads/${id}/codex/model-providers`),
+  setCodexDefaultModelProvider: (id: string, providerId: string) =>
+    request<CodexModelProviderDefaultResponse>(`/threads/${id}/codex/model-providers/default`, {
+      method: "PUT",
+      body: JSON.stringify({ provider_id: providerId }),
+    }),
+  writeCodexModelProviderConfig: (id: string, settings: CodexModelProviderPatch) =>
+    request<CodexModelProviderWriteResponse>(`/threads/${id}/codex/model-providers`, {
+      method: "PUT",
+      body: JSON.stringify({ settings }),
     }),
   setThreadAdditionalDirs: (id: string, additionalDirs: string[]) =>
     request<{ ok: boolean; applied_live: boolean; thread: AgentThread }>(

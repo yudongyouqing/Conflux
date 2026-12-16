@@ -263,6 +263,8 @@ export function defaultClaudeLaunch(
       title: spec.name?.trim() || null,
       pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
       skills: spec.sdk_config?.skills ?? null,
+      // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
+      confluxThreadId: spec.id,
     },
   };
 }
