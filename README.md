@@ -56,7 +56,7 @@ Claude Code、Codex CLI、Antigravity 等 AI 编程助手通常在彼此隔离�
 
 ## 核心能力
 
-- **本地多运行时发现与原生 SDK 全能力对齐**：内置 Claude Code、Codex CLI 与 Antigravity（AGY）增量扫描器与受管协议适配器（Claude Agent SDK / Codex app-server / Antigravity `agy acp`），支持实时模型发现与切换、后台任务与子智能体追踪、动态 MCP 与 OAuth、原生会话操作（重命名/分叉/回滚）、MCP Elicitation 卡片、账号与速率限制监控、Codex 原生代码审查及结构化输出。
+- **本地多运行时发现与原生 SDK 全能力对齐**：内置 Claude Code、Codex CLI 与 Antigravity（AGY）增量扫描器与受管协议适配器（Claude Agent SDK / Codex app-server / Antigravity `agy acp`），支持实时模型发现与调优（Output Styles / Fast Mode / 思考预算 / 1M Beta）、后台任务与子智能体追踪、动态 MCP 与 OAuth、内置账号登录、Guardian 审查放行、原生会话操作（重命名/分叉/回滚/懒加载分页）、MCP Elicitation 卡片、账号与速率限制监控、Codex 原生代码审查及结构化输出；Tauri v2 桌面端内置 Minisign 签名自动更新。
 - **统一工作台、Git 与 PR 审阅**：同屏管理受管线程（直开目录 / Git Worktree / PR Checkout）与外部观测会话；提供行内 Diff 批注一键回传智能体、仓库 PR 浏览器、全局审批收件箱、房间编排（Rooms）与 DAG 工作流（Workflows）。
 - **MCP Peer Mesh 与多智能体委派（stdio + Streamable HTTP）**：内置 **9 个核心工具**（跨会话注册、发现、同步/异步互问、只读 Mica 快照，以及带防提交/防推送护栏与可选隔离 Worktree 的多智能体任务委派 `delegate_task` / `get_delegation_result` / `cancel_delegation`），并支持把 `ToolRegistry` 中已启用的插件工具动态暴露为 `conflux_tool__*`。
 - **插件系统与统一工具网关（`@conflux/plugin-sdk`）**：支持 `builtin` / 全局 / 项目级（`.conflux/plugins/`，含 Workspace Trust 信任门禁）插件发现、独立隔离 Node.js Extension Host（JSON-RPC 2.0）、CSS 主题插件、声明式与 Shadow DOM Web Component 视图、插件 `/` 命令、只读事件钩子，以及 `ToolRegistry` 三级风险审批与审计日志（内置参考 `conflux.github` 插件）。

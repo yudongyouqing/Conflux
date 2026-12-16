@@ -30,8 +30,8 @@ features:
     details: 基于零依赖 @conflux/plugin-sdk 与独立 Node.js Extension Host，支持 CSS 主题、声明式/Shadow DOM 视图、插件命令、Workspace Trust 信任门禁与三级风险审批审计。
   - title: Mica 终端桥与 LAN / Tailscale 联邦
     details: 无 shell 的 Mica 分屏与标签徽标同步（含远程 SSH peek）；内置 Tailscale 状态探测、SSRF 护栏与可选 federation_secret 的点对点跨机联邦。
-  - title: 隐私优先 · 单机 SQLite WAL
-    details: Tauri v2 桌面壳 + Fastify 本地服务，默认仅监听 127.0.0.1；会话索引落在本地 SQLite WAL（conflux-v2.db），插件密钥使用 AES-256-GCM 加密存储。
+  - title: 隐私优先 · 单机 SQLite WAL · 签名自动更新
+    details: Tauri v2 桌面壳（内置 Minisign 签名自动更新）+ Fastify 本地服务，默认仅监听 127.0.0.1；会话索引落在本地 SQLite WAL（conflux-v2.db），插件密钥使用 AES-256-GCM 加密存储。
 ---
 
 <div class="cfx-showcase">

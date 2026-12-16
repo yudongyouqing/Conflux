@@ -1033,9 +1033,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 if let Ok(template_icon) = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG) {
-                    tray_builder = tray_builder
-                        .icon(template_icon)
-                        .icon_as_template(true);
+                    tray_builder = tray_builder.icon_templated(template_icon);
                 } else if let Some(icon) = app.default_window_icon().cloned() {
                     tray_builder = tray_builder.icon(icon);
                 }

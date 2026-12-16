@@ -30,8 +30,8 @@ features:
     details: Author plugins with zero-dependency @conflux/plugin-sdk inside an isolated Node.js Extension Host — CSS themes, declarative/Shadow DOM views, plugin commands, workspace trust gating, and 3-tier risk approval.
   - title: Mica Terminal Bridge & LAN / Tailscale Federation
     details: Shell-free Mica splits, live tab badges, and remote SSH peek; SSRF-guarded LAN / Tailscale peer-to-peer federation with optional federation_secret and no central server.
-  - title: Local-First SQLite WAL
-    details: Tauri v2 desktop shell + Fastify local server bound to 127.0.0.1 by default. State stays in local SQLite WAL (conflux-v2.db) with AES-256-GCM encrypted plugin secrets.
+  - title: Local-First SQLite WAL & Signed Auto-Updates
+    details: Tauri v2 desktop shell (with Minisign-verified auto-updates) + Fastify local server bound to 127.0.0.1 by default. State stays in local SQLite WAL (conflux-v2.db) with AES-256-GCM encrypted plugin secrets.
 ---
 
 <div class="cfx-showcase">

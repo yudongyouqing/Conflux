@@ -59,6 +59,13 @@ Data directory precedence: `--data-dir` → `CONFLUX_HOME` → project `.muiltch
 Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` variables have been removed, while `~/.muiltchat` remains the default data directory. See the [Migration Guide](/MIGRATION).
 :::
 
+## Desktop Auto-Updates
+
+Tauri v2 desktop builds installed from [GitHub Releases](https://github.com/yudongyouqing/Conflux/releases) include Minisign-verified Stable channel auto-updates (`latest.json`):
+
+- Performs a silent update check 5 seconds after startup and displays a dismissible update badge when a newer version is available.
+- Open **Settings → Software Update** to view release notes, check manually, skip a version, or download and install (the app automatically stops its managed local server before replacing files to prevent Windows SQLite lock conflicts).
+
 ## Next Steps
 
 - Explore [Core Capabilities & Architecture](/en/guide/architecture)

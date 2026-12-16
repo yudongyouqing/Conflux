@@ -2,6 +2,24 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
+## [0.5.1] - 2026-12-16
+
+### Tauri v2 签名自动更新 / Signed Desktop Auto-Updater
+
+- 新增单通道（Stable）Tauri v2 自动更新能力（`tauri-plugin-updater` + `tauri-plugin-process` + Minisign 签名 + GitHub Releases `latest.json` 清单），支持启动 5 秒后静默检查、侧边栏可关闭更新提示、以及「设置 → 软件更新」版本检查、跳过版本与下载进度条；安装前自动停止本地 `ManagedServer` 以避免 Windows SQLite 文件锁冲突。
+
+### 三端原生 SDK 全量补齐 / Complete Native SDK Parity (Claude · Codex · Antigravity ACP)
+
+- **工作台实时调优与彩色 Diff（A 组）**：新增 Claude 调优浮层（Output Styles 发现/切换/重载、Fast Mode 开关、Effort 强度预设、Thinking Token 预算档位），并将实时轮次 Diff 升级为语义色阶 unified diff（含文件数、`+N/-M` 统计与一键复制）。
+- **Claude Agent SDK（B1–B8）**：补齐 `context-1m-2025-08-07` 1M 上下文 Beta、工具白/黑名单与只读委派协议级禁写、`onUserDialog` 交互卡片桥接、子代理实时文本流与独立停控、`localSettings`/`userSettings` 持久化写回、`taskBudget`/`title`/`planModeInstructions`、官方历史会话读取兜底与按会话本地插件/技能白名单。
+- **Codex App-Server（C1–C8）**：补齐内置账号 OAuth/设备码登录与登出、Guardian 严格审查一键放行、原生技能协议（`skills/list`、`skills/config/write`、`UserInput { type: "skill" }`）、`excludeTurns: true` 懒加载分页历史回放（`thread/turns/list`、`thread/items/list`）、原生配置/实验特性/权限预设管理、Windows 沙箱就绪检测与初始化、多端同步通知与 `mcpServer/tool/call` / `hooks/list`，以及 Codex 原生插件与应用面板。
+- **Antigravity ACP（D1–D5）**：补齐内置认证/登出流、工作区内安全 `@file` 原生 `embeddedContext` 资源块、Streamable HTTP MCP 自动优先挂载（平滑回退 stdio）、`session/list` 与 `_meta.antigravity` 元信息展示，以及动态增删 `additionalDirectories`。
+
+### 发布打包修复 / Packaging Fixes
+
+- 修复 Linux AppImage 打包时误将 `@anthropic-ai/claude-agent-sdk-linux-x64-musl` 打入 glibc 产物导致 `linuxdeploy` 报缺少 `libc.musl-x86_64.so.1` 的问题，使 Windows / macOS / Linux 三端发布与 `latest.json` 生成完整打通。
+- 消除 macOS 托盘图标 `TrayIconBuilder::icon_as_template` 弃用编译警告。
+
 ## [0.5.0] - 2026-12-15
 
 ### 插件系统与 Extension Host / Plugin System & Extension Host
