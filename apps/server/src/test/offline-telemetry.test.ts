@@ -75,6 +75,26 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
     assert.equal(claudeUsage.percent_used, 25);
     assert.equal(claudeUsage.model, "claude-opus-4-7");
 
+    // 1b. Claude 1M context window inferred when observed tokens exceed 200K
+    const claude1mPath = join(root, "claude-1m.jsonl");
+    writeFileSync(
+      claude1mPath,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          model: "glm-5.4",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 790_000, output_tokens: 1604 },
+        },
+      }),
+    );
+    const claude1mUsage = readOfflineContextUsage(
+      makeThread({ runtime: "claude", transcript_path: claude1mPath }),
+      { homeDir: root },
+    );
+    assert.ok(claude1mUsage);
+    assert.equal(claude1mUsage.context_window, 1_000_000);
+    assert.equal(claude1mUsage.percent_used, 79.3);
+
     // 2. Codex transcript (with context window + rate limits)
     const codexPath = join(root, "codex.jsonl");
     writeFileSync(

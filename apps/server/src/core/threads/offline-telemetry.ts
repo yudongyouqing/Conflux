@@ -107,19 +107,27 @@ function resolveTranscriptPath(thread: AgentThread, home: string): string | null
   return null;
 }
 
-function inferContextWindow(runtime: RuntimeId, model: string | null, betas?: string[]): number | null {
+function inferContextWindow(
+  runtime: RuntimeId,
+  model: string | null,
+  betas?: string[],
+  observedTokens = 0,
+): number | null {
   const m = (model ?? "").toLowerCase();
   if (betas?.some((b) => b.includes("context-1m")) || m.includes("[1m]") || m.includes("1m")) {
     return 1_000_000;
   }
   if (runtime === "claude") {
+    // Models like Claude 1M beta or compatible 1M proxies (e.g. GLM-5) exceed 200K.
+    if (observedTokens > 200_000) return 1_000_000;
     return 200_000;
   }
   if (runtime === "antigravity") {
-    if (m.includes("claude")) return 200_000;
+    if (m.includes("claude")) return observedTokens > 200_000 ? 1_000_000 : 200_000;
     return 1_000_000;
   }
   if (runtime === "codex") {
+    if (observedTokens > 272_000) return 1_000_000;
     if (m.includes("gpt-5") || m.includes("o3") || m.includes("o4") || m.includes("codex")) {
       return 272_000;
     }
@@ -168,7 +176,12 @@ function parseClaudeTranscriptUsage(
       str(msg?.model) ??
       str(obj.model) ??
       (thread.model ? splitModelEffort(thread.model).model || null : null);
-    const contextWindow = inferContextWindow("claude", model, thread.sdk_config?.betas);
+    const contextWindow = inferContextWindow(
+      "claude",
+      model,
+      thread.sdk_config?.betas,
+      totalTokens,
+    );
     const updatedAt = str(obj.timestamp) ?? thread.updated_at ?? new Date().toISOString();
 
     return {
@@ -247,7 +260,7 @@ function parseCodexTranscriptUsage(
       (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0);
     const cumulativeTokens = total ? num(total.total_tokens) : undefined;
     const contextWindow =
-      num(info?.model_context_window) ?? inferContextWindow("codex", latestModel);
+      num(info?.model_context_window) ?? inferContextWindow("codex", latestModel, undefined, totalTokens);
 
     const rateLimits: ThreadRateLimitInfo[] = [];
     if (isRec(payload.rate_limits)) {
@@ -300,7 +313,7 @@ function parseAgyTranscriptUsage(
     const model =
       str(obj.model) ??
       (thread.model ? splitModelEffort(thread.model).model || null : null);
-    const contextWindow = inferContextWindow("antigravity", model);
+    const contextWindow = inferContextWindow("antigravity", model, undefined, totalTokens);
     const updatedAt = str(obj.created_at) ?? thread.updated_at ?? new Date().toISOString();
 
     return {
