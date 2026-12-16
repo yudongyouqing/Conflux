@@ -2653,17 +2653,15 @@ export function AgentWorkbench({
         {/* Floating scroll-to-bottom circular arrow affordance (ChatGPT / AGY style) */}
         {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
           <div className="pointer-events-none sticky bottom-3 z-10 flex justify-center">
-            <HoverTooltip label="跳到最新" align="center">
-              <button
-                type="button"
-                data-testid="timeline-jump-latest-btn"
-                aria-label="跳到最新"
-                onClick={jumpToLatest}
-                className="cfx-glass-overlay pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full border border-line-strong/80 text-ink-muted shadow-raised transition-colors hover:bg-tile-hover hover:text-ink"
-              >
-                <ArrowDown className="h-4 w-4" />
-              </button>
-            </HoverTooltip>
+            <button
+              type="button"
+              data-testid="timeline-jump-latest-btn"
+              aria-label="跳到最新"
+              onClick={jumpToLatest}
+              className="cfx-glass-overlay pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full border border-line-strong/80 text-ink-muted shadow-raised transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
           </div>
         )}
       </div>

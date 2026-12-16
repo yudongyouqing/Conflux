@@ -1920,7 +1920,6 @@ export function WorkspaceToolPane({
                 type="button"
                 data-testid="mica-scroll-bottom-btn"
                 aria-label="跳到最新"
-                title="跳到最新"
                 onClick={() => {
                   stickToBottomRef.current = true;
                   setShowScrollBottom(false);
