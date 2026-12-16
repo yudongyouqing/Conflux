@@ -8,6 +8,7 @@ import { AlertTriangle, KeyRound, LogOut, Minimize2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { HoverTooltip } from "./HoverTooltip";
 
 export type ContextUsageTone = "default" | "warning" | "danger";
 
@@ -268,61 +269,76 @@ export function ContextUsagePopover({
   const alerts = rateLimits.filter((r) => r.status !== "allowed");
   const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
 
+  const tooltipDetail = !isLive
+    ? canActivate
+      ? "会话未连接 · 点击连接查看上下文与限额"
+      : "发送消息后统计实时上下文用量"
+    : percent === null
+      ? "发送消息后显示实时占比与一键压缩"
+      : `${Math.round(percent)}%${usage?.context_window ? ` · ${formatTokenCount(usage.total_tokens)} / ${formatTokenCount(usage.context_window)} tokens` : ""}`;
+
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        data-testid="context-usage-pill"
-        aria-label="上下文用量"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={
-          percent === null
-            ? "上下文用量"
-            : `上下文已使用 ${percent}%${usage?.context_window ? `（${formatTokenCount(usage.total_tokens)} / ${formatTokenCount(usage.context_window)} tokens）` : ""}`
-        }
-        onClick={() => setOpen((v) => !v)}
-        onKeyDown={(e) => {
-          if (open) return;
-          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setOpen(true);
-          }
-        }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
-          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-        }`}
-      >
-        <svg aria-hidden="true" viewBox="0 0 18 18" className="h-[18px] w-[18px] -rotate-90">
-          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line" />
-          <circle
-            cx="9"
-            cy="9"
-            r="7"
-            fill="none"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeDasharray={`${RING_CIRCUMFERENCE}`}
-            strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
-            className={tone === "danger" ? "stroke-danger" : tone === "warning" ? "stroke-warning" : "stroke-accent"}
-          />
-        </svg>
-        <span
-          data-testid="context-usage-percent"
-          className={`tabular-nums ${
-            !isLive
-              ? "text-ink-muted"
-              : tone === "danger"
-                ? "text-danger"
-                : tone === "warning"
-                  ? "text-warning"
-                  : "text-ink"
+      <HoverTooltip label="上下文用量" detail={tooltipDetail} disabled={open}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="context-usage-pill"
+          aria-label="上下文用量"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          onKeyDown={(e) => {
+            if (open) return;
+            if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setOpen(true);
+            }
+          }}
+          className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+            percent === null ? "w-7" : "gap-1 px-2"
+          } ${
+            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
           }`}
         >
-          {percent === null ? "上下文" : `${Math.round(percent)}%`}
-        </span>
-      </button>
+          <svg aria-hidden="true" viewBox="0 0 18 18" className="h-[17px] w-[17px] shrink-0 -rotate-90">
+            <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line-strong/80" />
+            <circle
+              cx="9"
+              cy="9"
+              r="7"
+              fill="none"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeDasharray={`${RING_CIRCUMFERENCE}`}
+              strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
+              className={
+                !isLive
+                  ? "stroke-ink-faint/40"
+                  : tone === "danger"
+                    ? "stroke-danger"
+                    : tone === "warning"
+                      ? "stroke-warning"
+                      : "stroke-accent"
+              }
+            />
+          </svg>
+          {percent !== null && (
+            <span
+              data-testid="context-usage-percent"
+              className={`tabular-nums ${
+                tone === "danger"
+                  ? "text-danger"
+                  : tone === "warning"
+                    ? "text-warning"
+                    : "text-ink"
+              }`}
+            >
+              {Math.round(percent)}%
+            </span>
+          )}
+        </button>
+      </HoverTooltip>
 
       <AnchoredPopover
         open={open}

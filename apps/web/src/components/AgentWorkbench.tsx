@@ -85,6 +85,7 @@ import {
   type PendingAttachment,
 } from "./ComposerAttachments";
 import { ContextUsagePopover } from "./ContextUsagePopover";
+import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
@@ -3054,59 +3055,61 @@ export function AgentWorkbench({
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
-
-                {/* Runtime SDK surfaces: visible across managed and observed interactive sessions. */}
-                <ContextUsagePopover
-                  key={`ctx-${thread.id}`}
-                  threadId={thread.id}
-                  enabled={supportsComposerControls}
-                  live={managedLive}
-                  canActivate={thread.kind === "managed" && !managedLive}
-                  onActivate={async () => {
-                    await api.resumeThread(thread.id);
-                    await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
-                    await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                  }}
-                  compactDisabled={isBusy}
-                />
-                <RuntimeMcpPopover
-                  key={`mcp-${thread.id}`}
-                  threadId={thread.id}
-                  enabled={supportsComposerControls}
-                  live={managedLive}
-                  canActivate={thread.kind === "managed" && !managedLive}
-                  onActivate={async () => {
-                    await api.resumeThread(thread.id);
-                    await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
-                    await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                  }}
-                  runtime={thread.runtime}
-                />
-                {thread.runtime === "claude" && (
-                  <SubagentsPopover
-                    key={`subs-${thread.id}`}
-                    threadId={thread.id}
-                    enabled={managedLive || Boolean(thread.provider_thread_id)}
-                  />
-                )}
-                {supportsComposerControls && (
-                  <SessionOpsBar
-                    key={`ops-${thread.id}`}
-                    thread={thread}
-                    live={managedLive}
-                    canActivate={thread.kind === "managed" && !managedLive}
-                    onActivate={async () => {
-                      await api.resumeThread(thread.id);
-                      await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
-                      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                    }}
-                    onSelectThread={onSelectThread}
-                  />
-                )}
               </div>
 
-              {/* Action buttons */}
-              <div className="flex items-center gap-1.5">
+              {/* Right group: sleek icon-first SDK micro-toolbar + attach + send */}
+              <div className="flex items-center gap-1">
+                {supportsComposerControls && (
+                  <div className="flex items-center gap-0.5">
+                    <ContextUsagePopover
+                      key={`ctx-${thread.id}`}
+                      threadId={thread.id}
+                      enabled={supportsComposerControls}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                      }}
+                      compactDisabled={isBusy}
+                    />
+                    <RuntimeMcpPopover
+                      key={`mcp-${thread.id}`}
+                      threadId={thread.id}
+                      enabled={supportsComposerControls}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                      }}
+                      runtime={thread.runtime}
+                    />
+                    {thread.runtime === "claude" && (
+                      <SubagentsPopover
+                        key={`subs-${thread.id}`}
+                        threadId={thread.id}
+                        enabled={managedLive || Boolean(thread.provider_thread_id)}
+                      />
+                    )}
+                    <SessionOpsBar
+                      key={`ops-${thread.id}`}
+                      thread={thread}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                      }}
+                      onSelectThread={onSelectThread}
+                    />
+                    <span aria-hidden="true" className="mx-1 h-4 w-px bg-line" />
+                  </div>
+                )}
+
                 {canAttach && (
                   <>
                     <input
@@ -3122,17 +3125,18 @@ export function AgentWorkbench({
                         e.target.value = "";
                       }}
                     />
-                    <button
-                      type="button"
-                      data-testid="composer-attach-btn"
-                      aria-label="附加图片"
-                      title="附加图片：粘贴、拖入或选择（最多 4 张，单张不超过 10MB）"
-                      disabled={composerLocked || sending}
-                      onClick={() => attachInputRef.current?.click()}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-                    >
-                      <Paperclip className="h-3.5 w-3.5" />
-                    </button>
+                    <HoverTooltip label="附加图片" detail="粘贴、拖入或选择（最多 4 张）" align="right">
+                      <button
+                        type="button"
+                        data-testid="composer-attach-btn"
+                        aria-label="附加图片"
+                        disabled={composerLocked || sending}
+                        onClick={() => attachInputRef.current?.click()}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </button>
+                    </HoverTooltip>
                   </>
                 )}
                 {isBusy && thread.kind === "managed" && (

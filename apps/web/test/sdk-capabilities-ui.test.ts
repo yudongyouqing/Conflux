@@ -637,7 +637,8 @@ describe("context usage gauge", () => {
       makeQc(),
     );
     await waitFor(() => assert.ok(view2.getByTestId("workbench-composer-input")));
-    assert.equal(view2.getByTestId("context-usage-percent").textContent, "上下文");
+    assert.ok(view2.getByTestId("context-usage-pill"));
+    assert.equal(view2.queryByTestId("context-usage-percent"), null);
     fireEvent.click(view2.getByTestId("context-usage-pill"));
     fireEvent.click(screen.getByTestId("context-activate-btn"));
     await waitFor(() => assert.equal(resumeCalls, 1));

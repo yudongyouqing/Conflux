@@ -4,6 +4,7 @@ import type { SubagentMessage, SubagentSummary } from "@conflux/shared";
 import { Bot, ChevronRight, Loader2 } from "lucide-react";
 import { api } from "../api";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { HoverTooltip } from "./HoverTooltip";
 
 /** Status copy for a subagent row; running ones pulse, finished ones fade. */
 function subagentStatusBadge(summary: SubagentSummary): { label: string; tone: string } | null {
@@ -113,44 +114,48 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
 
   const refresh = () => void qc.invalidateQueries({ queryKey: ["thread-subagents", threadId] });
 
+  const subTooltipDetail =
+    subagents.length === 0
+      ? "查看历史与运行中子代理"
+      : `${subagents.length} 个子代理${runningCount > 0 ? ` · ${runningCount} 运行中` : ""}`;
+
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        data-testid="subagents-pill"
-        aria-label="子 Agent"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={
-          subagents.length === 0
-            ? "子 Agent"
-            : `子 Agent：${subagents.length} 个${runningCount > 0 ? `，${runningCount} 个运行中` : ""}`
-        }
-        onClick={() => {
-          const next = !open;
-          setOpen(next);
-          if (next) refresh();
-          else {
-            setSelected(null);
-            setMessages([]);
-          }
-        }}
-        onKeyDown={(e) => {
-          if (open) return;
-          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setOpen(true);
-            refresh();
-          }
-        }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
-          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-        }`}
-      >
-        <Bot className="h-3.5 w-3.5" />
-        {subagents.length > 0 && <span>{subagents.length}</span>}
-      </button>
+      <HoverTooltip label="子 Agent" detail={subTooltipDetail} disabled={open}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="subagents-pill"
+          aria-label="子 Agent"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => {
+            const next = !open;
+            setOpen(next);
+            if (next) refresh();
+            else {
+              setSelected(null);
+              setMessages([]);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (open) return;
+            if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setOpen(true);
+              refresh();
+            }
+          }}
+          className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+            subagents.length > 0 ? "gap-1 px-2" : "w-7"
+          } ${
+            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          }`}
+        >
+          <Bot className="h-3.5 w-3.5" />
+          {subagents.length > 0 && <span className="tabular-nums">{subagents.length}</span>}
+        </button>
+      </HoverTooltip>
 
       <AnchoredPopover
         open={open}

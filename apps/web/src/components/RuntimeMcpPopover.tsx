@@ -11,6 +11,7 @@ import { Loader2, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadRuntimeMcp } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { HoverTooltip } from "./HoverTooltip";
 
 const STATE_LABELS: Record<RuntimeMcpServerState, string> = {
   connected: "已连接",
@@ -241,44 +242,48 @@ export function RuntimeMcpPopover({
   if (!enabled) return null;
   if (isLive && (!mcpQuery.data || !supported)) return null;
 
+  const mcpTooltipDetail = !isLive
+    ? canActivate
+      ? "会话未连接 · 点击连接管理 MCP"
+      : "发送消息激活后查看 MCP"
+    : statusError
+      ? "暂时无法读取状态"
+      : servers.length === 0
+        ? "暂无已配置服务器"
+        : `${health.connected}/${servers.length} 已连接${
+            health.attention > 0 ? ` · ${health.attention} 个待处理` : ""
+          }`;
+
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        data-testid="runtime-mcp-pill"
-        data-health={health.level}
-        aria-label="MCP 服务器"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={
-          statusError
-            ? "MCP 服务器：暂时无法读取状态"
-            : servers.length === 0
-              ? "MCP 服务器：无"
-              : `MCP 服务器：${health.connected}/${servers.length} 已连接${
-                  health.attention > 0 ? `，${health.attention} 个需要处理` : ""
-                }`
-        }
-        onClick={() => setOpen((v) => !v)}
-        onKeyDown={(e) => {
-          if (open) return;
-          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setOpen(true);
-          }
-        }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
-          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-        }`}
-      >
-        <Plug className="h-3.5 w-3.5" />
-        <span
-          data-testid="runtime-mcp-dot"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_CLASSES[dotTone]}`}
-        />
-        <span>MCP</span>
-      </button>
+      <HoverTooltip label="MCP 服务器" detail={mcpTooltipDetail} disabled={open}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="runtime-mcp-pill"
+          data-health={health.level}
+          aria-label="MCP 服务器"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          onKeyDown={(e) => {
+            if (open) return;
+            if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setOpen(true);
+            }
+          }}
+          className={`relative inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          }`}
+        >
+          <Plug className="h-3.5 w-3.5" />
+          <span
+            data-testid="runtime-mcp-dot"
+            className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${DOT_CLASSES[dotTone]}`}
+          />
+        </button>
+      </HoverTooltip>
 
       <AnchoredPopover
         open={open}

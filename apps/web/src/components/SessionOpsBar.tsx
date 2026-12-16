@@ -27,6 +27,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { HoverTooltip } from "./HoverTooltip";
 
 const THINKING_DISPLAY_OPTIONS = [
   { value: "summarized", label: "思考·摘要" },
@@ -376,48 +377,54 @@ export function SessionOpsBar({
   };
 
   return (
-    <div className="inline-flex items-center gap-1" data-testid="session-ops-bar">
-      {/* Workspace scope badges: runtime sandbox + 1M context + extra directories */}
+    <div className="inline-flex items-center gap-0.5" data-testid="session-ops-bar">
+      {/* Workspace scope indicators: 1M context + sandbox */}
       {has1mContext && (
-        <span
-          data-testid="thread-1m-badge"
-          title="已启用 Claude 1M 超长上下文 Beta（context-1m-2025-08-07）"
-          className="inline-flex h-7 items-center rounded-full bg-accent/15 px-2.5 font-mono text-2xs font-semibold text-accent"
-        >
-          1M
-        </span>
+        <HoverTooltip label="1M 超长上下文 (Beta)" detail="context-1m-2025-08-07">
+          <span
+            data-testid="thread-1m-badge"
+            className="inline-flex h-6 items-center rounded-full bg-accent/15 px-1.5 font-mono text-2xs font-semibold text-accent"
+          >
+            1M
+          </span>
+        </HoverTooltip>
       )}
       {thread.sandbox_enabled === true && (
-        <span
-          data-testid="thread-sandbox-badge"
-          title="该会话启用了运行时沙箱（文件/网络隔离）"
-          className="inline-flex h-7 items-center gap-1 rounded-full bg-success-soft/70 px-2.5 text-2xs font-medium text-success"
-        >
-          <ShieldCheck className="h-3 w-3" />
-          沙箱
-        </span>
+        <HoverTooltip label="运行时沙箱" detail="文件与网络隔离已启用">
+          <span
+            data-testid="thread-sandbox-badge"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-success"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            <span className="sr-only">沙箱</span>
+          </span>
+        </HoverTooltip>
       )}
       {supportsExtraDirs && (
         <span ref={dirsRef} className="relative inline-flex items-center">
-          <button
-            type="button"
-            data-testid={extraDirCount > 0 ? "thread-extra-dirs-badge" : "session-dirs-btn"}
-            aria-expanded={dirsOpen}
-            title={
-              extraDirCount > 0
-                ? `附加工作目录：\n${extraDirs.join("\n")}`
-                : "动态管理附加工作目录（Claude / Antigravity ACP）"
-            }
-            onClick={() => setDirsOpen((v) => !v)}
-            className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
-              dirsOpen || extraDirCount > 0
-                ? "bg-accent/15 text-accent"
-                : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-            }`}
+          <HoverTooltip
+            label="附加工作目录"
+            detail={extraDirCount > 0 ? extraDirs.join("\n") : "添加或移除附加目录"}
+            disabled={dirsOpen}
           >
-            <FolderPlus className="h-3 w-3" />
-            <span>{extraDirCount > 0 ? `+${extraDirCount} 目录` : "目录"}</span>
-          </button>
+            <button
+              type="button"
+              data-testid={extraDirCount > 0 ? "thread-extra-dirs-badge" : "session-dirs-btn"}
+              aria-label="附加工作目录"
+              aria-expanded={dirsOpen}
+              onClick={() => setDirsOpen((v) => !v)}
+              className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+                extraDirCount > 0 ? "gap-1 px-2" : "w-7"
+              } ${
+                dirsOpen || extraDirCount > 0
+                  ? "bg-accent/15 text-accent"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+              }`}
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              {extraDirCount > 0 && <span className="tabular-nums">+{extraDirCount}</span>}
+            </button>
+          </HoverTooltip>
 
           {dirsOpen && (
             <div
@@ -531,91 +538,102 @@ export function SessionOpsBar({
           className="h-7 w-24 rounded-full border border-line-strong bg-elev px-2.5 text-2xs text-ink focus:border-ink focus:outline-none"
         />
       ) : (
-        <button
-          type="button"
-          data-testid="session-tag-badge"
-          title={thread.tag ? `标签：${thread.tag}（点击修改）` : "添加标签"}
-          onClick={() => {
-            setTagDraft(thread.tag ?? "");
-            setEditingTag(true);
-          }}
-          className={`inline-flex h-7 max-w-32 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
-            thread.tag
-              ? "bg-info-soft/70 text-info hover:bg-info-soft"
-              : "bg-surface/80 text-ink-faint hover:bg-tile-hover hover:text-ink-muted"
-          }`}
+        <HoverTooltip
+          label={thread.tag ? `标签：${thread.tag}` : "添加标签"}
+          detail={thread.tag ? "点击编辑标签" : "为当前会话打标签"}
         >
-          <Tag className="h-3 w-3 shrink-0" />
-          <span className="truncate">{thread.tag || "标签"}</span>
-        </button>
+          <button
+            type="button"
+            data-testid="session-tag-badge"
+            aria-label={thread.tag ? `标签：${thread.tag}` : "添加标签"}
+            onClick={() => {
+              setTagDraft(thread.tag ?? "");
+              setEditingTag(true);
+            }}
+            className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+              thread.tag
+                ? "max-w-28 gap-1 bg-info-soft/70 px-2 text-info hover:bg-info-soft"
+                : "w-7 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <Tag className="h-3.5 w-3.5 shrink-0" />
+            {thread.tag && <span className="truncate">{thread.tag}</span>}
+          </button>
+        </HoverTooltip>
       )}
 
       {/* Archive toggle */}
-      <button
-        type="button"
-        data-testid="session-archive-btn"
-        disabled={busy !== null}
-        title={archived ? "取消归档（恢复到会话列表）" : "归档（保留历史，从列表隐藏）"}
-        onClick={() =>
-          void run("archive", async () => {
-            await api.setThreadArchived(thread.id, !archived);
-            refreshThread();
-          })
-        }
-        className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors disabled:opacity-45 ${
-          archived
-            ? "bg-warning-soft/70 text-warning hover:bg-warning-soft"
-            : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-        }`}
+      <HoverTooltip
+        label={archived ? "取消归档" : "归档会话"}
+        detail={archived ? "恢复显示到会话列表" : "保留历史，从列表隐藏"}
       >
-        {busy === "archive" ? (
-          <Loader2 className="h-3 w-3 animate-spin" />
-        ) : archived ? (
-          <ArchiveRestore className="h-3 w-3" />
-        ) : (
-          <Archive className="h-3 w-3" />
-        )}
-        {archived ? "已归档" : "归档"}
-      </button>
+        <button
+          type="button"
+          data-testid="session-archive-btn"
+          aria-label={archived ? "取消归档" : "归档会话"}
+          disabled={busy !== null}
+          onClick={() =>
+            void run("archive", async () => {
+              await api.setThreadArchived(thread.id, !archived);
+              refreshThread();
+            })
+          }
+          className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors disabled:opacity-45 ${
+            archived
+              ? "bg-warning-soft/70 text-warning hover:bg-warning-soft"
+              : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          }`}
+        >
+          {busy === "archive" ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : archived ? (
+            <ArchiveRestore className="h-3.5 w-3.5" />
+          ) : (
+            <Archive className="h-3.5 w-3.5" />
+          )}
+        </button>
+      </HoverTooltip>
 
       {/* Native fork */}
       {thread.kind === "managed" && thread.provider_thread_id ? (
-        <button
-          type="button"
-          data-testid="session-fork-btn"
-          disabled={busy !== null}
-          title="原生分叉：复制该会话的完整对话到新会话（Claude forkSession / Codex thread/fork）"
-          onClick={() =>
-            void run("fork", async () => {
-              const res = await api.forkThread(thread.id, { native_fork: true });
-              onSelectThread(res.thread.id);
-            })
-          }
-          className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-        >
-          {busy === "fork" ? <Loader2 className="h-3 w-3 animate-spin" /> : <GitFork className="h-3 w-3" />}
-          原生分叉
-        </button>
+        <HoverTooltip label="原生分叉" detail="复制完整对话到新会话">
+          <button
+            type="button"
+            data-testid="session-fork-btn"
+            aria-label="原生分叉"
+            disabled={busy !== null}
+            onClick={() =>
+              void run("fork", async () => {
+                const res = await api.forkThread(thread.id, { native_fork: true });
+                onSelectThread(res.thread.id);
+              })
+            }
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+          >
+            {busy === "fork" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GitFork className="h-3.5 w-3.5" />}
+          </button>
+        </HoverTooltip>
       ) : null}
 
       {/* Codex turn revert */}
       {isCodex && live ? (
-        <button
-          type="button"
-          data-testid="session-revert-btn"
-          disabled={busy !== null}
-          title="撤回上一轮：用 Codex 原生 thread/revert 还原对话历史（不回滚本地文件）"
-          onClick={() =>
-            void run("revert", async () => {
-              await api.revertThreadTurns(thread.id, 1);
-              refreshThread();
-            })
-          }
-          className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-        >
-          {busy === "revert" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Undo2 className="h-3 w-3" />}
-          撤回上一轮
-        </button>
+        <HoverTooltip label="撤回上一轮" detail="还原对话历史（不回滚本地文件）">
+          <button
+            type="button"
+            data-testid="session-revert-btn"
+            aria-label="撤回上一轮"
+            disabled={busy !== null}
+            onClick={() =>
+              void run("revert", async () => {
+                await api.revertThreadTurns(thread.id, 1);
+                refreshThread();
+              })
+            }
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+          >
+            {busy === "revert" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Undo2 className="h-3.5 w-3.5" />}
+          </button>
+        </HoverTooltip>
       ) : null}
 
       {/* Codex shell command */}
@@ -646,17 +664,18 @@ export function SessionOpsBar({
           />
             )
           : (
-          <button
-            type="button"
-            data-testid="session-shell-btn"
-            disabled={busy !== null}
-            title="通过 Codex 原生 thread/shellCommand 在该会话的 Shell 中执行命令"
-            onClick={() => setShellOpen(true)}
-            className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-          >
-            {busy === "shell" ? <Loader2 className="h-3 w-3 animate-spin" /> : <TerminalSquare className="h-3 w-3" />}
-            Shell
-          </button>
+          <HoverTooltip label="Codex Shell" detail="在当前会话 Shell 中执行命令">
+            <button
+              type="button"
+              data-testid="session-shell-btn"
+              aria-label="Codex Shell"
+              disabled={busy !== null}
+              onClick={() => setShellOpen(true)}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+            >
+              {busy === "shell" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <TerminalSquare className="h-3.5 w-3.5" />}
+            </button>
+          </HoverTooltip>
             )
         : null}
 
@@ -738,37 +757,44 @@ export function SessionOpsBar({
             </button>
           </span>
         ) : (
-          <button
-            type="button"
-            data-testid="session-review-btn"
-            disabled={busy !== null}
-            title="触发 Codex 原生代码评审（未提交变更 / 基准分支 / 指定提交）"
-            onClick={() => setReviewOpen(true)}
-            className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-          >
-            {busy === "review" ? <Loader2 className="h-3 w-3 animate-spin" /> : <SquareCode className="h-3 w-3" />}
-            评审
-          </button>
+          <HoverTooltip label="代码评审" detail="未提交变更 / 基准分支 / 指定 Commit">
+            <button
+              type="button"
+              data-testid="session-review-btn"
+              aria-label="代码评审"
+              disabled={busy !== null}
+              onClick={() => setReviewOpen(true)}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+            >
+              {busy === "review" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <SquareCode className="h-3.5 w-3.5" />}
+            </button>
+          </HoverTooltip>
         ))}
 
       {/* Codex native config, skills, experimental features, sandbox & plugins popover (C3/C5/C6/C7/C8) */}
       {isCodex && (
         <span ref={codexRef} className="relative inline-flex items-center">
-          <button
-            type="button"
-            data-testid="codex-config-btn"
-            aria-expanded={codexOpen}
-            title="Codex 原生配置：实验特性、权限预设、原生技能、Windows 沙箱与插件"
-            onClick={() => setCodexOpen((v) => !v)}
-            className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
-              codexOpen
-                ? "bg-accent/15 text-accent"
-                : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-            }`}
+          <HoverTooltip
+            label="Codex 配置"
+            detail="原生技能 · 实验特性 · 权限预设 · 沙箱 · 插件"
+            disabled={codexOpen}
+            align="right"
           >
-            <SlidersHorizontal className="h-3 w-3" />
-            <span>配置</span>
-          </button>
+            <button
+              type="button"
+              data-testid="codex-config-btn"
+              aria-label="Codex 配置"
+              aria-expanded={codexOpen}
+              onClick={() => setCodexOpen((v) => !v)}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+                codexOpen
+                  ? "bg-accent/15 text-accent"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+          </HoverTooltip>
 
           {codexOpen && (
             <div
@@ -1002,50 +1028,68 @@ export function SessionOpsBar({
       {/* Claude live thinking display switch + tuning popover (A1/A2/A3/B1) */}
       {isClaude ? (
         <>
-          {live && (
-            <span data-testid="thinking-display-toggle" className="inline-flex items-center">
-              <button
-                type="button"
-                data-testid="thinking-display-btn"
-                disabled={busy !== null}
-                title="调整思考内容在时间线中的展示方式（Claude 原生 setThinking）"
-                onClick={() => {
-                  const current = thread.thinking_display ?? "summarized";
-                  const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
-                  const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
-                  switchThinkingDisplay(next.value);
-                }}
-                className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-              >
-                {busy === "thinking" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Brain className="h-3 w-3" />
-                )}
-                {THINKING_DISPLAY_OPTIONS.find(
-                  (o) => o.value === (thread.thinking_display ?? "summarized"),
-                )?.label ?? "思考·摘要"}
-              </button>
-            </span>
-          )}
+          {live && (() => {
+            const currentLabel =
+              THINKING_DISPLAY_OPTIONS.find(
+                (o) => o.value === (thread.thinking_display ?? "summarized"),
+              )?.label ?? "思考·摘要";
+            return (
+              <span data-testid="thinking-display-toggle" className="inline-flex items-center">
+                <HoverTooltip label={currentLabel} detail="点击切换思考内容展示方式">
+                  <button
+                    type="button"
+                    data-testid="thinking-display-btn"
+                    aria-label={currentLabel}
+                    disabled={busy !== null}
+                    onClick={() => {
+                      const current = thread.thinking_display ?? "summarized";
+                      const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
+                      const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
+                      switchThinkingDisplay(next.value);
+                    }}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                  >
+                    {busy === "thinking" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Brain className="h-3.5 w-3.5" />
+                    )}
+                    <span className="sr-only">{currentLabel}</span>
+                  </button>
+                </HoverTooltip>
+              </span>
+            );
+          })()}
 
           <span ref={tuningRef} className="relative inline-flex items-center">
-            <button
-              type="button"
-              data-testid="claude-tuning-btn"
-              aria-expanded={tuningOpen}
-              title="Claude 调优：1M 上下文、输出风格、Fast Mode、思考预算与推理强度"
-              onClick={() => setTuningOpen((v) => !v)}
-              className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
-                tuningOpen || fastMode
-                  ? "bg-accent/15 text-accent"
-                  : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
-              }`}
+            <HoverTooltip
+              label="Claude 调优"
+              detail="1M 上下文 · Fast Mode · 思考预算 · 输出风格"
+              disabled={tuningOpen}
+              align="right"
             >
-              <SlidersHorizontal className="h-3 w-3" />
-              <span>调优</span>
-              {fastMode && <Zap className="h-2.5 w-2.5 text-warning" />}
-            </button>
+              <button
+                type="button"
+                data-testid="claude-tuning-btn"
+                aria-label="Claude 调优"
+                aria-expanded={tuningOpen}
+                onClick={() => setTuningOpen((v) => !v)}
+                className={`relative inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+                  tuningOpen || fastMode
+                    ? "bg-accent/15 text-accent"
+                    : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                {(fastMode || has1mContext) && (
+                  <span
+                    className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
+                      fastMode ? "bg-warning" : "bg-accent"
+                    }`}
+                  />
+                )}
+              </button>
+            </HoverTooltip>
 
             {tuningOpen && (
               <div
