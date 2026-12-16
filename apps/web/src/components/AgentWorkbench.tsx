@@ -92,6 +92,7 @@ import { LiveActivityDock } from "./LiveActivityDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
 import { MarkdownText } from "./MarkdownText";
+import { ModelEffortSelect } from "./ModelEffortSelect";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 
@@ -2287,8 +2288,6 @@ export function AgentWorkbench({
   const effectiveEffort =
     selectedEffort ||
     (defaultEffort && effortLevels.includes(defaultEffort) ? defaultEffort : (effortLevels[0] ?? ""));
-  const formatEffort = (lvl: string) =>
-    lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1);
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   // Only a live managed session has a runtime behind it that can report usage
@@ -3142,56 +3141,38 @@ export function AgentWorkbench({
                   </>
                 )}
                 {supportsComposerControls && models.length > 0 && (() => {
+                  const fallbackDefaultEffort =
+                    detailQuery.data?.active_effort ?? probe?.default_effort ?? null;
+                  const toOption = (m: string) => {
+                    const opt = modelOptionById.get(m);
+                    return {
+                      value: m,
+                      label: opt?.name ?? m,
+                      efforts: opt?.efforts,
+                      defaultEffort: opt?.default_effort ?? fallbackDefaultEffort,
+                    };
+                  };
                   const items = [
                     ...(!models.includes(effectiveModelId) && effectiveModelId
-                      ? [
-                          {
-                            value: effectiveModelId,
-                            label: modelOptionById.get(effectiveModelId)?.name ?? effectiveModelId,
-                          },
-                        ]
+                      ? [toOption(effectiveModelId)]
                       : []),
-                    ...models.map((m) => ({
-                      value: m,
-                      label: modelOptionById.get(m)?.name ?? m,
-                    })),
+                    ...models.map(toOption),
                   ];
                   return (
-                    <PillSelect
+                    <ModelEffortSelect
                       buttonRef={modelSelectRef}
                       testId="workbench-model-select"
-                      ariaLabel="切换同系模型"
+                      ariaLabel="切换模型与思考强度"
                       icon={<Cpu className="h-3.5 w-3.5" />}
                       options={items}
-                      value={effectiveModelId}
-                      onChange={(nextBase) => {
-                        const nextOpt = nextBase ? modelOptionById.get(nextBase) : undefined;
-                        const nextEffort =
-                          selectedEffort && (!nextOpt?.efforts || nextOpt.efforts.includes(selectedEffort))
-                            ? selectedEffort
-                            : "";
+                      modelValue={effectiveModelId}
+                      effortValue={effectiveEffort}
+                      onChange={(nextBase, nextEffort) => {
                         void handleModelSwitch(joinModelEffort(nextBase, nextEffort));
                       }}
                     />
                   );
                 })()}
-
-                {supportsComposerControls && effortLevels.length > 0 && (
-                  <PillSelect
-                    testId="workbench-effort-select"
-                    ariaLabel="思考强度"
-                    title="思考强度"
-                    icon={<Brain className="h-3.5 w-3.5" />}
-                    options={effortLevels.map((lvl) => ({
-                      value: lvl,
-                      label: formatEffort(lvl),
-                    }))}
-                    value={effectiveEffort}
-                    onChange={(nextEffort) =>
-                      void handleModelSwitch(joinModelEffort(selectedBaseModel, nextEffort))
-                    }
-                  />
-                )}
 
                 {supportsComposerControls && (() => {
                   const runtimeModes =
@@ -3409,19 +3390,38 @@ export function AgentWorkbench({
 
               {(forkProbe?.models?.length ?? 0) > 0 && (() => {
                 const forkOpts = new Map((forkProbe?.model_options ?? []).map((o) => [o.id, o]));
-                const forkValue = forkModel || forkProbe?.default_model || forkProbe?.models[0] || "";
+                const parsedFork = splitModelEffort(forkModel);
+                const forkBaseValue =
+                  parsedFork.model || forkProbe?.default_model || forkProbe?.models[0] || "";
+                const forkOpt = forkBaseValue ? forkOpts.get(forkBaseValue) : undefined;
+                const forkEfforts = forkOpt?.efforts ?? [];
+                const forkDefaultEffort =
+                  forkOpt?.default_effort ?? forkProbe?.default_effort ?? null;
+                const forkEffortValue =
+                  parsedFork.effort ||
+                  (forkDefaultEffort && forkEfforts.includes(forkDefaultEffort)
+                    ? forkDefaultEffort
+                    : (forkEfforts[0] ?? ""));
                 return (
-                  <PillSelect
-                    ariaLabel="目标引擎模型"
+                  <ModelEffortSelect
+                    ariaLabel="目标引擎模型与思考强度"
                     placement="bottom"
                     fullWidth
                     icon={<Cpu className="h-3.5 w-3.5" />}
-                    options={(forkProbe?.models ?? []).map((m) => ({
-                      value: m,
-                      label: forkOpts.get(m)?.name ?? m,
-                    }))}
-                    value={forkValue}
-                    onChange={(nextModel) => setForkModel(nextModel)}
+                    options={(forkProbe?.models ?? []).map((m) => {
+                      const opt = forkOpts.get(m);
+                      return {
+                        value: m,
+                        label: opt?.name ?? m,
+                        efforts: opt?.efforts,
+                        defaultEffort: opt?.default_effort ?? forkProbe?.default_effort ?? null,
+                      };
+                    })}
+                    modelValue={forkBaseValue}
+                    effortValue={forkEffortValue}
+                    onChange={(nextBase, nextEffort) =>
+                      setForkModel(joinModelEffort(nextBase, nextEffort))
+                    }
                   />
                 );
               })()}

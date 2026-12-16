@@ -10,7 +10,6 @@ import {
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import {
-  Brain,
   ChevronRight,
   Cpu,
   FolderOpen,
@@ -23,6 +22,7 @@ import {
 } from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
+import { ModelEffortSelect } from "./ModelEffortSelect";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph } from "./brand-icons";
 import { isMacPlatform } from "./CommandPalette";
@@ -524,37 +524,26 @@ export function NewWorkspaceModal({
                       return (
                         <div className="flex flex-wrap items-center gap-1.5">
                           {probeModels.length > 0 && (
-                            <PillSelect
-                              ariaLabel="选择模型"
+                            <ModelEffortSelect
+                              testId="new-workspace-model-select"
+                              ariaLabel="选择模型与思考强度"
                               placement="bottom"
                               icon={<Cpu className="h-3.5 w-3.5" />}
-                              options={probeModels.map((m) => ({
-                                value: m,
-                                label: optById.get(m)?.name ?? m,
-                              }))}
-                              value={effModelId}
-                              onChange={(nextBase) => {
+                              options={probeModels.map((m) => {
+                                const opt = optById.get(m);
+                                return {
+                                  value: m,
+                                  label: opt?.name ?? m,
+                                  efforts: opt?.efforts,
+                                  defaultEffort: opt?.default_effort ?? activeProbe?.default_effort ?? null,
+                                };
+                              })}
+                              modelValue={effModelId}
+                              effortValue={displayedEffort}
+                              onChange={(nextBase, nextEffort) => {
                                 setModel(nextBase);
-                                const nextOpt = nextBase ? optById.get(nextBase) : undefined;
-                                if (effort && nextOpt?.efforts && !nextOpt.efforts.includes(effort)) {
-                                  setEffort("");
-                                }
+                                setEffort(nextEffort);
                               }}
-                            />
-                          )}
-                          {effortLevels.length > 0 && (
-                            <PillSelect
-                              testId="new-workspace-effort-select"
-                              ariaLabel="思考强度"
-                              title="思考强度"
-                              placement="bottom"
-                              icon={<Brain className="h-3.5 w-3.5" />}
-                              options={effortLevels.map((lvl) => ({
-                                value: lvl,
-                                label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1),
-                              }))}
-                              value={displayedEffort}
-                              onChange={(nextEffort) => setEffort(nextEffort)}
                             />
                           )}
                           <PillSelect

@@ -37,6 +37,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { ElicitationCard, parseFormFields } = await import("../src/components/ElicitationCard.tsx");
 const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
+const { ModelEffortSelect } = await import("../src/components/ModelEffortSelect.tsx");
 const { SessionOpsBar } = await import("../src/components/SessionOpsBar.tsx");
 const { ContextUsagePopover } = await import("../src/components/ContextUsagePopover.tsx");
 const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.tsx");
@@ -904,5 +905,75 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/tag") && c.method === "POST")),
     );
+  });
+
+  it("ModelEffortSelect renders unified trigger and commits (model, effort) via two-level cascading submenu", async () => {
+    const picked: Array<[string, string]> = [];
+    const options = [
+      {
+        value: "claude-opus-4-7",
+        label: "Claude Opus 4.7",
+        efforts: ["low", "medium", "high", "max"],
+        defaultEffort: "high",
+      },
+      {
+        value: "claude-sonnet-4-6",
+        label: "Claude Sonnet 4.6",
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      {
+        value: "claude-haiku-4-5",
+        label: "Claude Haiku 4.5",
+      },
+    ];
+
+    wrap(
+      React.createElement(ModelEffortSelect, {
+        testId: "workbench-model-select",
+        ariaLabel: "切换模型与思考强度",
+        options,
+        modelValue: "claude-opus-4-7",
+        effortValue: "high",
+        onChange: (m, e) => picked.push([m, e]),
+      }),
+      makeQc(),
+    );
+
+    const trigger = screen.getByTestId("workbench-model-select");
+    assert.match(trigger.textContent ?? "", /Claude Opus 4\.7/);
+    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "(High)");
+
+    // Open Level 1 menu
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+
+    // Hovering a model with efforts opens Level 2 submenu
+    fireEvent.mouseEnter(screen.getByTestId("workbench-model-select-option-claude-sonnet-4-6"));
+    await screen.findByTestId("workbench-model-select-effort-submenu");
+
+    // Clicking Level 2 effort commits both model and effort in one click and closes menus
+    fireEvent.click(screen.getByTestId("workbench-model-select-effort-low"));
+    assert.deepEqual(picked, [["claude-sonnet-4-6", "low"]]);
+    assert.equal(screen.queryByTestId("workbench-model-select-menu"), null);
+
+    // Re-open and click an effortless model -> commits immediately with empty effort
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+    fireEvent.click(screen.getByTestId("workbench-model-select-option-claude-haiku-4-5"));
+    assert.deepEqual(picked, [
+      ["claude-sonnet-4-6", "low"],
+      ["claude-haiku-4-5", ""],
+    ]);
+    assert.equal(screen.queryByTestId("workbench-model-select-menu"), null);
+
+    // Re-open and navigate via keyboard (ArrowDown -> ArrowRight -> ArrowDown -> Enter)
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    await screen.findByTestId("workbench-model-select-effort-submenu");
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(document, { key: "Enter" });
+    assert.deepEqual(picked[2], ["claude-opus-4-7", "max"]);
   });
 });
