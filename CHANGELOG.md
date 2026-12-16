@@ -2,6 +2,13 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
+## [0.5.2] - 2026-12-16
+
+### 三端发布打包优化 / 3-Platform Release & Packaging Fixes
+
+- 桌面端资源打包（`stage-server-bundle.mjs`）排除 `@anthropic-ai/claude-agent-sdk-*` 平台自带独立 CLI 二进制包（约 300 MB）：彻底修复 Linux AppImage `linuxdeploy-plugin-gtk.sh`（`ldd`）打包失败，并将 Windows / macOS / Linux 安装包体积缩减约 300 MB，正式打通三端构建与 Minisign 签名自动更新清单 `latest.json` 发布。
+- 补齐 `probeClaudeSdkModels()` 与 `prewarmClaudeIdleProcess()`（启动预热及 `POST /runtime/prewarm`）传递已解析的本机 `pathToClaudeCodeExecutable`，确保所有 `@anthropic-ai/claude-agent-sdk` 调用均稳定走用户本机 Claude CLI。
+
 ## [0.5.1] - 2026-12-16
 
 ### Tauri v2 签名自动更新 / Signed Desktop Auto-Updater

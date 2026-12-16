@@ -1,6 +1,6 @@
 {
   "name": "@conflux/shared",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Shared TypeScript types for Conflux (single source of truth)",
   "type": "commonjs",
   "main": "dist/index.js",
