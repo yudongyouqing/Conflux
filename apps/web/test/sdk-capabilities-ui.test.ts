@@ -619,11 +619,17 @@ describe("context usage gauge", () => {
     view.unmount();
     cleanup();
 
-    // A stopped thread or a runtime without usage reporting shows nothing.
+    // A stopped managed thread still exposes the context pill with a one-click connect CTA,
+    // while non-interactive external sessions hide it.
+    let resumeCalls = 0;
     const stopped = makeThread({ live: false, state: "stopped" });
     mockFetch((call) => {
       if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: stopped, runs: [], pending_approvals: [], checkpoints: [] });
       if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith(`/threads/${TID}/resume`) && call.method === "POST") {
+        resumeCalls += 1;
+        return json({ thread: makeThread({ live: true }) });
+      }
       return undefined;
     });
     const view2 = wrap(
@@ -631,8 +637,26 @@ describe("context usage gauge", () => {
       makeQc(),
     );
     await waitFor(() => assert.ok(view2.getByTestId("workbench-composer-input")));
-    assert.equal(Boolean(view2.queryByTestId("context-usage-pill")), false);
+    assert.equal(view2.getByTestId("context-usage-percent").textContent, "上下文");
+    fireEvent.click(view2.getByTestId("context-usage-pill"));
+    fireEvent.click(screen.getByTestId("context-activate-btn"));
+    await waitFor(() => assert.equal(resumeCalls, 1));
     view2.unmount();
+    cleanup();
+
+    const externalMcp = makeThread({ kind: "external", origin: "mcp", live: false });
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: externalMcp, runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      return undefined;
+    });
+    const view3 = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [externalMcp] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.ok(view3.getByTestId("workbench-composer-input")));
+    assert.equal(Boolean(view3.queryByTestId("context-usage-pill")), false);
+    view3.unmount();
   });
 });
 

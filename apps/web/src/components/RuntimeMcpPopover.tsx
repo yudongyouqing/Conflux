@@ -96,8 +96,14 @@ const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
 
 interface RuntimeMcpPopoverProps {
   threadId: string;
-  /** Only live managed sessions expose runtime MCP status. */
+  /** Interactive sessions expose the MCP surface (defaults to live-only when `live` is omitted). */
   enabled: boolean;
+  /** Whether the runtime process is currently live (defaults to `enabled`). */
+  live?: boolean;
+  /** Whether a stopped managed thread can be woken directly from this popover. */
+  canActivate?: boolean;
+  /** Wake/resume callback for stopped managed sessions. */
+  onActivate?: () => Promise<void>;
   /** Runtime of the thread: Claude gains dynamic servers + permission modes, Codex gains reload/OAuth. */
   runtime?: RuntimeId | null;
 }
@@ -117,16 +123,25 @@ const EMPTY_DRAFT: DraftServer = { name: "", type: "stdio", command: "", url: ""
  * reconnect/reload servers, enable/disable them, manage dynamic servers and
  * per-server permission overrides (Claude), and start OAuth logins.
  */
-export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopoverProps) {
+export function RuntimeMcpPopover({
+  threadId,
+  enabled,
+  live,
+  canActivate = false,
+  onActivate,
+  runtime,
+}: RuntimeMcpPopoverProps) {
+  const isLive = live ?? enabled;
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   // While the panel is open its status refreshes itself: connections can drop
   // or come back without Conflux being told.
-  const mcpQuery = useThreadRuntimeMcp(threadId, enabled, open);
+  const mcpQuery = useThreadRuntimeMcp(threadId, isLive, open);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [activating, setActivating] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
   const [draft, setDraft] = useState<DraftServer>(EMPTY_DRAFT);
   // Names this panel added dynamically: only they can be removed again —
@@ -223,7 +238,8 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
     });
   };
 
-  if (!enabled || !mcpQuery.data || !supported) return null;
+  if (!enabled) return null;
+  if (isLive && (!mcpQuery.data || !supported)) return null;
 
   return (
     <>
@@ -277,22 +293,43 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
           <div className="min-w-0">
             <div className="text-[13.5px] font-semibold text-ink">MCP 服务器</div>
             <div className="mt-0.5 text-2xs text-ink-muted">
-              {statusError
-                ? "暂时无法读取状态"
-                : servers.length === 0
-                  ? "该会话没有 MCP 服务器"
-                  : `${health.connected} / ${servers.length} 已连接${
-                      health.attention > 0 ? `，${health.attention} 个需要处理` : ""
-                    }`}
+              {!isLive
+                ? canActivate
+                  ? "连接实时会话后可查看与管理 MCP 服务器"
+                  : "发送一条消息激活后可查看与管理 MCP 服务器"
+                : statusError
+                  ? "暂时无法读取状态"
+                  : servers.length === 0
+                    ? "该会话没有 MCP 服务器"
+                    : `${health.connected} / ${servers.length} 已连接${
+                        health.attention > 0 ? `，${health.attention} 个需要处理` : ""
+                      }`}
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="mcp-reload-skills-btn"
-            disabled={busyKey !== null}
-            onClick={() =>
-              void run(
-                "skills",
+          {!isLive && canActivate && onActivate ? (
+            <button
+              type="button"
+              data-testid="mcp-activate-btn"
+              disabled={activating}
+              onClick={() => {
+                setActivating(true);
+                setError(null);
+                void onActivate()
+                  .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                  .finally(() => setActivating(false));
+              }}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              {activating ? "连接中…" : "连接会话"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="mcp-reload-skills-btn"
+              disabled={!isLive || busyKey !== null}
+              onClick={() =>
+                void run(
+                  "skills",
                 () => api.reloadThreadSkills(threadId).then((res) => {
                   if (!res.supported) throw new Error("当前会话不支持热重载 Skills");
                   void qc.invalidateQueries({ queryKey: ["thread-commands", threadId] });
@@ -310,6 +347,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
             )}
             重载 Skills
           </button>
+          )}
         </div>
 
         {statusError && (

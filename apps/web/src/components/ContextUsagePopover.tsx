@@ -136,8 +136,14 @@ function CategoryBar({ category, contextWindow }: { category: ThreadContextUsage
 
 interface ContextUsagePopoverProps {
   threadId: string;
-  /** False hides the pill entirely (thread stopped, or a runtime without usage reporting). */
+  /** False hides the pill entirely (e.g. non-interactive external sessions). */
   enabled: boolean;
+  /** Whether the runtime process is currently live (defaults to `enabled` for backward compat). */
+  live?: boolean;
+  /** Whether a stopped managed thread can be woken directly from this popover. */
+  canActivate?: boolean;
+  /** Wake/resume callback for stopped managed sessions. */
+  onActivate?: () => Promise<void>;
   /** Compaction must wait while a turn is running. */
   compactDisabled: boolean;
 }
@@ -147,18 +153,26 @@ interface ContextUsagePopoverProps {
  * breakdown (token counters, category bars, session cost, rate-limit alerts)
  * and a one-click native compaction action.
  */
-export function ContextUsagePopover({ threadId, enabled, compactDisabled }: ContextUsagePopoverProps) {
-  const usageQuery = useThreadContextUsage(threadId, enabled);
+export function ContextUsagePopover({
+  threadId,
+  enabled,
+  live,
+  canActivate = false,
+  onActivate,
+  compactDisabled,
+}: ContextUsagePopoverProps) {
+  const isLive = live ?? enabled;
+  const usageQuery = useThreadContextUsage(threadId, isLive);
   const usage = usageQuery.data?.usage ?? null;
-  const supported = usageQuery.data?.supported ?? false;
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [compactState, setCompactState] = useState<"idle" | "working">("idle");
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const [activating, setActivating] = useState(false);
   // Account summary & plan rate limits (Codex account/read + Claude accountInfo).
   // Lazy-fetch when the popover opens so switching threads never fires extra RPCs.
-  const accountQuery = useThreadAccount(threadId, enabled && open, open);
+  const accountQuery = useThreadAccount(threadId, isLive && open, open);
   const account = accountQuery.data?.account ?? null;
   const accountLimits = accountQuery.data?.rate_limits ?? [];
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
@@ -182,12 +196,12 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     setPendingLogin(null);
   }, [threadId]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isLive) return;
     setNowMs(Date.now());
     void refetchUsageRef.current();
-  }, [open, threadId]);
+  }, [open, threadId, isLive]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isLive) return;
     let cancelled = false;
     void api
       .getThreadAuthInfo(threadId)
@@ -200,7 +214,7 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     return () => {
       cancelled = true;
     };
-  }, [open, threadId]);
+  }, [open, threadId, isLive]);
   useEffect(() => {
     if (!open || alertCount === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -231,8 +245,20 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     }
   };
 
-  if (!enabled || !usageQuery.data) return null;
-  if (!supported && !usage && !account && accountLimits.length === 0) return null;
+  const handleActivate = async () => {
+    if (!onActivate || activating) return;
+    setActivating(true);
+    setCompactError(null);
+    try {
+      await onActivate();
+    } catch (err) {
+      setCompactError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActivating(false);
+    }
+  };
+
+  if (!enabled) return null;
 
   const categories = orderedCategories(usage?.categories).slice(0, 10);
   const usageRateLimits = usage?.rate_limits ?? [];
@@ -284,9 +310,17 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
         </svg>
         <span
           data-testid="context-usage-percent"
-          className={`tabular-nums ${tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"}`}
+          className={`tabular-nums ${
+            !isLive
+              ? "text-ink-muted"
+              : tone === "danger"
+                ? "text-danger"
+                : tone === "warning"
+                  ? "text-warning"
+                  : "text-ink"
+          }`}
         >
-          {percent === null ? "用量" : `${Math.round(percent)}%`}
+          {percent === null ? "上下文" : `${Math.round(percent)}%`}
         </span>
       </button>
 
@@ -304,29 +338,51 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
             <div
               data-testid="context-usage-headline"
               className={`text-base-plus font-semibold leading-tight tabular-nums ${
-                tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"
+                !isLive
+                  ? "text-ink"
+                  : tone === "danger"
+                    ? "text-danger"
+                    : tone === "warning"
+                      ? "text-warning"
+                      : "text-ink"
               }`}
             >
-              {percent === null ? "用量未知" : `上下文已用 ${Math.round(percent)}%`}
+              {!isLive ? "会话未连接" : percent === null ? "上下文用量" : `上下文已用 ${Math.round(percent)}%`}
             </div>
             <div className="mt-0.5 text-2xs text-ink-muted">
-              {usage
-                ? `${formatTokenCount(usage.total_tokens)} tokens${
-                    usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
-                  }`
-                : "发送一条消息后开始统计"}
+              {!isLive
+                ? canActivate
+                  ? "连接实时会话后可查看上下文占比、限额并一键压缩"
+                  : "发送一条消息后自动接管并显示实时上下文用量"
+                : usage
+                  ? `${formatTokenCount(usage.total_tokens)} tokens${
+                      usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
+                    }`
+                  : "发送一条消息后开始统计"}
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="context-compact-btn"
-            disabled={compactDisabled || compactState === "working" || !usage}
-            onClick={() => void handleCompact()}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
-          >
-            <Minimize2 className="h-3 w-3" />
-            {compactState === "working" ? "压缩中…" : "压缩上下文"}
-          </button>
+          {!isLive && canActivate && onActivate ? (
+            <button
+              type="button"
+              data-testid="context-activate-btn"
+              disabled={activating}
+              onClick={() => void handleActivate()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              {activating ? "连接中…" : "连接会话"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="context-compact-btn"
+              disabled={!isLive || compactDisabled || compactState === "working" || !usage}
+              onClick={() => void handleCompact()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              <Minimize2 className="h-3 w-3" />
+              {compactState === "working" ? "压缩中…" : "压缩上下文"}
+            </button>
+          )}
         </div>
 
         {compactError && (

@@ -637,4 +637,52 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     assert.equal(overlay.notices[0]?.reviewId, "rev-denied-42");
     assert.equal(overlay.notices[0]?.canApprove, true);
   });
+
+  it("exposes Claude 1M context toggle, dynamic additional directories, and offline connect CTA when not live", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread({ sdk_config: { betas: ["context-1m-2025-08-07"] } }) });
+      }
+      if (call.url.endsWith("/additional-dirs") && call.method === "PUT") {
+        return json({ ok: true, applied_live: false, thread: makeThread({ additional_dirs: ["/tmp/extra"] }) });
+      }
+      return json({ ok: true });
+    });
+
+    let activated = 0;
+    wrap(
+      React.createElement(SessionOpsBar, {
+        thread: makeThread({ runtime: "claude", live: false }),
+        live: false,
+        canActivate: true,
+        onActivate: async () => {
+          activated += 1;
+        },
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
+    await screen.findByTestId("claude-tuning-popover");
+    fireEvent.click(screen.getByTestId("tuning-1m-context-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/sdk-config") && c.method === "PUT")),
+    );
+    const sdkCall = calls.find((c) => c.url.endsWith("/sdk-config"));
+    assert.deepEqual(sdkCall?.body, { sdk_config: { betas: ["context-1m-2025-08-07"] } });
+
+    fireEvent.click(screen.getByTestId("tuning-activate-btn"));
+    await waitFor(() => assert.equal(activated, 1));
+
+    fireEvent.click(screen.getByTestId("session-dirs-btn"));
+    await screen.findByTestId("session-dirs-popover");
+    fireEvent.change(screen.getByTestId("session-dirs-input"), { target: { value: "/tmp/extra" } });
+    fireEvent.click(screen.getByTestId("session-dirs-add-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/additional-dirs") && c.method === "PUT")),
+    );
+    const dirCall = calls.find((c) => c.url.endsWith("/additional-dirs"));
+    assert.deepEqual(dirCall?.body, { additional_dirs: ["/tmp/extra"] });
+  });
 });

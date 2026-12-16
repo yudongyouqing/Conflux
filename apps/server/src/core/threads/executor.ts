@@ -2248,6 +2248,29 @@ export class ThreadManager {
     return { ok: true, applied_live: appliedLive, thread: decorated };
   }
 
+  /** Merge & persist runtime SDK config fields (e.g. Claude 1M context beta) on a thread. */
+  updateThreadSdkConfig(
+    threadId: string,
+    patch: Partial<ThreadSdkConfig>,
+  ): { ok: true; thread: AgentThread } {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const merged: Record<string, unknown> = { ...(thread.sdk_config ?? {}), ...(patch ?? {}) };
+    const validated = sanitizeSdkConfig(merged, {
+      readOnly: isReadOnlyDelegatedThread(this.db, thread),
+      runtime: thread.runtime,
+    });
+    const updated = updateThread(this.db, threadId, { sdk_config: validated })!;
+    const decorated = this.decorateThread(updated);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: decorated.project_id,
+      thread_id: threadId,
+      payload: { action: "sdk_config_updated", thread: decorated },
+    });
+    return { ok: true, thread: decorated };
+  }
+
   /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
   async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
     const thread = getThread(this.db, threadId);

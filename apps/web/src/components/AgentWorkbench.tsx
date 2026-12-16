@@ -3055,22 +3055,51 @@ export function AgentWorkbench({
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
 
-                {/* Runtime SDK surfaces: context gauge and MCP health, live sessions only. */}
-                <ContextUsagePopover key={`ctx-${thread.id}`} threadId={thread.id} enabled={managedLive} compactDisabled={isBusy} />
+                {/* Runtime SDK surfaces: visible across managed and observed interactive sessions. */}
+                <ContextUsagePopover
+                  key={`ctx-${thread.id}`}
+                  threadId={thread.id}
+                  enabled={supportsComposerControls}
+                  live={managedLive}
+                  canActivate={thread.kind === "managed" && !managedLive}
+                  onActivate={async () => {
+                    await api.resumeThread(thread.id);
+                    await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                    await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                  }}
+                  compactDisabled={isBusy}
+                />
                 <RuntimeMcpPopover
                   key={`mcp-${thread.id}`}
                   threadId={thread.id}
-                  enabled={managedLive}
+                  enabled={supportsComposerControls}
+                  live={managedLive}
+                  canActivate={thread.kind === "managed" && !managedLive}
+                  onActivate={async () => {
+                    await api.resumeThread(thread.id);
+                    await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                    await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                  }}
                   runtime={thread.runtime}
                 />
                 {thread.runtime === "claude" && (
-                  <SubagentsPopover key={`subs-${thread.id}`} threadId={thread.id} enabled={managedLive} />
+                  <SubagentsPopover
+                    key={`subs-${thread.id}`}
+                    threadId={thread.id}
+                    enabled={managedLive || Boolean(thread.provider_thread_id)}
+                  />
                 )}
-                {thread.kind === "managed" && (
+                {supportsComposerControls && (
                   <SessionOpsBar
                     key={`ops-${thread.id}`}
                     thread={thread}
                     live={managedLive}
+                    canActivate={thread.kind === "managed" && !managedLive}
+                    onActivate={async () => {
+                      await api.resumeThread(thread.id);
+                      await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                    }}
                     onSelectThread={onSelectThread}
                   />
                 )}

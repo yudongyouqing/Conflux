@@ -1546,9 +1546,6 @@ export function SettingsView({
               <section data-testid="settings-updater-section" className="space-y-5">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">软件更新</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    自动检查并安装 Conflux 桌面版更新；更新包经 Ed25519 签名校验后安装。
-                  </p>
                 </div>
 
                 {!updaterSupported ? (
@@ -1623,12 +1620,7 @@ export function SettingsView({
 
                     {/* Auto-check on launch toggle */}
                     <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-paper px-3.5 py-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                            启动 5 秒后在后台静默检查，不打断当前工作。
-                        </div>
-                      </div>
+                      <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
                       <AutoCheckToggle />
                     </div>
 

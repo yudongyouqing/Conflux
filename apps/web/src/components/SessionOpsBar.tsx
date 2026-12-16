@@ -13,6 +13,7 @@ import {
   Archive,
   ArchiveRestore,
   Brain,
+  FolderPlus,
   GitFork,
   Loader2,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
   Tag,
   TerminalSquare,
   Undo2,
+  X,
   Zap,
 } from "lucide-react";
 import { api } from "../api";
@@ -47,16 +49,26 @@ interface SessionOpsBarProps {
   thread: AgentThread;
   /** Live managed sessions can fork/revert/shell through their provider connection. */
   live: boolean;
+  /** Whether a stopped managed session can be woken directly from popovers. */
+  canActivate?: boolean;
+  /** Wake/resume callback for stopped managed sessions. */
+  onActivate?: () => Promise<void>;
   onSelectThread: (threadId: string) => void;
 }
 
 /**
  * Compact session operations in the composer header: quick tag editing,
- * archive toggle, native fork, Codex turn revert / shell / review, and the
- * live Claude thinking-display switch. Every action is best-effort; failures
- * show inline instead of throwing.
+ * archive toggle, native fork, Codex turn revert / shell / review / config,
+ * dynamic workspace directories, and Claude thinking / tuning / 1M context.
+ * Every action is best-effort; failures show inline instead of throwing.
  */
-export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarProps) {
+export function SessionOpsBar({
+  thread,
+  live,
+  canActivate = false,
+  onActivate,
+  onSelectThread,
+}: SessionOpsBarProps) {
   const qc = useQueryClient();
   const [editingTag, setEditingTag] = useState(false);
   const [tagDraft, setTagDraft] = useState("");
@@ -83,9 +95,12 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
   const [codexPlugins, setCodexPlugins] = useState<CodexPluginSummary[]>([]);
   const [codexApps, setCodexApps] = useState<CodexAppSummary[]>([]);
   const [codexHookCount, setCodexHookCount] = useState<number>(0);
+  const [dirsOpen, setDirsOpen] = useState(false);
+  const [dirInput, setDirInput] = useState("");
   const tagInputRef = useRef<HTMLInputElement>(null);
   const tuningRef = useRef<HTMLSpanElement>(null);
   const codexRef = useRef<HTMLSpanElement>(null);
+  const dirsRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     setEditingTag(false);
@@ -109,35 +124,57 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
     setCodexPlugins([]);
     setCodexApps([]);
     setCodexHookCount(0);
+    setDirsOpen(false);
+    setDirInput("");
     setError(null);
     setNotice(null);
   }, [thread.id]);
 
   useEffect(() => {
+    if (!dirsOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (dirsRef.current && !dirsRef.current.contains(e.target as Node)) {
+        setDirsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDirsOpen(false);
+    };
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [dirsOpen]);
+
+  useEffect(() => {
     if (!codexOpen) return;
     let cancelled = false;
-    void Promise.all([
-      api.getThreadCodexConfig(thread.id).catch(() => null),
-      api.listThreadRuntimeSkills(thread.id).catch(() => null),
-      api.getThreadWindowsSandbox(thread.id).catch(() => null),
-      api.listThreadCodexPlugins(thread.id).catch(() => null),
-      api.listThreadHooks(thread.id).catch(() => null),
-    ]).then(([cfg, skills, sandbox, plugins, hooks]) => {
-      if (cancelled) return;
-      if (cfg?.supported) {
-        setCodexFeatures(cfg.experimental_features);
-        setCodexProfiles(cfg.permission_profiles);
-      }
-      if (skills?.supported) setCodexSkills(skills.skills);
-      if (sandbox?.supported) setCodexSandboxStatus(sandbox.status);
-      if (plugins?.supported) {
-        setCodexPlugins(plugins.plugins);
-        setCodexApps(plugins.apps);
-      }
-      if (hooks?.supported) {
-        setCodexHookCount(hooks.entries.reduce((acc, e) => acc + e.hooks.length, 0));
-      }
-    });
+    if (live) {
+      void Promise.all([
+        api.getThreadCodexConfig(thread.id).catch(() => null),
+        api.listThreadRuntimeSkills(thread.id).catch(() => null),
+        api.getThreadWindowsSandbox(thread.id).catch(() => null),
+        api.listThreadCodexPlugins(thread.id).catch(() => null),
+        api.listThreadHooks(thread.id).catch(() => null),
+      ]).then(([cfg, skills, sandbox, plugins, hooks]) => {
+        if (cancelled) return;
+        if (cfg?.supported) {
+          setCodexFeatures(cfg.experimental_features);
+          setCodexProfiles(cfg.permission_profiles);
+        }
+        if (skills?.supported) setCodexSkills(skills.skills);
+        if (sandbox?.supported) setCodexSandboxStatus(sandbox.status);
+        if (plugins?.supported) {
+          setCodexPlugins(plugins.plugins);
+          setCodexApps(plugins.apps);
+        }
+        if (hooks?.supported) {
+          setCodexHookCount(hooks.entries.reduce((acc, e) => acc + e.hooks.length, 0));
+        }
+      });
+    }
     const onOutside = (e: MouseEvent) => {
       if (codexRef.current && !codexRef.current.contains(e.target as Node)) {
         setCodexOpen(false);
@@ -153,22 +190,24 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
       document.removeEventListener("mousedown", onOutside);
       document.removeEventListener("keydown", onKey);
     };
-  }, [codexOpen, thread.id]);
+  }, [codexOpen, thread.id, live]);
 
   useEffect(() => {
     if (!tuningOpen) return;
     let cancelled = false;
-    void api
-      .getThreadOutputStyles(thread.id)
-      .then((res) => {
-        if (cancelled) return;
-        setOutputStylesSupported(res.supported);
-        setCurrentOutputStyle(res.current_style);
-        setOutputStyles(res.available_styles);
-      })
-      .catch(() => {
-        // non-fatal: keep defaults
-      });
+    if (live) {
+      void api
+        .getThreadOutputStyles(thread.id)
+        .then((res) => {
+          if (cancelled) return;
+          setOutputStylesSupported(res.supported);
+          setCurrentOutputStyle(res.current_style);
+          setOutputStyles(res.available_styles);
+        })
+        .catch(() => {
+          // non-fatal: keep defaults
+        });
+    }
     const onOutside = (e: MouseEvent) => {
       if (tuningRef.current && !tuningRef.current.contains(e.target as Node)) {
         setTuningOpen(false);
@@ -277,8 +316,50 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
   const archived = thread.archived === true;
   const isCodex = thread.runtime === "codex";
   const isClaude = thread.runtime === "claude";
-  const extraDirCount = thread.additional_dirs?.length ?? 0;
+  const supportsExtraDirs = isClaude || thread.runtime === "antigravity" || thread.runtime === "acp";
+  const extraDirs = thread.additional_dirs ?? [];
+  const extraDirCount = extraDirs.length;
   const has1mContext = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
+
+  const updateExtraDirs = (nextDirs: string[], okMsg: string) =>
+    void run("dirs", async () => {
+      await api.setThreadAdditionalDirs(thread.id, nextDirs);
+      refreshThread();
+      setNotice(okMsg);
+    });
+
+  const addExtraDir = (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    if (extraDirs.includes(trimmed)) {
+      setDirInput("");
+      return;
+    }
+    setDirInput("");
+    updateExtraDirs([...extraDirs, trimmed], "已添加附加目录");
+  };
+
+  const toggle1mContext = () => {
+    const next = !has1mContext;
+    const prevBetas = thread.sdk_config?.betas ?? [];
+    const nextBetas = next
+      ? [...new Set([...prevBetas, "context-1m-2025-08-07"])]
+      : prevBetas.filter((b) => b !== "context-1m-2025-08-07");
+    void run("1m-context", async () => {
+      await api.updateThreadSdkConfig(thread.id, { betas: nextBetas });
+      refreshThread();
+      setNotice(next ? "已开启 1M 上下文（下次会话连接生效）" : "已关闭 1M 上下文");
+    });
+  };
+
+  const activateSession = () => {
+    if (!onActivate) return;
+    void run("activate", async () => {
+      await onActivate();
+      refreshThread();
+      setNotice("已连接实时会话");
+    });
+  };
 
   const persistCurrentTuning = (source: "localSettings" | "userSettings") => {
     const patch: Record<string, unknown> = {
@@ -316,13 +397,114 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
           沙箱
         </span>
       )}
-      {extraDirCount > 0 && (
-        <span
-          data-testid="thread-extra-dirs-badge"
-          title={`附加工作目录：\n${thread.additional_dirs!.join("\n")}`}
-          className="inline-flex h-7 items-center rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted"
-        >
-          +{extraDirCount} 目录
+      {supportsExtraDirs && (
+        <span ref={dirsRef} className="relative inline-flex items-center">
+          <button
+            type="button"
+            data-testid={extraDirCount > 0 ? "thread-extra-dirs-badge" : "session-dirs-btn"}
+            aria-expanded={dirsOpen}
+            title={
+              extraDirCount > 0
+                ? `附加工作目录：\n${extraDirs.join("\n")}`
+                : "动态管理附加工作目录（Claude / Antigravity ACP）"
+            }
+            onClick={() => setDirsOpen((v) => !v)}
+            className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+              dirsOpen || extraDirCount > 0
+                ? "bg-accent/15 text-accent"
+                : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            }`}
+          >
+            <FolderPlus className="h-3 w-3" />
+            <span>{extraDirCount > 0 ? `+${extraDirCount} 目录` : "目录"}</span>
+          </button>
+
+          {dirsOpen && (
+            <div
+              data-testid="session-dirs-popover"
+              className="absolute bottom-9 right-0 z-40 w-72 space-y-2.5 rounded-2xl border border-line-strong bg-elev p-3 shadow-card"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-2xs font-semibold text-ink">附加工作目录 ({extraDirCount})</span>
+                {typeof window !== "undefined" &&
+                  Boolean(window.confluxDesktop?.pickDirectory || window.confluxDesktop?.pickProjectDirectory) && (
+                    <button
+                      type="button"
+                      data-testid="session-dirs-pick-btn"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const picker =
+                          window.confluxDesktop?.pickDirectory ?? window.confluxDesktop?.pickProjectDirectory;
+                        if (!picker) return;
+                        void picker().then((picked) => {
+                          if (picked) addExtraDir(picked);
+                        });
+                      }}
+                      className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-2xs text-accent hover:bg-accent/15 disabled:opacity-45"
+                    >
+                      选择文件夹
+                    </button>
+                  )}
+              </div>
+
+              {extraDirs.length > 0 ? (
+                <div className="max-h-32 space-y-1 overflow-y-auto">
+                  {extraDirs.map((dir) => (
+                    <div
+                      key={dir}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface px-2 py-1 text-2xs"
+                    >
+                      <span className="truncate font-mono text-ink" title={dir}>
+                        {dir}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`移除目录 ${dir}`}
+                        disabled={busy !== null}
+                        onClick={() =>
+                          updateExtraDirs(
+                            extraDirs.filter((d) => d !== dir),
+                            "已移除附加目录",
+                          )
+                        }
+                        className="shrink-0 text-ink-faint hover:text-danger disabled:opacity-45"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-2xs text-ink-faint">暂未添加附加目录</div>
+              )}
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="session-dirs-input"
+                  value={dirInput}
+                  onChange={(e) => setDirInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addExtraDir(dirInput);
+                    }
+                  }}
+                  placeholder="输入绝对路径并回车…"
+                  className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                />
+                <button
+                  type="button"
+                  data-testid="session-dirs-add-btn"
+                  disabled={busy !== null || !dirInput.trim()}
+                  onClick={() => addExtraDir(dirInput)}
+                  className="h-7 shrink-0 rounded-lg border border-line-strong bg-paper px-2 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                >
+                  添加
+                </button>
+              </div>
+            </div>
+          )}
         </span>
       )}
 
@@ -570,7 +752,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
         ))}
 
       {/* Codex native config, skills, experimental features, sandbox & plugins popover (C3/C5/C6/C7/C8) */}
-      {isCodex && live && (
+      {isCodex && (
         <span ref={codexRef} className="relative inline-flex items-center">
           <button
             type="button"
@@ -593,6 +775,22 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
               data-testid="codex-config-popover"
               className="absolute bottom-9 right-0 z-40 max-h-96 w-80 space-y-3 overflow-y-auto rounded-2xl border border-line-strong bg-elev p-3.5 shadow-card"
             >
+              {!live && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-2.5 py-2 text-2xs text-ink-muted">
+                  <span>{canActivate ? "连接实时会话后可管理技能与配置" : "发送消息激活后可管理技能与配置"}</span>
+                  {canActivate && onActivate && (
+                    <button
+                      type="button"
+                      data-testid="codex-activate-btn"
+                      disabled={busy !== null}
+                      onClick={activateSession}
+                      className="h-6 shrink-0 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                    >
+                      {busy === "activate" ? "连接中…" : "连接"}
+                    </button>
+                  )}
+                </div>
+              )}
               {/* C3: Native Codex Skills */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
@@ -602,7 +800,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                   <button
                     type="button"
                     data-testid="codex-reload-skills-btn"
-                    disabled={busy !== null}
+                    disabled={!live || busy !== null}
                     onClick={() =>
                       void run("codex-skills", async () => {
                         const res = await api.listThreadRuntimeSkills(thread.id, true);
@@ -801,40 +999,42 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
         </span>
       )}
 
-      {/* Claude live thinking display switch + tuning popover (A1/A2/A3) */}
-      {isClaude && live ? (
+      {/* Claude live thinking display switch + tuning popover (A1/A2/A3/B1) */}
+      {isClaude ? (
         <>
-          <span data-testid="thinking-display-toggle" className="inline-flex items-center">
-            <button
-              type="button"
-              data-testid="thinking-display-btn"
-              disabled={busy !== null}
-              title="调整思考内容在时间线中的展示方式（Claude 原生 setThinking）"
-              onClick={() => {
-                const current = thread.thinking_display ?? "summarized";
-                const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
-                const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
-                switchThinkingDisplay(next.value);
-              }}
-              className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-            >
-              {busy === "thinking" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Brain className="h-3 w-3" />
-              )}
-              {THINKING_DISPLAY_OPTIONS.find(
-                (o) => o.value === (thread.thinking_display ?? "summarized"),
-              )?.label ?? "思考·摘要"}
-            </button>
-          </span>
+          {live && (
+            <span data-testid="thinking-display-toggle" className="inline-flex items-center">
+              <button
+                type="button"
+                data-testid="thinking-display-btn"
+                disabled={busy !== null}
+                title="调整思考内容在时间线中的展示方式（Claude 原生 setThinking）"
+                onClick={() => {
+                  const current = thread.thinking_display ?? "summarized";
+                  const idx = THINKING_DISPLAY_OPTIONS.findIndex((o) => o.value === current);
+                  const next = THINKING_DISPLAY_OPTIONS[(idx + 1) % THINKING_DISPLAY_OPTIONS.length];
+                  switchThinkingDisplay(next.value);
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-full bg-surface/80 px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+              >
+                {busy === "thinking" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Brain className="h-3 w-3" />
+                )}
+                {THINKING_DISPLAY_OPTIONS.find(
+                  (o) => o.value === (thread.thinking_display ?? "summarized"),
+                )?.label ?? "思考·摘要"}
+              </button>
+            </span>
+          )}
 
           <span ref={tuningRef} className="relative inline-flex items-center">
             <button
               type="button"
               data-testid="claude-tuning-btn"
               aria-expanded={tuningOpen}
-              title="Claude 实时调优：输出风格、Fast Mode、思考预算与推理强度"
+              title="Claude 调优：1M 上下文、输出风格、Fast Mode、思考预算与推理强度"
               onClick={() => setTuningOpen((v) => !v)}
               className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-2xs font-medium transition-colors ${
                 tuningOpen || fastMode
@@ -852,14 +1052,50 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                 data-testid="claude-tuning-popover"
                 className="absolute bottom-9 right-0 z-40 w-72 space-y-3 rounded-2xl border border-line-strong bg-elev p-3.5 shadow-card"
               >
+                {!live && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-2.5 py-2 text-2xs text-ink-muted">
+                    <span>{canActivate ? "连接实时会话后可热更新调优" : "发送消息激活后可实时调优"}</span>
+                    {canActivate && onActivate && (
+                      <button
+                        type="button"
+                        data-testid="tuning-activate-btn"
+                        disabled={busy !== null}
+                        onClick={activateSession}
+                        className="h-6 shrink-0 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                      >
+                        {busy === "activate" ? "连接中…" : "连接"}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* B1: 1M Context Beta */}
+                <div className="flex items-center justify-between">
+                  <span className="text-2xs font-semibold text-ink">1M 上下文 (Beta)</span>
+                  <button
+                    type="button"
+                    data-testid="tuning-1m-context-btn"
+                    disabled={busy !== null}
+                    aria-pressed={has1mContext}
+                    onClick={toggle1mContext}
+                    className={`inline-flex h-6 items-center rounded-full border px-2.5 font-mono text-2xs font-medium transition-colors disabled:opacity-45 ${
+                      has1mContext
+                        ? "border-accent/40 bg-accent/15 text-accent"
+                        : "border-line bg-surface text-ink-muted hover:text-ink"
+                    }`}
+                  >
+                    {has1mContext ? "1M 已开启" : "关闭"}
+                  </button>
+                </div>
+
                 {/* A2: Fast Mode & Effort */}
-                <div className="space-y-1.5">
+                <div className="space-y-1.5 border-t border-line pt-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-2xs font-semibold text-ink">快速模式 (Fast Mode)</span>
                     <button
                       type="button"
                       data-testid="tuning-fast-mode-btn"
-                      disabled={busy !== null}
+                      disabled={!live || busy !== null}
                       aria-pressed={fastMode}
                       onClick={() => {
                         const next = !fastMode;
@@ -888,7 +1124,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                           key={lvl}
                           type="button"
                           data-testid={`tuning-effort-${lvl}`}
-                          disabled={busy !== null}
+                          disabled={!live || busy !== null}
                           onClick={() =>
                             applyFlagPatch("effort", { effortLevel: lvl }, `推理强度：${lvl}`, () =>
                               setEffortLevel(lvl),
@@ -916,7 +1152,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                         key={preset.label}
                         type="button"
                         data-testid={`tuning-budget-${preset.value ?? "auto"}`}
-                        disabled={busy !== null}
+                        disabled={!live || busy !== null}
                         onClick={() => switchThinkingBudget(preset.value)}
                         className={`h-6 rounded-full border px-2 font-mono text-2xs transition-colors disabled:opacity-45 ${
                           thinkingBudget === preset.value
@@ -937,7 +1173,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                     <button
                       type="button"
                       data-testid="tuning-reload-styles-btn"
-                      disabled={busy !== null}
+                      disabled={!live || busy !== null}
                       title="从磁盘重载自定义 Output Styles"
                       onClick={reloadOutputStyles}
                       className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
@@ -953,7 +1189,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                           key={style}
                           type="button"
                           data-testid={`tuning-style-${style}`}
-                          disabled={busy !== null}
+                          disabled={!live || busy !== null}
                           onClick={() =>
                             applyFlagPatch("style", { outputStyle: style }, `输出风格：${style}`, () =>
                               setCurrentOutputStyle(style),
@@ -983,7 +1219,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                     <button
                       type="button"
                       data-testid="tuning-persist-local-btn"
-                      disabled={busy !== null}
+                      disabled={!live || busy !== null}
                       onClick={() => persistCurrentTuning("localSettings")}
                       className="h-6 rounded-full border border-line bg-surface px-2 text-2xs text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
                     >
@@ -992,7 +1228,7 @@ export function SessionOpsBar({ thread, live, onSelectThread }: SessionOpsBarPro
                     <button
                       type="button"
                       data-testid="tuning-persist-user-btn"
-                      disabled={busy !== null}
+                      disabled={!live || busy !== null}
                       onClick={() => persistCurrentTuning("userSettings")}
                       className="h-6 rounded-full border border-line bg-surface px-2 text-2xs text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
                     >

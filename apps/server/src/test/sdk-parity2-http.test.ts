@@ -462,6 +462,29 @@ test("HTTP: account, thinking, flag-settings and review routes", async () => {
       target: { type: "uncommitted" },
     });
     assert.equal(unknownThread.status, 404);
+
+    // ---- PUT /threads/:id/sdk-config (1M context beta toggle) ----
+    const nonConsoleSdk = await fetch(`${baseUrl}/threads/${thread.id}/sdk-config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "X-Session-Id": "agent-other" },
+      body: JSON.stringify({ sdk_config: { betas: ["context-1m-2025-08-07"] } }),
+    });
+    assert.equal(nonConsoleSdk.status, 403);
+    const badBeta = await fetch(`${baseUrl}/threads/${thread.id}/sdk-config`, {
+      method: "PUT",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sdk_config: { betas: ["unknown-beta"] } }),
+    });
+    assert.equal(badBeta.status, 400);
+    const ok1m = await fetch(`${baseUrl}/threads/${thread.id}/sdk-config`, {
+      method: "PUT",
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ sdk_config: { betas: ["context-1m-2025-08-07"] } }),
+    });
+    assert.equal(ok1m.status, 200);
+    const ok1mBody = (await ok1m.json()) as { ok: boolean; thread: { sdk_config?: { betas?: string[] } } };
+    assert.equal(ok1mBody.ok, true);
+    assert.deepEqual(ok1mBody.thread.sdk_config?.betas, ["context-1m-2025-08-07"]);
   } finally {
     await app.close();
   }
