@@ -91,6 +91,52 @@ function pruneForeignPrebuilds(
   }
 }
 
+function detectTargetLibc(platform) {
+  if (platform !== "linux") return null;
+  try {
+    const report = process.report?.getReport?.();
+    if (report && typeof report === "object") {
+      const header = report.header;
+      if (header && typeof header === "object" && "glibcVersionRuntime" in header) {
+        return header.glibcVersionRuntime ? "glibc" : "musl";
+      }
+    }
+  } catch {
+    // Default to glibc on standard Linux build hosts.
+  }
+  return "glibc";
+}
+
+function matchesConstraintList(list, value) {
+  if (!Array.isArray(list) || list.length === 0 || !value) return true;
+  const blocked = list.filter((entry) => typeof entry === "string" && entry.startsWith("!")).map((e) => e.slice(1));
+  if (blocked.includes(value)) return false;
+  const allowed = list.filter((entry) => typeof entry === "string" && !entry.startsWith("!"));
+  if (allowed.length === 0) return true;
+  return allowed.includes(value);
+}
+
+/**
+ * Decide whether an optional dependency should be staged for the target
+ * platform/arch/libc. Guards against cross-OS and musl-on-glibc binaries
+ * (e.g. `@anthropic-ai/claude-agent-sdk-linux-x64-musl`, which omits `libc` in
+ * package.json) that break `linuxdeploy` during AppImage bundling.
+ */
+export function isCompatibleOptionalPackage(
+  pkgName,
+  pkgJson,
+  { platform = process.platform, arch = process.arch, libc = detectTargetLibc(platform) } = {},
+) {
+  if (!matchesConstraintList(pkgJson?.os, platform)) return false;
+  if (!matchesConstraintList(pkgJson?.cpu, arch)) return false;
+  if (platform === "linux") {
+    if (!matchesConstraintList(pkgJson?.libc, libc)) return false;
+    if (libc === "glibc" && /(?:^|[/-])musl(?:$|[/-])/i.test(pkgName)) return false;
+    if (libc === "musl" && /(?:^|[/-])gnu(?:$|[/-])/i.test(pkgName)) return false;
+  }
+  return true;
+}
+
 /**
  * Stage the compiled Conflux v2 server, its transitive runtime node_modules,
  * and the built Web UI into a self-contained directory that Tauri bundles into
@@ -102,6 +148,7 @@ export function stageServerBundle({
   outDir = DEFAULT_OUT_DIR,
   platform = process.platform,
   arch = process.arch,
+  libc = detectTargetLibc(platform),
 } = {}) {
   const serverDir = join(repoRoot, "apps", "server");
   const serverDist = join(serverDir, "dist");
@@ -169,13 +216,17 @@ export function stageServerBundle({
       throw new Error(`Required server runtime dependency not found: ${item.name}`);
     }
 
+    const pkgJson = readJson(join(pkgSrc, "package.json"));
+    if (item.optional && !isCompatibleOptionalPackage(item.name, pkgJson, { platform, arch, libc })) {
+      continue;
+    }
+
     const targetDir = join(outNodeModules, ...item.name.split("/"));
     mkdirSync(dirname(targetDir), { recursive: true });
     copyTreeSync(pkgSrc, targetDir, { skipDirs: SKIP_DIR_NAMES });
     pruneForeignPrebuilds(targetDir, { platform, arch });
     copiedPackages.push(item.name);
 
-    const pkgJson = readJson(join(pkgSrc, "package.json"));
     for (const dep of Object.keys(pkgJson.dependencies ?? {})) {
       if (!visited.has(dep)) queue.push({ name: dep, optional: false, fromDir: pkgSrc });
     }
