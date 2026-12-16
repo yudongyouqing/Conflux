@@ -2,6 +2,23 @@
 
 所有重要变化都会记录在这里。当前版本线仍在积极开发中。
 
+## [0.5.3] - 2026-12-16
+
+### Tauri 2.13 远程源 ACL 自动更新修复 / Desktop ACL & Updater Fix
+
+- 新增 `apps/desktop-tauri/src-tauri/permissions/conflux-commands.json` 并在 `capabilities/default.json` 中对本地 `http://127.0.0.1:*` / `http://localhost:*` 放行全部自定义 Tauri 命令（自动更新检查与下载安装、目录选择器、原生主题、显示窗口），彻底修复发布包中 Tauri 2.13 拦截自动更新与本地命令的问题；同步精简「设置 → 软件更新」多余说明小字。
+
+### 对话框重做与离线本机直读 / Composer Overhaul & Offline Telemetry
+
+- **极简单行对话框 + 统一 3-Tab 控制浮层（`ComposerControlHub`）**：收拢原先 7+ 个散落控制按钮，新增顶部轻状态带（默认零高度）、长粘贴自动折叠芯片（≥16 KiB / ≥300 行）、圆形毛玻璃向下箭头回到底部按钮。
+- **AGY 风格两重级联模型下拉框（`ModelEffortSelect`）**：合并模型与思考强度为单个胶囊，一级选模型 ▸ 二级侧滑选思考强度（含键盘导航与防闪烁桥接），统一覆盖对话框、新建工作区与接力弹窗。
+- **离线上下文用量 & 本机 MCP 直读（`offline-telemetry.ts`）**：无需唤醒子进程即可直接读取本机 Claude / Codex / Antigravity 会话日志尾部 token 用量、窗口占比、限额与本机/项目 MCP 服务器配置（零密钥回传），并将上下文圆环与 MCP 按钮统一为 150ms 悬停展开的单浮层卡片。
+
+### 全栈 SDK 闭环与反逻辑修复 / Full SDK Closure & Logic Hardening
+
+- 补齐后端 ↔ 前端 100% SDK 闭环：子代理运行记录与可用定义双视图、MCP 资源读取与 Codex 工具调用、Codex 分页历史回放（含条目翻页）与原生 `config/write`、工具白/黑名单与任务预算配置、Claude 运行时一键预热、Codex 权限预设点选与额外可写目录（`writableRoots`）、停止实时会话与二次确认永久删除、ACP/Antigravity 原生分叉与自定义 `acp` 引擎创建。
+- 修复全仓库审计出的 18 项反逻辑行为：直连模式 Codex/ACP 原生分叉 409 死锁、离线 Codex 限额单位 100x 错配、未登录时登录入口被隐藏、流式输出滚动误关浮层、切会话脏状态残留、自动审批与结构化输出时间线展示、`/clear` 与离线 Codex `/compact`/`/review` 命令处理、设置页报错样式与侧边栏筛选逻辑等；清理废弃的 `SessionOpsBar.tsx`。
+
 ## [0.5.2] - 2026-12-16
 
 ### 三端发布打包优化 / 3-Platform Release & Packaging Fixes
