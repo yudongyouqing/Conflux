@@ -24,6 +24,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
+import { api } from "../api";
 import { emptyLiveOverlay, overlayStateEvents, useLiveOverlaySelector } from "../live-overlay";
 
 export type LivePlanStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
@@ -571,6 +572,8 @@ export function LiveActivityDock({
   const [outputOpen, setOutputOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [diffCopied, setDiffCopied] = useState(false);
+  const [approvingReviewId, setApprovingReviewId] = useState<string | null>(null);
+  const [approvedReviewIds, setApprovedReviewIds] = useState<Record<string, boolean>>({});
   const diffStats = useMemo(() => {
     if (!liveDiff?.text) return null;
     const lines = liveDiff.text.split("\n");
@@ -791,7 +794,7 @@ export function LiveActivityDock({
                 data-phase={notice.phase}
                 title={notice.text}
                 className={`inline-flex max-w-full items-center gap-1 truncate rounded-full px-2 py-0.5 text-2xs ${
-                  notice.phase === "guardian_warning"
+                  notice.phase === "guardian_warning" || notice.canApprove
                     ? "bg-warning-soft/70 text-warning"
                     : notice.phase === "model_notice"
                       ? "bg-info-soft/60 text-info"
@@ -800,12 +803,40 @@ export function LiveActivityDock({
               >
                 {notice.phase === "api_retry" ? (
                   <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
-                ) : notice.phase === "guardian_warning" ? (
+                ) : notice.phase === "guardian_warning" || notice.canApprove ? (
                   <ShieldAlert className="h-3 w-3 shrink-0" />
                 ) : (
                   <Activity className="h-3 w-3 shrink-0" />
                 )}
                 <span className="truncate">{notice.text}</span>
+                {notice.canApprove && notice.reviewId && !approvedReviewIds[notice.reviewId] && (
+                  <button
+                    type="button"
+                    data-testid={`guardian-approve-${notice.reviewId}`}
+                    disabled={approvingReviewId !== null}
+                    onClick={() => {
+                      const rid = notice.reviewId!;
+                      setApprovingReviewId(rid);
+                      void api
+                        .approveGuardianDeniedAction(threadId, rid)
+                        .then((r) => {
+                          if (r.ok) {
+                            setApprovedReviewIds((prev) => ({ ...prev, [rid]: true }));
+                          }
+                        })
+                        .catch(() => {
+                          // non-fatal
+                        })
+                        .finally(() => setApprovingReviewId(null));
+                    }}
+                    className="ml-1 shrink-0 rounded-full border border-warning/40 bg-paper px-1.5 py-0.5 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-45"
+                  >
+                    {approvingReviewId === notice.reviewId ? "放行中…" : "放行操作"}
+                  </button>
+                )}
+                {notice.reviewId && approvedReviewIds[notice.reviewId] && (
+                  <span className="ml-1 shrink-0 text-2xs text-success">已放行</span>
+                )}
               </span>
             ))}
           </div>

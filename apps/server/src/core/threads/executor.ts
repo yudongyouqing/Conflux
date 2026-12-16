@@ -9,6 +9,7 @@ import {
   type AgentThread,
   type ApprovalMode,
   type CliModelOption,
+  type CodexConfigEdit,
   type ElicitationAction,
   type ForkHandoffResult,
   type LiveBackgroundTask,
@@ -23,13 +24,18 @@ import {
   type SubagentSummary,
   type ThreadAccountResponse,
   type ThreadAuthInfoResponse,
+  type ThreadAuthLoginResponse,
   type ThreadBackgroundTasksResponse,
+  type ThreadCodexConfigResponse,
+  type ThreadCodexPluginsResponse,
   type ThreadContextUsage,
   type ThreadContextUsageResponse,
   type ThreadDetailResponse,
   type ThreadElicitation,
   type ThreadEventType,
   type ThreadForkResponse,
+  type ThreadGuardianApproveResponse,
+  type ThreadHooksResponse,
   type ThreadLiveFrame,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
@@ -37,8 +43,11 @@ import {
   type ThreadMcpServerActionResponse,
   type ThreadMcpServersResponse,
   type ThreadMcpSetServersResponse,
+  type ThreadMcpToolCallResponse,
   type ThreadOrigin,
   type ThreadOutputStylesResponse,
+  type ThreadProviderItemsResponse,
+  type ThreadProviderTurnsResponse,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
   type ThreadReviewResponse,
@@ -46,12 +55,15 @@ import {
   type ThreadRevertResponse,
   type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadRuntimeSkillsResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadAgentsResponse,
+  type ThreadWindowsSandboxResponse,
   type ThinkingDisplayMode,
+  type TurnSkillReference,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
@@ -213,6 +225,8 @@ interface LiveThreadProcess {
   contextUsage: ThreadContextUsage | null;
   /** Background tasks (subagents, background shells) still running in this process. */
   tasks: Map<string, LiveBackgroundTask>;
+  /** Denied Guardian review payloads keyed by reviewId for one-click C2 approval. */
+  guardianDeniedEvents: Map<string, Record<string, unknown>>;
   lastTextFrameAt: number;
   lastThinkingFrameAt: number;
   pendingTextDelta: string;
@@ -488,6 +502,18 @@ function sanitizeSdkConfig(
         if (!skills.includes(trimmed)) skills.push(trimmed);
       }
       if (skills.length > 0) out.skills = skills;
+    }
+    if (rec.permission_profile !== undefined && rec.permission_profile !== null) {
+      if (typeof rec.permission_profile !== "string") {
+        throw bad("permission_profile", "必须为字符串");
+      }
+      const trimmed = rec.permission_profile.trim();
+      if (trimmed) {
+        if (!RUNTIME_ID_RE.test(trimmed)) {
+          throw bad("permission_profile", `无效的权限预设名：${trimmed}`);
+        }
+        out.permission_profile = trimmed;
+      }
     }
   }
   // B2: Protocol-level read-only enforcement for delegated read-only Claude threads.
@@ -1175,6 +1201,8 @@ export class ThreadManager {
       senderLabel?: string;
       /** Already validated and persisted image attachments (metadata only). */
       attachments?: PromptAttachment[];
+      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex C3). */
+      skills?: TurnSkillReference[];
     },
   ): Promise<{ run: ThreadRun | null; steered?: boolean }> {
     const thread = getThread(this.db, threadId);
@@ -1200,6 +1228,20 @@ export class ThreadManager {
     }
 
     const attachments = input.attachments ?? [];
+    const skills = (input.skills ?? [])
+      .filter(
+        (s): s is TurnSkillReference =>
+          Boolean(s) &&
+          typeof s.name === "string" &&
+          s.name.trim().length > 0 &&
+          s.name.trim().length <= 128 &&
+          typeof s.path === "string" &&
+          s.path.trim().length > 0 &&
+          s.path.trim().length <= 1024 &&
+          !s.path.includes("\0"),
+      )
+      .slice(0, 16)
+      .map((s) => ({ name: s.name.trim(), path: s.path.trim() }));
     const prompt = promptWithAttachments(input.prompt, attachments.length);
     const run = createThreadRun(this.db, {
       threadId,
@@ -1214,6 +1256,7 @@ export class ThreadManager {
       payload: {
         text: prompt,
         ...(attachments.length > 0 ? { attachments: attachments.map(attachmentMeta) } : {}),
+        ...(skills.length > 0 ? { skills } : {}),
         ...(input.roomId ? { roomId: input.roomId } : {}),
         ...(input.senderLabel ? { sender: input.senderLabel } : {}),
       },
@@ -1732,19 +1775,53 @@ export class ThreadManager {
     };
   }
 
-  /** Trigger runtime authentication flow (ACP `authenticate`, D1). */
-  async authenticateThread(threadId: string, methodId: string): Promise<{ ok: boolean; supported: boolean }> {
+  /** Trigger runtime authentication flow (ACP `authenticate` D1 / Codex `account/login/start` C1). */
+  async authenticateThread(
+    threadId: string,
+    methodId: string,
+    opts?: { apiKey?: string },
+  ): Promise<ThreadAuthLoginResponse> {
     const clean = methodId.trim();
     if (!clean || clean.length > 128) throw errorWithStatus("method_id 无效", 400);
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
     if (!live || !live.adapter.authenticate) return { ok: false, supported: false };
-    const ok = await live.adapter.authenticate(live.proc.conn, live.providerThreadId, clean);
-    return { ok, supported: true };
+    try {
+      const res = await live.adapter.authenticate(live.proc.conn, live.providerThreadId, clean, opts);
+      if (typeof res === "boolean") {
+        return { ok: res, supported: true };
+      }
+      return {
+        ok: res.ok,
+        supported: true,
+        ...(res.authUrl !== undefined ? { auth_url: res.authUrl } : {}),
+        ...(res.verificationUrl !== undefined ? { verification_url: res.verificationUrl } : {}),
+        ...(res.userCode !== undefined ? { user_code: res.userCode } : {}),
+        ...(res.loginId !== undefined ? { login_id: res.loginId } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`触发认证失败：${errText(err)}`, 409);
+    }
   }
 
-  /** Trigger runtime auth logout (ACP `auth/logout`, D1). */
+  /** Cancel an in-progress runtime login flow (Codex `account/login/cancel`, C1). */
+  async cancelThreadAuth(threadId: string, loginId: string): Promise<{ ok: boolean; supported: boolean }> {
+    const clean = loginId.trim();
+    if (!clean || clean.length > 128) throw errorWithStatus("login_id 无效", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.cancelAuth) return { ok: false, supported: false };
+    try {
+      const ok = await live.adapter.cancelAuth(live.proc.conn, live.providerThreadId, clean);
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`取消登录失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Trigger runtime auth logout (ACP `auth/logout` D1 / Codex `account/logout` C1). */
   async logoutThreadAuth(threadId: string): Promise<{ ok: boolean; supported: boolean }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1752,6 +1829,391 @@ export class ThreadManager {
     if (!live || !live.adapter.logoutAuth) return { ok: false, supported: false };
     const ok = await live.adapter.logoutAuth(live.proc.conn, live.providerThreadId);
     return { ok, supported: true };
+  }
+
+  /** Approve a Guardian-denied action on a live Codex thread (C2). */
+  async approveGuardianDeniedAction(
+    threadId: string,
+    opts: { reviewId?: string; event?: Record<string, unknown> },
+  ): Promise<ThreadGuardianApproveResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.approveGuardianDeniedAction) {
+      return { ok: false, supported: false };
+    }
+    const reviewId = typeof opts.reviewId === "string" && opts.reviewId.trim() ? opts.reviewId.trim() : null;
+    const cachedEvent = reviewId ? live.guardianDeniedEvents.get(reviewId) : undefined;
+    const payloadEvent =
+      opts.event && typeof opts.event === "object" && !Array.isArray(opts.event)
+        ? opts.event
+        : cachedEvent;
+    if (!payloadEvent) {
+      throw errorWithStatus("未找到可放行的 Guardian 拒绝事件", 404);
+    }
+    try {
+      const ok = await live.adapter.approveGuardianDeniedAction(
+        live.proc.conn,
+        live.providerThreadId,
+        payloadEvent,
+      );
+      if (reviewId) live.guardianDeniedEvents.delete(reviewId);
+      return { ok, supported: true, review_id: reviewId };
+    } catch (err) {
+      throw errorWithStatus(`Guardian 放行失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** List runtime-native skills (Codex `skills/list`, C3). */
+  async listThreadRuntimeSkills(
+    threadId: string,
+    forceReload = false,
+  ): Promise<ThreadRuntimeSkillsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listRuntimeSkills) {
+      return { thread_id: threadId, supported: false, skills: [] };
+    }
+    const res = await live.adapter.listRuntimeSkills(live.proc.conn, thread.workdir, forceReload);
+    if (!res) {
+      return { thread_id: threadId, supported: false, skills: [] };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      skills: res.skills,
+      ...(res.errors.length > 0 ? { errors: res.errors } : {}),
+    };
+  }
+
+  /** Enable or disable a runtime-native skill (Codex `skills/config/write`, C3). */
+  async setThreadRuntimeSkillEnabled(
+    threadId: string,
+    opts: { path?: string; name?: string; enabled: boolean },
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const path = typeof opts.path === "string" && opts.path.trim() ? opts.path.trim() : undefined;
+    const name = typeof opts.name === "string" && opts.name.trim() ? opts.name.trim() : undefined;
+    if (!path && !name) throw errorWithStatus("path 或 name 至少提供一个", 400);
+    if (path && (path.includes("\0") || path.length > 1024)) throw errorWithStatus("path 无效", 400);
+    if (name && !SKILL_NAME_RE.test(name)) throw errorWithStatus("name 无效", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.setRuntimeSkillEnabled) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.setRuntimeSkillEnabled(live.proc.conn, {
+        ...(path ? { path } : {}),
+        ...(name ? { name } : {}),
+        enabled: opts.enabled,
+      });
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`切换运行时技能失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Paginated provider turns (Codex `thread/turns/list`, C4). */
+  async listThreadProviderTurns(
+    threadId: string,
+    opts: { cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" } = {},
+  ): Promise<ThreadProviderTurnsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listProviderTurns) {
+      return { thread_id: threadId, supported: false, turns: [], next_cursor: null, backwards_cursor: null };
+    }
+    const res = await live.adapter.listProviderTurns(live.proc.conn, live.providerThreadId, opts);
+    if (!res) {
+      return { thread_id: threadId, supported: false, turns: [], next_cursor: null, backwards_cursor: null };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      turns: res.turns,
+      next_cursor: res.nextCursor,
+      backwards_cursor: res.backwardsCursor,
+    };
+  }
+
+  /** Paginated provider turn items (Codex `thread/items/list`, C4). */
+  async listThreadProviderItems(
+    threadId: string,
+    opts: { turnId?: string | null; cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" } = {},
+  ): Promise<ThreadProviderItemsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listProviderTurnItems) {
+      return { thread_id: threadId, supported: false, items: [], next_cursor: null, backwards_cursor: null };
+    }
+    const res = await live.adapter.listProviderTurnItems(live.proc.conn, live.providerThreadId, opts);
+    if (!res) {
+      return { thread_id: threadId, supported: false, items: [], next_cursor: null, backwards_cursor: null };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      items: res.items,
+      next_cursor: res.nextCursor,
+      backwards_cursor: res.backwardsCursor,
+    };
+  }
+
+  /** Read Codex config, experimental features, and permission profiles (C5). */
+  async readThreadCodexConfig(threadId: string): Promise<ThreadCodexConfigResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.readCodexConfig) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        config: null,
+        experimental_features: [],
+        permission_profiles: [],
+      };
+    }
+    const res = await live.adapter.readCodexConfig(live.proc.conn, live.providerThreadId, thread.workdir);
+    if (!res) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        config: null,
+        experimental_features: [],
+        permission_profiles: [],
+      };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      config: res.config,
+      experimental_features: res.experimentalFeatures,
+      permission_profiles: res.permissionProfiles,
+    };
+  }
+
+  /** Write Codex config value(s) with strict key-path validation (C5). */
+  async writeThreadCodexConfig(
+    threadId: string,
+    edits: CodexConfigEdit[],
+    reloadUserConfig = true,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    if (!Array.isArray(edits) || edits.length === 0 || edits.length > 32) {
+      throw errorWithStatus("edits 必须为 1-32 条的非空数组", 400);
+    }
+    const safeEdits: CodexConfigEdit[] = [];
+    for (const e of edits) {
+      const keyPath = typeof e?.key_path === "string" ? e.key_path.trim() : "";
+      if (
+        !keyPath ||
+        !/^[A-Za-z0-9_.-]{1,128}$/.test(keyPath) ||
+        keyPath.split(".").some((seg) => !seg || seg === "__proto__" || seg === "constructor" || seg === "prototype")
+      ) {
+        throw errorWithStatus(`无效的 key_path：${String(e?.key_path)}`, 400);
+      }
+      const strategy = e.merge_strategy === "upsert" ? "upsert" : "replace";
+      safeEdits.push({ key_path: keyPath, value: e.value, merge_strategy: strategy });
+    }
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.writeCodexConfig) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.writeCodexConfig(live.proc.conn, safeEdits, reloadUserConfig);
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`写入 Codex 配置失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Toggle Codex experimental features (`experimentalFeature/enablement/set`, C5). */
+  async setThreadExperimentalFeatures(
+    threadId: string,
+    enablement: Record<string, boolean>,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const entries = Object.entries(enablement);
+    if (entries.length === 0 || entries.length > 64) {
+      throw errorWithStatus("enablement 必须包含 1-64 个特性项", 400);
+    }
+    const clean: Record<string, boolean> = {};
+    for (const [k, v] of entries) {
+      if (!/^[A-Za-z0-9_.-]{1,128}$/.test(k) || typeof v !== "boolean") {
+        throw errorWithStatus(`无效的实验特性项：${k}`, 400);
+      }
+      clean[k] = v;
+    }
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.setExperimentalFeatures) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.setExperimentalFeatures(live.proc.conn, clean);
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`更新实验特性失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Query Windows sandbox readiness (`windowsSandbox/readiness`, C6). */
+  async getThreadWindowsSandbox(threadId: string): Promise<ThreadWindowsSandboxResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.getWindowsSandboxReadiness) {
+      return { thread_id: threadId, supported: false, status: null };
+    }
+    const status = await live.adapter.getWindowsSandboxReadiness(live.proc.conn);
+    return { thread_id: threadId, supported: status !== null, status };
+  }
+
+  /** Trigger Windows sandbox setup (`windowsSandbox/setupStart`, C6). */
+  async startThreadWindowsSandboxSetup(
+    threadId: string,
+    mode: "elevated" | "unelevated",
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.startWindowsSandboxSetup) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.startWindowsSandboxSetup(live.proc.conn, mode, thread.workdir);
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`启动 Windows 沙箱初始化失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Call an MCP server tool directly on a live Codex session (`mcpServer/tool/call`, C7). */
+  async callThreadMcpTool(
+    threadId: string,
+    server: string,
+    tool: string,
+    args?: unknown,
+  ): Promise<ThreadMcpToolCallResponse> {
+    if (!MCP_SERVER_NAME_RE.test(server)) throw errorWithStatus("无效的 MCP 服务器名称", 400);
+    // eslint-disable-next-line no-control-regex -- rejecting control characters is the point of this check
+    if (!tool || tool.length > 256 || /[\u0000-\u001f\u007f]/.test(tool)) {
+      throw errorWithStatus("无效的 MCP 工具名称", 400);
+    }
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.callMcpTool) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const res = await live.adapter.callMcpTool(live.proc.conn, live.providerThreadId, server, tool, args);
+      if (!res) return { ok: false, supported: false };
+      return {
+        ok: !res.isError,
+        supported: true,
+        is_error: res.isError,
+        content: res.content,
+        ...(res.structuredContent !== undefined ? { structured_content: res.structuredContent } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`调用 MCP 工具失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** List runtime hooks (`hooks/list`, C7). */
+  async listThreadHooks(threadId: string): Promise<ThreadHooksResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listHooks) {
+      return { thread_id: threadId, supported: false, entries: [] };
+    }
+    const entries = await live.adapter.listHooks(live.proc.conn, live.providerThreadId, thread.workdir);
+    return {
+      thread_id: threadId,
+      supported: entries !== null,
+      entries: entries ?? [],
+    };
+  }
+
+  /** List Codex native plugins & apps (C8). */
+  async listThreadCodexPlugins(
+    threadId: string,
+    forceRefetch = false,
+  ): Promise<ThreadCodexPluginsResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.listCodexPlugins) {
+      return { thread_id: threadId, supported: false, plugins: [], apps: [] };
+    }
+    const res = await live.adapter.listCodexPlugins(
+      live.proc.conn,
+      live.providerThreadId,
+      thread.workdir,
+      forceRefetch,
+    );
+    if (!res) {
+      return { thread_id: threadId, supported: false, plugins: [], apps: [] };
+    }
+    return {
+      thread_id: threadId,
+      supported: true,
+      plugins: res.plugins,
+      apps: res.apps,
+    };
+  }
+
+  /** Install a Codex native plugin (`plugin/install`, C8). */
+  async installThreadCodexPlugin(
+    threadId: string,
+    opts: { pluginName: string; marketplacePath?: string | null; remoteMarketplaceName?: string | null },
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const pluginName = opts.pluginName.trim();
+    if (!pluginName || pluginName.length > 128) throw errorWithStatus("plugin_name 无效", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.installCodexPlugin) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.installCodexPlugin(live.proc.conn, {
+        pluginName,
+        marketplacePath: opts.marketplacePath ?? null,
+        remoteMarketplaceName: opts.remoteMarketplaceName ?? null,
+      });
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`安装 Codex 插件失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Uninstall a Codex native plugin (`plugin/uninstall`, C8). */
+  async uninstallThreadCodexPlugin(
+    threadId: string,
+    pluginId: string,
+  ): Promise<{ ok: boolean; supported: boolean }> {
+    const clean = pluginId.trim();
+    if (!clean || clean.length > 128) throw errorWithStatus("plugin_id 无效", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || !live.adapter.uninstallCodexPlugin) {
+      return { ok: false, supported: false };
+    }
+    try {
+      const ok = await live.adapter.uninstallCodexPlugin(live.proc.conn, clean);
+      return { ok, supported: true };
+    } catch (err) {
+      throw errorWithStatus(`卸载 Codex 插件失败：${errText(err)}`, 409);
+    }
   }
 
   /** Update additional workspace directories dynamically on a thread (ACP D5). */
@@ -3352,6 +3814,7 @@ export class ThreadManager {
       toolOutputs: new Map(),
       contextUsage: null,
       tasks: new Map(),
+      guardianDeniedEvents: new Map(),
       lastTextFrameAt: 0,
       lastThinkingFrameAt: 0,
       pendingTextDelta: "",
@@ -3507,6 +3970,7 @@ export class ThreadManager {
 
     try {
       const turnAttachments = this.claimedAttachments(thread, claimed.id);
+      const turnSkills = this.claimedSkills(thread, claimed.id);
       const embeddedContext =
         live.runtime === "antigravity" || live.runtime === "acp"
           ? resolveSafeEmbeddedContext(thread.workdir, effectivePrompt)
@@ -3516,12 +3980,16 @@ export class ThreadManager {
         clientMessageId: claimed.id,
         ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
         ...(embeddedContext.length > 0 ? { embeddedContext } : {}),
+        ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
         model: thread.model,
         approvalMode: thread.approval_mode,
         ...(thread.output_schema ? { outputSchema: thread.output_schema } : {}),
         ...(thread.sandbox_enabled ? { sandboxEnabled: true } : {}),
         ...(thread.additional_dirs && thread.additional_dirs.length > 0
           ? { additionalDirectories: thread.additional_dirs }
+          : {}),
+        ...(thread.sdk_config?.permission_profile
+          ? { permissionProfile: thread.sdk_config.permission_profile }
           : {}),
       });
       live.submitting = false;
@@ -3708,6 +4176,54 @@ export class ThreadManager {
   }
 
   private handleNotification(live: LiveThreadProcess, method: string, params: unknown): void {
+    // C2: Cache denied Guardian review payloads server-side so the UI can approve
+    // by reviewId without round-tripping raw protocol objects through the client.
+    if (
+      method === "item/autoApprovalReview/completed" &&
+      params &&
+      typeof params === "object" &&
+      !Array.isArray(params)
+    ) {
+      const rec = params as { reviewId?: unknown; review?: { status?: unknown } };
+      if (typeof rec.reviewId === "string" && rec.reviewId && rec.review?.status === "denied") {
+        live.guardianDeniedEvents.delete(rec.reviewId);
+        live.guardianDeniedEvents.set(rec.reviewId, params as Record<string, unknown>);
+        while (live.guardianDeniedEvents.size > 16) {
+          const oldest = live.guardianDeniedEvents.keys().next().value;
+          if (oldest === undefined) break;
+          live.guardianDeniedEvents.delete(oldest);
+        }
+      }
+    }
+
+    // C7: Mirror provider-side thread rename back into Conflux DB & SSE.
+    if (
+      method === "thread/name/updated" &&
+      params &&
+      typeof params === "object" &&
+      !Array.isArray(params) &&
+      this.db.open
+    ) {
+      const nextName =
+        typeof (params as { threadName?: unknown }).threadName === "string"
+          ? (params as { threadName: string }).threadName.trim().slice(0, 200)
+          : "";
+      if (nextName) {
+        const current = getThread(this.db, live.threadId);
+        if (current && current.name !== nextName) {
+          const updated = updateThread(this.db, live.threadId, { name: nextName });
+          if (updated) {
+            publishLiveEvent({
+              type: "thread.updated",
+              project_id: updated.project_id,
+              thread_id: updated.id,
+              payload: { action: "renamed", thread: this.decorateThread(updated) },
+            });
+          }
+        }
+      }
+    }
+
     const normalized = live.adapter.normalizeNotification(method, params);
     if (!normalized) return;
 
@@ -4307,6 +4823,32 @@ export class ThreadManager {
         ...(typeof (att as PromptAttachment).name === "string" ? { name: (att as PromptAttachment).name } : {}),
       })),
     );
+  }
+
+  /** Native skill references attached to a queued run (`UserInput { type: "skill" }`, C3). */
+  private claimedSkills(thread: AgentThread, runId: number): TurnSkillReference[] {
+    const row = this.db
+      .prepare(
+        `SELECT payload_json FROM thread_events
+         WHERE thread_id = ? AND run_id = ? AND type = 'user'
+         ORDER BY seq ASC LIMIT 1`,
+      )
+      .get(thread.id, runId) as { payload_json: string } | undefined;
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.payload_json) as { skills?: unknown } | null;
+      if (!Array.isArray(parsed?.skills)) return [];
+      return parsed.skills
+        .filter(
+          (s): s is TurnSkillReference =>
+            Boolean(s) &&
+            typeof (s as TurnSkillReference).name === "string" &&
+            typeof (s as TurnSkillReference).path === "string",
+        )
+        .slice(0, 16);
+    } catch {
+      return [];
+    }
   }
 
   /** Remember the runtime's user-message id for the checkpoint so files can later be rewound to it. */
