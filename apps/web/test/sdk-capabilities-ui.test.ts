@@ -595,6 +595,73 @@ describe("context usage gauge", () => {
     view.unmount();
   });
 
+  it("renders plan-limit meters with countdowns, credits surfaces, and consumes a reset credit", async () => {
+    const resets5h = Date.now() + 2.5 * 3_600_000;
+    const resets7d = Date.now() + 76 * 3_600_000;
+    let resetCalls = 0;
+    let accountReads = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: makeThread(), runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: true, usage });
+      if (call.url.endsWith("/account") && call.method === "GET") {
+        accountReads += 1;
+        return json({
+          thread_id: TID,
+          supported: true,
+          account: { email: "dev@example.com", plan: "max", auth_mode: "chatgpt" },
+          rate_limits: [
+            { status: "allowed", rate_limit_type: "five_hour", utilization: 42, resets_at: resets5h, window_duration_mins: 300 },
+            { status: "allowed_warning", rate_limit_type: "seven_day", utilization: 85, resets_at: resets7d, window_duration_mins: 10080 },
+          ],
+          usage: { summary: { total_requests: 12 } },
+          credits: { has_credits: true, unlimited: false, balance: "$12.50" },
+          extra_usage: { is_enabled: true, monthly_limit: 50, used_credits: 12.5, utilization: 25, currency: "USD" },
+          session_diff: { lines_added: 120, lines_removed: 35 },
+          reset_credits: { available: 2, redeemable: true },
+        });
+      }
+      if (call.url.endsWith("/account/reset-credit") && call.method === "POST") {
+        resetCalls += 1;
+        return json({ thread_id: TID, supported: true, ok: true, outcome: "reset", message: "已消耗重置额度并重置当前限额" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const block = await waitFor(() => screen.getByTestId("context-account-block"));
+    const text = block.textContent ?? "";
+
+    // 5h / 7d meters: label, percentage and reset countdown for healthy AND warning windows.
+    assert.ok(text.includes("5 小时限额"));
+    assert.ok(text.includes("42%"));
+    assert.ok(text.includes("2 小时后重置"));
+    assert.ok(text.includes("7 天限额"));
+    assert.ok(text.includes("85%"));
+    assert.ok(text.includes("3 天后重置"));
+    assert.equal(screen.getAllByTestId("context-rate-limit-bar").length, 2, "one compact bar per window");
+
+    // Credits / extra usage / session diff / Codex numeric usage summary.
+    assert.match(screen.getByTestId("context-account-credits").textContent ?? "", /Credits \$12\.50/);
+    assert.match(screen.getByTestId("context-account-extra-usage").textContent ?? "", /额外用量 12\.5 \/ 50 USD（25%）/);
+    assert.match(screen.getByTestId("context-account-session-diff").textContent ?? "", /会话改动 \+120 \/ -35 行/);
+    assert.match(screen.getByTestId("context-account-usage-summary").textContent ?? "", /total requests 12/);
+
+    // One-click reset credit: POST → notice → account refetch.
+    assert.match(text, /可用重置额度 × 2/);
+    fireEvent.click(screen.getByTestId("context-reset-credit-btn"));
+    await waitFor(() => assert.equal(resetCalls, 1));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("context-reset-credit-notice").textContent ?? "", /已消耗重置额度并重置当前限额/),
+    );
+    await waitFor(() => assert.equal(accountReads >= 2, true), "the account snapshot refetches after consuming");
+    view.unmount();
+  });
+
   it("escapes to danger past 90%, explains a refused compaction, and stays hidden for unsupported sessions", async () => {
     mockFetch((call) => {
       if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: makeThread(), runs: [], pending_approvals: [], checkpoints: [] });

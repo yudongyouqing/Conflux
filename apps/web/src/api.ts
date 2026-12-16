@@ -111,6 +111,7 @@ import {
   type ThreadMcpToolCallResponse,
   type ThreadProviderItemsResponse,
   type ThreadProviderTurnsResponse,
+  type ThreadResetCreditResponse,
   type ThreadRuntimeSkillsResponse,
   type ThreadWindowsSandboxResponse,
   type CodexConfigEdit,
@@ -306,6 +307,8 @@ export const api = {
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
   getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  consumeCodexResetCredit: (id: string) =>
+    request<ThreadResetCreditResponse>(`/threads/${id}/account/reset-credit`, { method: "POST" }),
   startThreadReview: (
     id: string,
     target:

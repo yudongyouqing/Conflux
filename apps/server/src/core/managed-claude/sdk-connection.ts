@@ -1154,6 +1154,31 @@ export class ClaudeSdkConnection implements ManagedConnection {
       return { account: info ?? null };
     }
 
+    if (method === "session/usage") {
+      // Experimental CLI surface: feature-detect instead of callSdk so an older
+      // build answers `{ usage: null }` instead of an SDK_UNSUPPORTED rejection,
+      // and a rejected/timeout call degrades the same way. Never breaks the
+      // account-info answer that follows it.
+      try {
+        const q = this.sdkQuery as unknown as Record<string, unknown> | null;
+        const usageFn = q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+        if (typeof usageFn !== "function") return { usage: null };
+        const res = await withTimeout(
+          Promise.resolve().then(() =>
+            (usageFn as (opts?: { skipBehaviors?: boolean }) => Promise<unknown>).call(
+              q,
+              { skipBehaviors: true },
+            ),
+          ),
+          SDK_CALL_TIMEOUT_MS,
+          "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET",
+        );
+        return { usage: res ?? null };
+      } catch {
+        return { usage: null };
+      }
+    }
+
     if (method === "session/initResult") {
       const init = await this.callSdk("initializationResult", (q) => q.initializationResult());
       return {

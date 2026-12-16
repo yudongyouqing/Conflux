@@ -1,4 +1,5 @@
 import type { DB } from "../db.js";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import {
   splitModelEffort,
@@ -15,6 +16,7 @@ import {
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
   type RuntimeSkillInfo,
+  type ThreadAccountResponse,
   type ThreadAccountSummary,
   type ThreadElicitation,
   type ThreadRateLimitInfo,
@@ -40,6 +42,7 @@ import type {
   ServerRequestClassification,
 } from "../managed/adapter.js";
 import { normalizeNotification as normalizeCodexNotification, mergeFinalText } from "./events.js";
+import { normalizeCodexRateLimitsResponse, normalizeCodexRateLimitWindow } from "./rate-limits.js";
 import { sanitizeApprovalPayload, type ApprovalKind } from "./approvals.js";
 
 const CLIENT_INFO = {
@@ -557,6 +560,8 @@ export const codexAdapter: RuntimeAdapter = {
           | null;
         userId?: string | null;
         requiresOpenaiAuth?: boolean;
+        credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+        rateLimitResetCredits?: { available?: number; redeemable?: boolean } | null;
       };
       const raw = accountRes?.account ?? null;
       const account: ThreadAccountSummary | null = raw
@@ -574,46 +579,96 @@ export const codexAdapter: RuntimeAdapter = {
           ? { auth_mode: "login_required" }
           : null;
 
-      const rateLimits: ThreadRateLimitInfo[] = [];
+      let rateLimits: ThreadRateLimitInfo[] = [];
+      let credits: NonNullable<ThreadAccountResponse["credits"]> | null = null;
+      let resetCredits: NonNullable<ThreadAccountResponse["reset_credits"]> | null = null;
       try {
         const limitsRes = (await conn.request("account/rateLimits/read", {
           threadId: providerThreadId,
-        })) as {
-          rateLimits?: {
-            limitId?: string | null;
-            primary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
-            secondary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
-            rateLimitReachedType?: string | null;
+        })) as Record<string, unknown>;
+        rateLimits = normalizeCodexRateLimitsResponse(limitsRes);
+        // Official GetAccountRateLimitsResponse: `credits` and `individualLimit`
+        // live INSIDE the primary `rateLimits` snapshot (RateLimitSnapshot),
+        // `rateLimitResetCredits` (`{ availableCount, credits }`) top-level.
+        // The response halves are tolerated with fallbacks so older protocol
+        // vintages keep answering.
+        const snap = (limitsRes.rateLimits ?? null) as {
+          credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+          individualLimit?: Record<string, unknown> | null;
+          spendControlReached?: boolean | null;
+        } | null;
+        const creditsRaw = (snap?.credits ?? limitsRes.credits ?? accountRes?.credits ?? null) as {
+          hasCredits?: boolean;
+          unlimited?: boolean;
+          balance?: string | null;
+        } | null;
+        if (creditsRaw && typeof creditsRaw === "object") {
+          credits = {
+            has_credits: creditsRaw.hasCredits === true,
+            unlimited: creditsRaw.unlimited === true,
+            balance:
+              typeof creditsRaw.balance === "string" && creditsRaw.balance ? creditsRaw.balance : null,
           };
-          ordinaryUsageAllowed?: boolean | null;
-        };
-        const snap = limitsRes?.rateLimits;
-        if (snap) {
-          const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
-          const reached = typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0;
-          const usageBlocked = limitsRes?.ordinaryUsageAllowed === false;
-          for (const slot of ["primary", "secondary"] as const) {
-            const win = snap[slot];
-            if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) {
-              continue;
+        }
+        const resetRaw = (limitsRes.rateLimitResetCredits ??
+          accountRes?.rateLimitResetCredits ??
+          null) as Record<string, unknown> | null;
+        const availableCount =
+          typeof resetRaw?.availableCount === "number" && Number.isFinite(resetRaw.availableCount) && resetRaw.availableCount >= 0
+            ? Math.floor(resetRaw.availableCount)
+            : typeof resetRaw?.available === "number" && Number.isFinite(resetRaw.available) && resetRaw.available >= 0
+              ? Math.floor(resetRaw.available)
+              : null;
+        if (availableCount !== null) {
+          resetCredits = {
+            available: availableCount,
+            redeemable:
+              resetRaw?.redeemable !== undefined ? resetRaw.redeemable === true : availableCount > 0,
+          };
+        }
+        const individual = (snap?.individualLimit ?? limitsRes.individualLimit ?? null) as Record<
+          string,
+          unknown
+        > | null;
+        if (individual && typeof individual === "object") {
+          // SpendControlLimitSnapshot: `{ limit, used, remainingPercent, resetsAt }`.
+          // An individual (per-user) usage limit renders as its own window; a
+          // legacy `usedPercent`-shaped payload keeps the generic window parser.
+          const legacyRow =
+            typeof individual.usedPercent === "number"
+              ? normalizeCodexRateLimitWindow(individual, { limitId: "individual", slot: "primary" })
+              : null;
+          const remainingPercent =
+            typeof individual.remainingPercent === "number" && Number.isFinite(individual.remainingPercent)
+              ? individual.remainingPercent
+              : null;
+          const resetsAtRaw =
+            typeof individual.resetsAt === "number" && Number.isFinite(individual.resetsAt) && individual.resetsAt > 0
+              ? individual.resetsAt
+              : null;
+          if (legacyRow) {
+            if (!rateLimits.some((r) => r.rate_limit_type === legacyRow.rate_limit_type)) {
+              rateLimits.push({ ...legacyRow, label: "个人限额" });
             }
-            const utilization = Math.max(0, Math.min(100, win.usedPercent));
-            const rawReset =
-              typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
-                ? win.resetsAt
+          } else if (remainingPercent !== null || resetsAtRaw !== null) {
+            const utilization =
+              remainingPercent !== null
+                ? Math.max(0, Math.min(100, 100 - remainingPercent))
                 : null;
-            const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
+            const used = typeof individual.used === "string" && individual.used ? individual.used : null;
+            const limit = typeof individual.limit === "string" && individual.limit ? individual.limit : null;
             rateLimits.push({
               status:
-                (reached && (snap.rateLimitReachedType === slot || utilization >= 100)) ||
-                (usageBlocked && utilization >= 100)
+                snap?.spendControlReached === true || (utilization ?? 0) >= 100
                   ? "rejected"
-                  : utilization >= 80
+                  : utilization !== null && utilization >= 80
                     ? "allowed_warning"
                     : "allowed",
-              rate_limit_type: `${limitId}_${slot}`,
+              rate_limit_type: "individual_primary",
               utilization,
-              resets_at: resetsAtMs,
+              resets_at:
+                resetsAtRaw !== null ? (resetsAtRaw < 1e12 ? resetsAtRaw * 1000 : resetsAtRaw) : null,
+              label: used && limit ? `个人限额（${used}/${limit}）` : "个人限额",
             });
           }
         }
@@ -632,13 +687,48 @@ export const codexAdapter: RuntimeAdapter = {
         // Optional surface on older app-servers.
       }
 
-      return { supported: true, account, rate_limits: rateLimits, usage };
+      return {
+        supported: true,
+        account,
+        rate_limits: rateLimits,
+        usage,
+        ...(credits ? { credits } : {}),
+        ...(resetCredits ? { reset_credits: resetCredits } : {}),
+      };
     } catch (err) {
       if (err instanceof Error && /account\/read|unknown method|not found/i.test(err.message)) {
         return null;
       }
       throw err;
     }
+  },
+
+  async consumeResetCredit(conn, _providerThreadId) {
+    // ConsumeAccountRateLimitResetCreditParams: `idempotencyKey` is REQUIRED
+    // (a retry with the same key never burns a second credit); `creditId`
+    // selects a specific credit and stays unset for "any". The response
+    // carries only an `outcome` enum — no `ok` boolean on the wire.
+    const res = (await conn.request("account/rateLimitResetCredit/consume", {
+      idempotencyKey: randomUUID(),
+    })) as { outcome?: string | null; ok?: boolean; message?: string | null } | null;
+    const outcome = typeof res?.outcome === "string" && res.outcome ? res.outcome : null;
+    if (outcome === "reset") {
+      return { ok: true, outcome, message: "已消耗重置额度并重置当前限额" };
+    }
+    if (outcome === "alreadyRedeemed") {
+      return { ok: true, outcome, message: "该重置额度已生效" };
+    }
+    if (outcome === "nothingToReset") {
+      return { ok: false, outcome, message: "当前没有可重置的限额窗口" };
+    }
+    if (outcome === "noCredit") {
+      return { ok: false, outcome, message: "当前账号没有可用的重置额度" };
+    }
+    return {
+      ok: res?.ok !== false,
+      ...(outcome ? { outcome } : {}),
+      ...(typeof res?.message === "string" && res.message ? { message: res.message } : {}),
+    };
   },
 
   async startReview(conn, providerThreadId, target: ThreadReviewTarget) {

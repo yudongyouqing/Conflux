@@ -167,6 +167,72 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
   }
 });
 
+test("Codex offline rate limits map reported window_minutes onto the semantic 5h/7d buckets", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-codex-windows-"));
+  try {
+    const path = join(root, "codex.jsonl");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-16T01:00:00Z",
+        payload: {
+          type: "token_count",
+          info: {
+            last_token_usage: { input_tokens: 80_000, output_tokens: 4_000, total_tokens: 84_000 },
+            model_context_window: 260_000,
+          },
+          rate_limits: {
+            primary: { used_percent: 42, resets_at: 1_800_000_000, window_minutes: 300 },
+            secondary: { used_percent: 91.2, resets_at: 1_810_000_000, window_minutes: 10080 },
+          },
+        },
+      }),
+    );
+    const usage = readOfflineContextUsage(
+      makeThread({ runtime: "codex", transcript_path: path }),
+      { homeDir: root },
+    );
+    assert.ok(usage);
+    assert.deepEqual(
+      usage.rate_limits?.map((r) => [
+        r.rate_limit_type,
+        r.status,
+        r.utilization,
+        r.window_duration_mins,
+        r.label ?? null,
+      ]),
+      [
+        ["five_hour", "allowed", 42, 300, null],
+        ["seven_day", "allowed_warning", 91.2, 10080, null],
+      ],
+    );
+
+    // Without a window length the slot-keyed names stay as they were.
+    const legacyPath = join(root, "codex-legacy.jsonl");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-16T01:05:00Z",
+        payload: {
+          type: "token_count",
+          info: null,
+          rate_limits: { primary: { used_percent: 55 } },
+        },
+      }),
+    );
+    const legacy = readOfflineContextUsage(
+      makeThread({ runtime: "codex", transcript_path: legacyPath }),
+      { homeDir: root },
+    );
+    assert.equal(legacy?.rate_limits?.[0]?.rate_limit_type, "codex_primary");
+    assert.equal(legacy?.rate_limits?.[0]?.window_duration_mins, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("readOfflineContextUsage skips zero-usage placeholder rows in favor of the latest real usage row", () => {
   const root = mkdtempSync(join(tmpdir(), "conflux-offline-placeholder-"));
   try {

@@ -413,6 +413,12 @@ export interface RuntimeAdapter {
     providerThreadId: string,
   ): Promise<Omit<ThreadAccountResponse, "thread_id"> | null>;
 
+  /** Consume one rate-limit reset credit (Codex `account/rateLimitResetCredit/consume`). */
+  consumeResetCredit?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ ok: boolean; outcome?: string | null; message?: string | null }>;
+
   /** Start a native code review on the live session (Codex `review/start`). */
   startReview?(
     conn: AdapterConnection,

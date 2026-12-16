@@ -49,14 +49,20 @@ const RATE_LIMIT_LABELS: Record<string, string> = {
   seven_day_opus: "7 天 Opus 限额",
   seven_day_sonnet: "7 天 Sonnet 限额",
   seven_day_sonnet_only: "7 天 Sonnet 限额",
+  seven_day_oauth_apps: "7 天 OAuth 应用限额",
   seven_day_overage_included: "7 天含超额限额",
   overage: "超额额度",
   primary: "套餐限额",
+  individual_primary: "个人限额",
   codex_primary: "Codex 主限额",
   codex_secondary: "Codex 次限额",
 };
 
 export function rateLimitLabel(rateLimitType: string): string {
+  if (rateLimitType.startsWith("model_scoped:")) {
+    const model = rateLimitType.slice("model_scoped:".length).replace(/_/g, " ").trim();
+    return model ? `模型限额 · ${model}` : "模型限额";
+  }
   return RATE_LIMIT_LABELS[rateLimitType] ?? "套餐限额";
 }
 
@@ -201,11 +207,18 @@ export function ContextUsagePopover({
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [activating, setActivating] = useState(false);
-  // Account summary & plan rate limits (Codex account/read + Claude accountInfo).
-  // Lazy-fetch when the popover opens so switching threads never fires extra RPCs.
-  const accountQuery = useThreadAccount(threadId, isLive && open, open);
+  // Account summary & plan rate limits (Codex account/read + Claude accountInfo
+  // + offline transcript limits for stopped threads). Lazy-fetch when the
+  // popover opens so switching threads never fires extra RPCs — live or not.
+  const accountQuery = useThreadAccount(threadId, open, open);
   const account = accountQuery.data?.account ?? null;
   const accountLimits = accountQuery.data?.rate_limits ?? [];
+  const accountCredits = accountQuery.data?.credits ?? null;
+  const accountExtraUsage = accountQuery.data?.extra_usage ?? null;
+  const accountSessionDiff = accountQuery.data?.session_diff ?? null;
+  const accountResetCredits = accountQuery.data?.reset_credits ?? null;
+  const [resetCreditBusy, setResetCreditBusy] = useState(false);
+  const [resetCreditNotice, setResetCreditNotice] = useState<string | null>(null);
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -231,6 +244,7 @@ export function ContextUsagePopover({
     setAuthNotice(null);
     setPendingLogin(null);
     setApiKeyDraft({});
+    setResetCreditNotice(null);
   }, [threadId]);
   useEffect(() => {
     if (!open) return;
@@ -268,10 +282,15 @@ export function ContextUsagePopover({
     };
   }, [open, threadId]);
   useEffect(() => {
-    if (!open || alertCount === 0) return;
+    if (!open) return;
+    // Reset countdowns tick while any window is on screen (alerts or the
+    // account block's meters), so "2 小时后重置" never sits frozen.
+    const limitRowsOnScreen =
+      alertCount > 0 || accountLimits.some((l) => l.resets_at !== null);
+    if (!limitRowsOnScreen) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [open, alertCount]);
+  }, [open, alertCount, accountLimits]);
 
   const close = useCallback(() => {
     clearHoverTimer();
@@ -314,6 +333,26 @@ export function ContextUsagePopover({
     }
   };
 
+  /** One-click Codex plan-limit extension: burn a reset credit and refetch. */
+  const handleConsumeResetCredit = async () => {
+    if (resetCreditBusy) return;
+    setResetCreditBusy(true);
+    setResetCreditNotice(null);
+    try {
+      const res = await api.consumeCodexResetCredit(threadId);
+      // The runtime outcome already carries a full sentence; the fallbacks only
+      // cover runtimes that answered without one.
+      setResetCreditNotice(
+        res.ok ? (res.message ?? "已使用重置额度") : (res.message ?? "未能使用重置额度"),
+      );
+      if (res.ok) void accountQuery.refetch();
+    } catch (err) {
+      setResetCreditNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResetCreditBusy(false);
+    }
+  };
+
   /** API-key style login: the typed key rides the authenticate request body. */
   const submitApiKeyLogin = (methodId: string, methodName: string, apiKey: string) => {
     if (!apiKey.trim() || authBusy !== null) return;
@@ -342,6 +381,25 @@ export function ContextUsagePopover({
   const rateLimits = usageRateLimits.filter((r) => !accountLimitTypes.has(r.rate_limit_type));
   const alerts = rateLimits.filter((r) => r.status !== "allowed");
   const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
+  // Codex `account/usage/read` numeric summary: a few counters from its
+  // `summary` object (falling back to top-level numbers), kept compact so
+  // unknown fields still render readably.
+  const usageRecord = accountQuery.data?.usage ?? null;
+  const usageSummary =
+    usageRecord && typeof usageRecord.summary === "object" && usageRecord.summary !== null && !Array.isArray(usageRecord.summary)
+      ? (usageRecord.summary as Record<string, unknown>)
+      : null;
+  const usageNumbers = Object.entries(usageSummary ?? usageRecord ?? {})
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v >= 0)
+    .slice(0, 4) as Array<[string, number]>;
+  const showAccountBlock =
+    Boolean(account) ||
+    accountLimits.length > 0 ||
+    Boolean(accountCredits?.has_credits) ||
+    Boolean(accountExtraUsage?.is_enabled) ||
+    Boolean(accountSessionDiff) ||
+    usageNumbers.length > 0 ||
+    (accountResetCredits?.available ?? 0) > 0;
 
   return (
     <>
@@ -491,8 +549,9 @@ export function ContextUsagePopover({
           </div>
         )}
 
-        {/* Account summary & live rate limits (rendered even before first token usage) */}
-        {(account || accountLimits.length > 0) && (
+        {/* Account summary, plan rate-limit meters and credit surfaces
+            (rendered even before first token usage, live or offline). */}
+        {showAccountBlock && (
           <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-account-block">
             <div className="text-2xs font-medium text-ink-muted">账号与套餐</div>
             {account && (
@@ -524,22 +583,67 @@ export function ContextUsagePopover({
               </div>
             )}
             {accountLimits.length > 0 && (
-              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs" data-testid="context-account-rate-limits">
-                {accountLimits.map((limit) => {
-                  const rejected = limit.status === "rejected";
-                  const countdown = formatResetCountdown(limit.resets_at, nowMs);
-                  return (
-                    <span
-                      key={limit.rate_limit_type}
-                      className={`tabular-nums ${rejected ? "text-danger" : "text-ink-muted"}`}
-                    >
-                      {rateLimitLabel(limit.rate_limit_type)} {Math.round(limit.utilization ?? 0)}%
-                      {rejected ? "（已达上限" : ""}
-                      {countdown && rejected ? `，${countdown}` : ""}
-                      {rejected ? "）" : ""}
-                    </span>
-                  );
-                })}
+              <div className="space-y-1" data-testid="context-account-rate-limits">
+                {accountLimits.map((limit) => (
+                  <RateLimitMeterRow key={limit.rate_limit_type} limit={limit} nowMs={nowMs} />
+                ))}
+              </div>
+            )}
+            {(accountCredits?.has_credits || accountExtraUsage?.is_enabled || accountSessionDiff) && (
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-ink-muted">
+                {accountCredits?.has_credits && (
+                  <span data-testid="context-account-credits" className="tabular-nums">
+                    Credits {accountCredits.unlimited ? "无限" : (accountCredits.balance ?? "—")}
+                  </span>
+                )}
+                {accountExtraUsage?.is_enabled && (
+                  <span data-testid="context-account-extra-usage" className="tabular-nums">
+                    额外用量
+                    {accountExtraUsage.used_credits !== null
+                      ? ` ${accountExtraUsage.used_credits}${accountExtraUsage.monthly_limit !== null ? ` / ${accountExtraUsage.monthly_limit}` : ""}${accountExtraUsage.currency ? ` ${accountExtraUsage.currency}` : ""}`
+                      : ""}
+                    {accountExtraUsage.utilization !== null ? `（${Math.round(accountExtraUsage.utilization)}%）` : ""}
+                  </span>
+                )}
+                {accountSessionDiff && (
+                  <span data-testid="context-account-session-diff" className="tabular-nums">
+                    会话改动 +{accountSessionDiff.lines_added} / -{accountSessionDiff.lines_removed} 行
+                  </span>
+                )}
+              </div>
+            )}
+            {usageNumbers.length > 0 && (
+              <div
+                data-testid="context-account-usage-summary"
+                className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-ink-faint"
+              >
+                {usageNumbers.map(([key, value]) => (
+                  <span key={key} className="tabular-nums" title={key}>
+                    {key.replace(/_/g, " ")} {value.toLocaleString()}
+                  </span>
+                ))}
+              </div>
+            )}
+            {(accountResetCredits?.available ?? 0) > 0 && (
+              <div className="flex items-center justify-between gap-2 text-2xs">
+                <span className="tabular-nums text-ink-muted">
+                  可用重置额度 × {accountResetCredits!.available}
+                </span>
+                <button
+                  type="button"
+                  data-testid="context-reset-credit-btn"
+                  disabled={resetCreditBusy}
+                  title="消耗 1 次重置额度，立即解除当前限额"
+                  onClick={() => void handleConsumeResetCredit()}
+                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
+                >
+                  {resetCreditBusy ? "使用中…" : "使用重置额度"}
+                </button>
+              </div>
+            )}
+            {resetCreditNotice && (
+              <div className="text-2xs text-ink-faint" data-testid="context-reset-credit-notice">
+                {resetCreditNotice}
               </div>
             )}
           </div>
@@ -799,6 +903,45 @@ function RateLimitAlert({ limit, nowMs }: { limit: ThreadRateLimitInfo; nowMs: n
         {utilization ? `，${utilization}` : ""}
         {countdown ? `，${countdown}` : ""}
       </span>
+    </div>
+  );
+}
+
+/**
+ * One account plan-limit window as a compact meter: label · percent · reset
+ * countdown. The countdown renders for healthy windows too — knowing a limit
+ * resets in 2 hours matters before it is about to trip.
+ */
+function RateLimitMeterRow({ limit, nowMs }: { limit: ThreadRateLimitInfo; nowMs: number }) {
+  const label = limit.label ?? rateLimitLabel(limit.rate_limit_type);
+  const countdown = formatResetCountdown(limit.resets_at, nowMs);
+  const utilization = Math.max(0, Math.min(100, limit.utilization ?? 0));
+  const toneClass =
+    limit.status === "rejected" ? "text-danger" : limit.status === "allowed_warning" ? "text-warning" : "text-ink";
+  const barClass =
+    limit.status === "rejected" ? "bg-danger" : limit.status === "allowed_warning" ? "bg-warning" : "bg-accent";
+  return (
+    <div data-testid="context-account-rate-limit">
+      <div className="flex items-center gap-2">
+        <span className="w-[92px] shrink-0 truncate text-2xs text-ink-muted" title={label}>
+          {label}
+        </span>
+        <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-tile">
+          <span
+            data-testid="context-rate-limit-bar"
+            className={`block h-full rounded-full ${barClass}`}
+            style={{ width: `${limit.utilization === null ? 0 : utilization}%` }}
+          />
+        </span>
+        <span className={`w-9 shrink-0 text-right text-2xs tabular-nums ${toneClass}`}>
+          {limit.utilization === null ? "—" : `${Math.round(utilization)}%`}
+        </span>
+      </div>
+      {countdown && (
+        <div className="pl-[104px] text-2xs tabular-nums text-ink-faint" data-testid="context-rate-limit-countdown">
+          {countdown}
+        </div>
+      )}
     </div>
   );
 }

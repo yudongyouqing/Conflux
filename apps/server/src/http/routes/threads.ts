@@ -386,6 +386,11 @@ export function registerThreadRoutes(
     reply.send(await requireManager().getThreadAccount(req.params.id)),
   );
 
+  // ---- Codex rate-limit reset credit (account/rateLimitResetCredit/consume) ----
+  app.post<{ Params: { id: string } }>("/threads/:id/account/reset-credit", async (req, reply) =>
+    reply.send(await requireManager().consumeThreadResetCredit(req.params.id)),
+  );
+
   // ---- Native Codex code review (review/start) ----
   app.post<{
     Params: { id: string };

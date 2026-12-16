@@ -50,6 +50,7 @@ import {
   type ThreadProviderTurnsResponse,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
+  type ThreadResetCreditResponse,
   type ThreadReviewResponse,
   type ThreadReviewTarget,
   type ThreadRevertResponse,
@@ -92,8 +93,9 @@ import {
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
 import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
+import { readAgyCliUsage, type AgyCliUsage } from "../managed-acp/agy-usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
-import type { ThreadLaunchSpec } from "../runtime-env.js";
+import { resolveRuntimeExecutable, type ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
 import {
   getDiscoveredDefaultEffort,
@@ -268,6 +270,12 @@ export interface ThreadManagerOptions {
    * from host-level CLI configs.
    */
   homeDir?: string | null;
+  /**
+   * Reader for the Antigravity CLI's `agy usage --json` snapshot (used by
+   * stopped/local threads). Defaults to the real CLI runner behind a 30s TTL
+   * cache; tests inject a fake so no `agy` binary is ever spawned.
+   */
+  agyUsageReader?: (opts?: { executable?: string; force?: boolean }) => Promise<AgyCliUsage | null>;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -1459,24 +1467,22 @@ export class ThreadManager {
     return { thread_id: threadId, supported: false, usage: null };
   }
 
-  /** Account summary and plan rate limits of the live session's runtime. */
+  /**
+   * Account summary and plan rate limits. A live session asks its runtime;
+   * stopped/local threads still answer from local sources — the AGY CLI for
+   * Antigravity, the last rate limits recorded in a Claude/Codex transcript.
+   */
   async getThreadAccount(threadId: string): Promise<ThreadAccountResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
     if (!live || !live.adapter.getAccountInfo) {
-      return { thread_id: threadId, supported: false, account: null, rate_limits: [], usage: null };
+      return this.getOfflineThreadAccount(thread);
     }
     try {
       const res = await live.adapter.getAccountInfo(live.proc.conn, live.providerThreadId);
       if (!res || this.live.get(threadId) !== live) {
-        return {
-          thread_id: threadId,
-          supported: false,
-          account: null,
-          rate_limits: [],
-          usage: null,
-        };
+        return this.getOfflineThreadAccount(thread);
       }
       // Fold freshly reported rate limits into the live usage snapshot so the
       // usage popover and the account panel agree.
@@ -1487,15 +1493,77 @@ export class ThreadManager {
       return { thread_id: threadId, ...res };
     } catch (err) {
       if (isUnsupportedSdkMethod(err)) {
+        return this.getOfflineThreadAccount(thread);
+      }
+      throw err;
+    }
+  }
+
+  /** Stopped/local fallback: CLI quota snapshot (AGY) or transcript rate limits. */
+  private async getOfflineThreadAccount(thread: AgentThread): Promise<ThreadAccountResponse> {
+    if (thread.runtime === "antigravity") {
+      try {
+        const cli = await (this.opts.agyUsageReader ?? readAgyCliUsage)({
+          executable: resolveRuntimeExecutable(this.db, "antigravity"),
+        });
+        if (cli && (cli.account || cli.rate_limits.length > 0 || cli.usage)) {
+          return {
+            thread_id: thread.id,
+            supported: true,
+            account: cli.account,
+            rate_limits: cli.rate_limits,
+            usage: cli.usage,
+            ...(cli.credits ? { credits: cli.credits } : {}),
+          };
+        }
+      } catch {
+        // best-effort: fall through to the unsupported answer
+      }
+    } else if (thread.runtime === "codex" || thread.runtime === "claude") {
+      const offline = readOfflineContextUsage(thread, { homeDir: this.opts.homeDir });
+      if (offline?.rate_limits && offline.rate_limits.length > 0) {
         return {
-          thread_id: threadId,
-          supported: false,
+          thread_id: thread.id,
+          supported: true,
           account: null,
-          rate_limits: [],
+          rate_limits: offline.rate_limits,
           usage: null,
         };
       }
-      throw err;
+    }
+    return {
+      thread_id: thread.id,
+      supported: false,
+      account: null,
+      rate_limits: [],
+      usage: null,
+    };
+  }
+
+  /** Consume one Codex rate-limit reset credit (one-click plan-limit extension). */
+  async consumeThreadResetCredit(threadId: string): Promise<ThreadResetCreditResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.consumeResetCredit) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        ok: false,
+        message: "仅运行中的 Codex 会话支持消耗重置额度",
+      };
+    }
+    try {
+      const res = await live.adapter.consumeResetCredit(live.proc.conn, live.providerThreadId);
+      return {
+        thread_id: threadId,
+        supported: true,
+        ok: res.ok,
+        ...(res.outcome ? { outcome: res.outcome } : {}),
+        ...(res.message ? { message: res.message } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`消耗重置额度失败：${errText(err)}`, 409);
     }
   }
 

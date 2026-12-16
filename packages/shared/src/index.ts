@@ -777,6 +777,10 @@ export interface ThreadRateLimitInfo {
   utilization: number | null;
   /** Epoch milliseconds when the window resets; null when unknown. */
   resets_at: number | null;
+  /** Window length in minutes when the runtime reports it (300 = 5h, 10080 = 7d). */
+  window_duration_mins?: number | null;
+  /** Server-supplied display name (per-model buckets, named Codex limit ids). */
+  label?: string | null;
 }
 
 /** Latest context-window occupancy, token counters and session cost for a thread. */
@@ -868,6 +872,30 @@ export interface ThreadAccountResponse {
   rate_limits: ThreadRateLimitInfo[];
   /** Codex token usage summary, when the runtime reports one. */
   usage?: Record<string, unknown> | null;
+  /** Credits balance (Claude credits / AGY quota credits), when reported. */
+  credits?: { has_credits: boolean; unlimited: boolean; balance: string | null } | null;
+  /** Claude extra usage (pay-as-you-go beyond the plan allowance). */
+  extra_usage?: {
+    is_enabled: boolean;
+    monthly_limit: number | null;
+    used_credits: number | null;
+    utilization: number | null;
+    currency?: string | null;
+  } | null;
+  /** Codex rate-limit reset credits available for one-click limit extension. */
+  reset_credits?: { available: number; redeemable?: boolean } | null;
+  /** Session line diff counters (Claude usage_EXPERIMENTAL session totals). */
+  session_diff?: { lines_added: number; lines_removed: number } | null;
+}
+
+/** Result of consuming one Codex rate-limit reset credit (`POST /threads/:id/account/reset-credit`). */
+export interface ThreadResetCreditResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  /** Runtime-supplied outcome token (e.g. `reset_applied`), when reported. */
+  outcome?: string | null;
+  message?: string | null;
 }
 
 /** Target of a native Codex code review. */

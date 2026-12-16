@@ -9,6 +9,7 @@ import type {
   ThreadRateLimitInfo,
 } from "@conflux/shared";
 import { splitModelEffort } from "@conflux/shared";
+import { normalizeCodexRateLimitSnapshot } from "../managed-codex/rate-limits.js";
 
 const TAIL_READ_BYTES = 256 * 1024;
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
@@ -202,40 +203,12 @@ function parseClaudeTranscriptUsage(
   return null;
 }
 
-function parseCodexRateLimitEntry(
-  raw: unknown,
-  rateLimitType: string,
-): ThreadRateLimitInfo | null {
-  if (!isRec(raw)) return null;
-  const usedPercent = num(raw.used_percent);
-  const resetsAtSec = num(raw.resets_at);
-  if (usedPercent === undefined && resetsAtSec === undefined) return null;
-  // Same 0..100 percentage scale as the live adapters and the popover renderer.
-  const utilization =
-    usedPercent !== undefined ? Math.min(100, Math.round(usedPercent * 10) / 10) : null;
-  const status: ThreadRateLimitInfo["status"] =
-    usedPercent !== undefined && usedPercent >= 100
-      ? "rejected"
-      : usedPercent !== undefined && usedPercent >= 80
-        ? "allowed_warning"
-        : "allowed";
-  return {
-    status,
-    rate_limit_type: rateLimitType,
-    utilization,
-    resets_at: resetsAtSec !== undefined ? resetsAtSec * 1000 : null,
-  };
-}
-
 /** Rate-limit rows of one `token_count` payload, when it carries any. */
 function codexRateLimitsOf(payload: Rec): ThreadRateLimitInfo[] {
   if (!isRec(payload.rate_limits)) return [];
-  const out: ThreadRateLimitInfo[] = [];
-  const primary = parseCodexRateLimitEntry(payload.rate_limits.primary, "codex_primary");
-  const secondary = parseCodexRateLimitEntry(payload.rate_limits.secondary, "codex_secondary");
-  if (primary) out.push(primary);
-  if (secondary) out.push(secondary);
-  return out;
+  // Same projection as the live adapters: a reported `window_minutes` maps the
+  // row onto the semantic 5h/7d bucket name, otherwise it stays slot-keyed.
+  return normalizeCodexRateLimitSnapshot(payload.rate_limits);
 }
 
 function parseCodexTranscriptUsage(

@@ -1,5 +1,6 @@
 import { clipTail, type ThreadRateLimitInfo } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
+import { normalizeCodexRateLimitSnapshot } from "./rate-limits.js";
 
 /** Upper bound for one streamed command-output chunk carried in a live frame. */
 const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
@@ -37,8 +38,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
  * two windows (primary/secondary) become separate entries keyed by the limit
- * id so the UI can label them; a snapshot reporting `rateLimitReachedType`
- * reads as rejected, a high utilization as allowed_warning.
+ * id (or, when the window length is known, the semantic 5h/7d bucket name) so
+ * the UI can label them; a snapshot reporting `rateLimitReachedType` reads as
+ * rejected, a high utilization as allowed_warning.
  */
 function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   const p = (params ?? {}) as {
@@ -46,33 +48,7 @@ function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   };
   const snap = isRecord(p.rateLimits) ? p.rateLimits : isRecord(params) ? (params as Record<string, unknown>) : null;
   if (!snap) return null;
-  const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
-  const reachedType =
-    typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0
-      ? snap.rateLimitReachedType
-      : null;
-  const out: ThreadRateLimitInfo[] = [];
-  for (const slot of ["primary", "secondary"] as const) {
-    const win = isRecord(snap[slot]) ? snap[slot] : null;
-    if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) continue;
-    const utilization = Math.max(0, Math.min(100, win.usedPercent));
-    const rawReset =
-      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
-        ? win.resetsAt
-        : null;
-    const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
-    out.push({
-      status:
-        reachedType !== null && (reachedType === slot || utilization >= 100)
-          ? "rejected"
-          : utilization >= 80
-            ? "allowed_warning"
-            : "allowed",
-      rate_limit_type: `${limitId}_${slot}`,
-      utilization,
-      resets_at: resetsAtMs,
-    });
-  }
+  const out = normalizeCodexRateLimitSnapshot(snap);
   return out.length > 0 ? out : null;
 }
 
