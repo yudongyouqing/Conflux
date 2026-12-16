@@ -3,6 +3,7 @@ import {
   Check,
   Columns2,
   Copy,
+  Download,
   Folder,
   GitBranch,
   GitPullRequest,
@@ -30,6 +31,13 @@ import {
 } from "./hooks";
 import { useLiveEvents } from "./use-live-events";
 import {
+  checkForUpdates,
+  getAutoCheckEnabled,
+  getSkippedVersion,
+  isDesktopUpdaterAvailable,
+  subscribeUpdaterStatus,
+} from "./updater";
+import {
   BUILTIN_THEMES,
   getActivePluginThemeId,
   reconcilePersistedPluginTheme,
@@ -45,6 +53,7 @@ import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { sessionPr } from "./components/SessionRow";
 import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
+import type { SettingsTab } from "./components/SettingsView";
 
 const AddProjectModal = lazy(() =>
   import("./components/AddProjectModal").then((m) => ({ default: m.AddProjectModal })),
@@ -411,6 +420,49 @@ export default function App() {
     setActivePluginThemeId(null);
     setIsDark(true);
   }, [suppressThemeTransitionFrame]);
+
+  // Desktop auto-updater: non-blocking background check 5s after mount (when
+  // enabled), then a subtle dismissible badge while a non-skipped update is
+  // available. All Rust-side; browser mode simply never subscribes.
+  const [updateBadgeVersion, setUpdateBadgeVersion] = useState<string | null>(null);
+  const dismissedUpdateRef = useRef<string | null>(null);
+  const startupCheckDoneRef = useRef(false);
+
+  useEffect(() => {
+    if (startupCheckDoneRef.current) return;
+    startupCheckDoneRef.current = true;
+    if (!isDesktopUpdaterAvailable() || !getAutoCheckEnabled()) return;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates();
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    return subscribeUpdaterStatus((snapshot) => {
+      if (snapshot.status === "available" && snapshot.availableVersion) {
+        if (snapshot.availableVersion === getSkippedVersion()) {
+          setUpdateBadgeVersion(null);
+          return;
+        }
+        if (snapshot.availableVersion !== dismissedUpdateRef.current) {
+          setUpdateBadgeVersion(snapshot.availableVersion);
+        }
+      } else if (snapshot.status !== "available") {
+        setUpdateBadgeVersion(null);
+      }
+    });
+  }, []);
+
+  // Update badge → jump straight into Settings → 软件更新.
+  const [settingsFocusTab, setSettingsFocusTab] = useState<SettingsTab | null>(null);
+  const handleOpenUpdaterSettings = useCallback(() => {
+    const version = updateBadgeVersion;
+    setUpdateBadgeVersion(null);
+    if (version) dismissedUpdateRef.current = version;
+    setSettingsFocusTab("update");
+    setScreen("settings");
+  }, [updateBadgeVersion, setScreen]);
 
   const setToolDockMode = useCallback(
     (nextMode: ToolDockMode) => {
@@ -787,7 +839,7 @@ export default function App() {
   return (
     <div
       data-mac-titlebar={isMacDesktop ? "true" : undefined}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
+      className="relative flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
     >
       {isMacDesktop && (
         <MacOsTitlebar activeTitle={activeThread?.name}>
@@ -1109,12 +1161,45 @@ export default function App() {
                 onOpenImportModal={handleOpenImportSessions}
                 onRefreshWorkspace={handleRefreshWorkspace}
                 onDoneProjects={() => setScreen("workspace")}
+                focusTab={settingsFocusTab}
+                onFocusTabConsumed={() => setSettingsFocusTab(null)}
               />
             </Suspense>
           )}
           </div>
         </main>
       </div>
+
+      {/* Non-intrusive update badge: appears only when a non-skipped desktop
+          update is available; click opens Settings → 软件更新. */}
+      {updateBadgeVersion && (
+        <div
+          data-testid="updater-badge"
+          data-version={updateBadgeVersion}
+          className="cfx-glass absolute bottom-9 right-4 z-40 flex items-center overflow-hidden rounded-full border border-accent/40 shadow-raised"
+        >
+          <button
+            type="button"
+            onClick={handleOpenUpdaterSettings}
+            className="inline-flex h-7 items-center gap-1.5 px-3 text-2xs font-medium text-accent transition-colors hover:bg-accent-soft"
+          >
+            <Download className="h-3 w-3" />
+            <span>新版本 v{updateBadgeVersion} 可用</span>
+          </button>
+          <button
+            type="button"
+            aria-label="忽略此次更新提醒"
+            data-testid="updater-badge-dismiss"
+            onClick={() => {
+              dismissedUpdateRef.current = updateBadgeVersion;
+              setUpdateBadgeVersion(null);
+            }}
+            className="inline-flex h-7 w-6 items-center justify-center text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
 
       {/* 4. Bottom 24px Status Bar */}
       <footer
