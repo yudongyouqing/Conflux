@@ -245,7 +245,7 @@ export function reduceLiveFrame(overlay: LiveThreadOverlay, frame: ThreadLiveFra
     return { ...overlay, notices: notices.slice(-NOTICE_CACHE_LIMIT) };
   }
 
-  if (frame.type === "tool" && phase === "diff") {
+  if (frame.type === "tool" && (phase === "diff" || phase === "patch_updated")) {
     const diff = typeof payload.diff === "string" ? payload.diff : "";
     if (!diff) return overlay;
     return {

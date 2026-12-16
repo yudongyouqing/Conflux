@@ -8,7 +8,9 @@ import type {
   Query as ClaudeSdkQuery,
   SDKMessage,
   SDKUserMessage,
+  SdkBeta,
   SlashCommand,
+  UserDialogResult,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import {
   splitModelEffort,
@@ -408,6 +410,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
   private pendingElicitations = new Map<string, PendingElicitation>();
+  private pendingDialogs = new Map<
+    string,
+    { dialogKind: string; resolve: (result: UserDialogResult) => void }
+  >();
   /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
   private contextUsage: ThreadContextUsage | null = null;
   /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
@@ -485,10 +491,77 @@ export class ClaudeSdkConnection implements ManagedConnection {
         : {}),
       // One-line present-tense digests for running subagents (task_progress summaries).
       agentProgressSummaries: true,
+      // Forward subagent assistant messages so Conflux can surface live subagent digests (B4).
+      forwardSubagentText: true,
+      // Conflux renders per-task stop controls wired to stopTask, so interrupting
+      // the main turn should spare running background agents (B4).
+      perTaskStopAffordance: true,
       // Predicted next prompt after each turn; surfaces as an ephemeral frame.
       promptSuggestions: true,
       // Hook lifecycle / observability frames (hook_started, hook_response, ...).
       includeHookEvents: true,
+      ...(this.launch.sdkOptions?.betas && this.launch.sdkOptions.betas.length > 0
+        ? { betas: this.launch.sdkOptions.betas as SdkBeta[] }
+        : {}),
+      ...(this.launch.sdkOptions?.allowedTools && this.launch.sdkOptions.allowedTools.length > 0
+        ? { allowedTools: this.launch.sdkOptions.allowedTools.slice(0, 128) }
+        : {}),
+      ...(this.launch.sdkOptions?.disallowedTools && this.launch.sdkOptions.disallowedTools.length > 0
+        ? { disallowedTools: this.launch.sdkOptions.disallowedTools.slice(0, 128) }
+        : {}),
+      ...(typeof this.launch.sdkOptions?.taskBudgetTokens === "number" &&
+      this.launch.sdkOptions.taskBudgetTokens > 0
+        ? { taskBudget: { total: Math.floor(this.launch.sdkOptions.taskBudgetTokens) } }
+        : {}),
+      ...(this.launch.sdkOptions?.planModeInstructions
+        ? { planModeInstructions: this.launch.sdkOptions.planModeInstructions }
+        : {}),
+      ...(this.launch.sdkOptions?.title ? { title: this.launch.sdkOptions.title.slice(0, 120) } : {}),
+      ...(this.launch.sdkOptions?.pluginDirs && this.launch.sdkOptions.pluginDirs.length > 0
+        ? {
+            plugins: this.launch.sdkOptions.pluginDirs
+              .slice(0, 16)
+              .map((path) => ({ type: "local" as const, path })),
+          }
+        : {}),
+      ...(this.launch.sdkOptions?.skills && this.launch.sdkOptions.skills.length > 0
+        ? { skills: this.launch.sdkOptions.skills.slice(0, 64) }
+        : {}),
+      supportedDialogKinds: ["refusal_fallback_prompt"],
+      onUserDialog: async (request, opts): Promise<UserDialogResult> => {
+        if (this.closed) return { behavior: "cancelled" };
+        const dialogKind = typeof request.dialogKind === "string" ? request.dialogKind.slice(0, 128) : "";
+        if (dialogKind !== "refusal_fallback_prompt") {
+          return { behavior: "cancelled" };
+        }
+        const reqId = `cfx_sdk_dlg_${++this.seq}_${randomUUID().slice(0, 8)}`;
+        const payload =
+          request.payload && typeof request.payload === "object" && !Array.isArray(request.payload)
+            ? request.payload
+            : {};
+        return new Promise<UserDialogResult>((resolve) => {
+          const onAbort = () => {
+            if (this.pendingDialogs.delete(reqId)) {
+              resolve({ behavior: "cancelled" });
+            }
+          };
+          opts.signal?.addEventListener("abort", onAbort, { once: true });
+          this.pendingDialogs.set(reqId, {
+            dialogKind,
+            resolve: (res) => {
+              opts.signal?.removeEventListener("abort", onAbort);
+              resolve(res);
+            },
+          });
+          this.handlers.onServerRequest?.(reqId, "claude/user_dialog", {
+            dialogKind,
+            payload,
+            ...(typeof request.toolUseID === "string" ? { toolUseId: request.toolUseID } : {}),
+            threadId: this.observedSessionId ?? undefined,
+            turnId: this.activeTurnId ?? undefined,
+          });
+        });
+      },
       // Session guardrails from the thread's persisted launch configuration.
       ...(this.launch.sdkOptions?.maxBudgetUsd !== null &&
       this.launch.sdkOptions?.maxBudgetUsd !== undefined
@@ -1114,6 +1187,13 @@ export class ClaudeSdkConnection implements ManagedConnection {
       return { ok: true };
     }
 
+    if (method === "session/updateSettings") {
+      const source = p.source === "userSettings" ? "userSettings" : "localSettings";
+      const settings = sanitizeFlagSettings(isRecord(p.settings) ? p.settings : {});
+      await this.callSdk("updateSettings", (q) => q.updateSettings(source, settings));
+      return { ok: true };
+    }
+
     if (method === "session/mcpSetServers") {
       const raw = isRecord(p.servers) ? p.servers : {};
       const servers: Record<string, NonNullable<ClaudeSdkOptions["mcpServers"]>[string]> = {};
@@ -1260,6 +1340,28 @@ export class ClaudeSdkConnection implements ManagedConnection {
       }
       return;
     }
+    const dialog = this.pendingDialogs.get(reqId);
+    if (dialog) {
+      this.pendingDialogs.delete(reqId);
+      const payload = (result ?? {}) as {
+        decision?: string;
+        answers?: Record<string, string | string[]>;
+        optionId?: string;
+      };
+      if (payload.decision === "accept") {
+        dialog.resolve({
+          behavior: "completed",
+          result: {
+            accepted: true,
+            ...(payload.optionId ? { optionId: payload.optionId } : {}),
+            ...(payload.answers ? { answers: normalizeClaudeAnswers(payload.answers) } : {}),
+          },
+        });
+      } else {
+        dialog.resolve({ behavior: "cancelled" });
+      }
+      return;
+    }
     const entry = this.pendingApprovals.get(reqId);
     if (!entry) return;
     this.pendingApprovals.delete(reqId);
@@ -1298,6 +1400,12 @@ export class ClaudeSdkConnection implements ManagedConnection {
       elicitation.resolve({ action: "cancel" });
       return;
     }
+    const dialog = this.pendingDialogs.get(reqId);
+    if (dialog) {
+      this.pendingDialogs.delete(reqId);
+      dialog.resolve({ behavior: "cancelled" });
+      return;
+    }
     const entry = this.pendingApprovals.get(reqId);
     if (!entry) return;
     this.pendingApprovals.delete(reqId);
@@ -1324,6 +1432,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
       pending.resolve({ action: "cancel" });
     }
     this.pendingElicitations.clear();
+    for (const [, pending] of this.pendingDialogs) {
+      pending.resolve({ behavior: "cancelled" });
+    }
+    this.pendingDialogs.clear();
     try {
       this.sdkQuery?.close();
     } catch {

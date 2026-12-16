@@ -10,6 +10,8 @@ import {
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpServerConfig,
+  type ThreadSdkConfig,
+  type ThreadSettingsSource,
   type TakeoverMode,
   type ThreadReviewTarget,
   type WorkspaceCreateMode,
@@ -164,6 +166,7 @@ export function registerThreadRoutes(
       additional_dirs?: string[] | null;
       sandbox_enabled?: boolean;
       output_schema?: Record<string, unknown> | null;
+      sdk_config?: ThreadSdkConfig | null;
     };
   }>("/threads", async (req, reply) => {
     const thread = await requireManager().createAndStartThread(req.body);
@@ -463,6 +466,86 @@ export function registerThreadRoutes(
       await requireManager().applyThreadFlagSettings(req.params.id, req.body.settings),
     );
   });
+
+  app.get<{ Params: { id: string } }>("/threads/:id/output-styles", async (req, reply) =>
+    reply.send(await requireManager().getThreadOutputStyles(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/output-styles/reload", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可重载输出风格");
+    }
+    return reply.send(await requireManager().reloadThreadOutputStyles(req.params.id));
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { source?: ThreadSettingsSource; settings?: Record<string, unknown> };
+  }>("/threads/:id/settings", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可持久化修改会话设置");
+    }
+    const source = req.body?.source;
+    if (source !== "localSettings" && source !== "userSettings") {
+      return sendHttpError(reply, 400, "source 必须为 localSettings 或 userSettings");
+    }
+    if (!req.body?.settings || typeof req.body.settings !== "object" || Array.isArray(req.body.settings)) {
+      return sendHttpError(reply, 400, "settings 必须为对象");
+    }
+    return reply.send(
+      await requireManager().updateThreadRuntimeSettings(req.params.id, source, req.body.settings),
+    );
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { messages?: string; limit?: string } }>(
+    "/threads/:id/provider-session",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().getProviderSessionInfo(req.params.id, {
+          includeMessages: req.query.messages === "1" || req.query.messages === "true",
+          ...(req.query.limit ? { limit: Number(req.query.limit) } : {}),
+        }),
+      ),
+  );
+
+  // ---- ACP auth & dynamic additional directories (D1 / D5) ----
+  app.get<{ Params: { id: string } }>("/threads/:id/auth", async (req, reply) =>
+    reply.send(await requireManager().getThreadAuthInfo(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string }; Body: { method_id?: string } }>(
+    "/threads/:id/auth/login",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登录");
+      }
+      const methodId = typeof req.body?.method_id === "string" ? req.body.method_id.trim() : "";
+      if (!methodId) return sendHttpError(reply, 400, "method_id is required");
+      return reply.send(await requireManager().authenticateThread(req.params.id, methodId));
+    },
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/auth/logout", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登出");
+    }
+    return reply.send(await requireManager().logoutThreadAuth(req.params.id));
+  });
+
+  app.put<{ Params: { id: string }; Body: { additional_dirs?: string[] } }>(
+    "/threads/:id/additional-dirs",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可更新附加工作目录");
+      }
+      if (!Array.isArray(req.body?.additional_dirs)) {
+        return sendHttpError(reply, 400, "additional_dirs 必须为数组");
+      }
+      return reply.send(
+        await requireManager().setThreadAdditionalDirectories(req.params.id, req.body.additional_dirs),
+      );
+    },
+  );
 
   // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{

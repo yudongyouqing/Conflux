@@ -72,6 +72,10 @@ export function NewWorkspaceModal({
   const [extraDirs, setExtraDirs] = useState<string[]>([]);
   const [extraDirDraft, setExtraDirDraft] = useState("");
   const [sandboxEnabled, setSandboxEnabled] = useState(false);
+  const [context1m, setContext1m] = useState(false);
+  const [taskBudgetTokens, setTaskBudgetTokens] = useState("");
+  const [allowedToolsDraft, setAllowedToolsDraft] = useState("");
+  const [disallowedToolsDraft, setDisallowedToolsDraft] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +100,10 @@ export function NewWorkspaceModal({
     setExtraDirs([]);
     setExtraDirDraft("");
     setSandboxEnabled(false);
+    setContext1m(false);
+    setTaskBudgetTokens("");
+    setAllowedToolsDraft("");
+    setDisallowedToolsDraft("");
     setMode(defaultPrNumber ? "pr" : "direct");
     setShowAdvanced(false);
     const firstDir = defaultDir?.trim() || projects[0]?.root_path || "";
@@ -207,6 +215,25 @@ export function NewWorkspaceModal({
         ...(runtime === "claude" && thinkingDisplay ? { thinking_display: thinkingDisplay } : {}),
         ...(runtime !== "codex" && allExtraDirs.length > 0 ? { additional_dirs: allExtraDirs } : {}),
         ...(sandboxEnabled ? { sandbox_enabled: true } : {}),
+        ...(runtime === "claude"
+          ? (() => {
+              const splitList = (raw: string) =>
+                raw
+                  .split(/[,\n]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+              const allowed = splitList(allowedToolsDraft);
+              const disallowed = splitList(disallowedToolsDraft);
+              const budgetVal = taskBudgetTokens.trim() ? Number(taskBudgetTokens.trim()) : null;
+              const cfg = {
+                ...(context1m ? { betas: ["context-1m-2025-08-07"] } : {}),
+                ...(allowed.length > 0 ? { allowed_tools: allowed } : {}),
+                ...(disallowed.length > 0 ? { disallowed_tools: disallowed } : {}),
+                ...(budgetVal && Number.isFinite(budgetVal) ? { task_budget_tokens: Math.floor(budgetVal) } : {}),
+              };
+              return Object.keys(cfg).length > 0 ? { sdk_config: cfg } : {};
+            })()
+          : {}),
       });
       onCreated(res.thread);
       onClose();
@@ -423,6 +450,7 @@ export function NewWorkspaceModal({
                   initialPrompt.trim() ? "含首条指令" : null,
                   maxBudget.trim() ? `预算 $${maxBudget.trim()}` : null,
                   maxTurns.trim() ? `${maxTurns.trim()} 轮` : null,
+                  context1m && runtime === "claude" ? "1M 上下文" : null,
                   sandboxEnabled ? "沙箱" : null,
                   extraDirs.length > 0 ? `+${extraDirs.length} 目录` : null,
                 ]
@@ -612,9 +640,51 @@ export function NewWorkspaceModal({
                         <option value="omitted">思考显示：隐藏</option>
                         <option value="highlights">思考显示：要点</option>
                       </select>
+                      <button
+                        type="button"
+                        data-testid="new-workspace-1m-toggle"
+                        aria-pressed={context1m}
+                        title="启用 Claude 1M 超长上下文 Beta（context-1m-2025-08-07）"
+                        onClick={() => setContext1m((v) => !v)}
+                        className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 font-mono text-xs font-medium transition-colors ${
+                          context1m
+                            ? "border-accent bg-accent/15 text-accent"
+                            : "border-line-strong/80 bg-surface text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        1M 上下文
+                      </button>
+                      <input
+                        type="number"
+                        min="1000"
+                        step="1000"
+                        data-testid="new-workspace-task-budget-input"
+                        value={taskBudgetTokens}
+                        onChange={(e) => setTaskBudgetTokens(e.target.value)}
+                        placeholder="任务 Token 预算"
+                        className="h-8 w-32 rounded-xl border border-line-strong/80 bg-surface px-2.5 text-xs tabular-nums text-ink focus:border-ink focus:outline-none"
+                      />
+                    </div>
+                    <div className="mt-2 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        data-testid="new-workspace-allowed-tools-input"
+                        value={allowedToolsDraft}
+                        onChange={(e) => setAllowedToolsDraft(e.target.value)}
+                        placeholder="工具白名单（逗号分隔，如 Read,Grep）"
+                        className="h-8 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        data-testid="new-workspace-disallowed-tools-input"
+                        value={disallowedToolsDraft}
+                        onChange={(e) => setDisallowedToolsDraft(e.target.value)}
+                        placeholder="工具黑名单（逗号分隔，如 Bash,Write）"
+                        className="h-8 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                      />
                     </div>
                     <p className="mt-1 text-2xs text-ink-faint">
-                      预算 / 轮数超限时运行时自动停止；回退模型在主模型拒绝时接管。
+                      预算 / 轮数超限时运行时自动停止；回退模型在主模型拒绝时接管；白/黑名单在协议层硬约束工具调用。
                     </p>
                   </div>
                   )}

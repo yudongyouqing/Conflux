@@ -104,6 +104,19 @@ function createMockSdk() {
       applyFlagSettings: async (settings: unknown) => {
         record("applyFlagSettings", [settings]);
       },
+      initializationResult: async () => {
+        record("initializationResult", []);
+        return {
+          output_style: "concise",
+          available_output_styles: ["default", "concise", "explanatory"],
+        };
+      },
+      reloadOutputStyles: async () => {
+        record("reloadOutputStyles", []);
+      },
+      updateSettings: async (source: unknown, settings: unknown) => {
+        record("updateSettings", [source, settings]);
+      },
     });
     return query as never;
   };
@@ -395,6 +408,47 @@ test("HTTP: account, thinking, flag-settings and review routes", async () => {
     assert.equal(flags.status, 200);
     await waitFor(() => mock.calls("applyFlagSettings").length > 0, "applyFlagSettings");
     assert.deepEqual(mock.calls("applyFlagSettings")[0], [{ effortLevel: "high", fastMode: true }]);
+
+    // ---- output-styles (A1) ----
+    const styles = (await (
+      await fetch(`${baseUrl}/threads/${thread.id}/output-styles`, { headers: JSON_HEADERS })
+    ).json()) as { supported: boolean; current_style: string | null; available_styles: string[] };
+    assert.equal(styles.supported, true);
+    assert.equal(styles.current_style, "concise");
+    assert.deepEqual(styles.available_styles, ["default", "concise", "explanatory"]);
+
+    const nonConsoleReload = await fetch(`${baseUrl}/threads/${thread.id}/output-styles/reload`, {
+      method: "POST",
+      headers: { "X-Session-Id": "agent-other" },
+    });
+    assert.equal(nonConsoleReload.status, 403);
+    const reloaded = await post(`${baseUrl}/threads/${thread.id}/output-styles/reload`, {});
+    assert.equal(reloaded.status, 200);
+    assert.equal(((await reloaded.json()) as { ok: boolean }).ok, true);
+    assert.equal(mock.calls("reloadOutputStyles").length, 1);
+
+    // ---- persistent updateSettings (B5) ----
+    const nonConsoleSettings = await fetch(`${baseUrl}/threads/${thread.id}/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Session-Id": "agent-other" },
+      body: JSON.stringify({ source: "localSettings", settings: { fastMode: true } }),
+    });
+    assert.equal(nonConsoleSettings.status, 403);
+    const badSource = await post(`${baseUrl}/threads/${thread.id}/settings`, {
+      source: "managedSettings",
+      settings: { fastMode: true },
+    });
+    assert.equal(badSource.status, 400);
+    const persisted = await post(`${baseUrl}/threads/${thread.id}/settings`, {
+      source: "localSettings",
+      settings: { fastMode: true, outputStyle: "concise" },
+    });
+    assert.equal(persisted.status, 200);
+    assert.equal(((await persisted.json()) as { ok: boolean }).ok, true);
+    assert.deepEqual(mock.calls("updateSettings")[0], [
+      "localSettings",
+      { fastMode: true, outputStyle: "concise" },
+    ]);
 
     // ---- review: Claude threads answer 409 (Codex-only surface) ----
     const review = await post(`${baseUrl}/threads/${thread.id}/review`, {

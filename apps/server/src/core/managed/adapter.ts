@@ -10,10 +10,13 @@ import type {
   RuntimeMcpServerConfig,
   RuntimeMcpServerStatus,
   ThreadAccountResponse,
+  ThreadAuthMethodInfo,
   ThreadContextUsage,
   ThreadElicitation,
   ThreadReviewTarget,
   ThreadRewindFilesResponse,
+  ThreadSettingsSource,
+  ProviderSessionSummary,
 } from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import type { RpcHandlers, RpcOptions, RpcTransport } from "../managed-codex/rpc.js";
@@ -70,6 +73,22 @@ export interface ManagedLaunchConfig {
     outputSchema?: Record<string, unknown> | null;
     /** Initial permission mode (Claude `options.permissionMode`). */
     permissionMode?: string | null;
+    /** Opt-in beta feature flags (Claude `options.betas`). */
+    betas?: string[] | null;
+    /** Protocol-level tool allowlist (Claude `options.allowedTools`). */
+    allowedTools?: string[] | null;
+    /** Protocol-level tool denylist (Claude `options.disallowedTools`). */
+    disallowedTools?: string[] | null;
+    /** Per-task token budget (Claude `options.taskBudget.total`). */
+    taskBudgetTokens?: number | null;
+    /** Custom plan-mode instructions (Claude `options.planModeInstructions`). */
+    planModeInstructions?: string | null;
+    /** Native session title (Claude `options.title`). */
+    title?: string | null;
+    /** Extra local Claude CLI plugin directories (`options.plugins`). */
+    pluginDirs?: string[] | null;
+    /** Preloaded skill names (`options.skills`). */
+    skills?: string[] | null;
   };
 }
 
@@ -135,9 +154,17 @@ export type ServerRequestClassification =
     }
   | { kind: "refuse"; reason: string };
 
+export interface TurnEmbeddedContext {
+  uri: string;
+  text: string;
+  mimeType?: string;
+}
+
 export interface ManagedSessionContext {
   db?: unknown;
   threadId?: string;
+  /** Optional local Conflux HTTP base URL (e.g. `http://127.0.0.1:9527`) for HTTP MCP runtimes. */
+  httpBaseUrl?: string | null;
 }
 
 export interface DiscoveredModels {
@@ -172,6 +199,12 @@ export interface AdapterOfflineSession {
     providerThreadId: string,
     agentId: string,
   ): Promise<unknown[]>;
+  /** List provider sessions for a directory via official SDK helpers (B7). */
+  listSessions?(workdir: string, limit?: number): Promise<ProviderSessionSummary[]>;
+  /** Fetch authoritative session metadata via official SDK helper (B7). */
+  getSessionInfo?(workdir: string, providerThreadId: string): Promise<ProviderSessionSummary | null>;
+  /** Fetch session transcript messages via official SDK helper (B7). */
+  getSessionMessages?(workdir: string, providerThreadId: string, limit?: number): Promise<unknown[]>;
 }
 
 export interface RuntimeAdapter {
@@ -217,6 +250,8 @@ export interface RuntimeAdapter {
       clientMessageId?: string | number;
       /** Validated image files already persisted server-side; paths are absolute and trusted. */
       attachments?: TurnAttachment[];
+      /** Safe in-workdir text resources embedded natively for runtimes advertising `embeddedContext` (D2). */
+      embeddedContext?: TurnEmbeddedContext[];
       /** Current thread model/effort/policy overrides for runtimes that accept per-turn params (e.g. Codex). */
       model?: string | null;
       effort?: string | null;
@@ -391,6 +426,48 @@ export interface RuntimeAdapter {
     conn: AdapterConnection,
     providerThreadId: string,
     settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Persist allowlisted settings to Claude's localSettings / userSettings (B5). */
+  updateSettings?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    source: ThreadSettingsSource,
+    settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Discover available and active output styles (Claude `initializationResult()`). */
+  getOutputStyles?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ currentStyle: string | null; availableStyles: string[] } | null>;
+
+  /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
+  reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Runtime auth methods & logout capability (ACP `initialize.authMethods` / `auth/logout`, D1). */
+  getAuthInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ methods: ThreadAuthMethodInfo[]; canLogout: boolean } | null>;
+
+  /** Trigger runtime authentication flow for a declared method id (ACP `authenticate`, D1). */
+  authenticate?(conn: AdapterConnection, providerThreadId: string, methodId: string): Promise<boolean>;
+
+  /** Trigger runtime auth logout (ACP `auth/logout`, D1). */
+  logoutAuth?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** List live provider sessions (ACP `session/list`, D4). */
+  listProviderSessions?(
+    conn: AdapterConnection,
+    workdir: string,
+  ): Promise<ProviderSessionSummary[] | null>;
+
+  /** Dynamically update additional workspace directories on a live session (ACP D5). */
+  setAdditionalDirectories?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    directories: string[],
   ): Promise<boolean>;
 
   /** Rename the provider-side session/thread through the live connection. */

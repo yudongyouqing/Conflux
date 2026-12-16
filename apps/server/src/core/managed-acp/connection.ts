@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { splitModelEffort, type CliModelOption } from "@conflux/shared";
+import { splitModelEffort, type CliModelOption, type ThreadAuthMethodInfo } from "@conflux/shared";
 import { parseAcpSessionModels } from "../cli-probe.js";
-import type { ManagedConnection, TurnAttachment } from "../managed/adapter.js";
+import type { ManagedConnection, TurnAttachment, TurnEmbeddedContext } from "../managed/adapter.js";
 import { readAttachmentBase64 } from "../threads/attachments.js";
 import {
   ManagedRpcConnection,
@@ -33,6 +33,7 @@ export interface AcpInitializeInfo {
   protocolVersion?: number;
   agentInfo?: { name?: string; title?: string; version?: string };
   agentCapabilities?: Record<string, unknown>;
+  authMethods?: Array<{ id?: string; name?: string; description?: string }>;
 }
 
 const OPEN_MODEL_ACCESS_VERSION: readonly [number, number, number] = [1, 5, 1];
@@ -148,6 +149,16 @@ export class AcpStreamConnection implements ManagedConnection {
     if (method === "acp/session_new") {
       const cwd = typeof p.cwd === "string" ? p.cwd : process.cwd();
       const mcpServers = Array.isArray(p.mcpServers) ? p.mcpServers : [];
+      const additionalDirectories = Array.isArray(p.additionalDirectories)
+        ? p.additionalDirectories.filter((d): d is string => typeof d === "string" && d.length > 0).slice(0, 16)
+        : [];
+      const supportsAdditionalDirs = Boolean(
+        (this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> } | undefined)
+          ?.sessionCapabilities &&
+          "additionalDirectories" in
+            ((this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> })
+              .sessionCapabilities ?? {}),
+      );
       const systemPrompt = typeof p.systemPrompt === "string" && p.systemPrompt.trim() ? p.systemPrompt.trim() : null;
       const meta =
         systemPrompt && antigravitySupportsSystemPromptAppend(this.initInfo)
@@ -156,6 +167,9 @@ export class AcpStreamConnection implements ManagedConnection {
       const res = (await this.rpc.request("session/new", {
         cwd,
         mcpServers,
+        ...(supportsAdditionalDirs && additionalDirectories.length > 0
+          ? { additionalDirectories }
+          : {}),
         ...(meta ? { _meta: meta } : {}),
       })) as {
         sessionId?: string;
@@ -209,6 +223,21 @@ export class AcpStreamConnection implements ManagedConnection {
       const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
       if (!sid) throw new Error("ACP turn/start called before session creation");
       const text = typeof p.text === "string" ? p.text : "";
+      const supportsEmbeddedContext = Boolean(
+        (this.initInfo?.agentCapabilities as { promptCapabilities?: { embeddedContext?: unknown } } | undefined)
+          ?.promptCapabilities?.embeddedContext === true,
+      );
+      const embeddedBlocks =
+        supportsEmbeddedContext && Array.isArray(p.embeddedContext)
+          ? (p.embeddedContext as TurnEmbeddedContext[]).map((ctxItem) => ({
+              type: "resource",
+              resource: {
+                uri: ctxItem.uri,
+                mimeType: ctxItem.mimeType ?? "text/plain",
+                text: ctxItem.text,
+              },
+            }))
+          : [];
       const promptBlocks = [
         ...(Array.isArray(p.attachments)
           ? (p.attachments as TurnAttachment[]).map((att) => ({
@@ -217,6 +246,7 @@ export class AcpStreamConnection implements ManagedConnection {
               data: readAttachmentBase64(att),
             }))
           : []),
+        ...embeddedBlocks,
         { type: "text", text },
       ];
       const turnId = `acp-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
@@ -364,6 +394,86 @@ export class AcpStreamConnection implements ManagedConnection {
 
     if (method === "commands/list") {
       return { commands: this.cachedCommands };
+    }
+
+    if (method === "acp/capabilities") {
+      const caps = (this.initInfo?.agentCapabilities ?? {}) as Record<string, unknown>;
+      const mcpCaps = (caps.mcpCapabilities ?? {}) as Record<string, unknown>;
+      const meta = (caps._meta as { antigravity?: Record<string, unknown> } | undefined)?.antigravity ?? null;
+      return {
+        httpMcp: mcpCaps.http === true,
+        antigravityMeta: meta,
+        agentInfo: this.initInfo?.agentInfo ?? null,
+      };
+    }
+
+    if (method === "acp/auth_info") {
+      const rawMethods = Array.isArray(this.initInfo?.authMethods) ? this.initInfo!.authMethods : [];
+      const methods: ThreadAuthMethodInfo[] = rawMethods
+        .filter((m): m is { id: string; name?: string; description?: string } => typeof m?.id === "string" && m.id.length > 0)
+        .map((m) => ({
+          id: m.id,
+          name: typeof m.name === "string" && m.name ? m.name : m.id,
+          ...(typeof m.description === "string" && m.description ? { description: m.description } : {}),
+        }));
+      const authCaps = (this.initInfo?.agentCapabilities as { auth?: Record<string, unknown> } | undefined)?.auth;
+      const canLogout = Boolean(authCaps && "logout" in authCaps);
+      return { methods, canLogout };
+    }
+
+    if (method === "acp/authenticate") {
+      const methodId = typeof p.methodId === "string" ? p.methodId.trim() : "";
+      if (!methodId) throw Object.assign(new Error("methodId is required"), { statusCode: 400 });
+      await this.rpc.request("authenticate", { methodId });
+      return { ok: true };
+    }
+
+    if (method === "acp/auth_logout") {
+      const authCaps = (this.initInfo?.agentCapabilities as { auth?: Record<string, unknown> } | undefined)?.auth;
+      if (!authCaps || !("logout" in authCaps)) return { ok: false };
+      await this.rpc.request("auth/logout", {});
+      return { ok: true };
+    }
+
+    if (method === "acp/session_list") {
+      const sessionCaps = (
+        this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> } | undefined
+      )?.sessionCapabilities;
+      if (!sessionCaps || !("list" in sessionCaps)) return { supported: false, sessions: [] };
+      const cwd = typeof p.cwd === "string" && p.cwd ? p.cwd : undefined;
+      const res = (await this.rpc.request("session/list", cwd ? { cwd } : {})) as {
+        sessions?: Array<Record<string, unknown>>;
+      } | null;
+      return { supported: true, sessions: Array.isArray(res?.sessions) ? res.sessions : [] };
+    }
+
+    if (method === "acp/set_additional_dirs") {
+      const sid = (typeof p.sessionId === "string" && p.sessionId) || this.sessionId;
+      const dirs = Array.isArray(p.directories)
+        ? p.directories.filter((d): d is string => typeof d === "string" && d.length > 0).slice(0, 16)
+        : [];
+      const sessionCaps = (
+        this.initInfo?.agentCapabilities as { sessionCapabilities?: Record<string, unknown> } | undefined
+      )?.sessionCapabilities;
+      if (!sid || !sessionCaps || !("additionalDirectories" in sessionCaps)) return { ok: false };
+      try {
+        await this.rpc.request("session/set_config_option", {
+          sessionId: sid,
+          configId: "additionalDirectories",
+          value: dirs,
+        });
+        return { ok: true };
+      } catch {
+        try {
+          await this.rpc.request("session/update_additional_directories", {
+            sessionId: sid,
+            additionalDirectories: dirs,
+          });
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
     }
 
     if (method === "acp/session_fork") {
