@@ -79,11 +79,6 @@ function runtimeBuiltins(runtime: RuntimeId): SlashCommandItem[] {
   }
   return [
     {
-      name: "compact",
-      description: "压缩当前会话上下文",
-      source: "runtime",
-    },
-    {
       name: "plan",
       description: "先制定分步计划再动手",
       argument_hint: "[目标]",

@@ -241,6 +241,7 @@ function makeSdkManager(
   opts: {
     liveFrameIntervalMs?: number;
     dataDir?: string;
+    homeDir?: string;
     claudeSessionLoader?: () => Promise<MockClaudeSessions>;
   } = {},
 ) {
@@ -269,6 +270,7 @@ function makeSdkManager(
     adapters: { claude: adapter },
     liveFrameIntervalMs: 0,
     ...(opts.claudeSessionLoader ? { claudeSessionLoader: opts.claudeSessionLoader } : {}),
+    ...(opts.dataDir ? { homeDir: opts.homeDir ?? opts.dataDir } : {}),
     ...opts,
   });
 }
@@ -2024,6 +2026,59 @@ test("live subagent tasks join their transcript summaries by id", async () => {
   }
 });
 
+test("ACP session_info_update renames the thread in the database like Codex thread/name/updated", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
+  const adapter: RuntimeAdapter = {
+    ...antigravityAdapter,
+    defaultLaunch: (_db, spec) => ({ executable: "agy", args: [], env: {}, cwd: spec.workdir }),
+    spawnProcess: (_launch, rpcHandlers) => {
+      handlers = rpcHandlers;
+      let exited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exitedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        exited = r;
+      });
+      return {
+        child: { pid: 4300 },
+        conn: {
+          generation: 1,
+          handleChunk: () => {},
+          handleEnd: () => {},
+          close: () => exited({ code: 0, signal: "SIGTERM" }),
+          respond: () => {},
+          request: async (method: string) => {
+            if (method === "acp/session_new") return { sessionId: "agy-1" };
+            return {};
+          },
+        },
+        exited: exitedPromise,
+        stderrTail: () => "",
+        kill: () => exited({ code: 0, signal: "SIGTERM" }),
+      };
+    },
+  };
+  const manager = new ThreadManager(db, {
+    adapters: { antigravity: adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({
+      runtime: "antigravity",
+      name: "agy-origin",
+      workdir: dataDir,
+    });
+    handlers!.onNotification!("acp/session_update", {
+      sessionId: "agy-1",
+      update: { sessionUpdate: "session_info_update", title: "ACP 侧新标题" },
+    });
+    await waitFor(() => getThread(db, thread.id)?.name === "ACP 侧新标题", "rename persisted");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
 test("ACP launch passes --agent to the runtime CLI only when set", () => {
   // The launcher resolves the runtime executable through settings, so it needs
   // a real (in-memory) database.
@@ -2546,6 +2601,48 @@ test("forkThread uses the codex live connection and inherits isolation metadata"
     await manager.shutdown();
     cleanup();
     repo.cleanup();
+  }
+});
+
+test("forkThread resolves the live direct-mode Codex deadlock by forking first and parking the fork stopped", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const codex = codexFakeAdapter({ forkId: "cx-fork-live" });
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    // Direct mode: the live source holds the single-writer lock on the shared
+    // workdir — previously a hard 409 deadlock, because the provider session
+    // can ONLY be forked through that same live connection. Now the fork
+    // happens while live and the fork is parked stopped instead of spawned.
+    const source = await manager.createAndStartThread({
+      runtime: "codex",
+      name: "codex-direct",
+      workdir: dataDir,
+    });
+    const forked = await manager.forkThread(source.id, { native_fork: true });
+    assert.equal(forked.native, true);
+    assert.equal(getThread(db, forked.thread.id)?.provider_thread_id, "cx-fork-live");
+    assert.equal(forked.thread.state, "stopped", "the parked fork does not spawn");
+    assert.equal(forked.thread.worktree_path, null, "the fork stays in the shared workdir");
+    assert.equal(manager.isLive(forked.thread.id), false);
+    assert.equal(manager.isLive(source.id), true, "the source keeps running");
+    assert.ok(codex.requests().includes("thread/fork"), "the fork ran over the live connection");
+
+    // Resuming the parked fork while the source still holds the directory is a
+    // clear, actionable 409 instead of an impossible deadlock.
+    await assert.rejects(
+      () => manager.resumeThread(forked.thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+    await manager.stopThread(source.id);
+    await manager.resumeThread(forked.thread.id);
+    assert.equal(manager.isLive(forked.thread.id), true, "the fork wakes once the lock is free");
+  } finally {
+    await manager.shutdown();
+    cleanup();
   }
 });
 

@@ -290,6 +290,8 @@ export interface ThreadAuthMethodInfo {
   id: string;
   name: string;
   description?: string;
+  /** True when this method expects a pasted API key instead of a browser flow. */
+  apiKey?: boolean;
 }
 
 export interface ThreadAuthInfoResponse {
@@ -813,9 +815,11 @@ export function clipTail(text: string, max: number): { text: string; truncated: 
 
 export interface ThreadContextUsageResponse {
   thread_id: string;
-  /** False when the runtime cannot report usage (stopped thread, older CLI, unsupported engine). */
+  /** False when neither the live runtime nor local session transcripts report usage yet. */
   supported: boolean;
   usage: ThreadContextUsage | null;
+  /** Whether the snapshot came from a live runtime or was read offline from local transcripts. */
+  source?: "live" | "local";
 }
 
 // ---- MCP elicitation, account info & native review ----
@@ -916,7 +920,13 @@ export interface ThreadLiveFrame extends ThreadEvent {
 
 // ---- Runtime MCP servers & hot reload ----
 
-export type RuntimeMcpServerState = "connected" | "failed" | "needs-auth" | "pending" | "disabled";
+export type RuntimeMcpServerState =
+  | "connected"
+  | "configured"
+  | "failed"
+  | "needs-auth"
+  | "pending"
+  | "disabled";
 
 /** Connection state of one MCP server as reported by the live runtime. Never carries its config. */
 export interface RuntimeMcpServerStatus {
@@ -946,11 +956,13 @@ export interface RuntimeMcpServerConfig {
 
 export interface ThreadMcpServersResponse {
   thread_id: string;
-  /** False when the runtime cannot report MCP status (stopped thread, unsupported engine). */
+  /** False when neither the live runtime nor local CLI configs expose MCP servers. */
   supported: boolean;
   servers: RuntimeMcpServerStatus[];
   /** Set when the runtime supports MCP status but could not be queried right now. */
   error?: string;
+  /** Whether server entries came from a live runtime or were read offline from local config files. */
+  source?: "live" | "local";
 }
 
 export interface ThreadMcpServerActionResponse {

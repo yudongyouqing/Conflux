@@ -237,7 +237,10 @@ export interface RuntimeAdapter {
     rpcOptions?: RpcOptions,
   ): ManagedProcessLike;
 
-  initialize(conn: AdapterConnection): Promise<void>;
+  initialize(
+    conn: AdapterConnection,
+    ctx?: { runtimeVersion?: string | null },
+  ): Promise<void>;
 
   startThread(
     conn: AdapterConnection,
@@ -642,6 +645,12 @@ export interface RuntimeAdapter {
     conn: AdapterConnection,
     providerThreadId: string,
     upToId?: string | null,
+    opts?: {
+      /** Working directory the forked session should bind to (defaults to process cwd). */
+      cwd?: string;
+      /** Session context used to rebuild runtime MCP servers for the fork (ACP). */
+      ctx?: ManagedSessionContext;
+    },
   ): Promise<string | null>;
 
   interrupt(conn: AdapterConnection, providerThreadId: string, turnId: string): Promise<void>;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  ProviderSessionInfoResponse,
   ThreadAuthInfoResponse,
   ThreadContextUsageCategory,
   ThreadRateLimitInfo,
@@ -15,6 +16,9 @@ export type ContextUsageTone = "default" | "warning" | "danger";
 const WARNING_PERCENT = 75;
 const DANGER_PERCENT = 90;
 const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
+/** Orca-style hover intent timing: long enough that crossing the ring doesn't flash, short enough to feel instant. */
+const HOVER_OPEN_DELAY_MS = 150;
+const HOVER_CLOSE_DELAY_MS = 100;
 
 /** Ring color by how close the window is to full; the number beside it carries the same fact. */
 export function contextUsageTone(percent: number | null): ContextUsageTone {
@@ -136,10 +140,18 @@ function CategoryBar({ category, contextWindow }: { category: ThreadContextUsage
 
 interface ContextUsagePopoverProps {
   threadId: string;
-  /** False hides the pill entirely (thread stopped, or a runtime without usage reporting). */
+  /** False hides the pill entirely (e.g. non-interactive external sessions). */
   enabled: boolean;
+  /** Whether the runtime process is currently live (defaults to `enabled` for backward compat). */
+  live?: boolean;
+  /** Whether a stopped managed thread can be woken directly from this popover. */
+  canActivate?: boolean;
+  /** Wake/resume callback for stopped managed sessions. */
+  onActivate?: () => Promise<void>;
   /** Compaction must wait while a turn is running. */
   compactDisabled: boolean;
+  /** Runtime of the thread; only Claude/Codex support native compaction. */
+  runtime?: string | null;
 }
 
 /**
@@ -147,24 +159,58 @@ interface ContextUsagePopoverProps {
  * breakdown (token counters, category bars, session cost, rate-limit alerts)
  * and a one-click native compaction action.
  */
-export function ContextUsagePopover({ threadId, enabled, compactDisabled }: ContextUsagePopoverProps) {
+export function ContextUsagePopover({
+  threadId,
+  enabled,
+  live,
+  canActivate = false,
+  onActivate,
+  compactDisabled,
+  runtime = null,
+}: ContextUsagePopoverProps) {
+  const isLive = live ?? enabled;
   const usageQuery = useThreadContextUsage(threadId, enabled);
   const usage = usageQuery.data?.usage ?? null;
-  const supported = usageQuery.data?.supported ?? false;
+  const isLocalSnapshot = !isLive || usageQuery.data?.source === "local";
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const scheduleHoverOpen = useCallback(
+    (next: boolean) => {
+      if (pinned) return;
+      clearHoverTimer();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        setOpen(next);
+      }, next ? HOVER_OPEN_DELAY_MS : HOVER_CLOSE_DELAY_MS);
+    },
+    [pinned, clearHoverTimer],
+  );
   const [compactState, setCompactState] = useState<"idle" | "working">("idle");
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
+  const [activating, setActivating] = useState(false);
   // Account summary & plan rate limits (Codex account/read + Claude accountInfo).
   // Lazy-fetch when the popover opens so switching threads never fires extra RPCs.
-  const accountQuery = useThreadAccount(threadId, enabled && open, open);
+  const accountQuery = useThreadAccount(threadId, isLive && open, open);
   const account = accountQuery.data?.account ?? null;
   const accountLimits = accountQuery.data?.rate_limits ?? [];
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [authInfo, setAuthInfo] = useState<ThreadAuthInfoResponse | null>(null);
+  const [providerSession, setProviderSession] = useState<ProviderSessionInfoResponse | null>(null);
   const [authBusy, setAuthBusy] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [pendingLogin, setPendingLogin] = useState<{
@@ -173,13 +219,18 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     verificationUrl: string | null;
     userCode: string | null;
   } | null>(null);
+  // Drafts for API-key style methods (e.g. Codex `apiKey`): the key is typed
+  // here and only submitted with the explicit login click.
+  const [apiKeyDraft, setApiKeyDraft] = useState<Record<string, string>>({});
   const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
   const refetchUsageRef = useRef(usageQuery.refetch);
   refetchUsageRef.current = usageQuery.refetch;
   useEffect(() => {
     setAuthInfo(null);
+    setProviderSession(null);
     setAuthNotice(null);
     setPendingLogin(null);
+    setApiKeyDraft({});
   }, [threadId]);
   useEffect(() => {
     if (!open) return;
@@ -187,12 +238,27 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     void refetchUsageRef.current();
   }, [open, threadId]);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isLive) return;
     let cancelled = false;
     void api
       .getThreadAuthInfo(threadId)
       .then((res) => {
         if (!cancelled) setAuthInfo(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, threadId, isLive]);
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .getProviderSessionInfo(threadId)
+      .then((res) => {
+        if (!cancelled) setProviderSession(res);
       })
       .catch(() => {
         // non-fatal
@@ -207,7 +273,11 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     return () => window.clearInterval(timer);
   }, [open, alertCount]);
 
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    clearHoverTimer();
+    setPinned(false);
+    setOpen(false);
+  }, [clearHoverTimer]);
 
   const percent = usage?.percent_used ?? null;
   const tone = contextUsageTone(percent);
@@ -231,9 +301,40 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
     }
   };
 
-  if (!enabled || !usageQuery.data) return null;
-  if (!supported && !usage && !account && accountLimits.length === 0) return null;
+  const handleActivate = async () => {
+    if (!onActivate || activating) return;
+    setActivating(true);
+    setCompactError(null);
+    try {
+      await onActivate();
+    } catch (err) {
+      setCompactError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActivating(false);
+    }
+  };
 
+  /** API-key style login: the typed key rides the authenticate request body. */
+  const submitApiKeyLogin = (methodId: string, methodName: string, apiKey: string) => {
+    if (!apiKey.trim() || authBusy !== null) return;
+    setAuthBusy(methodId);
+    setAuthNotice(null);
+    setPendingLogin(null);
+    void api
+      .authenticateThread(threadId, methodId, apiKey.trim())
+      .then((r) => {
+        setApiKeyDraft((prev) => ({ ...prev, [methodId]: "" }));
+        setAuthNotice(r.ok ? `已使用 ${methodName} 登录` : "认证未完成");
+      })
+      .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+      .finally(() => setAuthBusy(null));
+  };
+
+  if (!enabled) return null;
+
+  // Only Claude and Codex expose a native compaction RPC; Antigravity/ACP
+  // threads would only ever see the button error out.
+  const supportsNativeCompact = runtime == null || runtime === "claude" || runtime === "codex";
   const categories = orderedCategories(usage?.categories).slice(0, 10);
   const usageRateLimits = usage?.rate_limits ?? [];
   const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
@@ -251,25 +352,33 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
         aria-label="上下文用量"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={
-          percent === null
-            ? "上下文用量"
-            : `上下文已使用 ${percent}%${usage?.context_window ? `（${formatTokenCount(usage.total_tokens)} / ${formatTokenCount(usage.context_window)} tokens）` : ""}`
-        }
-        onClick={() => setOpen((v) => !v)}
+        onMouseEnter={() => scheduleHoverOpen(true)}
+        onMouseLeave={() => scheduleHoverOpen(false)}
+        onClick={() => {
+          clearHoverTimer();
+          setOpen((prev) => {
+            const next = pinned ? !prev : true;
+            setPinned(next);
+            return next;
+          });
+        }}
         onKeyDown={(e) => {
           if (open) return;
           if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            clearHoverTimer();
+            setPinned(true);
             setOpen(true);
           }
         }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
-          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+        className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+          percent === null ? "w-7" : "gap-1 px-1.5"
+        } ${
+          open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
         }`}
       >
-        <svg aria-hidden="true" viewBox="0 0 18 18" className="h-[18px] w-[18px] -rotate-90">
-          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line" />
+        <svg aria-hidden="true" viewBox="0 0 18 18" className="h-4 w-4 shrink-0 -rotate-90">
+          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line-strong/80" />
           <circle
             cx="9"
             cy="9"
@@ -279,15 +388,31 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
             strokeLinecap="round"
             strokeDasharray={`${RING_CIRCUMFERENCE}`}
             strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
-            className={tone === "danger" ? "stroke-danger" : tone === "warning" ? "stroke-warning" : "stroke-accent"}
+            className={
+              percent === null
+                ? "stroke-ink-faint/40"
+                : tone === "danger"
+                  ? "stroke-danger"
+                  : tone === "warning"
+                    ? "stroke-warning"
+                    : "stroke-accent"
+            }
           />
         </svg>
-        <span
-          data-testid="context-usage-percent"
-          className={`tabular-nums ${tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"}`}
-        >
-          {percent === null ? "用量" : `${Math.round(percent)}%`}
-        </span>
+        {percent !== null && (
+          <span
+            data-testid="context-usage-percent"
+            className={`tabular-nums ${
+              tone === "danger"
+                ? "text-danger"
+                : tone === "warning"
+                  ? "text-warning"
+                  : "text-ink"
+            }`}
+          >
+            {Math.round(percent)}%
+          </span>
+        )}
       </button>
 
       <AnchoredPopover
@@ -299,34 +424,60 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
         align="right"
         width={320}
       >
+        <div
+          onMouseEnter={() => clearHoverTimer()}
+          onMouseLeave={() => scheduleHoverOpen(false)}
+        >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div
               data-testid="context-usage-headline"
               className={`text-base-plus font-semibold leading-tight tabular-nums ${
-                tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "text-ink"
+                percent === null
+                  ? "text-ink"
+                  : tone === "danger"
+                    ? "text-danger"
+                    : tone === "warning"
+                      ? "text-warning"
+                      : "text-ink"
               }`}
             >
-              {percent === null ? "用量未知" : `上下文已用 ${Math.round(percent)}%`}
+              {percent !== null
+                ? `上下文已用 ${Math.round(percent)}%`
+                : usage && usage.total_tokens > 0
+                  ? `已用 ${formatTokenCount(usage.total_tokens)} tokens`
+                  : "上下文用量"}
             </div>
             <div className="mt-0.5 text-2xs text-ink-muted">
               {usage
                 ? `${formatTokenCount(usage.total_tokens)} tokens${
                     usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
-                  }`
-                : "发送一条消息后开始统计"}
+                  }${isLocalSnapshot ? " · 本机记录" : ""}`
+                : "发送消息后自动统计"}
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="context-compact-btn"
-            disabled={compactDisabled || compactState === "working" || !usage}
-            onClick={() => void handleCompact()}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
-          >
-            <Minimize2 className="h-3 w-3" />
-            {compactState === "working" ? "压缩中…" : "压缩上下文"}
-          </button>
+          {!isLive && canActivate && onActivate ? (
+            <button
+              type="button"
+              data-testid="context-activate-btn"
+              disabled={activating}
+              onClick={() => void handleActivate()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              {activating ? "连接中…" : "连接会话"}
+            </button>
+          ) : supportsNativeCompact ? (
+            <button
+              type="button"
+              data-testid="context-compact-btn"
+              disabled={!isLive || compactDisabled || compactState === "working" || !usage}
+              onClick={() => void handleCompact()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              <Minimize2 className="h-3 w-3" />
+              {compactState === "working" ? "压缩中…" : "压缩上下文"}
+            </button>
+          ) : null}
         </div>
 
         {compactError && (
@@ -391,44 +542,85 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
                 })}
               </div>
             )}
-            {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
-              <div className="space-y-1.5 pt-1" data-testid="context-acp-auth-controls">
+          </div>
+        )}
+
+        {/* Login / logout controls are independent of the account row: a logged-out
+            user (account === null, no rate limits) still needs to see them. */}
+        {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
+          <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-acp-auth-controls">
                 <div className="flex flex-wrap items-center gap-1">
-                  {authInfo.methods.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      data-testid={`acp-auth-login-${m.id}`}
-                      disabled={authBusy !== null}
-                      title={m.description ?? `使用 ${m.name} 认证`}
-                      onClick={() => {
-                        setAuthBusy(m.id);
-                        setAuthNotice(null);
-                        setPendingLogin(null);
-                        void api
-                          .authenticateThread(threadId, m.id)
-                          .then((r) => {
-                            if (r.auth_url || r.verification_url || r.user_code || r.login_id) {
-                              setPendingLogin({
-                                loginId: r.login_id ?? null,
-                                authUrl: r.auth_url ?? null,
-                                verificationUrl: r.verification_url ?? null,
-                                userCode: r.user_code ?? null,
-                              });
-                              setAuthNotice(r.user_code ? `请在浏览器输入验证码 ${r.user_code}` : `已生成 ${m.name} 登录链接`);
-                            } else {
-                              setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成");
+                  {authInfo.methods.map((m) =>
+                    m.apiKey || m.id === "apiKey" ? (
+                      <span
+                        key={m.id}
+                        className="inline-flex h-5 items-center gap-1"
+                        data-testid={`acp-auth-apikey-${m.id}`}
+                      >
+                        <input
+                          type="password"
+                          aria-label={`${m.name} 密钥`}
+                          value={apiKeyDraft[m.id] ?? ""}
+                          onChange={(e) =>
+                            setApiKeyDraft((prev) => ({ ...prev, [m.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && (apiKeyDraft[m.id] ?? "").trim()) {
+                              e.preventDefault();
+                              submitApiKeyLogin(m.id, m.name, (apiKeyDraft[m.id] ?? "").trim());
                             }
-                          })
-                          .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
-                          .finally(() => setAuthBusy(null));
-                      }}
-                      className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
-                    >
-                      <KeyRound className="h-2.5 w-2.5" />
-                      {m.name}
-                    </button>
-                  ))}
+                          }}
+                          placeholder={m.description ?? "粘贴 API Key"}
+                          className="h-5 w-36 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          data-testid={`acp-auth-login-${m.id}`}
+                          disabled={authBusy !== null || !(apiKeyDraft[m.id] ?? "").trim()}
+                          title={m.description ?? `使用 ${m.name} 认证`}
+                          onClick={() => submitApiKeyLogin(m.id, m.name, (apiKeyDraft[m.id] ?? "").trim())}
+                          className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                        >
+                          <KeyRound className="h-2.5 w-2.5" />
+                          {m.name}
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`acp-auth-login-${m.id}`}
+                        disabled={authBusy !== null}
+                        title={m.description ?? `使用 ${m.name} 认证`}
+                        onClick={() => {
+                          setAuthBusy(m.id);
+                          setAuthNotice(null);
+                          setPendingLogin(null);
+                          void api
+                            .authenticateThread(threadId, m.id)
+                            .then((r) => {
+                              if (r.auth_url || r.verification_url || r.user_code || r.login_id) {
+                                setPendingLogin({
+                                  loginId: r.login_id ?? null,
+                                  authUrl: r.auth_url ?? null,
+                                  verificationUrl: r.verification_url ?? null,
+                                  userCode: r.user_code ?? null,
+                                });
+                                setAuthNotice(r.user_code ? `请在浏览器输入验证码 ${r.user_code}` : `已生成 ${m.name} 登录链接`);
+                              } else {
+                                setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成");
+                              }
+                            })
+                            .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                            .finally(() => setAuthBusy(null));
+                        }}
+                        className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                      >
+                        <KeyRound className="h-2.5 w-2.5" />
+                        {m.name}
+                      </button>
+                    ),
+                  )}
                   {authInfo.can_logout && (
                     <button
                       type="button"
@@ -498,8 +690,6 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
                 )}
                 {authNotice && <div className="text-2xs text-ink-faint">{authNotice}</div>}
               </div>
-            )}
-          </div>
         )}
 
         {usage && (
@@ -558,6 +748,33 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
             )}
           </>
         )}
+
+        {providerSession?.supported && (providerSession.info || (providerSession.sessions?.length ?? 0) > 0) && (
+          <div
+            data-testid="context-provider-session"
+            className="mt-3 space-y-1 border-t border-line pt-2.5 text-2xs text-ink-muted"
+          >
+            <div className="font-medium text-ink-muted">官方会话元信息</div>
+            {providerSession.info && (
+              <div className="space-y-0.5">
+                {(providerSession.info.custom_title || providerSession.info.summary) && (
+                  <div className="truncate text-ink">
+                    {providerSession.info.custom_title || providerSession.info.summary}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-ink-faint">
+                  <span>{providerSession.info.session_id.slice(0, 12)}</span>
+                  {providerSession.info.git_branch && <span>⎇ {providerSession.info.git_branch}</span>}
+                  {providerSession.info.tag && <span>#{providerSession.info.tag}</span>}
+                </div>
+              </div>
+            )}
+            {!providerSession.info && providerSession.sessions && providerSession.sessions.length > 0 && (
+              <div className="text-ink-faint">发现 {providerSession.sessions.length} 条原会话记录</div>
+            )}
+          </div>
+        )}
+        </div>
       </AnchoredPopover>
     </>
   );

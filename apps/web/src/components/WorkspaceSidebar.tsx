@@ -232,6 +232,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return map;
   }, [cliProbes]);
 
+  // Generic ACP joins the quick launcher only when its CLI is actually probed.
+  const quickLaunchRuntimes = useMemo(
+    () =>
+      probeByRuntime.get("acp")?.available
+        ? [...QUICK_LAUNCH_RUNTIMES, { id: "acp" as RuntimeId, slug: "acp", label: "ACP Agent" }]
+        : QUICK_LAUNCH_RUNTIMES,
+    [probeByRuntime],
+  );
+
   useEffect(() => {
     if (!openMenuDirKey && !openQuickLaunchDirKey) return;
     const onPointerDown = (e: Event) => {
@@ -318,7 +327,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     const matching = needle ? meaningful.filter(t => {
       const pr = sessionPr(t);
       return [t.name, t.workdir, t.project_name, t.worktree_branch, t.base_branch,
-        runtimeBaseLabel(t.runtime), t.runtime, t.source_variant, pr && "PR #" + pr]
+        runtimeBaseLabel(t.runtime), t.runtime, t.source_variant, t.tag, pr && "PR #" + pr]
         .some(value => value?.toLowerCase().includes(needle));
     }) : meaningful;
     if (nodeFilter === "all") return matching;
@@ -345,7 +354,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         t.name.toLowerCase().includes(needle) ||
         (t.workdir ?? "").toLowerCase().includes(needle);
       return (archivedQuery.data?.threads ?? []).filter(
-        (t) => t.archived === true && needleMatch(t) && (nodeFilter === "all" || nodeFilter === "local" ? !t.remote_node_id : t.remote_node_id === nodeFilter),
+        (t) =>
+          t.archived === true &&
+          needleMatch(t) &&
+          (nodeFilter === "all"
+            ? true
+            : nodeFilter === "local"
+              ? !t.remote_node_id
+              : t.remote_node_id === nodeFilter),
       );
     }
     if (filter === "locked") {
@@ -405,18 +421,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
 
   // Server-driven verdict only: the filter bar keeps its clean labels and only
-  // needs to know whether locked / pending-approval states exist at all.
+  // needs to know whether locked / pending-approval states exist at all. The
+  // badges reflect the ACTIVE node scope, not the unfiltered thread list.
   const { totalLockedCount, totalApprovalCount } = useMemo(() => {
     let locked = 0;
     let approval = 0;
-    for (const t of threads) {
+    for (const t of scopedThreads) {
       if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
         locked++;
       }
       if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
     }
     return { totalLockedCount: locked, totalApprovalCount: approval };
-  }, [threads, pendingCallThreadIds]);
+  }, [scopedThreads, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
@@ -662,11 +679,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
 
-        {/* 5-Way Compact Filter (在线 / 已锁 / 通话 / 待批 / 归档) */}
+        {/* 5-Way Compact Filter (全部 / 已锁 / 通话 / 待批 / 归档) */}
         <div className="grid grid-cols-5 gap-1 px-3 pb-2">
           {(
             [
-              { id: "all", label: "在线", accent: false, dot: false },
+              { id: "all", label: "全部", accent: false, dot: false },
               { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
               { id: "calling", label: "通话", accent: false, dot: false },
               { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
@@ -917,7 +934,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">
                           快速新建会话
                         </div>
-                        {QUICK_LAUNCH_RUNTIMES.map((rt) => {
+                        {quickLaunchRuntimes.map((rt) => {
                           const probe = probeByRuntime.get(rt.id);
                           const unavailable = probe !== undefined && probe.available === false;
                           const itemBusyKey = `${dirKey}:${rt.id}`;

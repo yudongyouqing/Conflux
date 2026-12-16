@@ -95,6 +95,23 @@ test("listThreadSlashCommands merges live runtime commands, enabled scoped skill
     assert.equal(codexCompact.native_rpc, true);
     assert.equal(codexRes.commands.some((c) => c.name === "codex-bench"), true);
     assert.equal(codexRes.commands.some((c) => c.name === "proj-a-audit"), false);
+
+    // Antigravity / generic ACP runtimes have no native compaction RPC:
+    // autocomplete must not advertise /compact there.
+    for (const runtime of ["antigravity", "acp"] as const) {
+      const res = listThreadSlashCommands(db, {
+        id: `thr-${runtime}`,
+        runtime,
+        project_id: idA,
+        workdir: projA,
+      }, { homeDir: home });
+      assert.equal(
+        res.commands.some((c) => c.name === "compact"),
+        false,
+        `${runtime} must not advertise /compact`,
+      );
+      assert.equal(res.commands.some((c) => c.name === "plan"), true);
+    }
   } finally {
     cleanup();
     rmSync(home, { recursive: true, force: true });

@@ -105,6 +105,19 @@ test("updater artifacts are signed at bundle time and capabilities grant updater
   const caps = JSON.parse(read("apps/desktop-tauri/src-tauri/capabilities/default.json"));
   assert.ok(caps.permissions.includes("updater:default"), "updater:default permission");
   assert.ok(caps.permissions.includes("process:default"), "process:default permission");
+  assert.ok(caps.permissions.includes("allow-conflux-commands"), "allow-conflux-commands app ACL permission");
+  const appPerms = JSON.parse(read("apps/desktop-tauri/src-tauri/permissions/conflux-commands.json"));
+  const allowed = appPerms.permission?.find((p) => p.identifier === "allow-conflux-commands")?.commands?.allow ?? [];
+  for (const cmd of [
+    "pick_directory",
+    "show_window",
+    "set_native_theme",
+    "updater_get_status",
+    "updater_check",
+    "updater_download_and_install",
+  ]) {
+    assert.ok(allowed.includes(cmd), `allow-conflux-commands must include ${cmd}`);
+  }
   const cargo = read("apps/desktop-tauri/src-tauri/Cargo.toml");
   assert.match(cargo, /tauri-plugin-updater\s*=\s*"2"/);
   assert.match(cargo, /tauri-plugin-process\s*=\s*"2"/);

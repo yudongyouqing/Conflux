@@ -91,6 +91,7 @@ import {
   type ClaudeSdkSessionModule,
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
+import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
@@ -98,6 +99,7 @@ import {
   getDiscoveredDefaultEffort,
   getDiscoveredDefaultModel,
   getDiscoveredModelOptions,
+  probeLocalClisAsync,
   recordDiscoveredRuntimeModels,
 } from "../cli-probe.js";
 import { ensureProjectForDir, getProject } from "../projects.js";
@@ -114,6 +116,7 @@ import {
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
 import { getMicaBridge } from "../mica/watcher.js";
+import { isTestRun } from "../managed-claude/prewarm.js";
 import { computeThreadLive } from "./live.js";
 import {
   appendThreadEvent,
@@ -259,6 +262,12 @@ export interface ThreadManagerOptions {
    * here so no real CLI is ever spawned or scanned.
    */
   claudeSessionLoader?: () => Promise<ClaudeSdkSessionModule>;
+  /**
+   * Override user home directory when reading offline CLI transcripts and local
+   * MCP configs. Defaults to `os.homedir()`; tests pass a temp dir to isolate
+   * from host-level CLI configs.
+   */
+  homeDir?: string | null;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -1412,29 +1421,42 @@ export class ThreadManager {
     return "已触发 Codex 原生上下文压缩 (/compact)";
   }
 
-  /** Latest context usage; asks the runtime when it can answer, else reports what notifications carried. */
+  /** Latest context usage; asks the live runtime when available, else reads the local CLI transcript on disk. */
   async getContextUsage(threadId: string): Promise<ThreadContextUsageResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
-    if (!live) return { thread_id: threadId, supported: false, usage: null };
-    if (live.adapter.getContextUsage) {
-      const queried = await live.adapter
-        .getContextUsage(live.proc.conn, live.providerThreadId)
-        .catch(() => null);
-      if (queried && this.live.get(threadId) === live) {
-        const before = JSON.stringify(live.contextUsage);
-        this.applyContextUsage(live, queried);
-        if (JSON.stringify(live.contextUsage) !== before) {
-          this.publishUsageFrame(live);
+    if (live) {
+      if (live.adapter.getContextUsage) {
+        const queried = await live.adapter
+          .getContextUsage(live.proc.conn, live.providerThreadId)
+          .catch(() => null);
+        if (queried && this.live.get(threadId) === live) {
+          const before = JSON.stringify(live.contextUsage);
+          this.applyContextUsage(live, queried);
+          if (JSON.stringify(live.contextUsage) !== before) {
+            this.publishUsageFrame(live);
+          }
         }
       }
+      if (live.contextUsage !== null) {
+        return {
+          thread_id: threadId,
+          supported: true,
+          usage: live.contextUsage,
+        };
+      }
     }
-    return {
-      thread_id: threadId,
-      supported: live.contextUsage !== null,
-      usage: live.contextUsage,
-    };
+    const offline = readOfflineContextUsage(thread, { homeDir: this.opts.homeDir });
+    if (offline) {
+      return {
+        thread_id: threadId,
+        supported: true,
+        usage: offline,
+        source: "local",
+      };
+    }
+    return { thread_id: threadId, supported: false, usage: null };
   }
 
   /** Account summary and plan rate limits of the live session's runtime. */
@@ -2248,29 +2270,62 @@ export class ThreadManager {
     return { ok: true, applied_live: appliedLive, thread: decorated };
   }
 
-  /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
+  /** Merge & persist runtime SDK config fields (e.g. Claude 1M context beta) on a thread. */
+  updateThreadSdkConfig(
+    threadId: string,
+    patch: Partial<ThreadSdkConfig>,
+  ): { ok: true; thread: AgentThread } {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const merged: Record<string, unknown> = { ...(thread.sdk_config ?? {}), ...(patch ?? {}) };
+    const validated = sanitizeSdkConfig(merged, {
+      readOnly: isReadOnlyDelegatedThread(this.db, thread),
+      runtime: thread.runtime,
+    });
+    const updated = updateThread(this.db, threadId, { sdk_config: validated })!;
+    const decorated = this.decorateThread(updated);
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: decorated.project_id,
+      thread_id: threadId,
+      payload: { action: "sdk_config_updated", thread: decorated },
+    });
+    return { ok: true, thread: decorated };
+  }
+
+  /** MCP server connection states of the live session, or locally configured servers when offline. Never returns secrets. */
   async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
-    if (!live || !live.adapter.mcpStatus) {
-      return { thread_id: threadId, supported: false, servers: [] };
+    if (live && live.adapter.mcpStatus) {
+      try {
+        const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+        if (servers !== null) {
+          return {
+            thread_id: threadId,
+            supported: true,
+            servers,
+          };
+        }
+      } catch (err) {
+        if (!isUnsupportedSdkMethod(err)) {
+          // The surface exists but the runtime could not answer: say so rather
+          // than pretending the session has no servers.
+          return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
+        }
+      }
     }
-    try {
-      const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+    const offlineServers = readOfflineMcpServers(thread, { homeDir: this.opts.homeDir });
+    if (offlineServers.length > 0) {
       return {
         thread_id: threadId,
-        supported: servers !== null,
-        servers: servers ?? [],
+        supported: true,
+        servers: offlineServers,
+        source: "local",
       };
-    } catch (err) {
-      if (isUnsupportedSdkMethod(err)) {
-        return { thread_id: threadId, supported: false, servers: [] };
-      }
-      // The surface exists but the runtime could not answer: say so rather
-      // than pretending the session has no servers.
-      return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
     }
+    return { thread_id: threadId, supported: false, servers: [] };
   }
 
   private attachmentReferenced(threadId: string): (file: string) => boolean {
@@ -2942,6 +2997,19 @@ export class ThreadManager {
     // forking the provider session, so a refused fork cannot orphan one.
     const nextName =
       opts.name?.trim().slice(0, 120) || `${source.name} (fork)`.slice(0, 120);
+    const liveSource = this.live.get(threadId) ?? null;
+    // A live direct-mode Codex or ACP/Antigravity source holds the single-writer
+    // lock on the shared workdir, yet its provider session can only be forked
+    // through that same live connection — "stop the source first" would make a
+    // native fork impossible. Fork while live, then park the fork stopped (no
+    // spawn): it only becomes a writer — and re-checks the lock — when resumed.
+    const parkedDirectLiveFork =
+      !source.worktree_path &&
+      source.runtime !== "claude" &&
+      opts.native_fork !== false &&
+      Boolean(source.provider_thread_id) &&
+      liveSource !== null &&
+      typeof liveSource.adapter.forkProviderSession === "function";
     let workdir = source.workdir;
     let worktreePath: string | null = null;
     let worktreeBranch: string | null = null;
@@ -2954,7 +3022,7 @@ export class ThreadManager {
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
-    } else {
+    } else if (!parkedDirectLiveFork) {
       assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
     }
 
@@ -2972,18 +3040,27 @@ export class ThreadManager {
         } catch (err) {
           logSessionSyncFailure("fork", source.id, err);
         }
-      } else if (source.runtime === "codex") {
-        const live = this.live.get(threadId);
-        if (live?.adapter.forkProviderSession) {
-          try {
-            forkedProviderId = await live.adapter.forkProviderSession(
-              live.proc.conn,
-              live.providerThreadId,
-              upTo || null,
-            );
-          } catch (err) {
-            logSessionSyncFailure("fork", source.id, err);
-          }
+      } else if (liveSource?.adapter.forkProviderSession) {
+        // Codex `thread/fork` and ACP `session/fork` both need the live
+        // connection; the ACP fork also carries cwd + the Conflux MCP servers
+        // so the forked session keeps the same tools instead of falling back
+        // to process.cwd() with an empty server list.
+        try {
+          forkedProviderId = await liveSource.adapter.forkProviderSession(
+            liveSource.proc.conn,
+            liveSource.providerThreadId,
+            upTo || null,
+            {
+              cwd: workdir,
+              ctx: {
+                db: this.db,
+                threadId: source.id,
+                httpBaseUrl: process.env.CONFLUX_HTTP_URL?.trim() || null,
+              },
+            },
+          );
+        } catch (err) {
+          logSessionSyncFailure("fork", source.id, err);
         }
       }
     }
@@ -2993,7 +3070,9 @@ export class ThreadManager {
       name: nextName,
       kind: "managed",
       runtime: source.runtime,
-      state: "idle",
+      // A parked direct-mode fork stays stopped: spawning it would take the
+      // very writer lock the still-live source holds.
+      state: parkedDirectLiveFork ? "stopped" : "idle",
       approval_mode: source.approval_mode,
       workdir,
       worktree_path: worktreePath,
@@ -3015,18 +3094,32 @@ export class ThreadManager {
       parent_thread_id: source.id,
     });
 
-    try {
-      // A native fork resumes the forked provider session; a fresh thread starts one.
-      await this.spawnAndAttach(forked, Boolean(forkedProviderId));
-    } catch (err) {
-      updateThread(this.db, forked.id, { state: "error" });
-      if (worktreePath) {
-        const project = source.project_id ? getProject(this.db, source.project_id) : null;
-        if (project?.root_path) {
-          cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+    if (parkedDirectLiveFork) {
+      // Deliberately not spawned: the fork resumes (and takes the directory
+      // lock) only when the user resumes it after stopping the source.
+      logger.info(
+        {
+          threadId: forked.id,
+          sourceThreadId: source.id,
+          runtime: source.runtime,
+          providerThreadId: forkedProviderId,
+        },
+        "direct-mode live fork parked stopped (source still live)",
+      );
+    } else {
+      try {
+        // A native fork resumes the forked provider session; a fresh thread starts one.
+        await this.spawnAndAttach(forked, Boolean(forkedProviderId));
+      } catch (err) {
+        updateThread(this.db, forked.id, { state: "error" });
+        if (worktreePath) {
+          const project = source.project_id ? getProject(this.db, source.project_id) : null;
+          if (project?.root_path) {
+            cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+          }
         }
+        throw err;
       }
-      throw err;
     }
 
     const updated = this.decorateThread(getThread(this.db, forked.id)!);
@@ -3826,7 +3919,24 @@ export class ThreadManager {
     };
 
     try {
-      await adapter.initialize(proc.conn);
+      // Adapters may want the CLI's own version in their initialize handshake
+      // (Antigravity reports it as clientInfo.runtimeVersion). Only the ACP
+      // family reads it, so only they pay the (cached, async) CLI probe —
+      // and never under tests, where subprocess probes would slow every spawn.
+      let runtimeVersion: string | null = null;
+      if (
+        (thread.runtime === "antigravity" || thread.runtime === "acp") &&
+        !isTestRun()
+      ) {
+        try {
+          runtimeVersion =
+            (await probeLocalClisAsync(this.db)).find((p) => p.runtime === thread.runtime)
+              ?.version ?? null;
+        } catch {
+          runtimeVersion = null;
+        }
+      }
+      await adapter.initialize(proc.conn, runtimeVersion ? { runtimeVersion } : undefined);
       const sessionCtx = {
         db: this.db,
         threadId: thread.id,
@@ -4219,6 +4329,36 @@ export class ThreadManager {
               thread_id: updated.id,
               payload: { action: "renamed", thread: this.decorateThread(updated) },
             });
+          }
+        }
+      }
+    }
+
+    // ACP `session_info_update` titles are the same provider-side rename: the
+    // ephemeral status frame still streams to the timeline, but the title also
+    // persists to the thread row (matching Codex thread/name/updated).
+    if (method === "acp/session_update" && this.db.open) {
+      const update =
+        params && typeof params === "object" && !Array.isArray(params)
+          ? (params as { update?: unknown }).update
+          : null;
+      const rec = update && typeof update === "object" && !Array.isArray(update)
+        ? (update as Record<string, unknown>)
+        : null;
+      if (rec?.sessionUpdate === "session_info_update") {
+        const nextName = typeof rec.title === "string" ? rec.title.trim().slice(0, 200) : "";
+        if (nextName) {
+          const current = getThread(this.db, live.threadId);
+          if (current && current.name !== nextName) {
+            const updated = updateThread(this.db, live.threadId, { name: nextName });
+            if (updated) {
+              publishLiveEvent({
+                type: "thread.updated",
+                project_id: updated.project_id,
+                thread_id: updated.id,
+                payload: { action: "renamed", thread: this.decorateThread(updated) },
+              });
+            }
           }
         }
       }

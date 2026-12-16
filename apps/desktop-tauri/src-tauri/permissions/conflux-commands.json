@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/permission-schema.json",
+  "permission": [
+    {
+      "identifier": "allow-conflux-commands",
+      "description": "Allow Conflux desktop bridge commands from the local server WebView",
+      "commands": {
+        "allow": [
+          "pick_directory",
+          "show_window",
+          "set_native_theme",
+          "updater_get_status",
+          "updater_check",
+          "updater_download_and_install"
+        ]
+      }
+    }
+  ]
+}

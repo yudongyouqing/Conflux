@@ -668,6 +668,12 @@ export const codexAdapter: RuntimeAdapter = {
       methods: [
         { id: "chatgpt", name: "ChatGPT OAuth", description: "通过浏览器登录 ChatGPT / Codex 账号" },
         { id: "chatgptDeviceCode", name: "设备码登录", description: "在任意设备输入一次性验证码完成登录" },
+        {
+          id: "apiKey",
+          name: "API Key",
+          description: "直接粘贴 OPENAI_API_KEY 完成登录（不经过浏览器）",
+          apiKey: true,
+        },
       ],
       canLogout: true,
     };

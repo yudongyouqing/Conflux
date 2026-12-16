@@ -10,7 +10,6 @@ import {
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import {
-  Brain,
   ChevronRight,
   Cpu,
   FolderOpen,
@@ -23,6 +22,7 @@ import {
 } from "lucide-react";
 import { pathKey } from "../picker-utils";
 import { api } from "../api";
+import { ModelEffortSelect } from "./ModelEffortSelect";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph } from "./brand-icons";
 import { isMacPlatform } from "./CommandPalette";
@@ -43,6 +43,13 @@ const PRIMARY_RUNTIMES: Array<{ id: RuntimeId; title: string }> = [
   { id: "codex", title: "Codex" },
   { id: "antigravity", title: "Antigravity" },
 ];
+
+/** Generic ACP joins the engine picker only when its CLI is actually probed. */
+function engineChoicesFor(cliProbes: CliProbeEntry[]): Array<{ id: RuntimeId; title: string }> {
+  return cliProbes.some((p) => p.runtime === "acp" && p.available)
+    ? [...PRIMARY_RUNTIMES, { id: "acp" as RuntimeId, title: "ACP Agent" }]
+    : PRIMARY_RUNTIMES;
+}
 
 export function NewWorkspaceModal({
   open,
@@ -108,7 +115,7 @@ export function NewWorkspaceModal({
     setShowAdvanced(false);
     const firstDir = defaultDir?.trim() || projects[0]?.root_path || "";
     setWorkdir(firstDir);
-    const available = PRIMARY_RUNTIMES.find((r) =>
+    const available = engineChoicesFor(cliProbes).find((r) =>
       cliProbes.some((p) => p.runtime === r.id && p.available),
     );
     const pickedRuntime = available?.id ?? "claude";
@@ -155,6 +162,7 @@ export function NewWorkspaceModal({
 
   if (!open) return null;
 
+  const engineChoices = engineChoicesFor(cliProbes);
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
   // Claude (--agent) and Antigravity (agy acp --agent) select a main agent by
   // name; the definitions live in the runtime's own config, so this is a free
@@ -213,7 +221,7 @@ export function NewWorkspaceModal({
         ...(runtime === "claude" && maxTurns.trim() ? { max_turns: Number(maxTurns.trim()) } : {}),
         ...(runtime === "claude" && fallbackModel.trim() ? { fallback_model: fallbackModel.trim() } : {}),
         ...(runtime === "claude" && thinkingDisplay ? { thinking_display: thinkingDisplay } : {}),
-        ...(runtime !== "codex" && allExtraDirs.length > 0 ? { additional_dirs: allExtraDirs } : {}),
+        ...(allExtraDirs.length > 0 ? { additional_dirs: allExtraDirs } : {}),
         ...(sandboxEnabled ? { sandbox_enabled: true } : {}),
         ...(runtime === "claude"
           ? (() => {
@@ -279,8 +287,8 @@ export function NewWorkspaceModal({
           {/* Engine Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">引擎</label>
-            <div className="grid grid-cols-3 gap-2">
-              {PRIMARY_RUNTIMES.map((item) => {
+            <div className={`grid gap-2 ${engineChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}>
+              {engineChoices.map((item) => {
                 const probe = cliProbes.find((p) => p.runtime === item.id);
                 const selected = runtime === item.id;
                 return (
@@ -524,37 +532,26 @@ export function NewWorkspaceModal({
                       return (
                         <div className="flex flex-wrap items-center gap-1.5">
                           {probeModels.length > 0 && (
-                            <PillSelect
-                              ariaLabel="选择模型"
+                            <ModelEffortSelect
+                              testId="new-workspace-model-select"
+                              ariaLabel="选择模型与思考强度"
                               placement="bottom"
                               icon={<Cpu className="h-3.5 w-3.5" />}
-                              options={probeModels.map((m) => ({
-                                value: m,
-                                label: optById.get(m)?.name ?? m,
-                              }))}
-                              value={effModelId}
-                              onChange={(nextBase) => {
+                              options={probeModels.map((m) => {
+                                const opt = optById.get(m);
+                                return {
+                                  value: m,
+                                  label: opt?.name ?? m,
+                                  efforts: opt?.efforts,
+                                  defaultEffort: opt?.default_effort ?? activeProbe?.default_effort ?? null,
+                                };
+                              })}
+                              modelValue={effModelId}
+                              effortValue={displayedEffort}
+                              onChange={(nextBase, nextEffort) => {
                                 setModel(nextBase);
-                                const nextOpt = nextBase ? optById.get(nextBase) : undefined;
-                                if (effort && nextOpt?.efforts && !nextOpt.efforts.includes(effort)) {
-                                  setEffort("");
-                                }
+                                setEffort(nextEffort);
                               }}
-                            />
-                          )}
-                          {effortLevels.length > 0 && (
-                            <PillSelect
-                              testId="new-workspace-effort-select"
-                              ariaLabel="思考强度"
-                              title="思考强度"
-                              placement="bottom"
-                              icon={<Brain className="h-3.5 w-3.5" />}
-                              options={effortLevels.map((lvl) => ({
-                                value: lvl,
-                                label: lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1),
-                              }))}
-                              value={displayedEffort}
-                              onChange={(nextEffort) => setEffort(nextEffort)}
                             />
                           )}
                           <PillSelect
@@ -625,21 +622,20 @@ export function NewWorkspaceModal({
                         maxLength={128}
                         className="h-8 w-40 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
                       />
-                      <select
-                        data-testid="new-workspace-thinking-display-select"
+                      <PillSelect
+                        testId="new-workspace-thinking-display-select"
+                        ariaLabel="思考显示"
+                        placement="bottom"
+                        options={[
+                          { value: "", label: "思考显示：默认" },
+                          { value: "summarized", label: "思考显示：摘要" },
+                          { value: "omitted", label: "思考显示：隐藏" },
+                        ]}
                         value={thinkingDisplay}
-                        onChange={(e) =>
-                          setThinkingDisplay(
-                            e.target.value as "" | "summarized" | "omitted" | "highlights",
-                          )
+                        onChange={(next) =>
+                          setThinkingDisplay(next as "" | "summarized" | "omitted" | "highlights")
                         }
-                        className="h-8 rounded-xl border border-line-strong/80 bg-surface px-2 text-xs text-ink focus:border-ink focus:outline-none"
-                      >
-                        <option value="">思考显示：默认</option>
-                        <option value="summarized">思考显示：摘要</option>
-                        <option value="omitted">思考显示：隐藏</option>
-                        <option value="highlights">思考显示：要点</option>
-                      </select>
+                      />
                       <button
                         type="button"
                         data-testid="new-workspace-1m-toggle"
@@ -693,29 +689,27 @@ export function NewWorkspaceModal({
                   <div>
                     <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
                       <FolderOpen className="h-3 w-3" />
-                      {runtime === "codex" ? "运行时沙箱（可选）" : "附加目录与沙箱（可选）"}
+                      附加目录与沙箱（可选）
                     </label>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {runtime !== "codex" && (
-                        <input
-                          type="text"
-                          data-testid="new-workspace-extra-dir-input"
-                          value={extraDirDraft}
-                          onChange={(e) => setExtraDirDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && extraDirDraft.trim()) {
-                              e.preventDefault();
-                              const dir = extraDirDraft.trim();
-                              if (!extraDirs.includes(dir) && extraDirs.length < 16) {
-                                setExtraDirs([...extraDirs, dir]);
-                              }
-                              setExtraDirDraft("");
+                      <input
+                        type="text"
+                        data-testid="new-workspace-extra-dir-input"
+                        value={extraDirDraft}
+                        onChange={(e) => setExtraDirDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && extraDirDraft.trim()) {
+                            e.preventDefault();
+                            const dir = extraDirDraft.trim();
+                            if (!extraDirs.includes(dir) && extraDirs.length < 16) {
+                              setExtraDirs([...extraDirs, dir]);
                             }
-                          }}
-                          placeholder="附加工作目录绝对路径，回车添加"
-                          className="h-8 min-w-48 flex-1 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
-                        />
-                      )}
+                            setExtraDirDraft("");
+                          }
+                        }}
+                        placeholder="附加工作目录绝对路径，回车添加"
+                        className="h-8 min-w-48 flex-1 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                      />
                       <button
                         type="button"
                         data-testid="new-workspace-sandbox-toggle"
@@ -732,7 +726,7 @@ export function NewWorkspaceModal({
                         {sandboxEnabled ? "沙箱已开启" : "沙箱"}
                       </button>
                     </div>
-                    {runtime !== "codex" && extraDirs.length > 0 && (
+                    {extraDirs.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1" data-testid="new-workspace-extra-dir-chips">
                         {extraDirs.map((dir) => (
                           <button
@@ -750,7 +744,7 @@ export function NewWorkspaceModal({
                     )}
                     <p className="mt-1 text-2xs text-ink-faint">
                       {runtime === "codex"
-                        ? "开启沙箱后 Codex 以 workspace-write 隔离模式运行。"
+                        ? "附加目录会作为 Codex 沙箱的可写根传入；开启沙箱后以 workspace-write 隔离模式运行。"
                         : "目录必须已存在且会在创建时校验；最多 16 个。"}
                     </p>
                   </div>

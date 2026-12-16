@@ -780,6 +780,21 @@ export function registerThreadRoutes(
     },
   );
 
+  app.put<{ Params: { id: string }; Body: { sdk_config?: Record<string, unknown> } }>(
+    "/threads/:id/sdk-config",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可更新会话 SDK 配置");
+      }
+      if (!req.body?.sdk_config || typeof req.body.sdk_config !== "object" || Array.isArray(req.body.sdk_config)) {
+        return sendHttpError(reply, 400, "sdk_config 必须为对象");
+      }
+      return reply.send(
+        requireManager().updateThreadSdkConfig(req.params.id, req.body.sdk_config),
+      );
+    },
+  );
+
   // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{
     Params: { id: string; requestId: string };

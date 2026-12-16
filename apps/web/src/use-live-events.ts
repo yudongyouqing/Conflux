@@ -14,6 +14,7 @@ import type {
 } from "@conflux/shared";
 import { apiUrl } from "./api";
 import { clearAllLiveOverlays, clearLiveOverlay, dispatchLiveFrame } from "./live-overlay";
+import { clearThreadEphemeralState } from "./thread-ephemeral-store";
 
 const COALESCE_INVALIDATE_MS = 150;
 
@@ -113,6 +114,7 @@ export function applyLiveEventToCache(
 
       if (action === "deleted" && tid) {
         clearLiveOverlay(tid);
+        clearThreadEphemeralState(tid);
         qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
           prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
         );
@@ -127,6 +129,7 @@ export function applyLiveEventToCache(
         // Soft dismiss mirrors delete on the client: drop the row from the
         // tree/graph caches immediately; the server keeps the transcript.
         clearLiveOverlay(tid);
+        clearThreadEphemeralState(tid);
         qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) =>
           prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
         );
@@ -169,6 +172,9 @@ export function applyLiveEventToCache(
 
       if ((action === "stopped" || action === "process_exited") && tid) {
         clearLiveOverlay(tid);
+        // Client-only toggles (dynamic MCP servers, fast mode, …) belong to
+        // the process lifetime; a stopped thread starts clean next wake.
+        clearThreadEphemeralState(tid);
       }
 
       if (action === "presence_offline" && tid) {
@@ -267,6 +273,17 @@ export function applyLiveEventToCache(
           qc.setQueryData<ThreadContextUsageResponse>(["thread-context-usage", tid], (prev) =>
             prev ? { ...prev, supported: true, usage } : prev,
           );
+        }
+        // State-changing ephemeral statuses still refresh the panel they belong
+        // to: new runtime commands/skills refresh autocomplete, and background
+        // task changes refresh the thread detail that carries the task list.
+        if (frame.type === "status") {
+          const phase = frame.payload?.phase;
+          if (phase === "commands_changed" || phase === "skills_changed") {
+            scheduleInvalidate(["thread-commands", tid]);
+          } else if (phase === "background_tasks_changed") {
+            scheduleInvalidate(["thread-detail", tid]);
+          }
         }
         break;
       }
