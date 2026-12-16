@@ -486,6 +486,66 @@ test("Claude usage helpers fold result, stream and getContextUsage frames into o
   assert.equal(upsertRateLimit(list, { ...limit, utilization: 10 }).length, 2, "upsert replaces by window");
 });
 
+test("Claude multi-call turn preserves streamed request occupancy instead of the cumulative result usage", () => {
+  const t0 = "2026-12-15T00:00:00.000Z";
+  // The main loop streamed ~90K of per-request occupancy (message_start).
+  const streamed = contextUsageFromStreamEvent(
+    {
+      type: "message_start",
+      message: {
+        usage: { input_tokens: 1500, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500, output_tokens: 1 },
+      },
+    },
+    null,
+    t0,
+  )!;
+  assert.equal(streamed.total_tokens, 90_001);
+
+  // The final result of a 4-request tool loop reports the SUM (360K), which is
+  // session consumption, not window occupancy.
+  const preserved = contextUsageFromResult(
+    {
+      num_turns: 4,
+      usage: { input_tokens: 6_000, output_tokens: 3_500, cache_read_input_tokens: 348_000, cache_creation_input_tokens: 2_500 },
+      total_cost_usd: 0.52,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    },
+    streamed,
+    "claude-opus-4-6",
+    t0,
+    { preserveRequestOccupancy: true },
+  )!;
+  assert.equal(preserved.total_tokens, 90_001, "the tool-loop sum must not spike the gauge");
+  assert.equal(preserved.input_tokens, 1500);
+  assert.equal(preserved.cache_read_tokens, 87_000);
+  assert.equal(preserved.percent_used, 45);
+  assert.equal(preserved.context_window, 200_000, "the window from modelUsage still refreshes");
+  assert.equal(preserved.total_cost_usd, 0.52, "the session cost still refreshes");
+  assert.equal(preserved.cumulative_tokens, 360_000, "the turn total is recorded as cumulative");
+
+  // Each turn reports its OWN total, so the session cumulative accumulates
+  // turn over turn (a smaller follow-up turn still adds its tokens).
+  const smallerTurn = contextUsageFromResult(
+    { num_turns: 2, usage: { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 80_000 } },
+    preserved,
+    "claude-opus-4-6",
+    t0,
+    { preserveRequestOccupancy: true },
+  )!;
+  assert.equal(smallerTurn.cumulative_tokens, 440_600);
+  assert.equal(smallerTurn.total_tokens, 90_001);
+
+  // Single-call (or non-streaming) turns keep populating occupancy from rec.usage.
+  const single = contextUsageFromResult(
+    { usage: { input_tokens: 1500, output_tokens: 400, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500 } },
+    null,
+    "claude-opus-4-6",
+    t0,
+  )!;
+  assert.equal(single.total_tokens, 90_400);
+  assert.equal(single.cumulative_tokens, undefined);
+});
+
 test("Claude adapter normalizes usage, rate-limit and tool-progress frames without persisting high-frequency data", () => {
   const usage = {
     total_tokens: 101,
@@ -633,11 +693,39 @@ test("Codex outputDelta, tokenUsage and agentMessage deltas normalize to ephemer
     },
   })!;
   assert.equal(viaAdapter.ephemeral, true);
-  // Occupancy is the last request's context; the running total is reported separately.
-  assert.equal(viaAdapter.usage?.total_tokens, 62_000);
-  assert.equal(viaAdapter.usage?.percent_used, 31);
+  // Occupancy is the last request's context; the running total is reported
+  // separately. `inputTokens` already contains the cached share, so the
+  // fallback total is input+output and never adds the cache on top.
+  assert.equal(viaAdapter.usage?.total_tokens, 2_000);
+  assert.equal(viaAdapter.usage?.percent_used, 1);
   assert.equal(viaAdapter.usage?.cumulative_tokens, 250_000);
   assert.equal(viaAdapter.usage?.cache_read_tokens, 60_000);
+
+  // Official App-Server v2 shape: nested `last` / `total` breakdowns.
+  const v2Usage = codexAdapter.normalizeNotification("thread/tokenUsage/updated", {
+    threadId: "th-1",
+    tokenUsage: {
+      last: { inputTokens: 88_721, cachedInputTokens: 83_328, outputTokens: 275, totalTokens: 88_996 },
+      total: { inputTokens: 1_200_000, outputTokens: 34_000, totalTokens: 1_234_000 },
+      modelContextWindow: 272_000,
+    },
+  })!;
+  assert.equal(v2Usage.usage?.total_tokens, 88_996);
+  assert.equal(v2Usage.usage?.percent_used, 32.7);
+  assert.equal(v2Usage.usage?.cumulative_tokens, 1_234_000);
+  assert.equal(v2Usage.usage?.context_window, 272_000);
+  assert.equal(v2Usage.usage?.cache_read_tokens, 83_328);
+
+  // v2 without per-request totalTokens: cached tokens are inside input, never added twice.
+  const v2Fallback = normalizeCodexNotification("thread/tokenUsage/updated", {
+    tokenUsage: {
+      last: { inputTokens: 88_721, cachedInputTokens: 83_328, outputTokens: 275 },
+      total: { totalTokens: 1_234_000 },
+      modelContextWindow: 272_000,
+    },
+  })!;
+  assert.equal(v2Fallback.payload.totalTokens, 88_996, "input+output, not input+cached+output");
+  assert.equal(v2Fallback.payload.cumulativeTokens, 1_234_000);
 
   const cmdDone = normalizeCodexNotification("item/completed", {
     item: { type: "commandExecution", id: "item-cmd", command: "ls", exitCode: 0, aggregatedOutput: "secret output" },
@@ -839,6 +927,80 @@ test("ClaudeSdkConnection enables partial messages + file checkpointing, forward
     const sent = mock.userMessages()[0];
     assert.equal(sent.uuid, started.userMessageId);
     assert.equal(sent.message.content, "hi", "a text-only turn keeps the plain string form");
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("ClaudeSdkConnection keeps streamed occupancy when multi-tool results report cumulative usage", async () => {
+  const mock = createMockSdk();
+  const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    { onNotification: (method, params) => notifications.push({ method, params: params as Record<string, unknown> }) },
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+
+    // Turn 1: the stream reports ~90K occupancy, then a 4-request tool loop
+    // finishes with a 360K cumulative result — the gauge must stay at 90K.
+    await conn.request("turn/start", { text: "fix the bug" });
+    mock.push({
+      type: "stream_event",
+      event: {
+        type: "message_start",
+        message: {
+          usage: { input_tokens: 1500, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500, output_tokens: 1 },
+        },
+      },
+    });
+    mock.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+      num_turns: 4,
+      usage: { input_tokens: 6_000, output_tokens: 3_500, cache_read_input_tokens: 348_000, cache_creation_input_tokens: 2_500 },
+      total_cost_usd: 0.52,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    });
+    const first = await waitFor(
+      () => notifications.find((n) => n.method === "claude/result"),
+      "first result",
+    );
+    const firstUsage = first.params.context_usage as {
+      total_tokens: number;
+      percent_used: number;
+      cumulative_tokens?: number;
+      total_cost_usd?: number;
+      context_window: number | null;
+    };
+    assert.equal(firstUsage.total_tokens, 90_001, "the cumulative tool-loop sum must not spike the gauge");
+    assert.equal(firstUsage.percent_used, 45);
+    assert.equal(firstUsage.cumulative_tokens, 360_000);
+    assert.equal(firstUsage.total_cost_usd, 0.52);
+    assert.equal(firstUsage.context_window, 200_000);
+
+    // Turn 2 (no stream frames this time): num_turns > 1 over a real prior
+    // snapshot still preserves the occupancy.
+    await conn.request("turn/start", { text: "and test it" });
+    mock.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done again",
+      num_turns: 3,
+      usage: { input_tokens: 4_000, output_tokens: 2_000, cache_read_input_tokens: 230_000, cache_creation_input_tokens: 1_000 },
+      total_cost_usd: 0.9,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    });
+    await waitFor(() => notifications.filter((n) => n.method === "claude/result").length === 2, "second result");
+    const second = notifications.filter((n) => n.method === "claude/result")[1];
+    const secondUsage = second.params.context_usage as { total_tokens: number; cumulative_tokens?: number };
+    assert.equal(secondUsage.total_tokens, 90_001, "num_turns > 1 preserves the last real occupancy too");
+    assert.equal(secondUsage.cumulative_tokens, 597_000, "each turn's own total accumulates (360K + 237K)");
   } finally {
     conn.close();
     await conn.exited;
@@ -1281,9 +1443,9 @@ test("executor publishes Codex command output as bounded snapshots and attaches 
 
     const usage = await manager.getContextUsage(thread.id);
     assert.equal(usage.supported, true, "engines without a usage query still report what notifications carried");
-    assert.equal(usage.usage?.total_tokens, 5500);
+    assert.equal(usage.usage?.total_tokens, 1500, "input+output; the cached share is already inside input");
     assert.equal(usage.usage?.cumulative_tokens, 9000);
-    assert.equal(usage.usage?.percent_used, 2.8);
+    assert.equal(usage.usage?.percent_used, 0.8);
     assert.equal(
       (await manager.getContextUsage(thread.id)).usage?.updated_at,
       usage.usage?.updated_at,
@@ -1291,6 +1453,125 @@ test("executor publishes Codex command output as bounded snapshots and attaches 
     );
   } finally {
     unsubscribe();
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("executor regauges the usage percent when window and occupancy arrive in separate Codex frames", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const codex = codexFakeAdapter();
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "codex-usage", workdir: dataDir });
+    await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => codex.handlers(), "codex handlers");
+    const handlers = codex.handlers()!;
+    handlers.onNotification?.("turn/started", { threadId: "cx-1", turnId: "turn-1" });
+
+    // Frame 1 carries occupancy + window; frame 2 only a bigger occupancy, so
+    // the previously known window must survive and the gauge be recomputed.
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 80_000, outputTokens: 4_000, totalTokens: 84_000 },
+        modelContextWindow: 260_000,
+      },
+    });
+    let usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000);
+    assert.equal(usage.usage?.context_window, 260_000);
+    assert.equal(usage.usage?.percent_used, 32.3);
+
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 150_000, outputTokens: 6_000, totalTokens: 156_000 },
+      },
+    });
+    usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 156_000);
+    assert.equal(usage.usage?.context_window, 260_000, "an unknown window keeps the last known one");
+    assert.equal(usage.usage?.percent_used, 60, "the gauge is recomputed from the merged pair");
+
+    handlers.onNotification?.("turn/completed", { threadId: "cx-1", turn: { id: "turn-1", status: "completed" } });
+    await waitFor(
+      () => listThreadRuns(db, thread.id).find((x) => x.state === "completed"),
+      "codex run",
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("executor keeps real occupancy and model when a Codex frame carries only the window or cumulative total", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const codex = codexFakeAdapter();
+  // The stock adapter never names the model; make the FIRST usage frame
+  // report one so a later model-less frame can be seen not erasing it.
+  const baseNormalize = codex.adapter.normalizeNotification.bind(codex.adapter);
+  let modelReported = false;
+  codex.adapter.normalizeNotification = (method, params) => {
+    const normalized = baseNormalize(method, params);
+    if (normalized?.usage && !modelReported) {
+      modelReported = true;
+      return { ...normalized, usage: { ...normalized.usage, model: "gpt-5.4" } };
+    }
+    return normalized;
+  };
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "codex-partial-usage", workdir: dataDir });
+    await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => codex.handlers(), "codex handlers");
+    const handlers = codex.handlers()!;
+    handlers.onNotification?.("turn/started", { threadId: "cx-1", turnId: "turn-1" });
+
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 80_000, outputTokens: 4_000, totalTokens: 84_000 },
+        modelContextWindow: 260_000,
+      },
+    });
+    let usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000);
+    assert.equal(usage.usage?.model, "gpt-5.4");
+
+    // Window/cumulative-only frame (no per-request usage): the adapter's
+    // required-but-zero occupancy must not wipe the real reading; the new
+    // window regauges the preserved tokens.
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: { total: { totalTokens: 9_000 }, modelContextWindow: 200_000 },
+    });
+    usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000, "a partial frame cannot zero real occupancy");
+    assert.equal(usage.usage?.input_tokens, 80_000, "per-request counters survive too");
+    assert.equal(usage.usage?.context_window, 200_000);
+    assert.equal(usage.usage?.percent_used, 42, "84K regauged against the new 200K window");
+    assert.equal(usage.usage?.cumulative_tokens, 9_000);
+    assert.equal(usage.usage?.model, "gpt-5.4", "an unreported model keeps the last known one");
+
+    handlers.onNotification?.("turn/completed", { threadId: "cx-1", turn: { id: "turn-1", status: "completed" } });
+    await waitFor(
+      () => listThreadRuns(db, thread.id).find((x) => x.state === "completed"),
+      "codex run",
+    );
+  } finally {
     await manager.shutdown();
     cleanup();
   }

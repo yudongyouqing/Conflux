@@ -416,6 +416,8 @@ export class ClaudeSdkConnection implements ManagedConnection {
   >();
   /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
   private contextUsage: ThreadContextUsage | null = null;
+  /** True once this turn's main loop streamed per-request usage (message_start / message_delta). */
+  private sawStreamUsageInTurn = false;
   /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
   private userMessageByTurn = new Map<string, string>();
 
@@ -741,6 +743,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
         const usage = contextUsageFromStreamEvent(rec.event, this.contextUsage, nowIso());
         if (usage) {
           this.contextUsage = usage;
+          this.sawStreamUsageInTurn = true;
           this.handlers.onNotification?.("claude/context_usage", { usage, turnId: this.activeTurnId });
         }
       }
@@ -865,7 +868,18 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const interrupted = this.interruptRequested;
       this.activeTurnId = null;
       this.interruptRequested = false;
-      const usage = contextUsageFromResult(rec, this.contextUsage, this.observedModel, nowIso());
+      // A multi-call result's `usage` is the SUM across the turn's tool loop,
+      // not window occupancy: preserve the per-request figures this turn
+      // streamed (or a prior real snapshot) instead of spiking the gauge.
+      const preserveRequestOccupancy =
+        this.sawStreamUsageInTurn ||
+        (typeof rec.num_turns === "number" &&
+          rec.num_turns > 1 &&
+          (this.contextUsage?.total_tokens ?? 0) > 0);
+      this.sawStreamUsageInTurn = false;
+      const usage = contextUsageFromResult(rec, this.contextUsage, this.observedModel, nowIso(), {
+        preserveRequestOccupancy,
+      });
       if (usage) this.contextUsage = usage;
       this.handlers.onNotification?.("claude/result", {
         ...rec,
@@ -965,6 +979,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const userMessageId = randomUUID();
       this.activeTurnId = turnId;
       this.interruptRequested = false;
+      this.sawStreamUsageInTurn = false;
       this.userMessageByTurn.set(turnId, userMessageId);
       while (this.userMessageByTurn.size > TURN_ID_CACHE_LIMIT) {
         const oldest = this.userMessageByTurn.keys().next().value;

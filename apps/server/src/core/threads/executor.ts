@@ -4827,6 +4827,43 @@ export class ThreadManager {
     if (!(next.categories && next.categories.length > 0) && prev?.categories) {
       merged.categories = prev.categories;
     }
+    if (next.model == null && prev?.model != null) {
+      merged.model = prev.model;
+    }
+    if (next.context_window == null && prev?.context_window != null) {
+      // "null" means the frame did not know the window, not that it shrank to
+      // zero: a previously known window stays so a later lone occupancy frame
+      // can still be gauged against it.
+      merged.context_window = prev.context_window;
+    }
+    if (
+      next.total_tokens === 0 &&
+      next.percent_used == null &&
+      prev &&
+      prev.total_tokens > 0
+    ) {
+      // A partial frame with no per-request occupancy (window- or
+      // cumulative-only) reports 0 because the field is required, not because
+      // the context emptied: keep the last real occupancy and its counters so
+      // the regauge below reads prev tokens against the merged window.
+      merged.total_tokens = prev.total_tokens;
+      if (prev.input_tokens !== undefined) merged.input_tokens = prev.input_tokens;
+      if (prev.output_tokens !== undefined) merged.output_tokens = prev.output_tokens;
+      if (prev.cache_read_tokens !== undefined) merged.cache_read_tokens = prev.cache_read_tokens;
+      if (prev.cache_creation_tokens !== undefined) {
+        merged.cache_creation_tokens = prev.cache_creation_tokens;
+      }
+    }
+    if (next.percent_used == null) {
+      // The window and the occupancy can arrive in separate partial updates:
+      // once the merged pair is complete the gauge is recomputed so a lone
+      // update never strands a null percentage from an incomplete pair.
+      const window = merged.context_window;
+      merged.percent_used =
+        window && window > 0
+          ? Math.min(999, Math.round((merged.total_tokens / window) * 1000) / 10)
+          : null;
+    }
     live.contextUsage = merged;
   }
 

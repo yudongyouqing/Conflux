@@ -135,7 +135,8 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
     assert.equal(codexUsage.rate_limits?.[0].rate_limit_type, "codex_primary");
     assert.equal(codexUsage.rate_limits?.[0].utilization, 42);
 
-    // 3. AGY transcript
+    // 3. AGY transcript: occupancy includes the cached conversation prefix,
+    //    not just the fresh input delta.
     const agyPath = join(root, "agy.jsonl");
     writeFileSync(
       agyPath,
@@ -146,6 +147,7 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
           model: "gemini-4-neon-high",
           input_tokens: 120_000,
           cache_read_tokens: 80_000,
+          cache_creation_tokens: 3_000,
           output_tokens: 5_000,
         }),
       ].join("\n"),
@@ -155,10 +157,213 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
       { homeDir: root },
     );
     assert.ok(agyUsage);
-    assert.equal(agyUsage.total_tokens, 125_000);
+    assert.equal(agyUsage.total_tokens, 208_000);
     assert.equal(agyUsage.context_window, 1_000_000);
-    assert.equal(agyUsage.percent_used, 12.5);
+    assert.equal(agyUsage.percent_used, 20.8);
     assert.equal(agyUsage.cache_read_tokens, 80_000);
+    assert.equal(agyUsage.cache_creation_tokens, 3_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readOfflineContextUsage skips zero-usage placeholder rows in favor of the latest real usage row", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-placeholder-"));
+  try {
+    // Claude: a trailing all-zero assistant row must not answer the query.
+    const claudePath = join(root, "claude.jsonl");
+    writeFileSync(
+      claudePath,
+      [
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-16T01:00:00Z",
+          message: {
+            model: "claude-opus-4-7",
+            usage: { input_tokens: 1000, cache_read_input_tokens: 45_000, output_tokens: 500 },
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-16T01:01:00Z",
+          message: {
+            model: "claude-opus-4-7",
+            usage: { input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+          },
+        }),
+      ].join("\n"),
+    );
+    const claudeUsage = readOfflineContextUsage(
+      makeThread({ runtime: "claude", transcript_path: claudePath }),
+      { homeDir: root },
+    );
+    assert.ok(claudeUsage);
+    assert.equal(claudeUsage.total_tokens, 46_500);
+    assert.equal(claudeUsage.updated_at, "2026-12-16T01:00:00Z");
+
+    // AGY: a trailing zero planner row is skipped the same way; a real row
+    // whose tokens live entirely in the cache still reports real occupancy.
+    const agyPath = join(root, "agy.jsonl");
+    writeFileSync(
+      agyPath,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-16T02:00:00Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 7_156,
+          cache_read_tokens: 283_262,
+          output_tokens: 1_901,
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-16T02:01:00Z",
+          model: "gemini-4-neon-high",
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 0,
+        }),
+      ].join("\n"),
+    );
+    const agyUsage = readOfflineContextUsage(
+      makeThread({ runtime: "antigravity", transcript_path: agyPath }),
+      { homeDir: root },
+    );
+    assert.ok(agyUsage);
+    assert.equal(agyUsage.total_tokens, 292_319, "the cached prefix dominates real occupancy");
+    assert.equal(agyUsage.percent_used, 29.2);
+    assert.equal(agyUsage.updated_at, "2026-12-16T02:00:00Z");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readOfflineContextUsage never reports Codex cumulative total_token_usage as window occupancy", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-codex-cumulative-"));
+  try {
+    // Newest token_count row lacks per-request usage: its freshest window /
+    // cumulative / rate limits are kept, occupancy comes from the older row.
+    const partialPath = join(root, "codex-partial.jsonl");
+    writeFileSync(
+      partialPath,
+      [
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-16T01:00:00Z",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 80_000, output_tokens: 4_000, total_tokens: 84_000 },
+              total_token_usage: { total_tokens: 100_000 },
+              model_context_window: 260_000,
+            },
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-16T01:05:00Z",
+          payload: {
+            type: "token_count",
+            info: {
+              total_token_usage: { total_tokens: 950_000 },
+              model_context_window: 260_000,
+            },
+            rate_limits: { primary: { used_percent: 55 } },
+          },
+        }),
+      ].join("\n"),
+    );
+    const partialUsage = readOfflineContextUsage(
+      makeThread({ runtime: "codex", transcript_path: partialPath }),
+      { homeDir: root },
+    );
+    assert.ok(partialUsage);
+    assert.equal(partialUsage.total_tokens, 84_000, "occupancy comes from the last row that has it");
+    assert.equal(partialUsage.percent_used, 32.3);
+    assert.equal(partialUsage.cumulative_tokens, 950_000, "the freshest running total wins");
+    assert.equal(partialUsage.context_window, 260_000);
+    assert.equal(partialUsage.rate_limits?.[0]?.utilization, 55);
+
+    // No row ever carried per-request usage: report zero occupancy with the
+    // session facts instead of a fake 250%+ cumulative reading.
+    const cumulativeOnlyPath = join(root, "codex-cumulative-only.jsonl");
+    writeFileSync(
+      cumulativeOnlyPath,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-16T01:10:00Z",
+        payload: {
+          type: "token_count",
+          info: {
+            total_token_usage: { total_tokens: 720_000 },
+            model_context_window: 272_000,
+          },
+        },
+      }),
+    );
+    const cumulativeOnly = readOfflineContextUsage(
+      makeThread({ runtime: "codex", transcript_path: cumulativeOnlyPath }),
+      { homeDir: root },
+    );
+    assert.ok(cumulativeOnly);
+    assert.equal(cumulativeOnly.total_tokens, 0);
+    assert.equal(cumulativeOnly.percent_used, null);
+    assert.equal(cumulativeOnly.cumulative_tokens, 720_000);
+    assert.equal(cumulativeOnly.context_window, 272_000);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex offline usage takes rate limits and timestamp from the newest row, even when it lacks info", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-codex-freshness-"));
+  try {
+    const path = join(root, "codex.jsonl");
+    writeFileSync(
+      path,
+      [
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-16T01:00:00Z",
+          payload: {
+            type: "token_count",
+            info: {
+              last_token_usage: { input_tokens: 80_000, output_tokens: 4_000, total_tokens: 84_000 },
+              total_token_usage: { total_tokens: 100_000 },
+              model_context_window: 260_000,
+            },
+            rate_limits: { primary: { used_percent: 42 } },
+          },
+        }),
+        // Newest row has no info object at all, yet carries fresher rate limits.
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-16T01:05:00Z",
+          payload: {
+            type: "token_count",
+            info: null,
+            rate_limits: { primary: { used_percent: 55 }, secondary: { used_percent: 70 } },
+          },
+        }),
+      ].join("\n"),
+    );
+    const usage = readOfflineContextUsage(
+      makeThread({ runtime: "codex", transcript_path: path }),
+      { homeDir: root },
+    );
+    assert.ok(usage);
+    assert.equal(usage.total_tokens, 84_000, "occupancy comes from the older row that has it");
+    assert.equal(usage.percent_used, 32.3);
+    assert.equal(usage.cumulative_tokens, 100_000);
+    assert.deepEqual(
+      usage.rate_limits?.map((r) => [r.rate_limit_type, r.utilization]),
+      [
+        ["codex_primary", 55],
+        ["codex_secondary", 70],
+      ],
+      "the newest row's rate limits win over the occupancy row's older ones",
+    );
+    assert.equal(usage.updated_at, "2026-12-16T01:05:00Z", "the newest row's timestamp wins");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -231,7 +436,7 @@ test("readOfflineMcpServers reads Claude, Codex, and AGY local configs without l
       ],
     );
 
-    // 3. AGY mcp_config.json
+    // 3. AGY mcp_config.json (plus Antigravity's canonical global config under ~/.gemini/config/)
     mkdirSync(join(root, ".gemini", "antigravity"), { recursive: true });
     writeFileSync(
       join(root, ".gemini", "antigravity", "mcp_config.json"),
@@ -241,13 +446,25 @@ test("readOfflineMcpServers reads Claude, Codex, and AGY local configs without l
         },
       }),
     );
+    mkdirSync(join(root, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(root, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          github: { command: "npx", args: ["-y", "mcp-github"] },
+        },
+      }),
+    );
     const agyServers = readOfflineMcpServers(
       makeThread({ runtime: "antigravity", workdir }),
       { homeDir: root },
     );
     assert.deepEqual(
       agyServers.map((s) => [s.name, s.status, s.scope, s.source]),
-      [["notion", "configured", "user", "http"]],
+      [
+        ["github", "configured", "user", "stdio"],
+        ["notion", "configured", "user", "http"],
+      ],
     );
     assert.equal(JSON.stringify(agyServers).includes("topsecret"), false);
   } finally {

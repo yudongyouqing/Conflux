@@ -137,17 +137,41 @@ export function mergeContextUsage(
  * `total_cost_usd` the running session total, so the latest result wins.
  * Startup-error results can carry all-zero counters; those never overwrite a
  * real snapshot taken earlier in the session.
+ *
+ * With `preserveRequestOccupancy` (a multi-call tool-loop turn) `usage` is the
+ * SUM of that turn's requests, not window occupancy: keep the streamed
+ * per-request occupancy, refresh only window/cost/model, and accumulate the
+ * turn's total into `cumulative_tokens` across turns.
  */
 export function contextUsageFromResult(
   rec: Rec,
   prev: ThreadContextUsage | null,
   model: string | null,
   now: string,
+  opts?: { preserveRequestOccupancy?: boolean },
 ): ThreadContextUsage | null {
   const counters = readCounters(rec.usage);
   const cost = count(rec.total_cost_usd);
   if (!counters && cost === undefined) return null;
   const window = claudeContextWindow(rec.modelUsage, model) ?? prev?.context_window ?? null;
+  if (opts?.preserveRequestOccupancy && prev) {
+    const turnTotal = counters ? sumCounters(counters) : undefined;
+    const merged = mergeContextUsage(
+      prev,
+      {
+        total_tokens: prev.total_tokens,
+        context_window: window,
+        ...(cost !== undefined && cost > 0 ? { total_cost_usd: cost } : {}),
+        model,
+      },
+      now,
+    );
+    // `usage` is this turn's total (streaming-input sessions), so the session
+    // cumulative accumulates turn over turn rather than maxing.
+    const cumulative =
+      turnTotal !== undefined ? (prev.cumulative_tokens ?? 0) + turnTotal : prev.cumulative_tokens;
+    return cumulative !== undefined ? { ...merged, cumulative_tokens: cumulative } : merged;
+  }
   if (counters && sumCounters(counters) === 0 && (prev?.total_tokens ?? 0) > 0) {
     // Zeroed usage frame: only the cost and window are trustworthy.
     return mergeContextUsage(

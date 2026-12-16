@@ -101,9 +101,13 @@ function hookEvent(params: unknown, phase: "started" | "completed"): EventBody |
 }
 
 /**
- * `thread/tokenUsage/updated` → token usage snapshot. `lastTokenUsage` is the
- * context of the most recent request (what the window gauge measures) while the
- * top-level total is the running sum across the session.
+ * `thread/tokenUsage/updated` → token usage snapshot. App-Server v2 nests the
+ * per-request breakdown in `usage.last` and the running session total in
+ * `usage.total.totalTokens`; older builds use flat `lastTokenUsage` /
+ * `totalTokens`. `last` is the context of the most recent request (what the
+ * window gauge measures). OpenAI semantics: `inputTokens` already contains
+ * `cachedInputTokens`, so a missing per-request total falls back to
+ * input+output and never adds the cached share on top.
  */
 function tokenUsageEvent(params: unknown): EventBody | null {
   const p = (params ?? {}) as { tokenUsage?: unknown; token_usage?: unknown };
@@ -115,25 +119,31 @@ function tokenUsageEvent(params: unknown): EventBody | null {
         ? (params as Record<string, unknown>)
         : null;
   if (!usage) return null;
-  const last = isRecord(usage.lastTokenUsage)
-    ? usage.lastTokenUsage
-    : isRecord(usage.last_token_usage)
-      ? usage.last_token_usage
-      : null;
+  const last = isRecord(usage.last)
+    ? usage.last
+    : isRecord(usage.lastTokenUsage)
+      ? usage.lastTokenUsage
+      : isRecord(usage.last_token_usage)
+        ? usage.last_token_usage
+        : null;
   const inputTokens =
     finiteCount(last?.inputTokens) ?? finiteCount(last?.input_tokens);
   const outputTokens =
     finiteCount(last?.outputTokens) ?? finiteCount(last?.output_tokens);
   const cachedInputTokens =
     finiteCount(last?.cachedInputTokens) ?? finiteCount(last?.cached_input_tokens);
-  const breakdown = [inputTokens, outputTokens, cachedInputTokens];
   const totalTokens =
     finiteCount(last?.totalTokens) ??
     finiteCount(last?.total_tokens) ??
-    (breakdown.every((v) => v !== undefined)
-      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedInputTokens ?? 0)
+    (inputTokens !== undefined || cachedInputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? cachedInputTokens ?? 0) + (outputTokens ?? 0)
       : undefined);
-  const cumulativeTokens = finiteCount(usage.totalTokens) ?? finiteCount(usage.total_tokens);
+  const totalUsage = isRecord(usage.total) ? usage.total : null;
+  const cumulativeTokens =
+    finiteCount(totalUsage?.totalTokens) ??
+    finiteCount(totalUsage?.total_tokens) ??
+    finiteCount(usage.totalTokens) ??
+    finiteCount(usage.total_tokens);
   const contextWindow =
     finiteCount(usage.modelContextWindow) ??
     finiteCount(usage.model_context_window) ??
