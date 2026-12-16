@@ -36,6 +36,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { ElicitationCard, parseFormFields } = await import("../src/components/ElicitationCard.tsx");
+const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
 const { SessionOpsBar } = await import("../src/components/SessionOpsBar.tsx");
 const { ContextUsagePopover } = await import("../src/components/ContextUsagePopover.tsx");
 const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.tsx");
@@ -853,6 +854,55 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
             (c.body as { sdk_config?: { task_budget_tokens?: number } })?.sdk_config?.task_budget_tokens === 50000,
         ),
       ),
+    );
+  });
+
+  it("ComposerControlHub unifies tuning, dirs, and session ops into one 3-tab popover", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread({ sdk_config: { betas: ["context-1m-2025-08-07"] } }) });
+      }
+      if (call.url.endsWith("/additional-dirs") && call.method === "PUT") {
+        return json({ ok: true, applied_live: false, thread: makeThread({ additional_dirs: ["/tmp/docs"] }) });
+      }
+      if (call.url.endsWith("/tag") && call.method === "POST") {
+        return json({ thread: makeThread({ tag: "release" }) });
+      }
+      return json({ ok: true, supported: false, available_styles: [], current_style: null });
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude", live: true }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+
+    // Tab 1: 1M context toggle
+    fireEvent.click(screen.getByTestId("hub-1m-context-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/sdk-config") && c.method === "PUT")),
+    );
+
+    // Tab 2: dirs
+    fireEvent.click(screen.getByTestId("hub-tab-dirs"));
+    fireEvent.change(await screen.findByTestId("hub-dirs-input"), { target: { value: "/tmp/docs" } });
+    fireEvent.click(screen.getByTestId("hub-dirs-add-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/additional-dirs") && c.method === "PUT")),
+    );
+
+    // Tab 3: session tag
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.change(await screen.findByTestId("hub-tag-input"), { target: { value: "release" } });
+    fireEvent.click(screen.getByTestId("hub-tag-save-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/tag") && c.method === "POST")),
     );
   });
 });

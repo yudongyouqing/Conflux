@@ -85,12 +85,12 @@ import {
   type PendingAttachment,
 } from "./ComposerAttachments";
 import { CodexProviderHistoryPanel } from "./CodexProviderHistoryPanel";
+import { ComposerControlHub, type ComposerHubTab } from "./ComposerControlHub";
 import { ContextUsagePopover } from "./ContextUsagePopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
-import { SessionOpsBar } from "./SessionOpsBar";
 import { MarkdownText } from "./MarkdownText";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
@@ -1633,6 +1633,20 @@ export function AgentWorkbench({
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
+  // Orca/T3-style long-paste folding + unified control hub jump trigger
+  const [pastedTexts, setPastedTexts] = useState<
+    Array<{ id: string; label: string; content: string; bytes: number; lines: number }>
+  >([]);
+  const [hubOpenReq, setHubOpenReq] = useState<{ tab: ComposerHubTab; seq: number } | null>(null);
+  const openControlHub = useCallback((tab: ComposerHubTab) => {
+    setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  useEffect(() => {
+    setPastedTexts([]);
+    setHubOpenReq(null);
+  }, [threadId]);
+
   // Stable identity so the memoized TranscriptView skips re-rendering on
   // unrelated parent state changes (e.g. composer typing).
   const copyTranscriptText = useCallback((text: string) => {
@@ -1957,7 +1971,9 @@ export function AgentWorkbench({
     if (sending) return;
     const targetThreadId = threadId;
     const attachmentsToSend = pendingAttachments;
-    const trimmed = prompt.trim();
+    const pastedToSend = pastedTexts;
+    const rawTrimmed = prompt.trim();
+    const trimmed = [...pastedToSend.map((p) => p.content), rawTrimmed].filter(Boolean).join("\n\n");
     if (!trimmed && attachmentsToSend.length === 0) return;
     if (attachmentsToSend.length > 0 && thread?.kind !== "managed") {
       setActionError("外部终端会话不支持图片附件");
@@ -2094,6 +2110,7 @@ export function AgentWorkbench({
       for (const item of attachmentsToSend) revokePreviewUrl(item.previewUrl);
       if (activeThreadIdRef.current === targetThreadId) {
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
+        setPastedTexts([]);
         setPrompt("");
         setAtQuery(null);
       }
@@ -2842,6 +2859,83 @@ export function AgentWorkbench({
             </div>
           )}
 
+          {/* Above-composer lightweight status strip (Orca/Paseo style: zero height when clean) */}
+          {supportsComposerControls && (() => {
+            const has1m = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
+            const extraDirCount = thread.additional_dirs?.length ?? 0;
+            const showStrip =
+              has1m ||
+              thread.sandbox_enabled === true ||
+              extraDirCount > 0 ||
+              Boolean(thread.tag) ||
+              thread.archived === true ||
+              (thread.runtime === "claude" && (managedLive || Boolean(thread.provider_thread_id)));
+            if (!showStrip) return null;
+            return (
+              <div
+                data-testid="composer-status-strip"
+                className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1 text-2xs"
+              >
+                {has1m && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-1m"
+                    onClick={() => openControlHub("tuning")}
+                    className="inline-flex h-5 items-center rounded-full bg-accent/15 px-2 font-mono font-semibold text-accent hover:bg-accent/25"
+                  >
+                    1M
+                  </button>
+                )}
+                {thread.sandbox_enabled === true && (
+                  <span
+                    data-testid="status-chip-sandbox"
+                    className="inline-flex h-5 items-center gap-1 rounded-full bg-success-soft/75 px-2 font-medium text-success"
+                  >
+                    <Shield className="h-2.5 w-2.5" />
+                    沙箱
+                  </span>
+                )}
+                {extraDirCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-dirs"
+                    onClick={() => openControlHub("dirs")}
+                    className="inline-flex h-5 items-center rounded-full border border-line bg-elev px-2 text-ink-muted hover:text-ink"
+                  >
+                    +{extraDirCount} 目录
+                  </button>
+                )}
+                {thread.tag && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-tag"
+                    onClick={() => openControlHub("session")}
+                    className="inline-flex h-5 max-w-36 items-center truncate rounded-full bg-info-soft/75 px-2 text-info hover:bg-info-soft"
+                  >
+                    #{thread.tag}
+                  </button>
+                )}
+                {thread.archived === true && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-archived"
+                    onClick={() => openControlHub("session")}
+                    className="inline-flex h-5 items-center rounded-full bg-warning-soft/75 px-2 text-warning"
+                  >
+                    已归档
+                  </button>
+                )}
+                {thread.runtime === "claude" && (
+                  <SubagentsPopover
+                    key={`subs-${thread.id}`}
+                    threadId={thread.id}
+                    enabled={managedLive || Boolean(thread.provider_thread_id)}
+                  />
+                )}
+              </div>
+            );
+          })()}
+
           <div
             data-testid="composer-card"
             onDragOver={(e) => {
@@ -2875,6 +2969,46 @@ export function AgentWorkbench({
             {canAttach && (
               <AttachmentStrip items={pendingAttachments} onRemove={removeAttachment} />
             )}
+            {pastedTexts.length > 0 && (
+              <div
+                data-testid="composer-pasted-strip"
+                className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5"
+              >
+                {pastedTexts.map((chip) => (
+                  <div
+                    key={chip.id}
+                    data-testid={`pasted-chip-${chip.id}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-2 py-1 text-2xs text-ink"
+                  >
+                    <FileCode2 className="h-3 w-3 shrink-0 text-accent" />
+                    <span className="font-mono font-medium">{chip.label}</span>
+                    <span className="font-mono text-ink-faint">
+                      {chip.bytes >= 1024 ? `${(chip.bytes / 1024).toFixed(1)} KB` : `${chip.bytes} B`} · {chip.lines} 行
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`pasted-expand-${chip.id}`}
+                      onClick={() => {
+                        setPrompt((prev) => (prev ? `${prev}\n${chip.content}` : chip.content));
+                        setPastedTexts((prev) => prev.filter((x) => x.id !== chip.id));
+                      }}
+                      className="rounded px-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    >
+                      展开
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${chip.label}`}
+                      data-testid={`pasted-remove-${chip.id}`}
+                      onClick={() => setPastedTexts((prev) => prev.filter((x) => x.id !== chip.id))}
+                      className="text-ink-faint hover:text-danger"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -2883,15 +3017,33 @@ export function AgentWorkbench({
               disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onPaste={(e) => {
-                if (!canAttach || composerLocked || sending) return;
-                const files = Array.from(e.clipboardData?.files ?? []).filter((file) =>
-                  imageMimeForFile(file),
-                );
-                if (files.length === 0) return;
-                addAttachmentFiles(files);
-                // A screenshot has no text, and its file name must not land in
-                // the prompt; rich content that carries both keeps its text.
-                if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+                if (composerLocked || sending) return;
+                if (canAttach) {
+                  const files = Array.from(e.clipboardData?.files ?? []).filter((file) =>
+                    imageMimeForFile(file),
+                  );
+                  if (files.length > 0) {
+                    addAttachmentFiles(files);
+                    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+                    return;
+                  }
+                }
+                const pasted = e.clipboardData?.getData("text/plain") ?? "";
+                const byteLen = new TextEncoder().encode(pasted).length;
+                const lineCount = pasted ? pasted.split(/\r?\n/).length : 0;
+                if (byteLen >= 16_384 || lineCount >= 300) {
+                  e.preventDefault();
+                  setPastedTexts((prev) => [
+                    ...prev,
+                    {
+                      id: `paste-${Date.now()}-${prev.length + 1}`,
+                      label: `pasted-${prev.length + 1}.txt`,
+                      content: pasted,
+                      bytes: byteLen,
+                      lines: lineCount,
+                    },
+                  ]);
+                }
               }}
               onKeyDown={(e) => {
                 if (slashQuery !== null && slashMatches.length > 0) {
@@ -2958,9 +3110,37 @@ export function AgentWorkbench({
               }
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              {/* Inline composer controls: model + thinking effort + ask/auto */}
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+              {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
+              <div className="flex min-w-0 items-center gap-1">
+                {canAttach && (
+                  <>
+                    <input
+                      ref={attachInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      data-testid="composer-attach-input"
+                      className="hidden"
+                      onChange={(e) => {
+                        addAttachmentFiles(Array.from(e.target.files ?? []));
+                        e.target.value = "";
+                      }}
+                    />
+                    <HoverTooltip label="附加图片" detail="粘贴、拖入或选择（最多 4 张）" align="left">
+                      <button
+                        type="button"
+                        data-testid="composer-attach-btn"
+                        aria-label="附加图片"
+                        disabled={composerLocked || sending}
+                        onClick={() => attachInputRef.current?.click()}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </button>
+                    </HoverTooltip>
+                  </>
+                )}
                 {supportsComposerControls && models.length > 0 && (() => {
                   const items = [
                     ...(!models.includes(effectiveModelId) && effectiveModelId
@@ -3062,8 +3242,8 @@ export function AgentWorkbench({
                 ) : null}
               </div>
 
-              {/* Right group: sleek icon-first SDK micro-toolbar + attach + send */}
-              <div className="flex items-center gap-1">
+              {/* Right group: 16px hover context ring + live MCP + single unified control hub + primary action */}
+              <div className="flex shrink-0 items-center gap-1">
                 {supportsComposerControls && (
                   <div className="flex items-center gap-0.5">
                     <ContextUsagePopover
@@ -3082,25 +3262,12 @@ export function AgentWorkbench({
                     <RuntimeMcpPopover
                       key={`mcp-${thread.id}`}
                       threadId={thread.id}
-                      enabled={supportsComposerControls}
+                      enabled={managedLive}
                       live={managedLive}
-                      canActivate={thread.kind === "managed" && !managedLive}
-                      onActivate={async () => {
-                        await api.resumeThread(thread.id);
-                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
-                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-                      }}
                       runtime={thread.runtime}
                     />
-                    {thread.runtime === "claude" && (
-                      <SubagentsPopover
-                        key={`subs-${thread.id}`}
-                        threadId={thread.id}
-                        enabled={managedLive || Boolean(thread.provider_thread_id)}
-                      />
-                    )}
-                    <SessionOpsBar
-                      key={`ops-${thread.id}`}
+                    <ComposerControlHub
+                      key={`hub-${thread.id}`}
                       thread={thread}
                       live={managedLive}
                       canActivate={thread.kind === "managed" && !managedLive}
@@ -3110,79 +3277,78 @@ export function AgentWorkbench({
                         await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
                       }}
                       onSelectThread={onSelectThread}
+                      openRequest={hubOpenReq}
                     />
-                    <span aria-hidden="true" className="mx-1 h-4 w-px bg-line" />
                   </div>
                 )}
 
-                {canAttach && (
-                  <>
-                    <input
-                      ref={attachInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
-                      multiple
-                      data-testid="composer-attach-input"
-                      className="hidden"
-                      onChange={(e) => {
-                        addAttachmentFiles(Array.from(e.target.files ?? []));
-                        // Reset so picking the same image twice still fires a change.
-                        e.target.value = "";
-                      }}
-                    />
-                    <HoverTooltip label="附加图片" detail="粘贴、拖入或选择（最多 4 张）" align="right">
-                      <button
-                        type="button"
-                        data-testid="composer-attach-btn"
-                        aria-label="附加图片"
-                        disabled={composerLocked || sending}
-                        onClick={() => attachInputRef.current?.click()}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                {(() => {
+                  const hasDraft = Boolean(prompt.trim() || pastedTexts.length > 0 || pendingAttachments.length > 0);
+                  if (isBusy && thread.kind === "managed" && !hasDraft) {
+                    return (
+                      <HoverTooltip label="中断当前轮次" detail="停止生成" align="right">
+                        <button
+                          type="button"
+                          data-testid="composer-interrupt-btn"
+                          aria-label="中断"
+                          onClick={() => void handleInterrupt()}
+                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-all hover:opacity-90"
+                        >
+                          <Square className="h-3.5 w-3.5 fill-current" />
+                        </button>
+                      </HoverTooltip>
+                    );
+                  }
+                  return (
+                    <>
+                      {isBusy && thread.kind === "managed" && (
+                        <HoverTooltip label="中断当前轮次" align="right">
+                          <button
+                            type="button"
+                            data-testid="composer-interrupt-btn"
+                            aria-label="中断"
+                            onClick={() => void handleInterrupt()}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-danger transition-colors hover:bg-danger-soft"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                          </button>
+                        </HoverTooltip>
+                      )}
+                      <HoverTooltip
+                        label={
+                          composerLocked
+                            ? "会话执行中已锁定"
+                            : isBusy && thread.supports_steer
+                              ? "Steer 插话引导"
+                              : isBusy
+                                ? "加入下一轮队列"
+                                : "发送消息"
+                        }
+                        detail={composerLocked ? undefined : "Enter 发送 · Shift+Enter 换行"}
+                        align="right"
                       >
-                        <Paperclip className="h-3.5 w-3.5" />
-                      </button>
-                    </HoverTooltip>
-                  </>
-                )}
-                {isBusy && thread.kind === "managed" && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="composer-interrupt-btn"
-                      onClick={() => void handleInterrupt()}
-                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-danger hover:bg-danger-soft transition-colors"
-                    >
-                      <Square className="h-3 w-3" />
-                      中断
-                    </button>
-                    {thread.supports_steer && (
-                      <button
-                        type="button"
-                        disabled={sending || !prompt.trim()}
-                        data-testid="composer-steer-btn"
-                        onClick={() => void handleSend("steer")}
-                        className="inline-flex h-7 items-center gap-1 rounded-md bg-warning-soft px-2.5 text-xs font-medium text-warning disabled:opacity-50"
-                      >
-                        Steer
-                      </button>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  disabled={composerLocked || sending || (!prompt.trim() && pendingAttachments.length === 0)}
-                  data-testid="composer-send-btn"
-                  aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
-                  title={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
-                  onClick={() => void handleSend("queue")}
-                  className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-on-accent hover:bg-accent-deep disabled:opacity-30 transition-all"
-                >
-                  {composerLocked ? (
-                    <Lock className="h-3.5 w-3.5" />
-                  ) : (
-                    <ArrowUp className="h-4 w-4 stroke-[2.25]" />
-                  )}
-                </button>
+                        <button
+                          type="button"
+                          disabled={composerLocked || sending || !hasDraft}
+                          data-testid="composer-send-btn"
+                          aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                          onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
+                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-all disabled:opacity-30 ${
+                            isBusy && thread.supports_steer
+                              ? "bg-warning text-on-accent hover:opacity-90"
+                              : "bg-accent text-on-accent hover:bg-accent-deep"
+                          }`}
+                        >
+                          {composerLocked ? (
+                            <Lock className="h-3.5 w-3.5" />
+                          ) : (
+                            <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                          )}
+                        </button>
+                      </HoverTooltip>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>

@@ -17,6 +17,9 @@ export type ContextUsageTone = "default" | "warning" | "danger";
 const WARNING_PERCENT = 75;
 const DANGER_PERCENT = 90;
 const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
+/** Orca-style hover intent timing: long enough that crossing the ring doesn't flash, short enough to feel instant. */
+const HOVER_OPEN_DELAY_MS = 150;
+const HOVER_CLOSE_DELAY_MS = 100;
 
 /** Ring color by how close the window is to full; the number beside it carries the same fact. */
 export function contextUsageTone(percent: number | null): ContextUsageTone {
@@ -167,7 +170,30 @@ export function ContextUsagePopover({
   const usageQuery = useThreadContextUsage(threadId, isLive);
   const usage = usageQuery.data?.usage ?? null;
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const scheduleHoverOpen = useCallback(
+    (next: boolean) => {
+      if (pinned) return;
+      clearHoverTimer();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        setOpen(next);
+      }, next ? HOVER_OPEN_DELAY_MS : HOVER_CLOSE_DELAY_MS);
+    },
+    [pinned, clearHoverTimer],
+  );
   const [compactState, setCompactState] = useState<"idle" | "working">("idle");
   const [compactError, setCompactError] = useState<string | null>(null);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
@@ -240,7 +266,11 @@ export function ContextUsagePopover({
     return () => window.clearInterval(timer);
   }, [open, alertCount]);
 
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    clearHoverTimer();
+    setPinned(false);
+    setOpen(false);
+  }, [clearHoverTimer]);
 
   const percent = usage?.percent_used ?? null;
   const tone = contextUsageTone(percent);
@@ -305,21 +335,32 @@ export function ContextUsagePopover({
           aria-label="上下文用量"
           aria-haspopup="dialog"
           aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
+          onMouseEnter={() => scheduleHoverOpen(true)}
+          onMouseLeave={() => scheduleHoverOpen(false)}
+          onClick={() => {
+            clearHoverTimer();
+            setOpen((prev) => {
+              const next = pinned ? !prev : true;
+              setPinned(next);
+              return next;
+            });
+          }}
           onKeyDown={(e) => {
             if (open) return;
             if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              clearHoverTimer();
+              setPinned(true);
               setOpen(true);
             }
           }}
           className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
-            percent === null ? "w-7" : "gap-1 px-2"
+            percent === null ? "w-7" : "gap-1 px-1.5"
           } ${
             open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
           }`}
         >
-          <svg aria-hidden="true" viewBox="0 0 18 18" className="h-[17px] w-[17px] shrink-0 -rotate-90">
+          <svg aria-hidden="true" viewBox="0 0 18 18" className="h-4 w-4 shrink-0 -rotate-90">
             <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line-strong/80" />
             <circle
               cx="9"
@@ -367,6 +408,10 @@ export function ContextUsagePopover({
         align="right"
         width={320}
       >
+        <div
+          onMouseEnter={() => clearHoverTimer()}
+          onMouseLeave={() => scheduleHoverOpen(false)}
+        >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div
@@ -674,6 +719,7 @@ export function ContextUsagePopover({
             )}
           </div>
         )}
+        </div>
       </AnchoredPopover>
     </>
   );
