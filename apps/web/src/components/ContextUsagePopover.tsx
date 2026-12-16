@@ -9,7 +9,6 @@ import { AlertTriangle, KeyRound, LogOut, Minimize2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
-import { HoverTooltip } from "./HoverTooltip";
 
 export type ContextUsageTone = "default" | "warning" | "danger";
 
@@ -167,8 +166,9 @@ export function ContextUsagePopover({
   compactDisabled,
 }: ContextUsagePopoverProps) {
   const isLive = live ?? enabled;
-  const usageQuery = useThreadContextUsage(threadId, isLive);
+  const usageQuery = useThreadContextUsage(threadId, enabled);
   const usage = usageQuery.data?.usage ?? null;
+  const isLocalSnapshot = !isLive || usageQuery.data?.source === "local";
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
@@ -226,10 +226,10 @@ export function ContextUsagePopover({
     setPendingLogin(null);
   }, [threadId]);
   useEffect(() => {
-    if (!open || !isLive) return;
+    if (!open) return;
     setNowMs(Date.now());
     void refetchUsageRef.current();
-  }, [open, threadId, isLive]);
+  }, [open, threadId]);
   useEffect(() => {
     if (!open || !isLive) return;
     let cancelled = false;
@@ -317,87 +317,77 @@ export function ContextUsagePopover({
   const alerts = rateLimits.filter((r) => r.status !== "allowed");
   const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
 
-  const tooltipDetail = !isLive
-    ? canActivate
-      ? "会话未连接 · 点击连接查看上下文与限额"
-      : "发送消息后统计实时上下文用量"
-    : percent === null
-      ? "发送消息后显示实时占比与一键压缩"
-      : `${Math.round(percent)}%${usage?.context_window ? ` · ${formatTokenCount(usage.total_tokens)} / ${formatTokenCount(usage.context_window)} tokens` : ""}`;
-
   return (
     <>
-      <HoverTooltip label="上下文用量" detail={tooltipDetail} disabled={open}>
-        <button
-          ref={triggerRef}
-          type="button"
-          data-testid="context-usage-pill"
-          aria-label="上下文用量"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          onMouseEnter={() => scheduleHoverOpen(true)}
-          onMouseLeave={() => scheduleHoverOpen(false)}
-          onClick={() => {
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="context-usage-pill"
+        aria-label="上下文用量"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onMouseEnter={() => scheduleHoverOpen(true)}
+        onMouseLeave={() => scheduleHoverOpen(false)}
+        onClick={() => {
+          clearHoverTimer();
+          setOpen((prev) => {
+            const next = pinned ? !prev : true;
+            setPinned(next);
+            return next;
+          });
+        }}
+        onKeyDown={(e) => {
+          if (open) return;
+          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
             clearHoverTimer();
-            setOpen((prev) => {
-              const next = pinned ? !prev : true;
-              setPinned(next);
-              return next;
-            });
-          }}
-          onKeyDown={(e) => {
-            if (open) return;
-            if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              clearHoverTimer();
-              setPinned(true);
-              setOpen(true);
-            }
-          }}
-          className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
-            percent === null ? "w-7" : "gap-1 px-1.5"
-          } ${
-            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
-          }`}
-        >
-          <svg aria-hidden="true" viewBox="0 0 18 18" className="h-4 w-4 shrink-0 -rotate-90">
-            <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line-strong/80" />
-            <circle
-              cx="9"
-              cy="9"
-              r="7"
-              fill="none"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeDasharray={`${RING_CIRCUMFERENCE}`}
-              strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
-              className={
-                !isLive
-                  ? "stroke-ink-faint/40"
-                  : tone === "danger"
-                    ? "stroke-danger"
-                    : tone === "warning"
-                      ? "stroke-warning"
-                      : "stroke-accent"
-              }
-            />
-          </svg>
-          {percent !== null && (
-            <span
-              data-testid="context-usage-percent"
-              className={`tabular-nums ${
-                tone === "danger"
-                  ? "text-danger"
+            setPinned(true);
+            setOpen(true);
+          }
+        }}
+        className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
+          percent === null ? "w-7" : "gap-1 px-1.5"
+        } ${
+          open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+        }`}
+      >
+        <svg aria-hidden="true" viewBox="0 0 18 18" className="h-4 w-4 shrink-0 -rotate-90">
+          <circle cx="9" cy="9" r="7" fill="none" strokeWidth="2" className="stroke-line-strong/80" />
+          <circle
+            cx="9"
+            cy="9"
+            r="7"
+            fill="none"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={`${RING_CIRCUMFERENCE}`}
+            strokeDashoffset={`${RING_CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, percent ?? 0)) / 100)}`}
+            className={
+              percent === null
+                ? "stroke-ink-faint/40"
+                : tone === "danger"
+                  ? "stroke-danger"
                   : tone === "warning"
-                    ? "text-warning"
-                    : "text-ink"
-              }`}
-            >
-              {Math.round(percent)}%
-            </span>
-          )}
-        </button>
-      </HoverTooltip>
+                    ? "stroke-warning"
+                    : "stroke-accent"
+            }
+          />
+        </svg>
+        {percent !== null && (
+          <span
+            data-testid="context-usage-percent"
+            className={`tabular-nums ${
+              tone === "danger"
+                ? "text-danger"
+                : tone === "warning"
+                  ? "text-warning"
+                  : "text-ink"
+            }`}
+          >
+            {Math.round(percent)}%
+          </span>
+        )}
+      </button>
 
       <AnchoredPopover
         open={open}
@@ -417,7 +407,7 @@ export function ContextUsagePopover({
             <div
               data-testid="context-usage-headline"
               className={`text-base-plus font-semibold leading-tight tabular-nums ${
-                !isLive
+                percent === null
                   ? "text-ink"
                   : tone === "danger"
                     ? "text-danger"
@@ -426,18 +416,18 @@ export function ContextUsagePopover({
                       : "text-ink"
               }`}
             >
-              {!isLive ? "会话未连接" : percent === null ? "上下文用量" : `上下文已用 ${Math.round(percent)}%`}
+              {percent !== null
+                ? `上下文已用 ${Math.round(percent)}%`
+                : usage && usage.total_tokens > 0
+                  ? `已用 ${formatTokenCount(usage.total_tokens)} tokens`
+                  : "上下文用量"}
             </div>
             <div className="mt-0.5 text-2xs text-ink-muted">
-              {!isLive
-                ? canActivate
-                  ? "连接实时会话后可查看上下文占比、限额并一键压缩"
-                  : "发送一条消息后自动接管并显示实时上下文用量"
-                : usage
-                  ? `${formatTokenCount(usage.total_tokens)} tokens${
-                      usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
-                    }`
-                  : "发送一条消息后开始统计"}
+              {usage
+                ? `${formatTokenCount(usage.total_tokens)} tokens${
+                    usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
+                  }${isLocalSnapshot ? " · 本机记录" : ""}`
+                : "发送消息后自动统计"}
             </div>
           </div>
           {!isLive && canActivate && onActivate ? (

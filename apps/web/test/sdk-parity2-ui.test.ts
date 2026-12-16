@@ -976,4 +976,71 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     fireEvent.keyDown(document, { key: "Enter" });
     assert.deepEqual(picked[2], ["claude-opus-4-7", "max"]);
   });
+
+  it("ContextUsagePopover and RuntimeMcpPopover display local offline telemetry without requiring a live session", async () => {
+    mockFetch((call) => {
+      if (call.url.endsWith("/context-usage")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          source: "local",
+          usage: {
+            total_tokens: 50_000,
+            context_window: 200_000,
+            percent_used: 25,
+            input_tokens: 1_000,
+            cache_read_tokens: 45_000,
+            output_tokens: 4_000,
+            updated_at: "2026-12-16T00:00:00Z",
+          },
+        });
+      }
+      if (call.url.endsWith("/mcp-servers")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          source: "local",
+          servers: [{ name: "github", status: "configured", scope: "user", source: "stdio" }],
+        });
+      }
+      return json({ supported: false });
+    });
+
+    wrap(
+      React.createElement(ContextUsagePopover, {
+        threadId: TID,
+        enabled: true,
+        live: false,
+        canActivate: true,
+        compactDisabled: false,
+      }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(screen.getByTestId("context-usage-percent").textContent, "25%"));
+    fireEvent.click(screen.getByTestId("context-usage-pill"));
+    const ctxText = screen.getByTestId("context-usage-popover").textContent ?? "";
+    assert.match(ctxText, /上下文已用 25%/);
+    assert.match(ctxText, /本机记录/);
+    assert.equal(ctxText.includes("会话未连接"), false);
+    cleanup();
+
+    wrap(
+      React.createElement(RuntimeMcpPopover, {
+        threadId: TID,
+        enabled: true,
+        live: false,
+        canActivate: true,
+        runtime: "claude",
+      }),
+      makeQc(),
+    );
+    const mcpPill = await screen.findByTestId("runtime-mcp-pill");
+    await waitFor(() => assert.equal(mcpPill.getAttribute("data-health"), "configured"));
+    fireEvent.click(mcpPill);
+    const mcpText = screen.getByTestId("runtime-mcp-popover").textContent ?? "";
+    assert.match(mcpText, /本机已配置 1 \/ 1 个/);
+    assert.match(mcpText, /github/);
+    assert.match(mcpText, /已配置/);
+    assert.equal(mcpText.includes("会话未连接"), false);
+  });
 });

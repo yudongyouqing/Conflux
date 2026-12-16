@@ -91,6 +91,7 @@ import {
   type ClaudeSdkSessionModule,
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
+import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
@@ -259,6 +260,12 @@ export interface ThreadManagerOptions {
    * here so no real CLI is ever spawned or scanned.
    */
   claudeSessionLoader?: () => Promise<ClaudeSdkSessionModule>;
+  /**
+   * Override user home directory when reading offline CLI transcripts and local
+   * MCP configs. Defaults to `os.homedir()`; tests pass a temp dir to isolate
+   * from host-level CLI configs.
+   */
+  homeDir?: string | null;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -1412,29 +1419,42 @@ export class ThreadManager {
     return "已触发 Codex 原生上下文压缩 (/compact)";
   }
 
-  /** Latest context usage; asks the runtime when it can answer, else reports what notifications carried. */
+  /** Latest context usage; asks the live runtime when available, else reads the local CLI transcript on disk. */
   async getContextUsage(threadId: string): Promise<ThreadContextUsageResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
-    if (!live) return { thread_id: threadId, supported: false, usage: null };
-    if (live.adapter.getContextUsage) {
-      const queried = await live.adapter
-        .getContextUsage(live.proc.conn, live.providerThreadId)
-        .catch(() => null);
-      if (queried && this.live.get(threadId) === live) {
-        const before = JSON.stringify(live.contextUsage);
-        this.applyContextUsage(live, queried);
-        if (JSON.stringify(live.contextUsage) !== before) {
-          this.publishUsageFrame(live);
+    if (live) {
+      if (live.adapter.getContextUsage) {
+        const queried = await live.adapter
+          .getContextUsage(live.proc.conn, live.providerThreadId)
+          .catch(() => null);
+        if (queried && this.live.get(threadId) === live) {
+          const before = JSON.stringify(live.contextUsage);
+          this.applyContextUsage(live, queried);
+          if (JSON.stringify(live.contextUsage) !== before) {
+            this.publishUsageFrame(live);
+          }
         }
       }
+      if (live.contextUsage !== null) {
+        return {
+          thread_id: threadId,
+          supported: true,
+          usage: live.contextUsage,
+        };
+      }
     }
-    return {
-      thread_id: threadId,
-      supported: live.contextUsage !== null,
-      usage: live.contextUsage,
-    };
+    const offline = readOfflineContextUsage(thread, { homeDir: this.opts.homeDir });
+    if (offline) {
+      return {
+        thread_id: threadId,
+        supported: true,
+        usage: offline,
+        source: "local",
+      };
+    }
+    return { thread_id: threadId, supported: false, usage: null };
   }
 
   /** Account summary and plan rate limits of the live session's runtime. */
@@ -2271,29 +2291,39 @@ export class ThreadManager {
     return { ok: true, thread: decorated };
   }
 
-  /** MCP server connection states of the live session; the config (with its secrets) never leaves the runtime. */
+  /** MCP server connection states of the live session, or locally configured servers when offline. Never returns secrets. */
   async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
-    if (!live || !live.adapter.mcpStatus) {
-      return { thread_id: threadId, supported: false, servers: [] };
+    if (live && live.adapter.mcpStatus) {
+      try {
+        const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+        if (servers !== null) {
+          return {
+            thread_id: threadId,
+            supported: true,
+            servers,
+          };
+        }
+      } catch (err) {
+        if (!isUnsupportedSdkMethod(err)) {
+          // The surface exists but the runtime could not answer: say so rather
+          // than pretending the session has no servers.
+          return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
+        }
+      }
     }
-    try {
-      const servers = await live.adapter.mcpStatus(live.proc.conn, live.providerThreadId);
+    const offlineServers = readOfflineMcpServers(thread, { homeDir: this.opts.homeDir });
+    if (offlineServers.length > 0) {
       return {
         thread_id: threadId,
-        supported: servers !== null,
-        servers: servers ?? [],
+        supported: true,
+        servers: offlineServers,
+        source: "local",
       };
-    } catch (err) {
-      if (isUnsupportedSdkMethod(err)) {
-        return { thread_id: threadId, supported: false, servers: [] };
-      }
-      // The surface exists but the runtime could not answer: say so rather
-      // than pretending the session has no servers.
-      return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
     }
+    return { thread_id: threadId, supported: false, servers: [] };
   }
 
   private attachmentReferenced(threadId: string): (file: string) => boolean {

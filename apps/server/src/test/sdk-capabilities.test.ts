@@ -241,6 +241,7 @@ function makeSdkManager(
   opts: {
     liveFrameIntervalMs?: number;
     dataDir?: string;
+    homeDir?: string;
     claudeSessionLoader?: () => Promise<MockClaudeSessions>;
   } = {},
 ) {
@@ -269,6 +270,7 @@ function makeSdkManager(
     adapters: { claude: adapter },
     liveFrameIntervalMs: 0,
     ...(opts.claudeSessionLoader ? { claudeSessionLoader: opts.claudeSessionLoader } : {}),
+    ...(opts.dataDir ? { homeDir: opts.homeDir ?? opts.dataDir } : {}),
     ...opts,
   });
 }

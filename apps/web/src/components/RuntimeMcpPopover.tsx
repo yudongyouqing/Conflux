@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
   RuntimeId,
@@ -11,14 +11,23 @@ import { Loader2, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadRuntimeMcp } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
-import { HoverTooltip } from "./HoverTooltip";
+
+const HOVER_OPEN_DELAY_MS = 150;
+const HOVER_CLOSE_DELAY_MS = 100;
 
 const STATE_LABELS: Record<RuntimeMcpServerState, string> = {
   connected: "已连接",
+  configured: "已配置",
   failed: "连接失败",
   "needs-auth": "需要授权",
   pending: "连接中",
   disabled: "已停用",
+};
+
+const SCOPE_LABELS: Record<string, string> = {
+  user: "全局",
+  project: "项目",
+  local: "本地",
 };
 
 /** Permission-mode options for one server (Claude only). */
@@ -28,10 +37,11 @@ const PERMISSION_MODE_OPTIONS: Array<{ value: RuntimeMcpPermissionMode; label: s
   { value: "auto", label: "自动分类" },
 ];
 
-type DotTone = "success" | "warning" | "danger" | "muted";
+type DotTone = "success" | "accent" | "warning" | "danger" | "muted";
 
 const DOT_CLASSES: Record<DotTone, string> = {
   success: "bg-success",
+  accent: "bg-accent",
   warning: "bg-warning",
   danger: "bg-danger",
   muted: "bg-ink/20",
@@ -42,6 +52,8 @@ export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; 
   switch (status) {
     case "connected":
       return { label: STATE_LABELS.connected, dot: "success" };
+    case "configured":
+      return { label: STATE_LABELS.configured, dot: "accent" };
     case "failed":
       return { label: STATE_LABELS.failed, dot: "danger" };
     case "needs-auth":
@@ -56,18 +68,22 @@ export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; 
 export interface McpOverallHealth {
   /** Servers that are up right now (disabled ones are neither up nor broken). */
   connected: number;
+  /** Locally configured (not yet live-connected) active servers. */
+  configured: number;
   /** Servers the user may need to act on (failed, pending, or waiting for auth). */
   attention: number;
-  level: "ok" | "warning" | "danger" | "empty";
+  level: "ok" | "configured" | "warning" | "danger" | "empty";
 }
 
-/** Roll-up for the pill's dot: green when everything is up, red on a failure, amber otherwise. */
+/** Roll-up for the pill's dot: green when live-connected, accent when locally configured, red/amber on issues. */
 export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallHealth {
   let connected = 0;
+  let configured = 0;
   let attention = 0;
   let failed = 0;
   for (const server of servers) {
     if (server.status === "connected") connected += 1;
+    else if (server.status === "configured") configured += 1;
     else if (server.status === "disabled") continue;
     else {
       attention += 1;
@@ -76,12 +92,15 @@ export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallH
   }
   return {
     connected,
+    configured,
     attention,
     level:
       attention === 0
         ? connected > 0
           ? "ok"
-          : "empty"
+          : configured > 0
+            ? "configured"
+            : "empty"
         : failed > 0
           ? "danger"
           : "warning",
@@ -90,6 +109,7 @@ export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallH
 
 const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
   ok: "success",
+  configured: "accent",
   danger: "danger",
   warning: "warning",
   empty: "muted",
@@ -135,10 +155,33 @@ export function RuntimeMcpPopover({
   const isLive = live ?? enabled;
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
-  // While the panel is open its status refreshes itself: connections can drop
-  // or come back without Conflux being told.
-  const mcpQuery = useThreadRuntimeMcp(threadId, isLive, open);
+  const [pinned, setPinned] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  // Query both live runtime status and local CLI MCP configs so offline threads
+  // show real configured servers immediately without a "disconnected" wall.
+  const mcpQuery = useThreadRuntimeMcp(threadId, enabled, open);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const scheduleHoverOpen = useCallback(
+    (next: boolean) => {
+      if (pinned) return;
+      clearHoverTimer();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        setOpen(next);
+      }, next ? HOVER_OPEN_DELAY_MS : HOVER_CLOSE_DELAY_MS);
+    },
+    [pinned, clearHoverTimer],
+  );
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -158,9 +201,14 @@ export function RuntimeMcpPopover({
 
   const isClaude = runtime === "claude";
   const isCodex = runtime === "codex";
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    clearHoverTimer();
+    setPinned(false);
+    setOpen(false);
+  }, [clearHoverTimer]);
 
   const servers = mcpQuery.data?.servers ?? [];
+  const isLocalSnapshot = !isLive || mcpQuery.data?.source === "local";
   const supported = (mcpQuery.data?.supported ?? false) || servers.length > 0;
   const health = mcpOverallHealth(servers);
   const statusError = mcpQuery.data?.error ?? null;
@@ -248,48 +296,47 @@ export function RuntimeMcpPopover({
   if (!enabled) return null;
   if (isLive && (!mcpQuery.data || !supported)) return null;
 
-  const mcpTooltipDetail = !isLive
-    ? canActivate
-      ? "会话未连接 · 点击连接管理 MCP"
-      : "发送消息激活后查看 MCP"
-    : statusError
-      ? "暂时无法读取状态"
-      : servers.length === 0
-        ? "暂无已配置服务器"
-        : `${health.connected}/${servers.length} 已连接${
-            health.attention > 0 ? ` · ${health.attention} 个待处理` : ""
-          }`;
+  const activeLocalCount = servers.filter((s) => s.status !== "disabled").length;
 
   return (
     <>
-      <HoverTooltip label="MCP 服务器" detail={mcpTooltipDetail} disabled={open}>
-        <button
-          ref={triggerRef}
-          type="button"
-          data-testid="runtime-mcp-pill"
-          data-health={health.level}
-          aria-label="MCP 服务器"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          onKeyDown={(e) => {
-            if (open) return;
-            if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setOpen(true);
-            }
-          }}
-          className={`relative inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
-            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
-          }`}
-        >
-          <Plug className="h-3.5 w-3.5" />
-          <span
-            data-testid="runtime-mcp-dot"
-            className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${DOT_CLASSES[dotTone]}`}
-          />
-        </button>
-      </HoverTooltip>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="runtime-mcp-pill"
+        data-health={health.level}
+        aria-label="MCP 服务器"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onMouseEnter={() => scheduleHoverOpen(true)}
+        onMouseLeave={() => scheduleHoverOpen(false)}
+        onClick={() => {
+          clearHoverTimer();
+          setOpen((prev) => {
+            const next = pinned ? !prev : true;
+            setPinned(next);
+            return next;
+          });
+        }}
+        onKeyDown={(e) => {
+          if (open) return;
+          if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            clearHoverTimer();
+            setPinned(true);
+            setOpen(true);
+          }
+        }}
+        className={`relative inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+          open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+        }`}
+      >
+        <Plug className="h-3.5 w-3.5" />
+        <span
+          data-testid="runtime-mcp-dot"
+          className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${DOT_CLASSES[dotTone]}`}
+        />
+      </button>
 
       <AnchoredPopover
         open={open}
@@ -300,18 +347,20 @@ export function RuntimeMcpPopover({
         align="right"
         width={320}
       >
+        <div
+          onMouseEnter={() => clearHoverTimer()}
+          onMouseLeave={() => scheduleHoverOpen(false)}
+        >
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-[13.5px] font-semibold text-ink">MCP 服务器</div>
             <div className="mt-0.5 text-2xs text-ink-muted">
-              {!isLive
-                ? canActivate
-                  ? "连接实时会话后可查看与管理 MCP 服务器"
-                  : "发送一条消息激活后可查看与管理 MCP 服务器"
-                : statusError
-                  ? "暂时无法读取状态"
-                  : servers.length === 0
-                    ? "该会话没有 MCP 服务器"
+              {statusError
+                ? "暂时无法读取状态"
+                : servers.length === 0
+                  ? "未检测到 MCP 服务器"
+                  : isLocalSnapshot
+                    ? `本机已配置 ${activeLocalCount} / ${servers.length} 个`
                     : `${health.connected} / ${servers.length} 已连接${
                         health.attention > 0 ? `，${health.attention} 个需要处理` : ""
                       }`}
@@ -408,7 +457,7 @@ export function RuntimeMcpPopover({
                       {server.name}
                     </span>
                     <span className="shrink-0 text-2xs text-ink-muted">{badge.label}</span>
-                    {isClaude && (
+                    {isLive && isClaude && (
                       <button
                         type="button"
                         role="switch"
@@ -439,11 +488,12 @@ export function RuntimeMcpPopover({
                     <span className="min-w-0 flex-1 truncate text-2xs text-ink-faint">
                       {[
                         server.tools && server.tools.length > 0 ? `${server.tools.length} 个工具` : null,
-                        server.source ? `来源 ${server.source}` : null,
+                        server.scope ? (SCOPE_LABELS[server.scope] ?? server.scope) : null,
+                        server.source ? server.source : null,
                         server.server_version ? `v${server.server_version}` : null,
                       ]
                         .filter(Boolean)
-                        .join("，") || "无工具信息"}
+                        .join(" · ") || "本机配置"}
                     </span>
                     {server.status === "needs-auth" && (
                       <button
@@ -503,7 +553,7 @@ export function RuntimeMcpPopover({
                         {inspectServer === server.name ? "收起" : isCodex ? "工具/资源" : "读资源"}
                       </button>
                     )}
-                    {server.status !== "disabled" && (
+                    {isLive && server.status !== "disabled" && (
                       <button
                         type="button"
                         data-testid={`mcp-reconnect-${server.name}`}
@@ -539,7 +589,7 @@ export function RuntimeMcpPopover({
                       </button>
                     )}
                   </div>
-                  {isClaude && server.status !== "disabled" && (
+                  {isLive && isClaude && server.status !== "disabled" && (
                     <div className="mt-1 flex items-center gap-1.5 pl-3.5" data-testid={`mcp-permission-${server.name}`}>
                       <span className="shrink-0 text-2xs text-ink-faint">权限</span>
                       <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
@@ -717,7 +767,7 @@ export function RuntimeMcpPopover({
           </ul>
         )}
 
-        {isClaude && (
+        {isLive && isClaude && (
           <div className="mt-2.5 border-t border-line/60 pt-2">
             {showAddForm ? (
               <div className="space-y-1.5" data-testid="mcp-add-form">
@@ -802,6 +852,7 @@ export function RuntimeMcpPopover({
             )}
           </div>
         )}
+        </div>
       </AnchoredPopover>
     </>
   );
