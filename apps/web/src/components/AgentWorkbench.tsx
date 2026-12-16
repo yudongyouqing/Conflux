@@ -30,6 +30,7 @@ import {
 } from "@conflux/shared";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRightLeft,
   ArrowUp,
   ArrowUpRight,
@@ -65,6 +66,7 @@ import {
   useLiveOverlaySelector,
 } from "../live-overlay";
 import {
+  useTakeoverSettings,
   useThreadCommands,
   useThreadDetail,
   useThreadEvents,
@@ -84,12 +86,15 @@ import {
   UserAttachmentThumbs,
   type PendingAttachment,
 } from "./ComposerAttachments";
+import { CodexProviderHistoryPanel } from "./CodexProviderHistoryPanel";
+import { ComposerControlHub, type ComposerHubTab } from "./ComposerControlHub";
 import { ContextUsagePopover } from "./ContextUsagePopover";
+import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
-import { SessionOpsBar } from "./SessionOpsBar";
 import { MarkdownText } from "./MarkdownText";
+import { ModelEffortSelect } from "./ModelEffortSelect";
 import { PillSelect } from "./PillSelect";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 
@@ -448,6 +453,27 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Structured (JSON) result a completed turn reported, rendered read-only. */
+function StructuredOutputCard({ value }: { value: unknown }) {
+  let rendered: string;
+  try {
+    rendered = JSON.stringify(value, null, 2) ?? "null";
+  } catch {
+    rendered = String(value);
+  }
+  return (
+    <div
+      data-testid="timeline-structured-output"
+      className="rounded-lg border border-line bg-paper px-3 py-2"
+    >
+      <div className="mb-1 text-2xs font-medium text-ink-muted">结构化输出</div>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-ink">
+        {rendered}
+      </pre>
     </div>
   );
 }
@@ -1595,6 +1621,9 @@ export function AgentWorkbench({
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
   const commandsQuery = useThreadCommands(threadId, !hidden);
+  // Saved takeover preference (设置 → 会话与护栏): observed-session sends honour
+  // it instead of hardcoding in-place resume.
+  const takeoverQuery = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -1630,6 +1659,28 @@ export function AgentWorkbench({
   const [transcriptFilter, setTranscriptFilter] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
+
+  // Orca/T3-style long-paste folding + unified control hub jump trigger
+  const [pastedTexts, setPastedTexts] = useState<
+    Array<{ id: string; label: string; content: string; bytes: number; lines: number }>
+  >([]);
+  const [hubOpenReq, setHubOpenReq] = useState<{ tab: ComposerHubTab; seq: number } | null>(null);
+  const openControlHub = useCallback((tab: ComposerHubTab) => {
+    setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  // Switching threads starts every transient surface clean: drafts, pasted
+  // chips, banners and open autocompletes belong to the thread they were
+  // created in and must never leak into the next one.
+  useEffect(() => {
+    setPrompt("");
+    setPastedTexts([]);
+    setHubOpenReq(null);
+    setActionError(null);
+    setActionNotice(null);
+    setSlashQuery(null);
+    setAtQuery(null);
+  }, [threadId]);
 
   // Stable identity so the memoized TranscriptView skips re-rendering on
   // unrelated parent state changes (e.g. composer typing).
@@ -1955,7 +2006,9 @@ export function AgentWorkbench({
     if (sending) return;
     const targetThreadId = threadId;
     const attachmentsToSend = pendingAttachments;
-    const trimmed = prompt.trim();
+    const pastedToSend = pastedTexts;
+    const rawTrimmed = prompt.trim();
+    const trimmed = [...pastedToSend.map((p) => p.content), rawTrimmed].filter(Boolean).join("\n\n");
     if (!trimmed && attachmentsToSend.length === 0) return;
     if (attachmentsToSend.length > 0 && thread?.kind !== "managed") {
       setActionError("外部终端会话不支持图片附件");
@@ -1998,6 +2051,15 @@ export function AgentWorkbench({
         if (cmdName === "clear") {
           setPrompt("");
           setSlashQuery(null);
+          setPastedTexts([]);
+          if (thread?.kind === "managed" && thread.runtime === "claude" && thread.live === true) {
+            // Live Claude: forward /clear so the SDK resets its conversation
+            // context instead of only emptying the local textarea.
+            await api.sendPrompt(threadId, { prompt: "/clear", delivery_mode: "queue" });
+            setActionNotice("已发送 /clear，运行时将重置对话上下文");
+            invalidateThread();
+            return;
+          }
           setActionNotice("已清空当前输入；如需全新上下文请点击左侧「+ 新建」");
           return;
         }
@@ -2006,6 +2068,13 @@ export function AgentWorkbench({
           thread.runtime === "codex" &&
           (cmdName === "compact" || cmdName === "review")
         ) {
+          // These run through the live Codex RPC channel. A stopped session has
+          // none: wake it first, or the command would fall through and leak
+          // into the next prompt as literal "/compact" text.
+          if (thread.live !== true) {
+            await api.resumeThread(threadId);
+            invalidateThread();
+          }
           const execRes = await api.executeThreadCommand(threadId, {
             command: cmdName,
             args: cmdArgs,
@@ -2039,10 +2108,11 @@ export function AgentWorkbench({
 
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
-          // Locally discovered sessions resume directly in-place on the original cwd.
+          // Locally discovered sessions follow the saved takeover preference:
+          // in-place resume (default) or an isolated worktree fork.
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
-            mode: "resume_wait",
+            mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
           });
           setActionNotice(
             res.mode === "worktree_fork"
@@ -2092,6 +2162,7 @@ export function AgentWorkbench({
       for (const item of attachmentsToSend) revokePreviewUrl(item.previewUrl);
       if (activeThreadIdRef.current === targetThreadId) {
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
+        setPastedTexts([]);
         setPrompt("");
         setAtQuery(null);
       }
@@ -2268,8 +2339,6 @@ export function AgentWorkbench({
   const effectiveEffort =
     selectedEffort ||
     (defaultEffort && effortLevels.includes(defaultEffort) ? defaultEffort : (effortLevels[0] ?? ""));
-  const formatEffort = (lvl: string) =>
-    lvl === "xhigh" ? "XHigh" : lvl.charAt(0).toUpperCase() + lvl.slice(1);
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   // Only a live managed session has a runtime behind it that can report usage
@@ -2450,6 +2519,10 @@ export function AgentWorkbench({
             </div>
           )}
 
+          {thread.runtime === "codex" && Boolean(thread.provider_thread_id) && managedLive && (
+            <CodexProviderHistoryPanel key={`codex-hist-${thread.id}`} threadId={thread.id} />
+          )}
+
           {!showTranscript && timeline.length > 0 && (
             <div className="flex flex-wrap items-center justify-end gap-2 text-2xs text-ink-faint">
               <button
@@ -2563,7 +2636,10 @@ export function AgentWorkbench({
               );
             }
 
-            if (item.kind === "approval" && item.payload.autoApproved) {
+            if (
+              item.kind === "approval" &&
+              (item.payload.phase === "auto_approved" || Boolean(item.payload.autoApproved))
+            ) {
               return (
                 <div
                   key={item.key}
@@ -2581,6 +2657,15 @@ export function AgentWorkbench({
                 item.payload.phase === "plan" ||
                 item.payload.status === "completed"
               ) {
+                // A completed turn that carries a structured result surfaces it
+                // instead of vanishing (ACP structured-output turns, workflows).
+                if (
+                  item.payload.status === "completed" &&
+                  item.payload.structuredOutput !== undefined &&
+                  item.payload.structuredOutput !== null
+                ) {
+                  return <StructuredOutputCard key={item.key} value={item.payload.structuredOutput} />;
+                }
                 return null;
               }
               const label =
@@ -2627,17 +2712,17 @@ export function AgentWorkbench({
           <div ref={scrollEndRef} />
         </div>
 
-        {/* Floating affordance while the reader scrolled away from the live tail */}
+        {/* Floating scroll-to-bottom circular arrow affordance (ChatGPT / AGY style) */}
         {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
-          <div className="pointer-events-none sticky bottom-3 z-10 flex justify-end pr-1">
+          <div className="pointer-events-none sticky bottom-3 z-10 flex justify-center">
             <button
               type="button"
               data-testid="timeline-jump-latest-btn"
+              aria-label="跳到最新"
               onClick={jumpToLatest}
-              className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-elev px-3 text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+              className="cfx-glass-overlay pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full border border-line-strong/80 text-ink-muted shadow-raised transition-colors hover:bg-tile-hover hover:text-ink"
             >
-              <ChevronDown className="h-3 w-3" />
-              跳到最新
+              <ArrowDown className="h-4 w-4" />
             </button>
           </div>
         )}
@@ -2718,6 +2803,7 @@ export function AgentWorkbench({
 
       {/* Live Plan Checklist + Active Running Command / Timer */}
       <LiveActivityDock
+        key={`dock-${thread.id}`}
         threadId={thread.id}
         events={events}
         transcriptItems={transcriptItems}
@@ -2836,6 +2922,84 @@ export function AgentWorkbench({
             </div>
           )}
 
+          {/* Above-composer lightweight status strip (Orca/Paseo style: zero height when clean) */}
+          {supportsComposerControls && (() => {
+            const has1m = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
+            const extraDirCount = thread.additional_dirs?.length ?? 0;
+            const showStrip =
+              has1m ||
+              thread.sandbox_enabled === true ||
+              extraDirCount > 0 ||
+              Boolean(thread.tag) ||
+              thread.archived === true ||
+              (thread.runtime === "claude" && (managedLive || Boolean(thread.provider_thread_id)));
+            if (!showStrip) return null;
+            return (
+              <div
+                data-testid="composer-status-strip"
+                className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1 text-2xs"
+              >
+                {has1m && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-1m"
+                    onClick={() => openControlHub("tuning")}
+                    className="inline-flex h-5 items-center rounded-full bg-accent/15 px-2 font-mono font-semibold text-accent hover:bg-accent/25"
+                  >
+                    1M
+                  </button>
+                )}
+                {thread.sandbox_enabled === true && (
+                  <span
+                    data-testid="status-chip-sandbox"
+                    className="inline-flex h-5 items-center gap-1 rounded-full bg-success-soft/75 px-2 font-medium text-success"
+                  >
+                    <Shield className="h-2.5 w-2.5" />
+                    沙箱
+                  </span>
+                )}
+                {extraDirCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-dirs"
+                    onClick={() => openControlHub("dirs")}
+                    className="inline-flex h-5 items-center rounded-full border border-line bg-elev px-2 text-ink-muted hover:text-ink"
+                  >
+                    +{extraDirCount} 目录
+                  </button>
+                )}
+                {thread.tag && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-tag"
+                    onClick={() => openControlHub("session")}
+                    className="inline-flex h-5 max-w-36 items-center truncate rounded-full bg-info-soft/75 px-2 text-info hover:bg-info-soft"
+                  >
+                    #{thread.tag}
+                  </button>
+                )}
+                {thread.archived === true && (
+                  <button
+                    type="button"
+                    data-testid="status-chip-archived"
+                    onClick={() => openControlHub("session")}
+                    className="inline-flex h-5 items-center rounded-full bg-warning-soft/75 px-2 text-warning"
+                  >
+                    已归档
+                  </button>
+                )}
+                {thread.runtime === "claude" && (
+                  <SubagentsPopover
+                    key={`subs-${thread.id}`}
+                    threadId={thread.id}
+                    enabled={managedLive || Boolean(thread.provider_thread_id)}
+                    live={managedLive}
+                  />
+                )}
+              </div>
+            );
+          })()}
+
           <div
             data-testid="composer-card"
             onDragOver={(e) => {
@@ -2869,6 +3033,46 @@ export function AgentWorkbench({
             {canAttach && (
               <AttachmentStrip items={pendingAttachments} onRemove={removeAttachment} />
             )}
+            {pastedTexts.length > 0 && (
+              <div
+                data-testid="composer-pasted-strip"
+                className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5"
+              >
+                {pastedTexts.map((chip) => (
+                  <div
+                    key={chip.id}
+                    data-testid={`pasted-chip-${chip.id}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-2 py-1 text-2xs text-ink"
+                  >
+                    <FileCode2 className="h-3 w-3 shrink-0 text-accent" />
+                    <span className="font-mono font-medium">{chip.label}</span>
+                    <span className="font-mono text-ink-faint">
+                      {chip.bytes >= 1024 ? `${(chip.bytes / 1024).toFixed(1)} KB` : `${chip.bytes} B`} · {chip.lines} 行
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`pasted-expand-${chip.id}`}
+                      onClick={() => {
+                        setPrompt((prev) => (prev ? `${prev}\n${chip.content}` : chip.content));
+                        setPastedTexts((prev) => prev.filter((x) => x.id !== chip.id));
+                      }}
+                      className="rounded px-1 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    >
+                      展开
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${chip.label}`}
+                      data-testid={`pasted-remove-${chip.id}`}
+                      onClick={() => setPastedTexts((prev) => prev.filter((x) => x.id !== chip.id))}
+                      className="text-ink-faint hover:text-danger"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -2877,15 +3081,33 @@ export function AgentWorkbench({
               disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
               onPaste={(e) => {
-                if (!canAttach || composerLocked || sending) return;
-                const files = Array.from(e.clipboardData?.files ?? []).filter((file) =>
-                  imageMimeForFile(file),
-                );
-                if (files.length === 0) return;
-                addAttachmentFiles(files);
-                // A screenshot has no text, and its file name must not land in
-                // the prompt; rich content that carries both keeps its text.
-                if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+                if (composerLocked || sending) return;
+                if (canAttach) {
+                  const files = Array.from(e.clipboardData?.files ?? []).filter((file) =>
+                    imageMimeForFile(file),
+                  );
+                  if (files.length > 0) {
+                    addAttachmentFiles(files);
+                    if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+                    return;
+                  }
+                }
+                const pasted = e.clipboardData?.getData("text/plain") ?? "";
+                const byteLen = new TextEncoder().encode(pasted).length;
+                const lineCount = pasted ? pasted.split(/\r?\n/).length : 0;
+                if (byteLen >= 16_384 || lineCount >= 300) {
+                  e.preventDefault();
+                  setPastedTexts((prev) => [
+                    ...prev,
+                    {
+                      id: `paste-${Date.now()}-${prev.length + 1}`,
+                      label: `pasted-${prev.length + 1}.txt`,
+                      content: pasted,
+                      bytes: byteLen,
+                      lines: lineCount,
+                    },
+                  ]);
+                }
               }}
               onKeyDown={(e) => {
                 if (slashQuery !== null && slashMatches.length > 0) {
@@ -2952,60 +3174,70 @@ export function AgentWorkbench({
               }
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              {/* Inline composer controls: model + thinking effort + ask/auto */}
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+              {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
+              <div className="flex min-w-0 items-center gap-1">
+                {canAttach && (
+                  <>
+                    <input
+                      ref={attachInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      multiple
+                      data-testid="composer-attach-input"
+                      className="hidden"
+                      onChange={(e) => {
+                        addAttachmentFiles(Array.from(e.target.files ?? []));
+                        e.target.value = "";
+                      }}
+                    />
+                    <HoverTooltip label="附加图片" detail="粘贴、拖入或选择（最多 4 张）" align="left">
+                      <button
+                        type="button"
+                        data-testid="composer-attach-btn"
+                        aria-label="附加图片"
+                        disabled={composerLocked || sending}
+                        onClick={() => attachInputRef.current?.click()}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                      </button>
+                    </HoverTooltip>
+                  </>
+                )}
                 {supportsComposerControls && models.length > 0 && (() => {
+                  const fallbackDefaultEffort =
+                    detailQuery.data?.active_effort ?? probe?.default_effort ?? null;
+                  const toOption = (m: string) => {
+                    const opt = modelOptionById.get(m);
+                    return {
+                      value: m,
+                      label: opt?.name ?? m,
+                      efforts: opt?.efforts,
+                      defaultEffort: opt?.default_effort ?? fallbackDefaultEffort,
+                    };
+                  };
                   const items = [
                     ...(!models.includes(effectiveModelId) && effectiveModelId
-                      ? [
-                          {
-                            value: effectiveModelId,
-                            label: modelOptionById.get(effectiveModelId)?.name ?? effectiveModelId,
-                          },
-                        ]
+                      ? [toOption(effectiveModelId)]
                       : []),
-                    ...models.map((m) => ({
-                      value: m,
-                      label: modelOptionById.get(m)?.name ?? m,
-                    })),
+                    ...models.map(toOption),
                   ];
                   return (
-                    <PillSelect
+                    <ModelEffortSelect
                       buttonRef={modelSelectRef}
                       testId="workbench-model-select"
-                      ariaLabel="切换同系模型"
+                      ariaLabel="切换模型与思考强度"
                       icon={<Cpu className="h-3.5 w-3.5" />}
                       options={items}
-                      value={effectiveModelId}
-                      onChange={(nextBase) => {
-                        const nextOpt = nextBase ? modelOptionById.get(nextBase) : undefined;
-                        const nextEffort =
-                          selectedEffort && (!nextOpt?.efforts || nextOpt.efforts.includes(selectedEffort))
-                            ? selectedEffort
-                            : "";
+                      modelValue={effectiveModelId}
+                      effortValue={effectiveEffort}
+                      onChange={(nextBase, nextEffort) => {
                         void handleModelSwitch(joinModelEffort(nextBase, nextEffort));
                       }}
                     />
                   );
                 })()}
-
-                {supportsComposerControls && effortLevels.length > 0 && (
-                  <PillSelect
-                    testId="workbench-effort-select"
-                    ariaLabel="思考强度"
-                    title="思考强度"
-                    icon={<Brain className="h-3.5 w-3.5" />}
-                    options={effortLevels.map((lvl) => ({
-                      value: lvl,
-                      label: formatEffort(lvl),
-                    }))}
-                    value={effectiveEffort}
-                    onChange={(nextEffort) =>
-                      void handleModelSwitch(joinModelEffort(selectedBaseModel, nextEffort))
-                    }
-                  />
-                )}
 
                 {supportsComposerControls && (() => {
                   const runtimeModes =
@@ -3054,97 +3286,124 @@ export function AgentWorkbench({
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
-
-                {/* Runtime SDK surfaces: context gauge and MCP health, live sessions only. */}
-                <ContextUsagePopover key={`ctx-${thread.id}`} threadId={thread.id} enabled={managedLive} compactDisabled={isBusy} />
-                <RuntimeMcpPopover
-                  key={`mcp-${thread.id}`}
-                  threadId={thread.id}
-                  enabled={managedLive}
-                  runtime={thread.runtime}
-                />
-                {thread.runtime === "claude" && (
-                  <SubagentsPopover key={`subs-${thread.id}`} threadId={thread.id} enabled={managedLive} />
-                )}
-                {thread.kind === "managed" && (
-                  <SessionOpsBar
-                    key={`ops-${thread.id}`}
-                    thread={thread}
-                    live={managedLive}
-                    onSelectThread={onSelectThread}
-                  />
-                )}
               </div>
 
-              {/* Action buttons */}
-              <div className="flex items-center gap-1.5">
-                {canAttach && (
-                  <>
-                    <input
-                      ref={attachInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
-                      multiple
-                      data-testid="composer-attach-input"
-                      className="hidden"
-                      onChange={(e) => {
-                        addAttachmentFiles(Array.from(e.target.files ?? []));
-                        // Reset so picking the same image twice still fires a change.
-                        e.target.value = "";
+              {/* Right group: 16px hover context ring + live MCP + single unified control hub + primary action */}
+              <div className="flex shrink-0 items-center gap-1">
+                {supportsComposerControls && (
+                  <div className="flex items-center gap-0.5">
+                    <ContextUsagePopover
+                      key={`ctx-${thread.id}`}
+                      threadId={thread.id}
+                      enabled={supportsComposerControls}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
                       }}
+                      runtime={thread.runtime}
+                      compactDisabled={isBusy}
                     />
-                    <button
-                      type="button"
-                      data-testid="composer-attach-btn"
-                      aria-label="附加图片"
-                      title="附加图片：粘贴、拖入或选择（最多 4 张，单张不超过 10MB）"
-                      disabled={composerLocked || sending}
-                      onClick={() => attachInputRef.current?.click()}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-                    >
-                      <Paperclip className="h-3.5 w-3.5" />
-                    </button>
-                  </>
+                    <RuntimeMcpPopover
+                      key={`mcp-${thread.id}`}
+                      threadId={thread.id}
+                      enabled={supportsComposerControls}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                        await qc.invalidateQueries({ queryKey: ["thread-mcp-servers", thread.id] });
+                      }}
+                      runtime={thread.runtime}
+                    />
+                    <ComposerControlHub
+                      key={`hub-${thread.id}`}
+                      thread={thread}
+                      live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                      }}
+                      onSelectThread={onSelectThread}
+                      openRequest={hubOpenReq}
+                    />
+                  </div>
                 )}
-                {isBusy && thread.kind === "managed" && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="composer-interrupt-btn"
-                      onClick={() => void handleInterrupt()}
-                      className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-danger hover:bg-danger-soft transition-colors"
-                    >
-                      <Square className="h-3 w-3" />
-                      中断
-                    </button>
-                    {thread.supports_steer && (
-                      <button
-                        type="button"
-                        disabled={sending || !prompt.trim()}
-                        data-testid="composer-steer-btn"
-                        onClick={() => void handleSend("steer")}
-                        className="inline-flex h-7 items-center gap-1 rounded-md bg-warning-soft px-2.5 text-xs font-medium text-warning disabled:opacity-50"
+
+                {(() => {
+                  const hasDraft = Boolean(prompt.trim() || pastedTexts.length > 0 || pendingAttachments.length > 0);
+                  if (isBusy && thread.kind === "managed" && !hasDraft) {
+                    return (
+                      <HoverTooltip label="中断当前轮次" detail="停止生成" align="right">
+                        <button
+                          type="button"
+                          data-testid="composer-interrupt-btn"
+                          aria-label="中断"
+                          onClick={() => void handleInterrupt()}
+                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-all hover:opacity-90"
+                        >
+                          <Square className="h-3.5 w-3.5 fill-current" />
+                        </button>
+                      </HoverTooltip>
+                    );
+                  }
+                  return (
+                    <>
+                      {isBusy && thread.kind === "managed" && (
+                        <HoverTooltip label="中断当前轮次" align="right">
+                          <button
+                            type="button"
+                            data-testid="composer-interrupt-btn"
+                            aria-label="中断"
+                            onClick={() => void handleInterrupt()}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-danger transition-colors hover:bg-danger-soft"
+                          >
+                            <Square className="h-3 w-3 fill-current" />
+                          </button>
+                        </HoverTooltip>
+                      )}
+                      <HoverTooltip
+                        label={
+                          composerLocked
+                            ? "会话执行中已锁定"
+                            : isBusy && thread.supports_steer
+                              ? "Steer 插话引导"
+                              : isBusy
+                                ? "加入下一轮队列"
+                                : "发送消息"
+                        }
+                        detail={composerLocked ? undefined : "Enter 发送 · Shift+Enter 换行"}
+                        align="right"
+                        disabled={composerLocked || sending || !hasDraft}
                       >
-                        Steer
-                      </button>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  disabled={composerLocked || sending || (!prompt.trim() && pendingAttachments.length === 0)}
-                  data-testid="composer-send-btn"
-                  aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
-                  title={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
-                  onClick={() => void handleSend("queue")}
-                  className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-on-accent hover:bg-accent-deep disabled:opacity-30 transition-all"
-                >
-                  {composerLocked ? (
-                    <Lock className="h-3.5 w-3.5" />
-                  ) : (
-                    <ArrowUp className="h-4 w-4 stroke-[2.25]" />
-                  )}
-                </button>
+                        <button
+                          type="button"
+                          disabled={composerLocked || sending || !hasDraft}
+                          data-testid="composer-send-btn"
+                          aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                          onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
+                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-all disabled:opacity-30 ${
+                            isBusy && thread.supports_steer
+                              ? "bg-warning text-on-accent hover:opacity-90"
+                              : "bg-accent text-on-accent hover:bg-accent-deep"
+                          }`}
+                        >
+                          {composerLocked ? (
+                            <Lock className="h-3.5 w-3.5" />
+                          ) : (
+                            <ArrowUp className="h-4 w-4 stroke-[2.25]" />
+                          )}
+                        </button>
+                      </HoverTooltip>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>
@@ -3205,19 +3464,38 @@ export function AgentWorkbench({
 
               {(forkProbe?.models?.length ?? 0) > 0 && (() => {
                 const forkOpts = new Map((forkProbe?.model_options ?? []).map((o) => [o.id, o]));
-                const forkValue = forkModel || forkProbe?.default_model || forkProbe?.models[0] || "";
+                const parsedFork = splitModelEffort(forkModel);
+                const forkBaseValue =
+                  parsedFork.model || forkProbe?.default_model || forkProbe?.models[0] || "";
+                const forkOpt = forkBaseValue ? forkOpts.get(forkBaseValue) : undefined;
+                const forkEfforts = forkOpt?.efforts ?? [];
+                const forkDefaultEffort =
+                  forkOpt?.default_effort ?? forkProbe?.default_effort ?? null;
+                const forkEffortValue =
+                  parsedFork.effort ||
+                  (forkDefaultEffort && forkEfforts.includes(forkDefaultEffort)
+                    ? forkDefaultEffort
+                    : (forkEfforts[0] ?? ""));
                 return (
-                  <PillSelect
-                    ariaLabel="目标引擎模型"
+                  <ModelEffortSelect
+                    ariaLabel="目标引擎模型与思考强度"
                     placement="bottom"
                     fullWidth
                     icon={<Cpu className="h-3.5 w-3.5" />}
-                    options={(forkProbe?.models ?? []).map((m) => ({
-                      value: m,
-                      label: forkOpts.get(m)?.name ?? m,
-                    }))}
-                    value={forkValue}
-                    onChange={(nextModel) => setForkModel(nextModel)}
+                    options={(forkProbe?.models ?? []).map((m) => {
+                      const opt = forkOpts.get(m);
+                      return {
+                        value: m,
+                        label: opt?.name ?? m,
+                        efforts: opt?.efforts,
+                        defaultEffort: opt?.default_effort ?? forkProbe?.default_effort ?? null,
+                      };
+                    })}
+                    modelValue={forkBaseValue}
+                    effortValue={forkEffortValue}
+                    onChange={(nextBase, nextEffort) =>
+                      setForkModel(joinModelEffort(nextBase, nextEffort))
+                    }
                   />
                 );
               })()}

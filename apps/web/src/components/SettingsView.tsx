@@ -32,6 +32,7 @@ import {
   useMicaStatus,
   useNetworkInfo,
   useSettings,
+  useTakeoverSettings,
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
 import {
@@ -190,6 +191,7 @@ export function SettingsView({
   const micaStatus = useMicaStatus();
   const networkQuery = useNetworkInfo();
   const federationQuery = useFederationNodes();
+  const takeoverQuery = useTakeoverSettings();
 
   const hasProjectsTab = Boolean(
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
@@ -257,9 +259,17 @@ export function SettingsView({
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
+  // Free-typing draft for the numeric hops field: committing only on blur keeps
+  // backspace from snapping the value back to the default mid-edit.
+  const [hopsDraft, setHopsDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [prewarming, setPrewarming] = useState(false);
+  const [prewarmStatus, setPrewarmStatus] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Errors render in their own danger banner; they must never paint a failed
+  // save/toggle green just because they share the notice slot.
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [expandedRuntime, setExpandedRuntime] = useState<Record<string, boolean>>({});
   const [activeThemeName, setActiveThemeName] = useState<string>(
     () => getActiveCustomThemeName() ?? BUILTIN_THEMES[0].name,
@@ -280,6 +290,12 @@ export function SettingsView({
     const timer = window.setTimeout(() => setNotice(null), 2600);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  useEffect(() => {
+    if (!errorNotice) return;
+    const timer = window.setTimeout(() => setErrorNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [errorNotice]);
 
   // Projects tab state (only fetch discovered candidates when Projects tab is active)
   const discoveredQuery = useDiscoveredProjects(hasProjectsTab && activeTab === "projects");
@@ -411,6 +427,7 @@ export function SettingsView({
     if (!form) return;
     setSaving(true);
     setNotice(null);
+    setErrorNotice(null);
     try {
       const res = await api.saveSettings(form);
       setForm(res.settings);
@@ -420,7 +437,7 @@ export function SettingsView({
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -428,6 +445,18 @@ export function SettingsView({
 
   const handleResetForm = () => {
     if (baseline) setForm(baseline);
+  };
+
+  const handleSaveTakeoverMode = async (mode: "resume_wait" | "worktree_fork") => {
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      await api.saveTakeoverSettings(mode);
+      void qc.invalidateQueries({ queryKey: ["takeover-settings"] });
+      setNotice(mode === "resume_wait" ? "接管方式：原地恢复" : "接管方式：Worktree 分叉");
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleReprobe = async () => {
@@ -450,12 +479,13 @@ export function SettingsView({
   const handleTailscaleServeToggle = async (enable: boolean) => {
     setServeBusy(true);
     setNotice(null);
+    setErrorNotice(null);
     try {
       const res = await api.setTailscaleServe(enable);
       setNotice(res.message);
       void qc.invalidateQueries({ queryKey: ["system-network"] });
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setServeBusy(false);
     }
@@ -466,23 +496,25 @@ export function SettingsView({
     federation_secret?: string;
   }) => {
     setNotice(null);
+    setErrorNotice(null);
     try {
       await api.saveFederationSettings(patch);
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       setNotice("联邦配置已保存");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleFederationRescan = async () => {
     setNotice(null);
+    setErrorNotice(null);
     try {
       await api.refreshFederationDiscovery();
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       setNotice("已触发同 Tailnet 节点扫描");
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -634,7 +666,16 @@ export function SettingsView({
             <span className="text-ink-faint md:hidden">/</span>
             <span className="truncate font-semibold text-ink">{TAB_LABELS[activeTab]}</span>
           </div>
-          {notice && (
+          {errorNotice && (
+            <span
+              role="alert"
+              data-testid="settings-error-notice"
+              className="shrink-0 rounded-md bg-danger-soft px-2.5 py-0.5 text-2xs font-medium text-danger"
+            >
+              {errorNotice}
+            </span>
+          )}
+          {notice && !errorNotice && (
             <span
               role="status"
               data-testid="settings-notice"
@@ -1063,13 +1104,17 @@ export function SettingsView({
                           min={1}
                           max={50}
                           aria-label="最大互调跳数"
-                          value={form.max_autonomous_hops}
-                          onChange={(e) =>
-                            setForm({
-                              ...form,
-                              max_autonomous_hops: Number(e.target.value) || 5,
-                            })
-                          }
+                          data-testid="settings-max-hops-input"
+                          value={hopsDraft ?? String(form.max_autonomous_hops)}
+                          onChange={(e) => setHopsDraft(e.target.value)}
+                          onBlur={() => {
+                            const raw = hopsDraft?.trim() ?? "";
+                            const parsed = Number(raw);
+                            if (raw && Number.isInteger(parsed) && parsed >= 1) {
+                              setForm({ ...form, max_autonomous_hops: Math.min(50, parsed) });
+                            }
+                            setHopsDraft(null);
+                          }}
                           className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
                         />
                       </div>
@@ -1101,6 +1146,41 @@ export function SettingsView({
                     </div>
                   </div>
                 )}
+
+                {/* Takeover mode: how sending into a locally observed session takes it over */}
+                <div className="space-y-2.5" data-testid="settings-takeover-section">
+                  <div className="text-xs font-semibold text-ink">接管方式（本地发现的会话）</div>
+                  <div className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-rail p-1">
+                    {(
+                      [
+                        { id: "resume_wait", label: "原地恢复", hint: "在原目录恢复原会话，执行期间锁定" },
+                        { id: "worktree_fork", label: "Worktree 分叉", hint: "独立 Worktree 新开会话，原会话不受干扰" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (takeoverQuery.data?.takeover_mode ?? "resume_wait") === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`settings-takeover-${opt.id}`}
+                          aria-pressed={active}
+                          title={opt.hint}
+                          onClick={() => void handleSaveTakeoverMode(opt.id)}
+                          className={`h-7 rounded-md text-xs transition-colors ${
+                            active
+                              ? "bg-elev font-semibold text-ink shadow-card"
+                              : "text-ink-faint hover:text-ink"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-2xs text-ink-faint">
+                    在外部终端发现的历史会话中发送第一条消息时按此方式接管；发送按钮旁的「改用 Worktree」仍可临时覆盖。
+                  </p>
+                </div>
               </section>
             )}
 
@@ -1160,6 +1240,31 @@ export function SettingsView({
                               />
                               <span>{p.available ? (p.version ?? "可用") : "未配置"}</span>
                             </span>
+                            {p.runtime === "claude" && p.available && (
+                              <button
+                                type="button"
+                                data-testid="runtime-prewarm-claude-btn"
+                                disabled={prewarming}
+                                onClick={() => {
+                                  setPrewarming(true);
+                                  setPrewarmStatus(null);
+                                  void api
+                                    .prewarmRuntime()
+                                    .then((res) =>
+                                      setPrewarmStatus(
+                                        res.prewarmed ? "已预热" : res.reason || "已跳过",
+                                      ),
+                                    )
+                                    .catch((err) =>
+                                      setPrewarmStatus(err instanceof Error ? err.message : String(err)),
+                                    )
+                                    .finally(() => setPrewarming(false));
+                                }}
+                                className="h-6 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+                              >
+                                {prewarming ? "预热中…" : prewarmStatus ? `预热·${prewarmStatus}` : "预热"}
+                              </button>
+                            )}
                             {form && pathKey && (
                               <button
                                 type="button"
@@ -1505,8 +1610,12 @@ export function SettingsView({
                           data-testid="federation-secret-input"
                           value={federationSecret ?? ""}
                           onChange={(e) => setFederationSecret(e.target.value)}
-                          onBlur={() => {
-                            if (federationSecret && federationSecret.trim()) {
+                          onKeyDown={(e) => {
+                            // Enter submits exactly like the 更新 button; blur
+                            // never auto-saves so clicking 保存/清除密钥 cannot
+                            // race a duplicate save.
+                            if (e.key === "Enter" && federationSecret?.trim()) {
+                              e.preventDefault();
                               void handleSaveFederation({
                                 federation_secret: federationSecret.trim(),
                               });
@@ -1546,9 +1655,6 @@ export function SettingsView({
               <section data-testid="settings-updater-section" className="space-y-5">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">软件更新</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    自动检查并安装 Conflux 桌面版更新；更新包经 Ed25519 签名校验后安装。
-                  </p>
                 </div>
 
                 {!updaterSupported ? (
@@ -1623,12 +1729,7 @@ export function SettingsView({
 
                     {/* Auto-check on launch toggle */}
                     <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-paper px-3.5 py-3">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                            启动 5 秒后在后台静默检查，不打断当前工作。
-                        </div>
-                      </div>
+                      <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
                       <AutoCheckToggle />
                     </div>
 

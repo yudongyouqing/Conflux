@@ -36,8 +36,14 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { ElicitationCard, parseFormFields } = await import("../src/components/ElicitationCard.tsx");
-const { SessionOpsBar } = await import("../src/components/SessionOpsBar.tsx");
+const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
+const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
+const { ModelEffortSelect } = await import("../src/components/ModelEffortSelect.tsx");
 const { ContextUsagePopover } = await import("../src/components/ContextUsagePopover.tsx");
+const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.tsx");
+const { SubagentsPopover } = await import("../src/components/SubagentsPopover.tsx");
+const { CodexProviderHistoryPanel } = await import("../src/components/CodexProviderHistoryPanel.tsx");
+const { SettingsView } = await import("../src/components/SettingsView.tsx");
 const { StepSchemaEditor } = await import("../src/components/WorkflowView.tsx");
 const { applyLiveEventToCache } = await import("../src/use-live-events.ts");
 const {
@@ -305,77 +311,103 @@ describe("Item 7: ElicitationCard", () => {
   });
 });
 
-describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
+describe("Item 9/10: ComposerControlHub review popover and thinking switch (migrated from SessionOpsBar)", () => {
   it("shows the Codex review control only on live Codex threads and posts the target", async () => {
     const calls = mockFetch(() => json({ thread_id: TID, turn_id: "t", review_thread_id: null, ok: true, supported: true }));
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "claude" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    assert.equal(screen.queryByTestId("session-review-btn"), null, "claude threads have no review button");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    assert.equal(screen.queryByTestId("hub-review-uncommitted"), null, "claude threads have no review control");
     cleanup();
 
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "codex" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    fireEvent.click(screen.getByTestId("session-review-btn"));
-    fireEvent.click(screen.getByTestId("review-target-uncommitted"));
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.equal(calls[0].url, `/threads/${TID}/review`);
-    assert.deepEqual(calls[0].body, { target: { type: "uncommitted" } });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.click(screen.getByTestId("hub-review-uncommitted"));
+    const reviewCalls = () => calls.filter((c) => c.url.endsWith(`/threads/${TID}/review`));
+    await waitFor(() => assert.equal(reviewCalls().length, 1));
+    assert.deepEqual(reviewCalls()[0].body, { target: { type: "uncommitted" } });
 
-    // A branch target rides the input field (re-open the popover first —
+    // A branch target rides the input field (re-open the hub first —
     // triggering a review closes it).
-    fireEvent.click(screen.getByTestId("session-review-btn"));
-    fireEvent.change(screen.getByTestId("review-branch-input"), { target: { value: "main" } });
-    fireEvent.keyDown(screen.getByTestId("review-branch-input"), { key: "Enter" });
-    await waitFor(() => assert.equal(calls.length, 2));
-    assert.deepEqual(calls[1].body, { target: { type: "base_branch", branch: "main" } });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.change(screen.getByTestId("hub-review-branch"), { target: { value: "main" } });
+    fireEvent.keyDown(screen.getByTestId("hub-review-branch"), { key: "Enter" });
+    await waitFor(() => assert.equal(reviewCalls().length, 2));
+    assert.deepEqual(reviewCalls()[1].body, { target: { type: "base_branch", branch: "main" } });
   });
 
-  it("cycles the thinking display switch on live Claude threads", async () => {
+  it("switches the thinking display on live Claude threads (and offline too)", async () => {
     const calls = mockFetch(() =>
       json({ ok: true, supported: true, thread: makeThread({ thinking_display: "highlights" }) }),
     );
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ thinking_display: "summarized" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    const btn = screen.getByTestId("thinking-display-btn");
-    assert.match(btn.textContent ?? "", /思考·摘要/);
-    fireEvent.click(btn);
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.equal(calls[0].url, `/threads/${TID}/thinking`);
-    assert.deepEqual(calls[0].body, { thinking_display: "highlights" });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    const summarized = screen.getByTestId("hub-thinking-display-summarized");
+    assert.ok(summarized.className.includes("accent"), "the current mode reads as selected");
+    fireEvent.click(screen.getByTestId("hub-thinking-display-highlights"));
+    const thinkingCalls = () => calls.filter((c) => c.url.endsWith(`/threads/${TID}/thinking`));
+    await waitFor(() => assert.equal(thinkingCalls().length, 1));
+    assert.deepEqual(thinkingCalls()[0].body, { thinking_display: "highlights" });
   });
 
-  it("shows sandbox and extra-directory badges from the thread row", () => {
+  it("shows sandbox and extra-directory badges from the thread row", async () => {
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) {
+        return json({
+          thread: makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] }),
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage") || call.url.endsWith("/mcp-servers")) {
+        return json({ thread_id: TID, supported: false, usage: null, servers: [] });
+      }
+      return undefined;
+    });
     wrap(
-      React.createElement(SessionOpsBar, {
-        thread: makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] }),
-        live: true,
+      React.createElement(AgentWorkbench, {
+        cliProbes: [],
+        allThreads: [makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] })],
+        peerCalls: [],
+        onResolveApproval: () => {},
         onSelectThread: () => {},
+        forkModalOpen: false,
+        onSetForkModalOpen: () => {},
+        threadId: TID,
       }),
       makeQc(),
     );
-    assert.ok(screen.getByTestId("thread-sandbox-badge").textContent?.includes("沙箱"));
-    assert.ok(screen.getByTestId("thread-extra-dirs-badge").textContent?.includes("+2"));
+    await waitFor(() => assert.ok(screen.getByTestId("status-chip-sandbox")));
+    assert.ok(screen.getByTestId("status-chip-sandbox").textContent?.includes("沙箱"));
+    assert.ok(screen.getByTestId("status-chip-dirs").textContent?.includes("+2"));
   });
 
-  it("opens Claude tuning popover for Fast Mode, Effort, Thinking Budget, and Output Styles (A1-A3)", async () => {
+  it("opens Claude tuning popover for Fast Mode, Thinking Budget, and Output Styles (A1-A3)", async () => {
     const calls = mockFetch((call) => {
       if (call.url === `/threads/${TID}/output-styles`) {
         return json({
@@ -394,7 +426,7 @@ describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
       return undefined;
     });
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "claude" }),
         live: true,
         onSelectThread: () => {},
@@ -402,24 +434,24 @@ describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
       makeQc(),
     );
 
-    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
-    await screen.findByTestId("tuning-style-concise");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("hub-style-concise");
 
-    fireEvent.click(screen.getByTestId("tuning-fast-mode-btn"));
+    fireEvent.click(screen.getByTestId("hub-fast-mode-btn"));
     await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/flag-settings`)));
     assert.deepEqual(
       calls.find((c) => c.url === `/threads/${TID}/flag-settings`)?.body,
       { settings: { fastMode: true } },
     );
 
-    fireEvent.click(screen.getByTestId("tuning-budget-8192"));
+    fireEvent.click(screen.getByTestId("hub-budget-8192"));
     await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/thinking`)));
     assert.deepEqual(
       calls.find((c) => c.url === `/threads/${TID}/thinking`)?.body,
-      { max_thinking_tokens: 8192 },
+      { thinking_display: "summarized", max_thinking_tokens: 8192 },
     );
 
-    fireEvent.click(screen.getByTestId("tuning-style-concise"));
+    fireEvent.click(screen.getByTestId("hub-style-concise"));
     await waitFor(() =>
       assert.ok(
         calls.some(
@@ -596,7 +628,7 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     });
 
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "codex" }),
         live: true,
         onSelectThread: () => {},
@@ -604,15 +636,15 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
       makeQc(),
     );
 
-    fireEvent.click(screen.getByTestId("codex-config-btn"));
-    await screen.findByTestId("codex-config-popover");
-    const skillBtn = await screen.findByTestId("codex-skill-toggle-review-pr");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+    const skillBtn = await screen.findByTestId("hub-skill-review-pr");
     fireEvent.click(skillBtn);
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/runtime-skills/toggle") && c.method === "POST")),
     );
 
-    const featBtn = await screen.findByTestId("codex-feature-toggle-guardian_strict");
+    const featBtn = await screen.findByTestId("hub-feature-guardian_strict");
     fireEvent.click(featBtn);
     await waitFor(() =>
       assert.ok(
@@ -636,5 +668,405 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     assert.equal(overlay.notices.length, 1);
     assert.equal(overlay.notices[0]?.reviewId, "rev-denied-42");
     assert.equal(overlay.notices[0]?.canApprove, true);
+  });
+
+  it("exposes Claude 1M context toggle, dynamic additional directories, and offline connect CTA when not live", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread({ sdk_config: { betas: ["context-1m-2025-08-07"] } }) });
+      }
+      if (call.url.endsWith("/additional-dirs") && call.method === "PUT") {
+        return json({ ok: true, applied_live: false, thread: makeThread({ additional_dirs: ["/tmp/extra"] }) });
+      }
+      return json({ ok: true });
+    });
+
+    let activated = 0;
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude", live: false }),
+        live: false,
+        canActivate: true,
+        onActivate: async () => {
+          activated += 1;
+        },
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+    fireEvent.click(screen.getByTestId("hub-1m-context-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/sdk-config") && c.method === "PUT")),
+    );
+    const sdkCall = calls.find((c) => c.url.endsWith("/sdk-config"));
+    assert.deepEqual(sdkCall?.body, { sdk_config: { betas: ["context-1m-2025-08-07"] } });
+
+    fireEvent.click(screen.getByTestId("hub-activate-btn"));
+    await waitFor(() => assert.equal(activated, 1));
+
+    fireEvent.click(screen.getByTestId("hub-tab-dirs"));
+    await screen.findByTestId("hub-dirs-panel");
+    fireEvent.change(screen.getByTestId("hub-dirs-input"), { target: { value: "/tmp/extra" } });
+    fireEvent.click(screen.getByTestId("hub-dirs-add-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/additional-dirs") && c.method === "PUT")),
+    );
+    const dirCall = calls.find((c) => c.url.endsWith("/additional-dirs"));
+    assert.deepEqual(dirCall?.body, { additional_dirs: ["/tmp/extra"] });
+  });
+
+  it("closes all 8 remaining SDK frontend surfaces (agents defs, MCP resource/tool call, Codex config write, provider session, Codex lazy turns/items, Claude prewarm, advanced sdk_config)", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/subagents")) {
+        return json({ thread_id: TID, supported: true, subagents: [] });
+      }
+      if (call.url.endsWith("/agents")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          agents: [{ name: "code-reviewer", description: "Reviews PR diffs", model: "claude-sonnet-4-6" }],
+        });
+      }
+      if (call.url.endsWith("/mcp-servers")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          servers: [{ name: "docs", status: "connected", tools: ["search_docs"] }],
+        });
+      }
+      if (call.url.includes("/mcp/servers/docs/resource")) {
+        return json({
+          ok: true,
+          supported: true,
+          contents: [{ uri: "resource://readme", text: "Hello MCP Resource" }],
+        });
+      }
+      if (call.url.endsWith("/mcp/tools/call")) {
+        return json({ ok: true, supported: true, content: [{ type: "text", text: "tool-result-42" }] });
+      }
+      if (call.url.endsWith("/codex/config") && call.method === "POST") {
+        return json({ ok: true, supported: true });
+      }
+      if (call.url.endsWith("/codex/config")) {
+        return json({ thread_id: TID, supported: true, config: {}, experimental_features: [], permission_profiles: [] });
+      }
+      if (call.url.endsWith("/context-usage")) {
+        return json({ thread_id: TID, supported: false, usage: null });
+      }
+      if (call.url.endsWith("/provider-session")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          info: { session_id: "sess-abc123456", summary: "Fix ACL", git_branch: "dev", last_modified: 1700000000 },
+        });
+      }
+      if (call.url.includes("/provider-turns")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          turns: [{ id: "turn-1", status: "completed", error_message: null, final_text: "Done", item_count: 1 }],
+          next_cursor: null,
+          backwards_cursor: null,
+        });
+      }
+      if (call.url.includes("/provider-items")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          items: [{ turn_id: "turn-1", item: { type: "agentMessage", text: "Paged turn item" } }],
+          next_cursor: null,
+          backwards_cursor: null,
+        });
+      }
+      if (call.url.endsWith("/runtime/prewarm")) {
+        return json({ ok: true, prewarmed: true });
+      }
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread() });
+      }
+      if (call.url.includes("/federation/nodes")) {
+        return json({ nodes: [], settings: { manual_peers: [], has_secret: false, auto_discovery: true } });
+      }
+      if (call.url.includes("/mica/status")) {
+        return json({ available: false, running: false, executable: "mica", panes: [] });
+      }
+      return json({ ok: true, supported: false, skills: [], plugins: [], apps: [], entries: [], settings: {} });
+    });
+
+    // #1 SubagentsPopover: available Agent definitions tab
+    wrap(React.createElement(SubagentsPopover, { threadId: TID, enabled: true }), makeQc());
+    const subPill = await screen.findByTestId("subagents-pill");
+    fireEvent.click(subPill);
+    fireEvent.click(await screen.findByTestId("subagents-tab-defs"));
+    await screen.findByTestId("subagent-def-code-reviewer");
+    cleanup();
+
+    // #2 & #3 RuntimeMcpPopover: read MCP resource & call Codex MCP tool
+    wrap(React.createElement(RuntimeMcpPopover, { threadId: TID, enabled: true, runtime: "codex" }), makeQc());
+    fireEvent.click(await screen.findByTestId("runtime-mcp-pill"));
+    fireEvent.click(await screen.findByTestId("mcp-inspect-docs"));
+    fireEvent.change(screen.getByTestId("mcp-resource-uri-docs"), { target: { value: "resource://readme" } });
+    fireEvent.click(screen.getByTestId("mcp-resource-read-docs"));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("mcp-resource-output-docs").textContent ?? "", /Hello MCP Resource/),
+    );
+    fireEvent.click(screen.getByTestId("mcp-tool-call-docs"));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("mcp-tool-output-docs").textContent ?? "", /tool-result-42/),
+    );
+    cleanup();
+
+    // #4 ComposerControlHub Codex config write (migrated from SessionOpsBar)
+    wrap(
+      React.createElement(ComposerControlHub, { thread: makeThread({ runtime: "codex" }), live: true, onSelectThread: () => {} }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.change(await screen.findByTestId("hub-codex-cfg-key"), { target: { value: "approval_policy" } });
+    fireEvent.change(screen.getByTestId("hub-codex-cfg-val"), { target: { value: '"on-request"' } });
+    fireEvent.click(screen.getByTestId("hub-codex-cfg-write"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/codex/config") && c.method === "POST")),
+    );
+    cleanup();
+
+    // #5 ContextUsagePopover provider session metadata
+    wrap(React.createElement(ContextUsagePopover, { threadId: TID, enabled: true, compactDisabled: false }), makeQc());
+    fireEvent.click(await screen.findByTestId("context-usage-pill"));
+    const meta = await screen.findByTestId("context-provider-session");
+    assert.match(meta.textContent ?? "", /Fix ACL/);
+    cleanup();
+
+    // #6 CodexProviderHistoryPanel lazy turns + items
+    wrap(React.createElement(CodexProviderHistoryPanel, { threadId: TID }), makeQc());
+    fireEvent.click(screen.getByTestId("codex-provider-history-btn"));
+    const turnRow = await screen.findByTestId("codex-turn-row-turn-1");
+    fireEvent.click(turnRow);
+    await waitFor(() =>
+      assert.match(screen.getByTestId("codex-turn-items-turn-1").textContent ?? "", /Paged turn item/),
+    );
+    cleanup();
+
+    // #7 SettingsView Claude prewarm button
+    wrap(
+      React.createElement(SettingsView, {
+        cliProbes: [{ runtime: "claude", label: "Claude Code", executable: "claude", available: true, version: "2.1.0", resolved_path: "/usr/local/bin/claude", models: [] }],
+        onSelectTheme: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("settings-nav-runtimes"));
+    fireEvent.click(await screen.findByTestId("runtime-prewarm-claude-btn"));
+    await waitFor(() => assert.ok(calls.some((c) => c.url.endsWith("/runtime/prewarm") && c.method === "POST")));
+    cleanup();
+
+    // #8 ComposerControlHub Claude advanced sdk_config editor (migrated from SessionOpsBar)
+    wrap(
+      React.createElement(ComposerControlHub, { thread: makeThread({ runtime: "claude" }), live: true, onSelectThread: () => {} }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.change(await screen.findByTestId("hub-allowed-tools-input"), { target: { value: "Read, Grep" } });
+    fireEvent.change(screen.getByTestId("hub-task-budget-input"), { target: { value: "50000" } });
+    fireEvent.click(screen.getByTestId("hub-save-advanced-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith("/sdk-config") &&
+            c.method === "PUT" &&
+            (c.body as { sdk_config?: { task_budget_tokens?: number } })?.sdk_config?.task_budget_tokens === 50000,
+        ),
+      ),
+    );
+  });
+
+  it("ComposerControlHub unifies tuning, dirs, and session ops into one 3-tab popover", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url.endsWith("/sdk-config") && call.method === "PUT") {
+        return json({ ok: true, thread: makeThread({ sdk_config: { betas: ["context-1m-2025-08-07"] } }) });
+      }
+      if (call.url.endsWith("/additional-dirs") && call.method === "PUT") {
+        return json({ ok: true, applied_live: false, thread: makeThread({ additional_dirs: ["/tmp/docs"] }) });
+      }
+      if (call.url.endsWith("/tag") && call.method === "POST") {
+        return json({ thread: makeThread({ tag: "release" }) });
+      }
+      return json({ ok: true, supported: false, available_styles: [], current_style: null });
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude", live: true }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+
+    // Tab 1: 1M context toggle
+    fireEvent.click(screen.getByTestId("hub-1m-context-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/sdk-config") && c.method === "PUT")),
+    );
+
+    // Tab 2: dirs
+    fireEvent.click(screen.getByTestId("hub-tab-dirs"));
+    fireEvent.change(await screen.findByTestId("hub-dirs-input"), { target: { value: "/tmp/docs" } });
+    fireEvent.click(screen.getByTestId("hub-dirs-add-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/additional-dirs") && c.method === "PUT")),
+    );
+
+    // Tab 3: session tag
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.change(await screen.findByTestId("hub-tag-input"), { target: { value: "release" } });
+    fireEvent.click(screen.getByTestId("hub-tag-save-btn"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith("/tag") && c.method === "POST")),
+    );
+  });
+
+  it("ModelEffortSelect renders unified trigger and commits (model, effort) via two-level cascading submenu", async () => {
+    const picked: Array<[string, string]> = [];
+    const options = [
+      {
+        value: "claude-opus-4-7",
+        label: "Claude Opus 4.7",
+        efforts: ["low", "medium", "high", "max"],
+        defaultEffort: "high",
+      },
+      {
+        value: "claude-sonnet-4-6",
+        label: "Claude Sonnet 4.6",
+        efforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+      },
+      {
+        value: "claude-haiku-4-5",
+        label: "Claude Haiku 4.5",
+      },
+    ];
+
+    wrap(
+      React.createElement(ModelEffortSelect, {
+        testId: "workbench-model-select",
+        ariaLabel: "切换模型与思考强度",
+        options,
+        modelValue: "claude-opus-4-7",
+        effortValue: "high",
+        onChange: (m, e) => picked.push([m, e]),
+      }),
+      makeQc(),
+    );
+
+    const trigger = screen.getByTestId("workbench-model-select");
+    assert.match(trigger.textContent ?? "", /Claude Opus 4\.7/);
+    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "(High)");
+
+    // Open Level 1 menu
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+
+    // Hovering a model with efforts opens Level 2 submenu
+    fireEvent.mouseEnter(screen.getByTestId("workbench-model-select-option-claude-sonnet-4-6"));
+    await screen.findByTestId("workbench-model-select-effort-submenu");
+
+    // Clicking Level 2 effort commits both model and effort in one click and closes menus
+    fireEvent.click(screen.getByTestId("workbench-model-select-effort-low"));
+    assert.deepEqual(picked, [["claude-sonnet-4-6", "low"]]);
+    assert.equal(screen.queryByTestId("workbench-model-select-menu"), null);
+
+    // Re-open and click an effortless model -> commits immediately with empty effort
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+    fireEvent.click(screen.getByTestId("workbench-model-select-option-claude-haiku-4-5"));
+    assert.deepEqual(picked, [
+      ["claude-sonnet-4-6", "low"],
+      ["claude-haiku-4-5", ""],
+    ]);
+    assert.equal(screen.queryByTestId("workbench-model-select-menu"), null);
+
+    // Re-open and navigate via keyboard (ArrowDown -> ArrowRight -> ArrowDown -> Enter)
+    fireEvent.click(trigger);
+    await screen.findByTestId("workbench-model-select-menu");
+    fireEvent.keyDown(document, { key: "ArrowRight" });
+    await screen.findByTestId("workbench-model-select-effort-submenu");
+    fireEvent.keyDown(document, { key: "ArrowDown" });
+    fireEvent.keyDown(document, { key: "Enter" });
+    assert.deepEqual(picked[2], ["claude-opus-4-7", "max"]);
+  });
+
+  it("ContextUsagePopover and RuntimeMcpPopover display local offline telemetry without requiring a live session", async () => {
+    mockFetch((call) => {
+      if (call.url.endsWith("/context-usage")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          source: "local",
+          usage: {
+            total_tokens: 50_000,
+            context_window: 200_000,
+            percent_used: 25,
+            input_tokens: 1_000,
+            cache_read_tokens: 45_000,
+            output_tokens: 4_000,
+            updated_at: "2026-12-16T00:00:00Z",
+          },
+        });
+      }
+      if (call.url.endsWith("/mcp-servers")) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          source: "local",
+          servers: [{ name: "github", status: "configured", scope: "user", source: "stdio" }],
+        });
+      }
+      return json({ supported: false });
+    });
+
+    wrap(
+      React.createElement(ContextUsagePopover, {
+        threadId: TID,
+        enabled: true,
+        live: false,
+        canActivate: true,
+        compactDisabled: false,
+      }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(screen.getByTestId("context-usage-percent").textContent, "25%"));
+    fireEvent.click(screen.getByTestId("context-usage-pill"));
+    const ctxText = screen.getByTestId("context-usage-popover").textContent ?? "";
+    assert.match(ctxText, /上下文已用 25%/);
+    assert.match(ctxText, /本机记录/);
+    assert.equal(ctxText.includes("会话未连接"), false);
+    cleanup();
+
+    wrap(
+      React.createElement(RuntimeMcpPopover, {
+        threadId: TID,
+        enabled: true,
+        live: false,
+        canActivate: true,
+        runtime: "claude",
+      }),
+      makeQc(),
+    );
+    const mcpPill = await screen.findByTestId("runtime-mcp-pill");
+    await waitFor(() => assert.equal(mcpPill.getAttribute("data-health"), "configured"));
+    fireEvent.click(mcpPill);
+    const mcpText = screen.getByTestId("runtime-mcp-popover").textContent ?? "";
+    assert.match(mcpText, /本机已配置 1 \/ 1 个/);
+    assert.match(mcpText, /github/);
+    assert.match(mcpText, /已配置/);
+    assert.equal(mcpText.includes("会话未连接"), false);
   });
 });

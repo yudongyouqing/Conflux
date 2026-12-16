@@ -1581,4 +1581,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn remote_local_server_acl_allows_all_custom_conflux_commands() {
+        let caps_raw = include_str!("../capabilities/default.json");
+        let caps: serde_json::Value = serde_json::from_str(caps_raw).unwrap();
+        let remote_urls = caps["remote"]["urls"]
+            .as_array()
+            .expect("remote.urls must be configured");
+        assert!(remote_urls.iter().any(|u| u.as_str() == Some("http://127.0.0.1:*")));
+        assert!(remote_urls.iter().any(|u| u.as_str() == Some("http://localhost:*")));
+        let perms = caps["permissions"]
+            .as_array()
+            .expect("permissions must be configured");
+        assert!(perms.iter().any(|p| p.as_str() == Some("allow-conflux-commands")));
+
+        let perm_raw = include_str!("../permissions/conflux-commands.json");
+        let perm_doc: serde_json::Value = serde_json::from_str(perm_raw).unwrap();
+        let allowed = perm_doc["permission"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|p| p["identifier"].as_str() == Some("allow-conflux-commands"))
+            })
+            .and_then(|p| p["commands"]["allow"].as_array())
+            .expect("allow-conflux-commands allow list");
+        for cmd in [
+            "pick_directory",
+            "show_window",
+            "set_native_theme",
+            "updater_get_status",
+            "updater_check",
+            "updater_download_and_install",
+        ] {
+            assert!(
+                allowed.iter().any(|c| c.as_str() == Some(cmd)),
+                "allow-conflux-commands must allow {cmd}"
+            );
+        }
+    }
 }

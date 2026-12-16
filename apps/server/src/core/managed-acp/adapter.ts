@@ -232,8 +232,12 @@ export function createAcpAdapter(opts: {
       return new AcpStreamConnection(transport, handlers, options, opts.runtime);
     },
 
-    async initialize(conn) {
-      const info = (await conn.request("acp/initialize")) as {
+    async initialize(conn, initCtx) {
+      const info = (await conn.request("acp/initialize", {
+        // The CLI's own version rides along for Antigravity's clientInfo so the
+        // agent can adapt to the CLI it is talking to.
+        ...(initCtx?.runtimeVersion ? { runtimeVersion: initCtx.runtimeVersion } : {}),
+      })) as {
         agentInfo?: { name?: string; version?: string };
       };
       logger.info(
@@ -380,9 +384,16 @@ export function createAcpAdapter(opts: {
       await conn.request("acp/session_close", { sessionId: threadId });
     },
 
-    async forkProviderSession(conn, threadId) {
+    async forkProviderSession(conn, threadId, _upToId, forkOpts) {
       try {
-        const res = (await conn.request("acp/session_fork", { sessionId: threadId })) as {
+        const res = (await conn.request("acp/session_fork", {
+          sessionId: threadId,
+          // An explicit cwd keeps the fork in the thread's workspace instead of
+          // whatever directory the server process happened to start in; the
+          // Conflux MCP server list travels with the fork.
+          cwd: forkOpts?.cwd || process.cwd(),
+          mcpServers: buildAcpMcpServers(forkOpts?.ctx),
+        })) as {
           sessionId?: string | null;
         } | null;
         return typeof res?.sessionId === "string" && res.sessionId ? res.sessionId : null;

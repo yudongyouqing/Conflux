@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
   RuntimeId,
@@ -10,14 +10,28 @@ import type {
 import { Loader2, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadRuntimeMcp } from "../hooks";
+import {
+  getThreadEphemeralState,
+  updateThreadEphemeralState,
+} from "../thread-ephemeral-store";
 import { AnchoredPopover } from "./AnchoredPopover";
+
+const HOVER_OPEN_DELAY_MS = 150;
+const HOVER_CLOSE_DELAY_MS = 100;
 
 const STATE_LABELS: Record<RuntimeMcpServerState, string> = {
   connected: "已连接",
+  configured: "已配置",
   failed: "连接失败",
   "needs-auth": "需要授权",
   pending: "连接中",
   disabled: "已停用",
+};
+
+const SCOPE_LABELS: Record<string, string> = {
+  user: "全局",
+  project: "项目",
+  local: "本地",
 };
 
 /** Permission-mode options for one server (Claude only). */
@@ -27,10 +41,11 @@ const PERMISSION_MODE_OPTIONS: Array<{ value: RuntimeMcpPermissionMode; label: s
   { value: "auto", label: "自动分类" },
 ];
 
-type DotTone = "success" | "warning" | "danger" | "muted";
+type DotTone = "success" | "accent" | "warning" | "danger" | "muted";
 
 const DOT_CLASSES: Record<DotTone, string> = {
   success: "bg-success",
+  accent: "bg-accent",
   warning: "bg-warning",
   danger: "bg-danger",
   muted: "bg-ink/20",
@@ -41,6 +56,8 @@ export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; 
   switch (status) {
     case "connected":
       return { label: STATE_LABELS.connected, dot: "success" };
+    case "configured":
+      return { label: STATE_LABELS.configured, dot: "accent" };
     case "failed":
       return { label: STATE_LABELS.failed, dot: "danger" };
     case "needs-auth":
@@ -55,18 +72,22 @@ export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; 
 export interface McpOverallHealth {
   /** Servers that are up right now (disabled ones are neither up nor broken). */
   connected: number;
+  /** Locally configured (not yet live-connected) active servers. */
+  configured: number;
   /** Servers the user may need to act on (failed, pending, or waiting for auth). */
   attention: number;
-  level: "ok" | "warning" | "danger" | "empty";
+  level: "ok" | "configured" | "warning" | "danger" | "empty";
 }
 
-/** Roll-up for the pill's dot: green when everything is up, red on a failure, amber otherwise. */
+/** Roll-up for the pill's dot: green when live-connected, accent when locally configured, red/amber on issues. */
 export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallHealth {
   let connected = 0;
+  let configured = 0;
   let attention = 0;
   let failed = 0;
   for (const server of servers) {
     if (server.status === "connected") connected += 1;
+    else if (server.status === "configured") configured += 1;
     else if (server.status === "disabled") continue;
     else {
       attention += 1;
@@ -75,12 +96,15 @@ export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallH
   }
   return {
     connected,
+    configured,
     attention,
     level:
       attention === 0
         ? connected > 0
           ? "ok"
-          : "empty"
+          : configured > 0
+            ? "configured"
+            : "empty"
         : failed > 0
           ? "danger"
           : "warning",
@@ -89,6 +113,7 @@ export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallH
 
 const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
   ok: "success",
+  configured: "accent",
   danger: "danger",
   warning: "warning",
   empty: "muted",
@@ -96,8 +121,14 @@ const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
 
 interface RuntimeMcpPopoverProps {
   threadId: string;
-  /** Only live managed sessions expose runtime MCP status. */
+  /** Interactive sessions expose the MCP surface (defaults to live-only when `live` is omitted). */
   enabled: boolean;
+  /** Whether the runtime process is currently live (defaults to `enabled`). */
+  live?: boolean;
+  /** Whether a stopped managed thread can be woken directly from this popover. */
+  canActivate?: boolean;
+  /** Wake/resume callback for stopped managed sessions. */
+  onActivate?: () => Promise<void>;
   /** Runtime of the thread: Claude gains dynamic servers + permission modes, Codex gains reload/OAuth. */
   runtime?: RuntimeId | null;
 }
@@ -105,7 +136,7 @@ interface RuntimeMcpPopoverProps {
 /** One pending dynamic-server row of the "添加 MCP" form. */
 interface DraftServer {
   name: string;
-  type: "stdio" | "http";
+  type: "stdio" | "http" | "sse";
   command: string;
   url: string;
 }
@@ -117,28 +148,82 @@ const EMPTY_DRAFT: DraftServer = { name: "", type: "stdio", command: "", url: ""
  * reconnect/reload servers, enable/disable them, manage dynamic servers and
  * per-server permission overrides (Claude), and start OAuth logins.
  */
-export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopoverProps) {
+export function RuntimeMcpPopover({
+  threadId,
+  enabled,
+  live,
+  canActivate = false,
+  onActivate,
+  runtime,
+}: RuntimeMcpPopoverProps) {
+  const isLive = live ?? enabled;
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
-  // While the panel is open its status refreshes itself: connections can drop
-  // or come back without Conflux being told.
+  const [pinned, setPinned] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  // Query both live runtime status and local CLI MCP configs so offline threads
+  // show real configured servers immediately without a "disconnected" wall.
   const mcpQuery = useThreadRuntimeMcp(threadId, enabled, open);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const scheduleHoverOpen = useCallback(
+    (next: boolean) => {
+      if (pinned) return;
+      clearHoverTimer();
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        setOpen(next);
+      }, next ? HOVER_OPEN_DELAY_MS : HOVER_CLOSE_DELAY_MS);
+    },
+    [pinned, clearHoverTimer],
+  );
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [activating, setActivating] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
   const [draft, setDraft] = useState<DraftServer>(EMPTY_DRAFT);
   // Names this panel added dynamically: only they can be removed again —
   // servers from settings files or plugins are managed by their owners.
-  const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>({});
-  const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>({});
+  // Seeded from (and written back to) the per-thread ephemeral store so a
+  // thread switch never forgets them or wipes them on the next apply.
+  const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>(
+    () => ({ ...(getThreadEphemeralState(threadId).dynamicMcpServers ?? {}) }),
+  );
+  const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>(
+    () => ({ ...(getThreadEphemeralState(threadId).mcpPermissionModes ?? {}) }),
+  );
+  useEffect(() => {
+    const stored = getThreadEphemeralState(threadId);
+    setDynamicServers({ ...(stored.dynamicMcpServers ?? {}) });
+    setPermissionModes({ ...(stored.mcpPermissionModes ?? {}) });
+  }, [threadId]);
+  const [inspectServer, setInspectServer] = useState<string | null>(null);
+  const [resourceUri, setResourceUri] = useState("");
+  const [resourceOutput, setResourceOutput] = useState<string | null>(null);
+  const [toolName, setToolName] = useState("");
+  const [toolArgs, setToolArgs] = useState("{}");
+  const [toolOutput, setToolOutput] = useState<string | null>(null);
 
   const isClaude = runtime === "claude";
   const isCodex = runtime === "codex";
-  const close = useCallback(() => setOpen(false), []);
+  const close = useCallback(() => {
+    clearHoverTimer();
+    setPinned(false);
+    setOpen(false);
+  }, [clearHoverTimer]);
 
   const servers = mcpQuery.data?.servers ?? [];
+  const isLocalSnapshot = !isLive || mcpQuery.data?.source === "local";
   const supported = (mcpQuery.data?.supported ?? false) || servers.length > 0;
   const health = mcpOverallHealth(servers);
   const statusError = mcpQuery.data?.error ?? null;
@@ -181,6 +266,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
         if (!res.supported) throw new Error("当前会话不支持动态设置 MCP 服务器");
         if (res.error) throw new Error(res.error);
         setDynamicServers(next);
+        updateThreadEphemeralState(threadId, { dynamicMcpServers: next });
         const failed = Object.entries(res.errors);
         if (failed.length > 0) {
           setError(failed.map(([name, msg]) => `${name}: ${msg}`).join("；"));
@@ -223,7 +309,13 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
     });
   };
 
-  if (!enabled || !mcpQuery.data || !supported) return null;
+  if (!enabled) return null;
+  // Live: only once the runtime actually answered with a supported MCP surface.
+  // Offline: with locally configured servers, or as the wake-up entry point;
+  // a dead "0 MCP" icon that vanishes on wake is worse than no pill at all.
+  if (isLive ? !mcpQuery.data || !supported : servers.length === 0 && !canActivate) return null;
+
+  const activeLocalCount = servers.filter((s) => s.status !== "disabled").length;
 
   return (
     <>
@@ -235,33 +327,34 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
         aria-label="MCP 服务器"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={
-          statusError
-            ? "MCP 服务器：暂时无法读取状态"
-            : servers.length === 0
-              ? "MCP 服务器：无"
-              : `MCP 服务器：${health.connected}/${servers.length} 已连接${
-                  health.attention > 0 ? `，${health.attention} 个需要处理` : ""
-                }`
-        }
-        onClick={() => setOpen((v) => !v)}
+        onMouseEnter={() => scheduleHoverOpen(true)}
+        onMouseLeave={() => scheduleHoverOpen(false)}
+        onClick={() => {
+          clearHoverTimer();
+          setOpen((prev) => {
+            const next = pinned ? !prev : true;
+            setPinned(next);
+            return next;
+          });
+        }}
         onKeyDown={(e) => {
           if (open) return;
           if (e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
             e.preventDefault();
+            clearHoverTimer();
+            setPinned(true);
             setOpen(true);
           }
         }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
-          open ? "bg-tile-active text-ink" : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+        className={`relative inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+          open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
         }`}
       >
         <Plug className="h-3.5 w-3.5" />
         <span
           data-testid="runtime-mcp-dot"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${DOT_CLASSES[dotTone]}`}
+          className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${DOT_CLASSES[dotTone]}`}
         />
-        <span>MCP</span>
       </button>
 
       <AnchoredPopover
@@ -273,6 +366,10 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
         align="right"
         width={320}
       >
+        <div
+          onMouseEnter={() => clearHoverTimer()}
+          onMouseLeave={() => scheduleHoverOpen(false)}
+        >
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-[13.5px] font-semibold text-ink">MCP 服务器</div>
@@ -280,19 +377,38 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
               {statusError
                 ? "暂时无法读取状态"
                 : servers.length === 0
-                  ? "该会话没有 MCP 服务器"
-                  : `${health.connected} / ${servers.length} 已连接${
-                      health.attention > 0 ? `，${health.attention} 个需要处理` : ""
-                    }`}
+                  ? "未检测到 MCP 服务器"
+                  : isLocalSnapshot
+                    ? `本机已配置 ${activeLocalCount} / ${servers.length} 个`
+                    : `${health.connected} / ${servers.length} 已连接${
+                        health.attention > 0 ? `，${health.attention} 个需要处理` : ""
+                      }`}
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="mcp-reload-skills-btn"
-            disabled={busyKey !== null}
-            onClick={() =>
-              void run(
-                "skills",
+          {!isLive && canActivate && onActivate ? (
+            <button
+              type="button"
+              data-testid="mcp-activate-btn"
+              disabled={activating}
+              onClick={() => {
+                setActivating(true);
+                setError(null);
+                void onActivate()
+                  .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                  .finally(() => setActivating(false));
+              }}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+            >
+              {activating ? "连接中…" : "连接会话"}
+            </button>
+          ) : (isClaude || isCodex) ? (
+            <button
+              type="button"
+              data-testid="mcp-reload-skills-btn"
+              disabled={!isLive || busyKey !== null}
+              onClick={() =>
+                void run(
+                  "skills",
                 () => api.reloadThreadSkills(threadId).then((res) => {
                   if (!res.supported) throw new Error("当前会话不支持热重载 Skills");
                   void qc.invalidateQueries({ queryKey: ["thread-commands", threadId] });
@@ -310,6 +426,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
             )}
             重载 Skills
           </button>
+          ) : null}
         </div>
 
         {statusError && (
@@ -359,7 +476,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                       {server.name}
                     </span>
                     <span className="shrink-0 text-2xs text-ink-muted">{badge.label}</span>
-                    {isClaude && (
+                    {isLive && isClaude && (
                       <button
                         type="button"
                         role="switch"
@@ -390,13 +507,14 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                     <span className="min-w-0 flex-1 truncate text-2xs text-ink-faint">
                       {[
                         server.tools && server.tools.length > 0 ? `${server.tools.length} 个工具` : null,
-                        server.source ? `来源 ${server.source}` : null,
+                        server.scope ? (SCOPE_LABELS[server.scope] ?? server.scope) : null,
+                        server.source ? server.source : null,
                         server.server_version ? `v${server.server_version}` : null,
                       ]
                         .filter(Boolean)
-                        .join("，") || "无工具信息"}
+                        .join(" · ") || "本机配置"}
                     </span>
-                    {server.status === "needs-auth" && (
+                    {server.status === "needs-auth" && isLive && isCodex && (
                       <button
                         type="button"
                         data-testid={`mcp-oauth-${server.name}`}
@@ -428,7 +546,33 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                         OAuth 登录
                       </button>
                     )}
-                    {server.status !== "disabled" && (
+                    {server.status === "connected" && isLive && (
+                      <button
+                        type="button"
+                        data-testid={`mcp-inspect-${server.name}`}
+                        onClick={() => {
+                          if (inspectServer === server.name) {
+                            setInspectServer(null);
+                          } else {
+                            setInspectServer(server.name);
+                            setResourceUri("");
+                            setResourceOutput(null);
+                            const firstTool = server.tools?.[0];
+                            setToolName(
+                              typeof firstTool === "string"
+                                ? firstTool
+                                : ((firstTool as { name?: string } | undefined)?.name ?? ""),
+                            );
+                            setToolArgs("{}");
+                            setToolOutput(null);
+                          }
+                        }}
+                        className="inline-flex h-6 shrink-0 items-center rounded-full border border-line-strong px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                      >
+                        {inspectServer === server.name ? "收起" : isCodex ? "工具/资源" : "读资源"}
+                      </button>
+                    )}
+                    {isLive && server.status !== "disabled" && (
                       <button
                         type="button"
                         data-testid={`mcp-reconnect-${server.name}`}
@@ -464,7 +608,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                       </button>
                     )}
                   </div>
-                  {isClaude && server.status !== "disabled" && (
+                  {isLive && isClaude && server.status !== "disabled" && (
                     <div className="mt-1 flex items-center gap-1.5 pl-3.5" data-testid={`mcp-permission-${server.name}`}>
                       <span className="shrink-0 text-2xs text-ink-faint">权限</span>
                       <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
@@ -486,7 +630,13 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                                     opt.value,
                                   );
                                   if (!res.supported) throw new Error("当前会话不支持按服务器设置权限模式");
-                                  setPermissionModes((prev) => ({ ...prev, [server.name]: opt.value }));
+                                  setPermissionModes((prev) => {
+                                    const next = { ...prev, [server.name]: opt.value };
+                                    updateThreadEphemeralState(threadId, {
+                                      mcpPermissionModes: next,
+                                    });
+                                    return next;
+                                  });
                                   return res;
                                 },
                                 `${server.name} 权限已设为${opt.label}`,
@@ -512,13 +662,137 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                       {server.error}
                     </div>
                   )}
+                  {inspectServer === server.name && server.status === "connected" && isLive && (
+                    <div
+                      data-testid={`mcp-inspector-${server.name}`}
+                      className="mt-2 ml-3.5 space-y-2 rounded-lg border border-line bg-surface p-2 text-2xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="font-medium text-ink-muted">读取 MCP 资源 (URI)</div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            data-testid={`mcp-resource-uri-${server.name}`}
+                            value={resourceUri}
+                            onChange={(e) => setResourceUri(e.target.value)}
+                            placeholder="resource://..."
+                            className="h-6 min-w-0 flex-1 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            data-testid={`mcp-resource-read-${server.name}`}
+                            disabled={busyKey !== null || !resourceUri.trim()}
+                            onClick={() =>
+                              void run(
+                                `res-${server.name}`,
+                                async () => {
+                                  const res = await api.readThreadMcpResource(
+                                    threadId,
+                                    server.name,
+                                    resourceUri.trim(),
+                                  );
+                                  if (!res.supported) throw new Error("当前会话不支持读取 MCP 资源");
+                                  if (res.error) throw new Error(res.error);
+                                  const text = res.contents
+                                    .map((c) => c.text ?? (c.blob ? `[binary ${c.blob.length} chars]` : c.uri))
+                                    .join("\n");
+                                  setResourceOutput(text || "(空内容)");
+                                  return res;
+                                },
+                                "已读取资源",
+                              )
+                            }
+                            className="h-6 shrink-0 rounded border border-line-strong bg-paper px-2 text-2xs text-ink hover:bg-tile-hover disabled:opacity-45"
+                          >
+                            读取
+                          </button>
+                        </div>
+                        {resourceOutput !== null && (
+                          <pre
+                            data-testid={`mcp-resource-output-${server.name}`}
+                            className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-elev p-1.5 font-mono text-2xs text-ink-muted"
+                          >
+                            {resourceOutput}
+                          </pre>
+                        )}
+                      </div>
+
+                      {isCodex && (
+                        <div className="space-y-1 border-t border-line pt-2">
+                          <div className="font-medium text-ink-muted">直接调用 MCP 工具</div>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              data-testid={`mcp-tool-name-${server.name}`}
+                              value={toolName}
+                              onChange={(e) => setToolName(e.target.value)}
+                              placeholder="工具名称…"
+                              className="h-6 min-w-0 flex-1 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              data-testid={`mcp-tool-call-${server.name}`}
+                              disabled={busyKey !== null || !toolName.trim()}
+                              onClick={() =>
+                                void run(
+                                  `call-${server.name}`,
+                                  async () => {
+                                    let parsedArgs: unknown = {};
+                                    if (toolArgs.trim()) {
+                                      try {
+                                        parsedArgs = JSON.parse(toolArgs);
+                                      } catch {
+                                        throw new Error("参数必须为合法 JSON");
+                                      }
+                                    }
+                                    const res = await api.callThreadMcpTool(
+                                      threadId,
+                                      server.name,
+                                      toolName.trim(),
+                                      parsedArgs,
+                                    );
+                                    if (!res.supported) throw new Error("当前会话不支持直接调用 MCP 工具");
+                                    if (res.error) throw new Error(res.error);
+                                    setToolOutput(
+                                      JSON.stringify(res.structured_content ?? res.content ?? res, null, 2),
+                                    );
+                                    return res;
+                                  },
+                                  `已调用 ${toolName.trim()}`,
+                                )
+                              }
+                              className="h-6 shrink-0 rounded bg-accent px-2 text-2xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
+                            >
+                              调用
+                            </button>
+                          </div>
+                          <input
+                            type="text"
+                            data-testid={`mcp-tool-args-${server.name}`}
+                            value={toolArgs}
+                            onChange={(e) => setToolArgs(e.target.value)}
+                            placeholder='JSON 参数，如 {"query":"test"}'
+                            className="h-6 w-full rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                          />
+                          {toolOutput !== null && (
+                            <pre
+                              data-testid={`mcp-tool-output-${server.name}`}
+                              className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-elev p-1.5 font-mono text-2xs text-ink-muted"
+                            >
+                              {toolOutput}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </li>
               );
             })}
           </ul>
         )}
 
-        {isClaude && (
+        {isLive && isClaude && (
           <div className="mt-2.5 border-t border-line/60 pt-2">
             {showAddForm ? (
               <div className="space-y-1.5" data-testid="mcp-add-form">
@@ -532,7 +806,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                     className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
                   />
                   <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
-                    {(["stdio", "http"] as const).map((t) => (
+                    {(["stdio", "http", "sse"] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
@@ -542,7 +816,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
                           draft.type === t ? "bg-tile-active font-medium text-ink" : "text-ink-faint hover:text-ink"
                         }`}
                       >
-                        {t === "stdio" ? "命令" : "URL"}
+                        {t === "stdio" ? "命令" : t.toUpperCase()}
                       </button>
                     ))}
                   </div>
@@ -603,6 +877,7 @@ export function RuntimeMcpPopover({ threadId, enabled, runtime }: RuntimeMcpPopo
             )}
           </div>
         )}
+        </div>
       </AnchoredPopover>
     </>
   );

@@ -463,6 +463,14 @@ export const api = {
         body: JSON.stringify({ additional_dirs: additionalDirs }),
       },
     ),
+  updateThreadSdkConfig: (id: string, sdkConfig: Record<string, unknown>) =>
+    request<{ ok: true; thread: AgentThread }>(
+      `/threads/${id}/sdk-config`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ sdk_config: sdkConfig }),
+      },
+    ),
   respondElicitation: (
     threadId: string,
     requestId: string,
