@@ -1919,6 +1919,8 @@ export function WorkspaceToolPane({
               <button
                 type="button"
                 data-testid="mica-scroll-bottom-btn"
+                aria-label="跳到最新"
+                title="跳到最新"
                 onClick={() => {
                   stickToBottomRef.current = true;
                   setShowScrollBottom(false);
@@ -1926,10 +1928,9 @@ export function WorkspaceToolPane({
                     micaScrollRef.current.scrollTop = micaScrollRef.current.scrollHeight;
                   }
                 }}
-                className="absolute bottom-12 right-4 inline-flex h-6 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 font-sans text-2xs font-medium text-ink shadow-raised hover:bg-tile-hover"
+                className="cfx-glass-overlay absolute bottom-12 right-4 inline-flex h-7 w-7 items-center justify-center rounded-full border border-line-strong/80 text-ink-muted shadow-raised transition-colors hover:bg-tile-hover hover:text-ink"
               >
-                <ArrowDown className="h-3 w-3" />
-                <span>跳到最新</span>
+                <ArrowDown className="h-3.5 w-3.5" />
               </button>
             )}
             <div className="flex items-center gap-2 border-t border-line bg-paper px-3.5 py-2">
