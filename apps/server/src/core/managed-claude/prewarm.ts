@@ -63,7 +63,7 @@ export interface PrewarmDeps {
  * false` with the reason instead of failing the caller.
  */
 export async function prewarmClaudeIdleProcess(
-  opts: { cwd?: string | null; model?: string | null } = {},
+  opts: { cwd?: string | null; model?: string | null; executable?: string | null } = {},
   deps: PrewarmDeps = {},
 ): Promise<RuntimePrewarmResponse> {
   const disabled = deps.disabled ?? isTestRun();
@@ -100,6 +100,7 @@ export async function prewarmClaudeIdleProcess(
         settingSources: ["user", "project", "local"],
         ...(validatedCwd ? { cwd: validatedCwd } : {}),
         ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
+        ...(opts.executable?.trim() ? { pathToClaudeCodeExecutable: opts.executable.trim() } : {}),
       };
       const prewarmFn = await loadPrewarm();
       const next = await prewarmFn({ options });

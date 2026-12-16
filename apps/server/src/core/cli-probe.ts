@@ -436,7 +436,7 @@ async function probeAcpSdkModels(
   return parseAcpSessionModels(resp?.result as Record<string, unknown> | undefined);
 }
 
-async function probeClaudeSdkModels(): Promise<ParsedSdkModels | null> {
+async function probeClaudeSdkModels(executable?: string): Promise<ParsedSdkModels | null> {
   let q: { supportedModels?: () => Promise<ClaudeSdkModelItem[]>; close?: () => void } | null = null;
   try {
     const mod = await import("@anthropic-ai/claude-agent-sdk");
@@ -455,6 +455,7 @@ async function probeClaudeSdkModels(): Promise<ParsedSdkModels | null> {
       options: {
         cwd: process.cwd(),
         settingSources: ["user", "project", "local"],
+        ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
       },
     });
     if (typeof q?.supportedModels !== "function") return null;
@@ -499,7 +500,7 @@ function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false
         } else if (runtime === "antigravity" || runtime === "acp") {
           result = await probeAcpSdkModels(runtime, resolvedPath);
         } else if (runtime === "claude") {
-          result = await probeClaudeSdkModels();
+          result = await probeClaudeSdkModels(resolvedPath);
         }
         sdkModelProbeAt.set(runtime, Date.now());
         if (result && (result.models.length > 0 || result.defaultModel || result.defaultEffort || (result.modes?.length ?? 0) > 0)) {
