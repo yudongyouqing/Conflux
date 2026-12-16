@@ -2998,14 +2998,14 @@ export class ThreadManager {
     const nextName =
       opts.name?.trim().slice(0, 120) || `${source.name} (fork)`.slice(0, 120);
     const liveSource = this.live.get(threadId) ?? null;
-    // A live direct-mode Codex source holds the single-writer lock on the shared
-    // workdir, yet its provider session can only be forked through that same
-    // live connection — "stop the source first" would make a native fork
-    // impossible. Fork while live, then park the fork stopped (no spawn): it
-    // only becomes a writer — and re-checks the lock — when resumed.
-    const parkedDirectCodexFork =
+    // A live direct-mode Codex or ACP/Antigravity source holds the single-writer
+    // lock on the shared workdir, yet its provider session can only be forked
+    // through that same live connection — "stop the source first" would make a
+    // native fork impossible. Fork while live, then park the fork stopped (no
+    // spawn): it only becomes a writer — and re-checks the lock — when resumed.
+    const parkedDirectLiveFork =
       !source.worktree_path &&
-      source.runtime === "codex" &&
+      source.runtime !== "claude" &&
       opts.native_fork !== false &&
       Boolean(source.provider_thread_id) &&
       liveSource !== null &&
@@ -3022,7 +3022,7 @@ export class ThreadManager {
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
-    } else if (!parkedDirectCodexFork) {
+    } else if (!parkedDirectLiveFork) {
       assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
     }
 
@@ -3051,7 +3051,7 @@ export class ThreadManager {
             liveSource.providerThreadId,
             upTo || null,
             {
-              cwd: source.workdir,
+              cwd: workdir,
               ctx: {
                 db: this.db,
                 threadId: source.id,
@@ -3072,7 +3072,7 @@ export class ThreadManager {
       runtime: source.runtime,
       // A parked direct-mode fork stays stopped: spawning it would take the
       // very writer lock the still-live source holds.
-      state: parkedDirectCodexFork ? "stopped" : "idle",
+      state: parkedDirectLiveFork ? "stopped" : "idle",
       approval_mode: source.approval_mode,
       workdir,
       worktree_path: worktreePath,
@@ -3094,12 +3094,17 @@ export class ThreadManager {
       parent_thread_id: source.id,
     });
 
-    if (parkedDirectCodexFork) {
+    if (parkedDirectLiveFork) {
       // Deliberately not spawned: the fork resumes (and takes the directory
       // lock) only when the user resumes it after stopping the source.
       logger.info(
-        { threadId: forked.id, sourceThreadId: source.id, providerThreadId: forkedProviderId },
-        "direct-mode codex fork parked stopped (source still live)",
+        {
+          threadId: forked.id,
+          sourceThreadId: source.id,
+          runtime: source.runtime,
+          providerThreadId: forkedProviderId,
+        },
+        "direct-mode live fork parked stopped (source still live)",
       );
     } else {
       try {

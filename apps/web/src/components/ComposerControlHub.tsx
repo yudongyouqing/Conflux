@@ -1297,25 +1297,41 @@ export function ComposerControlHub({
                 launch-time config via restart) or remove the thread for good. */}
             {thread.kind === "managed" && (
               <div className="space-y-1.5 border-t border-line pt-2.5">
-                {live && (
-                  <button
-                    type="button"
-                    data-testid="hub-stop-btn"
-                    disabled={busy !== null}
-                    onClick={() =>
-                      void run("stop", async () => {
-                        await api.stopThread(thread.id);
-                        refreshThread();
-                        setNotice("已停止实时会话（锁已释放，可重启以应用启动期配置）");
-                      })
-                    }
-                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 font-medium text-warning hover:bg-warning-soft disabled:opacity-45"
-                  >
-                    {busy === "stop" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
-                    停止实时会话
-                  </button>
-                )}
-                {deleteArmed ? (
+                {!deleteArmed ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {live && (
+                      <button
+                        type="button"
+                        data-testid="hub-stop-btn"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void run("stop", async () => {
+                            await api.stopThread(thread.id);
+                            refreshThread();
+                            setNotice("已停止实时会话（锁已释放，可重启以应用启动期配置）");
+                          })
+                        }
+                        className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 font-medium text-warning hover:bg-warning-soft disabled:opacity-45"
+                      >
+                        {busy === "stop" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
+                        停止实时会话
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="hub-delete-btn"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setDeleteWithWorktree(false);
+                        setDeleteArmed(true);
+                      }}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 bg-surface px-2.5 font-medium text-danger hover:bg-danger-soft disabled:opacity-45"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      永久删除
+                    </button>
+                  </div>
+                ) : (
                   <div className="space-y-1.5 rounded-lg border border-danger/40 bg-danger-soft/30 px-2.5 py-2" data-testid="hub-delete-confirm">
                     <div className="text-danger">永久删除该会话及其事件记录，不可恢复。</div>
                     {Boolean(thread.worktree_path) && (
@@ -1356,20 +1372,6 @@ export function ComposerControlHub({
                       </button>
                     </div>
                   </div>
-                ) : (
-                  <button
-                    type="button"
-                    data-testid="hub-delete-btn"
-                    disabled={busy !== null}
-                    onClick={() => {
-                      setDeleteWithWorktree(false);
-                      setDeleteArmed(true);
-                    }}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-danger/40 bg-surface px-2.5 font-medium text-danger hover:bg-danger-soft disabled:opacity-45"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    永久删除
-                  </button>
                 )}
               </div>
             )}
