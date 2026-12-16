@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ThreadContextUsageCategory, ThreadRateLimitInfo } from "@conflux/shared";
-import { AlertTriangle, Minimize2 } from "lucide-react";
+import type {
+  ThreadAuthInfoResponse,
+  ThreadContextUsageCategory,
+  ThreadRateLimitInfo,
+} from "@conflux/shared";
+import { AlertTriangle, KeyRound, LogOut, Minimize2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadAccount, useThreadContextUsage } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -160,13 +164,42 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
   // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
   // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [authInfo, setAuthInfo] = useState<ThreadAuthInfoResponse | null>(null);
+  const [authBusy, setAuthBusy] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [pendingLogin, setPendingLogin] = useState<{
+    loginId: string | null;
+    authUrl: string | null;
+    verificationUrl: string | null;
+    userCode: string | null;
+  } | null>(null);
   const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
   const refetchUsageRef = useRef(usageQuery.refetch);
   refetchUsageRef.current = usageQuery.refetch;
   useEffect(() => {
+    setAuthInfo(null);
+    setAuthNotice(null);
+    setPendingLogin(null);
+  }, [threadId]);
+  useEffect(() => {
     if (!open) return;
     setNowMs(Date.now());
     void refetchUsageRef.current();
+  }, [open, threadId]);
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void api
+      .getThreadAuthInfo(threadId)
+      .then((res) => {
+        if (!cancelled) setAuthInfo(res);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, threadId]);
   useEffect(() => {
     if (!open || alertCount === 0) return;
@@ -356,6 +389,114 @@ export function ContextUsagePopover({ threadId, enabled, compactDisabled }: Cont
                     </span>
                   );
                 })}
+              </div>
+            )}
+            {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
+              <div className="space-y-1.5 pt-1" data-testid="context-acp-auth-controls">
+                <div className="flex flex-wrap items-center gap-1">
+                  {authInfo.methods.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      data-testid={`acp-auth-login-${m.id}`}
+                      disabled={authBusy !== null}
+                      title={m.description ?? `使用 ${m.name} 认证`}
+                      onClick={() => {
+                        setAuthBusy(m.id);
+                        setAuthNotice(null);
+                        setPendingLogin(null);
+                        void api
+                          .authenticateThread(threadId, m.id)
+                          .then((r) => {
+                            if (r.auth_url || r.verification_url || r.user_code || r.login_id) {
+                              setPendingLogin({
+                                loginId: r.login_id ?? null,
+                                authUrl: r.auth_url ?? null,
+                                verificationUrl: r.verification_url ?? null,
+                                userCode: r.user_code ?? null,
+                              });
+                              setAuthNotice(r.user_code ? `请在浏览器输入验证码 ${r.user_code}` : `已生成 ${m.name} 登录链接`);
+                            } else {
+                              setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成");
+                            }
+                          })
+                          .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setAuthBusy(null));
+                      }}
+                      className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                    >
+                      <KeyRound className="h-2.5 w-2.5" />
+                      {m.name}
+                    </button>
+                  ))}
+                  {authInfo.can_logout && (
+                    <button
+                      type="button"
+                      data-testid="acp-auth-logout-btn"
+                      disabled={authBusy !== null}
+                      onClick={() => {
+                        setAuthBusy("logout");
+                        setAuthNotice(null);
+                        setPendingLogin(null);
+                        void api
+                          .logoutThreadAuth(threadId)
+                          .then((r) => setAuthNotice(r.ok ? "已登出当前运行时账号" : "登出失败"))
+                          .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setAuthBusy(null));
+                      }}
+                      className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-danger/80 hover:text-danger disabled:opacity-45"
+                    >
+                      <LogOut className="h-2.5 w-2.5" />
+                      登出
+                    </button>
+                  )}
+                </div>
+                {pendingLogin && (
+                  <div
+                    data-testid="context-auth-pending"
+                    className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-surface px-2 py-1.5 text-2xs"
+                  >
+                    {(pendingLogin.authUrl || pendingLogin.verificationUrl) && (
+                      <a
+                        href={pendingLogin.authUrl ?? pendingLogin.verificationUrl ?? undefined}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-medium text-accent underline"
+                      >
+                        打开登录页
+                      </a>
+                    )}
+                    {pendingLogin.userCode && (
+                      <code className="rounded bg-elev px-1.5 py-0.5 font-mono font-semibold text-ink">
+                        {pendingLogin.userCode}
+                      </code>
+                    )}
+                    {pendingLogin.loginId && (
+                      <button
+                        type="button"
+                        data-testid="auth-login-cancel-btn"
+                        disabled={authBusy !== null}
+                        onClick={() => {
+                          const id = pendingLogin.loginId;
+                          if (!id) return;
+                          setAuthBusy("cancel");
+                          void api
+                            .cancelThreadAuth(threadId, id)
+                            .then(() => {
+                              setPendingLogin(null);
+                              setAuthNotice("已取消登录");
+                            })
+                            .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                            .finally(() => setAuthBusy(null));
+                        }}
+                        className="ml-auto rounded border border-line px-1.5 py-0.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                      >
+                        取消
+                      </button>
+                    )}
+                  </div>
+                )}
+                {authNotice && <div className="text-2xs text-ink-faint">{authNotice}</div>}
               </div>
             )}
           </div>

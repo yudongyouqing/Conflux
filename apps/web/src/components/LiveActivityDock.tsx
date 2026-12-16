@@ -9,8 +9,10 @@ import type {
 import {
   Activity,
   ArrowRightCircle,
+  Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Loader2,
   ChevronRight,
   Circle,
@@ -22,6 +24,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
+import { api } from "../api";
 import { emptyLiveOverlay, overlayStateEvents, useLiveOverlaySelector } from "../live-overlay";
 
 export type LivePlanStatus = "pending" | "in_progress" | "completed" | "failed" | "skipped";
@@ -568,6 +571,27 @@ export function LiveActivityDock({
   const [backgroundingKey, setBackgroundingKey] = useState<string | null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [diffCopied, setDiffCopied] = useState(false);
+  const [approvingReviewId, setApprovingReviewId] = useState<string | null>(null);
+  const [approvedReviewIds, setApprovedReviewIds] = useState<Record<string, boolean>>({});
+  const diffStats = useMemo(() => {
+    if (!liveDiff?.text) return null;
+    const lines = liveDiff.text.split("\n");
+    let added = 0;
+    let removed = 0;
+    const files = new Set<string>();
+    for (const line of lines) {
+      if (line.startsWith("+++ ")) {
+        const p = line.slice(4).trim().replace(/^b\//, "");
+        if (p && p !== "/dev/null") files.add(p);
+      } else if (line.startsWith("+") && !line.startsWith("+++")) {
+        added += 1;
+      } else if (line.startsWith("-") && !line.startsWith("---")) {
+        removed += 1;
+      }
+    }
+    return { lines, added, removed, fileCount: files.size };
+  }, [liveDiff]);
   const outputRef = useRef<HTMLPreElement>(null);
   // Only Claude exposes the SDK's Ctrl+B backgrounding; other runtimes hide it.
   const canBackground = runtime === "claude" && typeof onBackgroundTasks === "function";
@@ -770,7 +794,7 @@ export function LiveActivityDock({
                 data-phase={notice.phase}
                 title={notice.text}
                 className={`inline-flex max-w-full items-center gap-1 truncate rounded-full px-2 py-0.5 text-2xs ${
-                  notice.phase === "guardian_warning"
+                  notice.phase === "guardian_warning" || notice.canApprove
                     ? "bg-warning-soft/70 text-warning"
                     : notice.phase === "model_notice"
                       ? "bg-info-soft/60 text-info"
@@ -779,44 +803,116 @@ export function LiveActivityDock({
               >
                 {notice.phase === "api_retry" ? (
                   <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />
-                ) : notice.phase === "guardian_warning" ? (
+                ) : notice.phase === "guardian_warning" || notice.canApprove ? (
                   <ShieldAlert className="h-3 w-3 shrink-0" />
                 ) : (
                   <Activity className="h-3 w-3 shrink-0" />
                 )}
                 <span className="truncate">{notice.text}</span>
+                {notice.canApprove && notice.reviewId && !approvedReviewIds[notice.reviewId] && (
+                  <button
+                    type="button"
+                    data-testid={`guardian-approve-${notice.reviewId}`}
+                    disabled={approvingReviewId !== null}
+                    onClick={() => {
+                      const rid = notice.reviewId!;
+                      setApprovingReviewId(rid);
+                      void api
+                        .approveGuardianDeniedAction(threadId, rid)
+                        .then((r) => {
+                          if (r.ok) {
+                            setApprovedReviewIds((prev) => ({ ...prev, [rid]: true }));
+                          }
+                        })
+                        .catch(() => {
+                          // non-fatal
+                        })
+                        .finally(() => setApprovingReviewId(null));
+                    }}
+                    className="ml-1 shrink-0 rounded-full border border-warning/40 bg-paper px-1.5 py-0.5 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-45"
+                  >
+                    {approvingReviewId === notice.reviewId ? "放行中…" : "放行操作"}
+                  </button>
+                )}
+                {notice.reviewId && approvedReviewIds[notice.reviewId] && (
+                  <span className="ml-1 shrink-0 text-2xs text-success">已放行</span>
+                )}
               </span>
             ))}
           </div>
         )}
 
-        {/* Latest streamed turn-level diff (Codex turn/diff/updated). */}
-        {liveDiff && (
+        {/* Latest streamed turn-level diff (Codex turn/diff/updated / fileChange patchUpdated). */}
+        {liveDiff && diffStats && (
           <div
             data-testid="live-diff-card"
             className="rounded-2xl border border-line/80 bg-paper/90 px-3.5 py-2.5 shadow-card"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-2xs font-medium text-ink-muted">
-                <GitCompare className="h-3 w-3" />
-                本轮实时 Diff
+              <span className="inline-flex flex-wrap items-center gap-1.5 text-2xs font-medium text-ink-muted">
+                <GitCompare className="h-3 w-3 text-accent" />
+                <span>本轮实时 Diff</span>
+                {diffStats.fileCount > 0 && (
+                  <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-2xs text-ink-faint">
+                    {diffStats.fileCount} 文件
+                  </span>
+                )}
+                <span data-testid="live-diff-stats" className="inline-flex items-center gap-1 font-mono tabular-nums">
+                  <span className="text-success">+{diffStats.added}</span>
+                  <span className="text-danger">-{diffStats.removed}</span>
+                </span>
                 {liveDiff.truncated && <span className="text-ink-faint">（仅显示末尾）</span>}
               </span>
-              <button
-                type="button"
-                data-testid="live-diff-toggle"
-                aria-expanded={diffOpen}
-                onClick={() => setDiffOpen((v) => !v)}
-                className="inline-flex h-6 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
-              >
-                {diffOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                {diffOpen ? "收起" : "展开"}
-              </button>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="live-diff-copy"
+                  title="复制当前实时 Diff"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(liveDiff.text).then(() => {
+                      setDiffCopied(true);
+                      window.setTimeout(() => setDiffCopied(false), 1500);
+                    });
+                  }}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-line px-2 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                >
+                  {diffCopied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
+                  {diffCopied ? "已复制" : "复制"}
+                </button>
+                <button
+                  type="button"
+                  data-testid="live-diff-toggle"
+                  aria-expanded={diffOpen}
+                  onClick={() => setDiffOpen((v) => !v)}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  {diffOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                  {diffOpen ? "收起" : "展开"}
+                </button>
+              </div>
             </div>
             {diffOpen && (
-              <pre className="mt-2 max-h-48 overflow-auto rounded-xl bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink">
-                {liveDiff.text}
-              </pre>
+              <div
+                data-testid="live-diff-body"
+                className="mt-2 max-h-72 overflow-auto rounded-xl border border-line/60 bg-tile py-1.5 font-mono text-2xs leading-relaxed"
+              >
+                {diffStats.lines.map((line, i) => {
+                  const tone = line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
+                    ? "bg-elev/60 font-semibold text-ink"
+                    : line.startsWith("@@")
+                      ? "bg-info-soft/40 text-info"
+                      : line.startsWith("+")
+                        ? "bg-success-soft/35 text-success"
+                        : line.startsWith("-")
+                          ? "bg-danger-soft/35 text-danger"
+                          : "text-ink-muted";
+                  return (
+                    <div key={i} className={`whitespace-pre-wrap break-all px-3 ${tone}`}>
+                      {line || " "}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}

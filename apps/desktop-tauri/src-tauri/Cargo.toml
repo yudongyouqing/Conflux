@@ -1,6 +1,6 @@
 [package]
 name = "conflux-tauri"
-version = "0.5.0"
+version = "0.5.1"
 description = "Lightweight Tauri v2 desktop shell for Conflux Personal Agent Mesh"
 authors = ["Conflux contributors"]
 edition = "2021"
@@ -17,6 +17,8 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 
 [profile.release]
 codegen-units = 1

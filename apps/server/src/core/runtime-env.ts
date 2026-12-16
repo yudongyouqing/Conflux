@@ -6,6 +6,7 @@ import type {
   RuntimeId,
   RuntimeSettings,
   ThinkingDisplayMode,
+  ThreadSdkConfig,
 } from "@conflux/shared";
 import type { DB } from "./db.js";
 
@@ -171,8 +172,10 @@ export interface ThreadLaunchSpec {
   additional_directories?: string[] | null;
   /** Runtime-level sandboxing (Claude `options.sandbox.enabled`, ACP `--sandbox`). */
   sandbox_enabled?: boolean;
-  /** JSON Schema constraining final output (Claude `options.outputFormat`, ACP `--json-schema`). */
+  /** JSON Schema constraining final output (Claude `options.outputFormat`, Codex `turn/start.outputSchema`). */
   output_schema?: Record<string, unknown> | null;
+  /** Optional runtime-specific SDK configuration (betas, tool allow/deny lists, task budget, etc.). */
+  sdk_config?: ThreadSdkConfig | null;
 }
 
 export function buildThreadEnv(

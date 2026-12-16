@@ -91,17 +91,17 @@ Conflux 在 `apps/server/src/core/managed/` 下统一封装了三大原生协议
 
 | 能力领域 | Claude Agent SDK (`claude`) | Codex app-server (`codex`) | Antigravity ACP (`antigravity` / `acp`) |
 | --- | :---: | :---: | :---: |
-| 实时模型发现 & 切换 | ✅ 发现 + 会话内热切换 + 思考预算 | ✅ 实时 `model/list` + 轮次内模型/推理强度热切换 | ✅ 发现 + 会话内热切换 |
-| 权限/执行模式热切换 | ✅ 启动/运行期 `permissionMode` | ✅ 启动/轮次内 `approvalPolicy` 热切换 | ✅ `setMode` |
+| 实时模型发现、调优与切换 | ✅ 发现 + 热切换 + Output Styles + Fast Mode + Effort + 思考预算 + 1M Beta | ✅ `model/list` + 轮次内模型/推理强度热切 + 实验特性与原生配置 | ✅ 发现 + 会话内热切换 |
+| 权限 / 执行模式与安全审查 | ✅ 启动/运行期 `permissionMode` + 工具白/黑名单 + 只读协议禁写 + `onUserDialog` | ✅ 启动/轮次内 `approvalPolicy` + 权限预设 + **Guardian 一键放行** | ✅ `setMode` |
 | 正在执行时插话引导（Steer） | ✅ `steerTurn` | ✅ `steerTurn` | ✅ `steerTurn` |
-| 后台任务与子智能体追踪 | ✅ 停止 / 切后台 / 电平同步 / 子代理 transcript | — | — |
-| MCP 管理、资源与 OAuth | ✅ 状态 / 重连 / 启停 / 动态替换 / 权限模式 / 资源读取 | ✅ 状态 / 重连 / **OAuth 登录** / 资源读取 | ✅ 启动期自动挂载 Conflux MCP |
+| 后台任务与子智能体追踪 | ✅ 停止 / 切后台 / 子代理实时文本摘要 / 子代理 transcript | — | ✅ `--agent` |
+| MCP 管理、资源与 OAuth | ✅ 状态 / 重连 / 启停 / 动态替换 / 权限模式 / 资源读取 | ✅ 状态 / 重连 / **OAuth 登录** / 资源读取 / **直接调用工具 (`mcpServer/tool/call`)** | ✅ 优先挂载 Streamable HTTP MCP（自动降级 stdio） |
 | MCP Elicitation 交互表单 | ✅ 原生表单 / URL 卡片 + 完成事件 | ✅ 原生表单卡片 + OAuth 完成事件 | — |
-| 原生会话操作 | ✅ 离线/在线 rename · tag · archive · fork · 文件回滚 (`rewindFiles`) | ✅ rename · archive · delete · fork · 对话回退 (`revertThread`) · 原生 Shell | ✅ `session/new` · `session/load` · `session/fork` · `session/close` |
-| 上下文用量、账号与速率限制 | ✅ 上下文用量 + 账号 + 速率限制事件 | ✅ 上下文用量 + 账号 + 套餐速率限制 | ✅ `usage_update` / `turnUsage` 用量追踪 |
-| 原生代码审查 | ✅ 审查提示工作流 | ✅ 原生 `review/start` | — |
-| 护栏、多目录、沙箱与结构化输出 | ✅ 预算/轮次/回退模型 + 多目录 + 沙箱 + JSON Schema + 空闲预热 | ✅ 沙箱（含 `writableRoots` 多目录）+ `outputSchema` 结构化输出 | ✅ `--agent` + `--add-dir` + `--sandbox` |
-| 本地技能与 `/` 斜杠补全 | ✅ 热重载技能 + 实时 `commands_changed` `/` 补全 | ✅ Skill Manager + 原生 `/` 补全 | ✅ Skill Manager + ACP `available_commands_update` `/` 补全 |
+| 原生会话操作与懒加载回放 | ✅ 离线/在线 rename · tag · archive · fork · 文件回滚 · 官方历史读取兜底 | ✅ rename · archive · delete · fork · 对话回退 · 原生 Shell · **懒加载分页 turns/items** | ✅ `session/new` · `session/load` · `session/fork` · `session/close` · `session/list` |
+| 账号、内置登录与速率限制 | ✅ 上下文用量 + 账号 + 速率限制 + `localSettings`/`userSettings` 持久化 | ✅ 上下文用量 + 账号 + 速率限制 + **内置 OAuth/设备码登录与登出** | ✅ `usage_update` / `turnUsage` + `_meta.antigravity` + **内置认证/登出** |
+| 原生代码审查与实时 Diff | ✅ 审查工作流 + 语义着色实时 Diff | ✅ 原生 `review/start` + 语义着色实时 Diff | ✅ `plan` |
+| 护栏、多目录、沙箱与结构化输出 | ✅ 预算/轮次/任务 Token 预算/回退模型 + 多目录 + 沙箱 + JSON Schema + 空闲预热 | ✅ 沙箱（含 `writableRoots` 多目录 + **Windows 沙箱就绪检测/初始化**）+ `outputSchema` | ✅ `--agent` + **动态增删附加目录** + `--sandbox` + **`@file` 原生 `embeddedContext`** |
+| 本地技能、插件与 `/` 补全 | ✅ 热重载技能 + 会话插件/技能白名单 + `commands_changed` `/` 补全 | ✅ **原生 `skills/list` 启停与技能输入块** + **Codex 插件/应用管理** + `hooks/list` | ✅ Skill Manager + ACP `available_commands_update` `/` 补全 |
 
 ::: tip 优雅降级原则
 对于某一运行时暂未提供的原生能力，Conflux 会在 UI 与接口层自动按能力矩阵隐藏或降级提示，不会阻塞核心会话与工作台功能。

@@ -2,15 +2,25 @@ import type { DB } from "../db.js";
 import { dirname } from "node:path";
 import {
   splitModelEffort,
+  type CodexAppSummary,
+  type CodexConfigEdit,
+  type CodexExperimentalFeature,
+  type CodexPermissionProfile,
+  type CodexPluginSummary,
   type ElicitationAction,
+  type ProviderTurnItemEntry,
+  type ProviderTurnSummary,
+  type RuntimeHookEntry,
   type RuntimeMcpResourceContent,
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
+  type RuntimeSkillInfo,
   type ThreadAccountSummary,
   type ThreadElicitation,
   type ThreadRateLimitInfo,
   type ThreadReviewTarget,
   type ThreadContextUsage,
+  type WindowsSandboxReadinessState,
 } from "@conflux/shared";
 import { logger } from "../../log.js";
 import { nowIso } from "../db.js";
@@ -150,6 +160,38 @@ export function codexApprovalPolicy(mode: string | null | undefined): "on-reques
   return null;
 }
 
+function sanitizeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+  } catch {
+    // invalid URL
+  }
+  return null;
+}
+
+function normalizeRawCodexTurn(t: {
+  id?: string;
+  status?: string;
+  error?: { message?: string } | null;
+  items?: Array<{ type?: string; text?: string }>;
+}): NormalizedHistoryTurn | null {
+  if (typeof t?.id !== "string" || !t.id) return null;
+  return {
+    turnId: t.id,
+    status: typeof t.status === "string" ? t.status : "completed",
+    errorMessage: typeof t.error?.message === "string" ? t.error.message : null,
+    finalText: mergeFinalText(
+      (t.items ?? [])
+        .filter((i) => i?.type === "agentMessage" && typeof i.text === "string")
+        .map((i) => i.text as string),
+    ),
+  };
+}
+
 export const codexAdapter: RuntimeAdapter = {
   runtime: "codex",
   label: "Codex",
@@ -193,13 +235,23 @@ export const codexAdapter: RuntimeAdapter = {
     const instructions = developerInstructions(agent);
     const { model: baseModel, effort } = splitModelEffort(agent.model);
     const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
+    const permissionProfile =
+      agent.sandbox_enabled !== true &&
+      typeof agent.sdk_config?.permission_profile === "string" &&
+      agent.sdk_config.permission_profile.trim()
+        ? agent.sdk_config.permission_profile.trim()
+        : null;
     const started = (await conn.request("thread/start", {
       cwd,
       ...(baseModel ? { model: baseModel } : {}),
       ...(effort ? { config: { model_reasoning_effort: effort } } : {}),
       ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
-      ...(agent.sandbox_enabled === true ? { sandbox: "workspace-write" } : {}),
+      ...(agent.sandbox_enabled === true
+        ? { sandbox: "workspace-write" }
+        : permissionProfile
+          ? { permissions: permissionProfile }
+          : {}),
     })) as { thread?: { id?: string } };
     const threadId = started?.thread?.id;
     if (!threadId) throw new Error("thread/start returned no thread id");
@@ -212,10 +264,18 @@ export const codexAdapter: RuntimeAdapter = {
     // crash and recovery takes effect on the resumed thread.
     const instructions = developerInstructions(agent);
     const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
+    const permissionProfile =
+      agent.sandbox_enabled !== true &&
+      typeof agent.sdk_config?.permission_profile === "string" &&
+      agent.sdk_config.permission_profile.trim()
+        ? agent.sdk_config.permission_profile.trim()
+        : null;
     const resumed = (await conn.request("thread/resume", {
       threadId,
+      excludeTurns: true,
       ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(instructions ? { developerInstructions: instructions } : {}),
+      ...(permissionProfile ? { permissions: permissionProfile } : {}),
     })) as {
       thread?: {
         id?: string;
@@ -230,17 +290,35 @@ export const codexAdapter: RuntimeAdapter = {
     if (resumed?.thread?.id && resumed.thread.id !== threadId) {
       throw new Error(`thread/resume returned a different thread: ${resumed.thread.id}`);
     }
-    const turns: NormalizedHistoryTurn[] = (resumed?.thread?.turns ?? []).map((t) => ({
-      turnId: t.id,
-      status: t.status,
-      errorMessage: t.error?.message ?? null,
-      finalText: mergeFinalText(
-        (t.items ?? [])
-          .filter((i) => i.type === "agentMessage" && typeof i.text === "string")
-          .map((i) => i.text as string),
-      ),
-    }));
-    return { threadId: resumed?.thread?.id ?? threadId, turns };
+    const resolvedId = resumed?.thread?.id ?? threadId;
+    let rawTurns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
+    // C4: Modern app-server omits `thread.turns` when `excludeTurns: true`;
+    // lazily hydrate the most recent page via `thread/turns/list`.
+    if (rawTurns.length === 0) {
+      try {
+        const page = (await conn.request("thread/turns/list", {
+          threadId: resolvedId,
+          limit: 50,
+          sortDirection: "desc",
+        })) as {
+          data?: Array<{
+            id: string;
+            status: string;
+            error?: { message?: string } | null;
+            items?: Array<{ type?: string; text?: string }>;
+          }>;
+        };
+        if (Array.isArray(page?.data) && page.data.length > 0) {
+          rawTurns = [...page.data].reverse();
+        }
+      } catch {
+        // Older app-servers or mocks without `thread/turns/list` stay empty.
+      }
+    }
+    const turns = rawTurns
+      .map((t) => normalizeRawCodexTurn(t))
+      .filter((t): t is NormalizedHistoryTurn => t !== null);
+    return { threadId: resolvedId, turns };
   },
 
   async startTurn(conn, threadId, input) {
@@ -259,6 +337,14 @@ export const codexAdapter: RuntimeAdapter = {
             excludeSlashTmp: false,
           }
         : undefined;
+    const permissionProfile =
+      !sandboxPolicy && typeof input.permissionProfile === "string" && input.permissionProfile.trim()
+        ? input.permissionProfile.trim()
+        : undefined;
+    const skillBlocks = (input.skills ?? [])
+      .filter((s) => typeof s?.name === "string" && s.name.trim() && typeof s?.path === "string" && s.path.trim())
+      .slice(0, 16)
+      .map((s) => ({ type: "skill" as const, name: s.name.trim(), path: s.path.trim() }));
     const turn = (await conn.request("turn/start", {
       threadId,
       input: [
@@ -266,6 +352,7 @@ export const codexAdapter: RuntimeAdapter = {
         // Images already live on disk under their validated names; the
         // app-server reads them by path.
         ...(input.attachments ?? []).map((att) => ({ type: "localImage", path: att.path })),
+        ...skillBlocks,
       ],
       ...(input.clientMessageId !== undefined
         ? { clientUserMessageId: String(input.clientMessageId) }
@@ -274,6 +361,7 @@ export const codexAdapter: RuntimeAdapter = {
       ...(effort ? { effort } : {}),
       ...(approvalPolicy ? { approvalPolicy } : {}),
       ...(sandboxPolicy ? { sandboxPolicy } : {}),
+      ...(permissionProfile ? { permissions: permissionProfile } : {}),
       ...(input.outputSchema && typeof input.outputSchema === "object"
         ? { outputSchema: input.outputSchema }
         : {}),
@@ -572,6 +660,575 @@ export const codexAdapter: RuntimeAdapter = {
       turnId: typeof res?.turn?.id === "string" ? res.turn.id : null,
       reviewThreadId: typeof res?.reviewThreadId === "string" ? res.reviewThreadId : null,
     };
+  },
+
+  // ---- C1: Codex account login / cancel / logout ----
+  async getAuthInfo() {
+    return {
+      methods: [
+        { id: "chatgpt", name: "ChatGPT OAuth", description: "通过浏览器登录 ChatGPT / Codex 账号" },
+        { id: "chatgptDeviceCode", name: "设备码登录", description: "在任意设备输入一次性验证码完成登录" },
+      ],
+      canLogout: true,
+    };
+  },
+
+  async authenticate(conn, _providerThreadId, methodId, opts) {
+    let params: Record<string, unknown>;
+    if (methodId === "chatgpt") {
+      params = { type: "chatgpt" };
+    } else if (methodId === "chatgptDeviceCode") {
+      params = { type: "chatgptDeviceCode" };
+    } else if (methodId === "apiKey") {
+      const apiKey = typeof opts?.apiKey === "string" ? opts.apiKey.trim() : "";
+      if (!apiKey) throw new Error("apiKey is required");
+      params = { type: "apiKey", apiKey };
+    } else {
+      throw new Error(`unsupported Codex auth method: ${methodId}`);
+    }
+    const res = (await conn.request("account/login/start", params)) as {
+      type?: string;
+      loginId?: string;
+      authUrl?: string;
+      verificationUrl?: string;
+      userCode?: string;
+    };
+    return {
+      ok: true,
+      loginId: typeof res?.loginId === "string" ? res.loginId : null,
+      authUrl: sanitizeHttpUrl(res?.authUrl),
+      verificationUrl: sanitizeHttpUrl(res?.verificationUrl),
+      userCode: typeof res?.userCode === "string" ? res.userCode.slice(0, 64) : null,
+    };
+  },
+
+  async cancelAuth(conn, _providerThreadId, loginId) {
+    await conn.request("account/login/cancel", { loginId });
+    return true;
+  },
+
+  async logoutAuth(conn) {
+    await conn.request("account/logout", undefined);
+    return true;
+  },
+
+  // ---- C2: Guardian strict review approval ----
+  async approveGuardianDeniedAction(conn, providerThreadId, event) {
+    await conn.request("thread/approveGuardianDeniedAction", {
+      threadId: providerThreadId,
+      event,
+    });
+    return true;
+  },
+
+  // ---- C3: Native skills protocol ----
+  async reloadSkills(conn) {
+    try {
+      const res = (await conn.request("skills/list", { forceReload: true })) as {
+        data?: Array<{ skills?: Array<{ name?: string; description?: string; enabled?: boolean }> }>;
+      };
+      const skills: string[] = [];
+      const commands: Array<{ name: string; description?: string }> = [];
+      for (const entry of Array.isArray(res?.data) ? res.data : []) {
+        for (const s of Array.isArray(entry?.skills) ? entry.skills : []) {
+          if (typeof s?.name !== "string" || !s.name.trim()) continue;
+          if (s.enabled === false) continue;
+          skills.push(s.name.trim());
+          commands.push({
+            name: s.name.trim(),
+            ...(typeof s.description === "string" && s.description.trim()
+              ? { description: s.description.trim().slice(0, 200) }
+              : {}),
+          });
+        }
+      }
+      return { skills, commands, pluginsReloaded: false };
+    } catch {
+      return null;
+    }
+  },
+
+  async listRuntimeSkills(conn, cwd, forceReload = false) {
+    try {
+      const res = (await conn.request("skills/list", {
+        ...(cwd ? { cwds: [cwd] } : {}),
+        ...(forceReload ? { forceReload: true } : {}),
+      })) as {
+        data?: Array<{
+          cwd?: string;
+          skills?: Array<{
+            name?: string;
+            description?: string;
+            shortDescription?: string;
+            path?: string;
+            scope?: string;
+            enabled?: boolean;
+            pluginId?: string | null;
+          }>;
+          errors?: Array<{ message?: string; path?: string }>;
+        }>;
+      };
+      const skills: RuntimeSkillInfo[] = [];
+      const errors: string[] = [];
+      for (const entry of Array.isArray(res?.data) ? res.data : []) {
+        for (const s of Array.isArray(entry?.skills) ? entry.skills : []) {
+          const name = cappedText(s?.name, 128);
+          const path = cappedText(s?.path, 1024);
+          if (!name || !path) continue;
+          skills.push({
+            name,
+            description: cappedText(s?.shortDescription ?? s?.description, 400) ?? "",
+            path,
+            scope: cappedText(s?.scope, 32) ?? "user",
+            enabled: s?.enabled !== false,
+            plugin_id: cappedText(s?.pluginId, 128) ?? null,
+          });
+        }
+        for (const e of Array.isArray(entry?.errors) ? entry.errors : []) {
+          const msg = cappedText(e?.message, 300);
+          if (msg) errors.push(msg);
+        }
+      }
+      return { skills, errors };
+    } catch (err) {
+      if (err instanceof Error && /skills\/list|unknown method|not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  async setRuntimeSkillEnabled(conn, opts) {
+    const res = (await conn.request("skills/config/write", {
+      ...(opts.path ? { path: opts.path } : {}),
+      ...(opts.name ? { name: opts.name } : {}),
+      enabled: opts.enabled,
+    })) as { effectiveEnabled?: boolean };
+    return res?.effectiveEnabled === opts.enabled || res?.effectiveEnabled !== undefined;
+  },
+
+  // ---- C4: Paginated turns & items hydration ----
+  async listProviderTurns(conn, providerThreadId, opts = {}) {
+    try {
+      const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+      const res = (await conn.request("thread/turns/list", {
+        threadId: providerThreadId,
+        ...(opts.cursor ? { cursor: opts.cursor } : {}),
+        limit,
+        sortDirection: opts.sortDirection ?? "desc",
+      })) as {
+        data?: Array<{
+          id?: string;
+          status?: string;
+          error?: { message?: string } | null;
+          items?: Array<{ type?: string; text?: string }>;
+          startedAt?: number | null;
+          completedAt?: number | null;
+          durationMs?: number | null;
+        }>;
+        nextCursor?: string | null;
+        backwardsCursor?: string | null;
+      };
+      const turns: ProviderTurnSummary[] = [];
+      for (const raw of Array.isArray(res?.data) ? res.data : []) {
+        const norm = normalizeRawCodexTurn(raw);
+        if (!norm) continue;
+        turns.push({
+          id: norm.turnId,
+          status: norm.status,
+          error_message: norm.errorMessage,
+          final_text: norm.finalText,
+          item_count: Array.isArray(raw.items) ? raw.items.length : 0,
+          started_at: typeof raw.startedAt === "number" ? raw.startedAt : null,
+          completed_at: typeof raw.completedAt === "number" ? raw.completedAt : null,
+          duration_ms: typeof raw.durationMs === "number" ? raw.durationMs : null,
+        });
+      }
+      return {
+        turns,
+        nextCursor: typeof res?.nextCursor === "string" ? res.nextCursor : null,
+        backwardsCursor: typeof res?.backwardsCursor === "string" ? res.backwardsCursor : null,
+      };
+    } catch (err) {
+      if (err instanceof Error && /thread\/turns\/list|unknown method|not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  async listProviderTurnItems(conn, providerThreadId, opts = {}) {
+    try {
+      const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 100)));
+      const res = (await conn.request("thread/items/list", {
+        threadId: providerThreadId,
+        ...(opts.turnId ? { turnId: opts.turnId } : {}),
+        ...(opts.cursor ? { cursor: opts.cursor } : {}),
+        limit,
+        sortDirection: opts.sortDirection ?? "asc",
+      })) as {
+        data?: Array<{
+          turnId?: string;
+          item?: Record<string, unknown>;
+          outputDeferred?: boolean;
+          startedAtMs?: number | null;
+          completedAtMs?: number | null;
+        }>;
+        nextCursor?: string | null;
+        backwardsCursor?: string | null;
+      };
+      const items: ProviderTurnItemEntry[] = [];
+      for (const raw of Array.isArray(res?.data) ? res.data : []) {
+        if (typeof raw?.turnId !== "string" || !isRecord(raw?.item)) continue;
+        items.push({
+          turn_id: raw.turnId,
+          item: raw.item,
+          ...(raw.outputDeferred === true ? { output_deferred: true } : {}),
+          started_at_ms: typeof raw.startedAtMs === "number" ? raw.startedAtMs : null,
+          completed_at_ms: typeof raw.completedAtMs === "number" ? raw.completedAtMs : null,
+        });
+      }
+      return {
+        items,
+        nextCursor: typeof res?.nextCursor === "string" ? res.nextCursor : null,
+        backwardsCursor: typeof res?.backwardsCursor === "string" ? res.backwardsCursor : null,
+      };
+    } catch (err) {
+      if (err instanceof Error && /thread\/items\/list|unknown method|not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  // ---- C5: Native config, experimental features & permission profiles ----
+  async readCodexConfig(conn, providerThreadId, cwd) {
+    let config: Record<string, unknown> | null = null;
+    const experimentalFeatures: CodexExperimentalFeature[] = [];
+    const permissionProfiles: CodexPermissionProfile[] = [];
+    let anySupported = false;
+
+    try {
+      const cfgRes = (await conn.request("config/read", {
+        includeLayers: false,
+        ...(cwd ? { cwd } : {}),
+      })) as { config?: unknown };
+      if (isRecord(cfgRes?.config)) {
+        config = cfgRes.config;
+        anySupported = true;
+      }
+    } catch {
+      // Optional on older app-servers
+    }
+
+    try {
+      const featRes = (await conn.request("experimentalFeature/list", {
+        threadId: providerThreadId,
+        limit: 200,
+      })) as {
+        data?: Array<{
+          name?: string;
+          stage?: string;
+          displayName?: string | null;
+          description?: string | null;
+          enabled?: boolean;
+          defaultEnabled?: boolean;
+        }>;
+      };
+      if (Array.isArray(featRes?.data)) {
+        anySupported = true;
+        for (const f of featRes.data) {
+          const name = cappedText(f?.name, 128);
+          if (!name) continue;
+          experimentalFeatures.push({
+            name,
+            stage: cappedText(f?.stage, 32) ?? "beta",
+            display_name: cappedText(f?.displayName, 128) ?? null,
+            description: cappedText(f?.description, 400) ?? null,
+            enabled: f?.enabled === true,
+            default_enabled: f?.defaultEnabled === true,
+          });
+        }
+      }
+    } catch {
+      // Optional
+    }
+
+    try {
+      const profRes = (await conn.request("permissionProfile/list", {
+        ...(cwd ? { cwd } : {}),
+        limit: 100,
+      })) as {
+        data?: Array<{ id?: string; description?: string | null; allowed?: boolean }>;
+      };
+      if (Array.isArray(profRes?.data)) {
+        anySupported = true;
+        for (const p of profRes.data) {
+          const id = cappedText(p?.id, 128);
+          if (!id) continue;
+          permissionProfiles.push({
+            id,
+            description: cappedText(p?.description, 400) ?? null,
+            allowed: p?.allowed !== false,
+          });
+        }
+      }
+    } catch {
+      // Optional
+    }
+
+    return anySupported ? { config, experimentalFeatures, permissionProfiles } : null;
+  },
+
+  async writeCodexConfig(conn, edits: CodexConfigEdit[], reloadUserConfig = true) {
+    if (edits.length === 1 && !reloadUserConfig) {
+      const e = edits[0];
+      await conn.request("config/value/write", {
+        keyPath: e.key_path,
+        value: e.value,
+        mergeStrategy: e.merge_strategy ?? "replace",
+      });
+      return true;
+    }
+    await conn.request("config/batchWrite", {
+      edits: edits.map((e) => ({
+        keyPath: e.key_path,
+        value: e.value,
+        mergeStrategy: e.merge_strategy ?? "replace",
+      })),
+      reloadUserConfig,
+    });
+    return true;
+  },
+
+  async setExperimentalFeatures(conn, enablement) {
+    await conn.request("experimentalFeature/enablement/set", { enablement });
+    return true;
+  },
+
+  // ---- C6: Windows sandbox readiness & setup ----
+  async getWindowsSandboxReadiness(conn) {
+    try {
+      const res = (await conn.request("windowsSandbox/readiness", undefined)) as {
+        status?: WindowsSandboxReadinessState;
+      };
+      if (
+        res?.status === "ready" ||
+        res?.status === "notConfigured" ||
+        res?.status === "updateRequired"
+      ) {
+        return res.status;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  async startWindowsSandboxSetup(conn, mode, cwd) {
+    const res = (await conn.request("windowsSandbox/setupStart", {
+      mode,
+      ...(cwd ? { cwd } : {}),
+    })) as { started?: boolean };
+    return res?.started !== false;
+  },
+
+  // ---- C7: Direct MCP tool call & hooks list ----
+  async callMcpTool(conn, providerThreadId, server, tool, args) {
+    const res = (await conn.request("mcpServer/tool/call", {
+      threadId: providerThreadId,
+      server,
+      tool,
+      ...(args !== undefined ? { arguments: args } : {}),
+    })) as {
+      content?: unknown[];
+      structuredContent?: unknown;
+      isError?: boolean;
+    };
+    return {
+      isError: res?.isError === true,
+      content: Array.isArray(res?.content) ? res.content.slice(0, 50) : [],
+      ...(res?.structuredContent !== undefined ? { structuredContent: res.structuredContent } : {}),
+    };
+  },
+
+  async listHooks(conn, providerThreadId, cwd) {
+    try {
+      const res = (await conn.request("hooks/list", {
+        threadId: providerThreadId,
+      })) as {
+        data?: Array<{
+          cwd?: string;
+          hooks?: Array<Record<string, unknown>>;
+          warnings?: string[];
+          errors?: Array<{ message?: string }>;
+        }>;
+      };
+      if (!Array.isArray(res?.data)) return null;
+      const entries: RuntimeHookEntry[] = [];
+      for (const e of res.data) {
+        entries.push({
+          cwd: cappedText(e?.cwd, 1024) ?? cwd,
+          hooks: Array.isArray(e?.hooks) ? e.hooks.slice(0, 100) : [],
+          ...(Array.isArray(e?.warnings) && e.warnings.length > 0
+            ? { warnings: e.warnings.map((w) => String(w).slice(0, 300)).slice(0, 50) }
+            : {}),
+          ...(Array.isArray(e?.errors) && e.errors.length > 0
+            ? {
+                errors: e.errors
+                  .map((err) => (typeof err?.message === "string" ? err.message.slice(0, 300) : ""))
+                  .filter(Boolean)
+                  .slice(0, 50),
+              }
+            : {}),
+        });
+      }
+      return entries;
+    } catch (err) {
+      if (err instanceof Error && /hooks\/list|unknown method|not found/i.test(err.message)) {
+        return null;
+      }
+      throw err;
+    }
+  },
+
+  // ---- C8: Codex native plugins & apps ----
+  async listCodexPlugins(conn, providerThreadId, cwd, forceRefetch = false) {
+    const pluginMap = new Map<string, CodexPluginSummary>();
+    const appMap = new Map<string, CodexAppSummary>();
+    let anySupported = false;
+
+    const ingestMarketplaces = (raw: unknown, forceInstalled: boolean) => {
+      if (!Array.isArray(raw)) return;
+      for (const m of raw) {
+        if (!isRecord(m)) continue;
+        const mName = cappedText(m.name, 128) ?? null;
+        const mPath = cappedText(m.path, 1024) ?? null;
+        const list = Array.isArray(m.plugins) ? m.plugins : [];
+        for (const p of list) {
+          if (!isRecord(p)) continue;
+          const id = cappedText(p.id ?? p.name, 128);
+          const name = cappedText(p.name ?? p.id, 128);
+          if (!id || !name) continue;
+          const prev = pluginMap.get(id);
+          const iface = isRecord(p.interface) ? p.interface : null;
+          pluginMap.set(id, {
+            id,
+            name: cappedText(iface?.displayName, 128) ?? prev?.name ?? name,
+            description:
+              cappedText(iface?.shortDescription ?? iface?.longDescription ?? p.description, 400) ??
+              prev?.description ??
+              null,
+            version: cappedText(p.version, 64) ?? prev?.version ?? null,
+            installed: forceInstalled || p.installed === true || prev?.installed === true,
+            enabled: typeof p.enabled === "boolean" ? p.enabled : prev?.enabled,
+            marketplace_name: mName ?? prev?.marketplace_name ?? null,
+            marketplace_path: mPath ?? prev?.marketplace_path ?? null,
+          });
+        }
+      }
+    };
+
+    try {
+      const res = (await conn.request("plugin/installed", {
+        ...(cwd ? { cwds: [cwd] } : {}),
+      })) as { marketplaces?: unknown };
+      if (Array.isArray(res?.marketplaces)) {
+        anySupported = true;
+        ingestMarketplaces(res.marketplaces, true);
+      }
+    } catch {
+      // Optional
+    }
+
+    try {
+      const res = (await conn.request("plugin/list", {
+        ...(cwd ? { cwds: [cwd] } : {}),
+        ...(forceRefetch ? { forceRefetch: true } : {}),
+      })) as { marketplaces?: unknown };
+      if (Array.isArray(res?.marketplaces)) {
+        anySupported = true;
+        ingestMarketplaces(res.marketplaces, false);
+      }
+    } catch {
+      // Optional
+    }
+
+    try {
+      const res = (await conn.request("app/installed", {
+        threadId: providerThreadId,
+        ...(forceRefetch ? { forceRefresh: true } : {}),
+      })) as { apps?: Array<{ id?: string; name?: string; description?: string | null }> };
+      if (Array.isArray(res?.apps)) {
+        anySupported = true;
+        for (const a of res.apps) {
+          const id = cappedText(a?.id, 128);
+          const name = cappedText(a?.name ?? a?.id, 128);
+          if (!id || !name) continue;
+          appMap.set(id, {
+            id,
+            name,
+            description: cappedText(a?.description, 400) ?? null,
+            is_accessible: true,
+            is_enabled: true,
+            installed: true,
+          });
+        }
+      }
+    } catch {
+      // Optional
+    }
+
+    try {
+      const res = (await conn.request("app/list", {
+        threadId: providerThreadId,
+        limit: 100,
+        ...(forceRefetch ? { forceRefetch: true } : {}),
+      })) as {
+        data?: Array<{
+          id?: string;
+          name?: string;
+          description?: string | null;
+          isAccessible?: boolean;
+          isEnabled?: boolean;
+        }>;
+      };
+      if (Array.isArray(res?.data)) {
+        anySupported = true;
+        for (const a of res.data) {
+          const id = cappedText(a?.id, 128);
+          const name = cappedText(a?.name ?? a?.id, 128);
+          if (!id || !name) continue;
+          const prev = appMap.get(id);
+          appMap.set(id, {
+            id,
+            name,
+            description: cappedText(a?.description, 400) ?? prev?.description ?? null,
+            is_accessible: a?.isAccessible === true,
+            is_enabled: a?.isEnabled !== false,
+            installed: prev?.installed === true,
+          });
+        }
+      }
+    } catch {
+      // Optional
+    }
+
+    return anySupported ? { plugins: [...pluginMap.values()], apps: [...appMap.values()] } : null;
+  },
+
+  async installCodexPlugin(conn, opts) {
+    await conn.request("plugin/install", {
+      pluginName: opts.pluginName,
+      ...(opts.marketplacePath ? { marketplacePath: opts.marketplacePath } : {}),
+      ...(opts.remoteMarketplaceName ? { remoteMarketplaceName: opts.remoteMarketplaceName } : {}),
+    });
+    return true;
+  },
+
+  async uninstallCodexPlugin(conn, pluginId) {
+    await conn.request("plugin/uninstall", { pluginId });
+    return true;
   },
 
   respond(conn: AdapterConnection, rpcId, result) {

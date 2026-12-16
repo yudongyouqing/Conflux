@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import {
   PROMPT_ATTACHMENT_MAX_BYTES,
   type ApprovalMode,
+  type CodexConfigEdit,
   type GitStatusResponse,
   type ManagedDeliveryMode,
   type PromptAttachment,
@@ -10,8 +11,11 @@ import {
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpServerConfig,
+  type ThreadSdkConfig,
+  type ThreadSettingsSource,
   type TakeoverMode,
   type ThreadReviewTarget,
+  type TurnSkillReference,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
@@ -164,6 +168,7 @@ export function registerThreadRoutes(
       additional_dirs?: string[] | null;
       sandbox_enabled?: boolean;
       output_schema?: Record<string, unknown> | null;
+      sdk_config?: ThreadSdkConfig | null;
     };
   }>("/threads", async (req, reply) => {
     const thread = await requireManager().createAndStartThread(req.body);
@@ -246,6 +251,7 @@ export function registerThreadRoutes(
       delivery_mode?: ManagedDeliveryMode;
       room_id?: number | null;
       attachments?: PromptAttachment[];
+      skills?: TurnSkillReference[];
     };
   }>("/threads/:id/prompt", async (req, reply) => {
     const thread = getThread(db, req.params.id);
@@ -278,6 +284,7 @@ export function registerThreadRoutes(
       deliveryMode: req.body?.delivery_mode,
       roomId: req.body?.room_id ?? null,
       attachments,
+      ...(Array.isArray(req.body?.skills) ? { skills: req.body.skills } : {}),
     });
     return reply.send(res);
   });
@@ -463,6 +470,315 @@ export function registerThreadRoutes(
       await requireManager().applyThreadFlagSettings(req.params.id, req.body.settings),
     );
   });
+
+  app.get<{ Params: { id: string } }>("/threads/:id/output-styles", async (req, reply) =>
+    reply.send(await requireManager().getThreadOutputStyles(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/output-styles/reload", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可重载输出风格");
+    }
+    return reply.send(await requireManager().reloadThreadOutputStyles(req.params.id));
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { source?: ThreadSettingsSource; settings?: Record<string, unknown> };
+  }>("/threads/:id/settings", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可持久化修改会话设置");
+    }
+    const source = req.body?.source;
+    if (source !== "localSettings" && source !== "userSettings") {
+      return sendHttpError(reply, 400, "source 必须为 localSettings 或 userSettings");
+    }
+    if (!req.body?.settings || typeof req.body.settings !== "object" || Array.isArray(req.body.settings)) {
+      return sendHttpError(reply, 400, "settings 必须为对象");
+    }
+    return reply.send(
+      await requireManager().updateThreadRuntimeSettings(req.params.id, source, req.body.settings),
+    );
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { messages?: string; limit?: string } }>(
+    "/threads/:id/provider-session",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().getProviderSessionInfo(req.params.id, {
+          includeMessages: req.query.messages === "1" || req.query.messages === "true",
+          ...(req.query.limit ? { limit: Number(req.query.limit) } : {}),
+        }),
+      ),
+  );
+
+  // ---- ACP & Codex auth, Guardian, native skills, lazy turns, config, sandbox, hooks & plugins ----
+  app.get<{ Params: { id: string } }>("/threads/:id/auth", async (req, reply) =>
+    reply.send(await requireManager().getThreadAuthInfo(req.params.id)),
+  );
+
+  app.post<{ Params: { id: string }; Body: { method_id?: string; api_key?: string } }>(
+    "/threads/:id/auth/login",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登录");
+      }
+      const methodId = typeof req.body?.method_id === "string" ? req.body.method_id.trim() : "";
+      if (!methodId) return sendHttpError(reply, 400, "method_id is required");
+      return reply.send(
+        await requireManager().authenticateThread(req.params.id, methodId, {
+          ...(typeof req.body?.api_key === "string" ? { apiKey: req.body.api_key } : {}),
+        }),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { login_id?: string } }>(
+    "/threads/:id/auth/cancel",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可取消登录");
+      }
+      const loginId = typeof req.body?.login_id === "string" ? req.body.login_id.trim() : "";
+      if (!loginId) return sendHttpError(reply, 400, "login_id is required");
+      return reply.send(await requireManager().cancelThreadAuth(req.params.id, loginId));
+    },
+  );
+
+  app.post<{ Params: { id: string } }>("/threads/:id/auth/logout", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可触发运行时登出");
+    }
+    return reply.send(await requireManager().logoutThreadAuth(req.params.id));
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { review_id?: string; event?: Record<string, unknown> };
+  }>("/threads/:id/guardian/approve", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可放行 Guardian 审查操作");
+    }
+    return reply.send(
+      await requireManager().approveGuardianDeniedAction(req.params.id, {
+        ...(typeof req.body?.review_id === "string" ? { reviewId: req.body.review_id } : {}),
+        ...(req.body?.event && typeof req.body.event === "object" ? { event: req.body.event } : {}),
+      }),
+    );
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { force_reload?: string } }>(
+    "/threads/:id/runtime-skills",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().listThreadRuntimeSkills(
+          req.params.id,
+          req.query.force_reload === "1" || req.query.force_reload === "true",
+        ),
+      ),
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: { path?: string; name?: string; enabled?: unknown };
+  }>("/threads/:id/runtime-skills/toggle", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可开关运行时技能");
+    }
+    if (typeof req.body?.enabled !== "boolean") {
+      return sendHttpError(reply, 400, "enabled 必须为布尔值");
+    }
+    return reply.send(
+      await requireManager().setThreadRuntimeSkillEnabled(req.params.id, {
+        ...(typeof req.body?.path === "string" ? { path: req.body.path } : {}),
+        ...(typeof req.body?.name === "string" ? { name: req.body.name } : {}),
+        enabled: req.body.enabled,
+      }),
+    );
+  });
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { cursor?: string; limit?: string; sort?: string };
+  }>("/threads/:id/provider-turns", async (req, reply) =>
+    reply.send(
+      await requireManager().listThreadProviderTurns(req.params.id, {
+        ...(req.query.cursor ? { cursor: req.query.cursor } : {}),
+        ...(req.query.limit ? { limit: Number(req.query.limit) } : {}),
+        ...(req.query.sort === "asc" || req.query.sort === "desc" ? { sortDirection: req.query.sort } : {}),
+      }),
+    ),
+  );
+
+  app.get<{
+    Params: { id: string };
+    Querystring: { turn_id?: string; cursor?: string; limit?: string; sort?: string };
+  }>("/threads/:id/provider-items", async (req, reply) =>
+    reply.send(
+      await requireManager().listThreadProviderItems(req.params.id, {
+        ...(req.query.turn_id ? { turnId: req.query.turn_id } : {}),
+        ...(req.query.cursor ? { cursor: req.query.cursor } : {}),
+        ...(req.query.limit ? { limit: Number(req.query.limit) } : {}),
+        ...(req.query.sort === "asc" || req.query.sort === "desc" ? { sortDirection: req.query.sort } : {}),
+      }),
+    ),
+  );
+
+  app.get<{ Params: { id: string } }>("/threads/:id/codex/config", async (req, reply) =>
+    reply.send(await requireManager().readThreadCodexConfig(req.params.id)),
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      key_path?: string;
+      value?: unknown;
+      merge_strategy?: "replace" | "upsert";
+      edits?: CodexConfigEdit[];
+      reload_user_config?: boolean;
+    };
+  }>("/threads/:id/codex/config", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改 Codex 配置");
+    }
+    const edits: CodexConfigEdit[] = Array.isArray(req.body?.edits)
+      ? req.body.edits
+      : typeof req.body?.key_path === "string"
+        ? [
+            {
+              key_path: req.body.key_path,
+              value: req.body.value,
+              merge_strategy: req.body.merge_strategy,
+            },
+          ]
+        : [];
+    if (edits.length === 0) {
+      return sendHttpError(reply, 400, "edits 或 key_path 不能为空");
+    }
+    return reply.send(
+      await requireManager().writeThreadCodexConfig(
+        req.params.id,
+        edits,
+        req.body?.reload_user_config !== false,
+      ),
+    );
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { enablement?: Record<string, boolean> };
+  }>("/threads/:id/codex/experimental-features", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改实验特性");
+    }
+    if (
+      !req.body?.enablement ||
+      typeof req.body.enablement !== "object" ||
+      Array.isArray(req.body.enablement)
+    ) {
+      return sendHttpError(reply, 400, "enablement 必须为对象");
+    }
+    return reply.send(
+      await requireManager().setThreadExperimentalFeatures(req.params.id, req.body.enablement),
+    );
+  });
+
+  app.get<{ Params: { id: string } }>("/threads/:id/codex/windows-sandbox", async (req, reply) =>
+    reply.send(await requireManager().getThreadWindowsSandbox(req.params.id)),
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: { mode?: string };
+  }>("/threads/:id/codex/windows-sandbox/setup", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可初始化 Windows 沙箱");
+    }
+    const mode = req.body?.mode;
+    if (mode !== "elevated" && mode !== "unelevated") {
+      return sendHttpError(reply, 400, "mode 必须为 elevated 或 unelevated");
+    }
+    return reply.send(await requireManager().startThreadWindowsSandboxSetup(req.params.id, mode));
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { server?: string; tool?: string; arguments?: unknown };
+  }>("/threads/:id/mcp/tools/call", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可直接调用 MCP 工具");
+    }
+    const server = typeof req.body?.server === "string" ? req.body.server.trim() : "";
+    const tool = typeof req.body?.tool === "string" ? req.body.tool.trim() : "";
+    if (!server || !tool) return sendHttpError(reply, 400, "server 和 tool 不能为空");
+    return reply.send(
+      await requireManager().callThreadMcpTool(req.params.id, server, tool, req.body?.arguments),
+    );
+  });
+
+  app.get<{ Params: { id: string } }>("/threads/:id/hooks", async (req, reply) =>
+    reply.send(await requireManager().listThreadHooks(req.params.id)),
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { force_refetch?: string } }>(
+    "/threads/:id/codex/plugins",
+    async (req, reply) =>
+      reply.send(
+        await requireManager().listThreadCodexPlugins(
+          req.params.id,
+          req.query.force_refetch === "1" || req.query.force_refetch === "true",
+        ),
+      ),
+  );
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      plugin_name?: string;
+      marketplace_path?: string | null;
+      remote_marketplace_name?: string | null;
+    };
+  }>("/threads/:id/codex/plugins/install", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可安装 Codex 插件");
+    }
+    const pluginName = typeof req.body?.plugin_name === "string" ? req.body.plugin_name.trim() : "";
+    if (!pluginName) return sendHttpError(reply, 400, "plugin_name is required");
+    return reply.send(
+      await requireManager().installThreadCodexPlugin(req.params.id, {
+        pluginName,
+        marketplacePath: req.body?.marketplace_path ?? null,
+        remoteMarketplaceName: req.body?.remote_marketplace_name ?? null,
+      }),
+    );
+  });
+
+  app.post<{ Params: { id: string }; Body: { plugin_id?: string } }>(
+    "/threads/:id/codex/plugins/uninstall",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可卸载 Codex 插件");
+      }
+      const pluginId = typeof req.body?.plugin_id === "string" ? req.body.plugin_id.trim() : "";
+      if (!pluginId) return sendHttpError(reply, 400, "plugin_id is required");
+      return reply.send(await requireManager().uninstallThreadCodexPlugin(req.params.id, pluginId));
+    },
+  );
+
+  app.put<{ Params: { id: string }; Body: { additional_dirs?: string[] } }>(
+    "/threads/:id/additional-dirs",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可更新附加工作目录");
+      }
+      if (!Array.isArray(req.body?.additional_dirs)) {
+        return sendHttpError(reply, 400, "additional_dirs 必须为数组");
+      }
+      return reply.send(
+        await requireManager().setThreadAdditionalDirectories(req.params.id, req.body.additional_dirs),
+      );
+    },
+  );
 
   // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{

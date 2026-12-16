@@ -1,5 +1,13 @@
 /// <reference types="vite/client" />
 
+/** Rust-mediated auto-updater bridge (desktop only); see src/updater.ts. */
+interface ConfluxDesktopUpdaterApi {
+  readonly getStatus: () => Promise<unknown>;
+  readonly check: () => Promise<unknown>;
+  readonly downloadAndInstall: () => Promise<unknown>;
+  readonly onStatus: (handler: (snapshot: unknown) => void) => () => void;
+}
+
 interface ConfluxDesktopApi {
   readonly isElectron?: boolean;
   readonly isTauri?: boolean;
@@ -11,6 +19,8 @@ interface ConfluxDesktopApi {
   readonly pickProjectDirectory?: () => Promise<string | null>;
   /** Sync native window theme ("dark" | "light") with the active palette. */
   readonly setNativeTheme?: (mode: string) => void;
+  /** Desktop auto-updater (absent in plain browser mode). */
+  readonly updater?: ConfluxDesktopUpdaterApi;
 }
 
 interface Window {

@@ -1,19 +1,33 @@
 import type {
   CliModelOption,
+  CodexAppSummary,
+  CodexConfigEdit,
+  CodexExperimentalFeature,
+  CodexPermissionProfile,
+  CodexPluginSummary,
   ElicitationAction,
   PromptAttachmentMimeType,
+  ProviderTurnItemEntry,
+  ProviderTurnSummary,
   RuntimeAgentDefinition,
   RuntimeAgentInfo,
+  RuntimeHookEntry,
   RuntimeId,
   RuntimeMcpPermissionMode,
   RuntimeMcpResourceContent,
   RuntimeMcpServerConfig,
   RuntimeMcpServerStatus,
+  RuntimeSkillInfo,
   ThreadAccountResponse,
+  ThreadAuthMethodInfo,
   ThreadContextUsage,
   ThreadElicitation,
   ThreadReviewTarget,
   ThreadRewindFilesResponse,
+  ThreadSettingsSource,
+  TurnSkillReference,
+  WindowsSandboxReadinessState,
+  ProviderSessionSummary,
 } from "@conflux/shared";
 import type { ThreadLaunchSpec } from "../runtime-env.js";
 import type { RpcHandlers, RpcOptions, RpcTransport } from "../managed-codex/rpc.js";
@@ -70,6 +84,22 @@ export interface ManagedLaunchConfig {
     outputSchema?: Record<string, unknown> | null;
     /** Initial permission mode (Claude `options.permissionMode`). */
     permissionMode?: string | null;
+    /** Opt-in beta feature flags (Claude `options.betas`). */
+    betas?: string[] | null;
+    /** Protocol-level tool allowlist (Claude `options.allowedTools`). */
+    allowedTools?: string[] | null;
+    /** Protocol-level tool denylist (Claude `options.disallowedTools`). */
+    disallowedTools?: string[] | null;
+    /** Per-task token budget (Claude `options.taskBudget.total`). */
+    taskBudgetTokens?: number | null;
+    /** Custom plan-mode instructions (Claude `options.planModeInstructions`). */
+    planModeInstructions?: string | null;
+    /** Native session title (Claude `options.title`). */
+    title?: string | null;
+    /** Extra local Claude CLI plugin directories (`options.plugins`). */
+    pluginDirs?: string[] | null;
+    /** Preloaded skill names (`options.skills`). */
+    skills?: string[] | null;
   };
 }
 
@@ -135,9 +165,17 @@ export type ServerRequestClassification =
     }
   | { kind: "refuse"; reason: string };
 
+export interface TurnEmbeddedContext {
+  uri: string;
+  text: string;
+  mimeType?: string;
+}
+
 export interface ManagedSessionContext {
   db?: unknown;
   threadId?: string;
+  /** Optional local Conflux HTTP base URL (e.g. `http://127.0.0.1:9527`) for HTTP MCP runtimes. */
+  httpBaseUrl?: string | null;
 }
 
 export interface DiscoveredModels {
@@ -172,6 +210,12 @@ export interface AdapterOfflineSession {
     providerThreadId: string,
     agentId: string,
   ): Promise<unknown[]>;
+  /** List provider sessions for a directory via official SDK helpers (B7). */
+  listSessions?(workdir: string, limit?: number): Promise<ProviderSessionSummary[]>;
+  /** Fetch authoritative session metadata via official SDK helper (B7). */
+  getSessionInfo?(workdir: string, providerThreadId: string): Promise<ProviderSessionSummary | null>;
+  /** Fetch session transcript messages via official SDK helper (B7). */
+  getSessionMessages?(workdir: string, providerThreadId: string, limit?: number): Promise<unknown[]>;
 }
 
 export interface RuntimeAdapter {
@@ -217,6 +261,10 @@ export interface RuntimeAdapter {
       clientMessageId?: string | number;
       /** Validated image files already persisted server-side; paths are absolute and trusted. */
       attachments?: TurnAttachment[];
+      /** Safe in-workdir text resources embedded natively for runtimes advertising `embeddedContext` (D2). */
+      embeddedContext?: TurnEmbeddedContext[];
+      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex C3). */
+      skills?: TurnSkillReference[];
       /** Current thread model/effort/policy overrides for runtimes that accept per-turn params (e.g. Codex). */
       model?: string | null;
       effort?: string | null;
@@ -224,6 +272,8 @@ export interface RuntimeAdapter {
       outputSchema?: Record<string, unknown> | null;
       sandboxEnabled?: boolean;
       additionalDirectories?: string[] | null;
+      /** Named Codex permission profile id (mutually exclusive with sandbox). */
+      permissionProfile?: string | null;
     },
   ): Promise<string>;
 
@@ -391,6 +441,174 @@ export interface RuntimeAdapter {
     conn: AdapterConnection,
     providerThreadId: string,
     settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Persist allowlisted settings to Claude's localSettings / userSettings (B5). */
+  updateSettings?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    source: ThreadSettingsSource,
+    settings: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Discover available and active output styles (Claude `initializationResult()`). */
+  getOutputStyles?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ currentStyle: string | null; availableStyles: string[] } | null>;
+
+  /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
+  reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Runtime auth methods & logout capability (ACP D1 / Codex C1). */
+  getAuthInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ methods: ThreadAuthMethodInfo[]; canLogout: boolean } | null>;
+
+  /** Trigger runtime authentication flow for a declared method id (ACP D1 / Codex C1). */
+  authenticate?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    methodId: string,
+    opts?: { apiKey?: string },
+  ): Promise<
+    | boolean
+    | {
+        ok: boolean;
+        authUrl?: string | null;
+        verificationUrl?: string | null;
+        userCode?: string | null;
+        loginId?: string | null;
+      }
+  >;
+
+  /** Cancel an in-progress login flow (Codex `account/login/cancel`, C1). */
+  cancelAuth?(conn: AdapterConnection, providerThreadId: string, loginId: string): Promise<boolean>;
+
+  /** Trigger runtime auth logout (ACP `auth/logout` / Codex `account/logout`, D1/C1). */
+  logoutAuth?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Approve a Guardian-denied action on a Codex thread (`thread/approveGuardianDeniedAction`, C2). */
+  approveGuardianDeniedAction?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    event: Record<string, unknown>,
+  ): Promise<boolean>;
+
+  /** Native runtime skills listing (Codex `skills/list`, C3). */
+  listRuntimeSkills?(
+    conn: AdapterConnection,
+    cwd: string,
+    forceReload?: boolean,
+  ): Promise<{ skills: RuntimeSkillInfo[]; errors: string[] } | null>;
+
+  /** Toggle a runtime skill via protocol (`skills/config/write`, C3). */
+  setRuntimeSkillEnabled?(
+    conn: AdapterConnection,
+    opts: { path?: string; name?: string; enabled: boolean },
+  ): Promise<boolean>;
+
+  /** Paginated provider turns (Codex `thread/turns/list`, C4). */
+  listProviderTurns?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts?: { cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" },
+  ): Promise<{
+    turns: ProviderTurnSummary[];
+    nextCursor: string | null;
+    backwardsCursor: string | null;
+  } | null>;
+
+  /** Paginated provider turn items (Codex `thread/items/list`, C4). */
+  listProviderTurnItems?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts?: { turnId?: string | null; cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" },
+  ): Promise<{
+    items: ProviderTurnItemEntry[];
+    nextCursor: string | null;
+    backwardsCursor: string | null;
+  } | null>;
+
+  /** Read Codex config, experimental features, and permission profiles (C5). */
+  readCodexConfig?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    cwd: string,
+  ): Promise<{
+    config: Record<string, unknown> | null;
+    experimentalFeatures: CodexExperimentalFeature[];
+    permissionProfiles: CodexPermissionProfile[];
+  } | null>;
+
+  /** Write Codex config value(s) via `config/value/write` or `config/batchWrite` (C5). */
+  writeCodexConfig?(
+    conn: AdapterConnection,
+    edits: CodexConfigEdit[],
+    reloadUserConfig?: boolean,
+  ): Promise<boolean>;
+
+  /** Toggle Codex experimental features (`experimentalFeature/enablement/set`, C5). */
+  setExperimentalFeatures?(
+    conn: AdapterConnection,
+    enablement: Record<string, boolean>,
+  ): Promise<boolean>;
+
+  /** Query Windows sandbox readiness (`windowsSandbox/readiness`, C6). */
+  getWindowsSandboxReadiness?(conn: AdapterConnection): Promise<WindowsSandboxReadinessState | null>;
+
+  /** Start Windows sandbox setup (`windowsSandbox/setupStart`, C6). */
+  startWindowsSandboxSetup?(
+    conn: AdapterConnection,
+    mode: "elevated" | "unelevated",
+    cwd: string,
+  ): Promise<boolean>;
+
+  /** Invoke an MCP server tool directly (`mcpServer/tool/call`, C7). */
+  callMcpTool?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    server: string,
+    tool: string,
+    args?: unknown,
+  ): Promise<{ isError: boolean; content: unknown[]; structuredContent?: unknown } | null>;
+
+  /** List runtime hooks (`hooks/list`, C7). */
+  listHooks?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    cwd: string,
+  ): Promise<RuntimeHookEntry[] | null>;
+
+  /** List Codex native plugins and apps (`plugin/list|installed`, `app/list|installed`, C8). */
+  listCodexPlugins?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    cwd: string,
+    forceRefetch?: boolean,
+  ): Promise<{ plugins: CodexPluginSummary[]; apps: CodexAppSummary[] } | null>;
+
+  /** Install a Codex native plugin (`plugin/install`, C8). */
+  installCodexPlugin?(
+    conn: AdapterConnection,
+    opts: { pluginName: string; marketplacePath?: string | null; remoteMarketplaceName?: string | null },
+  ): Promise<boolean>;
+
+  /** Uninstall a Codex native plugin (`plugin/uninstall`, C8). */
+  uninstallCodexPlugin?(conn: AdapterConnection, pluginId: string): Promise<boolean>;
+
+  /** List live provider sessions (ACP `session/list`, D4). */
+  listProviderSessions?(
+    conn: AdapterConnection,
+    workdir: string,
+  ): Promise<ProviderSessionSummary[] | null>;
+
+  /** Dynamically update additional workspace directories on a live session (ACP D5). */
+  setAdditionalDirectories?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    directories: string[],
   ): Promise<boolean>;
 
   /** Rename the provider-side session/thread through the live connection. */

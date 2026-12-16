@@ -1,5 +1,11 @@
 import { dirname } from "node:path";
-import { clipTail, LIVE_TOOL_OUTPUT_MAX_CHARS, type ThreadContextUsage } from "@conflux/shared";
+import {
+  clipTail,
+  LIVE_TOOL_OUTPUT_MAX_CHARS,
+  type ProviderSessionSummary,
+  type ThreadAuthMethodInfo,
+  type ThreadContextUsage,
+} from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { DB } from "../db.js";
 import {
@@ -27,12 +33,32 @@ function trimCap(value: unknown, cap = TEXT_CAP): string | undefined {
   return value.length > cap ? `${value.slice(0, cap)}…` : value;
 }
 
-function buildAcpMcpServers(ctx?: ManagedSessionContext): Array<{
-  name: string;
-  command: string;
-  args: string[];
-  env: Array<{ name: string; value: string }>;
-}> {
+function buildAcpMcpServers(
+  ctx?: ManagedSessionContext,
+  opts: { preferHttp?: boolean } = {},
+): Array<
+  | {
+      type: "http";
+      name: string;
+      url: string;
+      headers: Array<{ name: string; value: string }>;
+    }
+  | {
+      name: string;
+      command: string;
+      args: string[];
+      env: Array<{ name: string; value: string }>;
+    }
+> {
+  // D3: When the ACP agent advertises `mcpCapabilities.http: true` and Conflux
+  // knows its own HTTP base URL, prefer native Streamable HTTP MCP mounting.
+  if (opts.preferHttp && ctx?.httpBaseUrl) {
+    const base = ctx.httpBaseUrl.replace(/\/+$/, "");
+    const headers: Array<{ name: string; value: string }> = ctx.threadId
+      ? [{ name: "X-Session-Id", value: ctx.threadId }]
+      : [];
+    return [{ type: "http", name: "conflux", url: `${base}/mcp`, headers }];
+  }
   const db = ctx?.db as DB | undefined;
   if (!db?.name || db.name === ":memory:") return [];
   try {
@@ -221,11 +247,21 @@ export function createAcpAdapter(opts: {
     },
 
     async startThread(conn, agent, cwd, ctx) {
+      let preferHttp = false;
+      try {
+        const caps = (await conn.request("acp/capabilities")) as { httpMcp?: boolean } | null;
+        preferHttp = caps?.httpMcp === true;
+      } catch {
+        // older ACP shim without capabilities query; fall back to stdio MCP
+      }
       const params = {
         cwd,
         model: agent.model ?? undefined,
         systemPrompt: agent.instructions ?? undefined,
-        mcpServers: buildAcpMcpServers(ctx),
+        mcpServers: buildAcpMcpServers(ctx, { preferHttp }),
+        ...(agent.additional_directories && agent.additional_directories.length > 0
+          ? { additionalDirectories: agent.additional_directories }
+          : {}),
       };
       let started: { sessionId?: string } | undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -250,10 +286,17 @@ export function createAcpAdapter(opts: {
     },
 
     async resumeThread(conn, agent, threadId, ctx) {
+      let preferHttp = false;
+      try {
+        const caps = (await conn.request("acp/capabilities")) as { httpMcp?: boolean } | null;
+        preferHttp = caps?.httpMcp === true;
+      } catch {
+        // older ACP shim without capabilities query; fall back to stdio MCP
+      }
       const resumed = (await conn.request("acp/session_load", {
         sessionId: threadId,
         cwd: agent.workdir || process.cwd(),
-        mcpServers: buildAcpMcpServers(ctx),
+        mcpServers: buildAcpMcpServers(ctx, { preferHttp }),
       })) as { sessionId?: string };
       const resolvedId = resumed?.sessionId ?? threadId;
       if (resolvedId !== threadId) {
@@ -269,6 +312,9 @@ export function createAcpAdapter(opts: {
         clientMessageId: input.clientMessageId,
         ...(input.attachments && input.attachments.length > 0
           ? { attachments: input.attachments }
+          : {}),
+        ...(input.embeddedContext && input.embeddedContext.length > 0
+          ? { embeddedContext: input.embeddedContext }
           : {}),
       })) as { turnId?: string };
       if (!started?.turnId) throw new Error("ACP turn/start returned no turnId");
@@ -343,6 +389,107 @@ export function createAcpAdapter(opts: {
       } catch {
         return null;
       }
+    },
+
+    async getAccountInfo(conn) {
+      try {
+        const caps = (await conn.request("acp/capabilities")) as {
+          antigravityMeta?: Record<string, unknown> | null;
+          agentInfo?: { name?: string; version?: string } | null;
+        } | null;
+        const meta = caps?.antigravityMeta;
+        if (!meta && !caps?.agentInfo) return null;
+        const tierLabel =
+          typeof meta?.tier === "string"
+            ? meta.tier
+            : meta?.tier === true
+              ? "antigravity"
+              : null;
+        const autoReview = meta?.autoReview === true ? "auto-review" : null;
+        const planParts = [tierLabel, autoReview].filter(Boolean);
+        return {
+          supported: true,
+          account: {
+            ...(planParts.length > 0 ? { plan: planParts.join(" · ") } : {}),
+            auth_mode: "acp",
+            ...(caps?.agentInfo?.name
+              ? {
+                  api_provider: caps.agentInfo.version
+                    ? `${caps.agentInfo.name} ${caps.agentInfo.version}`
+                    : caps.agentInfo.name,
+                }
+              : {}),
+          },
+          rate_limits: [],
+          usage: null,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async getAuthInfo(conn) {
+      try {
+        const res = (await conn.request("acp/auth_info")) as {
+          methods?: ThreadAuthMethodInfo[];
+          canLogout?: boolean;
+        } | null;
+        if (!res) return null;
+        return {
+          methods: Array.isArray(res.methods) ? res.methods : [],
+          canLogout: res.canLogout === true,
+        };
+      } catch {
+        return null;
+      }
+    },
+
+    async authenticate(conn, _threadId, methodId) {
+      const res = (await conn.request("acp/authenticate", { methodId })) as { ok?: boolean } | null;
+      return res?.ok !== false;
+    },
+
+    async logoutAuth(conn) {
+      const res = (await conn.request("acp/auth_logout")) as { ok?: boolean } | null;
+      return res?.ok === true;
+    },
+
+    async listProviderSessions(conn, workdir) {
+      try {
+        const res = (await conn.request("acp/session_list", { cwd: workdir })) as {
+          supported?: boolean;
+          sessions?: Array<Record<string, unknown>>;
+        } | null;
+        if (!res?.supported || !Array.isArray(res.sessions)) return null;
+        const out: ProviderSessionSummary[] = [];
+        for (const raw of res.sessions.slice(0, 100)) {
+          const sid = typeof raw.sessionId === "string" ? raw.sessionId : typeof raw.id === "string" ? raw.id : "";
+          if (!sid) continue;
+          const updated =
+            typeof raw.updatedAt === "number"
+              ? raw.updatedAt
+              : typeof raw.updatedAt === "string"
+                ? Date.parse(raw.updatedAt) || 0
+                : 0;
+          out.push({
+            session_id: sid,
+            summary: typeof raw.title === "string" ? raw.title.slice(0, 500) : sid,
+            last_modified: updated,
+            ...(typeof raw.cwd === "string" ? { cwd: raw.cwd.slice(0, 500) } : {}),
+          });
+        }
+        return out;
+      } catch {
+        return null;
+      }
+    },
+
+    async setAdditionalDirectories(conn, threadId, directories) {
+      const res = (await conn.request("acp/set_additional_dirs", {
+        sessionId: threadId,
+        directories,
+      })) as { ok?: boolean } | null;
+      return res?.ok === true;
     },
 
     formatApprovalResponse(decision, extra) {

@@ -359,6 +359,7 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     case "item/autoApprovalReview/completed": {
       const p = (params ?? {}) as {
         reviewId?: unknown;
+        decisionSource?: unknown;
         review?: { riskLevel?: unknown; rationale?: unknown; status?: unknown };
       };
       const reviewId = typeof p.reviewId === "string" ? p.reviewId : "";
@@ -366,14 +367,23 @@ export function normalizeNotification(method: string, params: unknown): EventBod
       const review = isRecord(p.review) ? p.review : null;
       const riskLevel = typeof review?.riskLevel === "string" ? review.riskLevel : "";
       const rationale = typeof review?.rationale === "string" ? review.rationale : "";
+      const reviewStatus = typeof review?.status === "string" ? review.status : "";
+      const isCompleted = method === "item/autoApprovalReview/completed";
+      const canApprove = isCompleted && reviewStatus === "denied";
       return {
         type: "status",
         payload: {
           phase: "auto_approval_review",
-          reviewPhase: method === "item/autoApprovalReview/started" ? "started" : "completed",
+          reviewPhase: isCompleted ? "completed" : "started",
           reviewId,
+          ...(reviewStatus ? { reviewStatus: reviewStatus.slice(0, 32) } : {}),
+          ...(canApprove ? { canApprove: true } : {}),
           ...(riskLevel ? { riskLevel: riskLevel.slice(0, 32) } : {}),
-          ...(rationale ? { text: rationale.slice(0, 400) } : {}),
+          ...(rationale
+            ? { text: rationale.slice(0, 400) }
+            : canApprove
+              ? { text: "Guardian 拒绝了一项高风险操作，可一键放行" }
+              : {}),
         },
         ephemeral: true,
       };
@@ -468,6 +478,157 @@ export function normalizeNotification(method: string, params: unknown): EventBod
         ephemeral: true,
       };
     }
+    case "account/login/completed": {
+      const p = (params ?? {}) as { loginId?: unknown; success?: unknown; error?: unknown };
+      const success = p.success === true;
+      const loginId = typeof p.loginId === "string" ? p.loginId.slice(0, 128) : null;
+      const errText = typeof p.error === "string" && p.error.trim() ? p.error.trim().slice(0, 300) : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "auth_status",
+          ...(loginId ? { loginId } : {}),
+          success,
+          ...(errText ? { error: errText } : {}),
+          text: success
+            ? "Codex 账号登录已完成"
+            : `Codex 账号登录失败${errText ? `：${errText}` : ""}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "skills/changed":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "skills_changed",
+          text: "Codex 本地技能列表已更新",
+        },
+        ephemeral: true,
+      };
+    case "windowsSandbox/setupCompleted": {
+      const p = (params ?? {}) as { mode?: unknown; success?: unknown; error?: unknown };
+      const mode = typeof p.mode === "string" ? p.mode.slice(0, 32) : "";
+      const success = p.success === true;
+      const errText = typeof p.error === "string" && p.error.trim() ? p.error.trim().slice(0, 300) : "";
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "windows_sandbox_setup",
+          ...(mode ? { mode } : {}),
+          success,
+          text: success
+            ? `Windows 沙箱初始化完成${mode ? ` (${mode})` : ""}`
+            : `Windows 沙箱初始化失败${errText ? `：${errText}` : ""}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "windows/worldWritableWarning": {
+      const p = (params ?? {}) as { samplePaths?: unknown; extraCount?: unknown; failedScan?: unknown };
+      const sampleCount = Array.isArray(p.samplePaths) ? p.samplePaths.length : 0;
+      const extraCount = typeof p.extraCount === "number" && Number.isFinite(p.extraCount) ? p.extraCount : 0;
+      const total = sampleCount + extraCount;
+      const text =
+        p.failedScan === true
+          ? "Windows 沙箱目录权限扫描失败，请检查工作区写入权限"
+          : total > 0
+            ? `Windows 沙箱警告：检测到 ${total} 个全局可写路径`
+            : "Windows 沙箱检测到全局可写目录风险";
+      return {
+        type: "status",
+        payload: { phase: "guardian_warning", noticeKind: "windows_world_writable", text },
+        ephemeral: true,
+      };
+    }
+    case "thread/status/changed": {
+      const p = (params ?? {}) as { status?: unknown };
+      const rawStatus = isRecord(p.status)
+        ? typeof p.status.type === "string"
+          ? p.status.type
+          : ""
+        : typeof p.status === "string"
+          ? p.status
+          : "";
+      if (!rawStatus) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_status_changed",
+          threadStatus: rawStatus.slice(0, 64),
+          text: `Codex 会话状态变更：${rawStatus.slice(0, 64)}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "thread/name/updated": {
+      const p = (params ?? {}) as { threadName?: unknown };
+      const name = typeof p.threadName === "string" ? p.threadName.trim().slice(0, 200) : "";
+      if (!name) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_name_updated",
+          threadName: name,
+          text: `会话名称已同步：${name}`,
+        },
+        ephemeral: true,
+      };
+    }
+    case "thread/reverted":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_reverted",
+          text: "Codex 会话历史已回退",
+        },
+        ephemeral: true,
+      };
+    case "thread/archived":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_archived",
+          text: "Codex 会话已归档",
+        },
+        ephemeral: true,
+      };
+    case "thread/unarchived":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_unarchived",
+          text: "Codex 会话已取消归档",
+        },
+        ephemeral: true,
+      };
+    case "thread/deleted":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "thread_deleted",
+          text: "Codex 会话已被删除",
+        },
+        ephemeral: true,
+      };
+    case "app/list/updated":
+      return {
+        type: "status",
+        payload: {
+          phase: "runtime_notice",
+          noticeKind: "app_list_updated",
+          text: "Codex 应用列表已更新",
+        },
+        ephemeral: true,
+      };
     case "account/rateLimits/updated": {
       const limits = rateLimitsFromSnapshot(params);
       if (!limits) return null;

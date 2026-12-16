@@ -59,6 +59,13 @@ npm run dev:desktop
 v0.3.0 起已移除旧版 `muiltchat` CLI 与 `MUILTCHAT_*` 环境变量，但默认数据目录仍兼容 `~/.muiltchat`。完整迁移步骤请参见 [迁移指南](/MIGRATION)。
 :::
 
+## 桌面端自动更新
+
+从 [GitHub Releases](https://github.com/yudongyouqing/Conflux/releases) 安装的 Tauri v2 桌面端内置基于 Minisign 签名的稳定版自动更新（`latest.json`）：
+
+- 启动 5 秒后自动静默检查新版本，有更新时在侧边栏展示可关闭的角标提示；
+- 前往 **设置 → 软件更新** 可查看当前版本与更新说明、手动检查更新、跳过指定版本，或一键下载并在自动停止本地后台服务后重启安装。
+
 ## 下一步
 
 - 了解 [核心能力与架构](/guide/architecture)

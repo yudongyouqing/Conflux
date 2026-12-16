@@ -10,6 +10,7 @@ import type {
 import {
   ArrowLeft,
   Check,
+  Download,
   Folder,
   FolderOpen,
   GitBranch,
@@ -33,9 +34,21 @@ import {
   useSettings,
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
+import {
+  checkForUpdates,
+  downloadAndInstallUpdate,
+  getAutoCheckEnabled,
+  getSkippedVersion,
+  getUpdaterStatus,
+  isDesktopUpdaterAvailable,
+  setAutoCheckEnabled,
+  skipUpdateVersion,
+  subscribeUpdaterStatus,
+  type UpdaterSnapshot,
+} from "../updater";
 import { RuntimeBadge, RuntimeGlyph } from "./brand-icons";
 
-type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "network";
+export type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "network" | "update";
 
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
@@ -52,6 +65,9 @@ interface SettingsViewProps {
   onOpenImportModal?: (dirPath?: string | null) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
   onDoneProjects?: () => void;
+  /** Jump straight to a tab (e.g. the update badge focusing 软件更新); consumed once. */
+  focusTab?: SettingsTab | null;
+  onFocusTabConsumed?: () => void;
 }
 
 const TAB_LABELS: Record<SettingsTab, string> = {
@@ -60,7 +76,61 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   sessions: "会话与护栏",
   runtimes: "引擎与终端",
   network: "多机联邦",
+  update: "软件更新",
 };
+
+const UPDATER_STATUS_LABELS: Record<string, string> = {
+  idle: "未检查",
+  checking: "检查中…",
+  available: "有可用更新",
+  up_to_date: "已是最新版本",
+  downloading: "正在下载",
+  ready: "下载完成",
+  installing: "正在安装",
+  error: "更新失败",
+  unsupported: "浏览器模式",
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+function formatPubDate(raw: string | null): string {
+  if (!raw) return "";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toISOString().slice(0, 10);
+}
+
+/** LocalStorage-backed toggle for the silent on-launch update check. */
+function AutoCheckToggle() {
+  const [enabled, setEnabled] = useState(() => getAutoCheckEnabled());
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={enabled}
+      aria-label="启动时自动检查更新"
+      data-testid="updater-auto-check-toggle"
+      onClick={() => {
+        const next = !enabled;
+        setEnabled(next);
+        setAutoCheckEnabled(next);
+      }}
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+        enabled ? "bg-accent" : "bg-line-strong"
+      }`}
+    >
+      <span
+        className={`block h-4 w-4 rounded-full transition-transform ${
+          enabled ? "translate-x-4 bg-on-accent" : "translate-x-0 bg-surface"
+        }`}
+      />
+    </button>
+  );
+}
 
 const RUNTIME_PATH_KEYS: Record<string, keyof RuntimeSettings> = {
   antigravity: "antigravity_path",
@@ -112,6 +182,8 @@ export function SettingsView({
   projects,
   onRefreshWorkspace,
   onDoneProjects,
+  focusTab,
+  onFocusTabConsumed,
 }: SettingsViewProps) {
   const qc = useQueryClient();
   const settingsQuery = useSettings();
@@ -123,6 +195,65 @@ export function SettingsView({
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
   );
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
+
+  // External focus requests (update badge → 软件更新) consume once and never
+  // fight manual navigation afterwards.
+  useEffect(() => {
+    if (!focusTab) return;
+    setActiveTab(focusTab);
+    onFocusTabConsumed?.();
+  }, [focusTab, onFocusTabConsumed]);
+
+  // Desktop auto-updater: mirror the Rust state locally + follow progress events.
+  const updaterSupported = isDesktopUpdaterAvailable();
+  const [updaterState, setUpdaterState] = useState<UpdaterSnapshot | null>(null);
+  const [updaterAction, setUpdaterAction] = useState<"check" | "download" | null>(null);
+  const updaterBusy = Boolean(
+    updaterAction ||
+      (updaterState &&
+        (updaterState.status === "checking" ||
+          updaterState.status === "downloading" ||
+          updaterState.status === "installing")),
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const unsubscribe = subscribeUpdaterStatus((snapshot) => {
+      if (alive) setUpdaterState(snapshot);
+    });
+    void getUpdaterStatus().then((snapshot) => {
+      if (alive) setUpdaterState(snapshot);
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const handleUpdaterCheck = async () => {
+    setUpdaterAction("check");
+    try {
+      setUpdaterState(await checkForUpdates());
+    } finally {
+      setUpdaterAction(null);
+    }
+  };
+
+  const handleUpdaterDownload = async () => {
+    setUpdaterAction("download");
+    try {
+      setUpdaterState(await downloadAndInstallUpdate());
+    } finally {
+      setUpdaterAction(null);
+    }
+  };
+
+  const handleUpdaterSkip = () => {
+    if (updaterState?.availableVersion) {
+      skipUpdateVersion(updaterState.availableVersion);
+      setUpdaterState({ ...updaterState, status: "up_to_date", error: null });
+    }
+  };
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
@@ -406,6 +537,7 @@ export function SettingsView({
     { id: "appearance", label: "外观", icon: Palette },
     ...(hasProjectsTab ? [{ id: "projects" as const, label: "项目目录", icon: Folder }] : []),
     { id: "sessions", label: "会话与护栏", icon: GitBranch },
+    { id: "update", label: "软件更新", icon: Download },
   ];
 
   const integrationTabs: Array<{ id: SettingsTab; label: string; icon: typeof Terminal; dot?: boolean }> = [
@@ -1407,6 +1539,262 @@ export function SettingsView({
                     </div>
                   </div>
                 </div>
+              </section>
+            )}
+            {/* TAB 6: Desktop auto-updater */}
+            {activeTab === "update" && (
+              <section data-testid="settings-updater-section" className="space-y-5">
+                <div className="border-b border-line pb-4">
+                  <h1 className="text-[15px] font-semibold text-ink">软件更新</h1>
+                  <p className="mt-1 text-xs text-ink-faint">
+                    自动检查并安装 Conflux 桌面版更新；更新包经 Ed25519 签名校验后安装。
+                  </p>
+                </div>
+
+                {!updaterSupported ? (
+                  <div
+                    data-testid="updater-browser-note"
+                    className="flex items-start justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-ink">浏览器模式不支持自动更新</div>
+                      <div className="mt-0.5 text-2xs text-ink-faint">
+                        自动更新仅在 Conflux 桌面应用中可用；可前往 GitHub Releases 手动下载最新版本。
+                      </div>
+                    </div>
+                    <a
+                      data-testid="updater-releases-link"
+                      href="https://github.com/yudongyouqing/Conflux/releases"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>GitHub Releases</span>
+                    </a>
+                  </div>
+                ) : (
+                  <>
+                    {/* Version + status card */}
+                    <div
+                      data-testid="updater-status-card"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          data-testid="updater-version-badge"
+                          className="rounded-md bg-tile px-2 py-0.5 font-mono text-2xs font-semibold text-ink"
+                        >
+                          v{updaterState?.currentVersion ?? "…"}
+                        </span>
+                        <span
+                          data-testid="updater-status-pill"
+                          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
+                            updaterState?.status === "available"
+                              ? "bg-accent-soft text-accent"
+                              : updaterState?.status === "error"
+                                ? "bg-danger-soft text-danger"
+                                : "bg-tile text-ink-muted"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              updaterState?.status === "available"
+                                ? "bg-accent"
+                                : updaterState?.status === "error"
+                                  ? "bg-danger"
+                                  : "bg-neutral"
+                            }`}
+                          />
+                          {UPDATER_STATUS_LABELS[updaterState?.status ?? "idle"]}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="updater-check-btn"
+                        disabled={updaterBusy}
+                        onClick={() => void handleUpdaterCheck()}
+                        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${updaterState?.status === "checking" ? "animate-spin" : ""}`} />
+                        <span>立即检查更新</span>
+                      </button>
+                    </div>
+
+                    {/* Auto-check on launch toggle */}
+                    <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-paper px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
+                        <div className="mt-0.5 text-2xs text-ink-faint">
+                            启动 5 秒后在后台静默检查，不打断当前工作。
+                        </div>
+                      </div>
+                      <AutoCheckToggle />
+                    </div>
+
+                    {/* Available update card */}
+                    {updaterState?.status === "available" && updaterState.availableVersion && (
+                      <div
+                        data-testid="updater-available-card"
+                        className="space-y-3 rounded-xl border border-accent/40 bg-accent-soft/40 px-3.5 py-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-ink">
+                            新版本 v{updaterState.availableVersion} 可用
+                            {updaterState.currentVersion && (
+                              <span className="font-normal text-ink-faint">
+                                {" "}
+                                （当前 v{updaterState.currentVersion}）
+                              </span>
+                            )}
+                          </div>
+                          {updaterState.pubDate && (
+                            <span className="font-mono text-2xs text-ink-faint">
+                              {formatPubDate(updaterState.pubDate)}
+                            </span>
+                          )}
+                        </div>
+
+                        {updaterState.releaseNotes && (
+                          <details data-testid="updater-release-notes" className="group">
+                            <summary className="cursor-pointer select-none text-2xs font-medium text-ink-muted hover:text-ink">
+                              更新日志
+                            </summary>
+                            <div className="mt-2 max-h-44 overflow-y-auto whitespace-pre-wrap rounded-md border border-line bg-paper px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
+                              {updaterState.releaseNotes}
+                            </div>
+                          </details>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="updater-download-btn"
+                            onClick={() => void handleUpdaterDownload()}
+                            className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>下载并安装更新</span>
+                          </button>
+                          {getSkippedVersion() !== updaterState.availableVersion && (
+                            <button
+                              type="button"
+                              data-testid="updater-skip-btn"
+                              onClick={handleUpdaterSkip}
+                              className="inline-flex h-7 items-center rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                            >
+                              跳过此版本
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Download progress card */}
+                    {(updaterState?.status === "downloading" ||
+                      updaterState?.status === "ready" ||
+                      updaterState?.status === "installing") && (
+                      <div
+                        data-testid="updater-progress-card"
+                        className="space-y-2 rounded-xl border border-line bg-paper px-3.5 py-3"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-2xs">
+                          <span className="font-medium text-ink">
+                            {updaterState.status === "installing"
+                              ? "正在安装，应用将自动重启…"
+                              : updaterState.status === "ready"
+                                ? "下载完成，准备安装…"
+                                : "正在下载更新…"}
+                          </span>
+                          <span className="font-mono text-ink-faint">
+                            {updaterState.totalBytes
+                              ? `${formatBytes(updaterState.downloadedBytes)} / ${formatBytes(updaterState.totalBytes)}`
+                              : formatBytes(updaterState.downloadedBytes)}
+                          </span>
+                        </div>
+                        <div
+                          data-testid="updater-progress"
+                          data-percent={
+                            updaterState.totalBytes
+                              ? String(
+                                  Math.min(
+                                    100,
+                                    Math.round(
+                                      (updaterState.downloadedBytes / updaterState.totalBytes) * 100,
+                                    ),
+                                  ),
+                                )
+                              : ""
+                          }
+                          className="h-1.5 overflow-hidden rounded-full bg-tile"
+                        >
+                          <div
+                            className={`h-full rounded-full bg-accent transition-[width] ${
+                              updaterState.totalBytes ? "" : "w-1/3 animate-pulse"
+                            }`}
+                            style={
+                              updaterState.totalBytes
+                                ? {
+                                    width: `${Math.min(
+                                      100,
+                                      Math.round(
+                                        (updaterState.downloadedBytes / updaterState.totalBytes) * 100,
+                                      ),
+                                    )}%`,
+                                  }
+                                : undefined
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Error card with retry + manual fallback */}
+                    {updaterState?.status === "error" && (
+                      <div
+                        data-testid="updater-error-card"
+                        className="space-y-2.5 rounded-xl border border-danger/30 bg-danger-soft px-3.5 py-3"
+                      >
+                        <div className="text-xs font-medium text-danger">更新失败</div>
+                        <div className="whitespace-pre-wrap break-words text-2xs leading-relaxed text-danger/90">
+                          {updaterState.error || "未知错误"}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="updater-retry-btn"
+                            onClick={() => void handleUpdaterCheck()}
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-danger/40 bg-elev px-2.5 text-2xs font-medium text-danger hover:bg-tile-hover"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>重试</span>
+                          </button>
+                          <a
+                            data-testid="updater-error-releases-link"
+                            href="https://github.com/yudongyouqing/Conflux/releases"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                          >
+                            <Download className="h-3 w-3" />
+                            <span>前往 GitHub Releases 手动下载</span>
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {updaterState?.status === "up_to_date" && (
+                      <div
+                        data-testid="updater-uptodate-note"
+                        className="rounded-xl border border-line bg-paper px-3.5 py-3 text-2xs text-ink-faint"
+                      >
+                        {getSkippedVersion()
+                          ? `已跳过 v${getSkippedVersion()}；发布更新的版本后会再次提醒。`
+                          : "当前已是最新版本。"}
+                      </div>
+                    )}
+                  </>
+                )}
               </section>
             )}
           </div>

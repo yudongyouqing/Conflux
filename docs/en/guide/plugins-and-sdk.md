@@ -91,17 +91,17 @@ Conflux drives all three native protocols under `apps/server/src/core/managed/` 
 
 | Capability | Claude Agent SDK (`claude`) | Codex app-server (`codex`) | Antigravity ACP (`antigravity` / `acp`) |
 | --- | :---: | :---: | :---: |
-| Live model discovery & switching | ✅ Discover + live switch + thinking budget | ✅ Live `model/list` + per-turn model/effort switch | ✅ Discover + live switch |
-| Live permission / execution mode switch | ✅ Launch & runtime `permissionMode` | ✅ Launch & per-turn `approvalPolicy` switch | ✅ `setMode` |
+| Live model discovery, tuning & switching | ✅ Discover + live switch + Output Styles + Fast Mode + Effort + thinking budget + 1M beta | ✅ `model/list` + per-turn model/effort switch + experimental features & native config | ✅ Discover + live switch |
+| Permission / execution mode & safety | ✅ Launch/runtime `permissionMode` + tool allow/disallow lists + read-only enforcement + `onUserDialog` | ✅ Launch/per-turn `approvalPolicy` + permission profiles + **Guardian one-click approval** | ✅ `setMode` |
 | Mid-turn steering (`steerTurn`) | ✅ Supported | ✅ Supported | ✅ Supported |
-| Background tasks & subagents | ✅ Stop / background / level-triggered sync / subagent transcripts | — | — |
-| Dynamic MCP, resources & OAuth | ✅ Status / reconnect / toggle / dynamic replace / per-server mode / read resource | ✅ Status / reconnect / **OAuth login** / read resource | ✅ Auto-mounted Conflux MCP on launch |
+| Background tasks & subagents | ✅ Stop / background / subagent text digest / subagent transcripts | — | ✅ `--agent` |
+| Dynamic MCP, resources & OAuth | ✅ Status / reconnect / toggle / dynamic replace / per-server mode / read resource | ✅ Status / reconnect / **OAuth login** / read resource / **direct tool call (`mcpServer/tool/call`)** | ✅ Prefers Streamable HTTP MCP (graceful stdio fallback) |
 | MCP Elicitation interactive cards | ✅ Form & URL cards + completion events | ✅ Form cards + OAuth completion events | — |
-| Native session operations | ✅ Offline/online rename · tag · archive · fork · file rewind (`rewindFiles`) | ✅ Rename · archive · delete · fork · turn revert (`revertThread`) · native shell | ✅ `session/new` · `session/load` · `session/fork` · `session/close` |
-| Context usage, account & rate limits | ✅ Context usage + account + rate-limit events | ✅ Context usage + account + plan rate limits | ✅ `usage_update` / `turnUsage` tracking |
-| Native code review | ✅ Review workflow | ✅ Native `review/start` | — |
-| Guardrails, multi-dir, sandbox & structured output | ✅ Budget/turns/fallback model + extra dirs + sandbox + JSON Schema + idle prewarm | ✅ Sandbox (`writableRoots` multi-dir) + `outputSchema` structured output | ✅ `--agent` + `--add-dir` + `--sandbox` |
-| Local Skills & native `/` autocomplete | ✅ Hot reload skills + live `commands_changed` `/` autocomplete | ✅ Skill Manager + `/` autocomplete | ✅ Skill Manager + ACP `available_commands_update` `/` autocomplete |
+| Native session ops & lazy hydration | ✅ Offline/online rename · tag · archive · fork · file rewind · official session fallback | ✅ Rename · archive · delete · fork · turn revert · native shell · **lazy paginated turns/items** | ✅ `session/new` · `session/load` · `session/fork` · `session/close` · `session/list` |
+| Account, built-in auth & rate limits | ✅ Context usage + account + rate limits + `localSettings`/`userSettings` persistence | ✅ Context usage + account + rate limits + **built-in OAuth/device-code login & logout** | ✅ `usage_update` / `turnUsage` + `_meta.antigravity` + **built-in auth/logout** |
+| Native code review & live diff | ✅ Review workflow + colorized unified live diff | ✅ Native `review/start` + colorized unified live diff | ✅ `plan` |
+| Guardrails, multi-dir, sandbox & schema | ✅ Budget/turns/task budget/fallback model + extra dirs + sandbox + JSON Schema + prewarm | ✅ Sandbox (`writableRoots` + **Windows sandbox readiness/setup**) + `outputSchema` | ✅ `--agent` + **dynamic `additionalDirectories`** + `--sandbox` + **`@file` native `embeddedContext`** |
+| Local Skills, plugins & `/` autocomplete | ✅ Hot reload skills + per-session plugins/skills + `commands_changed` `/` autocomplete | ✅ **Native `skills/list` toggle & skill input blocks** + **Codex plugins/apps** + `hooks/list` | ✅ Skill Manager + ACP `available_commands_update` `/` autocomplete |
 
 ::: tip Graceful Capability Detection
 When a runtime does not expose a specific native method, Conflux cleanly hides or degrades that control in the UI without affecting core threads or workbench workflows.

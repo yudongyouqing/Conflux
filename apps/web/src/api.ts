@@ -99,6 +99,22 @@ import {
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
   type ThreadReviewResponse,
+  type ThreadOutputStylesResponse,
+  type ThreadSdkConfig,
+  type ThreadSettingsSource,
+  type ThreadAuthInfoResponse,
+  type ThreadAuthLoginResponse,
+  type ThreadCodexConfigResponse,
+  type ThreadCodexPluginsResponse,
+  type ThreadGuardianApproveResponse,
+  type ThreadHooksResponse,
+  type ThreadMcpToolCallResponse,
+  type ThreadProviderItemsResponse,
+  type ThreadProviderTurnsResponse,
+  type ThreadRuntimeSkillsResponse,
+  type ThreadWindowsSandboxResponse,
+  type CodexConfigEdit,
+  type ProviderSessionInfoResponse,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadMcpServersResponse,
@@ -285,6 +301,7 @@ export const api = {
     additional_dirs?: string[] | null;
     sandbox_enabled?: boolean;
     output_schema?: Record<string, unknown> | null;
+    sdk_config?: ThreadSdkConfig | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
@@ -317,6 +334,135 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ settings }),
     }),
+  getThreadOutputStyles: (id: string) =>
+    request<ThreadOutputStylesResponse>(`/threads/${id}/output-styles`),
+  reloadThreadOutputStyles: (id: string) =>
+    request<ThreadOutputStylesResponse & { ok: boolean }>(`/threads/${id}/output-styles/reload`, {
+      method: "POST",
+    }),
+  updateThreadRuntimeSettings: (
+    id: string,
+    source: ThreadSettingsSource,
+    settings: Record<string, unknown>,
+  ) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/settings`, {
+      method: "POST",
+      body: JSON.stringify({ source, settings }),
+    }),
+  getProviderSessionInfo: (id: string, includeMessages = false) =>
+    request<ProviderSessionInfoResponse>(
+      `/threads/${id}/provider-session${includeMessages ? "?messages=1" : ""}`,
+    ),
+  getThreadAuthInfo: (id: string) => request<ThreadAuthInfoResponse>(`/threads/${id}/auth`),
+  authenticateThread: (id: string, methodId: string, apiKey?: string) =>
+    request<ThreadAuthLoginResponse>(`/threads/${id}/auth/login`, {
+      method: "POST",
+      body: JSON.stringify({ method_id: methodId, ...(apiKey ? { api_key: apiKey } : {}) }),
+    }),
+  cancelThreadAuth: (id: string, loginId: string) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/auth/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ login_id: loginId }),
+    }),
+  logoutThreadAuth: (id: string) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/auth/logout`, {
+      method: "POST",
+    }),
+  approveGuardianDeniedAction: (id: string, reviewId?: string, event?: Record<string, unknown>) =>
+    request<ThreadGuardianApproveResponse>(`/threads/${id}/guardian/approve`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(reviewId ? { review_id: reviewId } : {}),
+        ...(event ? { event } : {}),
+      }),
+    }),
+  listThreadRuntimeSkills: (id: string, forceReload = false) =>
+    request<ThreadRuntimeSkillsResponse>(
+      `/threads/${id}/runtime-skills${forceReload ? "?force_reload=1" : ""}`,
+    ),
+  toggleThreadRuntimeSkill: (
+    id: string,
+    opts: { path?: string; name?: string; enabled: boolean },
+  ) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/runtime-skills/toggle`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  listThreadProviderTurns: (
+    id: string,
+    opts: { cursor?: string; limit?: number; sort?: "asc" | "desc" } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.cursor) qs.set("cursor", opts.cursor);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    if (opts.sort) qs.set("sort", opts.sort);
+    return request<ThreadProviderTurnsResponse>(
+      `/threads/${id}/provider-turns${qs.toString() ? `?${qs.toString()}` : ""}`,
+    );
+  },
+  listThreadProviderItems: (
+    id: string,
+    opts: { turnId?: string; cursor?: string; limit?: number; sort?: "asc" | "desc" } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.turnId) qs.set("turn_id", opts.turnId);
+    if (opts.cursor) qs.set("cursor", opts.cursor);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    if (opts.sort) qs.set("sort", opts.sort);
+    return request<ThreadProviderItemsResponse>(
+      `/threads/${id}/provider-items${qs.toString() ? `?${qs.toString()}` : ""}`,
+    );
+  },
+  getThreadCodexConfig: (id: string) =>
+    request<ThreadCodexConfigResponse>(`/threads/${id}/codex/config`),
+  writeThreadCodexConfig: (id: string, edits: CodexConfigEdit[], reloadUserConfig = true) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/config`, {
+      method: "POST",
+      body: JSON.stringify({ edits, reload_user_config: reloadUserConfig }),
+    }),
+  setThreadExperimentalFeatures: (id: string, enablement: Record<string, boolean>) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/experimental-features`, {
+      method: "POST",
+      body: JSON.stringify({ enablement }),
+    }),
+  getThreadWindowsSandbox: (id: string) =>
+    request<ThreadWindowsSandboxResponse>(`/threads/${id}/codex/windows-sandbox`),
+  startThreadWindowsSandboxSetup: (id: string, mode: "elevated" | "unelevated") =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/windows-sandbox/setup`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
+  callThreadMcpTool: (id: string, server: string, tool: string, args?: unknown) =>
+    request<ThreadMcpToolCallResponse>(`/threads/${id}/mcp/tools/call`, {
+      method: "POST",
+      body: JSON.stringify({ server, tool, ...(args !== undefined ? { arguments: args } : {}) }),
+    }),
+  listThreadHooks: (id: string) => request<ThreadHooksResponse>(`/threads/${id}/hooks`),
+  listThreadCodexPlugins: (id: string, forceRefetch = false) =>
+    request<ThreadCodexPluginsResponse>(
+      `/threads/${id}/codex/plugins${forceRefetch ? "?force_refetch=1" : ""}`,
+    ),
+  installThreadCodexPlugin: (
+    id: string,
+    opts: { plugin_name: string; marketplace_path?: string | null; remote_marketplace_name?: string | null },
+  ) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/plugins/install`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  uninstallThreadCodexPlugin: (id: string, pluginId: string) =>
+    request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/plugins/uninstall`, {
+      method: "POST",
+      body: JSON.stringify({ plugin_id: pluginId }),
+    }),
+  setThreadAdditionalDirs: (id: string, additionalDirs: string[]) =>
+    request<{ ok: boolean; applied_live: boolean; thread: AgentThread }>(
+      `/threads/${id}/additional-dirs`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ additional_dirs: additionalDirs }),
+      },
+    ),
   respondElicitation: (
     threadId: string,
     requestId: string,

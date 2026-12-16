@@ -17,6 +17,8 @@ use tauri::{
     AppHandle, Manager, RunEvent, Theme, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
+pub mod updater;
+
 const DEFAULT_PORT: u16 = 9527;
 const FALLBACK_PORTS: &[u16] = &[19527, 29527, 39527];
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
@@ -834,6 +836,25 @@ fn build_desktop_bridge_script_inner(mode: &str, bg_hex: &str) -> String {
       return null;
     }}
   }};
+  // Rust-mediated updater bridge: all update HTTP + signature verification
+  // happens natively, so the strict Webview CSP never needs GitHub origins.
+  const updaterBridge = {{
+    getStatus: () => invoke("updater_get_status"),
+    check: () => invoke("updater_check"),
+    downloadAndInstall: () => invoke("updater_download_and_install"),
+    onStatus: (handler) => {{
+      if (typeof handler !== "function") return () => {{}};
+      let unlisten = null;
+      void Promise.resolve(
+        window.__TAURI__?.event?.listen("conflux://updater-status", (e) => {{
+          try {{ handler(e && e.payload ? e.payload : e); }} catch {{}}
+        }}),
+      )
+        .then((fn) => {{ if (typeof fn === "function") unlisten = fn; }})
+        .catch(() => {{}});
+      return () => {{ try {{ if (unlisten) unlisten(); }} catch {{}} }};
+    }},
+  }};
   window.confluxDesktop = Object.freeze({{
     isTauri: true,
     isElectron: false,
@@ -842,6 +863,7 @@ fn build_desktop_bridge_script_inner(mode: &str, bg_hex: &str) -> String {
     pickDirectory,
     pickProjectDirectory: pickDirectory,
     setNativeTheme: (mode, bg) => {{ void invoke("set_native_theme", {{ mode: String(mode || "dark"), bg: typeof bg === "string" ? bg : null }}); }},
+    updater: updaterBridge,
   }});
 }})();"#
     )
@@ -898,10 +920,15 @@ pub fn run() {
     let (port, already_listening) = select_launch_port_status(explicit_port.as_deref(), &bind_host);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             pick_directory,
             show_window,
-            set_native_theme
+            set_native_theme,
+            updater::updater_get_status,
+            updater::updater_check,
+            updater::updater_download_and_install
         ])
         .setup(move |app| {
             let handle = app.handle();
@@ -961,6 +988,19 @@ pub fn run() {
                 }
             };
 
+            // Desktop auto-updater: managed status + the pre-install hook that
+            // terminates the bundled Node server (Windows NSIS upgrades would
+            // otherwise fail on locked better_sqlite3.node / SQLite WAL files).
+            let updater_app_handle = handle.clone();
+            app.manage(updater::UpdaterState::new(
+                app.package_info().version.to_string(),
+                Box::new(move || {
+                    if let Some(srv) = updater_app_handle.try_state::<ManagedServer>() {
+                        srv.stop();
+                    }
+                }),
+            ));
+
             // Native system tray with Show / Quit actions
             let show_item = MenuItem::with_id(app, "show", "显示 Conflux", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Conflux", true, None::<&str>)?;
@@ -993,9 +1033,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 if let Ok(template_icon) = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG) {
-                    tray_builder = tray_builder
-                        .icon(template_icon)
-                        .icon_as_template(true);
+                    tray_builder = tray_builder.icon_templated(template_icon);
                 } else if let Some(icon) = app.default_window_icon().cloned() {
                     tray_builder = tray_builder.icon(icon);
                 }
@@ -1357,6 +1395,11 @@ mod tests {
         assert!(script.contains("pickProjectDirectory"));
         assert!(script.contains("setNativeTheme"));
         assert!(script.contains("isTauri: true"));
+        // Rust-mediated updater bridge (no direct webview HTTP to GitHub).
+        assert!(script.contains("invoke(\"updater_get_status\")"));
+        assert!(script.contains("invoke(\"updater_check\")"));
+        assert!(script.contains("invoke(\"updater_download_and_install\")"));
+        assert!(script.contains("conflux://updater-status"));
     }
 
     #[test]
