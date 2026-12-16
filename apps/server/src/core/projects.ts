@@ -264,7 +264,7 @@ function getIndexedProjectFiles(absRoot: string, maxScanned: number): IndexedFil
     const oldestKey = fileIndexCache.keys().next().value;
     if (oldestKey !== undefined) fileIndexCache.delete(oldestKey);
   }
-  fileIndexCache.set(absRoot, { at: now, rootMtimeMs, maxScanned, files });
+  fileIndexCache.set(absRoot, { at: Date.now(), rootMtimeMs, maxScanned, files });
   return files;
 }
 
@@ -393,7 +393,7 @@ export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
     const oldestKey = gitInspectCache.keys().next().value;
     if (oldestKey !== undefined) gitInspectCache.delete(oldestKey);
   }
-  gitInspectCache.set(key, { at: now, ...result });
+  gitInspectCache.set(key, { at: Date.now(), ...result });
   return result;
 }
 
