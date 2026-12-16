@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { RuntimeAgentInfo, SubagentMessage, SubagentSummary } from "@conflux/shared";
 import { Bot, ChevronRight, Loader2 } from "lucide-react";
@@ -45,6 +45,8 @@ interface SubagentsPopoverProps {
   threadId: string;
   /** Only live Claude sessions expose subagent transcripts. */
   enabled: boolean;
+  /** False for a stopped session: agent definitions need the live runtime. */
+  live?: boolean;
 }
 
 /**
@@ -52,7 +54,7 @@ interface SubagentsPopoverProps {
  * with historical transcript ids) and an inline viewer for one subagent's
  * conversation.
  */
-export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
+export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPopoverProps) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<"runs" | "defs">("runs");
@@ -62,6 +64,16 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   const [error, setError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const loadSeqRef = useRef(0);
+  // The panel instance can be reused across thread switches: one thread's
+  // viewer state must not bleed into the next.
+  useEffect(() => {
+    setTab("runs");
+    setSelected(null);
+    setMessages([]);
+    setMessagesLoading(false);
+    setError(null);
+    loadSeqRef.current += 1;
+  }, [threadId]);
   // Live subagent progress rides the same rows because the server joins its
   // task tracker into the response; the panel open just refreshes faster.
   const subagentsQuery = useQuery({
@@ -75,7 +87,7 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
   const agentsQuery = useQuery({
     queryKey: ["thread-agents", threadId],
     queryFn: () => api.getThreadAgents(threadId),
-    enabled: Boolean(threadId) && enabled && open,
+    enabled: Boolean(threadId) && enabled && open && live,
     staleTime: 15_000,
     retry: false,
   });
@@ -239,7 +251,11 @@ export function SubagentsPopover({ threadId, enabled }: SubagentsPopoverProps) {
               正在读取可用 Agent 定义…
             </div>
           ) : agents.length === 0 ? (
-            <div className="mt-2.5 text-2xs text-ink-faint">当前会话未上报自定义 Agent 定义</div>
+            <div className="mt-2.5 text-2xs text-ink-faint">
+              {live
+                ? "当前会话未上报自定义 Agent 定义"
+                : "自定义 Agent 定义需在实时会话中读取；连接会话后再试"}
+            </div>
           ) : (
             <ul className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto" data-testid="subagent-defs-list">
               {agents.map((ag) => (

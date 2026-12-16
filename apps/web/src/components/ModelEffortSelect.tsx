@@ -17,6 +17,7 @@ interface ModelEffortSelectProps {
   onChange: (nextModel: string, nextEffort: string) => void;
   icon?: ReactNode;
   ariaLabel: string;
+  /** Kept for API compatibility; no native `title` tooltip renders (double-tooltip with hover cards). */
   title?: string;
   testId?: string;
   placement?: "top" | "bottom";
@@ -94,7 +95,6 @@ export function ModelEffortSelect({
   onChange,
   icon,
   ariaLabel,
-  title,
   testId,
   placement = "top",
   align = "left",
@@ -247,6 +247,9 @@ export function ModelEffortSelect({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        // Consume Escape here: dismissing this menu must not also close an
+        // ancestor modal (e.g. NewWorkspaceModal) that listens for Escape.
+        e.stopPropagation();
         if (subFocused && openSubModel) {
           setSubFocused(false);
           setOpenSubModel(null);
@@ -408,12 +411,6 @@ export function ModelEffortSelect({
     };
   };
 
-  const triggerTooltip =
-    title ??
-    (displayedEffort
-      ? `${selectedOption?.label ?? modelValue} · 思考强度：${formatEffortLabel(displayedEffort)}`
-      : (selectedOption?.description ?? selectedOption?.label ?? modelValue));
-
   const subLayout = activeSubOption ? computeSubMenuLayout() : null;
 
   return (
@@ -426,7 +423,6 @@ export function ModelEffortSelect({
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={triggerTooltip}
         onClick={() => (open ? closeAll(false) : openMenu())}
         onKeyDown={(e) => {
           if (open) return;
@@ -514,15 +510,12 @@ export function ModelEffortSelect({
                     }}
                     onClick={() => {
                       if (hasEfforts) {
-                        if (openSubModel === opt.value) {
-                          // Second click on an already-expanded model commits its
-                          // default/matching effort so single-panel clicks still work.
-                          onChange(opt.value, resolveDefaultEffort(opt));
-                          closeAll(true);
-                        } else {
-                          setActiveIdx(idx);
-                          openSubmenuFor(opt, true);
-                        }
+                        // Clicking a model row with efforts only pins its effort
+                        // submenu open — the commit happens on a Level 2 effort
+                        // click, so a click right after hovering never commits a
+                        // surprising default effort and closes the menu.
+                        setActiveIdx(idx);
+                        openSubmenuFor(opt, true);
                       } else {
                         onChange(opt.value, "");
                         closeAll(true);

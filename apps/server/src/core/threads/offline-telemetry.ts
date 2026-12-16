@@ -207,7 +207,9 @@ function parseCodexRateLimitEntry(
   const usedPercent = num(raw.used_percent);
   const resetsAtSec = num(raw.resets_at);
   if (usedPercent === undefined && resetsAtSec === undefined) return null;
-  const utilization = usedPercent !== undefined ? Math.min(1, usedPercent / 100) : null;
+  // Same 0..100 percentage scale as the live adapters and the popover renderer.
+  const utilization =
+    usedPercent !== undefined ? Math.min(100, Math.round(usedPercent * 10) / 10) : null;
   const status: ThreadRateLimitInfo["status"] =
     usedPercent !== undefined && usedPercent >= 100
       ? "rejected"

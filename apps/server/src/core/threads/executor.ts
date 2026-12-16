@@ -99,6 +99,7 @@ import {
   getDiscoveredDefaultEffort,
   getDiscoveredDefaultModel,
   getDiscoveredModelOptions,
+  probeLocalClisAsync,
   recordDiscoveredRuntimeModels,
 } from "../cli-probe.js";
 import { ensureProjectForDir, getProject } from "../projects.js";
@@ -115,6 +116,7 @@ import {
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
 import { getMicaBridge } from "../mica/watcher.js";
+import { isTestRun } from "../managed-claude/prewarm.js";
 import { computeThreadLive } from "./live.js";
 import {
   appendThreadEvent,
@@ -2995,6 +2997,19 @@ export class ThreadManager {
     // forking the provider session, so a refused fork cannot orphan one.
     const nextName =
       opts.name?.trim().slice(0, 120) || `${source.name} (fork)`.slice(0, 120);
+    const liveSource = this.live.get(threadId) ?? null;
+    // A live direct-mode Codex source holds the single-writer lock on the shared
+    // workdir, yet its provider session can only be forked through that same
+    // live connection — "stop the source first" would make a native fork
+    // impossible. Fork while live, then park the fork stopped (no spawn): it
+    // only becomes a writer — and re-checks the lock — when resumed.
+    const parkedDirectCodexFork =
+      !source.worktree_path &&
+      source.runtime === "codex" &&
+      opts.native_fork !== false &&
+      Boolean(source.provider_thread_id) &&
+      liveSource !== null &&
+      typeof liveSource.adapter.forkProviderSession === "function";
     let workdir = source.workdir;
     let worktreePath: string | null = null;
     let worktreeBranch: string | null = null;
@@ -3007,7 +3022,7 @@ export class ThreadManager {
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
-    } else {
+    } else if (!parkedDirectCodexFork) {
       assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
     }
 
@@ -3025,18 +3040,27 @@ export class ThreadManager {
         } catch (err) {
           logSessionSyncFailure("fork", source.id, err);
         }
-      } else if (source.runtime === "codex") {
-        const live = this.live.get(threadId);
-        if (live?.adapter.forkProviderSession) {
-          try {
-            forkedProviderId = await live.adapter.forkProviderSession(
-              live.proc.conn,
-              live.providerThreadId,
-              upTo || null,
-            );
-          } catch (err) {
-            logSessionSyncFailure("fork", source.id, err);
-          }
+      } else if (liveSource?.adapter.forkProviderSession) {
+        // Codex `thread/fork` and ACP `session/fork` both need the live
+        // connection; the ACP fork also carries cwd + the Conflux MCP servers
+        // so the forked session keeps the same tools instead of falling back
+        // to process.cwd() with an empty server list.
+        try {
+          forkedProviderId = await liveSource.adapter.forkProviderSession(
+            liveSource.proc.conn,
+            liveSource.providerThreadId,
+            upTo || null,
+            {
+              cwd: source.workdir,
+              ctx: {
+                db: this.db,
+                threadId: source.id,
+                httpBaseUrl: process.env.CONFLUX_HTTP_URL?.trim() || null,
+              },
+            },
+          );
+        } catch (err) {
+          logSessionSyncFailure("fork", source.id, err);
         }
       }
     }
@@ -3046,7 +3070,9 @@ export class ThreadManager {
       name: nextName,
       kind: "managed",
       runtime: source.runtime,
-      state: "idle",
+      // A parked direct-mode fork stays stopped: spawning it would take the
+      // very writer lock the still-live source holds.
+      state: parkedDirectCodexFork ? "stopped" : "idle",
       approval_mode: source.approval_mode,
       workdir,
       worktree_path: worktreePath,
@@ -3068,18 +3094,27 @@ export class ThreadManager {
       parent_thread_id: source.id,
     });
 
-    try {
-      // A native fork resumes the forked provider session; a fresh thread starts one.
-      await this.spawnAndAttach(forked, Boolean(forkedProviderId));
-    } catch (err) {
-      updateThread(this.db, forked.id, { state: "error" });
-      if (worktreePath) {
-        const project = source.project_id ? getProject(this.db, source.project_id) : null;
-        if (project?.root_path) {
-          cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+    if (parkedDirectCodexFork) {
+      // Deliberately not spawned: the fork resumes (and takes the directory
+      // lock) only when the user resumes it after stopping the source.
+      logger.info(
+        { threadId: forked.id, sourceThreadId: source.id, providerThreadId: forkedProviderId },
+        "direct-mode codex fork parked stopped (source still live)",
+      );
+    } else {
+      try {
+        // A native fork resumes the forked provider session; a fresh thread starts one.
+        await this.spawnAndAttach(forked, Boolean(forkedProviderId));
+      } catch (err) {
+        updateThread(this.db, forked.id, { state: "error" });
+        if (worktreePath) {
+          const project = source.project_id ? getProject(this.db, source.project_id) : null;
+          if (project?.root_path) {
+            cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+          }
         }
+        throw err;
       }
-      throw err;
     }
 
     const updated = this.decorateThread(getThread(this.db, forked.id)!);
@@ -3879,7 +3914,24 @@ export class ThreadManager {
     };
 
     try {
-      await adapter.initialize(proc.conn);
+      // Adapters may want the CLI's own version in their initialize handshake
+      // (Antigravity reports it as clientInfo.runtimeVersion). Only the ACP
+      // family reads it, so only they pay the (cached, async) CLI probe —
+      // and never under tests, where subprocess probes would slow every spawn.
+      let runtimeVersion: string | null = null;
+      if (
+        (thread.runtime === "antigravity" || thread.runtime === "acp") &&
+        !isTestRun()
+      ) {
+        try {
+          runtimeVersion =
+            (await probeLocalClisAsync(this.db)).find((p) => p.runtime === thread.runtime)
+              ?.version ?? null;
+        } catch {
+          runtimeVersion = null;
+        }
+      }
+      await adapter.initialize(proc.conn, runtimeVersion ? { runtimeVersion } : undefined);
       const sessionCtx = {
         db: this.db,
         threadId: thread.id,
@@ -4272,6 +4324,36 @@ export class ThreadManager {
               thread_id: updated.id,
               payload: { action: "renamed", thread: this.decorateThread(updated) },
             });
+          }
+        }
+      }
+    }
+
+    // ACP `session_info_update` titles are the same provider-side rename: the
+    // ephemeral status frame still streams to the timeline, but the title also
+    // persists to the thread row (matching Codex thread/name/updated).
+    if (method === "acp/session_update" && this.db.open) {
+      const update =
+        params && typeof params === "object" && !Array.isArray(params)
+          ? (params as { update?: unknown }).update
+          : null;
+      const rec = update && typeof update === "object" && !Array.isArray(update)
+        ? (update as Record<string, unknown>)
+        : null;
+      if (rec?.sessionUpdate === "session_info_update") {
+        const nextName = typeof rec.title === "string" ? rec.title.trim().slice(0, 200) : "";
+        if (nextName) {
+          const current = getThread(this.db, live.threadId);
+          if (current && current.name !== nextName) {
+            const updated = updateThread(this.db, live.threadId, { name: nextName });
+            if (updated) {
+              publishLiveEvent({
+                type: "thread.updated",
+                project_id: updated.project_id,
+                thread_id: updated.id,
+                payload: { action: "renamed", thread: this.decorateThread(updated) },
+              });
+            }
           }
         }
       }

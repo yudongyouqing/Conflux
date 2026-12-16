@@ -150,6 +150,8 @@ interface ContextUsagePopoverProps {
   onActivate?: () => Promise<void>;
   /** Compaction must wait while a turn is running. */
   compactDisabled: boolean;
+  /** Runtime of the thread; only Claude/Codex support native compaction. */
+  runtime?: string | null;
 }
 
 /**
@@ -164,6 +166,7 @@ export function ContextUsagePopover({
   canActivate = false,
   onActivate,
   compactDisabled,
+  runtime = null,
 }: ContextUsagePopoverProps) {
   const isLive = live ?? enabled;
   const usageQuery = useThreadContextUsage(threadId, enabled);
@@ -216,6 +219,9 @@ export function ContextUsagePopover({
     verificationUrl: string | null;
     userCode: string | null;
   } | null>(null);
+  // Drafts for API-key style methods (e.g. Codex `apiKey`): the key is typed
+  // here and only submitted with the explicit login click.
+  const [apiKeyDraft, setApiKeyDraft] = useState<Record<string, string>>({});
   const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
   const refetchUsageRef = useRef(usageQuery.refetch);
   refetchUsageRef.current = usageQuery.refetch;
@@ -224,6 +230,7 @@ export function ContextUsagePopover({
     setProviderSession(null);
     setAuthNotice(null);
     setPendingLogin(null);
+    setApiKeyDraft({});
   }, [threadId]);
   useEffect(() => {
     if (!open) return;
@@ -307,8 +314,27 @@ export function ContextUsagePopover({
     }
   };
 
+  /** API-key style login: the typed key rides the authenticate request body. */
+  const submitApiKeyLogin = (methodId: string, methodName: string, apiKey: string) => {
+    if (!apiKey.trim() || authBusy !== null) return;
+    setAuthBusy(methodId);
+    setAuthNotice(null);
+    setPendingLogin(null);
+    void api
+      .authenticateThread(threadId, methodId, apiKey.trim())
+      .then((r) => {
+        setApiKeyDraft((prev) => ({ ...prev, [methodId]: "" }));
+        setAuthNotice(r.ok ? `已使用 ${methodName} 登录` : "认证未完成");
+      })
+      .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+      .finally(() => setAuthBusy(null));
+  };
+
   if (!enabled) return null;
 
+  // Only Claude and Codex expose a native compaction RPC; Antigravity/ACP
+  // threads would only ever see the button error out.
+  const supportsNativeCompact = runtime == null || runtime === "claude" || runtime === "codex";
   const categories = orderedCategories(usage?.categories).slice(0, 10);
   const usageRateLimits = usage?.rate_limits ?? [];
   const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
@@ -440,7 +466,7 @@ export function ContextUsagePopover({
             >
               {activating ? "连接中…" : "连接会话"}
             </button>
-          ) : (
+          ) : supportsNativeCompact ? (
             <button
               type="button"
               data-testid="context-compact-btn"
@@ -451,7 +477,7 @@ export function ContextUsagePopover({
               <Minimize2 className="h-3 w-3" />
               {compactState === "working" ? "压缩中…" : "压缩上下文"}
             </button>
-          )}
+          ) : null}
         </div>
 
         {compactError && (
@@ -516,44 +542,85 @@ export function ContextUsagePopover({
                 })}
               </div>
             )}
-            {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
-              <div className="space-y-1.5 pt-1" data-testid="context-acp-auth-controls">
+          </div>
+        )}
+
+        {/* Login / logout controls are independent of the account row: a logged-out
+            user (account === null, no rate limits) still needs to see them. */}
+        {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
+          <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-acp-auth-controls">
                 <div className="flex flex-wrap items-center gap-1">
-                  {authInfo.methods.map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      data-testid={`acp-auth-login-${m.id}`}
-                      disabled={authBusy !== null}
-                      title={m.description ?? `使用 ${m.name} 认证`}
-                      onClick={() => {
-                        setAuthBusy(m.id);
-                        setAuthNotice(null);
-                        setPendingLogin(null);
-                        void api
-                          .authenticateThread(threadId, m.id)
-                          .then((r) => {
-                            if (r.auth_url || r.verification_url || r.user_code || r.login_id) {
-                              setPendingLogin({
-                                loginId: r.login_id ?? null,
-                                authUrl: r.auth_url ?? null,
-                                verificationUrl: r.verification_url ?? null,
-                                userCode: r.user_code ?? null,
-                              });
-                              setAuthNotice(r.user_code ? `请在浏览器输入验证码 ${r.user_code}` : `已生成 ${m.name} 登录链接`);
-                            } else {
-                              setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成");
+                  {authInfo.methods.map((m) =>
+                    m.apiKey || m.id === "apiKey" ? (
+                      <span
+                        key={m.id}
+                        className="inline-flex h-5 items-center gap-1"
+                        data-testid={`acp-auth-apikey-${m.id}`}
+                      >
+                        <input
+                          type="password"
+                          aria-label={`${m.name} 密钥`}
+                          value={apiKeyDraft[m.id] ?? ""}
+                          onChange={(e) =>
+                            setApiKeyDraft((prev) => ({ ...prev, [m.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && (apiKeyDraft[m.id] ?? "").trim()) {
+                              e.preventDefault();
+                              submitApiKeyLogin(m.id, m.name, (apiKeyDraft[m.id] ?? "").trim());
                             }
-                          })
-                          .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
-                          .finally(() => setAuthBusy(null));
-                      }}
-                      className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
-                    >
-                      <KeyRound className="h-2.5 w-2.5" />
-                      {m.name}
-                    </button>
-                  ))}
+                          }}
+                          placeholder={m.description ?? "粘贴 API Key"}
+                          className="h-5 w-36 rounded border border-line bg-elev px-1.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          data-testid={`acp-auth-login-${m.id}`}
+                          disabled={authBusy !== null || !(apiKeyDraft[m.id] ?? "").trim()}
+                          title={m.description ?? `使用 ${m.name} 认证`}
+                          onClick={() => submitApiKeyLogin(m.id, m.name, (apiKeyDraft[m.id] ?? "").trim())}
+                          className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                        >
+                          <KeyRound className="h-2.5 w-2.5" />
+                          {m.name}
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`acp-auth-login-${m.id}`}
+                        disabled={authBusy !== null}
+                        title={m.description ?? `使用 ${m.name} 认证`}
+                        onClick={() => {
+                          setAuthBusy(m.id);
+                          setAuthNotice(null);
+                          setPendingLogin(null);
+                          void api
+                            .authenticateThread(threadId, m.id)
+                            .then((r) => {
+                              if (r.auth_url || r.verification_url || r.user_code || r.login_id) {
+                                setPendingLogin({
+                                  loginId: r.login_id ?? null,
+                                  authUrl: r.auth_url ?? null,
+                                  verificationUrl: r.verification_url ?? null,
+                                  userCode: r.user_code ?? null,
+                                });
+                                setAuthNotice(r.user_code ? `请在浏览器输入验证码 ${r.user_code}` : `已生成 ${m.name} 登录链接`);
+                              } else {
+                                setAuthNotice(r.ok ? `已触发 ${m.name} 认证` : "认证未完成");
+                              }
+                            })
+                            .catch((err) => setAuthNotice(err instanceof Error ? err.message : String(err)))
+                            .finally(() => setAuthBusy(null));
+                        }}
+                        className="inline-flex h-5 items-center gap-1 rounded border border-line bg-elev px-1.5 text-2xs text-ink-muted hover:text-ink disabled:opacity-45"
+                      >
+                        <KeyRound className="h-2.5 w-2.5" />
+                        {m.name}
+                      </button>
+                    ),
+                  )}
                   {authInfo.can_logout && (
                     <button
                       type="button"
@@ -623,8 +690,6 @@ export function ContextUsagePopover({
                 )}
                 {authNotice && <div className="text-2xs text-ink-faint">{authNotice}</div>}
               </div>
-            )}
-          </div>
         )}
 
         {usage && (

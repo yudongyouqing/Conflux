@@ -432,7 +432,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.equal(view.queryByTestId("sidebar-import-sessions-btn"), null);
 
     // Filter pills stay clean text without noisy counters.
-    assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "在线");
+    assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "全部");
     assert.equal(view.getByTestId("sidebar-filter-locked").textContent?.trim(), "已锁");
     assert.equal(view.getByTestId("sidebar-filter-calling").textContent?.trim(), "通话");
     assert.equal(view.getByTestId("sidebar-filter-approval").textContent?.trim(), "待批");

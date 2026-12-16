@@ -290,6 +290,8 @@ export interface ThreadAuthMethodInfo {
   id: string;
   name: string;
   description?: string;
+  /** True when this method expects a pasted API key instead of a browser flow. */
+  apiKey?: boolean;
 }
 
 export interface ThreadAuthInfoResponse {

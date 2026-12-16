@@ -133,7 +133,7 @@ test("readOfflineContextUsage parses Claude, Codex, and AGY transcripts without 
     assert.equal(codexUsage.percent_used, 40);
     assert.equal(codexUsage.cumulative_tokens, 210_000);
     assert.equal(codexUsage.rate_limits?.[0].rate_limit_type, "codex_primary");
-    assert.equal(codexUsage.rate_limits?.[0].utilization, 0.42);
+    assert.equal(codexUsage.rate_limits?.[0].utilization, 42);
 
     // 3. AGY transcript
     const agyPath = join(root, "agy.jsonl");

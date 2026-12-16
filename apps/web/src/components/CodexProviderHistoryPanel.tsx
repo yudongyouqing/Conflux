@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ProviderTurnItemEntry, ProviderTurnSummary } from "@conflux/shared";
 import { ChevronRight, History, Loader2 } from "lucide-react";
 import { api } from "../api";
@@ -21,7 +21,23 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [expandedTurnId, setExpandedTurnId] = useState<string | null>(null);
   const [itemsByTurn, setItemsByTurn] = useState<Record<string, ProviderTurnItemEntry[]>>({});
+  // Per-turn item pagination cursors from `thread/items/list` (`next_cursor`).
+  const [itemCursorsByTurn, setItemCursorsByTurn] = useState<Record<string, string | null>>({});
   const [itemsLoading, setItemsLoading] = useState<string | null>(null);
+
+  // The panel may be reused across thread switches (not only remounted via
+  // its React key): one thread's loaded history never bleeds into the next.
+  useEffect(() => {
+    setOpen(false);
+    setTurns([]);
+    setNextCursor(null);
+    setError(null);
+    setLoadedOnce(false);
+    setExpandedTurnId(null);
+    setItemsByTurn({});
+    setItemCursorsByTurn({});
+    setItemsLoading(null);
+  }, [threadId]);
 
   const loadTurns = async (cursor?: string) => {
     if (loading) return;
@@ -46,6 +62,26 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
     }
   };
 
+  const loadTurnItems = async (turnId: string, cursor?: string) => {
+    setItemsLoading(turnId);
+    try {
+      const res = await api.listThreadProviderItems(threadId, {
+        turnId,
+        ...(cursor ? { cursor } : {}),
+        limit: 20,
+      });
+      setItemsByTurn((prev) => ({
+        ...prev,
+        [turnId]: cursor ? [...(prev[turnId] ?? []), ...(res.items ?? [])] : (res.items ?? []),
+      }));
+      setItemCursorsByTurn((prev) => ({ ...prev, [turnId]: res.next_cursor ?? null }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setItemsLoading(null);
+    }
+  };
+
   const toggleTurnItems = async (turnId: string) => {
     if (expandedTurnId === turnId) {
       setExpandedTurnId(null);
@@ -53,15 +89,7 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
     }
     setExpandedTurnId(turnId);
     if (itemsByTurn[turnId]) return;
-    setItemsLoading(turnId);
-    try {
-      const res = await api.listThreadProviderItems(threadId, { turnId, limit: 20 });
-      setItemsByTurn((prev) => ({ ...prev, [turnId]: res.items ?? [] }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setItemsLoading(null);
-    }
+    await loadTurnItems(turnId);
   };
 
   return (
@@ -110,6 +138,7 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
               {turns.map((turn) => {
                 const isOpen = expandedTurnId === turn.id;
                 const turnItems = itemsByTurn[turn.id] ?? [];
+                const itemCursor = itemCursorsByTurn[turn.id] ?? null;
                 return (
                   <li key={turn.id} className="rounded-lg border border-line bg-surface">
                     <button
@@ -133,7 +162,7 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
                         data-testid={`codex-turn-items-${turn.id}`}
                         className="border-t border-line px-3 py-1.5 font-mono text-ink-muted"
                       >
-                        {itemsLoading === turn.id ? (
+                        {itemsLoading === turn.id && turnItems.length === 0 ? (
                           <span className="inline-flex items-center gap-1 text-ink-faint">
                             <Loader2 className="h-3 w-3 animate-spin" />
                             读取条目中…
@@ -141,19 +170,32 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
                         ) : turnItems.length === 0 ? (
                           <span className="text-ink-faint">无条目明细</span>
                         ) : (
-                          <ul className="space-y-1">
-                            {turnItems.map((entry, idx) => (
-                              <li key={`${turn.id}-${idx}`} className="truncate">
-                                {String(entry.item.type ?? "item")}:{" "}
-                                {String(
-                                  entry.item.text ??
-                                    entry.item.command ??
-                                    entry.item.name ??
-                                    JSON.stringify(entry.item).slice(0, 120),
-                                )}
-                              </li>
-                            ))}
-                          </ul>
+                          <>
+                            <ul className="space-y-1">
+                              {turnItems.map((entry, idx) => (
+                                <li key={`${turn.id}-${idx}`} className="truncate">
+                                  {String(entry.item.type ?? "item")}:{" "}
+                                  {String(
+                                    entry.item.text ??
+                                      entry.item.command ??
+                                      entry.item.name ??
+                                      JSON.stringify(entry.item).slice(0, 120),
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                            {itemCursor && (
+                              <button
+                                type="button"
+                                data-testid={`codex-turn-items-more-${turn.id}`}
+                                disabled={itemsLoading !== null}
+                                onClick={() => void loadTurnItems(turn.id, itemCursor)}
+                                className="mt-1 rounded-full border border-line-strong bg-elev px-2.5 py-0.5 text-2xs text-ink hover:bg-tile-hover disabled:opacity-45"
+                              >
+                                {itemsLoading === turn.id ? "加载中…" : "加载更多条目"}
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     )}

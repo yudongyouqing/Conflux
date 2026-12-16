@@ -36,9 +36,9 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { ElicitationCard, parseFormFields } = await import("../src/components/ElicitationCard.tsx");
+const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
 const { ModelEffortSelect } = await import("../src/components/ModelEffortSelect.tsx");
-const { SessionOpsBar } = await import("../src/components/SessionOpsBar.tsx");
 const { ContextUsagePopover } = await import("../src/components/ContextUsagePopover.tsx");
 const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.tsx");
 const { SubagentsPopover } = await import("../src/components/SubagentsPopover.tsx");
@@ -311,77 +311,103 @@ describe("Item 7: ElicitationCard", () => {
   });
 });
 
-describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
+describe("Item 9/10: ComposerControlHub review popover and thinking switch (migrated from SessionOpsBar)", () => {
   it("shows the Codex review control only on live Codex threads and posts the target", async () => {
     const calls = mockFetch(() => json({ thread_id: TID, turn_id: "t", review_thread_id: null, ok: true, supported: true }));
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "claude" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    assert.equal(screen.queryByTestId("session-review-btn"), null, "claude threads have no review button");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    assert.equal(screen.queryByTestId("hub-review-uncommitted"), null, "claude threads have no review control");
     cleanup();
 
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "codex" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    fireEvent.click(screen.getByTestId("session-review-btn"));
-    fireEvent.click(screen.getByTestId("review-target-uncommitted"));
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.equal(calls[0].url, `/threads/${TID}/review`);
-    assert.deepEqual(calls[0].body, { target: { type: "uncommitted" } });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.click(screen.getByTestId("hub-review-uncommitted"));
+    const reviewCalls = () => calls.filter((c) => c.url.endsWith(`/threads/${TID}/review`));
+    await waitFor(() => assert.equal(reviewCalls().length, 1));
+    assert.deepEqual(reviewCalls()[0].body, { target: { type: "uncommitted" } });
 
-    // A branch target rides the input field (re-open the popover first —
+    // A branch target rides the input field (re-open the hub first —
     // triggering a review closes it).
-    fireEvent.click(screen.getByTestId("session-review-btn"));
-    fireEvent.change(screen.getByTestId("review-branch-input"), { target: { value: "main" } });
-    fireEvent.keyDown(screen.getByTestId("review-branch-input"), { key: "Enter" });
-    await waitFor(() => assert.equal(calls.length, 2));
-    assert.deepEqual(calls[1].body, { target: { type: "base_branch", branch: "main" } });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    fireEvent.change(screen.getByTestId("hub-review-branch"), { target: { value: "main" } });
+    fireEvent.keyDown(screen.getByTestId("hub-review-branch"), { key: "Enter" });
+    await waitFor(() => assert.equal(reviewCalls().length, 2));
+    assert.deepEqual(reviewCalls()[1].body, { target: { type: "base_branch", branch: "main" } });
   });
 
-  it("cycles the thinking display switch on live Claude threads", async () => {
+  it("switches the thinking display on live Claude threads (and offline too)", async () => {
     const calls = mockFetch(() =>
       json({ ok: true, supported: true, thread: makeThread({ thinking_display: "highlights" }) }),
     );
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ thinking_display: "summarized" }),
         live: true,
         onSelectThread: () => {},
       }),
       makeQc(),
     );
-    const btn = screen.getByTestId("thinking-display-btn");
-    assert.match(btn.textContent ?? "", /思考·摘要/);
-    fireEvent.click(btn);
-    await waitFor(() => assert.equal(calls.length, 1));
-    assert.equal(calls[0].url, `/threads/${TID}/thinking`);
-    assert.deepEqual(calls[0].body, { thinking_display: "highlights" });
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    const summarized = screen.getByTestId("hub-thinking-display-summarized");
+    assert.ok(summarized.className.includes("accent"), "the current mode reads as selected");
+    fireEvent.click(screen.getByTestId("hub-thinking-display-highlights"));
+    const thinkingCalls = () => calls.filter((c) => c.url.endsWith(`/threads/${TID}/thinking`));
+    await waitFor(() => assert.equal(thinkingCalls().length, 1));
+    assert.deepEqual(thinkingCalls()[0].body, { thinking_display: "highlights" });
   });
 
-  it("shows sandbox and extra-directory badges from the thread row", () => {
+  it("shows sandbox and extra-directory badges from the thread row", async () => {
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) {
+        return json({
+          thread: makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] }),
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+        });
+      }
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage") || call.url.endsWith("/mcp-servers")) {
+        return json({ thread_id: TID, supported: false, usage: null, servers: [] });
+      }
+      return undefined;
+    });
     wrap(
-      React.createElement(SessionOpsBar, {
-        thread: makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] }),
-        live: true,
+      React.createElement(AgentWorkbench, {
+        cliProbes: [],
+        allThreads: [makeThread({ sandbox_enabled: true, additional_dirs: ["/a", "/b"] })],
+        peerCalls: [],
+        onResolveApproval: () => {},
         onSelectThread: () => {},
+        forkModalOpen: false,
+        onSetForkModalOpen: () => {},
+        threadId: TID,
       }),
       makeQc(),
     );
-    assert.ok(screen.getByTestId("thread-sandbox-badge").textContent?.includes("沙箱"));
-    assert.ok(screen.getByTestId("thread-extra-dirs-badge").textContent?.includes("+2"));
+    await waitFor(() => assert.ok(screen.getByTestId("status-chip-sandbox")));
+    assert.ok(screen.getByTestId("status-chip-sandbox").textContent?.includes("沙箱"));
+    assert.ok(screen.getByTestId("status-chip-dirs").textContent?.includes("+2"));
   });
 
-  it("opens Claude tuning popover for Fast Mode, Effort, Thinking Budget, and Output Styles (A1-A3)", async () => {
+  it("opens Claude tuning popover for Fast Mode, Thinking Budget, and Output Styles (A1-A3)", async () => {
     const calls = mockFetch((call) => {
       if (call.url === `/threads/${TID}/output-styles`) {
         return json({
@@ -400,7 +426,7 @@ describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
       return undefined;
     });
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "claude" }),
         live: true,
         onSelectThread: () => {},
@@ -408,24 +434,24 @@ describe("Item 9/10: SessionOpsBar review popover and thinking switch", () => {
       makeQc(),
     );
 
-    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
-    await screen.findByTestId("tuning-style-concise");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("hub-style-concise");
 
-    fireEvent.click(screen.getByTestId("tuning-fast-mode-btn"));
+    fireEvent.click(screen.getByTestId("hub-fast-mode-btn"));
     await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/flag-settings`)));
     assert.deepEqual(
       calls.find((c) => c.url === `/threads/${TID}/flag-settings`)?.body,
       { settings: { fastMode: true } },
     );
 
-    fireEvent.click(screen.getByTestId("tuning-budget-8192"));
+    fireEvent.click(screen.getByTestId("hub-budget-8192"));
     await waitFor(() => assert.ok(calls.some((c) => c.url === `/threads/${TID}/thinking`)));
     assert.deepEqual(
       calls.find((c) => c.url === `/threads/${TID}/thinking`)?.body,
-      { max_thinking_tokens: 8192 },
+      { thinking_display: "summarized", max_thinking_tokens: 8192 },
     );
 
-    fireEvent.click(screen.getByTestId("tuning-style-concise"));
+    fireEvent.click(screen.getByTestId("hub-style-concise"));
     await waitFor(() =>
       assert.ok(
         calls.some(
@@ -602,7 +628,7 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     });
 
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "codex" }),
         live: true,
         onSelectThread: () => {},
@@ -610,15 +636,15 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
       makeQc(),
     );
 
-    fireEvent.click(screen.getByTestId("codex-config-btn"));
-    await screen.findByTestId("codex-config-popover");
-    const skillBtn = await screen.findByTestId("codex-skill-toggle-review-pr");
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+    const skillBtn = await screen.findByTestId("hub-skill-review-pr");
     fireEvent.click(skillBtn);
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/runtime-skills/toggle") && c.method === "POST")),
     );
 
-    const featBtn = await screen.findByTestId("codex-feature-toggle-guardian_strict");
+    const featBtn = await screen.findByTestId("hub-feature-guardian_strict");
     fireEvent.click(featBtn);
     await waitFor(() =>
       assert.ok(
@@ -657,7 +683,7 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
 
     let activated = 0;
     wrap(
-      React.createElement(SessionOpsBar, {
+      React.createElement(ComposerControlHub, {
         thread: makeThread({ runtime: "claude", live: false }),
         live: false,
         canActivate: true,
@@ -669,22 +695,22 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
       makeQc(),
     );
 
-    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
-    await screen.findByTestId("claude-tuning-popover");
-    fireEvent.click(screen.getByTestId("tuning-1m-context-btn"));
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+    fireEvent.click(screen.getByTestId("hub-1m-context-btn"));
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/sdk-config") && c.method === "PUT")),
     );
     const sdkCall = calls.find((c) => c.url.endsWith("/sdk-config"));
     assert.deepEqual(sdkCall?.body, { sdk_config: { betas: ["context-1m-2025-08-07"] } });
 
-    fireEvent.click(screen.getByTestId("tuning-activate-btn"));
+    fireEvent.click(screen.getByTestId("hub-activate-btn"));
     await waitFor(() => assert.equal(activated, 1));
 
-    fireEvent.click(screen.getByTestId("session-dirs-btn"));
-    await screen.findByTestId("session-dirs-popover");
-    fireEvent.change(screen.getByTestId("session-dirs-input"), { target: { value: "/tmp/extra" } });
-    fireEvent.click(screen.getByTestId("session-dirs-add-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-dirs"));
+    await screen.findByTestId("hub-dirs-panel");
+    fireEvent.change(screen.getByTestId("hub-dirs-input"), { target: { value: "/tmp/extra" } });
+    fireEvent.click(screen.getByTestId("hub-dirs-add-btn"));
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/additional-dirs") && c.method === "PUT")),
     );
@@ -793,15 +819,15 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     );
     cleanup();
 
-    // #4 SessionOpsBar Codex config write
+    // #4 ComposerControlHub Codex config write (migrated from SessionOpsBar)
     wrap(
-      React.createElement(SessionOpsBar, { thread: makeThread({ runtime: "codex" }), live: true, onSelectThread: () => {} }),
+      React.createElement(ComposerControlHub, { thread: makeThread({ runtime: "codex" }), live: true, onSelectThread: () => {} }),
       makeQc(),
     );
-    fireEvent.click(screen.getByTestId("codex-config-btn"));
-    fireEvent.change(await screen.findByTestId("codex-config-key-input"), { target: { value: "approval_policy" } });
-    fireEvent.change(screen.getByTestId("codex-config-value-input"), { target: { value: '"on-request"' } });
-    fireEvent.click(screen.getByTestId("codex-config-write-btn"));
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.change(await screen.findByTestId("hub-codex-cfg-key"), { target: { value: "approval_policy" } });
+    fireEvent.change(screen.getByTestId("hub-codex-cfg-val"), { target: { value: '"on-request"' } });
+    fireEvent.click(screen.getByTestId("hub-codex-cfg-write"));
     await waitFor(() =>
       assert.ok(calls.some((c) => c.url.endsWith("/codex/config") && c.method === "POST")),
     );
@@ -837,15 +863,15 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
     await waitFor(() => assert.ok(calls.some((c) => c.url.endsWith("/runtime/prewarm") && c.method === "POST")));
     cleanup();
 
-    // #8 SessionOpsBar Claude advanced sdk_config editor
+    // #8 ComposerControlHub Claude advanced sdk_config editor (migrated from SessionOpsBar)
     wrap(
-      React.createElement(SessionOpsBar, { thread: makeThread({ runtime: "claude" }), live: true, onSelectThread: () => {} }),
+      React.createElement(ComposerControlHub, { thread: makeThread({ runtime: "claude" }), live: true, onSelectThread: () => {} }),
       makeQc(),
     );
-    fireEvent.click(screen.getByTestId("claude-tuning-btn"));
-    fireEvent.change(await screen.findByTestId("tuning-allowed-tools-input"), { target: { value: "Read, Grep" } });
-    fireEvent.change(screen.getByTestId("tuning-task-budget-input"), { target: { value: "50000" } });
-    fireEvent.click(screen.getByTestId("tuning-save-advanced-btn"));
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.change(await screen.findByTestId("hub-allowed-tools-input"), { target: { value: "Read, Grep" } });
+    fireEvent.change(screen.getByTestId("hub-task-budget-input"), { target: { value: "50000" } });
+    fireEvent.click(screen.getByTestId("hub-save-advanced-btn"));
     await waitFor(() =>
       assert.ok(
         calls.some(

@@ -66,6 +66,7 @@ import {
   useLiveOverlaySelector,
 } from "../live-overlay";
 import {
+  useTakeoverSettings,
   useThreadCommands,
   useThreadDetail,
   useThreadEvents,
@@ -452,6 +453,27 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** Structured (JSON) result a completed turn reported, rendered read-only. */
+function StructuredOutputCard({ value }: { value: unknown }) {
+  let rendered: string;
+  try {
+    rendered = JSON.stringify(value, null, 2) ?? "null";
+  } catch {
+    rendered = String(value);
+  }
+  return (
+    <div
+      data-testid="timeline-structured-output"
+      className="rounded-lg border border-line bg-paper px-3 py-2"
+    >
+      <div className="mb-1 text-2xs font-medium text-ink-muted">结构化输出</div>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-ink">
+        {rendered}
+      </pre>
     </div>
   );
 }
@@ -1599,6 +1621,9 @@ export function AgentWorkbench({
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
   const commandsQuery = useThreadCommands(threadId, !hidden);
+  // Saved takeover preference (设置 → 会话与护栏): observed-session sends honour
+  // it instead of hardcoding in-place resume.
+  const takeoverQuery = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
@@ -1644,9 +1669,17 @@ export function AgentWorkbench({
     setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
+  // Switching threads starts every transient surface clean: drafts, pasted
+  // chips, banners and open autocompletes belong to the thread they were
+  // created in and must never leak into the next one.
   useEffect(() => {
+    setPrompt("");
     setPastedTexts([]);
     setHubOpenReq(null);
+    setActionError(null);
+    setActionNotice(null);
+    setSlashQuery(null);
+    setAtQuery(null);
   }, [threadId]);
 
   // Stable identity so the memoized TranscriptView skips re-rendering on
@@ -2018,6 +2051,15 @@ export function AgentWorkbench({
         if (cmdName === "clear") {
           setPrompt("");
           setSlashQuery(null);
+          setPastedTexts([]);
+          if (thread?.kind === "managed" && thread.runtime === "claude" && thread.live === true) {
+            // Live Claude: forward /clear so the SDK resets its conversation
+            // context instead of only emptying the local textarea.
+            await api.sendPrompt(threadId, { prompt: "/clear", delivery_mode: "queue" });
+            setActionNotice("已发送 /clear，运行时将重置对话上下文");
+            invalidateThread();
+            return;
+          }
           setActionNotice("已清空当前输入；如需全新上下文请点击左侧「+ 新建」");
           return;
         }
@@ -2026,6 +2068,13 @@ export function AgentWorkbench({
           thread.runtime === "codex" &&
           (cmdName === "compact" || cmdName === "review")
         ) {
+          // These run through the live Codex RPC channel. A stopped session has
+          // none: wake it first, or the command would fall through and leak
+          // into the next prompt as literal "/compact" text.
+          if (thread.live !== true) {
+            await api.resumeThread(threadId);
+            invalidateThread();
+          }
           const execRes = await api.executeThreadCommand(threadId, {
             command: cmdName,
             args: cmdArgs,
@@ -2059,10 +2108,11 @@ export function AgentWorkbench({
 
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
-          // Locally discovered sessions resume directly in-place on the original cwd.
+          // Locally discovered sessions follow the saved takeover preference:
+          // in-place resume (default) or an isolated worktree fork.
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
-            mode: "resume_wait",
+            mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
           });
           setActionNotice(
             res.mode === "worktree_fork"
@@ -2586,7 +2636,10 @@ export function AgentWorkbench({
               );
             }
 
-            if (item.kind === "approval" && item.payload.autoApproved) {
+            if (
+              item.kind === "approval" &&
+              (item.payload.phase === "auto_approved" || Boolean(item.payload.autoApproved))
+            ) {
               return (
                 <div
                   key={item.key}
@@ -2604,6 +2657,15 @@ export function AgentWorkbench({
                 item.payload.phase === "plan" ||
                 item.payload.status === "completed"
               ) {
+                // A completed turn that carries a structured result surfaces it
+                // instead of vanishing (ACP structured-output turns, workflows).
+                if (
+                  item.payload.status === "completed" &&
+                  item.payload.structuredOutput !== undefined &&
+                  item.payload.structuredOutput !== null
+                ) {
+                  return <StructuredOutputCard key={item.key} value={item.payload.structuredOutput} />;
+                }
                 return null;
               }
               const label =
@@ -2741,6 +2803,7 @@ export function AgentWorkbench({
 
       {/* Live Plan Checklist + Active Running Command / Timer */}
       <LiveActivityDock
+        key={`dock-${thread.id}`}
         threadId={thread.id}
         events={events}
         transcriptItems={transcriptItems}
@@ -2930,6 +2993,7 @@ export function AgentWorkbench({
                     key={`subs-${thread.id}`}
                     threadId={thread.id}
                     enabled={managedLive || Boolean(thread.provider_thread_id)}
+                    live={managedLive}
                   />
                 )}
               </div>
@@ -3236,16 +3300,24 @@ export function AgentWorkbench({
                       canActivate={thread.kind === "managed" && !managedLive}
                       onActivate={async () => {
                         await api.resumeThread(thread.id);
-                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
                         await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
                       }}
+                      runtime={thread.runtime}
                       compactDisabled={isBusy}
                     />
                     <RuntimeMcpPopover
                       key={`mcp-${thread.id}`}
                       threadId={thread.id}
-                      enabled={managedLive}
+                      enabled={supportsComposerControls}
                       live={managedLive}
+                      canActivate={thread.kind === "managed" && !managedLive}
+                      onActivate={async () => {
+                        await api.resumeThread(thread.id);
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                        await qc.invalidateQueries({ queryKey: ["thread-mcp-servers", thread.id] });
+                      }}
                       runtime={thread.runtime}
                     />
                     <ComposerControlHub
@@ -3255,7 +3327,7 @@ export function AgentWorkbench({
                       canActivate={thread.kind === "managed" && !managedLive}
                       onActivate={async () => {
                         await api.resumeThread(thread.id);
-                        await qc.invalidateQueries({ queryKey: ["thread", thread.id] });
+                        await qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
                         await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
                       }}
                       onSelectThread={onSelectThread}
@@ -3308,6 +3380,7 @@ export function AgentWorkbench({
                         }
                         detail={composerLocked ? undefined : "Enter 发送 · Shift+Enter 换行"}
                         align="right"
+                        disabled={composerLocked || sending || !hasDraft}
                       >
                         <button
                           type="button"

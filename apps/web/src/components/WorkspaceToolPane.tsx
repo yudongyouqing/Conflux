@@ -213,13 +213,18 @@ function posixQuoted(raw: string): string {
  */
 export function buildRemoteSshCommand(thread: AgentThread): string {
   const sessionId = thread.external_session_id ?? thread.remote_thread_id ?? thread.id;
+  // Generic ACP agents have no universal CLI resume flag; `agy chat --resume`
+  // belongs to Antigravity only, so ACP just lands in the workdir.
   const resume =
     thread.runtime === "codex"
       ? `codex exec resume ${posixQuoted(sessionId)}`
       : thread.runtime === "claude"
         ? `claude --resume ${posixQuoted(sessionId)}`
-        : `agy chat --resume ${posixQuoted(sessionId)}`;
-  return `ssh ${stripShellUnsafe(thread.host)} "cd ${posixQuoted(thread.workdir)} && ${resume}"`;
+        : thread.runtime === "antigravity"
+          ? `agy chat --resume ${posixQuoted(sessionId)}`
+          : null;
+  const cd = `cd ${posixQuoted(thread.workdir)}`;
+  return `ssh ${stripShellUnsafe(thread.host)} "${resume ? `${cd} && ${resume}` : cd}"`;
 }
 
 /** Threads federated from a remote node carry federation markers. */
@@ -464,6 +469,9 @@ export function WorkspaceToolPane({
   const [previewUrl, setPreviewUrl] = useState(thread.preview_url || "");
   const [previewNonce, setPreviewNonce] = useState(0);
 
+  // Switching threads resets every tool's local state; a mere preview_url
+  // change on the SAME thread only syncs the preview inputs — the user's Git
+  // selection, terminal log and diff notes must survive a URL update.
   useEffect(() => {
     setSelectedGitFile(null);
     setGitNotice(null);
@@ -479,6 +487,9 @@ export function WorkspaceToolPane({
     setMicaNotice(null);
     setSelectedMicaDomain("local");
     setRemoteMicaNotice(null);
+  }, [thread.id]);
+
+  useEffect(() => {
     const saved = thread.preview_url || "";
     setPreviewInput(saved);
     setPreviewUrl(saved);

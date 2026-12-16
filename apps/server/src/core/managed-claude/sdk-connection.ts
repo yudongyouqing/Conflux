@@ -1008,8 +1008,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (method === "session/setModel") {
       const raw = typeof p.model === "string" ? p.model : "";
       const { model, effort } = splitModelEffort(raw);
-      // Effort changes require restarting the SDK query with the new `effort` option.
-      if (effort && effort !== (this.launch.sdkOptions?.effort ?? "")) {
+      // Effort changes require restarting the SDK query with the new `effort`
+      // option — including clearing it back to the default ("").
+      if (effort !== (this.launch.sdkOptions?.effort ?? "")) {
         return { ok: false };
       }
       if (this.sdkQuery && typeof this.sdkQuery.setModel === "function") {

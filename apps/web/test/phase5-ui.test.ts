@@ -482,7 +482,7 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
   it("surfaces only server-verified online sessions in Live Inbox and folds legacy localhost rows into this machine", async () => {
     const view = renderSidebar([offlineManaged, onlineExternal]);
     await waitFor(() => {
-      assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "在线");
+      assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "全部");
       assert.ok(view.getByTestId("inbox-thread-thr-ext-on"));
     });
     assert.equal(

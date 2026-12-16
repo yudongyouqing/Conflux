@@ -14,6 +14,7 @@ interface PillSelectProps {
   onChange: (value: string) => void;
   icon?: ReactNode;
   ariaLabel: string;
+  /** Kept for API compatibility; no native `title` tooltip renders (double-tooltip with hover cards). */
   title?: string;
   testId?: string;
   placement?: "top" | "bottom";
@@ -35,7 +36,6 @@ export function PillSelect({
   onChange,
   icon,
   ariaLabel,
-  title,
   testId,
   placement = "top",
   align = "left",
@@ -80,6 +80,9 @@ export function PillSelect({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        // Consume Escape here: dismissing this menu must not also close an
+        // ancestor modal (e.g. NewWorkspaceModal) that listens for Escape.
+        e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       } else if (e.key === "ArrowDown") {
@@ -149,7 +152,6 @@ export function PillSelect({
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
-        title={title ?? selectedOption?.description}
         onClick={() => (open ? setOpen(false) : openMenu())}
         onKeyDown={(e) => {
           if (open) return;

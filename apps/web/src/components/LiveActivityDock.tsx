@@ -574,6 +574,15 @@ export function LiveActivityDock({
   const [diffCopied, setDiffCopied] = useState(false);
   const [approvingReviewId, setApprovingReviewId] = useState<string | null>(null);
   const [approvedReviewIds, setApprovedReviewIds] = useState<Record<string, boolean>>({});
+  const [guardianError, setGuardianError] = useState<string | null>(null);
+  // Disclosure/approval state belongs to one thread: switching resets it even
+  // when the dock instance is reused (AgentWorkbench also keys it by thread id).
+  useEffect(() => {
+    setDiffOpen(false);
+    setApprovingReviewId(null);
+    setApprovedReviewIds({});
+    setGuardianError(null);
+  }, [threadId]);
   const diffStats = useMemo(() => {
     if (!liveDiff?.text) return null;
     const lines = liveDiff.text.split("\n");
@@ -662,7 +671,9 @@ export function LiveActivityDock({
   // finished turn's retry/hook blips disappear without a manual clear.
   const freshNotices = notices.filter((n) => Date.now() - n.at < 10 * 60 * 1000).slice(-4);
 
-  if (!running && !hasSteps && !hasTasks && freshNotices.length === 0 && !liveDiff) return null;
+  if (!running && !hasSteps && !hasTasks && freshNotices.length === 0 && !liveDiff && !guardianError) {
+    return null;
+  }
 
   const activeStep = derived.steps.find((s) => s.status === "in_progress");
   const statusLabel = running
@@ -817,15 +828,18 @@ export function LiveActivityDock({
                     onClick={() => {
                       const rid = notice.reviewId!;
                       setApprovingReviewId(rid);
+                      setGuardianError(null);
                       void api
                         .approveGuardianDeniedAction(threadId, rid)
                         .then((r) => {
                           if (r.ok) {
                             setApprovedReviewIds((prev) => ({ ...prev, [rid]: true }));
+                          } else {
+                            setGuardianError(r.error ?? "放行失败，请重试");
                           }
                         })
-                        .catch(() => {
-                          // non-fatal
+                        .catch((err) => {
+                          setGuardianError(err instanceof Error ? err.message : String(err));
                         })
                         .finally(() => setApprovingReviewId(null));
                     }}
@@ -839,6 +853,16 @@ export function LiveActivityDock({
                 )}
               </span>
             ))}
+          </div>
+        )}
+
+        {guardianError && (
+          <div
+            role="alert"
+            data-testid="guardian-approve-error"
+            className="rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger"
+          >
+            放行失败：{guardianError}
           </div>
         )}
 

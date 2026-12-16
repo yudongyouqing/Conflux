@@ -63,6 +63,16 @@ export function AnchoredPopover({
     const onScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (panelRef.current && target && panelRef.current.contains(target)) return;
+      // Only a container that actually scrolls THIS popover's anchor moves it:
+      // an unrelated sibling (e.g. the message timeline auto-scrolling during
+      // streaming) must never slam the popover shut.
+      if (target instanceof Node && anchorRef.current) {
+        if (target.contains(anchorRef.current)) {
+          onClose();
+        }
+        return;
+      }
+      // document / window scrolls affect every anchored position.
       onClose();
     };
     document.addEventListener("mousedown", onPointerDown);

@@ -10,6 +10,10 @@ import type {
 import { Loader2, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { useThreadRuntimeMcp } from "../hooks";
+import {
+  getThreadEphemeralState,
+  updateThreadEphemeralState,
+} from "../thread-ephemeral-store";
 import { AnchoredPopover } from "./AnchoredPopover";
 
 const HOVER_OPEN_DELAY_MS = 150;
@@ -132,7 +136,7 @@ interface RuntimeMcpPopoverProps {
 /** One pending dynamic-server row of the "添加 MCP" form. */
 interface DraftServer {
   name: string;
-  type: "stdio" | "http";
+  type: "stdio" | "http" | "sse";
   command: string;
   url: string;
 }
@@ -190,8 +194,19 @@ export function RuntimeMcpPopover({
   const [draft, setDraft] = useState<DraftServer>(EMPTY_DRAFT);
   // Names this panel added dynamically: only they can be removed again —
   // servers from settings files or plugins are managed by their owners.
-  const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>({});
-  const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>({});
+  // Seeded from (and written back to) the per-thread ephemeral store so a
+  // thread switch never forgets them or wipes them on the next apply.
+  const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>(
+    () => ({ ...(getThreadEphemeralState(threadId).dynamicMcpServers ?? {}) }),
+  );
+  const [permissionModes, setPermissionModes] = useState<Record<string, RuntimeMcpPermissionMode>>(
+    () => ({ ...(getThreadEphemeralState(threadId).mcpPermissionModes ?? {}) }),
+  );
+  useEffect(() => {
+    const stored = getThreadEphemeralState(threadId);
+    setDynamicServers({ ...(stored.dynamicMcpServers ?? {}) });
+    setPermissionModes({ ...(stored.mcpPermissionModes ?? {}) });
+  }, [threadId]);
   const [inspectServer, setInspectServer] = useState<string | null>(null);
   const [resourceUri, setResourceUri] = useState("");
   const [resourceOutput, setResourceOutput] = useState<string | null>(null);
@@ -251,6 +266,7 @@ export function RuntimeMcpPopover({
         if (!res.supported) throw new Error("当前会话不支持动态设置 MCP 服务器");
         if (res.error) throw new Error(res.error);
         setDynamicServers(next);
+        updateThreadEphemeralState(threadId, { dynamicMcpServers: next });
         const failed = Object.entries(res.errors);
         if (failed.length > 0) {
           setError(failed.map(([name, msg]) => `${name}: ${msg}`).join("；"));
@@ -294,7 +310,10 @@ export function RuntimeMcpPopover({
   };
 
   if (!enabled) return null;
-  if (isLive && (!mcpQuery.data || !supported)) return null;
+  // Live: only once the runtime actually answered with a supported MCP surface.
+  // Offline: with locally configured servers, or as the wake-up entry point;
+  // a dead "0 MCP" icon that vanishes on wake is worse than no pill at all.
+  if (isLive ? !mcpQuery.data || !supported : servers.length === 0 && !canActivate) return null;
 
   const activeLocalCount = servers.filter((s) => s.status !== "disabled").length;
 
@@ -382,7 +401,7 @@ export function RuntimeMcpPopover({
             >
               {activating ? "连接中…" : "连接会话"}
             </button>
-          ) : (
+          ) : (isClaude || isCodex) ? (
             <button
               type="button"
               data-testid="mcp-reload-skills-btn"
@@ -407,7 +426,7 @@ export function RuntimeMcpPopover({
             )}
             重载 Skills
           </button>
-          )}
+          ) : null}
         </div>
 
         {statusError && (
@@ -495,7 +514,7 @@ export function RuntimeMcpPopover({
                         .filter(Boolean)
                         .join(" · ") || "本机配置"}
                     </span>
-                    {server.status === "needs-auth" && (
+                    {server.status === "needs-auth" && isLive && isCodex && (
                       <button
                         type="button"
                         data-testid={`mcp-oauth-${server.name}`}
@@ -611,7 +630,13 @@ export function RuntimeMcpPopover({
                                     opt.value,
                                   );
                                   if (!res.supported) throw new Error("当前会话不支持按服务器设置权限模式");
-                                  setPermissionModes((prev) => ({ ...prev, [server.name]: opt.value }));
+                                  setPermissionModes((prev) => {
+                                    const next = { ...prev, [server.name]: opt.value };
+                                    updateThreadEphemeralState(threadId, {
+                                      mcpPermissionModes: next,
+                                    });
+                                    return next;
+                                  });
                                   return res;
                                 },
                                 `${server.name} 权限已设为${opt.label}`,
@@ -781,7 +806,7 @@ export function RuntimeMcpPopover({
                     className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
                   />
                   <div className="inline-flex overflow-hidden rounded-full border border-line-strong">
-                    {(["stdio", "http"] as const).map((t) => (
+                    {(["stdio", "http", "sse"] as const).map((t) => (
                       <button
                         key={t}
                         type="button"
@@ -791,7 +816,7 @@ export function RuntimeMcpPopover({
                           draft.type === t ? "bg-tile-active font-medium text-ink" : "text-ink-faint hover:text-ink"
                         }`}
                       >
-                        {t === "stdio" ? "命令" : "URL"}
+                        {t === "stdio" ? "命令" : t.toUpperCase()}
                       </button>
                     ))}
                   </div>
