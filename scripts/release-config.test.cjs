@@ -78,6 +78,63 @@ test("root scripts expose reproducible CI and Tauri desktop packaging commands",
   assert.match(packageJson.scripts["ci:build"], /npm run build/);
   assert.match(packageJson.scripts["test:desktop"], /apps\/desktop-tauri/);
   assert.match(packageJson.scripts["package:desktop"], /tauri\.bundle\.conf\.json/);
+  assert.match(
+    packageJson.scripts["ci:test"],
+    /scripts\/generate-updater-manifest\.test\.mjs/,
+    "ci:test must run the updater manifest generator tests",
+  );
+});
+
+test("desktop updater plugin is configured with pubkey, endpoint, and passive Windows install", () => {
+  const conf = JSON.parse(read("apps/desktop-tauri/src-tauri/tauri.conf.json"));
+  const updater = conf.plugins.updater;
+  assert.ok(updater, "plugins.updater must exist");
+  assert.match(updater.pubkey, /^dW50cnVzdGVkIGNvbW1lbnQ6/, "minisign public key");
+  assert.deepEqual(updater.endpoints, [
+    "https://github.com/yudongyouqing/Conflux/releases/latest/download/latest.json",
+  ]);
+  assert.equal(updater.windows.installMode, "passive");
+  // The strict Webview CSP must stay localhost-only: Rust owns updater HTTP.
+  assert.doesNotMatch(conf.app.security.csp, /github\.com/);
+  assert.match(conf.app.security.csp, /connect-src 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
+});
+
+test("updater artifacts are signed at bundle time and capabilities grant updater + process", () => {
+  const bundle = JSON.parse(read("apps/desktop-tauri/src-tauri/tauri.bundle.conf.json"));
+  assert.equal(bundle.bundle.createUpdaterArtifacts, true);
+  const caps = JSON.parse(read("apps/desktop-tauri/src-tauri/capabilities/default.json"));
+  assert.ok(caps.permissions.includes("updater:default"), "updater:default permission");
+  assert.ok(caps.permissions.includes("process:default"), "process:default permission");
+  const cargo = read("apps/desktop-tauri/src-tauri/Cargo.toml");
+  assert.match(cargo, /tauri-plugin-updater\s*=\s*"2"/);
+  assert.match(cargo, /tauri-plugin-process\s*=\s*"2"/);
+  const libRs = read("apps/desktop-tauri/src-tauri/src/lib.rs");
+  assert.match(libRs, /tauri_plugin_updater::Builder::new\(\)\.build\(\)/);
+  assert.match(libRs, /tauri_plugin_process::init\(\)/);
+  assert.match(libRs, /updater_get_status/);
+  assert.match(libRs, /updater_check/);
+  assert.match(libRs, /updater_download_and_install/);
+});
+
+test("release workflow signs updater artifacts and publishes latest.json", () => {
+  const release = read(".github/workflows/release.yml");
+  assert.match(release, /TAURI_SIGNING_PRIVATE_KEY: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY \}\}/);
+  assert.match(
+    release,
+    /TAURI_SIGNING_PRIVATE_KEY_PASSWORD: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD \}\}/,
+  );
+  assert.match(release, /nsis\/\*\.exe\.sig/);
+  assert.match(release, /macos\/\*\.tar\.gz\.sig/);
+  assert.match(release, /appimage\/\*\.AppImage\.sig/);
+  // The publish job generates latest.json from the staged artifacts + sigs
+  // before gh release create uploads them.
+  assert.match(release, /node scripts\/generate-updater-manifest\.mjs/);
+  assert.match(release, /--require-platforms/);
+  assert.match(release, /--out release\/latest\.json/);
+  assert.ok(
+    release.indexOf("generate-updater-manifest.mjs") < release.indexOf("gh release create"),
+    "manifest must be generated before the release assets are uploaded",
+  );
 });
 
 test("main gate requires same-repository dev and never interpolates the branch into shell code", () => {
