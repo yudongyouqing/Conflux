@@ -20,6 +20,15 @@ const DEFAULT_OUT_DIR = resolve(
 
 const SKIP_DIR_NAMES = new Set(["node_modules", ".git", "test", "tests", "__tests__"]);
 
+/**
+ * Optional packages intentionally excluded from desktop resource staging.
+ * `@anthropic-ai/claude-agent-sdk-*` ship ~300 MB standalone Claude Code CLI
+ * executables that Conflux never uses (it always passes `pathToClaudeCodeExecutable`
+ * for the user's installed Claude CLI) and that cause `linuxdeploy`'s GTK plugin
+ * (`ldd`) to abort during Linux AppImage bundling.
+ */
+const EXCLUDED_OPTIONAL_PACKAGE_PATTERNS = [/^@anthropic-ai\/claude-agent-sdk-/];
+
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
 }
@@ -127,6 +136,9 @@ export function isCompatibleOptionalPackage(
   pkgJson,
   { platform = process.platform, arch = process.arch, libc = detectTargetLibc(platform) } = {},
 ) {
+  if (EXCLUDED_OPTIONAL_PACKAGE_PATTERNS.some((pattern) => pattern.test(pkgName))) {
+    return false;
+  }
   if (!matchesConstraintList(pkgJson?.os, platform)) return false;
   if (!matchesConstraintList(pkgJson?.cpu, arch)) return false;
   if (platform === "linux") {

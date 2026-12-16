@@ -20,7 +20,7 @@ import { createTemplate, deleteTemplate, listTemplates } from "../../core/templa
 import { clearCliProbeCache, probeLocalClisAsync } from "../../core/cli-probe.js";
 import { prewarmClaudeIdleProcess } from "../../core/managed-claude/prewarm.js";
 import { getLiveEventSeq } from "../../core/event-bus.js";
-import { getRuntimeSettings, saveRuntimeSettings } from "../../core/runtime-env.js";
+import { getRuntimeSettings, resolveRuntimeExecutable, saveRuntimeSettings } from "../../core/runtime-env.js";
 import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
 import { listPendingThreadApprovals, listThreads } from "../../core/threads/store.js";
@@ -177,6 +177,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
         await prewarmClaudeIdleProcess({
           cwd: typeof req.body?.cwd === "string" ? req.body.cwd : null,
           model: typeof req.body?.model === "string" ? req.body.model : null,
+          executable: resolveRuntimeExecutable(db, "claude"),
         }),
       ),
   );

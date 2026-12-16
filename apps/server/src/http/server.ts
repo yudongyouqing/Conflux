@@ -38,6 +38,7 @@ import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
+import { resolveRuntimeExecutable } from "../core/runtime-env.js";
 import {
   disposePrewarmedClaude,
   prewarmClaudeIdleProcess,
@@ -325,7 +326,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     // Park a spare Claude CLI process so the next session skips spawn and MCP
     // handshakes. Strictly test-disabled and never blocking: a refusal or an
     // old CLI lands at debug level, startup has already succeeded by now.
-    void prewarmClaudeIdleProcess().catch(() => {});
+    void prewarmClaudeIdleProcess({ executable: resolveRuntimeExecutable(db, "claude") }).catch(() => {});
   }
   // Activate eligible executable plugins (builtin github tool etc.) once the
   // socket is live; failures land in plugin_states.last_error, never fatal.

@@ -2574,7 +2574,7 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
   assert.equal(missingCwd.prewarmed, false);
 
   const res = await prewarmClaudeIdleProcess(
-    { cwd: existingCwd, model: "claude-opus-4-6" },
+    { cwd: existingCwd, model: "claude-opus-4-6", executable: "/usr/local/bin/claude" },
     {
       disabled: false,
       loadPrewarm: async () => {
@@ -2593,6 +2593,7 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
         settingSources: ["user", "project", "local"],
         cwd: existingCwd,
         model: "claude-opus-4-6",
+        pathToClaudeCodeExecutable: "/usr/local/bin/claude",
       },
     },
   ]);
