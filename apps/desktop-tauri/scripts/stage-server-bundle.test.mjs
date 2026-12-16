@@ -101,3 +101,83 @@ test("stageServerBundle prunes foreign-platform native prebuilds to keep bundles
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("stageServerBundle skips incompatible optional platform and musl packages on glibc Linux", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-tauri-opt-"));
+  const outDir = join(root, "staged");
+  try {
+    mkdirSync(join(root, "apps/server/dist"), { recursive: true });
+    mkdirSync(join(root, "apps/web/dist"), { recursive: true });
+    mkdirSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk"), { recursive: true });
+    mkdirSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64"), { recursive: true });
+    mkdirSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl"), { recursive: true });
+    mkdirSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64"), { recursive: true });
+
+    writeFileSync(join(root, "apps/server/dist/index.js"), "console.log('server');");
+    writeFileSync(join(root, "apps/web/dist/index.html"), "<!doctype html>");
+    writeFileSync(
+      join(root, "apps/server/package.json"),
+      JSON.stringify({
+        name: "conflux",
+        version: "0.5.0",
+        dependencies: { "@anthropic-ai/claude-agent-sdk": "0.3.339" },
+      }),
+    );
+    writeFileSync(
+      join(root, "node_modules/@anthropic-ai/claude-agent-sdk/package.json"),
+      JSON.stringify({
+        name: "@anthropic-ai/claude-agent-sdk",
+        version: "0.3.339",
+        optionalDependencies: {
+          "@anthropic-ai/claude-agent-sdk-linux-x64": "0.3.339",
+          "@anthropic-ai/claude-agent-sdk-linux-x64-musl": "0.3.339",
+          "@anthropic-ai/claude-agent-sdk-darwin-arm64": "0.3.339",
+        },
+      }),
+    );
+    writeFileSync(
+      join(root, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/package.json"),
+      JSON.stringify({
+        name: "@anthropic-ai/claude-agent-sdk-linux-x64",
+        version: "0.3.339",
+        os: ["linux"],
+        cpu: ["x64"],
+      }),
+    );
+    writeFileSync(
+      join(root, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/package.json"),
+      JSON.stringify({
+        name: "@anthropic-ai/claude-agent-sdk-linux-x64-musl",
+        version: "0.3.339",
+        os: ["linux"],
+        cpu: ["x64"],
+      }),
+    );
+    writeFileSync(
+      join(root, "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/package.json"),
+      JSON.stringify({
+        name: "@anthropic-ai/claude-agent-sdk-darwin-arm64",
+        version: "0.3.339",
+        os: ["darwin"],
+        cpu: ["arm64"],
+      }),
+    );
+
+    const res = stageServerBundle({
+      repoRoot: root,
+      outDir,
+      platform: "linux",
+      arch: "x64",
+      libc: "glibc",
+    });
+    assert.equal(res.copiedPackages.includes("@anthropic-ai/claude-agent-sdk-linux-x64"), true);
+    assert.equal(res.copiedPackages.includes("@anthropic-ai/claude-agent-sdk-linux-x64-musl"), false);
+    assert.equal(res.copiedPackages.includes("@anthropic-ai/claude-agent-sdk-darwin-arm64"), false);
+    assert.equal(
+      existsSync(join(outDir, "server/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl")),
+      false,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
