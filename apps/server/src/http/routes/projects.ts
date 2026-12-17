@@ -209,7 +209,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const coordinator = getDiscoveryCoordinator(db);
     const sessions = coordinator ? coordinator.listKnownLocalSessions(300) : [];
     const projects = discoverProjectCandidates(db, sessions);
-    discoveredProjectsCache = { at: now, projects };
+    discoveredProjectsCache = { at: Date.now(), projects };
     return reply.send({ projects });
   });
 

@@ -281,3 +281,154 @@ test("GET /threads/:id/transcript responds while the FTS index sync lands in the
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("GET /threads/:id/git/status keeps its full TTL even when git status computation exceeds the TTL", async () => {
+  const root = makeTempDir("cfx-perf-gitstatus-slow-");
+  const repo = join(root, "status-repo");
+  initGitRepo(repo, "main");
+  runGit(repo, ["config", "user.email", "perf@test.local"]);
+  runGit(repo, ["config", "user.name", "perf"]);
+  writeFileSync(join(repo, "seed.txt"), "seed\n", "utf8");
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "-m", "seed"]);
+
+  const { db, dataDir, cleanup } = makeDb();
+  const app = buildRouteApp(db, dataDir);
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  let armedJumpMs = 0;
+  let pendingJumpMs = 0;
+
+  app.addHook("preHandler", async () => {
+    if (armedJumpMs > 0) {
+      pendingJumpMs = armedJumpMs;
+      armedJumpMs = 0;
+    }
+  });
+
+  Date.now = () => {
+    const current = fakeNow;
+    if (pendingJumpMs > 0) {
+      fakeNow += pendingJumpMs;
+      pendingJumpMs = 0;
+    }
+    return current;
+  };
+
+  try {
+    const thread = insertThread(db, {
+      id: "perf-git-status-slow-thread",
+      project_id: null,
+      name: "slow status thread",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repo,
+      base_branch: "main",
+    });
+    const statusUrl = `/threads/${thread.id}/git/status`;
+
+    // Simulate getGitStatus() taking 4s (> 3s TTL) during the cache fill.
+    armedJumpMs = 4_000;
+    const first = await app.inject({ method: "GET", url: statusUrl });
+    assert.equal(first.statusCode, 200);
+    assert.equal((first.json() as { files: unknown[] }).files.length, 0);
+
+    // Immediately after the slow fill finishes, the cache must still be warm
+    // for its full TTL window instead of expiring upon insertion.
+    writeFileSync(join(repo, "after-slow-fill.txt"), "dirty\n", "utf8");
+    const cached = await app.inject({ method: "GET", url: statusUrl });
+    assert.equal(
+      (cached.json() as { files: unknown[] }).files.length,
+      0,
+      "slow git status fill must record its post-compute timestamp so the cache stays warm",
+    );
+
+    // Once the TTL actually elapses after completion, the new file appears.
+    fakeNow += 3_001;
+    const expired = await app.inject({ method: "GET", url: statusUrl });
+    assert.ok(
+      (expired.json() as { files: Array<{ path: string }> }).files.some(
+        (f) => f.path === "after-slow-fill.txt",
+      ),
+      "cache expires once the full TTL elapses after computation finished",
+    );
+  } finally {
+    Date.now = realNow;
+    await app.close();
+    cleanup();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("GET /projects/discovered keeps its full TTL even when project discovery exceeds the TTL", async () => {
+  const root = makeTempDir("cfx-perf-disc-slow-");
+  const repoA = join(root, "slow-alpha");
+  const repoB = join(root, "slow-beta");
+  initGitRepo(repoA, "main");
+  const { db, dataDir, cleanup } = makeDb();
+  const app = buildRouteApp(db, dataDir);
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_100_000;
+  let armedJumpMs = 0;
+  let pendingJumpMs = 0;
+
+  app.addHook("preHandler", async () => {
+    if (armedJumpMs > 0) {
+      pendingJumpMs = armedJumpMs;
+      armedJumpMs = 0;
+    }
+  });
+
+  Date.now = () => {
+    const current = fakeNow;
+    if (pendingJumpMs > 0) {
+      fakeNow += pendingJumpMs;
+      pendingJumpMs = 0;
+    }
+    return current;
+  };
+
+  try {
+    insertThread(db, {
+      project_id: null,
+      name: "slow alpha session",
+      kind: "external",
+      runtime: "claude",
+      workdir: repoA,
+    });
+
+    // Simulate discoverProjectCandidates() taking 25s (> 20s TTL).
+    armedJumpMs = 25_000;
+    const first = await app.inject({ method: "GET", url: "/projects/discovered" });
+    assert.equal(first.statusCode, 200);
+    assert.ok((first.json() as DiscoveredBody).projects.some((p) => p.name === "slow-alpha"));
+
+    initGitRepo(repoB, "dev");
+    insertThread(db, {
+      project_id: null,
+      name: "slow beta session",
+      kind: "external",
+      runtime: "codex",
+      workdir: repoB,
+    });
+
+    const cached = await app.inject({ method: "GET", url: "/projects/discovered" });
+    assert.equal(
+      (cached.json() as DiscoveredBody).projects.some((p) => p.name === "slow-beta"),
+      false,
+      "slow discovery fill must record its post-compute timestamp so the cache stays warm",
+    );
+
+    fakeNow += 20_001;
+    const expired = await app.inject({ method: "GET", url: "/projects/discovered" });
+    assert.ok(
+      (expired.json() as DiscoveredBody).projects.some((p) => p.name === "slow-beta"),
+      "cache expires once the full TTL elapses after discovery finished",
+    );
+  } finally {
+    Date.now = realNow;
+    await app.close();
+    cleanup();
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
