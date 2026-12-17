@@ -21,7 +21,7 @@ import type {
   SDKMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
-import type { LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
+import type { CliModelOption, LiveEventEnvelope, ThreadLiveFrame } from "@conflux/shared";
 import { createInvisibleCheckpoint, resolveGitBinary } from "../core/git-worktree.js";
 import { claudeAdapter } from "../core/managed-claude/adapter.js";
 import {
@@ -36,6 +36,7 @@ import {
   contextUsageFromResult,
   contextUsageFromSdkQuery,
   contextUsageFromStreamEvent,
+  normalizeClaudeUsageResponse,
   rateLimitFromClaudeEvent,
   upsertRateLimit,
 } from "../core/managed-claude/usage.js";
@@ -46,6 +47,12 @@ import {
   normalizeCodexMcpStatus,
 } from "../core/managed-codex/adapter.js";
 import { antigravityAdapter, defaultAcpLaunch, extractToolOutput } from "../core/managed-acp/adapter.js";
+import {
+  compactAgyConversation,
+  parseAgyCliUsageJson,
+  readAgyCliUsage,
+  setAgyUsageRunnerForTest,
+} from "../core/managed-acp/agy-usage.js";
 import {
   disposePrewarmedClaude,
   isClaudePrewarmed,
@@ -63,6 +70,7 @@ import {
   findThreadCheckpointByProviderMessage,
   getThread,
   getThreadCheckpoint,
+  insertThread,
   listThreadCheckpoints,
   listThreadEvents,
   listThreadRuns,
@@ -116,6 +124,8 @@ const ALL_SDK_METHODS = [
   "setModel",
   "interrupt",
   "getContextUsage",
+  "accountInfo",
+  "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET",
   "mcpServerStatus",
   "reconnectMcpServer",
   "toggleMcpServer",
@@ -128,6 +138,7 @@ const ALL_SDK_METHODS = [
   "setMcpServers",
   "setMcpPermissionModeOverride",
   "readMcpResource",
+  "reinitialize",
 ] as const;
 
 function createMockSdk(): MockSdk {
@@ -167,6 +178,9 @@ function createMockSdk(): MockSdk {
       notify();
     },
     getContextUsage: (opts: unknown) => invoke("getContextUsage", [opts], null),
+    accountInfo: () => invoke("accountInfo", [], null),
+    usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: (opts: unknown) =>
+      invoke("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET", [opts], null),
     mcpServerStatus: () => invoke("mcpServerStatus", [], []),
     reconnectMcpServer: (name: unknown) => invoke("reconnectMcpServer", [name], undefined),
     toggleMcpServer: (name: unknown, enabled: unknown) =>
@@ -189,6 +203,7 @@ function createMockSdk(): MockSdk {
       invoke("setMcpPermissionModeOverride", [name, mode], {}),
     readMcpResource: (server: unknown, uri: unknown) =>
       invoke("readMcpResource", [server, uri], { contents: [] }),
+    reinitialize: () => invoke("reinitialize", [], undefined),
   };
 
   const queryFn: ClaudeSdkQueryFn = ({ prompt, options }) => {
@@ -484,6 +499,511 @@ test("Claude usage helpers fold result, stream and getContextUsage frames into o
   const list = upsertRateLimit(upsertRateLimit([], limit), sevenDay);
   assert.equal(list.length, 2);
   assert.equal(upsertRateLimit(list, { ...limit, utilization: 10 }).length, 2, "upsert replaces by window");
+
+  // Fractional utilization (0..1) scales to percent; 0 and >= 1 stay untouched.
+  assert.equal(
+    rateLimitFromClaudeEvent({ status: "allowed", rateLimitType: "five_hour", utilization: 0.75 })!
+      .utilization,
+    75,
+  );
+  assert.equal(
+    rateLimitFromClaudeEvent({ status: "allowed", rateLimitType: "five_hour", utilization: 0.042 })!
+      .utilization,
+    4.2,
+  );
+  assert.equal(
+    rateLimitFromClaudeEvent({ status: "allowed", rateLimitType: "five_hour", utilization: 0 })!
+      .utilization,
+    0,
+    "zero is a real reading, not a fraction",
+  );
+  assert.equal(
+    rateLimitFromClaudeEvent({ status: "allowed", rateLimitType: "five_hour", utilization: 1 })!
+      .utilization,
+    1,
+    "1 means 1%, not 100%",
+  );
+});
+
+test("normalizeClaudeUsageResponse maps 5h/7d/per-model windows, extra usage and the session diff", () => {
+  const fiveHourReset = "2026-12-20T05:00:00.000Z";
+  const summary = normalizeClaudeUsageResponse({
+    session: {
+      total_cost_usd: 1.25,
+      total_api_duration_ms: 9000,
+      total_duration_ms: 60_000,
+      total_lines_added: 1204,
+      total_lines_removed: 356,
+      model_usage: {},
+    },
+    subscription_type: "max",
+    rate_limits_available: true,
+    rate_limits: {
+      five_hour: { utilization: 42, utilization_precise: 42.3, resets_at: fiveHourReset },
+      seven_day: { utilization: 7, resets_at: "2026-12-22T00:00:00.000Z" },
+      seven_day_sonnet: { utilization: 51, resets_at: null },
+      seven_day_opus: null,
+      model_scoped: [
+        { display_name: "Fable", utilization: 12.5, resets_at: "2026-12-23T00:00:00.000Z" },
+        { display_name: "", utilization: 90, resets_at: null },
+      ],
+      extra_usage: {
+        is_enabled: true,
+        monthly_limit: 50,
+        used_credits: 12.5,
+        utilization: 25,
+        currency: "USD",
+      },
+    },
+    behaviors: null,
+  })!;
+  assert.deepEqual(
+    summary.rate_limits.map((r) => [
+      r.rate_limit_type,
+      r.status,
+      r.utilization,
+      r.window_duration_mins,
+      r.resets_at,
+      r.label ?? null,
+    ]),
+    [
+      ["five_hour", "allowed", 42.3, 300, Date.parse(fiveHourReset), null],
+      ["seven_day", "allowed", 7, 10080, Date.parse("2026-12-22T00:00:00.000Z"), null],
+      ["seven_day_sonnet", "allowed", 51, 10080, null, null],
+      ["model_scoped:fable", "allowed", 12.5, 10080, Date.parse("2026-12-23T00:00:00.000Z"), "Fable"],
+    ],
+  );
+  assert.deepEqual(summary.extra_usage, {
+    is_enabled: true,
+    monthly_limit: 50,
+    used_credits: 12.5,
+    utilization: 25,
+    currency: "USD",
+  });
+  assert.deepEqual(summary.session_diff, { lines_added: 1204, lines_removed: 356 });
+  assert.equal(summary.subscription_type, "max");
+
+  // Utilization drives the status: >= 100 rejected, >= 80 warning.
+  const hot = normalizeClaudeUsageResponse({
+    rate_limits: {
+      five_hour: { utilization: 100, resets_at: fiveHourReset },
+      seven_day: { utilization: 85.4, resets_at: null },
+    },
+  })!;
+  assert.deepEqual(
+    hot.rate_limits.map((r) => [r.rate_limit_type, r.status]),
+    [
+      ["five_hour", "rejected"],
+      ["seven_day", "allowed_warning"],
+    ],
+  );
+
+  // Nothing usable in the payload → null, not an empty summary.
+  assert.equal(normalizeClaudeUsageResponse(null), null);
+  assert.equal(normalizeClaudeUsageResponse({}), null);
+  assert.equal(normalizeClaudeUsageResponse({ session: {}, rate_limits: {} }), null);
+});
+
+test("Claude getAccountInfo merges accountInfo with the experimental usage snapshot", async () => {
+  const { db, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock);
+  const dataDir = mkdtempSync(join(tmpdir(), "sdk-caps-acct-"));
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "acct-usage", workdir: dataDir });
+    mock.answer("accountInfo", { email: "dev@example.com", organization: "acme", tokenSource: "oauth" });
+    mock.answer("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET", {
+      session: { total_lines_added: 41, total_lines_removed: 7 },
+      subscription_type: "max",
+      rate_limits_available: true,
+      rate_limits: {
+        five_hour: { utilization: 42, utilization_precise: 42.7, resets_at: "2026-12-20T05:00:00.000Z" },
+        seven_day: { utilization: 7, resets_at: "2026-12-22T00:00:00.000Z" },
+        extra_usage: { is_enabled: true, monthly_limit: 50, used_credits: 12.5, utilization: 25 },
+      },
+    });
+    const res = await manager.getThreadAccount(thread.id);
+    assert.equal(res.thread_id, thread.id);
+    assert.equal(res.supported, true);
+    assert.equal(res.account?.email, "dev@example.com");
+    assert.equal(res.account?.plan, "max", "subscription_type backfills the plan accountInfo omitted");
+    assert.equal(res.account?.auth_mode, "oauth");
+    assert.deepEqual(
+      res.rate_limits.map((r) => [r.rate_limit_type, r.utilization, r.window_duration_mins]),
+      [
+        ["five_hour", 42.7, 300],
+        ["seven_day", 7, 10080],
+      ],
+    );
+    assert.deepEqual(res.session_diff, { lines_added: 41, lines_removed: 7 });
+    assert.deepEqual(res.extra_usage, {
+      is_enabled: true,
+      monthly_limit: 50,
+      used_credits: 12.5,
+      utilization: 25,
+    });
+    assert.deepEqual(mock.calls("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET").at(-1), [
+      { skipBehaviors: true },
+    ]);
+
+    // Older CLI without the usage surface: the account half still answers.
+    mock.drop("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET");
+    const legacy = await manager.getThreadAccount(thread.id);
+    assert.equal(legacy.supported, true);
+    assert.equal(legacy.account?.email, "dev@example.com");
+    assert.deepEqual(legacy.rate_limits, []);
+    assert.equal(legacy.session_diff, undefined);
+    await manager.shutdown();
+  } finally {
+    cleanup();
+  }
+});
+
+test("Codex account rate limits map window durations onto semantic buckets and carry credits/reset credits", async () => {
+  const sent: Array<{ method: string; params: unknown }> = [];
+  // Official GetAccountRateLimitsResponse shape: `credits` and
+  // `individualLimit` (SpendControlLimitSnapshot) live INSIDE the
+  // `rateLimits` snapshot, `rateLimitResetCredits` (`availableCount`) top-level.
+  let limitsResponse: Record<string, unknown> = {
+    rateLimits: {
+      limitId: "codex",
+      primary: { usedPercent: 42.5, windowDurationMins: 300, resetsAt: 1_760_000_000 },
+      secondary: { usedPercent: 91, windowDurationMins: 10080, resetsAt: 1_760_500_000 },
+      credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+      individualLimit: { limit: "$50", used: "$40", remainingPercent: 20, resetsAt: 1_760_600_000 },
+      spendControlReached: false,
+    },
+    rateLimitsByLimitId: {
+      gpt5pro: {
+        limitName: "GPT-5 Pro",
+        primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: null },
+        secondary: { usedPercent: 20, windowDurationMins: 10080, resetsAt: null },
+      },
+    },
+    ordinaryUsageAllowed: true,
+    rateLimitResetCredits: { availableCount: 2, credits: [{ id: "credit-1" }] },
+  };
+  let consumeOutcome: string | null = "reset";
+  const conn = {
+    request: async (method: string, params?: unknown) => {
+      sent.push({ method, params });
+      if (method === "account/read") {
+        return {
+          account: { type: "chatgpt", email: "u@example.com", planType: "pro", workspaceName: null },
+        };
+      }
+      if (method === "account/rateLimits/read") return limitsResponse;
+      if (method === "account/usage/read") return { summary: {} };
+      if (method === "account/rateLimitResetCredit/consume") return { outcome: consumeOutcome };
+      throw new Error(`unexpected ${method}`);
+    },
+    respond: () => {},
+  };
+  const res = await codexAdapter.getAccountInfo!(conn, "t1");
+  assert.deepEqual(
+    res!.rate_limits.map((r) => [
+      r.rate_limit_type,
+      r.status,
+      r.utilization,
+      r.window_duration_mins,
+      r.label ?? null,
+      r.resets_at,
+    ]),
+    [
+      ["five_hour", "allowed", 42.5, 300, null, 1_760_000_000 * 1000],
+      ["seven_day", "allowed_warning", 91, 10080, null, 1_760_500_000 * 1000],
+      ["gpt5pro_five_hour", "allowed", 10, 300, "GPT-5 Pro 5 小时限额", null],
+      ["gpt5pro_seven_day", "allowed", 20, 10080, "GPT-5 Pro 7 天限额", null],
+      // SpendControlLimitSnapshot: remainingPercent 20 → 80% used (warning band).
+      ["individual_primary", "allowed_warning", 80, undefined, "个人限额（$40/$50）", 1_760_600_000 * 1000],
+    ],
+  );
+  assert.deepEqual(res!.credits, { has_credits: true, unlimited: false, balance: "12.50" });
+  assert.deepEqual(res!.reset_credits, { available: 2, redeemable: true });
+
+  // spendControlReached rejects the individual window even below 100%.
+  limitsResponse = {
+    ...limitsResponse,
+    rateLimits: {
+      ...(limitsResponse.rateLimits as Record<string, unknown>),
+      spendControlReached: true,
+    },
+  };
+  const blocked = await codexAdapter.getAccountInfo!(conn, "t1");
+  const individualRow = blocked!.rate_limits.find((r) => r.rate_limit_type === "individual_primary")!;
+  assert.equal(individualRow.status, "rejected");
+  assert.equal(individualRow.utilization, 80);
+
+  // Consume: idempotencyKey-only wire params; the outcome enum maps onto ok/message.
+  const consumed = await codexAdapter.consumeResetCredit!(conn, "t1");
+  assert.deepEqual(consumed, { ok: true, outcome: "reset", message: "已消耗重置额度并重置当前限额" });
+  consumeOutcome = "alreadyRedeemed";
+  assert.deepEqual(await codexAdapter.consumeResetCredit!(conn, "t1"), {
+    ok: true,
+    outcome: "alreadyRedeemed",
+    message: "该重置额度已生效",
+  });
+  consumeOutcome = "nothingToReset";
+  assert.deepEqual(await codexAdapter.consumeResetCredit!(conn, "t1"), {
+    ok: false,
+    outcome: "nothingToReset",
+    message: "当前没有可重置的限额窗口",
+  });
+  consumeOutcome = "noCredit";
+  assert.deepEqual(await codexAdapter.consumeResetCredit!(conn, "t1"), {
+    ok: false,
+    outcome: "noCredit",
+    message: "当前账号没有可用的重置额度",
+  });
+  const consumeParams = sent
+    .filter((r) => r.method === "account/rateLimitResetCredit/consume")
+    .map((r) => r.params as Record<string, unknown>);
+  assert.equal(consumeParams.length, 4);
+  for (const params of consumeParams) {
+    assert.deepEqual(Object.keys(params), ["idempotencyKey"], "the wire carries only the idempotency key");
+    assert.match(String(params.idempotencyKey), /^[0-9a-f-]{36}$/, "a fresh UUID per attempt");
+  }
+
+  // The updated-notification path shares the same window-duration mapping.
+  const notified = normalizeCodexNotification("account/rateLimits/updated", {
+    rateLimits: {
+      limitId: "codex",
+      primary: { usedPercent: 88, windowDurationMins: 300, resetsAt: 1_760_000_000 },
+      secondary: null,
+    },
+  });
+  const limits = notified!.payload.rate_limits as Array<{
+    rate_limit_type: string;
+    status: string;
+    utilization: number | null;
+  }>;
+  assert.deepEqual(
+    limits.map((l) => [l.rate_limit_type, l.status, l.utilization]),
+    [["five_hour", "allowed_warning", 88]],
+  );
+});
+
+test("AGY usage: `agy usage --json` parses quota windows and degrades on signed-out / missing / non-JSON", async () => {
+  const parsed = parseAgyCliUsageJson(
+    JSON.stringify({
+      email: "dev@example.com",
+      tier: "standard",
+      rate_limits: [
+        { name: "5h", used_percent: 42, resets_at: 1_800_000_000, window_minutes: 300 },
+        { name: "weekly", used_percent: 88.5, resets_at: "2026-12-22T00:00:00Z", window_minutes: 10080 },
+      ],
+      credits: { has_credits: true, unlimited: false, balance: "12.34" },
+    }),
+  )!;
+  assert.equal(parsed.account?.email, "dev@example.com");
+  assert.equal(parsed.account?.plan, "standard");
+  assert.equal(parsed.account?.auth_mode, "agy");
+  assert.deepEqual(
+    parsed.rate_limits.map((r) => [r.rate_limit_type, r.utilization, r.window_duration_mins]),
+    [
+      ["5h", 42, 300],
+      ["weekly", 88.5, 10080],
+    ],
+  );
+  assert.equal(parsed.rate_limits[0].resets_at, 1_800_000_000 * 1000);
+  assert.deepEqual(parsed.credits, { has_credits: true, unlimited: false, balance: "12.34" });
+
+  assert.equal(parseAgyCliUsageJson("not json"), null);
+  assert.equal(parseAgyCliUsageJson(""), null);
+  assert.equal(parseAgyCliUsageJson(JSON.stringify({ signed_in: false })), null);
+  assert.equal(parseAgyCliUsageJson(JSON.stringify({ authenticated: false })), null);
+  assert.equal(parseAgyCliUsageJson('prefix noise {"tier":"pro"} suffix')?.account?.plan, "pro");
+
+  try {
+    // Missing binary: the runner answers null, the helper degrades to null.
+    setAgyUsageRunnerForTest({
+      exec: async (executable, args) => {
+        assert.equal(executable, "agy");
+        assert.deepEqual(args, ["usage", "--json"]);
+        return null;
+      },
+    });
+    assert.equal(await readAgyCliUsage(), null);
+
+    // Non-JSON CLI output (e.g. an error banner) reads as null.
+    setAgyUsageRunnerForTest({
+      exec: async () => ({ stdout: "working offline…", stderr: "", code: 1 }),
+    });
+    assert.equal(await readAgyCliUsage(), null);
+
+    // A real snapshot flows through, including an explicit executable.
+    setAgyUsageRunnerForTest({
+      exec: async (executable) =>
+        executable === "agy"
+          ? { stdout: JSON.stringify({ tier: "pro", rate_limits: [{ used_percent: 42, window_minutes: 300 }] }), stderr: "", code: 0 }
+          : null,
+    });
+    const usage = await readAgyCliUsage({ executable: "agy" });
+    assert.equal(usage?.account?.plan, "pro");
+    assert.equal(usage?.rate_limits[0]?.rate_limit_type, "five_hour", "unnamed windows fall back to the semantic bucket");
+  } finally {
+    setAgyUsageRunnerForTest(null);
+  }
+});
+
+test("getThreadAccount answers from local sources for stopped threads (AGY CLI / transcript rate limits)", async () => {
+  const { db, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const homeDir = mkdtempSync(join(tmpdir(), "sdk-caps-off-acct-"));
+  const manager = new ThreadManager(db, { liveFrameIntervalMs: 0, homeDir });
+  try {
+    // Codex observed thread whose transcript still carries rate limits.
+    const codexTranscript = join(homeDir, "codex.jsonl");
+    writeFileSync(
+      codexTranscript,
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: "2026-12-16T01:00:00Z",
+        payload: {
+          type: "token_count",
+          info: null,
+          rate_limits: { primary: { used_percent: 55, resets_at: 1_800_000_000 } },
+        },
+      }),
+    );
+    const codexThread = insertThread(db, {
+      project_id: null,
+      name: "codex-off",
+      kind: "external",
+      origin: "observed",
+      runtime: "codex",
+      workdir: join(homeDir, "repo"),
+      transcript_path: codexTranscript,
+    });
+    const codexAccount = await manager.getThreadAccount(codexThread.id);
+    assert.equal(codexAccount.supported, true, "a stopped thread with transcript rate limits still answers");
+    assert.equal(codexAccount.account, null);
+    assert.deepEqual(
+      codexAccount.rate_limits.map((r) => [r.rate_limit_type, r.utilization]),
+      [["codex_primary", 55]],
+    );
+
+    // A Claude transcript without rate limits stays unsupported.
+    const claudeTranscript = join(homeDir, "claude.jsonl");
+    writeFileSync(
+      claudeTranscript,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-16T01:00:00Z",
+        message: { model: "claude-opus-4-7", usage: { input_tokens: 1000, output_tokens: 100 } },
+      }),
+    );
+    const claudeThread = insertThread(db, {
+      project_id: null,
+      name: "claude-off",
+      kind: "external",
+      origin: "observed",
+      runtime: "claude",
+      workdir: join(homeDir, "repo"),
+      transcript_path: claudeTranscript,
+    });
+    const claudeAccount = await manager.getThreadAccount(claudeThread.id);
+    assert.equal(claudeAccount.supported, false);
+
+    // Antigravity stopped thread: the injected AGY CLI reader answers.
+    const agyThread = insertThread(db, {
+      project_id: null,
+      name: "agy-off",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: join(homeDir, "repo"),
+    });
+    const agyManager = new ThreadManager(db, {
+      liveFrameIntervalMs: 0,
+      homeDir,
+      agyUsageReader: async () => ({
+        account: { auth_mode: "agy", plan: "pro" },
+        rate_limits: [
+          { status: "allowed", rate_limit_type: "five_hour", utilization: 42, resets_at: null, window_duration_mins: 300 },
+        ],
+        usage: { requests: 12 },
+        credits: { has_credits: true, unlimited: false, balance: "3.20" },
+      }),
+    });
+    const agyAccount = await agyManager.getThreadAccount(agyThread.id);
+    assert.equal(agyAccount.supported, true);
+    assert.equal(agyAccount.account?.plan, "pro");
+    assert.equal(agyAccount.rate_limits[0]?.rate_limit_type, "five_hour");
+    assert.equal((agyAccount.usage as { requests: number } | null)?.requests, 12);
+    assert.deepEqual(agyAccount.credits, { has_credits: true, unlimited: false, balance: "3.20" });
+
+    // Without a CLI snapshot the AGY thread reads as unsupported.
+    const agyEmpty = await manager.getThreadAccount(agyThread.id);
+    assert.equal(agyEmpty.supported, false, "the real runner never spawns under tests");
+
+    await manager.shutdown();
+    await agyManager.shutdown();
+  } finally {
+    cleanup();
+    rmSync(homeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("Claude multi-call turn preserves streamed request occupancy instead of the cumulative result usage", () => {
+  const t0 = "2026-12-15T00:00:00.000Z";
+  // The main loop streamed ~90K of per-request occupancy (message_start).
+  const streamed = contextUsageFromStreamEvent(
+    {
+      type: "message_start",
+      message: {
+        usage: { input_tokens: 1500, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500, output_tokens: 1 },
+      },
+    },
+    null,
+    t0,
+  )!;
+  assert.equal(streamed.total_tokens, 90_001);
+
+  // The final result of a 4-request tool loop reports the SUM (360K), which is
+  // session consumption, not window occupancy.
+  const preserved = contextUsageFromResult(
+    {
+      num_turns: 4,
+      usage: { input_tokens: 6_000, output_tokens: 3_500, cache_read_input_tokens: 348_000, cache_creation_input_tokens: 2_500 },
+      total_cost_usd: 0.52,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    },
+    streamed,
+    "claude-opus-4-6",
+    t0,
+    { preserveRequestOccupancy: true },
+  )!;
+  assert.equal(preserved.total_tokens, 90_001, "the tool-loop sum must not spike the gauge");
+  assert.equal(preserved.input_tokens, 1500);
+  assert.equal(preserved.cache_read_tokens, 87_000);
+  assert.equal(preserved.percent_used, 45);
+  assert.equal(preserved.context_window, 200_000, "the window from modelUsage still refreshes");
+  assert.equal(preserved.total_cost_usd, 0.52, "the session cost still refreshes");
+  assert.equal(preserved.cumulative_tokens, 360_000, "the turn total is recorded as cumulative");
+
+  // Each turn reports its OWN total, so the session cumulative accumulates
+  // turn over turn (a smaller follow-up turn still adds its tokens).
+  const smallerTurn = contextUsageFromResult(
+    { num_turns: 2, usage: { input_tokens: 500, output_tokens: 100, cache_read_input_tokens: 80_000 } },
+    preserved,
+    "claude-opus-4-6",
+    t0,
+    { preserveRequestOccupancy: true },
+  )!;
+  assert.equal(smallerTurn.cumulative_tokens, 440_600);
+  assert.equal(smallerTurn.total_tokens, 90_001);
+
+  // Single-call (or non-streaming) turns keep populating occupancy from rec.usage.
+  const single = contextUsageFromResult(
+    { usage: { input_tokens: 1500, output_tokens: 400, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500 } },
+    null,
+    "claude-opus-4-6",
+    t0,
+  )!;
+  assert.equal(single.total_tokens, 90_400);
+  assert.equal(single.cumulative_tokens, undefined);
 });
 
 test("Claude adapter normalizes usage, rate-limit and tool-progress frames without persisting high-frequency data", () => {
@@ -633,11 +1153,39 @@ test("Codex outputDelta, tokenUsage and agentMessage deltas normalize to ephemer
     },
   })!;
   assert.equal(viaAdapter.ephemeral, true);
-  // Occupancy is the last request's context; the running total is reported separately.
-  assert.equal(viaAdapter.usage?.total_tokens, 62_000);
-  assert.equal(viaAdapter.usage?.percent_used, 31);
+  // Occupancy is the last request's context; the running total is reported
+  // separately. `inputTokens` already contains the cached share, so the
+  // fallback total is input+output and never adds the cache on top.
+  assert.equal(viaAdapter.usage?.total_tokens, 2_000);
+  assert.equal(viaAdapter.usage?.percent_used, 1);
   assert.equal(viaAdapter.usage?.cumulative_tokens, 250_000);
   assert.equal(viaAdapter.usage?.cache_read_tokens, 60_000);
+
+  // Official App-Server v2 shape: nested `last` / `total` breakdowns.
+  const v2Usage = codexAdapter.normalizeNotification("thread/tokenUsage/updated", {
+    threadId: "th-1",
+    tokenUsage: {
+      last: { inputTokens: 88_721, cachedInputTokens: 83_328, outputTokens: 275, totalTokens: 88_996 },
+      total: { inputTokens: 1_200_000, outputTokens: 34_000, totalTokens: 1_234_000 },
+      modelContextWindow: 272_000,
+    },
+  })!;
+  assert.equal(v2Usage.usage?.total_tokens, 88_996);
+  assert.equal(v2Usage.usage?.percent_used, 32.7);
+  assert.equal(v2Usage.usage?.cumulative_tokens, 1_234_000);
+  assert.equal(v2Usage.usage?.context_window, 272_000);
+  assert.equal(v2Usage.usage?.cache_read_tokens, 83_328);
+
+  // v2 without per-request totalTokens: cached tokens are inside input, never added twice.
+  const v2Fallback = normalizeCodexNotification("thread/tokenUsage/updated", {
+    tokenUsage: {
+      last: { inputTokens: 88_721, cachedInputTokens: 83_328, outputTokens: 275 },
+      total: { totalTokens: 1_234_000 },
+      modelContextWindow: 272_000,
+    },
+  })!;
+  assert.equal(v2Fallback.payload.totalTokens, 88_996, "input+output, not input+cached+output");
+  assert.equal(v2Fallback.payload.cumulativeTokens, 1_234_000);
 
   const cmdDone = normalizeCodexNotification("item/completed", {
     item: { type: "commandExecution", id: "item-cmd", command: "ls", exitCode: 0, aggregatedOutput: "secret output" },
@@ -839,6 +1387,80 @@ test("ClaudeSdkConnection enables partial messages + file checkpointing, forward
     const sent = mock.userMessages()[0];
     assert.equal(sent.uuid, started.userMessageId);
     assert.equal(sent.message.content, "hi", "a text-only turn keeps the plain string form");
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("ClaudeSdkConnection keeps streamed occupancy when multi-tool results report cumulative usage", async () => {
+  const mock = createMockSdk();
+  const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    { onNotification: (method, params) => notifications.push({ method, params: params as Record<string, unknown> }) },
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+
+    // Turn 1: the stream reports ~90K occupancy, then a 4-request tool loop
+    // finishes with a 360K cumulative result — the gauge must stay at 90K.
+    await conn.request("turn/start", { text: "fix the bug" });
+    mock.push({
+      type: "stream_event",
+      event: {
+        type: "message_start",
+        message: {
+          usage: { input_tokens: 1500, cache_read_input_tokens: 87_000, cache_creation_input_tokens: 1500, output_tokens: 1 },
+        },
+      },
+    });
+    mock.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+      num_turns: 4,
+      usage: { input_tokens: 6_000, output_tokens: 3_500, cache_read_input_tokens: 348_000, cache_creation_input_tokens: 2_500 },
+      total_cost_usd: 0.52,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    });
+    const first = await waitFor(
+      () => notifications.find((n) => n.method === "claude/result"),
+      "first result",
+    );
+    const firstUsage = first.params.context_usage as {
+      total_tokens: number;
+      percent_used: number;
+      cumulative_tokens?: number;
+      total_cost_usd?: number;
+      context_window: number | null;
+    };
+    assert.equal(firstUsage.total_tokens, 90_001, "the cumulative tool-loop sum must not spike the gauge");
+    assert.equal(firstUsage.percent_used, 45);
+    assert.equal(firstUsage.cumulative_tokens, 360_000);
+    assert.equal(firstUsage.total_cost_usd, 0.52);
+    assert.equal(firstUsage.context_window, 200_000);
+
+    // Turn 2 (no stream frames this time): num_turns > 1 over a real prior
+    // snapshot still preserves the occupancy.
+    await conn.request("turn/start", { text: "and test it" });
+    mock.push({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done again",
+      num_turns: 3,
+      usage: { input_tokens: 4_000, output_tokens: 2_000, cache_read_input_tokens: 230_000, cache_creation_input_tokens: 1_000 },
+      total_cost_usd: 0.9,
+      modelUsage: { "claude-opus-4-6": { contextWindow: 200_000 } },
+    });
+    await waitFor(() => notifications.filter((n) => n.method === "claude/result").length === 2, "second result");
+    const second = notifications.filter((n) => n.method === "claude/result")[1];
+    const secondUsage = second.params.context_usage as { total_tokens: number; cumulative_tokens?: number };
+    assert.equal(secondUsage.total_tokens, 90_001, "num_turns > 1 preserves the last real occupancy too");
+    assert.equal(secondUsage.cumulative_tokens, 597_000, "each turn's own total accumulates (360K + 237K)");
   } finally {
     conn.close();
     await conn.exited;
@@ -1281,9 +1903,9 @@ test("executor publishes Codex command output as bounded snapshots and attaches 
 
     const usage = await manager.getContextUsage(thread.id);
     assert.equal(usage.supported, true, "engines without a usage query still report what notifications carried");
-    assert.equal(usage.usage?.total_tokens, 5500);
+    assert.equal(usage.usage?.total_tokens, 1500, "input+output; the cached share is already inside input");
     assert.equal(usage.usage?.cumulative_tokens, 9000);
-    assert.equal(usage.usage?.percent_used, 2.8);
+    assert.equal(usage.usage?.percent_used, 0.8);
     assert.equal(
       (await manager.getContextUsage(thread.id)).usage?.updated_at,
       usage.usage?.updated_at,
@@ -1291,6 +1913,125 @@ test("executor publishes Codex command output as bounded snapshots and attaches 
     );
   } finally {
     unsubscribe();
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("executor regauges the usage percent when window and occupancy arrive in separate Codex frames", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const codex = codexFakeAdapter();
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "codex-usage", workdir: dataDir });
+    await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => codex.handlers(), "codex handlers");
+    const handlers = codex.handlers()!;
+    handlers.onNotification?.("turn/started", { threadId: "cx-1", turnId: "turn-1" });
+
+    // Frame 1 carries occupancy + window; frame 2 only a bigger occupancy, so
+    // the previously known window must survive and the gauge be recomputed.
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 80_000, outputTokens: 4_000, totalTokens: 84_000 },
+        modelContextWindow: 260_000,
+      },
+    });
+    let usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000);
+    assert.equal(usage.usage?.context_window, 260_000);
+    assert.equal(usage.usage?.percent_used, 32.3);
+
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 150_000, outputTokens: 6_000, totalTokens: 156_000 },
+      },
+    });
+    usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 156_000);
+    assert.equal(usage.usage?.context_window, 260_000, "an unknown window keeps the last known one");
+    assert.equal(usage.usage?.percent_used, 60, "the gauge is recomputed from the merged pair");
+
+    handlers.onNotification?.("turn/completed", { threadId: "cx-1", turn: { id: "turn-1", status: "completed" } });
+    await waitFor(
+      () => listThreadRuns(db, thread.id).find((x) => x.state === "completed"),
+      "codex run",
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+});
+
+test("executor keeps real occupancy and model when a Codex frame carries only the window or cumulative total", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const codex = codexFakeAdapter();
+  // The stock adapter never names the model; make the FIRST usage frame
+  // report one so a later model-less frame can be seen not erasing it.
+  const baseNormalize = codex.adapter.normalizeNotification.bind(codex.adapter);
+  let modelReported = false;
+  codex.adapter.normalizeNotification = (method, params) => {
+    const normalized = baseNormalize(method, params);
+    if (normalized?.usage && !modelReported) {
+      modelReported = true;
+      return { ...normalized, usage: { ...normalized.usage, model: "gpt-5.4" } };
+    }
+    return normalized;
+  };
+  const manager = new ThreadManager(db, {
+    adapters: { codex: codex.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir,
+  });
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "codex", name: "codex-partial-usage", workdir: dataDir });
+    await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => codex.handlers(), "codex handlers");
+    const handlers = codex.handlers()!;
+    handlers.onNotification?.("turn/started", { threadId: "cx-1", turnId: "turn-1" });
+
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: {
+        lastTokenUsage: { inputTokens: 80_000, outputTokens: 4_000, totalTokens: 84_000 },
+        modelContextWindow: 260_000,
+      },
+    });
+    let usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000);
+    assert.equal(usage.usage?.model, "gpt-5.4");
+
+    // Window/cumulative-only frame (no per-request usage): the adapter's
+    // required-but-zero occupancy must not wipe the real reading; the new
+    // window regauges the preserved tokens.
+    handlers.onNotification?.("thread/tokenUsage/updated", {
+      threadId: "cx-1",
+      turnId: "turn-1",
+      tokenUsage: { total: { totalTokens: 9_000 }, modelContextWindow: 200_000 },
+    });
+    usage = await manager.getContextUsage(thread.id);
+    assert.equal(usage.usage?.total_tokens, 84_000, "a partial frame cannot zero real occupancy");
+    assert.equal(usage.usage?.input_tokens, 80_000, "per-request counters survive too");
+    assert.equal(usage.usage?.context_window, 200_000);
+    assert.equal(usage.usage?.percent_used, 42, "84K regauged against the new 200K window");
+    assert.equal(usage.usage?.cumulative_tokens, 9_000);
+    assert.equal(usage.usage?.model, "gpt-5.4", "an unreported model keeps the last known one");
+
+    handlers.onNotification?.("turn/completed", { threadId: "cx-1", turn: { id: "turn-1", status: "completed" } });
+    await waitFor(
+      () => listThreadRuns(db, thread.id).find((x) => x.state === "completed"),
+      "codex run",
+    );
+  } finally {
     await manager.shutdown();
     cleanup();
   }
@@ -1473,6 +2214,265 @@ test("compact uses the Codex control RPC, runs Claude /compact as a real turn, a
   } finally {
     await codexManager.shutdown();
     codexDb.cleanup();
+  }
+});
+
+test("session/reinitialize refreshes init metadata (models with context windows, commands) and degrades on older CLIs", async () => {
+  const mock = createMockSdk();
+  const conn = new ClaudeSdkConnection(
+    { executable: "claude", args: [], env: {}, cwd: process.cwd() },
+    {},
+    async () => mock.queryFn,
+  );
+  try {
+    await conn.request("initialize");
+
+    mock.answer("reinitialize", {
+      commands: [{ name: "review", description: "Review stuff", argumentHint: "" }],
+      agents: [],
+      models: [{ value: "claude-opus-4-6", displayName: "Opus", contextWindow: 200_000 }],
+      output_style: "default",
+      available_output_styles: ["default"],
+      account: { email: "dev@example.com" },
+    });
+    assert.deepEqual(await conn.request("session/reinitialize"), { ok: true });
+    assert.equal(mock.calls("reinitialize").length, 1);
+
+    // The fresh init payload refreshed the model and command caches.
+    const models = (await conn.request("session/models")) as {
+      models: string[];
+      modelOptions: CliModelOption[];
+      activeModel: string | null;
+    };
+    assert.deepEqual(models.models, ["claude-opus-4-6"]);
+    assert.deepEqual(models.modelOptions, [{ id: "claude-opus-4-6", name: "Opus", context_window: 200_000 }]);
+    mock.drop("supportedCommands");
+    const commands = (await conn.request("commands/list")) as { commands: Array<{ name: string }> };
+    assert.deepEqual(commands.commands.map((c) => c.name), ["review"]);
+
+    // Older CLI without the control method: an explicit SDK_UNSUPPORTED answer.
+    mock.drop("reinitialize");
+    await assert.rejects(
+      () => conn.request("session/reinitialize"),
+      (err: unknown) => (err as { code?: string }).code === "SDK_UNSUPPORTED",
+    );
+  } finally {
+    conn.close();
+    await conn.exited;
+  }
+});
+
+test("reinitializeThread runs the live Claude control method, guards active turns and degrades when unsupported", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  const mock = createMockSdk();
+  const manager = makeSdkManager(db, mock, { dataDir });
+  resetLiveEventBusForTest();
+  try {
+    const thread = await manager.createAndStartThread({ runtime: "claude", name: "reinit", workdir: dataDir });
+
+    // While a turn runs, reinitialize must wait.
+    const busy = await manager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => mock.userMessages().length === 1, "prompt");
+    await assert.rejects(
+      () => manager.reinitializeThread(thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+    );
+    mock.push({ type: "result", subtype: "success", is_error: false, result: "ok" });
+    await waitFor(() => listThreadRuns(db, thread.id).find((x) => x.id === busy.run!.id)?.state === "completed", "busy run");
+
+    // Happy path: the adapter answer carries the shared wire shape.
+    const res = await manager.reinitializeThread(thread.id);
+    assert.deepEqual(res, {
+      thread_id: thread.id,
+      supported: true,
+      ok: true,
+      message: "已重载 Claude 会话配置（reinitialize）",
+    });
+    assert.equal(mock.calls("reinitialize").length, 1);
+
+    // Older CLI: the runtime advertises the adapter but the CLI refuses it.
+    mock.drop("reinitialize");
+    const legacy = await manager.reinitializeThread(thread.id);
+    assert.equal(legacy.supported, true);
+    assert.equal(legacy.ok, false);
+    assert.match(legacy.message ?? "", /不支持会话重载/);
+
+    // A stopped session has no live query to re-initialize.
+    await manager.stopThread(thread.id);
+    const stopped = await manager.reinitializeThread(thread.id);
+    assert.deepEqual(
+      { ...stopped, message: stopped.message ?? "" },
+      { thread_id: thread.id, supported: false, ok: false, message: "会话未运行，无法重载会话配置" },
+    );
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+
+  // A live runtime whose adapter lacks reinitialize (Codex) answers unsupported.
+  const codexDb = makeDb();
+  const codex = codexFakeAdapter();
+  const codexManager = new ThreadManager(codexDb.db, {
+    adapters: { codex: codex.adapter },
+    dataDir: codexDb.dataDir,
+  });
+  try {
+    const thread = await codexManager.createAndStartThread({ runtime: "codex", name: "reinit-codex", workdir: codexDb.dataDir });
+    const res = await codexManager.reinitializeThread(thread.id);
+    assert.equal(res.supported, false);
+    assert.equal(res.ok, false);
+    assert.match(res.message ?? "", /不支持会话重载/);
+  } finally {
+    await codexManager.shutdown();
+    codexDb.cleanup();
+  }
+});
+
+test("compactAgyConversation rejects flag-shaped ids, always passes --yes, and maps CLI outcomes", async () => {
+  const runs: Array<{ executable: string; args: string[]; opts?: { timeoutMs?: number } }> = [];
+  const runner = {
+    exec: async (executable: string, args: string[], opts?: { timeoutMs?: number }) => {
+      runs.push({ executable, args, opts });
+      return { stdout: "compacted", stderr: "", code: 0 } as const;
+    },
+  };
+
+  // A leading `-` (or any non-token shape) can never inject CLI flags: the
+  // runner is not even reached.
+  for (const bad of ["--delete-backups", "-y", "", "  ", "a b", "a/b", "x".repeat(129)]) {
+    const res = await compactAgyConversation(bad, { runner });
+    assert.equal(res.ok, false, `${bad} must be refused`);
+    assert.match(res.message, /无效的 Antigravity 会话 ID/);
+  }
+  assert.equal(runs.length, 0, "an invalid id never spawns the CLI");
+
+  // Happy path: exactly `conversations compact --yes <id>` with a bounded 30s timeout.
+  const ok = await compactAgyConversation("conv-7f:2a.b", { runner, executable: "agy-custom" });
+  assert.deepEqual(ok, { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" });
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0]!.args, ["conversations", "compact", "--yes", "conv-7f:2a.b"]);
+  assert.equal(runs[0]!.opts?.timeoutMs, 30_000);
+  assert.equal(runs[0]!.executable, "agy-custom");
+  // Default executable resolves to the same fallback as the usage reader.
+  await compactAgyConversation("conv-1", { runner });
+  assert.equal(runs[1]!.executable, "agy");
+
+  // A non-zero exit surfaces the CLI's own error line; a missing binary answers null.
+  const failed = await compactAgyConversation("conv-2", {
+    runner: { exec: async () => ({ stdout: "", stderr: "Error: conversation is active\nsecond line", code: 1 }) },
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.message, "Antigravity 会话压缩失败：second line");
+  const missing = await compactAgyConversation("conv-3", {
+    runner: { exec: async () => null },
+  });
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /无法运行 Antigravity CLI/);
+
+  // Without an injected runner the real one never spawns under tests.
+  const guarded = await compactAgyConversation("conv-4");
+  assert.equal(guarded.ok, false);
+  assert.match(guarded.message, /不执行/);
+});
+
+test("compactThread compacts stopped and live Antigravity threads through the AGY CLI runner", async () => {
+  const { db, dataDir, cleanup } = makeDb();
+  resetLiveEventBusForTest();
+  const compacts: Array<[string, { executable?: string } | undefined]> = [];
+  const manager = new ThreadManager(db, {
+    liveFrameIntervalMs: 0,
+    dataDir,
+    agyCompactRunner: async (conversationId, opts) => {
+      compacts.push([conversationId, opts]);
+      return { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" };
+    },
+  });
+  try {
+    // A stopped/observed thread with a provider conversation id still compacts.
+    const stopped = insertThread(db, {
+      project_id: null,
+      name: "agy-stopped",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: join(dataDir, "repo"),
+      provider_thread_id: "agy-conv-stopped",
+    });
+    const res = await manager.compactThread(stopped.id);
+    assert.deepEqual(res, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.equal(compacts.length, 1);
+    assert.equal(compacts[0]![0], "agy-conv-stopped");
+    assert.equal(typeof compacts[0]![1]?.executable, "string", "the resolved runtime executable rides along");
+    assert.ok(
+      listThreadEvents(db, stopped.id).some((e) => e.type === "status" && e.payload.phase === "compact"),
+      "a successful compact appends a durable status event",
+    );
+
+    // Without a conversation id there is nothing to hand the CLI.
+    const noId = insertThread(db, {
+      project_id: null,
+      name: "agy-no-id",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      workdir: join(dataDir, "repo"),
+    });
+    assert.deepEqual(await manager.compactThread(noId.id), {
+      supported: false,
+      message: "当前 Antigravity 会话缺少会话 ID，无法压缩",
+    });
+    assert.equal(compacts.length, 1, "no CLI call without an id");
+  } finally {
+    await manager.shutdown();
+    cleanup();
+  }
+
+  // A live AGY session compacts by its provider thread id and refuses mid-turn.
+  const agyDb = makeDb();
+  const agy = agyFakeAdapter();
+  const liveManager = new ThreadManager(agyDb.db, {
+    adapters: { antigravity: agy.adapter },
+    liveFrameIntervalMs: 0,
+    dataDir: agyDb.dataDir,
+    agyCompactRunner: async (conversationId) =>
+      conversationId === "agy-conv-live"
+        ? { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" }
+        : { ok: false, message: "unknown conversation" },
+  });
+  try {
+    const thread = await liveManager.createAndStartThread({
+      runtime: "antigravity",
+      name: "agy-live",
+      workdir: agyDb.dataDir,
+    });
+    await liveManager.enqueuePrompt(thread.id, { prompt: "work" });
+    await waitFor(() => agy.requests().includes("acp/turn_start"), "turn start");
+    await assert.rejects(
+      () => liveManager.compactThread(thread.id),
+      (e: Error & { statusCode?: number }) => e.statusCode === 409,
+      "an active AGY turn must not compact concurrently",
+    );
+
+    // Turn completes: the live session's provider thread id reaches the CLI.
+    agy.handlers()!.onNotification?.("acp/turn_completed", { turnId: "turn-1", status: "completed" });
+    await waitFor(
+      () => (listThreadRuns(agyDb.db, thread.id)[0]?.state === "completed" ? true : undefined),
+      "turn completion",
+    );
+    const done = await liveManager.compactThread(thread.id);
+    assert.deepEqual(done, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.ok(
+      listThreadEvents(agyDb.db, thread.id).some((e) => e.type === "status" && e.payload.phase === "compact"),
+    );
+  } finally {
+    await liveManager.shutdown();
+    agyDb.cleanup();
   }
 });
 
@@ -2737,6 +3737,46 @@ function makeTmpDir(prefix: string): { dataDir: string; cleanup: () => void } {
  * params from `requests()` / `params()`. The optional stubs shape the native
  * session-op responses (turn list, MCP inventory, fork result).
  */
+/**
+ * In-memory Antigravity adapter: one ACP session (`agy-conv-live`) whose
+ * turns complete only when the test pushes `acp/turn_completed`.
+ */
+function agyFakeAdapter() {
+  let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
+  const requests: string[] = [];
+  const adapter: RuntimeAdapter = {
+    ...antigravityAdapter,
+    defaultLaunch: (_db, spec) => ({ executable: "agy", args: ["acp"], env: {}, cwd: spec.workdir }),
+    spawnProcess: (_launch, rpcHandlers) => {
+      handlers = rpcHandlers;
+      let exited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exitedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        exited = r;
+      });
+      return {
+        child: { pid: 4300 },
+        conn: {
+          generation: 1,
+          handleChunk: () => {},
+          handleEnd: () => {},
+          close: () => exited({ code: 0, signal: "SIGTERM" }),
+          respond: () => {},
+          request: async (method: string) => {
+            requests.push(method);
+            if (method === "acp/session_new") return { sessionId: "agy-conv-live" };
+            if (method === "acp/turn_start") return { turnId: "turn-1" };
+            return {};
+          },
+        },
+        exited: exitedPromise,
+        stderrTail: () => "",
+        kill: () => exited({ code: 0, signal: "SIGTERM" }),
+      };
+    },
+  };
+  return { adapter, handlers: () => handlers, requests: () => requests };
+}
+
 function codexFakeAdapter(options: {
   turns?: string[];
   mcpServers?: unknown[];

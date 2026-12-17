@@ -465,11 +465,13 @@ test("Item 8: Codex account read + rate-limit notification fold into the shared 
   assert.equal(res!.account?.workspace, "Acme");
   assert.equal(res!.account?.auth_mode, "chatgpt");
   assert.equal(res!.rate_limits.length, 2);
+  // A reported window length maps the slots onto the semantic 5h/7d buckets
+  // shared with Claude, instead of the raw primary/secondary slot names.
   assert.deepEqual(
-    res!.rate_limits.map((r) => [r.rate_limit_type, r.status, r.utilization]),
+    res!.rate_limits.map((r) => [r.rate_limit_type, r.status, r.utilization, r.window_duration_mins]),
     [
-      ["codex_primary", "allowed", 42.5],
-      ["codex_secondary", "allowed_warning", 91],
+      ["five_hour", "allowed", 42.5, 300],
+      ["seven_day", "allowed_warning", 91, 10080],
     ],
   );
   assert.deepEqual(

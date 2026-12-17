@@ -13,7 +13,7 @@ import { spawnClaudeSdkProcess, type ClaudeSdkQueryFn } from "../core/managed-cl
 import { codexAdapter } from "../core/managed-codex/adapter.js";
 import { antigravityAdapter } from "../core/managed-acp/adapter.js";
 import { AcpStreamConnection } from "../core/managed-acp/connection.js";
-import type { RuntimeAdapter } from "../core/managed/adapter.js";
+import type { ManagedConnection, ManagedProcessLike, RuntimeAdapter } from "../core/managed/adapter.js";
 import { persistAttachment } from "../core/threads/attachments.js";
 
 const PNG_B64 =
@@ -89,6 +89,14 @@ function createMockSdk() {
         record("getContextUsage", [opts]);
         return answers.get("getContextUsage");
       },
+      accountInfo: async () => {
+        record("accountInfo", []);
+        return answers.get("accountInfo");
+      },
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async (opts: unknown) => {
+        record("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET", [opts]);
+        return answers.get("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET");
+      },
       mcpServerStatus: async () => answers.get("mcpServerStatus") ?? [],
       reconnectMcpServer: async (name: unknown) => record("reconnectMcpServer", [name]),
       toggleMcpServer: async (name: unknown, enabled: unknown) =>
@@ -124,6 +132,10 @@ function createMockSdk() {
           contents: [{ uri: String(uri), mimeType: "text/plain", text: "resource body" }],
         };
       },
+      reinitialize: async () => {
+        record("reinitialize", []);
+        return answers.get("reinitialize");
+      },
     });
     return query as never;
   };
@@ -146,6 +158,43 @@ function sdkAdapter(mock: ReturnType<typeof createMockSdk>): RuntimeAdapter {
     spawnProcess: (launch, handlers) =>
       spawnClaudeSdkProcess(launch, handlers, async () => mock.queryFn),
   };
+}
+
+/** In-memory Antigravity adapter: one ACP session (`agy-conv-live`). */
+function agyFakeAdapter() {
+  let handlers: { onNotification?: (method: string, params: unknown) => void } | null = null;
+  const requests: string[] = [];
+  const adapter: RuntimeAdapter = {
+    ...antigravityAdapter,
+    defaultLaunch: (_db, spec) => ({ executable: "agy", args: ["acp"], env: {}, cwd: spec.workdir }),
+    spawnProcess: (_launch, rpcHandlers) => {
+      handlers = rpcHandlers;
+      let exited!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exitedPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        exited = r;
+      });
+      return {
+        child: { pid: 4300 },
+        conn: {
+          generation: 1,
+          handleChunk: () => {},
+          handleEnd: () => {},
+          close: () => exited({ code: 0, signal: "SIGTERM" }),
+          respond: () => {},
+          request: async (method: string) => {
+            requests.push(method);
+            if (method === "acp/session_new") return { sessionId: "agy-conv-live" };
+            if (method === "acp/turn_start") return { turnId: "turn-1" };
+            return {};
+          },
+        },
+        exited: exitedPromise,
+        stderrTail: () => "",
+        kill: () => exited({ code: 0, signal: "SIGTERM" }),
+      };
+    },
+  };
+  return { adapter, handlers: () => handlers, requests: () => requests };
 }
 
 /** Subscribe to one SSE stream; `events` fills in as frames arrive and `done` settles when it closes. */
@@ -473,6 +522,48 @@ test("HTTP: context usage, compact, runtime MCP, skills reload, task stop and re
     assert.equal(limited.supported, true);
     assert.equal(limited.usage?.rate_limits.at(-1)?.utilization, 86);
 
+    // ---- account info merges accountInfo with the experimental usage snapshot ----
+    assert.equal((await fetch(`${baseUrl}/threads/missing/account`)).status, 404);
+    mock.answer("accountInfo", { email: "dev@example.com", organization: "acme", tokenSource: "oauth" });
+    mock.answer("usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET", {
+      session: { total_lines_added: 41, total_lines_removed: 7 },
+      subscription_type: "max",
+      rate_limits_available: true,
+      rate_limits: {
+        five_hour: { utilization: 42, utilization_precise: 42.7, resets_at: "2026-12-20T05:00:00.000Z" },
+        seven_day: { utilization: 7, resets_at: "2026-12-22T00:00:00.000Z" },
+        extra_usage: { is_enabled: true, monthly_limit: 50, used_credits: 12.5, utilization: 25 },
+      },
+    });
+    const account = await readJson<{
+      supported: boolean;
+      account: { email?: string; plan?: string } | null;
+      rate_limits: Array<{ rate_limit_type: string; utilization: number | null; window_duration_mins?: number }>;
+      extra_usage: { monthly_limit: number | null } | null;
+      session_diff: { lines_added: number; lines_removed: number } | null;
+    }>(await fetch(`${root}/account`));
+    assert.equal(account.supported, true);
+    assert.equal(account.account?.email, "dev@example.com");
+    assert.equal(account.account?.plan, "max");
+    assert.deepEqual(
+      account.rate_limits.map((r) => [r.rate_limit_type, r.utilization, r.window_duration_mins]),
+      [
+        ["five_hour", 42.7, 300],
+        ["seven_day", 7, 10080],
+      ],
+    );
+    assert.deepEqual(account.extra_usage, { is_enabled: true, monthly_limit: 50, used_credits: 12.5, utilization: 25 });
+    assert.deepEqual(account.session_diff, { lines_added: 41, lines_removed: 7 });
+
+    // Reset credits are a Codex-only surface: a live Claude thread reports
+    // unsupported instead of failing the request.
+    assert.equal((await post(`${baseUrl}/threads/missing/account/reset-credit`)).status, 404);
+    const reset = await readJson<{ supported: boolean; ok: boolean; message?: string | null }>(
+      await post(`${root}/account/reset-credit`),
+    );
+    assert.equal(reset.supported, false);
+    assert.equal(reset.ok, false);
+
     // ---- background task stop ----
     mock.push({ type: "system", subtype: "task_started", task_id: "bg-1", description: "audit" });
     assert.equal((await post(`${root}/tasks/${encodeURIComponent("bad id")}/stop`)).status, 400);
@@ -496,6 +587,84 @@ test("HTTP: context usage, compact, runtime MCP, skills reload, task stop and re
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("HTTP: Claude reinitialize maps the live control method; AGY compact serves idle and stopped conversations", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-reinit-"));
+  // Separate workdirs: one directory admits only one live writer thread.
+  const agyDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-reinit-agy-"));
+  const mock = createMockSdk();
+  const agy = agyFakeAdapter();
+  const compacts: Array<[string, { executable?: string } | undefined]> = [];
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: {
+      adapters: { claude: sdkAdapter(mock), antigravity: agy.adapter },
+      liveFrameIntervalMs: 0,
+      agyCompactRunner: async (conversationId, opts) => {
+        compacts.push([conversationId, opts]);
+        return { ok: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" };
+      },
+    },
+  });
+  const readJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
+  try {
+    // ---- Claude reinitialize ----
+    assert.equal((await post(`${baseUrl}/threads/missing/reinitialize`)).status, 404);
+    const thread = (await readJson<{ thread: { id: string } }>(
+      await post(`${baseUrl}/threads`, { runtime: "claude", name: "reinit", workdir: dataDir }),
+    )).thread;
+    const root = `${baseUrl}/threads/${thread.id}`;
+    const reinit = await readJson<{ thread_id: string; supported: boolean; ok: boolean; message?: string | null }>(
+      await post(`${root}/reinitialize`),
+    );
+    assert.deepEqual(reinit, {
+      thread_id: thread.id,
+      supported: true,
+      ok: true,
+      message: "已重载 Claude 会话配置（reinitialize）",
+    });
+    assert.equal(mock.calls.reinitialize.length, 1);
+
+    // A running turn is a conflict, not a silent queue.
+    await post(`${root}/prompt`, { prompt: "work" });
+    await waitFor(() => mock.userMessages.length === 1, "prompt delivered");
+    assert.equal((await post(`${root}/reinitialize`)).status, 409);
+    mock.push({ type: "result", subtype: "success", is_error: false, result: "ok" });
+
+    // ---- Antigravity compact ----
+    assert.equal((await post(`${baseUrl}/threads/missing/compact`)).status, 404);
+    const agyThread = (await readJson<{ thread: { id: string } }>(
+      await post(`${baseUrl}/threads`, { runtime: "antigravity", name: "agy", workdir: agyDir }),
+    )).thread;
+    const agyRoot = `${baseUrl}/threads/${agyThread.id}`;
+    assert.equal(compacts.length, 0, "thread startup alone never compacts");
+
+    // While the ACP turn runs, the CLI compaction is a conflict.
+    await post(`${agyRoot}/prompt`, { prompt: "work" });
+    await waitFor(() => agy.requests().includes("acp/turn_start"), "turn start");
+    assert.equal((await post(`${agyRoot}/compact`)).status, 409);
+    agy.handlers()!.onNotification?.("acp/turn_completed", { turnId: "turn-1", status: "completed" });
+
+    // Stopping the session keeps the conversation id: a stopped thread still compacts.
+    await post(`${agyRoot}/stop`);
+    const compact = await readJson<{ supported: boolean; message?: string }>(await post(`${agyRoot}/compact`));
+    assert.deepEqual(compact, {
+      supported: true,
+      message: "已触发 Antigravity 原生上下文压缩 (conversations compact)",
+    });
+    assert.equal(compacts.length, 1);
+    assert.equal(compacts[0]![0], "agy-conv-live", "the persisted provider conversation id reaches the CLI");
+    assert.equal(typeof compacts[0]![1]?.executable, "string", "the resolved runtime executable rides along");
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(agyDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -853,6 +1022,133 @@ test("HTTP: pass-1 routes — background tasks, agents/subagents, dynamic MCP, p
     assert.equal(prewarm.ok, true);
     assert.equal(prewarm.prewarmed, false);
     assert.match(prewarm.reason ?? "", /disabled under tests/);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test("HTTP: Codex account route serves semantic windows/credits and reset-credit consumes one", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-sdk-http-codex-acct-"));
+  const requests: Array<{ method: string; params: unknown }> = [];
+  const adapter: RuntimeAdapter = {
+    ...codexAdapter,
+    spawnProcess(): ManagedProcessLike {
+      let resolveExit!: (v: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => {
+        resolveExit = r;
+      });
+      const conn: ManagedConnection = {
+        generation: 1,
+        async request(method: string, params?: unknown) {
+          requests.push({ method, params });
+          switch (method) {
+            case "initialize":
+              return { userAgent: "codex-test/0.177.4" };
+            case "model/list":
+              return { data: [{ id: "gpt-5.4", isDefault: true }] };
+            case "thread/start":
+              return { thread: { id: "codex-thr-1" } };
+            case "account/read":
+              return {
+                account: { type: "chatgpt", email: "u@example.com", planType: "pro", workspaceName: null },
+              };
+            case "account/rateLimits/read":
+              return {
+                rateLimits: {
+                  limitId: "codex",
+                  primary: { usedPercent: 42.5, windowDurationMins: 300, resetsAt: 1_760_000_000 },
+                  secondary: { usedPercent: 91, windowDurationMins: 10080, resetsAt: 1_760_500_000 },
+                  credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+                  individualLimit: { limit: "$50", used: "$40", remainingPercent: 20, resetsAt: 1_760_600_000 },
+                  spendControlReached: false,
+                },
+                rateLimitResetCredits: { availableCount: 2, credits: [{ id: "credit-1" }] },
+              };
+            case "account/usage/read":
+              return { summary: { totalRequests: 12 } };
+            case "account/rateLimitResetCredit/consume":
+              return { outcome: "reset" };
+            default:
+              return {};
+          }
+        },
+        respond() {},
+        handleChunk() {},
+        handleEnd() {},
+        close() {
+          resolveExit({ code: 0, signal: null });
+        },
+      };
+      return {
+        child: { pid: 4242 },
+        conn,
+        exited,
+        stderrTail: () => "",
+        kill: () => resolveExit({ code: 0, signal: null }),
+      };
+    },
+  };
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    threadManagerOptions: { adapters: { codex: adapter }, liveFrameIntervalMs: 0 },
+  });
+  const readJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
+  try {
+    const thread = (
+      await readJson<{ thread: { id: string } }>(
+        await post(`${baseUrl}/threads`, { runtime: "codex", name: "codex-acct", workdir: dataDir }),
+      )
+    ).thread;
+    const root = `${baseUrl}/threads/${thread.id}`;
+
+    const account = await readJson<{
+      supported: boolean;
+      account: { email?: string; plan?: string } | null;
+      rate_limits: Array<{
+        rate_limit_type: string;
+        status: string;
+        utilization: number | null;
+        window_duration_mins?: number;
+        label?: string | null;
+      }>;
+      usage: Record<string, unknown> | null;
+      credits: { has_credits: boolean; balance: string | null } | null;
+      reset_credits: { available: number; redeemable?: boolean } | null;
+    }>(await fetch(`${root}/account`));
+    assert.equal(account.supported, true);
+    assert.equal(account.account?.email, "u@example.com");
+    assert.deepEqual(
+      account.rate_limits.map((r) => [r.rate_limit_type, r.status, r.utilization, r.label ?? null]),
+      [
+        ["five_hour", "allowed", 42.5, null],
+        ["seven_day", "allowed_warning", 91, null],
+        ["individual_primary", "allowed_warning", 80, "个人限额（$40/$50）"],
+      ],
+    );
+    assert.deepEqual(account.credits, { has_credits: true, unlimited: false, balance: "12.50" });
+    assert.deepEqual(account.reset_credits, { available: 2, redeemable: true });
+    assert.equal((account.usage as { summary?: { totalRequests?: number } } | null)?.summary?.totalRequests, 12);
+
+    const reset = await readJson<{
+      supported: boolean;
+      ok: boolean;
+      outcome?: string | null;
+      message?: string | null;
+    }>(await post(`${root}/account/reset-credit`));
+    assert.equal(reset.supported, true);
+    assert.equal(reset.ok, true);
+    assert.equal(reset.outcome, "reset");
+    assert.match(reset.message ?? "", /已消耗重置额度/);
+    const consumeReq = requests.find((r) => r.method === "account/rateLimitResetCredit/consume");
+    assert.ok(consumeReq, "the consume RPC was issued");
+    const consumeParams = consumeReq!.params as { idempotencyKey?: string };
+    assert.match(String(consumeParams.idempotencyKey), /^[0-9a-f-]{36}$/, "a fresh idempotency key rides the wire");
+    assert.equal("threadId" in consumeParams, false, "threadId is not part of the official params");
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -1,13 +1,20 @@
 import type { DB } from "../db.js";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import {
   splitModelEffort,
   type CodexAppSummary,
   type CodexConfigEdit,
   type CodexExperimentalFeature,
+  type CodexGatewayAuth,
+  type CodexModelProviderCapabilities,
+  type CodexModelProviderPatch,
+  type CodexModelProviderSummary,
   type CodexPermissionProfile,
   type CodexPluginSummary,
+  type CodexProviderSettings,
   type ElicitationAction,
+  type ProviderSessionSummary,
   type ProviderTurnItemEntry,
   type ProviderTurnSummary,
   type RuntimeHookEntry,
@@ -15,6 +22,7 @@ import {
   type RuntimeMcpServerState,
   type RuntimeMcpServerStatus,
   type RuntimeSkillInfo,
+  type ThreadAccountResponse,
   type ThreadAccountSummary,
   type ThreadElicitation,
   type ThreadRateLimitInfo,
@@ -39,7 +47,9 @@ import type {
   RuntimeAdapter,
   ServerRequestClassification,
 } from "../managed/adapter.js";
-import { normalizeNotification as normalizeCodexNotification, mergeFinalText } from "./events.js";
+import { normalizeNotification as normalizeCodexNotification, mergeFinalText, normalizeCodexThreadGoal } from "./events.js";
+import { parseCodexModelList, type CodexModelListEntry } from "../cli-probe.js";
+import { normalizeCodexRateLimitsResponse, normalizeCodexRateLimitWindow } from "./rate-limits.js";
 import { sanitizeApprovalPayload, type ApprovalKind } from "./approvals.js";
 
 const CLIENT_INFO = {
@@ -57,6 +67,131 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function cappedText(value: unknown, cap: number): string | undefined {
   return typeof value === "string" && value.trim() ? value.slice(0, cap) : undefined;
+}
+
+/**
+ * True when the app-server answered an RPC with "no such method" (JSON-RPC
+ * -32601 or its textual variants): the call is unsupported on that build, not
+ * failed, so callers degrade gracefully instead of surfacing an error.
+ */
+export function isUnsupportedCodexRpc(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as Error & { code?: unknown }).code;
+  if (code === -32601) return true;
+  return /unknown method|method not found|no such method/i.test(err.message);
+}
+
+/** Upper bound for one injected context payload (matches CLI paste guards). */
+const INJECT_TEXT_MAX_BYTES = 32 * 1024;
+
+/**
+ * Wrap plain text as the standard Responses API message item expected by
+ * `thread/inject_items`, capped so one inject cannot flood the context.
+ */
+export function codexInjectTextItems(text: string): Array<Record<string, unknown>> {
+  const buf = Buffer.from(text, "utf8");
+  let clipped = text;
+  if (buf.length > INJECT_TEXT_MAX_BYTES) {
+    // Back off past any UTF-8 continuation bytes so we never split a multi-byte character.
+    let end = INJECT_TEXT_MAX_BYTES;
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+    clipped = buf.subarray(0, end).toString("utf8");
+  }
+  return [
+    {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: clipped }],
+    },
+  ];
+}
+
+/** Project a Codex app-server `Thread` record onto the shared session summary. */
+function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = cappedText(raw.id, 128);
+  if (!id) return null;
+  const title = cappedText(raw.name ?? raw.title, 200);
+  const preview = cappedText(raw.preview, 500);
+  const git = isRecord(raw.gitInfo) ? raw.gitInfo : null;
+  const branch = cappedText(git?.branch, 200);
+  const cwd = cappedText(raw.cwd, 1024);
+  // Codex `Thread.createdAt`/`updatedAt` are Unix seconds; normalize to ms to match ProviderSessionSummary.
+  const stampMs = (v: unknown) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return 0;
+    return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
+  };
+  return {
+    session_id: id,
+    summary: title ?? preview ?? "",
+    last_modified: stampMs(raw.updatedAt) || stampMs(raw.createdAt),
+    ...(title ? { custom_title: title } : {}),
+    ...(preview ? { first_prompt: preview } : {}),
+    ...(branch ? { git_branch: branch } : {}),
+    ...(cwd ? { cwd } : {}),
+  };
+}
+
+/**
+ * Project a Codex `CustomGatewayAuth` onto the shared wire shape. `envKey` is
+ * the NAME of an environment variable; a raw secret never travels this path.
+ */
+function normalizeCodexGatewayAuth(raw: unknown): CodexGatewayAuth | null {
+  if (!isRecord(raw)) return null;
+  if (raw.mode === "none") return { mode: "none" };
+  if (raw.mode === "environmentVariable") {
+    const envKey = cappedText(raw.envKey, 256);
+    return envKey ? { mode: "environmentVariable", env_key: envKey } : null;
+  }
+  if (raw.mode === "externallyConfigured") {
+    const envKey = cappedText(raw.envKey, 256);
+    return { mode: "externallyConfigured", env_key: envKey ?? null };
+  }
+  return null;
+}
+
+/**
+ * Project a Codex `ProviderSettings` discriminated union onto the shared wire
+ * shape. Unknown or malformed settings degrade to the neutral `openai` entry so
+ * one bad row can never fail the whole provider list.
+ */
+function normalizeCodexProviderSettings(raw: unknown): CodexProviderSettings {
+  if (!isRecord(raw)) return { type: "openai" };
+  switch (raw.type) {
+    case "customGateway": {
+      const auth = normalizeCodexGatewayAuth(raw.auth);
+      return { type: "customGateway", ...(auth ? { auth } : {}) };
+    }
+    case "bedrock":
+      return {
+        type: "bedrock",
+        profile: cappedText(raw.profile, 256) ?? null,
+        region: cappedText(raw.region, 128) ?? null,
+      };
+    case "gcp":
+      return {
+        type: "gcp",
+        credential_file: cappedText(raw.credentialFile, 1024) ?? null,
+        location: cappedText(raw.location, 128) ?? null,
+        project_id: cappedText(raw.projectId, 256) ?? null,
+      };
+    default:
+      return { type: "openai" };
+  }
+}
+
+/** Project one `modelProvider/list` row onto the shared provider summary. */
+function normalizeCodexModelProvider(raw: unknown): CodexModelProviderSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = cappedText(raw.id, 128);
+  if (!id) return null;
+  return {
+    id,
+    name: cappedText(raw.name, 200) ?? id,
+    base_url: cappedText(raw.baseUrl, 2048) ?? null,
+    can_edit: raw.canEdit === true,
+    settings: normalizeCodexProviderSettings(raw.settings),
+  };
 }
 
 /** Map the app-server's connection state onto the shared runtime-neutral one. */
@@ -208,21 +343,17 @@ export const codexAdapter: RuntimeAdapter = {
   async discoverModels(conn) {
     try {
       const res = (await conn.request("model/list", {})) as {
-        data?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
-        models?: Array<{ id?: string; model?: string; slug?: string; isDefault?: boolean; hidden?: boolean }>;
+        data?: CodexModelListEntry[];
+        models?: CodexModelListEntry[];
       };
       const raw = Array.isArray(res?.data) ? res.data : Array.isArray(res?.models) ? res.models : [];
-      const models: string[] = [];
-      let activeModel: string | null = null;
-      for (const item of raw) {
-        if (item?.hidden) continue;
-        const id = (item?.model ?? item?.id ?? item?.slug ?? "").trim();
-        if (!id) continue;
-        models.push(id);
-        if (item.isDefault && !activeModel) activeModel = id;
-      }
-      if (models.length === 0 && !activeModel) return null;
-      return { models, activeModel };
+      const parsed = parseCodexModelList(raw);
+      if (parsed.models.length === 0 && !parsed.defaultModel) return null;
+      return {
+        models: parsed.models,
+        ...(parsed.modelOptions.length > 0 ? { modelOptions: parsed.modelOptions } : {}),
+        activeModel: parsed.defaultModel,
+      };
     } catch {
       return null;
     }
@@ -472,8 +603,65 @@ export const codexAdapter: RuntimeAdapter = {
     await conn.request("thread/name/set", { threadId, name });
   },
 
+  async archiveProviderSession(conn, threadId) {
+    try {
+      await conn.request("thread/archive", { threadId });
+      return true;
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return false;
+      throw err;
+    }
+  },
+
+  async unarchiveProviderSession(conn, threadId) {
+    try {
+      await conn.request("thread/unarchive", { threadId });
+      return true;
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return false;
+      throw err;
+    }
+  },
+
   async setSessionArchived(conn, threadId, archived) {
-    await conn.request(archived ? "thread/archive" : "thread/unarchive", { threadId });
+    const ok = await (archived
+      ? this.archiveProviderSession!(conn, threadId)
+      : this.unarchiveProviderSession!(conn, threadId));
+    if (!ok) {
+      throw new Error(`thread/${archived ? "" : "un"}archive is not supported by this app-server`);
+    }
+  },
+
+  async getProviderSessionInfo(conn, threadId, opts = {}) {
+    let info: ProviderSessionSummary | null;
+    try {
+      // Lightweight metadata read: turns hydrate through thread/turns/list.
+      const res = (await conn.request("thread/read", {
+        threadId,
+        includeTurns: false,
+      })) as { thread?: unknown };
+      info = codexThreadToSummary(res?.thread);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) return null;
+      throw err;
+    }
+    let sessions: ProviderSessionSummary[] | undefined;
+    try {
+      const list = (await conn.request("thread/list", {
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+        limit: 20,
+        useStateDbOnly: true,
+      })) as { data?: unknown };
+      const rows = Array.isArray(list?.data)
+        ? list.data
+            .map((t) => codexThreadToSummary(t))
+            .filter((s): s is ProviderSessionSummary => s !== null)
+        : [];
+      if (rows.length > 0) sessions = rows;
+    } catch {
+      // The sibling listing is supplemental metadata only.
+    }
+    return { info, ...(sessions ? { sessions } : {}) };
   },
 
   async deleteSession(conn, threadId) {
@@ -482,6 +670,39 @@ export const codexAdapter: RuntimeAdapter = {
 
   async revertThread(conn, threadId, beforeTurnId) {
     await conn.request("thread/revert", { threadId, beforeTurnId });
+  },
+
+  // ---- Native thread goal (thread/goal/get|set|clear) & context injection ----
+  async getGoal(conn, threadId) {
+    const res = (await conn.request("thread/goal/get", { threadId })) as { goal?: unknown };
+    return normalizeCodexThreadGoal(res?.goal);
+  },
+
+  async setGoal(conn, threadId, input) {
+    // The schema REQUIRES `origin: "user"` on every write: "Missing provenance
+    // does not supply user authorization", so it is stamped unconditionally.
+    const res = (await conn.request("thread/goal/set", {
+      threadId,
+      ...(input.objective !== undefined ? { objective: input.objective } : {}),
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.tokenBudget !== undefined ? { tokenBudget: input.tokenBudget } : {}),
+      origin: "user",
+    })) as { goal?: unknown };
+    const goal = normalizeCodexThreadGoal(res?.goal);
+    if (!goal) throw new Error("thread/goal/set returned no goal");
+    return goal;
+  },
+
+  async clearGoal(conn, threadId) {
+    const res = (await conn.request("thread/goal/clear", {
+      threadId,
+      origin: "user",
+    })) as { cleared?: boolean };
+    return res?.cleared !== false;
+  },
+
+  async injectItems(conn, threadId, items) {
+    await conn.request("thread/inject_items", { threadId, items });
   },
 
   async listTurns(conn, threadId) {
@@ -557,6 +778,8 @@ export const codexAdapter: RuntimeAdapter = {
           | null;
         userId?: string | null;
         requiresOpenaiAuth?: boolean;
+        credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+        rateLimitResetCredits?: { available?: number; redeemable?: boolean } | null;
       };
       const raw = accountRes?.account ?? null;
       const account: ThreadAccountSummary | null = raw
@@ -574,46 +797,96 @@ export const codexAdapter: RuntimeAdapter = {
           ? { auth_mode: "login_required" }
           : null;
 
-      const rateLimits: ThreadRateLimitInfo[] = [];
+      let rateLimits: ThreadRateLimitInfo[] = [];
+      let credits: NonNullable<ThreadAccountResponse["credits"]> | null = null;
+      let resetCredits: NonNullable<ThreadAccountResponse["reset_credits"]> | null = null;
       try {
         const limitsRes = (await conn.request("account/rateLimits/read", {
           threadId: providerThreadId,
-        })) as {
-          rateLimits?: {
-            limitId?: string | null;
-            primary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
-            secondary?: { usedPercent?: unknown; resetsAt?: unknown } | null;
-            rateLimitReachedType?: string | null;
+        })) as Record<string, unknown>;
+        rateLimits = normalizeCodexRateLimitsResponse(limitsRes);
+        // Official GetAccountRateLimitsResponse: `credits` and `individualLimit`
+        // live INSIDE the primary `rateLimits` snapshot (RateLimitSnapshot),
+        // `rateLimitResetCredits` (`{ availableCount, credits }`) top-level.
+        // The response halves are tolerated with fallbacks so older protocol
+        // vintages keep answering.
+        const snap = (limitsRes.rateLimits ?? null) as {
+          credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
+          individualLimit?: Record<string, unknown> | null;
+          spendControlReached?: boolean | null;
+        } | null;
+        const creditsRaw = (snap?.credits ?? limitsRes.credits ?? accountRes?.credits ?? null) as {
+          hasCredits?: boolean;
+          unlimited?: boolean;
+          balance?: string | null;
+        } | null;
+        if (creditsRaw && typeof creditsRaw === "object") {
+          credits = {
+            has_credits: creditsRaw.hasCredits === true,
+            unlimited: creditsRaw.unlimited === true,
+            balance:
+              typeof creditsRaw.balance === "string" && creditsRaw.balance ? creditsRaw.balance : null,
           };
-          ordinaryUsageAllowed?: boolean | null;
-        };
-        const snap = limitsRes?.rateLimits;
-        if (snap) {
-          const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
-          const reached = typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0;
-          const usageBlocked = limitsRes?.ordinaryUsageAllowed === false;
-          for (const slot of ["primary", "secondary"] as const) {
-            const win = snap[slot];
-            if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) {
-              continue;
+        }
+        const resetRaw = (limitsRes.rateLimitResetCredits ??
+          accountRes?.rateLimitResetCredits ??
+          null) as Record<string, unknown> | null;
+        const availableCount =
+          typeof resetRaw?.availableCount === "number" && Number.isFinite(resetRaw.availableCount) && resetRaw.availableCount >= 0
+            ? Math.floor(resetRaw.availableCount)
+            : typeof resetRaw?.available === "number" && Number.isFinite(resetRaw.available) && resetRaw.available >= 0
+              ? Math.floor(resetRaw.available)
+              : null;
+        if (availableCount !== null) {
+          resetCredits = {
+            available: availableCount,
+            redeemable:
+              resetRaw?.redeemable !== undefined ? resetRaw.redeemable === true : availableCount > 0,
+          };
+        }
+        const individual = (snap?.individualLimit ?? limitsRes.individualLimit ?? null) as Record<
+          string,
+          unknown
+        > | null;
+        if (individual && typeof individual === "object") {
+          // SpendControlLimitSnapshot: `{ limit, used, remainingPercent, resetsAt }`.
+          // An individual (per-user) usage limit renders as its own window; a
+          // legacy `usedPercent`-shaped payload keeps the generic window parser.
+          const legacyRow =
+            typeof individual.usedPercent === "number"
+              ? normalizeCodexRateLimitWindow(individual, { limitId: "individual", slot: "primary" })
+              : null;
+          const remainingPercent =
+            typeof individual.remainingPercent === "number" && Number.isFinite(individual.remainingPercent)
+              ? individual.remainingPercent
+              : null;
+          const resetsAtRaw =
+            typeof individual.resetsAt === "number" && Number.isFinite(individual.resetsAt) && individual.resetsAt > 0
+              ? individual.resetsAt
+              : null;
+          if (legacyRow) {
+            if (!rateLimits.some((r) => r.rate_limit_type === legacyRow.rate_limit_type)) {
+              rateLimits.push({ ...legacyRow, label: "个人限额" });
             }
-            const utilization = Math.max(0, Math.min(100, win.usedPercent));
-            const rawReset =
-              typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
-                ? win.resetsAt
+          } else if (remainingPercent !== null || resetsAtRaw !== null) {
+            const utilization =
+              remainingPercent !== null
+                ? Math.max(0, Math.min(100, 100 - remainingPercent))
                 : null;
-            const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
+            const used = typeof individual.used === "string" && individual.used ? individual.used : null;
+            const limit = typeof individual.limit === "string" && individual.limit ? individual.limit : null;
             rateLimits.push({
               status:
-                (reached && (snap.rateLimitReachedType === slot || utilization >= 100)) ||
-                (usageBlocked && utilization >= 100)
+                snap?.spendControlReached === true || (utilization ?? 0) >= 100
                   ? "rejected"
-                  : utilization >= 80
+                  : utilization !== null && utilization >= 80
                     ? "allowed_warning"
                     : "allowed",
-              rate_limit_type: `${limitId}_${slot}`,
+              rate_limit_type: "individual_primary",
               utilization,
-              resets_at: resetsAtMs,
+              resets_at:
+                resetsAtRaw !== null ? (resetsAtRaw < 1e12 ? resetsAtRaw * 1000 : resetsAtRaw) : null,
+              label: used && limit ? `个人限额（${used}/${limit}）` : "个人限额",
             });
           }
         }
@@ -632,13 +905,48 @@ export const codexAdapter: RuntimeAdapter = {
         // Optional surface on older app-servers.
       }
 
-      return { supported: true, account, rate_limits: rateLimits, usage };
+      return {
+        supported: true,
+        account,
+        rate_limits: rateLimits,
+        usage,
+        ...(credits ? { credits } : {}),
+        ...(resetCredits ? { reset_credits: resetCredits } : {}),
+      };
     } catch (err) {
       if (err instanceof Error && /account\/read|unknown method|not found/i.test(err.message)) {
         return null;
       }
       throw err;
     }
+  },
+
+  async consumeResetCredit(conn, _providerThreadId) {
+    // ConsumeAccountRateLimitResetCreditParams: `idempotencyKey` is REQUIRED
+    // (a retry with the same key never burns a second credit); `creditId`
+    // selects a specific credit and stays unset for "any". The response
+    // carries only an `outcome` enum — no `ok` boolean on the wire.
+    const res = (await conn.request("account/rateLimitResetCredit/consume", {
+      idempotencyKey: randomUUID(),
+    })) as { outcome?: string | null; ok?: boolean; message?: string | null } | null;
+    const outcome = typeof res?.outcome === "string" && res.outcome ? res.outcome : null;
+    if (outcome === "reset") {
+      return { ok: true, outcome, message: "已消耗重置额度并重置当前限额" };
+    }
+    if (outcome === "alreadyRedeemed") {
+      return { ok: true, outcome, message: "该重置额度已生效" };
+    }
+    if (outcome === "nothingToReset") {
+      return { ok: false, outcome, message: "当前没有可重置的限额窗口" };
+    }
+    if (outcome === "noCredit") {
+      return { ok: false, outcome, message: "当前账号没有可用的重置额度" };
+    }
+    return {
+      ok: res?.ok !== false,
+      ...(outcome ? { outcome } : {}),
+      ...(typeof res?.message === "string" && res.message ? { message: res.message } : {}),
+    };
   },
 
   async startReview(conn, providerThreadId, target: ThreadReviewTarget) {
@@ -1237,6 +1545,71 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
+  // ---- Model providers (modelProvider/list | default/set | config/write) ----
+  async listModelProviders(conn) {
+    const res = (await conn.request("modelProvider/list", {})) as {
+      defaultProviderId?: unknown;
+      canChangeDefault?: unknown;
+      data?: unknown;
+    };
+    const providers = (Array.isArray(res?.data) ? res.data : [])
+      .map((p) => normalizeCodexModelProvider(p))
+      .filter((p): p is CodexModelProviderSummary => p !== null);
+    // Capabilities ride a sibling RPC that older app-servers may not expose:
+    // failing or malformed capability reads degrade to null, never fail the list.
+    let capabilities: CodexModelProviderCapabilities | null = null;
+    try {
+      const caps = (await conn.request("modelProvider/capabilities/read", {})) as {
+        imageGeneration?: unknown;
+        webSearch?: unknown;
+      };
+      if (typeof caps?.imageGeneration === "boolean" && typeof caps?.webSearch === "boolean") {
+        capabilities = { image_generation: caps.imageGeneration, web_search: caps.webSearch };
+      }
+    } catch {
+      // Optional on builds without dynamic-provider capabilities.
+    }
+    return {
+      defaultProviderId: cappedText(res?.defaultProviderId, 128) ?? "",
+      canChangeDefault: res?.canChangeDefault === true,
+      providers,
+      capabilities,
+    };
+  },
+
+  async setDefaultModelProvider(conn, providerId) {
+    await conn.request("modelProvider/default/set", { providerId });
+  },
+
+  async writeModelProviderConfig(conn, patch: CodexModelProviderPatch) {
+    // The official ProviderSettingsPatch schema is additionalProperties: false,
+    // so only explicitly-present keys travel — omitted fields preserve the
+    // stored value, and an explicit null clears a nullable field.
+    let settings: Record<string, unknown>;
+    if (patch.type === "customGateway") {
+      settings = { type: "customGateway" };
+      if ("provider_id" in patch) settings.providerId = patch.provider_id ?? null;
+      if ("name" in patch && patch.name !== undefined) settings.name = patch.name;
+      if ("base_url" in patch) settings.baseUrl = patch.base_url ?? null;
+      if ("env_key" in patch) settings.envKey = patch.env_key ?? null;
+    } else if (patch.type === "bedrock") {
+      settings = { type: "bedrock", providerId: patch.provider_id };
+      if ("profile" in patch) settings.profile = patch.profile ?? null;
+      if ("region" in patch) settings.region = patch.region ?? null;
+    } else {
+      settings = { type: "gcp", providerId: "gcp" };
+      if ("credential_file" in patch) settings.credentialFile = patch.credential_file ?? null;
+      if ("location" in patch) settings.location = patch.location ?? null;
+      if ("project_id" in patch) settings.projectId = patch.project_id ?? null;
+    }
+    const res = (await conn.request("modelProvider/config/write", { settings })) as {
+      provider?: unknown;
+    };
+    const provider = normalizeCodexModelProvider(res?.provider);
+    if (!provider) throw new Error("modelProvider/config/write returned no provider");
+    return provider;
+  },
+
   respond(conn: AdapterConnection, rpcId, result) {
     conn.respond(rpcId, result);
   },
@@ -1275,6 +1648,51 @@ export const codexAdapter: RuntimeAdapter = {
       };
       return { kind: "elicitation", elicitation };
     }
+    if (method === "item/tool/call") {
+      const p = (params ?? {}) as Record<string, unknown>;
+      if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
+        return { kind: "refuse", reason: "thread mismatch" };
+      }
+      // A dynamic tool call only makes sense inside the turn that requested it.
+      if (!ctx.activeTurnId || (typeof p.turnId === "string" && p.turnId !== ctx.activeTurnId)) {
+        return { kind: "refuse", reason: "no matching active turn" };
+      }
+      const tool = typeof p.tool === "string" ? p.tool.trim() : "";
+      const callId = typeof p.callId === "string" ? p.callId.trim() : "";
+      if (!tool || tool.length > 256 || !callId || callId.length > 256) {
+        return { kind: "refuse", reason: "invalid dynamic tool call" };
+      }
+      // `arguments` arrives as a plain object in JSON-RPC, but stringified JSON
+      // is tolerated: parse it when it yields a plain object, else degrade to {}.
+      let args: Record<string, unknown>;
+      if (isRecord(p.arguments)) {
+        args = p.arguments;
+      } else if (typeof p.arguments === "string") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(p.arguments);
+        } catch {
+          parsed = null;
+        }
+        args = isRecord(parsed) ? parsed : {};
+      } else {
+        args = {};
+      }
+      return {
+        kind: "tool_call",
+        toolCall: {
+          callId,
+          tool,
+          namespace:
+            typeof p.namespace === "string" && p.namespace ? p.namespace.slice(0, 128) : null,
+          arguments: args,
+          turnId: typeof p.turnId === "string" ? p.turnId : null,
+          supportedResultFormat:
+            p.supportedResultFormat === "structuredContent" ? "structuredContent" : null,
+        },
+      };
+    }
+
     const kind: ApprovalKind | null =
       method === "item/commandExecution/requestApproval" ||
       method === "item/permissions/requestApproval"

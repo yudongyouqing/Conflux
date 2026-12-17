@@ -14,6 +14,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import {
   splitModelEffort,
+  type CliModelOption,
   type RuntimeAgentInfo,
   type RuntimeMcpPermissionMode,
   type RuntimeMcpResourceContent,
@@ -31,7 +32,13 @@ import type {
 } from "../managed/adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
+import { getToolRegistry } from "../tools.js";
+import { logger } from "../../log.js";
 import { claimPrewarmedClaude } from "./prewarm.js";
+import {
+  CONFLUX_SDK_MCP_SERVER_NAME,
+  createConfluxSdkMcpServer,
+} from "./sdk-mcp-bridge.js";
 import {
   contextUsageFromResult,
   contextUsageFromSdkQuery,
@@ -407,6 +414,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
   private interruptRequested = false;
   private cachedCommands: SlashCommand[] = [];
   private cachedModels: string[] = [];
+  private cachedModelOptions: CliModelOption[] = [];
   private stderrChunks: string[] = [];
   private pendingApprovals = new Map<string, PendingToolApproval>();
   private pendingElicitations = new Map<string, PendingElicitation>();
@@ -416,8 +424,12 @@ export class ClaudeSdkConnection implements ManagedConnection {
   >();
   /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
   private contextUsage: ThreadContextUsage | null = null;
+  /** True once this turn's main loop streamed per-request usage (message_start / message_delta). */
+  private sawStreamUsageInTurn = false;
   /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
   private userMessageByTurn = new Map<string, string>();
+  /** Teardown callback of the in-process SDK MCP tool bridge, when attached. */
+  private disposeSdkToolBridge: (() => void) | null = null;
 
   private resolveExited!: (res: { code: number | null; signal: NodeJS.Signals | null }) => void;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -446,10 +458,56 @@ export class ClaudeSdkConnection implements ManagedConnection {
     return this.stderrChunks.join("");
   }
 
+  /**
+   * Merge the in-process Conflux ToolRegistry bridge (`conflux_sdk_tools`,
+   * created via `createSdkMcpServer`) into the session's MCP server map so
+   * `enabled && expose_to_mcp` tools are callable without an external MCP hop.
+   * A user-defined server of the same name always wins, and any bridge failure
+   * only logs a warning — session startup must never break on the bridge.
+   */
+  private async mergeInProcessToolBridge(
+    mcpServers: ClaudeSdkOptions["mcpServers"],
+  ): Promise<ClaudeSdkOptions["mcpServers"]> {
+    if (this.launch.sdkOptions?.disableInProcessTools === true) return mcpServers;
+    const registry = getToolRegistry();
+    if (!registry) return mcpServers;
+    const merged: NonNullable<ClaudeSdkOptions["mcpServers"]> = { ...(mcpServers ?? {}) };
+    if (merged[CONFLUX_SDK_MCP_SERVER_NAME]) return mcpServers;
+    try {
+      const { config, dispose } = await createConfluxSdkMcpServer(registry, () =>
+        this.launch.sdkOptions?.confluxThreadId ?? this.observedSessionId ?? "claude-sdk",
+      );
+      if (this.closed) {
+        dispose();
+        return mcpServers;
+      }
+      this.teardownToolBridge();
+      merged[CONFLUX_SDK_MCP_SERVER_NAME] = config;
+      this.disposeSdkToolBridge = dispose;
+      return merged;
+    } catch (err) {
+      logger.warn({ err }, "claude sdk: failed to attach in-process tool bridge");
+      return mcpServers;
+    }
+  }
+
+  /** Detach the in-process tool bridge's registry listeners (idempotent). */
+  private teardownToolBridge(): void {
+    const dispose = this.disposeSdkToolBridge;
+    this.disposeSdkToolBridge = null;
+    try {
+      dispose?.();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+
   private async ensureQueryStarted(): Promise<ClaudeSdkQuery> {
     if (this.sdkQuery) return this.sdkQuery;
     const queryFn = await this.queryLoader();
-    const mcpServers = readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath);
+    const mcpServers = await this.mergeInProcessToolBridge(
+      readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath),
+    );
 
     const options: ClaudeSdkOptions = {
       cwd: this.launch.cwd,
@@ -700,10 +758,16 @@ export class ClaudeSdkConnection implements ManagedConnection {
       },
     };
 
-    const q =
-      (this.usesDefaultSdk
-        ? claimPrewarmedClaude({ prompt: this.inputChannel, options })
-        : null) ?? queryFn({ prompt: this.inputChannel, options });
+    let q: ClaudeSdkQuery;
+    try {
+      q =
+        (this.usesDefaultSdk
+          ? claimPrewarmedClaude({ prompt: this.inputChannel, options })
+          : null) ?? queryFn({ prompt: this.inputChannel, options });
+    } catch (err) {
+      this.teardownToolBridge();
+      throw err;
+    }
     this.sdkQuery = q;
     void this.consumeStream(q);
     return q;
@@ -741,6 +805,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
         const usage = contextUsageFromStreamEvent(rec.event, this.contextUsage, nowIso());
         if (usage) {
           this.contextUsage = usage;
+          this.sawStreamUsageInTurn = true;
           this.handlers.onNotification?.("claude/context_usage", { usage, turnId: this.activeTurnId });
         }
       }
@@ -865,7 +930,18 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const interrupted = this.interruptRequested;
       this.activeTurnId = null;
       this.interruptRequested = false;
-      const usage = contextUsageFromResult(rec, this.contextUsage, this.observedModel, nowIso());
+      // A multi-call result's `usage` is the SUM across the turn's tool loop,
+      // not window occupancy: preserve the per-request figures this turn
+      // streamed (or a prior real snapshot) instead of spiking the gauge.
+      const preserveRequestOccupancy =
+        this.sawStreamUsageInTurn ||
+        (typeof rec.num_turns === "number" &&
+          rec.num_turns > 1 &&
+          (this.contextUsage?.total_tokens ?? 0) > 0);
+      this.sawStreamUsageInTurn = false;
+      const usage = contextUsageFromResult(rec, this.contextUsage, this.observedModel, nowIso(), {
+        preserveRequestOccupancy,
+      });
       if (usage) this.contextUsage = usage;
       this.handlers.onNotification?.("claude/result", {
         ...rec,
@@ -906,6 +982,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (!this.closed) {
       this.closed = true;
       this.inputChannel.close();
+      this.teardownToolBridge();
       for (const [, pending] of this.pendingApprovals) {
         pending.resolve({ behavior: "deny", message: "Claude SDK session ended" });
       }
@@ -965,6 +1042,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const userMessageId = randomUUID();
       this.activeTurnId = turnId;
       this.interruptRequested = false;
+      this.sawStreamUsageInTurn = false;
       this.userMessageByTurn.set(turnId, userMessageId);
       while (this.userMessageByTurn.size > TURN_ID_CACHE_LIMIT) {
         const oldest = this.userMessageByTurn.keys().next().value;
@@ -1046,7 +1124,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
           const list = await q.supportedModels();
           if (Array.isArray(list)) {
             const parsed = parseClaudeSdkModelList(list);
-            if (parsed.models.length > 0) this.cachedModels = parsed.models;
+            if (parsed.models.length > 0) {
+              this.cachedModels = parsed.models;
+              this.cachedModelOptions = parsed.modelOptions;
+            }
             if (!this.observedModel && parsed.defaultModel) {
               this.observedModel = parsed.defaultModel;
             }
@@ -1057,8 +1138,32 @@ export class ClaudeSdkConnection implements ManagedConnection {
       }
       return {
         models: this.cachedModels,
+        modelOptions: this.cachedModelOptions,
         activeModel: this.observedModel,
       };
+    }
+
+    if (method === "session/reinitialize") {
+      // A fresh initialize request (`Query.reinitialize()`): the CLI re-reads
+      // its config/hooks and answers with a fresh init payload whose model and
+      // command lists refresh the caches. The agent list is always fetched
+      // live through `session/agents`, so it needs no cache update here.
+      const init = await this.callSdk("reinitialize", (q) => q.reinitialize());
+      if (Array.isArray(init?.models)) {
+        const parsed = parseClaudeSdkModelList(init.models);
+        if (parsed.models.length > 0) {
+          this.cachedModels = parsed.models;
+          this.cachedModelOptions = parsed.modelOptions;
+        }
+      }
+      if (Array.isArray(init?.commands)) {
+        const next = init.commands.filter(
+          (c): c is SlashCommand =>
+            Boolean(c && typeof c === "object" && typeof (c as { name?: unknown }).name === "string"),
+        );
+        if (next.length > 0) this.cachedCommands = next;
+      }
+      return { ok: true };
     }
 
     if (method === "commands/list") {
@@ -1137,6 +1242,31 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (method === "session/accountInfo") {
       const info = await this.callSdk("accountInfo", (q) => q.accountInfo());
       return { account: info ?? null };
+    }
+
+    if (method === "session/usage") {
+      // Experimental CLI surface: feature-detect instead of callSdk so an older
+      // build answers `{ usage: null }` instead of an SDK_UNSUPPORTED rejection,
+      // and a rejected/timeout call degrades the same way. Never breaks the
+      // account-info answer that follows it.
+      try {
+        const q = this.sdkQuery as unknown as Record<string, unknown> | null;
+        const usageFn = q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+        if (typeof usageFn !== "function") return { usage: null };
+        const res = await withTimeout(
+          Promise.resolve().then(() =>
+            (usageFn as (opts?: { skipBehaviors?: boolean }) => Promise<unknown>).call(
+              q,
+              { skipBehaviors: true },
+            ),
+          ),
+          SDK_CALL_TIMEOUT_MS,
+          "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET",
+        );
+        return { usage: res ?? null };
+      } catch {
+        return { usage: null };
+      }
     }
 
     if (method === "session/initResult") {
@@ -1425,6 +1555,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (this.closed) return;
     this.closed = true;
     this.inputChannel.close();
+    this.teardownToolBridge();
     for (const [, pending] of this.pendingApprovals) {
       pending.resolve({ behavior: "deny", message: "Claude SDK session closed" });
     }

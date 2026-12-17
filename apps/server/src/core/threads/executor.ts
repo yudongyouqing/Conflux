@@ -10,6 +10,11 @@ import {
   type ApprovalMode,
   type CliModelOption,
   type CodexConfigEdit,
+  type CodexModelProviderDefaultResponse,
+  type CodexModelProviderPatch,
+  type CodexModelProviderWriteResponse,
+  type CodexModelProvidersResponse,
+  type CodexThreadGoalStatus,
   type ElicitationAction,
   type ForkHandoffResult,
   type LiveBackgroundTask,
@@ -34,8 +39,12 @@ import {
   type ThreadElicitation,
   type ThreadEventType,
   type ThreadForkResponse,
+  type ThreadGoalClearResponse,
+  type ThreadGoalInfo,
+  type ThreadGoalResponse,
   type ThreadGuardianApproveResponse,
   type ThreadHooksResponse,
+  type ThreadInjectResponse,
   type ThreadLiveFrame,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
@@ -50,6 +59,8 @@ import {
   type ThreadProviderTurnsResponse,
   type ThreadRateLimitInfo,
   type ThreadReloadSkillsResponse,
+  type ThreadReinitializeResponse,
+  type ThreadResetCreditResponse,
   type ThreadReviewResponse,
   type ThreadReviewTarget,
   type ThreadRevertResponse,
@@ -63,6 +74,7 @@ import {
   type ThreadAgentsResponse,
   type ThreadWindowsSandboxResponse,
   type ThinkingDisplayMode,
+  type ToolDescriptor,
   type TurnSkillReference,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
@@ -82,7 +94,7 @@ import type {
   RuntimeAdapter,
   TurnEmbeddedContext,
 } from "../managed/adapter.js";
-import { codexAdapter } from "../managed-codex/adapter.js";
+import { codexAdapter, codexInjectTextItems, isUnsupportedCodexRpc } from "../managed-codex/adapter.js";
 import { claudeAdapter, isUnsupportedSdkMethod } from "../managed-claude/adapter.js";
 import { sanitizeElicitationContent, sanitizeFlagSettings } from "../managed-claude/sdk-connection.js";
 import {
@@ -92,8 +104,10 @@ import {
 } from "../managed-claude/sessions.js";
 import { upsertRateLimit } from "../managed-claude/usage.js";
 import { readOfflineContextUsage, readOfflineMcpServers } from "./offline-telemetry.js";
+import { getToolRegistry, toMcpToolName } from "../tools.js";
+import { compactAgyConversation, readAgyCliUsage, type AgyCliUsage } from "../managed-acp/agy-usage.js";
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
-import type { ThreadLaunchSpec } from "../runtime-env.js";
+import { resolveRuntimeExecutable, type ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
 import {
   getDiscoveredDefaultEffort,
@@ -268,6 +282,21 @@ export interface ThreadManagerOptions {
    * from host-level CLI configs.
    */
   homeDir?: string | null;
+  /**
+   * Reader for the Antigravity CLI's `agy usage --json` snapshot (used by
+   * stopped/local threads). Defaults to the real CLI runner behind a 30s TTL
+   * cache; tests inject a fake so no `agy` binary is ever spawned.
+   */
+  agyUsageReader?: (opts?: { executable?: string; force?: boolean }) => Promise<AgyCliUsage | null>;
+  /**
+   * Runner for `agy conversations compact --yes <id>` (used by idle AND stopped
+   * Antigravity threads). Defaults to the real CLI helper; tests inject a fake
+   * so no `agy` binary is ever spawned.
+   */
+  agyCompactRunner?: (
+    conversationId: string,
+    opts?: { executable?: string },
+  ) => Promise<{ ok: boolean; message: string }>;
 }
 
 /** Longest streamed reply kept in memory for a partial-reply record. */
@@ -323,6 +352,99 @@ function promptWithAttachments(prompt: string, attachmentCount: number): string 
 
 function errText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+/**
+ * Strictly validate one `PUT /threads/:id/codex/model-providers` body against
+ * the official `ProviderSettingsPatch` union: only known keys survive, every
+ * nullable field must be string-or-null, `base_url` must be http(s) when set,
+ * and Bedrock/GCP accept exactly their fixed provider ids. Key presence (not
+ * value) decides what travels to the app-server: absent = preserve, null = clear.
+ */
+function validateCodexProviderPatch(raw: unknown): CodexModelProviderPatch {
+  const body = raw as Record<string, unknown> | null | undefined;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw errorWithStatus("settings 必须为对象", 400);
+  }
+  for (const key of Object.keys(body)) {
+    if (!["type", "provider_id", "name", "base_url", "env_key", "profile", "region", "credential_file", "location", "project_id"].includes(key)) {
+      throw errorWithStatus(`未知的模型提供商配置字段：${key}`, 400);
+    }
+  }
+  // `undefined` = key absent (preserve); null = explicit clear; string = value.
+  const optStr = (key: string, maxLen: number): string | null | undefined => {
+    const v = body[key];
+    if (v === undefined) return undefined;
+    if (v === null) return null;
+    if (typeof v !== "string") throw errorWithStatus(`${key} 必须为字符串或 null`, 400);
+    if (v.length > maxLen) throw errorWithStatus(`${key} 过长（最多 ${maxLen} 字符）`, 400);
+    return v;
+  };
+  // Non-nullable optional string (`name` on the official patch schema).
+  const optStrNotNull = (key: string, maxLen: number): string | undefined => {
+    const v = body[key];
+    if (v === undefined) return undefined;
+    if (typeof v !== "string") throw errorWithStatus(`${key} 必须为字符串`, 400);
+    if (v.length > maxLen) throw errorWithStatus(`${key} 过长（最多 ${maxLen} 字符）`, 400);
+    return v;
+  };
+  const type = body.type;
+  if (type === "customGateway") {
+    const providerId = optStr("provider_id", 128);
+    if (providerId !== undefined && providerId !== null && !providerId.trim()) {
+      throw errorWithStatus("provider_id 不能为空字符串（新建议改为 null）", 400);
+    }
+    const name = optStrNotNull("name", 200);
+    if (name !== undefined && !name.trim()) {
+      throw errorWithStatus("name 不能为空字符串", 400);
+    }
+    const baseUrl = optStr("base_url", 2048);
+    if (baseUrl !== null && baseUrl !== undefined && !/^https?:\/\//i.test(baseUrl)) {
+      throw errorWithStatus("base_url 必须以 http:// 或 https:// 开头（清空请传 null）", 400);
+    }
+    const envKey = optStr("env_key", 256);
+    if (envKey !== null && envKey !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
+      throw errorWithStatus("env_key 必须是环境变量名（仅字母数字下划线，清空请传 null）", 400);
+    }
+    return {
+      type: "customGateway",
+      ...(providerId !== undefined ? { provider_id: providerId } : {}),
+      ...(name !== undefined ? { name } : {}),
+      ...(baseUrl !== undefined ? { base_url: baseUrl } : {}),
+      ...(envKey !== undefined ? { env_key: envKey } : {}),
+    };
+  }
+  if (type === "bedrock") {
+    const providerId = optStr("provider_id", 64);
+    if (providerId !== "amazon-bedrock" && providerId !== "amazon-bedrock-runtime") {
+      throw errorWithStatus("bedrock 的 provider_id 必须是 amazon-bedrock 或 amazon-bedrock-runtime", 400);
+    }
+    const profile = optStr("profile", 256);
+    const region = optStr("region", 128);
+    return {
+      type: "bedrock",
+      provider_id: providerId,
+      ...(profile !== undefined ? { profile } : {}),
+      ...(region !== undefined ? { region } : {}),
+    };
+  }
+  if (type === "gcp") {
+    const providerId = optStr("provider_id", 64);
+    if (providerId !== "gcp") {
+      throw errorWithStatus("gcp 的 provider_id 必须是 gcp", 400);
+    }
+    const credentialFile = optStr("credential_file", 1024);
+    const location = optStr("location", 128);
+    const projectId = optStr("project_id", 256);
+    return {
+      type: "gcp",
+      provider_id: "gcp",
+      ...(credentialFile !== undefined ? { credential_file: credentialFile } : {}),
+      ...(location !== undefined ? { location } : {}),
+      ...(projectId !== undefined ? { project_id: projectId } : {}),
+    };
+  }
+  throw errorWithStatus("settings.type 必须是 customGateway | bedrock | gcp", 400);
 }
 
 function defaultAdapters(): Record<RuntimeId, RuntimeAdapter> {
@@ -1380,15 +1502,20 @@ export class ThreadManager {
   }
 
   /**
-   * Compact the live session's context with the runtime's own mechanism.
+   * Compact the session's context with the runtime's own mechanism.
    * Codex exposes a control RPC; Claude compacts through its `/compact`
    * command, which has to run as a real turn so the executor keeps exclusive
-   * control of the session for as long as the compaction works.
+   * control of the session for as long as the compaction works. Antigravity
+   * shrinks the conversation through its own CLI, so idle/live AND
+   * stopped/observed threads can all compact.
    */
   async compactThread(threadId: string): Promise<{ supported: boolean; message: string }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
+    if (thread.runtime === "antigravity") {
+      return this.compactAgyThread(thread, live ?? null);
+    }
     if (!live) throw errorWithStatus("会话未运行，无法压缩上下文", 409);
     if (live.activeTurn || live.submitting) {
       throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再压缩上下文", 409);
@@ -1401,6 +1528,92 @@ export class ThreadManager {
       return { supported: true, message: "已触发 Claude 原生上下文压缩 (/compact)" };
     }
     throw errorWithStatus("当前运行时不支持原生上下文压缩", 409);
+  }
+
+  /**
+   * `agy conversations compact --yes <id>` works on the CLI's own conversation
+   * store, so the thread needs no live ACP session — only its conversation id.
+   */
+  private async compactAgyThread(
+    thread: AgentThread,
+    live: LiveThreadProcess | null,
+  ): Promise<{ supported: boolean; message: string }> {
+    if (live && (live.activeTurn || live.submitting)) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再压缩上下文", 409);
+    }
+    const conversationId = (
+      live?.providerThreadId ??
+      thread.provider_thread_id ??
+      thread.external_session_id ??
+      ""
+    ).trim();
+    if (!conversationId) {
+      return { supported: false, message: "当前 Antigravity 会话缺少会话 ID，无法压缩" };
+    }
+    const runner = this.opts.agyCompactRunner ?? compactAgyConversation;
+    let res: { ok: boolean; message: string };
+    try {
+      res = await runner(conversationId, {
+        executable: resolveRuntimeExecutable(this.db, "antigravity"),
+      });
+    } catch (err) {
+      throw errorWithStatus(`触发 Antigravity 会话压缩失败：${errText(err)}`, 409);
+    }
+    if (!res.ok) {
+      throw errorWithStatus(res.message, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId: thread.id,
+      runId: live?.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "compact", text: res.message },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      project_id: live?.projectId ?? thread.project_id,
+      thread_id: thread.id,
+      payload: { event: ev },
+    });
+    return { supported: true, message: res.message };
+  }
+
+  /**
+   * Re-send the live session's initialize request (Claude `Query.reinitialize()`):
+   * the CLI re-reads its config/hooks and answers fresh init metadata. Only a
+   * live runtime that advertises the control method can answer.
+   */
+  async reinitializeThread(threadId: string): Promise<ThreadReinitializeResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        ok: false,
+        message: "会话未运行，无法重载会话配置",
+      };
+    }
+    if (live.activeTurn || live.submitting) {
+      throw errorWithStatus("当前轮次正在执行中，请先等待完成或中断后再重载会话", 409);
+    }
+    if (!live.adapter.reinitialize) {
+      return { thread_id: threadId, supported: false, ok: false, message: "当前运行时不支持会话重载" };
+    }
+    try {
+      const res = await live.adapter.reinitialize(live.proc.conn, live.providerThreadId);
+      // The init response refreshed the connection's model/option caches; let
+      // the executor's discovery layer pick them up (context windows included).
+      if (res.ok) void this.refreshDiscoveredModels(live);
+      return {
+        thread_id: threadId,
+        supported: true,
+        ok: res.ok,
+        ...(res.message ? { message: res.message } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`重载会话失败：${errText(err)}`, 409);
+    }
   }
 
   private async compactCodexThread(live: LiveThreadProcess): Promise<string> {
@@ -1459,24 +1672,22 @@ export class ThreadManager {
     return { thread_id: threadId, supported: false, usage: null };
   }
 
-  /** Account summary and plan rate limits of the live session's runtime. */
+  /**
+   * Account summary and plan rate limits. A live session asks its runtime;
+   * stopped/local threads still answer from local sources — the AGY CLI for
+   * Antigravity, the last rate limits recorded in a Claude/Codex transcript.
+   */
   async getThreadAccount(threadId: string): Promise<ThreadAccountResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
     const live = this.live.get(threadId);
     if (!live || !live.adapter.getAccountInfo) {
-      return { thread_id: threadId, supported: false, account: null, rate_limits: [], usage: null };
+      return this.getOfflineThreadAccount(thread);
     }
     try {
       const res = await live.adapter.getAccountInfo(live.proc.conn, live.providerThreadId);
       if (!res || this.live.get(threadId) !== live) {
-        return {
-          thread_id: threadId,
-          supported: false,
-          account: null,
-          rate_limits: [],
-          usage: null,
-        };
+        return this.getOfflineThreadAccount(thread);
       }
       // Fold freshly reported rate limits into the live usage snapshot so the
       // usage popover and the account panel agree.
@@ -1487,15 +1698,77 @@ export class ThreadManager {
       return { thread_id: threadId, ...res };
     } catch (err) {
       if (isUnsupportedSdkMethod(err)) {
+        return this.getOfflineThreadAccount(thread);
+      }
+      throw err;
+    }
+  }
+
+  /** Stopped/local fallback: CLI quota snapshot (AGY) or transcript rate limits. */
+  private async getOfflineThreadAccount(thread: AgentThread): Promise<ThreadAccountResponse> {
+    if (thread.runtime === "antigravity") {
+      try {
+        const cli = await (this.opts.agyUsageReader ?? readAgyCliUsage)({
+          executable: resolveRuntimeExecutable(this.db, "antigravity"),
+        });
+        if (cli && (cli.account || cli.rate_limits.length > 0 || cli.usage)) {
+          return {
+            thread_id: thread.id,
+            supported: true,
+            account: cli.account,
+            rate_limits: cli.rate_limits,
+            usage: cli.usage,
+            ...(cli.credits ? { credits: cli.credits } : {}),
+          };
+        }
+      } catch {
+        // best-effort: fall through to the unsupported answer
+      }
+    } else if (thread.runtime === "codex" || thread.runtime === "claude") {
+      const offline = readOfflineContextUsage(thread, { homeDir: this.opts.homeDir });
+      if (offline?.rate_limits && offline.rate_limits.length > 0) {
         return {
-          thread_id: threadId,
-          supported: false,
+          thread_id: thread.id,
+          supported: true,
           account: null,
-          rate_limits: [],
+          rate_limits: offline.rate_limits,
           usage: null,
         };
       }
-      throw err;
+    }
+    return {
+      thread_id: thread.id,
+      supported: false,
+      account: null,
+      rate_limits: [],
+      usage: null,
+    };
+  }
+
+  /** Consume one Codex rate-limit reset credit (one-click plan-limit extension). */
+  async consumeThreadResetCredit(threadId: string): Promise<ThreadResetCreditResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.consumeResetCredit) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        ok: false,
+        message: "仅运行中的 Codex 会话支持消耗重置额度",
+      };
+    }
+    try {
+      const res = await live.adapter.consumeResetCredit(live.proc.conn, live.providerThreadId);
+      return {
+        thread_id: threadId,
+        supported: true,
+        ok: res.ok,
+        ...(res.outcome ? { outcome: res.outcome } : {}),
+        ...(res.message ? { message: res.message } : {}),
+      };
+    } catch (err) {
+      throw errorWithStatus(`消耗重置额度失败：${errText(err)}`, 409);
     }
   }
 
@@ -1750,6 +2023,27 @@ export class ThreadManager {
       if (sessions !== null) {
         const info = sessions.find((s) => s.session_id === thread.provider_thread_id) ?? null;
         return { thread_id: threadId, supported: true, info, sessions };
+      }
+    }
+    // Live Codex sessions answer through thread/read (+ best-effort thread/list)
+    // instead of an offline SDK store; null means the vintage cannot answer.
+    if (live && live.adapter.getProviderSessionInfo) {
+      try {
+        const res = await live.adapter.getProviderSessionInfo(
+          live.proc.conn,
+          live.providerThreadId,
+          { cwd: thread.workdir },
+        );
+        if (res) {
+          return {
+            thread_id: threadId,
+            supported: true,
+            info: res.info,
+            ...(res.sessions ? { sessions: res.sessions } : {}),
+          };
+        }
+      } catch {
+        // fall through to the unsupported answer below
       }
     }
     const providerId = thread.provider_thread_id;
@@ -2840,18 +3134,43 @@ export class ThreadManager {
     if (!thread) throw errorWithStatus("thread not found", 404);
     // Sync archive/unarchive on a live provider connection BEFORE stopThread
     // tears down the transport (Codex thread/archive requires a live RPC pipe).
+    // Boolean-returning archive methods report an unsupported vintage as `false`
+    // instead of throwing, so the Conflux DB archive below never fails on it.
     const liveBeforeStop = this.live.get(threadId);
     let syncedOnLive = false;
-    if (liveBeforeStop && liveBeforeStop.adapter.setSessionArchived) {
-      syncedOnLive = true;
-      try {
-        await liveBeforeStop.adapter.setSessionArchived(
-          liveBeforeStop.proc.conn,
-          liveBeforeStop.providerThreadId,
-          archived,
-        );
-      } catch (err) {
-        logSessionSyncFailure("archive", threadId, err);
+    if (liveBeforeStop) {
+      const archiveRpc = archived
+        ? liveBeforeStop.adapter.archiveProviderSession
+        : liveBeforeStop.adapter.unarchiveProviderSession;
+      if (archiveRpc) {
+        syncedOnLive = true;
+        try {
+          const ok = await archiveRpc.call(
+            liveBeforeStop.adapter,
+            liveBeforeStop.proc.conn,
+            liveBeforeStop.providerThreadId,
+          );
+          if (!ok) {
+            logSessionSyncFailure(
+              "archive",
+              threadId,
+              new Error(`provider ${archived ? "archive" : "unarchive"} rpc unsupported`),
+            );
+          }
+        } catch (err) {
+          logSessionSyncFailure("archive", threadId, err);
+        }
+      } else if (liveBeforeStop.adapter.setSessionArchived) {
+        syncedOnLive = true;
+        try {
+          await liveBeforeStop.adapter.setSessionArchived(
+            liveBeforeStop.proc.conn,
+            liveBeforeStop.providerThreadId,
+            archived,
+          );
+        } catch (err) {
+          logSessionSyncFailure("archive", threadId, err);
+        }
       }
     }
     if (archived && this.live.has(threadId)) {
@@ -2931,6 +3250,248 @@ export class ThreadManager {
       payload: { action: "turns_reverted", reverted_turns: count },
     });
     return { ok: true, supported: true, reverted_turns: count };
+  }
+
+  /** Read the native Codex thread goal (`thread/goal/get`). */
+  async getThreadGoal(threadId: string): Promise<ThreadGoalResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.getGoal) {
+      return { thread_id: threadId, supported: false, goal: null };
+    }
+    try {
+      const goal = await live.adapter.getGoal(live.proc.conn, live.providerThreadId);
+      return { thread_id: threadId, supported: true, goal };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, goal: null };
+      }
+      throw errorWithStatus(`读取会话目标失败：${errText(err)}`, 409);
+    }
+  }
+
+  /**
+   * Set or update the native Codex thread goal (`thread/goal/set`). The adapter
+   * stamps the mandatory `origin: "user"` provenance on the wire request.
+   */
+  async setThreadGoal(
+    threadId: string,
+    input: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
+  ): Promise<ThreadGoalResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const objective =
+      input.objective === undefined ? undefined : input.objective === null ? null : input.objective.trim();
+    if (objective !== undefined && objective !== null && !objective) {
+      throw errorWithStatus("objective 不能为空字符串", 400);
+    }
+    if (objective !== undefined && objective !== null && objective.length > 2000) {
+      throw errorWithStatus("objective 过长（最多 2000 字符）", 400);
+    }
+    const budget = input.token_budget;
+    if (
+      budget !== undefined &&
+      budget !== null &&
+      (typeof budget !== "number" || !Number.isInteger(budget) || budget < 0)
+    ) {
+      throw errorWithStatus("token_budget 必须为非负整数或 null", 400);
+    }
+    if (objective === undefined && input.status === undefined && budget === undefined) {
+      throw errorWithStatus("至少提供 objective、status 或 token_budget 之一", 400);
+    }
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.setGoal) {
+      return { thread_id: threadId, supported: false, goal: null };
+    }
+    let goal: ThreadGoalInfo;
+    try {
+      goal = await live.adapter.setGoal(live.proc.conn, live.providerThreadId, {
+        ...(objective !== undefined ? { objective } : {}),
+        ...(input.status ? { status: input.status } : {}),
+        ...(budget !== undefined ? { tokenBudget: budget } : {}),
+      });
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, goal: null };
+      }
+      throw errorWithStatus(`保存会话目标失败：${errText(err)}`, 409);
+    }
+    return { thread_id: threadId, supported: true, goal };
+  }
+
+  /** Clear the native Codex thread goal (`thread/goal/clear`). */
+  async clearThreadGoal(threadId: string): Promise<ThreadGoalClearResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.clearGoal) {
+      return { thread_id: threadId, supported: false, cleared: false };
+    }
+    try {
+      const cleared = await live.adapter.clearGoal(live.proc.conn, live.providerThreadId);
+      return { thread_id: threadId, supported: true, cleared };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, cleared: false };
+      }
+      throw errorWithStatus(`清除会话目标失败：${errText(err)}`, 409);
+    }
+  }
+
+  /**
+   * Inject live context text into the running Codex thread
+   * (`thread/inject_items`): the text rides the next model request without
+   * starting a turn. A persisted `inject` status event keeps the audit trail.
+   */
+  async injectThreadContext(threadId: string, text: string): Promise<ThreadInjectResponse> {
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) throw errorWithStatus("text is required", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.injectItems) {
+      return { thread_id: threadId, supported: false, ok: false };
+    }
+    try {
+      await live.adapter.injectItems(
+        live.proc.conn,
+        live.providerThreadId,
+        codexInjectTextItems(clean),
+      );
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, ok: false };
+      }
+      throw errorWithStatus(`注入上下文失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: {
+        phase: "inject",
+        text: `已注入上下文（${clean.length} 字符）：${clipTail(clean, 200).text}`,
+      },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, ok: true };
+  }
+
+  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+  /** List Codex model providers and the active provider's capabilities. */
+  async getCodexModelProviders(threadId: string): Promise<CodexModelProvidersResponse> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.listModelProviders) {
+      return {
+        thread_id: threadId,
+        supported: false,
+        default_provider_id: null,
+        can_change_default: false,
+        providers: [],
+        capabilities: null,
+      };
+    }
+    try {
+      const res = await live.adapter.listModelProviders(live.proc.conn);
+      return {
+        thread_id: threadId,
+        supported: true,
+        default_provider_id: res.defaultProviderId || null,
+        can_change_default: res.canChangeDefault,
+        providers: res.providers,
+        capabilities: res.capabilities,
+      };
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return {
+          thread_id: threadId,
+          supported: false,
+          default_provider_id: null,
+          can_change_default: false,
+          providers: [],
+          capabilities: null,
+        };
+      }
+      throw errorWithStatus(`读取模型提供商失败：${errText(err)}`, 409);
+    }
+  }
+
+  /** Switch the session's default model provider (`modelProvider/default/set`). */
+  async setCodexDefaultModelProvider(
+    threadId: string,
+    providerId: string,
+  ): Promise<CodexModelProviderDefaultResponse> {
+    const clean = typeof providerId === "string" ? providerId.trim() : "";
+    if (!clean || clean.length > 128) throw errorWithStatus("provider_id 不能为空", 400);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.setDefaultModelProvider) {
+      return { thread_id: threadId, supported: false, ok: false, default_provider_id: null };
+    }
+    try {
+      await live.adapter.setDefaultModelProvider(live.proc.conn, clean);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, ok: false, default_provider_id: null };
+      }
+      throw errorWithStatus(`切换默认模型提供商失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "model_provider_default", providerId: clean },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, ok: true, default_provider_id: clean };
+  }
+
+  /** Create or update one model provider config (`modelProvider/config/write`). */
+  async writeCodexModelProviderConfig(
+    threadId: string,
+    settings: unknown,
+  ): Promise<CodexModelProviderWriteResponse> {
+    const patch = validateCodexProviderPatch(settings);
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    const live = this.live.get(threadId);
+    if (!live || live.runtime !== "codex" || !live.adapter.writeModelProviderConfig) {
+      return { thread_id: threadId, supported: false, provider: null };
+    }
+    let provider;
+    try {
+      provider = await live.adapter.writeModelProviderConfig(live.proc.conn, patch);
+    } catch (err) {
+      if (isUnsupportedCodexRpc(err)) {
+        return { thread_id: threadId, supported: false, provider: null };
+      }
+      throw errorWithStatus(`写入模型提供商配置失败：${errText(err)}`, 409);
+    }
+    const ev = appendThreadEvent(this.db, {
+      threadId,
+      runId: live.activeTurn?.runId ?? null,
+      type: "status",
+      payload: { phase: "model_provider_written", providerId: provider.id },
+    });
+    publishLiveEvent({
+      type: "thread.event",
+      thread_id: threadId,
+      payload: { event: ev },
+    });
+    return { thread_id: threadId, supported: true, provider };
   }
 
   /** Run a shell command through the provider thread's own shell (Codex). */
@@ -4177,6 +4738,15 @@ export class ThreadManager {
       return;
     }
 
+    if (cls.kind === "tool_call") {
+      // The registry round-trip (approval waits included) is async and slow;
+      // the frame pump must never block or leak an unhandled rejection on it.
+      this.handleDynamicToolCall(live, rpcId, cls.toolCall).catch((err) => {
+        logger.error({ err, threadId: live.threadId }, "dynamic tool call dispatch failed");
+      });
+      return;
+    }
+
     const active = live.activeTurn;
     if (!active) return;
     const thread = getThread(this.db, live.threadId);
@@ -4282,6 +4852,132 @@ export class ThreadManager {
         room_id: run?.room_id ?? null,
         payload: { action: "waiting_approval", thread: this.decorateThread(getThread(this.db, live.threadId)!) },
       });
+    }
+  }
+
+  /**
+   * Resolve one inbound Codex `item/tool/call` ServerRequest against the
+   * Conflux ToolRegistry: policy-gated dispatch (`enabled && expose_to_mcp`),
+   * invocation through the gateway with `callerKind: "mcp"`, a strictly-shaped
+   * `DynamicToolCallResponse` reply, and a persisted `dynamic_tool_call` status
+   * event for timeline auditability. Every failure path answers the RPC with
+   * `{ errorMessage, success: false }` — the runtime must never hang on us.
+   */
+  private async handleDynamicToolCall(
+    live: LiveThreadProcess,
+    rpcId: number | string,
+    toolCall: {
+      callId: string;
+      tool: string;
+      namespace: string | null;
+      arguments: Record<string, unknown>;
+      turnId: string | null;
+      supportedResultFormat: "structuredContent" | null;
+    },
+  ): Promise<void> {
+    let descriptor: ToolDescriptor | null = null;
+    let wireReply:
+      | { errorMessage: string; success: false }
+      | {
+          structuredContent?: unknown;
+          contentItems?: Array<{ type: "inputText"; text: string }>;
+          success: true;
+        };
+    try {
+      const registry = getToolRegistry();
+      if (!registry) {
+        wireReply = { errorMessage: "Conflux tool registry is unavailable", success: false };
+      } else {
+        // Accept the bare name, the MCP-mirrored name, and (when the runtime
+        // namespaces the call) the namespaced dotted form of either.
+        const namespaced = toolCall.namespace ? `${toolCall.namespace}.${toolCall.tool}` : null;
+        descriptor =
+          registry
+            .listTools()
+            .find(
+              (t) =>
+                t.name === toolCall.tool ||
+                t.mcp_name === toolCall.tool ||
+                (namespaced !== null &&
+                  (t.name === namespaced || t.mcp_name === toMcpToolName(namespaced))),
+            ) ?? null;
+        if (!descriptor || !descriptor.enabled || !descriptor.expose_to_mcp) {
+          const display = toolCall.namespace ? `${toolCall.namespace}.${toolCall.tool}` : toolCall.tool;
+          wireReply = {
+            errorMessage: descriptor
+              ? `Conflux tool not available (disabled or not exposed to MCP): ${descriptor.name}`
+              : `Conflux tool not found or not exposed: ${display}`,
+            success: false,
+          };
+        } else {
+          const res = await registry.invoke(descriptor.name, toolCall.arguments, {
+            callerKind: "mcp",
+            threadId: live.threadId,
+          });
+          if (res.status === "succeeded") {
+            wireReply =
+              toolCall.supportedResultFormat === "structuredContent"
+                ? { structuredContent: res.output ?? null, success: true }
+                : {
+                    contentItems: [
+                      {
+                        type: "inputText",
+                        text:
+                          typeof res.output === "string"
+                            ? res.output
+                            : JSON.stringify(res.output ?? null),
+                      },
+                    ],
+                    success: true,
+                  };
+          } else {
+            wireReply = {
+              errorMessage: res.error_message || `Tool ${descriptor.name} ${res.status}`,
+              success: false,
+            };
+          }
+        }
+      }
+    } catch (err) {
+      wireReply = {
+        errorMessage: err instanceof Error ? err.message : String(err),
+        success: false,
+      };
+    }
+
+    // Durable audit trail; a logging failure must never block the protocol reply.
+    try {
+      const ev = appendThreadEvent(this.db, {
+        threadId: live.threadId,
+        runId: live.activeTurn?.runId ?? null,
+        type: "status",
+        payload: {
+          phase: "dynamic_tool_call",
+          tool: descriptor?.name ?? toolCall.tool,
+          callId: toolCall.callId,
+          success: wireReply.success,
+          text: wireReply.success
+            ? `动态工具调用成功：${descriptor?.name ?? toolCall.tool}`
+            : `动态工具调用失败：${wireReply.errorMessage}`,
+        },
+      });
+      publishLiveEvent({
+        type: "thread.event",
+        thread_id: live.threadId,
+        payload: { event: ev },
+      });
+    } catch (err) {
+      logger.warn({ err, threadId: live.threadId }, "dynamic tool call audit event failed");
+    }
+
+    // The registry round-trip can outlive the session: only a still-registered
+    // live process may write to its connection.
+    if (this.live.get(live.threadId) === live) {
+      try {
+        live.adapter.respond(live.proc.conn, rpcId, wireReply);
+      } catch (err) {
+        logger.warn({ err, threadId: live.threadId }, "dynamic tool call reply failed");
+      }
     }
   }
 
@@ -4826,6 +5522,43 @@ export class ThreadManager {
     }
     if (!(next.categories && next.categories.length > 0) && prev?.categories) {
       merged.categories = prev.categories;
+    }
+    if (next.model == null && prev?.model != null) {
+      merged.model = prev.model;
+    }
+    if (next.context_window == null && prev?.context_window != null) {
+      // "null" means the frame did not know the window, not that it shrank to
+      // zero: a previously known window stays so a later lone occupancy frame
+      // can still be gauged against it.
+      merged.context_window = prev.context_window;
+    }
+    if (
+      next.total_tokens === 0 &&
+      next.percent_used == null &&
+      prev &&
+      prev.total_tokens > 0
+    ) {
+      // A partial frame with no per-request occupancy (window- or
+      // cumulative-only) reports 0 because the field is required, not because
+      // the context emptied: keep the last real occupancy and its counters so
+      // the regauge below reads prev tokens against the merged window.
+      merged.total_tokens = prev.total_tokens;
+      if (prev.input_tokens !== undefined) merged.input_tokens = prev.input_tokens;
+      if (prev.output_tokens !== undefined) merged.output_tokens = prev.output_tokens;
+      if (prev.cache_read_tokens !== undefined) merged.cache_read_tokens = prev.cache_read_tokens;
+      if (prev.cache_creation_tokens !== undefined) {
+        merged.cache_creation_tokens = prev.cache_creation_tokens;
+      }
+    }
+    if (next.percent_used == null) {
+      // The window and the occupancy can arrive in separate partial updates:
+      // once the merged pair is complete the gauge is recomputed so a lone
+      // update never strands a null percentage from an incomplete pair.
+      const window = merged.context_window;
+      merged.percent_used =
+        window && window > 0
+          ? Math.min(999, Math.round((merged.total_tokens / window) * 1000) / 10)
+          : null;
     }
     live.contextUsage = merged;
   }

@@ -6,6 +6,10 @@ import {
   type ApprovalMode,
   type ArchivedSessionSummary,
   type CliProbeEntry,
+  type CodexModelProviderDefaultResponse,
+  type CodexModelProviderPatch,
+  type CodexModelProviderWriteResponse,
+  type CodexModelProvidersResponse,
   type ContextEntry,
   type ContextKind,
   type DeploySkillRequest,
@@ -92,12 +96,16 @@ import {
   type ThreadEvent,
   type ThreadExportResponse,
   type ThreadForkResponse,
+  type ThreadGoalClearResponse,
+  type ThreadGoalResponse,
+  type ThreadInjectResponse,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
   type ThreadMcpResourceResponse,
   type ThreadMcpServerActionResponse,
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
+  type ThreadReinitializeResponse,
   type ThreadReviewResponse,
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
@@ -111,7 +119,9 @@ import {
   type ThreadMcpToolCallResponse,
   type ThreadProviderItemsResponse,
   type ThreadProviderTurnsResponse,
+  type ThreadResetCreditResponse,
   type ThreadRuntimeSkillsResponse,
+  type CodexThreadGoalStatus,
   type ThreadWindowsSandboxResponse,
   type CodexConfigEdit,
   type ProviderSessionInfoResponse,
@@ -306,6 +316,8 @@ export const api = {
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
   getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  consumeCodexResetCredit: (id: string) =>
+    request<ThreadResetCreditResponse>(`/threads/${id}/account/reset-credit`, { method: "POST" }),
   startThreadReview: (
     id: string,
     target:
@@ -317,6 +329,22 @@ export const api = {
     request<ThreadReviewResponse>(`/threads/${id}/review`, {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+  getThreadGoal: (id: string) => request<ThreadGoalResponse>(`/threads/${id}/goal`),
+  setThreadGoal: (
+    id: string,
+    body: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
+  ) =>
+    request<ThreadGoalResponse>(`/threads/${id}/goal`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearThreadGoal: (id: string) =>
+    request<ThreadGoalClearResponse>(`/threads/${id}/goal`, { method: "DELETE" }),
+  injectThreadContext: (id: string, text: string) =>
+    request<ThreadInjectResponse>(`/threads/${id}/inject`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
     }),
   setThreadThinking: (
     id: string,
@@ -454,6 +482,18 @@ export const api = {
     request<{ ok: boolean; supported: boolean }>(`/threads/${id}/codex/plugins/uninstall`, {
       method: "POST",
       body: JSON.stringify({ plugin_id: pluginId }),
+    }),
+  getCodexModelProviders: (id: string) =>
+    request<CodexModelProvidersResponse>(`/threads/${id}/codex/model-providers`),
+  setCodexDefaultModelProvider: (id: string, providerId: string) =>
+    request<CodexModelProviderDefaultResponse>(`/threads/${id}/codex/model-providers/default`, {
+      method: "PUT",
+      body: JSON.stringify({ provider_id: providerId }),
+    }),
+  writeCodexModelProviderConfig: (id: string, settings: CodexModelProviderPatch) =>
+    request<CodexModelProviderWriteResponse>(`/threads/${id}/codex/model-providers`, {
+      method: "PUT",
+      body: JSON.stringify({ settings }),
     }),
   setThreadAdditionalDirs: (id: string, additionalDirs: string[]) =>
     request<{ ok: boolean; applied_live: boolean; thread: AgentThread }>(
@@ -981,6 +1021,8 @@ export const api = {
     request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
   compactThread: (id: string) =>
     request<ThreadCompactResponse>(`/threads/${id}/compact`, { method: "POST" }),
+  reinitializeThread: (id: string) =>
+    request<ThreadReinitializeResponse>(`/threads/${id}/reinitialize`, { method: "POST" }),
   getThreadMcpServers: (id: string) =>
     request<ThreadMcpServersResponse>(`/threads/${id}/mcp-servers`),
   reconnectThreadMcpServer: (id: string, name: string) =>

@@ -2,9 +2,13 @@ import { dirname } from "node:path";
 import {
   clipTail,
   LIVE_TOOL_OUTPUT_MAX_CHARS,
+  type CliModelOption,
   type ProviderSessionSummary,
+  type ThreadAccountResponse,
+  type ThreadAccountSummary,
   type ThreadAuthMethodInfo,
   type ThreadContextUsage,
+  type ThreadRateLimitInfo,
 } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { DB } from "../db.js";
@@ -15,6 +19,7 @@ import {
   resolveRuntimeExecutable,
   type ThreadLaunchSpec,
 } from "../runtime-env.js";
+import { readAgyCliUsage } from "./agy-usage.js";
 import type {
   AdapterConnection,
   CanonicalApprovalKind,
@@ -353,7 +358,7 @@ export function createAcpAdapter(opts: {
       try {
         const res = (await conn.request("acp/models")) as {
           models?: string[];
-          modelOptions?: Array<{ id: string; name?: string; efforts?: string[]; default_effort?: string | null }>;
+          modelOptions?: CliModelOption[];
           activeModel?: string | null;
           activeEffort?: string | null;
         };
@@ -418,21 +423,47 @@ export function createAcpAdapter(opts: {
               : null;
         const autoReview = meta?.autoReview === true ? "auto-review" : null;
         const planParts = [tierLabel, autoReview].filter(Boolean);
+        let account: ThreadAccountSummary = {
+          ...(planParts.length > 0 ? { plan: planParts.join(" · ") } : {}),
+          auth_mode: "acp",
+          ...(caps?.agentInfo?.name
+            ? {
+                api_provider: caps.agentInfo.version
+                  ? `${caps.agentInfo.name} ${caps.agentInfo.version}`
+                  : caps.agentInfo.name,
+              }
+            : {}),
+        };
+
+        // Antigravity only: the CLI's own `agy usage --json` carries the quota
+        // windows the ACP capabilities handshake does not. Best-effort — a
+        // signed-out or missing CLI keeps the capabilities answer intact.
+        let rateLimits: ThreadRateLimitInfo[] = [];
+        let usage: Record<string, unknown> | null = null;
+        let credits: ThreadAccountResponse["credits"] = null;
+        if (opts.runtime === "antigravity") {
+          try {
+            const cli = await readAgyCliUsage();
+            if (cli) {
+              rateLimits = cli.rate_limits;
+              usage = cli.usage;
+              credits = cli.credits ?? null;
+              account = {
+                ...account,
+                ...(account.plan ? {} : cli.account?.plan ? { plan: cli.account.plan } : {}),
+                ...(account.email ? {} : cli.account?.email ? { email: cli.account.email } : {}),
+              };
+            }
+          } catch {
+            // best-effort
+          }
+        }
         return {
           supported: true,
-          account: {
-            ...(planParts.length > 0 ? { plan: planParts.join(" · ") } : {}),
-            auth_mode: "acp",
-            ...(caps?.agentInfo?.name
-              ? {
-                  api_provider: caps.agentInfo.version
-                    ? `${caps.agentInfo.name} ${caps.agentInfo.version}`
-                    : caps.agentInfo.name,
-                }
-              : {}),
-          },
-          rate_limits: [],
-          usage: null,
+          account,
+          rate_limits: rateLimits,
+          usage,
+          ...(credits ? { credits } : {}),
         };
       } catch {
         return null;

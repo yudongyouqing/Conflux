@@ -2,6 +2,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
+import { splitModelEffort } from "@conflux/shared";
 import type { CliModeOption, CliModelOption, CliProbeEntry, RuntimeId } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
@@ -73,6 +74,19 @@ export interface ClaudeSdkModelItem {
   resolvedModel?: string;
   supportsEffort?: boolean;
   supportedEffortLevels?: string[];
+  contextWindow?: number;
+  context_window?: number;
+}
+
+/**
+ * Pick the context window a runtime advertised on one model row (camel/snake).
+ * Never fabricates: anything but a positive finite number answers null.
+ */
+export function modelContextWindow(raw: { contextWindow?: unknown; context_window?: unknown }): number | null {
+  for (const v of [raw?.contextWindow, raw?.context_window]) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+  }
+  return null;
 }
 
 export interface ParsedSdkModels {
@@ -108,10 +122,12 @@ export function parseClaudeSdkModelList(list: ClaudeSdkModelItem[]): ParsedSdkMo
     if (seenLower.has(key)) continue;
     seenLower.add(key);
     models.push(label);
+    const contextWindow = modelContextWindow(item);
     modelOptions.push({
       id: label,
       ...(!resolved && item?.displayName?.trim() ? { name: item.displayName.trim() } : {}),
       ...(efforts.length > 0 ? { efforts } : defaultEffortLevels.length > 0 ? { efforts: defaultEffortLevels } : {}),
+      ...(contextWindow !== null ? { context_window: contextWindow } : {}),
     });
   }
   return { models, modelOptions, defaultModel, defaultEffort: null };
@@ -187,35 +203,27 @@ function probeJsonRpcStdout(
   });
 }
 
-async function probeCodexSdkModels(resolvedPath: string): Promise<ParsedSdkModels | null> {
-  const resp = await probeJsonRpcStdout(
-    resolvedPath,
-    ["app-server"],
-    [
-      {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { clientInfo: { name: "conflux", version: "0.4.0" }, capabilities: {} },
-      },
-      { jsonrpc: "2.0", id: 2, method: "model/list", params: {} },
-    ],
-    2,
-  );
-  type CodexModelRaw = {
-    id?: string;
-    model?: string;
-    slug?: string;
-    displayName?: string;
-    isDefault?: boolean;
-    hidden?: boolean;
-    defaultReasoningEffort?: string;
-    supportedReasoningEfforts?: Array<{ reasoningEffort?: string } | string>;
-  };
-  const result = resp?.result as
-    | { data?: CodexModelRaw[]; models?: CodexModelRaw[] }
-    | undefined;
-  const raw = Array.isArray(result?.data) ? result.data : Array.isArray(result?.models) ? result.models : [];
+/** One row of Codex `model/list` (`Model` in the app-server protocol schema). */
+export interface CodexModelListEntry {
+  id?: string;
+  model?: string;
+  slug?: string;
+  displayName?: string;
+  isDefault?: boolean;
+  hidden?: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: Array<{ reasoningEffort?: string } | string>;
+  contextWindow?: number;
+  context_window?: number;
+}
+
+/** Project Codex `model/list` rows onto models + per-model options. */
+export function parseCodexModelList(raw: CodexModelListEntry[]): {
+  models: string[];
+  modelOptions: CliModelOption[];
+  defaultModel: string | null;
+  defaultEffort: string | null;
+} {
   const models: string[] = [];
   const modelOptions: CliModelOption[] = [];
   let defaultModel: string | null = null;
@@ -233,20 +241,45 @@ async function probeCodexSdkModels(resolvedPath: string): Promise<ParsedSdkModel
       typeof item.defaultReasoningEffort === "string" && item.defaultReasoningEffort.trim()
         ? item.defaultReasoningEffort.trim()
         : null;
+    const contextWindow = modelContextWindow(item);
     models.push(id);
     modelOptions.push({
       id,
       ...(item.displayName?.trim() ? { name: item.displayName.trim() } : {}),
       ...(efforts.length > 0 ? { efforts } : {}),
       ...(itemDefaultEffort ? { default_effort: itemDefaultEffort } : {}),
+      ...(contextWindow !== null ? { context_window: contextWindow } : {}),
     });
     if (item.isDefault && !defaultModel) {
       defaultModel = id;
       if (itemDefaultEffort) defaultEffort = itemDefaultEffort;
     }
   }
-  if (models.length === 0 && !defaultModel) return null;
   return { models, modelOptions, defaultModel, defaultEffort };
+}
+
+async function probeCodexSdkModels(resolvedPath: string): Promise<ParsedSdkModels | null> {
+  const resp = await probeJsonRpcStdout(
+    resolvedPath,
+    ["app-server"],
+    [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "conflux", version: "0.4.0" }, capabilities: {} },
+      },
+      { jsonrpc: "2.0", id: 2, method: "model/list", params: {} },
+    ],
+    2,
+  );
+  const result = resp?.result as
+    | { data?: CodexModelListEntry[]; models?: CodexModelListEntry[] }
+    | undefined;
+  const raw = Array.isArray(result?.data) ? result.data : Array.isArray(result?.models) ? result.models : [];
+  const parsed = parseCodexModelList(raw);
+  if (parsed.models.length === 0 && !parsed.defaultModel) return null;
+  return parsed;
 }
 
 export function parseAcpSessionModels(result: Record<string, unknown> | undefined): ParsedSdkModels | null {
@@ -256,7 +289,13 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         id?: string;
         category?: string;
         currentValue?: string;
-        options?: Array<{ value?: string; name?: string; description?: string }>;
+        options?: Array<{
+          value?: string;
+          name?: string;
+          description?: string;
+          contextWindow?: number;
+          context_window?: number;
+        }>;
       }>
     | undefined;
   const modesField = result.modes as
@@ -268,7 +307,13 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
   const modelsField = result.models as
     | {
         currentModelId?: string;
-        availableModels?: Array<{ modelId?: string; id?: string; name?: string }>;
+        availableModels?: Array<{
+          modelId?: string;
+          id?: string;
+          name?: string;
+          contextWindow?: number;
+          context_window?: number;
+        }>;
       }
     | undefined;
 
@@ -347,6 +392,7 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
       } else if (globalEfforts.length > 0) {
         perModelEfforts = globalEfforts;
       }
+      const configWindow = modelContextWindow(opt);
       modelOptions.push({
         id,
         ...(opt?.name?.trim() ? { name: opt.name.trim() } : {}),
@@ -354,6 +400,7 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         ...(defaultEffort && perModelEfforts.includes(defaultEffort)
           ? { default_effort: defaultEffort }
           : {}),
+        ...(configWindow !== null ? { context_window: configWindow } : {}),
       });
     }
     const defaultModel =
@@ -387,9 +434,11 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
         if (!id || seen.has(id)) continue;
         seen.add(id);
         models.push(id);
+        const itemWindow = modelContextWindow(item);
         modelOptions.push({
           id,
           ...(item?.name?.trim() ? { name: item.name.trim() } : {}),
+          ...(itemWindow !== null ? { context_window: itemWindow } : {}),
         });
       }
     }
@@ -586,6 +635,27 @@ export function getDiscoveredDefaultEffort(runtime: RuntimeId): string | null {
 
 export function getDiscoveredModelOptions(runtime: RuntimeId): CliModelOption[] | undefined {
   return discoveredRuntimeModelOptions.get(runtime);
+}
+
+/**
+ * Context window the runtime itself advertised for one model (matched by the
+ * base id — `splitModelEffort` strips the `@effort` suffix first). Null when
+ * nothing was discovered for that model: callers keep their own fallback.
+ */
+export function getDiscoveredModelContextWindow(
+  runtime: RuntimeId,
+  model: string | null | undefined,
+): number | null {
+  const base = splitModelEffort(model).model.trim().toLowerCase();
+  if (!base) return null;
+  const options = discoveredRuntimeModelOptions.get(runtime);
+  if (!options || options.length === 0) return null;
+  for (const opt of options) {
+    if (opt?.id?.trim().toLowerCase() !== base) continue;
+    const window = opt.context_window;
+    return typeof window === "number" && Number.isFinite(window) && window > 0 ? window : null;
+  }
+  return null;
 }
 
 export function getRuntimeModes(runtime: RuntimeId): CliModeOption[] {

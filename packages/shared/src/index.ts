@@ -704,6 +704,8 @@ export interface CliModelOption {
   name?: string;
   efforts?: string[];
   default_effort?: string | null;
+  /** Context window the runtime itself advertised for this model; null/absent when it did not. */
+  context_window?: number | null;
 }
 
 /**
@@ -777,6 +779,10 @@ export interface ThreadRateLimitInfo {
   utilization: number | null;
   /** Epoch milliseconds when the window resets; null when unknown. */
   resets_at: number | null;
+  /** Window length in minutes when the runtime reports it (300 = 5h, 10080 = 7d). */
+  window_duration_mins?: number | null;
+  /** Server-supplied display name (per-model buckets, named Codex limit ids). */
+  label?: string | null;
 }
 
 /** Latest context-window occupancy, token counters and session cost for a thread. */
@@ -868,6 +874,30 @@ export interface ThreadAccountResponse {
   rate_limits: ThreadRateLimitInfo[];
   /** Codex token usage summary, when the runtime reports one. */
   usage?: Record<string, unknown> | null;
+  /** Credits balance (Claude credits / AGY quota credits), when reported. */
+  credits?: { has_credits: boolean; unlimited: boolean; balance: string | null } | null;
+  /** Claude extra usage (pay-as-you-go beyond the plan allowance). */
+  extra_usage?: {
+    is_enabled: boolean;
+    monthly_limit: number | null;
+    used_credits: number | null;
+    utilization: number | null;
+    currency?: string | null;
+  } | null;
+  /** Codex rate-limit reset credits available for one-click limit extension. */
+  reset_credits?: { available: number; redeemable?: boolean } | null;
+  /** Session line diff counters (Claude usage_EXPERIMENTAL session totals). */
+  session_diff?: { lines_added: number; lines_removed: number } | null;
+}
+
+/** Result of consuming one Codex rate-limit reset credit (`POST /threads/:id/account/reset-credit`). */
+export interface ThreadResetCreditResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  /** Runtime-supplied outcome token (e.g. `reset_applied`), when reported. */
+  outcome?: string | null;
+  message?: string | null;
 }
 
 /** Target of a native Codex code review. */
@@ -898,6 +928,149 @@ export interface ThreadCompactResponse {
   /** False when the runtime has no native compact command; `message` says why. */
   supported: boolean;
   message?: string;
+}
+
+/** Result of re-sending a live session's initialize request (`POST /threads/:id/reinitialize`). */
+export interface ThreadReinitializeResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
+}
+
+/** Lifecycle status of a Codex native thread goal (`ThreadGoal.status`). */
+export type CodexThreadGoalStatus =
+  | "active"
+  | "paused"
+  | "blocked"
+  | "usageLimited"
+  | "budgetLimited"
+  | "complete";
+
+/** Native Codex thread goal (`thread/goal/get|set|clear`) on the shared wire shape. */
+export interface ThreadGoalInfo {
+  objective: string;
+  status: CodexThreadGoalStatus;
+  token_budget: number | null;
+  tokens_used: number;
+  time_used_seconds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Result of reading one thread's native goal (`GET /threads/:id/goal`). */
+export interface ThreadGoalResponse {
+  thread_id: string;
+  supported: boolean;
+  goal: ThreadGoalInfo | null;
+}
+
+/** Result of clearing one thread's native goal (`DELETE /threads/:id/goal`). */
+export interface ThreadGoalClearResponse {
+  thread_id: string;
+  supported: boolean;
+  cleared: boolean;
+}
+
+/** Result of injecting live context into a thread (`POST /threads/:id/inject`). */
+export interface ThreadInjectResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
+}
+
+// ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+/**
+ * Custom gateway auth declared by a Codex provider. `env_key` is the NAME of an
+ * environment variable the gateway reads its credential from — never a raw
+ * secret, which Conflux refuses to accept, persist, or echo anywhere.
+ */
+export type CodexGatewayAuth =
+  | { mode: "none" }
+  | { mode: "environmentVariable"; env_key: string }
+  | { mode: "externallyConfigured"; env_key?: string | null };
+
+/** snake_case mirror of Codex `ProviderSettings` (discriminated union on `type`). */
+export type CodexProviderSettings =
+  | { type: "openai" }
+  | { type: "customGateway"; auth?: CodexGatewayAuth }
+  | { type: "bedrock"; profile?: string | null; region?: string | null }
+  | {
+      type: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** One provider row of Codex `modelProvider/list`. */
+export interface CodexModelProviderSummary {
+  id: string;
+  name: string;
+  base_url: string | null;
+  can_edit: boolean;
+  settings: CodexProviderSettings;
+}
+
+/** Capabilities the active default provider reports (`modelProvider/capabilities/read`). */
+export interface CodexModelProviderCapabilities {
+  image_generation: boolean;
+  web_search: boolean;
+}
+
+/** Result of `GET /threads/:id/codex/model-providers`. */
+export interface CodexModelProvidersResponse {
+  thread_id: string;
+  supported: boolean;
+  default_provider_id: string | null;
+  can_change_default: boolean;
+  providers: CodexModelProviderSummary[];
+  capabilities: CodexModelProviderCapabilities | null;
+}
+
+/**
+ * snake_case mirror of Codex `ProviderSettingsPatch`. The official schema is
+ * `additionalProperties: false` with omitted-fields-preserve semantics: absent
+ * keys are never sent, and an explicit `null` clears a nullable field.
+ */
+export type CodexModelProviderPatch =
+  | {
+      type: "customGateway";
+      /** Omit or pass null to create a new custom provider. */
+      provider_id?: string | null;
+      name?: string;
+      base_url?: string | null;
+      /** Environment variable NAME only — never a raw secret. */
+      env_key?: string | null;
+    }
+  | {
+      type: "bedrock";
+      provider_id: "amazon-bedrock" | "amazon-bedrock-runtime";
+      profile?: string | null;
+      region?: string | null;
+    }
+  | {
+      type: "gcp";
+      provider_id: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** Result of `PUT /threads/:id/codex/model-providers/default`. */
+export interface CodexModelProviderDefaultResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  default_provider_id: string | null;
+}
+
+/** Result of `PUT /threads/:id/codex/model-providers`. */
+export interface CodexModelProviderWriteResponse {
+  thread_id: string;
+  supported: boolean;
+  provider: CodexModelProviderSummary | null;
 }
 
 /**

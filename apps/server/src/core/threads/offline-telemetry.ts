@@ -9,6 +9,8 @@ import type {
   ThreadRateLimitInfo,
 } from "@conflux/shared";
 import { splitModelEffort } from "@conflux/shared";
+import { getDiscoveredModelContextWindow } from "../cli-probe.js";
+import { normalizeCodexRateLimitSnapshot } from "../managed-codex/rate-limits.js";
 
 const TAIL_READ_BYTES = 256 * 1024;
 const MAX_CONFIG_FILE_BYTES = 2 * 1024 * 1024;
@@ -117,6 +119,13 @@ function inferContextWindow(
   if (betas?.some((b) => b.includes("context-1m")) || m.includes("[1m]") || m.includes("1m")) {
     return 1_000_000;
   }
+  // A window the runtime itself advertised for this model beats every guess;
+  // occupancy beyond it still means the real window is larger (1M behind a
+  // smaller advertised figure), so the escalation guard stays.
+  const discovered = getDiscoveredModelContextWindow(runtime, model);
+  if (discovered !== null) {
+    return observedTokens > discovered ? 1_000_000 : discovered;
+  }
   if (runtime === "claude") {
     // Models like Claude 1M beta or compatible 1M proxies (e.g. GLM-5) exceed 200K.
     if (observedTokens > 200_000) return 1_000_000;
@@ -172,6 +181,9 @@ function parseClaudeTranscriptUsage(
       continue;
     }
     const totalTokens = (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0);
+    // All-zero placeholder rows are not real telemetry: keep scanning for the
+    // latest row that actually consumed tokens.
+    if (totalTokens === 0) continue;
     const model =
       str(msg?.model) ??
       str(obj.model) ??
@@ -199,29 +211,12 @@ function parseClaudeTranscriptUsage(
   return null;
 }
 
-function parseCodexRateLimitEntry(
-  raw: unknown,
-  rateLimitType: string,
-): ThreadRateLimitInfo | null {
-  if (!isRec(raw)) return null;
-  const usedPercent = num(raw.used_percent);
-  const resetsAtSec = num(raw.resets_at);
-  if (usedPercent === undefined && resetsAtSec === undefined) return null;
-  // Same 0..100 percentage scale as the live adapters and the popover renderer.
-  const utilization =
-    usedPercent !== undefined ? Math.min(100, Math.round(usedPercent * 10) / 10) : null;
-  const status: ThreadRateLimitInfo["status"] =
-    usedPercent !== undefined && usedPercent >= 100
-      ? "rejected"
-      : usedPercent !== undefined && usedPercent >= 80
-        ? "allowed_warning"
-        : "allowed";
-  return {
-    status,
-    rate_limit_type: rateLimitType,
-    utilization,
-    resets_at: resetsAtSec !== undefined ? resetsAtSec * 1000 : null,
-  };
+/** Rate-limit rows of one `token_count` payload, when it carries any. */
+function codexRateLimitsOf(payload: Rec): ThreadRateLimitInfo[] {
+  if (!isRec(payload.rate_limits)) return [];
+  // Same projection as the live adapters: a reported `window_minutes` maps the
+  // row onto the semantic 5h/7d bucket name, otherwise it stays slot-keyed.
+  return normalizeCodexRateLimitSnapshot(payload.rate_limits);
 }
 
 function parseCodexTranscriptUsage(
@@ -229,6 +224,15 @@ function parseCodexTranscriptUsage(
   thread: AgentThread,
 ): ThreadContextUsage | null {
   let latestModel: string | null = thread.model ? splitModelEffort(thread.model).model || null : null;
+  // Facts from rows newer than the last row that carries per-request usage:
+  // they stay the freshest window / running total / rate-limit figures even
+  // though the occupancy itself has to keep scanning backward.
+  let freshestWindow: number | null = null;
+  let freshestCumulative: number | undefined;
+  let freshestRateLimits: ThreadRateLimitInfo[] | null = null;
+  let freshestUpdatedAt: string | undefined;
+  let sawTokenCountRow = false;
+
   for (let i = lines.length - 1; i >= 0; i--) {
     const raw = lines[i]?.trim();
     if (!raw || raw[0] !== "{") continue;
@@ -250,29 +254,50 @@ function parseCodexTranscriptUsage(
     const info = isRec(payload.info) ? payload.info : null;
     const last = info && isRec(info.last_token_usage) ? info.last_token_usage : null;
     const total = info && isRec(info.total_token_usage) ? info.total_token_usage : null;
-    if (!last && !total) continue;
 
-    const src = last ?? total!;
-    const input = num(src.input_tokens);
-    const output = num(src.output_tokens);
-    const cacheRead = num(src.cached_input_tokens);
-    const cacheCreation = num(src.cache_write_input_tokens);
-    const totalTokens =
-      num(src.total_tokens) ??
-      (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0);
-    const cumulativeTokens = total ? num(total.total_tokens) : undefined;
-    const contextWindow =
-      num(info?.model_context_window) ?? inferContextWindow("codex", latestModel, undefined, totalTokens);
-
-    const rateLimits: ThreadRateLimitInfo[] = [];
-    if (isRec(payload.rate_limits)) {
-      const primary = parseCodexRateLimitEntry(payload.rate_limits.primary, "codex_primary");
-      const secondary = parseCodexRateLimitEntry(payload.rate_limits.secondary, "codex_secondary");
-      if (primary) rateLimits.push(primary);
-      if (secondary) rateLimits.push(secondary);
+    if (!info || !last) {
+      // No per-request usage on this row (some rows even lack `info` while
+      // still carrying fresh `rate_limits`): never substitute the cumulative
+      // `total_token_usage` as window occupancy (it would read as 250%+), but
+      // the row's own figures are still the freshest session facts.
+      const rowWindow = num(info?.model_context_window);
+      const rowCumulative = total ? num(total.total_tokens) : undefined;
+      const rowLimits = codexRateLimitsOf(payload);
+      if (rowWindow !== undefined || rowCumulative !== undefined || rowLimits.length > 0) {
+        sawTokenCountRow = true;
+        if (freshestWindow === null && rowWindow !== undefined) freshestWindow = rowWindow;
+        if (freshestCumulative === undefined && rowCumulative !== undefined) {
+          freshestCumulative = rowCumulative;
+        }
+        if (freshestRateLimits === null && rowLimits.length > 0) freshestRateLimits = rowLimits;
+        if (freshestUpdatedAt === undefined) freshestUpdatedAt = str(obj.timestamp);
+      }
+      continue;
     }
 
-    const updatedAt = str(obj.timestamp) ?? thread.updated_at ?? new Date().toISOString();
+    // OpenAI usage semantics: `input_tokens` already contains
+    // `cached_input_tokens`, so the fallback must never add the cached share
+    // on top of it.
+    const input = num(last.input_tokens);
+    const output = num(last.output_tokens);
+    const cacheRead = num(last.cached_input_tokens);
+    const cacheCreation = num(last.cache_write_input_tokens);
+    const totalTokens =
+      num(last.total_tokens) ?? (input ?? cacheRead ?? 0) + (output ?? 0);
+    const cumulativeTokens = freshestCumulative ?? (total ? num(total.total_tokens) : undefined);
+    const contextWindow =
+      freshestWindow ??
+      num(info.model_context_window) ??
+      inferContextWindow("codex", latestModel, undefined, totalTokens);
+
+    // The freshest captures come from rows NEWER than this occupancy row, so
+    // they win; the row's own figures only fill what newer rows never reported.
+    const rowRateLimits = codexRateLimitsOf(payload);
+    const rateLimits =
+      freshestRateLimits && freshestRateLimits.length > 0 ? freshestRateLimits : rowRateLimits;
+
+    const updatedAt =
+      freshestUpdatedAt ?? str(obj.timestamp) ?? thread.updated_at ?? new Date().toISOString();
     return {
       total_tokens: totalTokens,
       context_window: contextWindow,
@@ -287,7 +312,18 @@ function parseCodexTranscriptUsage(
       updated_at: updatedAt,
     };
   }
-  return null;
+  if (!sawTokenCountRow) return null;
+  // Token counts exist but none carries per-request usage: report the session
+  // facts without inventing an occupancy figure.
+  return {
+    total_tokens: 0,
+    context_window: freshestWindow,
+    percent_used: null,
+    ...(freshestCumulative !== undefined ? { cumulative_tokens: freshestCumulative } : {}),
+    ...(freshestRateLimits ? { rate_limits: freshestRateLimits } : {}),
+    model: latestModel,
+    updated_at: freshestUpdatedAt ?? thread.updated_at ?? new Date().toISOString(),
+  };
 }
 
 function parseAgyTranscriptUsage(
@@ -307,10 +343,21 @@ function parseAgyTranscriptUsage(
     const input = num(obj.input_tokens);
     const output = num(obj.output_tokens);
     const cacheRead = num(obj.cache_read_tokens);
-    if (input === undefined && output === undefined && cacheRead === undefined) continue;
-    // Skip zero-token placeholder rows if a real planner response exists earlier.
-    const totalTokens = (input ?? 0) + (output ?? 0);
-    if (totalTokens === 0 && (cacheRead ?? 0) === 0) continue;
+    const cacheCreation = num(obj.cache_creation_tokens);
+    if (
+      input === undefined &&
+      output === undefined &&
+      cacheRead === undefined &&
+      cacheCreation === undefined
+    ) {
+      continue;
+    }
+    // Planner responses carry the cached conversation prefix in
+    // `cache_read_tokens`; window occupancy is the full request size, not just
+    // the fresh input delta. All-zero placeholder rows keep scanning backward.
+    const totalTokens =
+      (input ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0) + (output ?? 0);
+    if (totalTokens === 0) continue;
 
     const model =
       str(obj.model) ??
@@ -325,6 +372,7 @@ function parseAgyTranscriptUsage(
       ...(input !== undefined ? { input_tokens: input } : {}),
       ...(output !== undefined ? { output_tokens: output } : {}),
       ...(cacheRead !== undefined ? { cache_read_tokens: cacheRead } : {}),
+      ...(cacheCreation !== undefined ? { cache_creation_tokens: cacheCreation } : {}),
       model,
       updated_at: updatedAt,
     };
@@ -504,8 +552,11 @@ export function readOfflineMcpServers(
   } else if (thread.runtime === "antigravity") {
     const disabled = new Set<string>();
     const agyMcp = readJsonFile(join(home, ".gemini", "antigravity", "mcp_config.json"));
+    // Antigravity's canonical global MCP config lives under ~/.gemini/config/.
+    const agyGlobalMcp = readJsonFile(join(home, ".gemini", "config", "mcp_config.json"));
     const geminiSettings = readJsonFile(join(home, ".gemini", "settings.json"));
     collectJsonMcpServers(servers, agyMcp?.mcpServers, "user", disabled);
+    collectJsonMcpServers(servers, agyGlobalMcp?.mcpServers, "user", disabled);
     collectJsonMcpServers(servers, geminiSettings?.mcpServers, "user", disabled);
     if (resolvedWorkdir) {
       const projGemini = readJsonFile(join(resolvedWorkdir, ".gemini", "settings.json"));

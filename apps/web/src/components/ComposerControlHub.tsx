@@ -4,21 +4,27 @@ import type {
   AgentThread,
   CodexAppSummary,
   CodexExperimentalFeature,
+  CodexModelProviderSummary,
+  CodexModelProvidersResponse,
   CodexPermissionProfile,
   CodexPluginSummary,
+  CodexThreadGoalStatus,
   RuntimeHookEntry,
   RuntimeSkillInfo,
+  ThreadGoalInfo,
   WindowsSandboxReadinessState,
 } from "@conflux/shared";
 import {
   Archive,
   ArchiveRestore,
+  Crosshair,
   FolderPlus,
   GitFork,
   Loader2,
   RefreshCw,
   SlidersHorizontal,
   SquareCode,
+  Syringe,
   Tag,
   TerminalSquare,
   Trash2,
@@ -47,6 +53,22 @@ const THINKING_BUDGET_PRESETS: Array<{ value: number | null; label: string; key:
   { value: 16384, label: "16k", key: "16384" },
   { value: 32768, label: "32k", key: "32768" },
 ];
+
+/** Goal lifecycle states exposed for manual control (Codex reports more). */
+const GOAL_STATUS_OPTIONS: Array<{ value: CodexThreadGoalStatus; label: string }> = [
+  { value: "active", label: "进行中" },
+  { value: "paused", label: "已暂停" },
+  { value: "complete", label: "已完成" },
+];
+
+const GOAL_STATUS_LABELS: Record<CodexThreadGoalStatus, string> = {
+  active: "进行中",
+  paused: "已暂停",
+  blocked: "受阻",
+  usageLimited: "用量受限",
+  budgetLimited: "预算受限",
+  complete: "已完成",
+};
 
 interface ComposerControlHubProps {
   thread: AgentThread;
@@ -120,6 +142,19 @@ export function ComposerControlHub({
   const [revertTurns, setRevertTurns] = useState(1);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteWithWorktree, setDeleteWithWorktree] = useState(false);
+  // Codex native goal & context injection state
+  const [goalInfo, setGoalInfo] = useState<ThreadGoalInfo | null>(null);
+  const [goalObjective, setGoalObjective] = useState("");
+  const [goalStatus, setGoalStatus] = useState<CodexThreadGoalStatus>("active");
+  const [goalBudget, setGoalBudget] = useState("");
+  const [injectText, setInjectText] = useState("");
+  // Codex model provider state (modelProvider/list | default/set | config/write)
+  const [providerInfo, setProviderInfo] = useState<CodexModelProvidersResponse | null>(null);
+  const [provEditorOpen, setProvEditorOpen] = useState(false);
+  const [provEditingId, setProvEditingId] = useState<string | null>(null);
+  const [provName, setProvName] = useState("");
+  const [provBaseUrl, setProvBaseUrl] = useState("");
+  const [provEnvKey, setProvEnvKey] = useState("");
 
   const isClaude = thread.runtime === "claude";
   const isCodex = thread.runtime === "codex";
@@ -170,6 +205,17 @@ export function ComposerControlHub({
     setRevertTurns(1);
     setDeleteArmed(false);
     setDeleteWithWorktree(false);
+    setGoalInfo(null);
+    setGoalObjective("");
+    setGoalStatus("active");
+    setGoalBudget("");
+    setInjectText("");
+    setProviderInfo(null);
+    setProvEditorOpen(false);
+    setProvEditingId(null);
+    setProvName("");
+    setProvBaseUrl("");
+    setProvEnvKey("");
   }, [thread.id]);
 
   useEffect(() => {
@@ -203,7 +249,8 @@ export function ComposerControlHub({
         api.getThreadWindowsSandbox(thread.id).catch(() => null),
         api.listThreadCodexPlugins(thread.id).catch(() => null),
         api.listThreadHooks(thread.id).catch(() => null),
-      ]).then(([cfg, skills, sandbox, plugins, hooks]) => {
+        api.getCodexModelProviders(thread.id).catch(() => null),
+      ]).then(([cfg, skills, sandbox, plugins, hooks, providers]) => {
         if (cancelled) return;
         if (cfg?.supported) {
           setCodexFeatures(cfg.experimental_features);
@@ -218,12 +265,37 @@ export function ComposerControlHub({
         if (hooks?.supported) {
           setCodexHooks(hooks.entries);
         }
+        const normalizedProviders = providers ? normalizeProvidersResponse(providers) : null;
+        if (normalizedProviders) setProviderInfo(normalizedProviders);
       });
     }
     return () => {
       cancelled = true;
     };
   }, [open, live, tab, isClaude, isCodex, thread.id]);
+
+  // Lazy-fetch the native Codex goal when the session tab opens on a live thread.
+  useEffect(() => {
+    if (!open || !live || tab !== "session" || !isCodex) return;
+    let cancelled = false;
+    void api
+      .getThreadGoal(thread.id)
+      .then((res) => {
+        if (cancelled) return;
+        setGoalInfo(res.goal);
+        if (res.goal) {
+          setGoalObjective(res.goal.objective);
+          setGoalStatus(res.goal.status);
+          setGoalBudget(res.goal.token_budget !== null ? String(res.goal.token_budget) : "");
+        }
+      })
+      .catch(() => {
+        // The section simply renders its empty state.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, live, tab, isCodex, thread.id]);
 
   const refreshThread = () => {
     void qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
@@ -347,6 +419,65 @@ export function ComposerControlHub({
   const toggleExpandedList = (key: string) =>
     setExpandedLists((prev) => ({ ...prev, [key]: !prev[key] }));
 
+  /**
+   * Normalize one providers response for rendering: a malformed body (missing
+   * arrays) never reaches the section, so partial mocks degrade to "hidden"
+   * instead of crashing the popover.
+   */
+  const normalizeProvidersResponse = (
+    res: CodexModelProvidersResponse,
+  ): CodexModelProvidersResponse | null => {
+    if (!res || res.supported !== true || !Array.isArray(res.providers)) return null;
+    return res;
+  };
+
+  /** Hydrate the customGateway editor from one provider row (edit mode). */
+  const startEditProvider = (p: CodexModelProviderSummary) => {
+    const auth = p.settings.type === "customGateway" ? p.settings.auth ?? null : null;
+    const envKey =
+      auth && (auth.mode === "environmentVariable" || auth.mode === "externallyConfigured")
+        ? auth.env_key ?? ""
+        : "";
+    setProvEditingId(p.id);
+    setProvName(p.name);
+    setProvBaseUrl(p.base_url ?? "");
+    setProvEnvKey(envKey);
+    setProvEditorOpen(true);
+  };
+
+  const resetProviderEditor = () => {
+    setProvEditorOpen(false);
+    setProvEditingId(null);
+    setProvName("");
+    setProvBaseUrl("");
+    setProvEnvKey("");
+  };
+
+  const refreshModelProviders = async () => {
+    const res = await api.getCodexModelProviders(thread.id);
+    const normalized = normalizeProvidersResponse(res);
+    if (normalized) setProviderInfo(normalized);
+  };
+
+  const saveProviderEditor = () =>
+    void run("prov-save", async () => {
+      const res = await api.writeCodexModelProviderConfig(thread.id, {
+        type: "customGateway",
+        ...(provEditingId ? { provider_id: provEditingId } : {}),
+        name: provName.trim(),
+        base_url: provBaseUrl.trim() || null,
+        // Environment variable NAME only — a raw secret never travels this path.
+        env_key: provEnvKey.trim() || null,
+      });
+      if (!res.supported) {
+        setNotice("当前会话不支持配置模型提供商");
+        return;
+      }
+      await refreshModelProviders();
+      setNotice(provEditingId ? "已保存模型提供商" : "已创建模型提供商");
+      resetProviderEditor();
+    });
+
   const startReview = (
     target:
       | { type: "uncommitted" }
@@ -358,6 +489,56 @@ export function ComposerControlHub({
       await api.startThreadReview(thread.id, target);
       setOpen(false);
     });
+
+  const saveGoal = () =>
+    void run("goal-save", async () => {
+      const budgetRaw = goalBudget.trim();
+      const budgetNum = budgetRaw ? Number(budgetRaw) : null;
+      if (budgetRaw && (!Number.isInteger(budgetNum) || (budgetNum ?? 0) < 0)) {
+        setError("Token 预算须为非负整数");
+        return;
+      }
+      const res = await api.setThreadGoal(thread.id, {
+        objective: goalObjective.trim() || null,
+        status: goalStatus,
+        token_budget: budgetNum,
+      });
+      if (!res.supported) {
+        setNotice("当前会话不支持原生会话目标");
+        return;
+      }
+      setGoalInfo(res.goal);
+      setNotice(res.goal ? "会话目标已保存" : "会话目标已更新");
+    });
+
+  const clearGoal = () =>
+    void run("goal-clear", async () => {
+      const res = await api.clearThreadGoal(thread.id);
+      if (!res.supported) {
+        setNotice("当前会话不支持原生会话目标");
+        return;
+      }
+      setGoalInfo(null);
+      setGoalObjective("");
+      setGoalStatus("active");
+      setGoalBudget("");
+      setNotice(res.cleared ? "会话目标已清除" : "当前没有设置会话目标");
+    });
+
+  const injectContext = () => {
+    const text = injectText.trim();
+    if (!text) return;
+    void run("inject", async () => {
+      const res = await api.injectThreadContext(thread.id, text);
+      if (!res.supported) {
+        setNotice("当前会话不支持注入上下文");
+        return;
+      }
+      // Cleared only after the server accepted it.
+      setInjectText("");
+      setNotice("上下文已注入，下轮对话生效");
+    });
+  };
 
   return (
     <>
@@ -1065,6 +1246,172 @@ export function ComposerControlHub({
                     </div>
                   </div>
                 </details>
+
+                {providerInfo?.supported && (
+                  <div
+                    className="space-y-1.5 border-t border-line pt-2.5"
+                    data-testid="codex-model-providers-section"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-ink">
+                        模型提供商 ({providerInfo.providers.length})
+                      </span>
+                      {providerInfo.capabilities && (
+                        <div className="flex items-center gap-1">
+                          {providerInfo.capabilities.web_search && (
+                            <span
+                              data-testid="codex-provider-cap-web-search"
+                              className="h-5 rounded-full border border-accent/40 bg-accent/15 px-2 text-2xs text-accent"
+                            >
+                              联网搜索
+                            </span>
+                          )}
+                          {providerInfo.capabilities.image_generation && (
+                            <span
+                              data-testid="codex-provider-cap-image-generation"
+                              className="h-5 rounded-full border border-accent/40 bg-accent/15 px-2 text-2xs text-accent"
+                            >
+                              图片生成
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {providerInfo.providers.length > 0 ? (
+                      <div className="max-h-28 space-y-1 overflow-y-auto">
+                        {providerInfo.providers.map((p) => {
+                          const isDefault = p.id === providerInfo.default_provider_id;
+                          const auth =
+                            p.settings.type === "customGateway" ? p.settings.auth ?? null : null;
+                          const envKey =
+                            auth &&
+                            (auth.mode === "environmentVariable" || auth.mode === "externallyConfigured")
+                              ? auth.env_key ?? null
+                              : null;
+                          return (
+                            <div
+                              key={p.id}
+                              className="flex items-center justify-between gap-2"
+                              data-testid={`codex-provider-row-${p.id}`}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-ink" title={p.id}>
+                                    {p.name}
+                                  </span>
+                                  {isDefault && (
+                                    <span className="shrink-0 rounded-full border border-accent/40 bg-accent/15 px-1.5 text-2xs text-accent">
+                                      默认
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate font-mono text-2xs text-ink-faint" title={p.id}>
+                                  {p.id}
+                                  {p.base_url ? ` · ${p.base_url}` : ""}
+                                  {envKey ? ` · $${envKey}` : ""}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {p.settings.type === "customGateway" && p.can_edit && (
+                                  <button
+                                    type="button"
+                                    data-testid={`codex-provider-edit-btn-${p.id}`}
+                                    disabled={busy !== null}
+                                    onClick={() => startEditProvider(p)}
+                                    className="h-5 rounded-full border border-line bg-surface px-2 text-ink-muted hover:text-ink disabled:opacity-45"
+                                  >
+                                    编辑
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  data-testid={`codex-provider-default-btn-${p.id}`}
+                                  disabled={
+                                    !providerInfo.can_change_default || isDefault || busy !== null
+                                  }
+                                  onClick={() =>
+                                    void run(`prov-default-${p.id}`, async () => {
+                                      const res = await api.setCodexDefaultModelProvider(thread.id, p.id);
+                                      if (!res.supported) {
+                                        setNotice("当前会话不支持切换默认模型提供商");
+                                        return;
+                                      }
+                                      await refreshModelProviders();
+                                      setNotice(`已切换默认模型提供商：${p.name}`);
+                                    })
+                                  }
+                                  className="h-5 shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 text-accent disabled:opacity-45"
+                                >
+                                  设为默认
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-ink-faint">暂无模型提供商</div>
+                    )}
+                    <details
+                      open={provEditorOpen}
+                      onToggle={(e) => setProvEditorOpen(e.currentTarget.open)}
+                      className="rounded-lg border border-line bg-surface px-2 py-1.5"
+                      data-testid="codex-provider-editor"
+                    >
+                      <summary className="cursor-pointer select-none text-ink-muted hover:text-ink">
+                        {provEditingId ? "编辑自定义网关" : "新增自定义网关"}
+                      </summary>
+                      <div className="mt-1.5 space-y-1.5">
+                        <input
+                          type="text"
+                          data-testid="codex-provider-name-input"
+                          value={provName}
+                          onChange={(e) => setProvName(e.target.value)}
+                          placeholder="名称，如 Internal Gateway"
+                          className="h-6 w-full rounded border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          data-testid="codex-provider-baseurl-input"
+                          value={provBaseUrl}
+                          onChange={(e) => setProvBaseUrl(e.target.value)}
+                          placeholder="Base URL（http(s)://…）"
+                          className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          data-testid="codex-provider-envkey-input"
+                          value={provEnvKey}
+                          onChange={(e) => setProvEnvKey(e.target.value)}
+                          placeholder="鉴权环境变量名（如 OPENAI_API_KEY，不填密钥本身）"
+                          className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                        />
+                        <div className="flex items-center justify-end gap-1">
+                          {provEditingId && (
+                            <button
+                              type="button"
+                              data-testid="codex-provider-cancel-btn"
+                              disabled={busy !== null}
+                              onClick={resetProviderEditor}
+                              className="h-6 rounded border border-line bg-surface px-2 text-ink-muted hover:text-ink disabled:opacity-45"
+                            >
+                              取消编辑
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="codex-provider-save-btn"
+                            disabled={!live || busy !== null || !provName.trim()}
+                            onClick={saveProviderEditor}
+                            className="h-6 rounded bg-accent px-2 font-medium text-on-accent disabled:opacity-45"
+                          >
+                            保存
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                )}
               </>
             )}
 
@@ -1376,9 +1723,116 @@ export function ComposerControlHub({
               </div>
             )}
 
-            {/* Codex native shell & code review */}
+            {/* Codex native goal, context injection, shell & code review */}
             {isCodex && live && (
               <div className="space-y-2 border-t border-line pt-2.5">
+                <div className="space-y-1.5" data-testid="codex-goal-section">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-ink-muted">
+                      <Crosshair className="h-3.5 w-3.5" />
+                      <span>会话目标</span>
+                    </div>
+                    {goalInfo && (
+                      <span
+                        className="shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 text-accent"
+                        data-testid="codex-goal-status-badge"
+                      >
+                        {GOAL_STATUS_LABELS[goalInfo.status]}
+                        {goalInfo.token_budget !== null
+                          ? ` · ${goalInfo.tokens_used.toLocaleString()}/${goalInfo.token_budget.toLocaleString()} tok`
+                          : ` · ${goalInfo.tokens_used.toLocaleString()} tok`}
+                      </span>
+                    )}
+                  </div>
+                  {goalInfo && (
+                    <div className="truncate text-ink-faint" title={goalInfo.objective}>
+                      {goalInfo.objective}
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    data-testid="codex-goal-objective-input"
+                    value={goalObjective}
+                    maxLength={2000}
+                    onChange={(e) => setGoalObjective(e.target.value)}
+                    placeholder="目标描述（Objective），Codex 会围绕它推进"
+                    className="h-7 w-full rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      data-testid="codex-goal-status-select"
+                      aria-label="目标状态"
+                      value={goalStatus}
+                      disabled={busy !== null}
+                      onChange={(e) => setGoalStatus(e.target.value as CodexThreadGoalStatus)}
+                      className="h-7 shrink-0 rounded-lg border border-line-strong bg-surface px-1.5 text-ink focus:border-ink focus:outline-none"
+                    >
+                      {!GOAL_STATUS_OPTIONS.some((opt) => opt.value === goalStatus) && (
+                        <option value={goalStatus}>{GOAL_STATUS_LABELS[goalStatus]}</option>
+                      )}
+                      {GOAL_STATUS_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      data-testid="codex-goal-budget-input"
+                      value={goalBudget}
+                      min={0}
+                      onChange={(e) => setGoalBudget(e.target.value)}
+                      placeholder="Token 预算（可选）"
+                      className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="codex-goal-save-btn"
+                      disabled={busy !== null || !goalObjective.trim()}
+                      onClick={saveGoal}
+                      className="h-7 shrink-0 rounded-lg border border-line-strong bg-paper px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                    >
+                      {busy === "goal-save" ? "保存中…" : "保存"}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="codex-goal-clear-btn"
+                      disabled={busy !== null || !goalInfo}
+                      onClick={clearGoal}
+                      className="h-7 shrink-0 rounded-lg border border-line bg-surface px-2.5 text-ink-muted hover:text-danger disabled:opacity-45"
+                    >
+                      清除
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Syringe className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                  <input
+                    type="text"
+                    data-testid="codex-inject-input"
+                    value={injectText}
+                    onChange={(e) => setInjectText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && injectText.trim()) {
+                        e.preventDefault();
+                        injectContext();
+                      }
+                    }}
+                    placeholder="注入上下文（下轮生效），回车注入"
+                    className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    data-testid="codex-inject-btn"
+                    disabled={busy !== null || !injectText.trim()}
+                    onClick={injectContext}
+                    className="h-7 shrink-0 rounded-lg border border-line-strong bg-paper px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                  >
+                    {busy === "inject" ? "注入中…" : "注入"}
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1.5">
                   <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                   <input

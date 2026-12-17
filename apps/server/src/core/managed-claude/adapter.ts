@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   splitModelEffort,
+  type CliModelOption,
   type ElicitationAction,
   type RuntimeMcpResourceContent,
   type ThreadAccountResponse,
@@ -39,7 +40,7 @@ import {
   normalizeMcpStatus,
   spawnClaudeSdkProcess,
 } from "./sdk-connection.js";
-import { isThreadContextUsage, rateLimitFromClaudeEvent } from "./usage.js";
+import { isThreadContextUsage, normalizeClaudeUsageResponse, rateLimitFromClaudeEvent } from "./usage.js";
 import { claudeOfflineSession } from "./sessions.js";
 
 /**
@@ -262,6 +263,8 @@ export function defaultClaudeLaunch(
       title: spec.name?.trim() || null,
       pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
       skills: spec.sdk_config?.skills ?? null,
+      // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
+      confluxThreadId: spec.id,
     },
   };
 }
@@ -403,19 +406,40 @@ export const claudeAdapter: RuntimeAdapter = {
     try {
       const res = (await conn.request("session/models")) as {
         models?: string[];
+        modelOptions?: CliModelOption[];
         activeModel?: string | null;
       };
       const models = Array.isArray(res?.models)
         ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
         : [];
+      const modelOptions = Array.isArray(res?.modelOptions)
+        ? res.modelOptions.filter((o): o is CliModelOption => Boolean(o && typeof o.id === "string" && o.id.trim()))
+        : undefined;
       const activeModel =
         typeof res?.activeModel === "string" && res.activeModel.trim()
           ? res.activeModel.trim()
           : null;
       if (models.length === 0 && !activeModel) return null;
-      return { models, activeModel };
+      return {
+        models,
+        ...(modelOptions && modelOptions.length > 0 ? { modelOptions } : {}),
+        activeModel,
+      };
     } catch {
       return null;
+    }
+  },
+
+  async reinitialize(conn, _providerThreadId) {
+    try {
+      const res = (await conn.request("session/reinitialize")) as { ok?: boolean };
+      if (res?.ok !== true) return { ok: false, message: "Claude 会话重载未完成" };
+      return { ok: true, message: "已重载 Claude 会话配置（reinitialize）" };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return { ok: false, message: "当前 Claude CLI 不支持会话重载（reinitialize），请升级 CLI 后重试" };
+      }
+      throw err;
     }
   },
 
@@ -637,7 +661,7 @@ export const claudeAdapter: RuntimeAdapter = {
         } | null;
       };
       const raw = res?.account ?? null;
-      const account: ThreadAccountSummary | null = raw
+      let account: ThreadAccountSummary | null = raw
         ? {
             ...(typeof raw.email === "string" && raw.email ? { email: raw.email } : {}),
             ...(typeof raw.organization === "string" && raw.organization
@@ -654,7 +678,27 @@ export const claudeAdapter: RuntimeAdapter = {
               : {}),
           }
         : null;
-      return { supported: true, account, rate_limits: [], usage: null };
+
+      // Best-effort `/usage` snapshot: 5h/7d/per-model windows, extra usage and
+      // the session diff ride here; older CLIs answer `{ usage: null }`.
+      let usage: ReturnType<typeof normalizeClaudeUsageResponse> = null;
+      try {
+        const usageRes = (await conn.request("session/usage")) as { usage?: unknown } | null;
+        usage = normalizeClaudeUsageResponse(usageRes?.usage);
+      } catch {
+        // Older stream-json CLIs reject the method outright.
+      }
+      if (account && !account.plan && usage?.subscription_type) {
+        account = { ...account, plan: usage.subscription_type };
+      }
+      return {
+        supported: true,
+        account,
+        rate_limits: usage?.rate_limits ?? [],
+        usage: null,
+        ...(usage?.extra_usage ? { extra_usage: usage.extra_usage } : {}),
+        ...(usage?.session_diff ? { session_diff: usage.session_diff } : {}),
+      };
     } catch (err) {
       if (isUnsupportedSdkMethod(err)) return null;
       throw err;
