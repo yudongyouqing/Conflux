@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
+  GitActionResult,
   GitCommitResult,
   GitCreatePrResult,
   GitDiffResponse,
@@ -85,7 +86,7 @@ export function resolveGitBinary(): string {
 function runGit(
   cwd: string,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; allowFailure?: boolean; timeoutMs?: number } = {},
+  opts: { env?: NodeJS.ProcessEnv; allowFailure?: boolean; timeoutMs?: number; input?: string } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
   const git = resolveGitBinary();
   try {
@@ -96,7 +97,9 @@ function runGit(
       windowsHide: true,
       timeout: opts.timeoutMs ?? 15_000,
       maxBuffer: 16 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
+      ...(opts.input !== undefined
+        ? { input: opts.input, stdio: ["pipe", "pipe", "pipe"] as const }
+        : { stdio: ["ignore", "pipe", "pipe"] as const }),
     });
     return { ok: true, stdout, stderr: "" };
   } catch (err: unknown) {
@@ -336,6 +339,124 @@ export function stageGitFiles(
   return getGitStatus(workdir);
 }
 
+const MAX_HUNK_PATCH_BYTES = 256 * 1024;
+
+function assertSafeHunkPatch(workdir: string, rawPatch: string): string {
+  const body = rawPatch.endsWith("\n") ? rawPatch : `${rawPatch}\n`;
+  if (!body.trim() || !body.includes("@@ ")) {
+    throw Object.assign(new Error("无效的 Hunk 补丁内容"), { statusCode: 400 });
+  }
+  if (Buffer.byteLength(body, "utf8") > MAX_HUNK_PATCH_BYTES) {
+    throw Object.assign(new Error("Hunk 补丁过大（上限 256 KB）"), { statusCode: 400 });
+  }
+  const root = resolve(workdir);
+  for (const line of body.split(/\r?\n/)) {
+    if (!line.startsWith("--- ") && !line.startsWith("+++ ")) continue;
+    const rawTarget = line.slice(4).split("\t")[0].trim().replace(/^"(.*)"$/, "$1");
+    if (!rawTarget || rawTarget === "/dev/null") continue;
+    const stripped = rawTarget.replace(/^[ab]\//, "");
+    const resolved = resolve(root, stripped);
+    const rel = relative(root, resolved);
+    if (!rel || rel.startsWith("..") || rel.includes("\u0000")) {
+      throw Object.assign(new Error(`非法的补丁目标路径: ${rawTarget}`), { statusCode: 400 });
+    }
+  }
+  return body;
+}
+
+/** Stage or unstage a single unified diff hunk patch against the Git index. */
+export function stageGitHunk(
+  workdir: string,
+  patch: string,
+  unstage = false,
+): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const body = assertSafeHunkPatch(workdir, patch);
+  const args = ["apply", "--cached", "--unidiff-zero", ...(unstage ? ["--reverse"] : []), "-"];
+  const res = runGit(workdir, args, { allowFailure: true, input: body });
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: (res.stderr || res.stdout).trim() || (unstage ? "取消暂存代码块失败" : "暂存代码块失败"),
+    };
+  }
+  return {
+    ok: true,
+    message: unstage ? "已取消暂存该代码块" : "已暂存该代码块",
+    status: getGitStatus(workdir),
+  };
+}
+
+/** Revert a single unified diff hunk from the working tree. */
+export function revertGitHunk(workdir: string, patch: string): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const body = assertSafeHunkPatch(workdir, patch);
+  // Try reversing both index & working tree first (handles staged hunks cleanly),
+  // then fall back to working-tree-only reverse for unstaged hunks.
+  let res = runGit(workdir, ["apply", "--reverse", "--index", "--unidiff-zero", "-"], {
+    allowFailure: true,
+    input: body,
+  });
+  if (!res.ok) {
+    res = runGit(workdir, ["apply", "--reverse", "--unidiff-zero", "-"], {
+      allowFailure: true,
+      input: body,
+    });
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: (res.stderr || res.stdout).trim() || "还原该代码块失败",
+    };
+  }
+  return {
+    ok: true,
+    message: "已还原该代码块",
+    status: getGitStatus(workdir),
+  };
+}
+
+/** Discard working-tree & staged modifications for a single file (or remove untracked file). */
+export function revertGitFile(workdir: string, relPath: string): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const safePath = assertSafeRelativeGitPath(workdir, relPath);
+  const full = resolve(workdir, safePath);
+  const status = getGitStatus(workdir);
+  const entry = status.files.find((f) => f.path === safePath);
+  if (entry?.status === "untracked") {
+    if (existsSync(full)) {
+      rmSync(full, { recursive: true, force: true });
+    }
+    return {
+      ok: true,
+      message: `已删除未跟踪文件 ${safePath}`,
+      status: getGitStatus(workdir),
+    };
+  }
+  runGit(workdir, ["reset", "HEAD", "--", safePath], { allowFailure: true });
+  const checkoutRes = runGit(workdir, ["checkout", "HEAD", "--", safePath], { allowFailure: true });
+  if (!checkoutRes.ok) {
+    const rmRes = runGit(workdir, ["rm", "-f", "--", safePath], { allowFailure: true });
+    if (!rmRes.ok) {
+      return {
+        ok: false,
+        message: (checkoutRes.stderr || rmRes.stderr).trim() || `还原文件 ${safePath} 失败`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    message: `已还原 ${safePath}`,
+    status: getGitStatus(workdir),
+  };
+}
+
 export function commitGitChanges(workdir: string, message: string): GitCommitResult {
   if (!isGitRepo(workdir)) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
@@ -536,11 +657,15 @@ export function getGitStatus(
     };
   }
   const branch = getCurrentBranch(workdir);
-  const statusRes = runGit(workdir, ["status", "--porcelain=v1", "-uall"], { allowFailure: true });
+  const statusRes = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+    allowFailure: true,
+  });
   const uncommittedFiles = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
 
   // Enrich with numstat additions/deletions for tracked changes + untracked line counts.
-  const numstatRes = runGit(workdir, ["diff", "HEAD", "--numstat"], { allowFailure: true });
+  const numstatRes = runGit(workdir, ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"], {
+    allowFailure: true,
+  });
   if (numstatRes.ok && numstatRes.stdout) {
     const statMap = parseNumstatOutput(numstatRes.stdout);
     for (const f of uncommittedFiles) {
@@ -583,9 +708,17 @@ export function getGitStatus(
     const resolvedBase = resolveCompareBaseRef(workdir, branch, baseBranch);
     if (resolvedBase) {
       compareBase = resolvedBase.ref;
-      const ns = runGit(workdir, ["diff", "--name-status", resolvedBase.mergeBase], { allowFailure: true });
+      const ns = runGit(
+        workdir,
+        ["-c", "core.quotepath=false", "diff", "--name-status", resolvedBase.mergeBase],
+        { allowFailure: true },
+      );
       const branchFiles = ns.ok ? parseNameStatusOutput(ns.stdout) : [];
-      const bNum = runGit(workdir, ["diff", "--numstat", resolvedBase.mergeBase], { allowFailure: true });
+      const bNum = runGit(
+        workdir,
+        ["-c", "core.quotepath=false", "diff", "--numstat", resolvedBase.mergeBase],
+        { allowFailure: true },
+      );
       if (bNum.ok && bNum.stdout) {
         const statMap = parseNumstatOutput(bNum.stdout);
         for (const f of branchFiles) {
@@ -693,7 +826,11 @@ export function getGitDiff(
     if (rel.startsWith("..")) {
       throw Object.assign(new Error("invalid diff path outside workdir"), { statusCode: 400 });
     }
-    const tracked = runGit(workdir, ["diff", diffRef, "--", targetPath], { allowFailure: true });
+    const tracked = runGit(
+      workdir,
+      ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", targetPath],
+      { allowFailure: true },
+    );
     let diff = tracked.ok ? tracked.stdout : "";
     if (!diff.trim()) {
       diff = buildUntrackedDiff(workdir, targetPath);
@@ -715,7 +852,11 @@ export function getGitDiff(
     if (paths.length === 0) {
       return { path: null, diff: "", truncated: false, scope };
     }
-    const tracked = runGit(workdir, ["diff", diffRef, "--", ...paths], { allowFailure: true });
+    const tracked = runGit(
+      workdir,
+      ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", ...paths],
+      { allowFailure: true },
+    );
     let combined = tracked.ok ? tracked.stdout : "";
     const status = getGitStatus(workdir);
     const untrackedSet = new Set(status.files.filter((f) => f.status === "untracked").map((f) => f.path));
@@ -738,8 +879,8 @@ export function getGitDiff(
       ? { ok: true }
       : runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   const tracked = headCheck.ok
-    ? runGit(workdir, ["diff", diffRef], { allowFailure: true })
-    : runGit(workdir, ["diff"], { allowFailure: true });
+    ? runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef], { allowFailure: true })
+    : runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], { allowFailure: true });
   let combined = tracked.ok ? tracked.stdout : "";
 
   const status = getGitStatus(workdir);

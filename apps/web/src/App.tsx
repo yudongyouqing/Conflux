@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   Check,
   Compass,
@@ -9,9 +9,9 @@ import {
   GitPullRequest,
   Globe,
   Maximize2,
-  MessageSquareQuote,
   Minimize2,
   PanelRight,
+  Plus,
   Send,
   Terminal,
   Wrench,
@@ -53,7 +53,7 @@ import {
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
-import { SideQuestionPane, type SideQuestionEntry } from "./components/SideQuestionPane";
+import { ComposerBtwCard, type SideQuestionEntry } from "./components/ComposerBtwCard";
 import {
   loadOverviewSectionPrefs,
   saveOverviewSectionPrefs,
@@ -106,7 +106,129 @@ const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
-type SidePanelTab = "overview" | "btw" | WorkspaceToolTab;
+type SidePanelTab = "overview" | WorkspaceToolTab;
+
+interface OpenPanelTab {
+  id: string;
+  kind: SidePanelTab;
+}
+
+interface PanelState {
+  open: boolean;
+  expanded: boolean;
+  tabs: OpenPanelTab[];
+  activeTabId: string | null;
+  nextSeq: number;
+}
+
+type PanelAction =
+  | { type: "set_open"; open: boolean }
+  | { type: "toggle_open" }
+  | { type: "set_expanded"; expanded: boolean }
+  | { type: "toggle_expanded" }
+  | { type: "select_tab"; id: string }
+  | { type: "open_new_overview" }
+  | { type: "open_kind"; kind: SidePanelTab; replaceActiveOverview?: boolean }
+  | { type: "close_tab"; id: string };
+
+function createInitialPanelState(): PanelState {
+  return {
+    open: loadInitialPanelOpen(),
+    expanded: false,
+    tabs: [{ id: "tab-overview-1", kind: "overview" }],
+    activeTabId: "tab-overview-1",
+    nextSeq: 2,
+  };
+}
+
+function ensureOverviewWhenOpening(state: PanelState): PanelState {
+  if (state.tabs.length > 0) {
+    return {
+      ...state,
+      open: true,
+      activeTabId: state.activeTabId ?? state.tabs[0].id,
+    };
+  }
+  const id = `tab-${state.nextSeq}`;
+  return {
+    ...state,
+    open: true,
+    tabs: [{ id, kind: "overview" }],
+    activeTabId: id,
+    nextSeq: state.nextSeq + 1,
+  };
+}
+
+function panelReducer(state: PanelState, action: PanelAction): PanelState {
+  switch (action.type) {
+    case "set_open":
+      return action.open ? ensureOverviewWhenOpening(state) : { ...state, open: false, expanded: false };
+    case "toggle_open":
+      return state.open ? { ...state, open: false, expanded: false } : ensureOverviewWhenOpening(state);
+    case "set_expanded":
+      return state.open ? { ...state, expanded: action.expanded } : { ...state, expanded: false };
+    case "toggle_expanded":
+      return state.open ? { ...state, expanded: !state.expanded } : state;
+    case "select_tab":
+      return state.tabs.some((t) => t.id === action.id) ? { ...state, activeTabId: action.id } : state;
+    case "open_new_overview": {
+      const id = `tab-${state.nextSeq}`;
+      return {
+        ...state,
+        open: true,
+        tabs: [...state.tabs, { id, kind: "overview" }],
+        activeTabId: id,
+        nextSeq: state.nextSeq + 1,
+      };
+    }
+    case "open_kind": {
+      const { kind, replaceActiveOverview } = action;
+      const curIdx = state.tabs.findIndex((t) => t.id === state.activeTabId);
+      if (replaceActiveOverview && curIdx >= 0 && state.tabs[curIdx].kind === "overview" && kind !== "overview") {
+        const existingGit = kind === "git" ? state.tabs.find((t) => t.kind === "git") : undefined;
+        if (existingGit) {
+          return {
+            ...state,
+            open: true,
+            tabs: state.tabs.filter((t) => t.id !== state.tabs[curIdx].id),
+            activeTabId: existingGit.id,
+          };
+        }
+        const nextTabs = [...state.tabs];
+        nextTabs[curIdx] = { ...nextTabs[curIdx], kind };
+        return { ...state, open: true, tabs: nextTabs, activeTabId: nextTabs[curIdx].id };
+      }
+      const existing = state.tabs.find((t) => t.kind === kind);
+      if (existing) {
+        return { ...state, open: true, activeTabId: existing.id };
+      }
+      if (curIdx >= 0 && state.tabs[curIdx].kind === "overview" && kind !== "overview") {
+        const nextTabs = [...state.tabs];
+        nextTabs[curIdx] = { ...nextTabs[curIdx], kind };
+        return { ...state, open: true, tabs: nextTabs, activeTabId: nextTabs[curIdx].id };
+      }
+      const id = `tab-${state.nextSeq}`;
+      return {
+        ...state,
+        open: true,
+        tabs: [...state.tabs, { id, kind }],
+        activeTabId: id,
+        nextSeq: state.nextSeq + 1,
+      };
+    }
+    case "close_tab": {
+      const idx = state.tabs.findIndex((t) => t.id === action.id);
+      if (idx < 0) return state;
+      const nextTabs = state.tabs.filter((t) => t.id !== action.id);
+      if (nextTabs.length === 0) {
+        return { ...state, open: false, expanded: false, tabs: [], activeTabId: null };
+      }
+      const nextActive =
+        state.activeTabId === action.id ? nextTabs[Math.max(0, idx - 1)].id : state.activeTabId;
+      return { ...state, tabs: nextTabs, activeTabId: nextActive };
+    }
+  }
+}
 
 function loadInitialPanelOpen(): boolean {
   try {
@@ -163,13 +285,23 @@ export default function App() {
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [panelOpen, setPanelOpenState] = useState<boolean>(() => loadInitialPanelOpen());
-  const [panelExpanded, setPanelExpanded] = useState(false);
-  const [sidePanelTab, setSidePanelTab] = useState<SidePanelTab>("overview");
+  const [panelState, dispatchPanel] = useReducer(panelReducer, undefined, createInitialPanelState);
+  const panelOpen = panelState.open;
+  const panelExpanded = panelState.expanded;
+  const openTabs = panelState.tabs;
+  const activeTab = useMemo(
+    () => openTabs.find((t) => t.id === panelState.activeTabId) ?? openTabs[0] ?? null,
+    [openTabs, panelState.activeTabId],
+  );
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
   const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
   const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
   );
+  const [btwOpen, setBtwOpen] = useState(false);
+  const btwOpenRef = useRef(btwOpen);
+  btwOpenRef.current = btwOpen;
   const [sideQuestionsByThread, setSideQuestionsByThread] = useState<
     Record<string, SideQuestionEntry[]>
   >({});
@@ -239,67 +371,57 @@ export default function App() {
     }
   }, [activeThreadId, threads]);
 
+  // Persist panel dock state & dismiss the Overview popover whenever the side panel opens.
+  const panelMountRef = useRef(true);
+  useEffect(() => {
+    if (panelOpen) setOverviewPopoverOpen(false);
+    if (panelMountRef.current) {
+      panelMountRef.current = false;
+      return;
+    }
+    try {
+      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, panelOpen ? "side" : "top");
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [panelOpen]);
+
   // Global AGY-aligned shortcuts:
   // - ⌘B / Ctrl+B: toggle left sidebar
   // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel
   // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab)
   // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel
-  // - ⌘E / Ctrl+E: open Side Question (/btw)
+  // - ⌘E / Ctrl+E: toggle composer Side Question (/btw)
   // - ⌘K / Ctrl+K: command palette
   useEffect(() => {
-    const toggleSidePanel = () => {
-      setPanelOpenState((prev) => {
-        const next = !prev;
-        if (next) setOverviewPopoverOpen(false);
-        if (!next) setPanelExpanded(false);
-        try {
-          window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, next ? "side" : "top");
-        } catch {
-          // ignore storage quota failures
-        }
-        return next;
-      });
-    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
       if (key === "b" && e.shiftKey) {
         e.preventDefault();
-        toggleSidePanel();
+        dispatchPanel({ type: "toggle_open" });
       } else if (key === "b" && !e.altKey) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
       } else if (key === "\\") {
         e.preventDefault();
-        toggleSidePanel();
+        dispatchPanel({ type: "toggle_open" });
       } else if (key === "o" && e.altKey) {
         e.preventDefault();
-        setPanelOpenState((isOpen) => {
-          if (isOpen) {
-            setSidePanelTab("overview");
-          } else {
-            setOverviewPopoverOpen((v) => !v);
-          }
-          return isOpen;
-        });
+        if (panelOpenRef.current) {
+          dispatchPanel({ type: "open_kind", kind: "overview" });
+        } else {
+          setOverviewPopoverOpen((v) => !v);
+        }
       } else if (key === "m" && e.shiftKey) {
         e.preventDefault();
-        setPanelOpenState((isOpen) => {
-          if (isOpen) setPanelExpanded((v) => !v);
-          return isOpen;
-        });
+        dispatchPanel({ type: "toggle_expanded" });
       } else if (key === "e" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         setScreen("workspace");
-        setSidePanelTab("btw");
-        setOverviewPopoverOpen(false);
-        setPanelOpenState(true);
-        try {
-          window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, "side");
-        } catch {
-          // ignore storage quota failures
-        }
-        setPendingBtwTrigger({ id: Date.now(), question: "" });
+        const nextOpen = !btwOpenRef.current;
+        setBtwOpen(nextOpen);
+        if (nextOpen) setPendingBtwTrigger({ id: Date.now(), question: "" });
       } else if (key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -366,8 +488,8 @@ export default function App() {
 
   // Debounce secondary Git/PR subprocess queries when rapidly switching chats
   // with the Overview / Git panel closed so they never contend with first-frame paint.
-  const overviewVisible = overviewPopoverOpen || (panelOpen && sidePanelTab === "overview");
-  const gitPaneVisible = overviewVisible || (panelOpen && sidePanelTab === "git");
+  const overviewVisible = overviewPopoverOpen || (panelOpen && activeTab?.kind === "overview");
+  const gitPaneVisible = overviewVisible || (panelOpen && activeTab?.kind === "git");
   const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
     activeThread?.id ?? null,
   );
@@ -550,24 +672,25 @@ export default function App() {
   }, [updateBadgeVersion, setScreen]);
 
   const setPanelOpen = useCallback((nextOpen: boolean) => {
-    setPanelOpenState(nextOpen);
-    if (nextOpen) setOverviewPopoverOpen(false);
-    if (!nextOpen) setPanelExpanded(false);
-    try {
-      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, nextOpen ? "side" : "top");
-    } catch {
-      // ignore storage quota failures
-    }
+    dispatchPanel({ type: "set_open", open: nextOpen });
   }, []);
 
+  const openNewOverviewTab = useCallback(() => {
+    setScreen("workspace");
+    dispatchPanel({ type: "open_new_overview" });
+  }, [setScreen]);
+
   const openPanelToTab = useCallback(
-    (tab: SidePanelTab) => {
+    (kind: SidePanelTab, opts?: { replaceActiveOverview?: boolean }) => {
       setScreen("workspace");
-      setSidePanelTab(tab);
-      setPanelOpen(true);
+      dispatchPanel({ type: "open_kind", kind, replaceActiveOverview: opts?.replaceActiveOverview });
     },
-    [setPanelOpen, setScreen],
+    [setScreen],
   );
+
+  const closePanelTab = useCallback((tabId: string) => {
+    dispatchPanel({ type: "close_tab", id: tabId });
+  }, []);
 
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
@@ -677,10 +800,11 @@ export default function App() {
 
   const handleOpenSideQuestion = useCallback(
     (question = "") => {
-      openPanelToTab("btw");
+      setScreen("workspace");
+      setBtwOpen(true);
       setPendingBtwTrigger({ id: Date.now(), question });
     },
-    [openPanelToTab],
+    [setScreen],
   );
 
   const handleStopOverviewTask = useCallback(
@@ -723,7 +847,7 @@ export default function App() {
     } else {
       await api.sendPrompt(activeThread.id, { prompt: promptText.trim(), delivery_mode: "queue" });
     }
-    if (panelExpanded && !opts?.keepExpanded) setPanelExpanded(false);
+    if (panelExpanded && !opts?.keepExpanded) dispatchPanel({ type: "set_expanded", expanded: false });
     void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-events", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
@@ -777,22 +901,20 @@ export default function App() {
   }, [activeThread, allCalls, threads]);
   const overviewBackgroundTasks = activeThreadDetail.data?.background_tasks ?? [];
 
-  const panelTabDefs: Array<{
-    id: SidePanelTab;
-    label: string;
-    icon: typeof GitBranch;
-  }> = [
-    { id: "overview", label: "概览", icon: Compass },
-    {
-      id: "git",
-      label: changedCount > 0 ? `Git & PR (${changedCount})` : "Git & PR",
-      icon: GitBranch,
-    },
-    { id: "term", label: "终端", icon: Terminal },
-    { id: "files", label: "文件", icon: Folder },
-    { id: "preview", label: `预览${previewPortLabel}`, icon: Globe },
-    { id: "btw", label: "/btw", icon: MessageSquareQuote },
-  ];
+  const renderTabMeta = (kind: SidePanelTab) => {
+    switch (kind) {
+      case "overview":
+        return { label: "Overview", icon: Compass };
+      case "git":
+        return { label: "Review", icon: GitBranch };
+      case "term":
+        return { label: "Terminal", icon: Terminal };
+      case "files":
+        return { label: "Files", icon: Folder };
+      case "preview":
+        return { label: previewPortLabel ? `Preview${previewPortLabel}` : "Preview", icon: Globe };
+    }
+  };
 
   const prChecksSummary = useMemo(() => {
     const pr = prDetail.data?.pr;
@@ -1132,6 +1254,23 @@ export default function App() {
                       onSelectThread={handleEnterWorkspace}
                       onOpenGraph={() => setScreen("graph")}
                       onAskSideQuestion={handleOpenSideQuestion}
+                      composerTopSlot={
+                        <ComposerBtwCard
+                          open={btwOpen}
+                          thread={activeThread}
+                          entries={sideQuestionsByThread[activeThread.id] ?? []}
+                          onEntriesChange={(updater) =>
+                            setSideQuestionsByThread((prev) => ({
+                              ...prev,
+                              [activeThread.id]: updater(prev[activeThread.id] ?? []),
+                            }))
+                          }
+                          pendingTrigger={pendingBtwTrigger}
+                          onConsumeTrigger={() => setPendingBtwTrigger(null)}
+                          onPromoteToThread={handlePromoteSideQuestion}
+                          onClose={() => setBtwOpen(false)}
+                        />
+                      }
                       forkModalOpen={forkModalOpen}
                       onSetForkModalOpen={setForkModalOpen}
                       hidden={panelOpen && panelExpanded}
@@ -1174,30 +1313,68 @@ export default function App() {
                     }`}
                   >
                     <div className="cfx-split-right-inner relative flex min-h-0 flex-1 flex-col">
-                    <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-2">
-                      <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-                        {panelTabDefs.map((tab) => {
-                          const Icon = tab.icon;
-                          const active = sidePanelTab === tab.id;
+                    {/* Browser-style dynamic tab bar: only open tabs + `+` to open a new Overview tab */}
+                    <div
+                      data-testid="panel-dynamic-tabbar"
+                      className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-line bg-rail px-2"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                        {openTabs.map((tab, idx) => {
+                          const meta = renderTabMeta(tab.kind);
+                          const Icon = meta.icon;
+                          const isActive = activeTab?.id === tab.id;
+                          const isFirstOfKind = openTabs.findIndex((t) => t.kind === tab.kind) === idx;
+                          const addCount = gitStatus.data?.total_additions ?? 0;
+                          const delCount = gitStatus.data?.total_deletions ?? 0;
                           return (
-                            <button
+                            <div
                               key={tab.id}
-                              type="button"
-                              data-testid={`split-tab-${tab.id}`}
-                              onClick={() => setSidePanelTab(tab.id)}
-                              className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-2xs transition-colors ${
-                                active
-                                  ? "bg-elev font-semibold text-ink"
+                              data-testid={isFirstOfKind ? `split-tab-${tab.kind}` : `split-tab-${tab.id}`}
+                              data-active={isActive ? "true" : "false"}
+                              role="tab"
+                              aria-selected={isActive}
+                              onClick={() => dispatchPanel({ type: "select_tab", id: tab.id })}
+                              className={`group inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-2xs transition-colors ${
+                                isActive
+                                  ? "bg-elev font-medium text-ink shadow-card"
                                   : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                               }`}
                             >
-                              <Icon className="h-3.5 w-3.5" />
-                              <span>{tab.label}</span>
-                            </button>
+                              <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                              <span>{meta.label}</span>
+                              {tab.kind === "git" && (addCount > 0 || delCount > 0) && (
+                                <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                                  {addCount > 0 && <span className="text-success">+{addCount}</span>}
+                                  {delCount > 0 && <span className="text-danger">-{delCount}</span>}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                data-testid={`panel-tab-close-${tab.id}`}
+                                aria-label={`关闭 ${meta.label}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  closePanelTab(tab.id);
+                                }}
+                                className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-ink-faint opacity-60 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
                           );
                         })}
+                        <button
+                          type="button"
+                          data-testid="panel-new-tab-btn"
+                          title="新建概览标签页"
+                          aria-label="新建概览标签页"
+                          onClick={openNewOverviewTab}
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                      <div className="flex shrink-0 items-center gap-0.5">
+                      <div className="flex shrink-0 items-center gap-0.5 border-l border-line/60 pl-1">
                         <button
                           type="button"
                           data-testid="panel-expand-btn"
@@ -1207,7 +1384,7 @@ export default function App() {
                               ? `恢复并排分屏 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
                               : `全屏展开面板 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
                           }
-                          onClick={() => setPanelExpanded((v) => !v)}
+                          onClick={() => dispatchPanel({ type: "toggle_expanded" })}
                           className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
                         >
                           {panelExpanded ? (
@@ -1228,7 +1405,7 @@ export default function App() {
                       </div>
                     </div>
 
-                    {panelOpen && sidePanelTab === "overview" && (
+                    {panelOpen && activeTab?.kind === "overview" && (
                       <WorkspaceOverviewPane
                         thread={activeThread}
                         branch={headerBranch}
@@ -1245,37 +1422,20 @@ export default function App() {
                         previewPortLabel={previewPortLabel}
                         sectionPrefs={overviewSectionPrefs}
                         onToggleSection={handleToggleOverviewSection}
-                        onSelectTool={(tool) => setSidePanelTab(tool)}
-                        onOpenSideQuestion={() => handleOpenSideQuestion()}
+                        onSelectTool={(tool) => openPanelToTab(tool, { replaceActiveOverview: true })}
                         onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
                         onSelectThread={handleEnterWorkspace}
                         onOpenGraph={() => setScreen("graph")}
                       />
                     )}
 
-                    {panelOpen && sidePanelTab === "btw" && (
-                      <SideQuestionPane
-                        thread={activeThread}
-                        entries={sideQuestionsByThread[activeThread.id] ?? []}
-                        onEntriesChange={(updater) =>
-                          setSideQuestionsByThread((prev) => ({
-                            ...prev,
-                            [activeThread.id]: updater(prev[activeThread.id] ?? []),
-                          }))
-                        }
-                        pendingTrigger={pendingBtwTrigger}
-                        onConsumeTrigger={() => setPendingBtwTrigger(null)}
-                        onPromoteToThread={handlePromoteSideQuestion}
-                      />
-                    )}
-
-                    {panelOpen && sidePanelTab !== "overview" && sidePanelTab !== "btw" && (
+                    {panelOpen && activeTab && activeTab.kind !== "overview" && (
                       <WorkspaceToolPane
-                        key={activeThread.id}
+                        key={`${activeThread.id}-${activeTab.id}`}
                         thread={activeThread}
                         onCheckoutPr={handleCheckoutPr}
                         onOpenThread={handleEnterWorkspace}
-                        tool={sidePanelTab}
+                        tool={activeTab.kind}
                         layout={panelExpanded ? "full" : "split"}
                         micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
@@ -1283,7 +1443,7 @@ export default function App() {
                     )}
 
                     {/* AGY-style floating composer & status pill when the side panel is maximized */}
-                    {panelOpen && panelExpanded && sidePanelTab !== "btw" && (
+                    {panelOpen && panelExpanded && (
                       <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
                         <form
                           data-testid="maximized-composer-pill"
@@ -1343,7 +1503,7 @@ export default function App() {
                             type="button"
                             data-testid="maximized-restore-chat-btn"
                             title="恢复并排对话视图"
-                            onClick={() => setPanelExpanded(false)}
+                            onClick={() => dispatchPanel({ type: "set_expanded", expanded: false })}
                             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-elev/80 px-2.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
                           >
                             <Minimize2 className="h-3 w-3" />
@@ -1574,7 +1734,6 @@ export default function App() {
           sectionPrefs={overviewSectionPrefs}
           onToggleSection={handleToggleOverviewSection}
           onSelectTool={(tool) => openPanelToTab(tool)}
-          onOpenSideQuestion={() => handleOpenSideQuestion()}
           onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
           onSelectThread={handleEnterWorkspace}
           onOpenGraph={() => {

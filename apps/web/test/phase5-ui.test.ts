@@ -476,7 +476,7 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
   it("surfaces only server-verified online sessions in Live Inbox and folds legacy localhost rows into this machine", async () => {
     const view = renderSidebar([offlineManaged, onlineExternal]);
     await waitFor(() => {
-      assert.ok(view.getByTestId("sidebar-archived-toggle"));
+      assert.equal(view.queryByTestId("sidebar-archived-toggle"), null);
       assert.ok(view.getByTestId("inbox-thread-thr-ext-on"));
     });
     assert.equal(

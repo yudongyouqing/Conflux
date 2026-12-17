@@ -49,7 +49,10 @@ import {
   mergeWorktreeBack,
   normalizePathKey,
   pushGitBranch,
+  revertGitFile,
+  revertGitHunk,
   stageGitFiles,
+  stageGitHunk,
 } from "../../core/git-worktree.js";
 import {
   detectLocalPreviewUrls,
@@ -1353,6 +1356,63 @@ export function registerThreadRoutes(
         payload: { reason: "staged_updated" },
       });
       return reply.send(status);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { patch?: string; unstage?: boolean } }>(
+    "/threads/:id/git/stage-hunk",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "hunk_staged" },
+        });
+      }
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { patch?: string } }>(
+    "/threads/:id/git/revert-hunk",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = revertGitHunk(thread.workdir, req.body?.patch ?? "");
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "hunk_reverted" },
+        });
+      }
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { path?: string } }>(
+    "/threads/:id/git/revert-file",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = revertGitFile(thread.workdir, req.body?.path ?? "");
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "file_reverted" },
+        });
+      }
+      return reply.send(result);
     },
   );
 

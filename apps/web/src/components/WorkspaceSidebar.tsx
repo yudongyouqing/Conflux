@@ -1,8 +1,6 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
-import { Archive, ChevronRight, Download, MoreVertical, Plus, Search, X } from "lucide-react";
-import { api } from "../api";
+import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
 import { useFederationNodes } from "../hooks";
 import {
   ConfluxLogo,
@@ -208,7 +206,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onQuickCreateSession,
   cliProbes = [],
 }: WorkspaceSidebarProps) {
-  const [archivedOpen, setArchivedOpen] = useState(false);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const [searchClosed, setSearchClosed] = useState<Record<string, boolean>>({});
@@ -334,34 +331,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
     return matching.filter((t) => t.remote_node_id === nodeFilter);
   }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds]);
-
-  // Archived sessions hide from the workspace tree; the bottom disclosure
-  // fetches them on demand so idle clients never pay for the extra query.
-  const archivedQuery = useQuery({
-    queryKey: ["archived-threads"],
-    queryFn: api.listArchivedWorkspaceThreads,
-    enabled: archivedOpen,
-    staleTime: 10_000,
-    retry: false,
-  });
-
-  const archivedThreads = useMemo(() => {
-    if (!archivedOpen) return [];
-    const needleMatch = (t: AgentThread) =>
-      !needle ||
-      t.name.toLowerCase().includes(needle) ||
-      (t.workdir ?? "").toLowerCase().includes(needle);
-    return (archivedQuery.data?.threads ?? []).filter(
-      (t) =>
-        t.archived === true &&
-        needleMatch(t) &&
-        (nodeFilter === "all"
-          ? true
-          : nodeFilter === "local"
-            ? !t.remote_node_id
-            : t.remote_node_id === nodeFilter),
-    );
-  }, [archivedOpen, archivedQuery.data, needle, nodeFilter]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
@@ -1060,44 +1029,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               </div>
             );
           })}
-
-          {/* Quiet collapsed archive disclosure at the bottom of the sidebar */}
-          <div
-            data-testid="sidebar-archived-section"
-            data-open={archivedOpen ? "true" : "false"}
-            className="cfx-acc-group border-t border-line/60 pt-2"
-          >
-            <button
-              type="button"
-              data-testid="sidebar-archived-toggle"
-              aria-expanded={archivedOpen}
-              onClick={() => setArchivedOpen((v) => !v)}
-              className="flex w-full items-center gap-1.5 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
-            >
-              <ChevronRight
-                className={`h-3 w-3 shrink-0 transition-transform duration-150 ${
-                  archivedOpen ? "rotate-90" : ""
-                }`}
-              />
-              <Archive className="h-3 w-3 shrink-0" />
-              <span>已归档</span>
-            </button>
-            <div className="cfx-acc-body">
-              <div className="cfx-acc-inner">
-                <div className="space-y-0.5 pt-1">
-                  {archivedQuery.isFetching && archivedThreads.length === 0 ? (
-                    <div className="px-2 py-1.5 text-2xs text-ink-faint">加载中…</div>
-                  ) : archivedThreads.length === 0 ? (
-                    <div className="px-2 py-1.5 text-2xs text-ink-faint">暂无已归档会话</div>
-                  ) : (
-                    archivedThreads.map((thread) =>
-                      sessionRow(thread, false, dirDisplayName(baseWorkdirKey(thread, projectsById))),
-                    )
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
         </div>
       </div>
     </aside>

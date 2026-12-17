@@ -16,6 +16,7 @@ import {
   type DiscoveredProjectCandidate,
   type FederationSettings,
   type ForkHandoffResult,
+  type GitActionResult,
   type GitCommitResult,
   type GitCreatePrResult,
   type GitDiffResponse,
@@ -702,6 +703,21 @@ export const api = {
     }),
   pushGitBranch: (threadId: string) =>
     request<GitPushResult>(`/threads/${threadId}/git/push`, { method: "POST" }),
+  stageGitHunk: (threadId: string, patch: string, unstage = false) =>
+    request<GitActionResult>(`/threads/${threadId}/git/stage-hunk`, {
+      method: "POST",
+      body: JSON.stringify({ patch, unstage }),
+    }),
+  revertGitHunk: (threadId: string, patch: string) =>
+    request<GitActionResult>(`/threads/${threadId}/git/revert-hunk`, {
+      method: "POST",
+      body: JSON.stringify({ patch }),
+    }),
+  revertGitFile: (threadId: string, path: string) =>
+    request<GitActionResult>(`/threads/${threadId}/git/revert-file`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
   listPulls: (threadId: string, limit: number) =>
     request<PrListResponse>("/threads/" + threadId + "/git/pulls?limit=" + limit),
   projectPull: (projectId: number, number: number) =>
@@ -1119,8 +1135,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listArchivedWorkspaceThreads: () =>
-    request<{ threads: AgentThread[] }>("/threads?include_archived=1"),
   prewarmRuntime: (body: { cwd?: string; model?: string } = {}) =>
     request<RuntimePrewarmResponse>("/runtime/prewarm", {
       method: "POST",

@@ -431,16 +431,14 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     // Duplicate footer import button is removed; project overflow menu is the single import entry.
     assert.equal(view.queryByTestId("sidebar-import-sessions-btn"), null);
 
-    // Redundant 5-way filter pills are removed; archived threads live in a quiet bottom disclosure.
+    // Redundant 5-way filter pills AND bottom archived disclosure are removed cleanly.
     assert.equal(view.queryByTestId("sidebar-filter-all"), null);
     assert.equal(view.queryByTestId("sidebar-filter-locked"), null);
     assert.equal(view.queryByTestId("sidebar-filter-calling"), null);
     assert.equal(view.queryByTestId("sidebar-filter-approval"), null);
     assert.equal(view.queryByTestId("sidebar-filter-archived"), null);
-    const archivedToggle = view.getByTestId("sidebar-archived-toggle");
-    assert.equal(archivedToggle.getAttribute("aria-expanded"), "false");
-    fireEvent.click(archivedToggle);
-    assert.equal(archivedToggle.getAttribute("aria-expanded"), "true");
+    assert.equal(view.queryByTestId("sidebar-archived-section"), null);
+    assert.equal(view.queryByTestId("sidebar-archived-toggle"), null);
   });
 
   it("App uses single-row header with AGY-style Toggle Overview Panel (overview, tools, expand, shortcut)", async () => {
@@ -540,9 +538,12 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "true");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "side");
+    // Dynamic browser-style tab bar: only open tabs appear + `+` button to add new Overview tabs (no fixed tool strip).
     assert.ok(view.getByTestId("split-tab-overview"));
-    assert.ok(view.getByTestId("split-tab-git"));
-    assert.ok(view.getByTestId("split-tab-term"));
+    assert.ok(view.getByTestId("panel-new-tab-btn"));
+    assert.equal(view.queryByTestId("split-tab-git"), null, "Review tab must not be permanently pinned before opening");
+    assert.equal(view.queryByTestId("split-tab-term"), null, "Terminal tab must not be permanently pinned before opening");
+    assert.equal(view.queryByTestId("split-tab-btw"), null, "/btw must never occupy a right-panel tab");
     await waitFor(() => {
       assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /apps\/web\/src\/App\.tsx/);
       assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /#512/);
@@ -559,13 +560,42 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     fireEvent.click(view.getByTestId("panel-expand-btn"));
     assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "false");
 
-    // Jump straight from Overview to Terminal tab
+    // Jump straight from Overview to Terminal tab (replaces the active Overview tab like a browser New Tab)
     fireEvent.click(view.getByTestId("overview-open-term-btn"));
     await waitFor(() => {
       assert.equal(view.queryByTestId("workspace-overview-pane"), null);
+      assert.ok(view.getByTestId("split-tab-term"));
     });
 
-    // Toggle Overview Panel closed with Ctrl+\ shortcut
+    // Click `+` to open a new half-page Overview tab alongside Terminal
+    fireEvent.click(view.getByTestId("panel-new-tab-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-overview-pane"));
+      assert.ok(view.getByTestId("split-tab-term"));
+      assert.ok(view.getByTestId("split-tab-overview"));
+    });
+
+    // Closing all dynamic tabs via their `×` buttons automatically collapses the right panel
+    const closeBtns = Array.from(view.container.querySelectorAll<HTMLButtonElement>('[data-testid^="panel-tab-close-"]'));
+    assert.equal(closeBtns.length, 2);
+    fireEvent.click(closeBtns[1]);
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("split-tab-overview"), null);
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+    });
+    const lastCloseBtn = view.container.querySelector<HTMLButtonElement>('[data-testid^="panel-tab-close-"]');
+    assert.ok(lastCloseBtn);
+    fireEvent.click(lastCloseBtn!);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    });
+
+    // Reopen via Ctrl+\ (automatically restores a fresh Overview tab), then close again
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+      assert.ok(view.getByTestId("workspace-overview-pane"));
+    });
     fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
     await waitFor(() => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
@@ -987,6 +1017,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     const stoppedTaskIds: string[] = [];
     const sentPrompts: string[] = [];
     const sideQuestions: string[] = [];
+    const hunkActions: string[] = [];
     let promotedTitle = "";
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1034,8 +1065,20 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
           files,
         });
       }
+      if (url.includes("/git/stage-hunk") && method === "POST") {
+        hunkActions.push("stage-hunk");
+        return jsonRes({ ok: true, message: "已暂存该代码块" });
+      }
+      if (url.includes("/git/revert-hunk") && method === "POST") {
+        hunkActions.push("revert-hunk");
+        return jsonRes({ ok: true, message: "已还原该代码块" });
+      }
       if (url.includes("/git/diff")) {
-        return jsonRes({ diff: "@@ -1 +1 @@\n-old\n+new\n", truncated: false, scope: "uncommitted" });
+        return jsonRes({
+          diff: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+          truncated: false,
+          scope: "uncommitted",
+        });
       }
       if (url.includes("/git/pulls")) {
         return jsonRes({
@@ -1166,30 +1209,67 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     // Still maximized after sending
     assert.ok(view.getByTestId("maximized-composer-pill"));
 
-    // 3. Switch to Review (Git) tab and verify 3 scopes (Uncommitted -> Branch -> Agent Edits)
-    fireEvent.click(view.getByTestId("split-tab-git"));
+    // 3. Open Review (Git) tab dynamically from Overview, verify 3 scopes via Scope dropdown, Split view, File Tree, and Commit popover
+    fireEvent.click(view.getByTestId("overview-open-git-btn"));
     await waitFor(() => {
-      assert.ok(view.getByTestId("git-review-scope-bar"));
+      assert.ok(view.getByTestId("workspace-git-pane"));
+      assert.ok(view.getByTestId("git-scope-trigger"));
+      assert.ok(view.getByTestId("git-commit-trigger"));
+      assert.ok(view.getByTestId("git-file-tree"), "maximized review auto-opens the directory file tree");
+    });
+
+    // Open Commit popover in Uncommitted scope
+    fireEvent.click(view.getByTestId("git-commit-trigger"));
+    await waitFor(() => {
       assert.ok(view.getByTestId("git-commit-input"));
     });
 
+    // Switch to Split (Side-by-Side) diff mode
+    fireEvent.click(view.getByTestId("git-view-split"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("git-split-diff-grid"));
+    });
+
+    // Per-hunk Stage/Revert actions are available in Uncommitted scope and invoke backend routes
+    await waitFor(() => {
+      assert.ok(view.getByTestId("diff-stage-hunk-0"));
+      assert.ok(view.getByTestId("diff-revert-hunk-0"));
+    });
+    fireEvent.click(view.getByTestId("diff-stage-hunk-0"));
+    await waitFor(() => {
+      assert.ok(hunkActions.includes("stage-hunk"));
+    });
+    fireEvent.click(view.getByTestId("diff-revert-hunk-0"));
+    await waitFor(() => {
+      assert.ok(hunkActions.includes("revert-hunk"));
+    });
+
+    // Switch scope via dropdown to Branch -> Commit trigger AND hunk mutation buttons hide
+    fireEvent.click(view.getByTestId("git-scope-trigger"));
     fireEvent.click(view.getByTestId("git-scope-branch"));
     await waitFor(() => {
       assert.ok(requestedGitScopes.includes("branch"));
-      assert.equal(view.queryByTestId("git-commit-input"), null, "Commit controls must hide outside Uncommitted");
+      assert.equal(view.queryByTestId("git-commit-trigger"), null, "Commit controls must hide outside Uncommitted");
+      assert.equal(view.queryByTestId("diff-stage-hunk-0"), null, "Hunk stage must hide outside Uncommitted");
+      assert.equal(view.queryByTestId("diff-revert-hunk-0"), null, "Hunk revert must hide outside Uncommitted");
     });
 
+    // Switch scope to Agent Edits
+    fireEvent.click(view.getByTestId("git-scope-trigger"));
     fireEvent.click(view.getByTestId("git-scope-agent"));
     await waitFor(() => {
       assert.ok(requestedGitScopes.includes("agent"));
-      assert.equal(view.queryByTestId("git-commit-input"), null);
+      assert.equal(view.queryByTestId("git-commit-trigger"), null);
+      assert.equal(view.queryByTestId("diff-stage-hunk-0"), null);
     });
 
-    // 4. Open /btw Side Question via Ctrl+E, submit question, verify answer and 1-click promote
+    // Restore chat pane from maximized pill, then open composer-only /btw via Ctrl+E (never opens a right-panel tab)
+    fireEvent.click(view.getByTestId("maximized-restore-chat-btn"));
     fireEvent.keyDown(window, { key: "e", ctrlKey: true });
     await waitFor(() => {
-      assert.ok(view.getByTestId("workspace-side-question-pane"));
+      assert.ok(view.getByTestId("composer-btw-card"));
     });
+    assert.equal(view.queryByTestId("split-tab-btw"), null, "/btw lives strictly above the composer");
     fireEvent.change(view.getByTestId("btw-input"), {
       target: { value: "Explain the cache TTL" },
     });
