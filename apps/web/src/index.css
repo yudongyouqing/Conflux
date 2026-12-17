@@ -278,41 +278,13 @@ body {
     transform 220ms var(--ease-spring),
     opacity 180ms ease-out;
 }
+.cfx-split-right[data-open="true"][data-expanded="true"] {
+  width: 100%;
+  border-left-color: transparent;
+}
 .cfx-split-right.is-resizing,
 .cfx-split-right.is-resizing > .cfx-split-right-inner {
   transition: none !important;
-}
-
-.cfx-tool-row-wrap {
-  display: grid;
-  grid-template-rows: 1fr;
-  opacity: 1;
-  border-bottom: 1px solid rgb(var(--tk-line));
-  background: rgb(var(--tk-rail));
-  transition:
-    grid-template-rows 200ms var(--ease-spring),
-    opacity 160ms ease-out,
-    border-color 160ms ease-out;
-}
-.cfx-tool-row-wrap[data-docked="side"] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  border-bottom-color: transparent;
-  pointer-events: none;
-  transition:
-    grid-template-rows 150ms var(--ease-spring),
-    opacity 110ms ease-out,
-    border-color 120ms ease-out;
-}
-.cfx-tool-row-inner {
-  overflow: hidden;
-  min-height: 0;
-  transform: translateY(0);
-  transition: transform 200ms var(--ease-spring);
-}
-.cfx-tool-row-wrap[data-docked="side"] > .cfx-tool-row-inner {
-  transform: translateY(-6px);
-  transition: transform 150ms var(--ease-spring);
 }
 
 @keyframes cfx-menu-in {

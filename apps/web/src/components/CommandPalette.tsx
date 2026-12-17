@@ -3,7 +3,6 @@ import type { AgentThread, PluginCommandInfo, TranscriptSearchHit } from "@confl
 import { api } from "../api";
 import { ModalShell } from "./ModalShell";
 import {
-  Columns2,
   Contrast,
   Folder,
   GitBranch,
@@ -11,6 +10,7 @@ import {
   Link2,
   Network,
   PanelLeft,
+  PanelRight,
   Plus,
   Puzzle,
   Search,
@@ -265,10 +265,11 @@ export function CommandPalette({
       {
         id: "action-split",
         group: "快捷操作",
-        title: isSplit ? "关闭分屏" : "开启双栏分屏",
-        subtitle: "切换对话与工具的并排视图",
-        keywords: "split 分屏",
-        icon: Columns2,
+        title: isSplit ? "收起概览面板" : "打开概览面板",
+        subtitle: "切换右侧概览与工具面板",
+        keywords: "split overview panel 概览 分屏 面板",
+        shortcut: `${modKey}\\`,
+        icon: PanelRight,
         onRun: () => {
           onToggleSplit();
           onClose();
