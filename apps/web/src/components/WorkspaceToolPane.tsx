@@ -228,6 +228,8 @@ export function WorkspaceToolPane({
   const [termInput, setTermInput] = useState("");
   const [termBusy, setTermBusy] = useState(false);
   const [termLogs, setTermLogs] = useState<WorkspaceTerminalRunResult[]>([]);
+  const [sysTermBusy, setSysTermBusy] = useState(false);
+  const [sysTermNotice, setSysTermNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   // ---- Mica External Terminal State ----
   const [micaView, setMicaView] = useState<"embedded" | "mica">("embedded");
@@ -307,6 +309,7 @@ export function WorkspaceToolPane({
     setCurrentDir("");
     setSelectedFilePath(null);
     setTermLogs([]);
+    setSysTermNotice(null);
     setMicaView("embedded");
     setMicaInput("");
     setMicaNotice(null);
@@ -460,6 +463,26 @@ export function WorkspaceToolPane({
         ]);
       } finally {
         setTermBusy(false);
+      }
+    };
+
+    const handleOpenSystemTerminal = async () => {
+      if (sysTermBusy) return;
+      setSysTermBusy(true);
+      setSysTermNotice(null);
+      try {
+        const res = await api.openSystemTerminal(thread.id);
+        setSysTermNotice({
+          ok: true,
+          text: res.message || `已在系统终端 (${res.terminal}) 中打开`,
+        });
+      } catch (err) {
+        setSysTermNotice({
+          ok: false,
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setSysTermBusy(false);
       }
     };
 
@@ -656,7 +679,7 @@ export function WorkspaceToolPane({
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5">
           <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
           <span className="truncate text-2xs text-ink-faint">{thread.workdir}</span>
-          <div className="ml-auto flex shrink-0 gap-1">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             {["git status -sb", "git log -n 5 --oneline", "gh pr checks"].map((preset) => (
               <button
                 key={preset}
@@ -668,16 +691,45 @@ export function WorkspaceToolPane({
                 {preset}
               </button>
             ))}
+            <button
+              type="button"
+              disabled={sysTermBusy}
+              data-testid="open-system-terminal-btn"
+              title={`在系统默认终端中打开 ${thread.workdir}`}
+              onClick={() => void handleOpenSystemTerminal()}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev px-2 font-sans text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-40"
+            >
+              <ExternalLink className="h-3 w-3 text-ink-muted" />
+              <span>{sysTermBusy ? "正在打开…" : "打开系统终端"}</span>
+            </button>
           </div>
         </div>
 
-        {/* Mica bridge strip: remote sessions first, then primary actions when bound, quiet hint when absent */}
-        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
-          {remoteFederated ? (
-            <span data-testid="mica-remote-hint" className="truncate text-2xs text-ink-faint">
-              远程联邦会话不支持绑定本机 Mica 终端，可在来源节点上打开
+        {sysTermNotice && (
+          <div
+            data-testid="system-terminal-notice"
+            className={`flex items-center justify-between gap-2 border-b border-line px-3 py-1 font-sans text-2xs ${
+              sysTermNotice.ok ? "bg-success-soft text-success" : "bg-danger-soft text-danger"
+            }`}
+          >
+            <span role="status" className="truncate">
+              {sysTermNotice.text}
             </span>
-          ) : boundPaneId != null ? (
+            <button
+              type="button"
+              aria-label="关闭系统终端提示"
+              onClick={() => setSysTermNotice(null)}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-tile-hover"
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
+        )}
+
+        {/* Mica bridge strip: shown only when a Mica pane is bound or Mica is actually detected */}
+        {(boundPaneId != null || micaAvailable) && (
+          <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
+            {boundPaneId != null ? (
             <>
               <span
                 data-testid="mica-pane-capsule"
@@ -882,12 +934,9 @@ export function WorkspaceToolPane({
                 </span>
               )}
             </>
-          ) : (
-            <span className="truncate text-2xs text-ink-faint">
-              未检测到 Mica 终端，可在设置中配置路径；内嵌 Shell 不受影响
-            </span>
-          )}
-        </div>
+          ) : null}
+          </div>
+        )}
 
         {boundDomainDisconnected && boundPane?.domain_id && (
           <div

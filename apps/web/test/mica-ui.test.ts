@@ -294,6 +294,17 @@ describe("Mica external terminal bridge UI", () => {
           { status: 200 },
         );
       }
+      if (url.endsWith(`/threads/${thread.id}/terminal/open-system`) && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            terminal: "Windows Terminal",
+            cwd: thread.workdir,
+            message: "已在系统终端 (Windows Terminal) 中打开",
+          }),
+          { status: 200 },
+        );
+      }
       if (url.endsWith(`/threads/${thread.id}/terminal/exec`) && init?.method === "POST") {
         return new Response(
           JSON.stringify({
@@ -322,9 +333,25 @@ describe("Mica external terminal bridge UI", () => {
       ),
     );
 
-    await waitFor(() => assert.match(view.getByTestId("workspace-terminal-pane").textContent ?? "", /未检测到 Mica/));
+    // When Mica is not installed/bound, the terminal pane must not mention Mica at all.
+    await waitFor(() => assert.ok(calls.some((c) => c.url.endsWith("/mica/status"))));
+    assert.doesNotMatch(view.getByTestId("workspace-terminal-pane").textContent ?? "", /mica/i);
     assert.ok(view.queryByTestId("mica-open-btn") === null);
     assert.ok(view.queryByTestId("mica-attach-select") === null);
+
+    // Default system terminal button works directly from the toolbar.
+    fireEvent.click(view.getByTestId("open-system-terminal-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith(`/threads/${thread.id}/terminal/open-system`) && c.method === "POST",
+        ),
+      ),
+    );
+    await waitFor(() =>
+      assert.match(view.getByTestId("system-terminal-notice").textContent ?? "", /Windows Terminal/),
+    );
 
     // The embedded shell keeps working exactly as before.
     fireEvent.change(view.getByTestId("workspace-terminal-input"), {
