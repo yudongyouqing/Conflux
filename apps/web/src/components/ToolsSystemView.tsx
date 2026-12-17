@@ -479,9 +479,9 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
           {approvals.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
               <Bell className="h-6 w-6 text-ink-faint" />
-              <div className="text-sm font-medium text-ink">当前没有待审批的工具调用</div>
+              <div className="text-sm font-medium text-ink">暂无待审批调用</div>
               <p className="max-w-sm text-xs text-ink-faint">
-                write / destructive 级工具被调用时会出现在这里，可选择仅本次、本会话、始终信任放行或拒绝。
+                需要确认的工具调用会显示在这里。
               </p>
             </div>
           ) : (

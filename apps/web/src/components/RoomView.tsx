@@ -209,7 +209,7 @@ export function RoomView({
 
           {messages.length === 0 ? (
             <div className="py-16 text-center text-xs text-ink-faint">
-              选择 <span className="font-mono text-ink">@成员</span> 或全员广播发起协作；执行细节留在各自工作台，最终结果自动回贴。
+              输入 <span className="font-mono text-ink">@成员</span> 或全员消息开始协作。
             </div>
           ) : (
             <div className="divide-y divide-line">

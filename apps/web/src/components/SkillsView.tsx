@@ -486,10 +486,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
         {!selectedSkill ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
             <Sparkles className="h-7 w-7 text-ink-faint" />
-            <div className="text-sm font-medium text-ink">选择一个 Skill 查看部署分布</div>
-            <p className="max-w-sm text-xs text-ink-faint">
-              左侧支持按 Agent（通用 / Claude / Codex / Antigravity）与作用域（全局 / 项目局部）双维筛选。
-            </p>
+            <div className="text-sm font-medium text-ink">选择一个 Skill</div>
           </div>
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 space-y-6">
@@ -510,10 +507,8 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
             {/* Section 1: Per-Skill Deployment Map */}
             <div data-testid="skill-deployment-map" className="space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-ink">部署分布（Agent × 全局 / 项目）</h2>
-                <span className="text-2xs text-ink-faint">
-                  点选任意部署行可在下方查看/编辑该副本的 SKILL.md
-                </span>
+                <h2 className="text-xs font-semibold text-ink">部署分布</h2>
+                <span className="text-2xs text-ink-faint">点选编辑 SKILL.md</span>
               </div>
 
               <div className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-paper">

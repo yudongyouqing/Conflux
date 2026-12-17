@@ -444,11 +444,7 @@ function PluginViewsPanel() {
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
               <LayoutDashboard className="h-7 w-7 text-ink-faint" />
-              <div className="text-sm font-medium text-ink">选择一个插件面板预览</div>
-              <p className="max-w-sm text-xs text-ink-faint">
-                声明式面板由 Conflux 原生渲染（零插件 JS）；Web Component 面板在 Shadow DOM
-                隔离环境中挂载并继承语义设计令牌。
-              </p>
+              <div className="text-sm font-medium text-ink">选择插件面板</div>
             </div>
           )}
         </div>
@@ -999,10 +995,7 @@ export function PluginsView({
         {!selectedPlugin ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
             <Puzzle className="h-7 w-7 text-ink-faint" />
-            <div className="text-sm font-medium text-ink">选择一个插件查看详情</div>
-            <p className="max-w-sm text-xs text-ink-faint">
-              支持内置 / 全局（~/.muiltchat/plugins）/ 项目（.conflux/plugins）三类作用域；可管理或新建工具、命令、视图与 UI 主题插件。
-            </p>
+            <div className="text-sm font-medium text-ink">选择一个插件</div>
           </div>
         ) : (
           <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-6 py-5">
@@ -1055,7 +1048,7 @@ export function PluginsView({
                         (selectedPlugin.trust_required && !selectedPlugin.trusted)
                       }
                       onClick={() => void handleReload(selectedPlugin)}
-                      title="在扩展宿主中热重载插件（重新加载 ESM 入口）"
+                      title="热重载插件"
                       className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-surface px-2 text-2xs font-medium text-ink-muted hover:text-ink disabled:opacity-50"
                     >
                       <RotateCw className="h-3 w-3" />
@@ -1095,8 +1088,8 @@ export function PluginsView({
                   className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning-soft/60 px-3 py-2"
                 >
                   <div className="min-w-0 text-2xs leading-relaxed text-ink-muted">
-                    <span className="font-semibold text-warning">项目本地可执行插件未信任：</span>
-                    出于工作区安全，该插件的代码不会在扩展宿主中运行，也不会注册任何工具，直到你明确信任它。
+                    <span className="font-semibold text-warning">未信任的项目插件：</span>
+                    信任后才会加载并运行其代码。
                   </div>
                   <button
                     type="button"

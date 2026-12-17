@@ -528,7 +528,7 @@ export function WorkspaceToolPane({
         <div className="space-y-1">
           <div className="text-sm font-semibold text-ink">该会话位于远程节点</div>
           <div className="text-xs text-ink-muted">
-            Git / 文件 / 终端 / 预览都在来源机器上执行，本机面板已停用，避免对本地后端发起无效请求。
+            Git、文件与终端仅在来源主机本地可用。
           </div>
         </div>
         <div className="w-full max-w-md space-y-1.5 rounded-lg border border-line bg-paper px-3 py-2.5 text-left text-2xs">

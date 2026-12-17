@@ -35,6 +35,7 @@ import {
   useTakeoverSettings,
 } from "../hooks";
 import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
+import { SmoothDisclosure } from "./SmoothDisclosure";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -720,9 +721,6 @@ export function SettingsView({
               <section data-testid="settings-appearance-section" className="space-y-5">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">外观</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    选择全局色彩主题；原生桌面标题栏与系统控件会自动跟随明暗。
-                  </p>
                 </div>
 
                 <div className="space-y-2.5">
@@ -938,9 +936,6 @@ export function SettingsView({
               <section data-testid="settings-projects-section" className="space-y-5">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">项目目录</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    管理固定在左侧工作区的本机目录；开启或关闭后立即生效。
-                  </p>
                 </div>
 
                 {projectError && (
@@ -1083,9 +1078,6 @@ export function SettingsView({
               <section data-testid="settings-sessions-section" className="space-y-6">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">会话与护栏</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    控制多 Agent 自主互调的安全边界与防循环限制。
-                  </p>
                 </div>
 
                 {form && (
@@ -1190,9 +1182,6 @@ export function SettingsView({
                 <div className="flex items-start justify-between gap-4 border-b border-line pb-4">
                   <div>
                     <h1 className="text-[15px] font-semibold text-ink">引擎与终端</h1>
-                    <p className="mt-1 text-xs text-ink-faint">
-                      查看本机探测到的 AI CLI 与 Mica 终端；仅在需要覆盖默认命令时展开修改路径。
-                    </p>
                   </div>
                   <button
                     type="button"
@@ -1368,9 +1357,6 @@ export function SettingsView({
                 <div className="flex items-start justify-between gap-4 border-b border-line pb-4">
                   <div>
                     <h1 className="text-[15px] font-semibold text-ink">多机联邦</h1>
-                    <p className="mt-1 text-xs text-ink-faint">
-                      通过 Tailscale 或手动地址聚合多台设备上的 Conflux 工作区。
-                    </p>
                   </div>
                   <button
                     type="button"
@@ -1757,14 +1743,16 @@ export function SettingsView({
                         </div>
 
                         {updaterState.releaseNotes && (
-                          <details data-testid="updater-release-notes" className="group">
-                            <summary className="cursor-pointer select-none text-2xs font-medium text-ink-muted hover:text-ink">
-                              更新日志
-                            </summary>
-                            <div className="mt-2 max-h-44 overflow-y-auto whitespace-pre-wrap rounded-md border border-line bg-paper px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
+                          <SmoothDisclosure
+                            testId="updater-release-notes"
+                            summary="更新日志"
+                            summaryClassName="text-2xs font-medium text-ink-muted hover:text-ink"
+                            bodyClassName="mt-2"
+                          >
+                            <div className="max-h-44 overflow-y-auto overscroll-contain whitespace-pre-wrap rounded-md bg-paper px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
                               {updaterState.releaseNotes}
                             </div>
-                          </details>
+                          </SmoothDisclosure>
                         )}
 
                         <div className="flex flex-wrap items-center gap-2">
