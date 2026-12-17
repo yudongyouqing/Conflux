@@ -134,7 +134,7 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
           )}
 
           {turns.length > 0 && (
-            <ul className="max-h-56 space-y-1 overflow-y-auto" data-testid="codex-provider-turns-list">
+            <ul className="max-h-56 space-y-1 overflow-y-auto overscroll-contain" data-testid="codex-provider-turns-list">
               {turns.map((turn) => {
                 const isOpen = expandedTurnId === turn.id;
                 const turnItems = itemsByTurn[turn.id] ?? [];

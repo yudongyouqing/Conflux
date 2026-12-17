@@ -3018,7 +3018,7 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
+            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
               dragActive ? "border-accent" : "border-line-strong/75"
             }`}
           >
@@ -3346,7 +3346,7 @@ export function AgentWorkbench({
                           data-testid="composer-interrupt-btn"
                           aria-label="中断"
                           onClick={() => void handleInterrupt()}
-                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-all hover:opacity-90"
+                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-[transform,opacity,background-color] duration-150 hover:opacity-90"
                         >
                           <Square className="h-3.5 w-3.5 fill-current" />
                         </button>
@@ -3388,7 +3388,7 @@ export function AgentWorkbench({
                           data-testid="composer-send-btn"
                           aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                           onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
-                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-all disabled:opacity-30 ${
+                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-[transform,opacity,background-color] duration-150 disabled:opacity-30 ${
                             isBusy && thread.supports_steer
                               ? "bg-warning text-on-accent hover:opacity-90"
                               : "bg-accent text-on-accent hover:bg-accent-deep"

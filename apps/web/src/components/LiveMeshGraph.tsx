@@ -370,7 +370,7 @@ export function LiveMeshGraph({
                         data-testid={`mesh-node-${node.id}`}
                         onDoubleClick={() => onEnterWorkspace(node.id)}
                         style={{ left: x, top: y, width: NODE_W }}
-                        className="absolute z-[8] cursor-pointer rounded-[9px] border border-line-strong bg-surface p-2.5 shadow-raised transition-all hover:-translate-y-0.5 hover:border-ink"
+                        className="absolute z-[8] cursor-pointer rounded-[9px] border border-line-strong bg-surface p-2.5 shadow-raised transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-0.5 hover:border-ink"
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <strong className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink">

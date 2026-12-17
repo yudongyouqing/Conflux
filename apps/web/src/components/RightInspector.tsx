@@ -385,7 +385,7 @@ export function RightInspector({
               无未提交改动
             </div>
           ) : (
-            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto"}>
+            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto overscroll-contain"}>
               {gitStatus.files.map((f) => {
                 const badge = statusBadge(f.status);
                 const active = selectedFile === f.path;
@@ -747,7 +747,7 @@ export function RightInspector({
 
             {/* Wide 2-Column Diff Review Body */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-              <div className="shrink-0 overflow-y-auto border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
+              <div className="shrink-0 overflow-y-auto overscroll-contain border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
                 {fileAndCheckpointSidebar}
               </div>
               <div className="min-w-0 flex-1 overflow-auto p-4">
@@ -757,8 +757,8 @@ export function RightInspector({
           </div>
         )}
 
-        {tab === "memory" && <div className="flex-1 overflow-y-auto">{memoryContent}</div>}
-        {tab === "handoff" && <div className="flex-1 overflow-y-auto">{handoffContent}</div>}
+        {tab === "memory" && <div className="flex-1 overflow-y-auto overscroll-contain">{memoryContent}</div>}
+        {tab === "handoff" && <div className="flex-1 overflow-y-auto overscroll-contain">{handoffContent}</div>}
       </div>
     );
   }
@@ -794,7 +794,7 @@ export function RightInspector({
         ))}
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+      <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain p-3.5">
         {tab === "git" && (
           <>
             <div className="flex items-center justify-between gap-2">

@@ -302,7 +302,7 @@ export function NewWorkspaceModal({
                       setEffort("");
                       setApprovalMode((probe?.default_mode as ApprovalMode | undefined) ?? "ask");
                     }}
-                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-all ${
+                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-[background-color,border-color,color,box-shadow] duration-150 ${
                       selected
                         ? "border-line-strong bg-tile-active font-semibold text-ink shadow-card"
                         : "border-transparent bg-elev/80 text-ink-muted hover:bg-tile-hover hover:text-ink"

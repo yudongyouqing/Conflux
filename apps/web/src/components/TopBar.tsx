@@ -129,7 +129,7 @@ export function TopBar({
           {approvalsOpen && (
             <div
               data-testid="global-approvals-popover"
-              className="absolute right-0 top-10 z-50 w-[min(92vw,420px)] rounded-xl border border-line-strong bg-surface p-3 shadow-overlay"
+              className="cfx-popover-menu cfx-glass-overlay absolute right-0 top-10 z-50 w-[min(92vw,420px)] rounded-xl border border-line-strong p-3 shadow-overlay"
             >
               <div className="mb-2 flex items-center justify-between px-0.5">
                 <span className="text-xs font-semibold text-ink">
@@ -142,7 +142,7 @@ export function TopBar({
                   当前没有待处理审批
                 </div>
               ) : (
-                <div className="max-h-96 space-y-2 overflow-y-auto">
+                <div className="max-h-96 space-y-2 overflow-y-auto overscroll-contain">
                   {pendingApprovals.map((ap) => (
                     <ApprovalCard
                       key={ap.id}

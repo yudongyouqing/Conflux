@@ -653,7 +653,7 @@ export function ComposerControlHub({
 
         {/* TAB 1: Tuning / Runtime Config */}
         {tab === "tuning" && (
-          <div className="mt-2.5 max-h-80 space-y-3 overflow-y-auto pr-0.5 text-2xs">
+          <div className="mt-2.5 max-h-80 space-y-3 overflow-y-auto overscroll-contain pr-0.5 text-2xs">
             {!live && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-2.5 py-2 text-ink-muted">
                 <span>{canActivate ? "连接实时会话后可热更新运行时配置" : "发送消息激活后生效"}</span>
@@ -960,7 +960,7 @@ export function ComposerControlHub({
                     </div>
                   </div>
                   {codexSkills.length > 0 ? (
-                    <div className="max-h-24 space-y-1 overflow-y-auto">
+                    <div className="max-h-24 space-y-1 overflow-y-auto overscroll-contain">
                       {(expandedLists.skills ? codexSkills : codexSkills.slice(0, 12)).map((s) => (
                         <div key={s.path} className="flex items-center justify-between gap-2">
                           <span className="truncate text-ink" title={s.path}>{s.name}</span>
@@ -1278,7 +1278,7 @@ export function ComposerControlHub({
                       )}
                     </div>
                     {providerInfo.providers.length > 0 ? (
-                      <div className="max-h-28 space-y-1 overflow-y-auto">
+                      <div className="max-h-28 space-y-1 overflow-y-auto overscroll-contain">
                         {providerInfo.providers.map((p) => {
                           const isDefault = p.id === providerInfo.default_provider_id;
                           const auth =
@@ -1451,7 +1451,7 @@ export function ComposerControlHub({
             </div>
 
             {extraDirs.length > 0 ? (
-              <div className="max-h-36 space-y-1 overflow-y-auto">
+              <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain">
                 {extraDirs.map((dir) => (
                   <div
                     key={dir}

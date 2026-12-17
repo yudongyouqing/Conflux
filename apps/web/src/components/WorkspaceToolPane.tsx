@@ -773,8 +773,8 @@ export function WorkspaceToolPane({
         data-testid="workspace-git-pane"
         className={`flex min-h-0 flex-1 ${
           isSplit
-            ? "flex-col overflow-y-auto"
-            : "flex-col overflow-y-auto lg:flex-row lg:overflow-hidden"
+            ? "flex-col overflow-y-auto overscroll-contain"
+            : "flex-col overflow-y-auto overscroll-contain lg:flex-row lg:overflow-hidden"
         } bg-surface`}
       >
         {/* Stage / Commit / Changes column */}
@@ -782,7 +782,7 @@ export function WorkspaceToolPane({
           className={`flex shrink-0 flex-col gap-2.5 bg-paper ${
             isSplit
               ? "w-full border-b border-line px-3.5 py-2.5"
-              : "w-full border-b border-line p-3 lg:w-[280px] lg:overflow-y-auto lg:border-b-0 lg:border-r"
+              : "w-full border-b border-line p-3 lg:w-[280px] lg:overflow-y-auto lg:overscroll-contain lg:border-b-0 lg:border-r"
           }`}
         >
           <div className="rounded-lg border border-line bg-elev p-2.5">
@@ -908,7 +908,7 @@ export function WorkspaceToolPane({
         {/* PR Detail Card + Annotatable Diff Viewer */}
         <div
           className={`flex min-w-0 flex-1 flex-col gap-4 bg-surface ${
-            isSplit ? "px-4 py-3" : "p-4 lg:overflow-y-auto"
+            isSplit ? "px-4 py-3" : "p-4 lg:overflow-y-auto lg:overscroll-contain"
           }`}
         >
           {/* PR Detail Card */}
@@ -1980,7 +1980,7 @@ export function WorkspaceToolPane({
           </div>
         ) : (
           <>
-            <div className="flex-1 space-y-3 overflow-y-auto p-3.5 leading-relaxed">
+            <div className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-3.5 leading-relaxed">
               {termLogs.length === 0 && (
                 <div className="text-2xs text-ink-faint">
                   [Conflux Shell · {thread.workdir}] 输入命令回车执行（例如 git status / npm test）
@@ -2046,7 +2046,7 @@ export function WorkspaceToolPane({
         className="flex min-h-0 flex-1 overflow-hidden bg-surface"
       >
         <div
-          className={`shrink-0 overflow-y-auto border-r border-line bg-paper p-2 font-mono text-2xs ${
+          className={`shrink-0 overflow-y-auto overscroll-contain border-r border-line bg-paper p-2 font-mono text-2xs ${
             layout === "split" ? "w-[180px]" : "w-[236px]"
           }`}
         >

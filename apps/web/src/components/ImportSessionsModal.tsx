@@ -305,7 +305,7 @@ export function ImportSessionsModal({
         </div>
         <div
           ref={list}
-          className="mx-4 mb-4 mt-3 min-h-0 overflow-y-auto rounded-lg border border-line bg-paper"
+          className="mx-4 mb-4 mt-3 min-h-0 overflow-y-auto overscroll-contain rounded-lg border border-line bg-paper"
         >
           {loading ? (
             <div className="p-6 text-center text-xs">正在查找会话…</div>
