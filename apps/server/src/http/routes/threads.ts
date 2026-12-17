@@ -6,6 +6,7 @@ import {
   type CodexConfigEdit,
   type CodexModelProviderPatch,
   type CodexThreadGoalStatus,
+  type GitReviewScope,
   type GitStatusResponse,
   type ManagedDeliveryMode,
   type PromptAttachment,
@@ -56,6 +57,10 @@ import {
   listWorkspaceDirectory,
   readWorkspaceFile,
 } from "../../core/workspace-tools.js";
+import {
+  askThreadSideQuestion,
+  collectThreadAgentEditedFiles,
+} from "../../core/side-question.js";
 import {
   dismissThread,
   getThread,
@@ -1229,11 +1234,20 @@ export function registerThreadRoutes(
     },
   );
 
-  app.get<{ Params: { id: string }; Querystring: { refresh?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { refresh?: string; scope?: string } }>(
     "/threads/:id/git/status",
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const rawScope = req.query.scope;
+      const scope: GitReviewScope =
+        rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
+      if (scope !== "uncommitted") {
+        const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
+        return reply.send(
+          getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
+        );
+      }
       const force = req.query.refresh === "1" || req.query.refresh === "true";
       const cacheKey = gitStatusCacheKey(thread.workdir, thread.base_branch);
       const now = Date.now();
@@ -1255,12 +1269,45 @@ export function registerThreadRoutes(
     },
   );
 
-  app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { path?: string; scope?: string } }>(
     "/threads/:id/git/diff",
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      return reply.send(getGitDiff(thread.workdir, req.query.path ?? null));
+      const rawScope = req.query.scope;
+      const scope: GitReviewScope =
+        rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
+      const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
+      return reply.send(
+        getGitDiff(thread.workdir, req.query.path ?? null, {
+          scope,
+          baseBranch: thread.base_branch,
+          agentFiles,
+        }),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { question?: string } }>(
+    "/threads/:id/side-question",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const question = typeof req.body?.question === "string" ? req.body.question : "";
+      try {
+        const res = await askThreadSideQuestion(db, thread, question);
+        return reply.send(res);
+      } catch (err) {
+        const status =
+          typeof (err as { statusCode?: unknown })?.statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        return sendHttpError(
+          reply,
+          status,
+          err instanceof Error ? err.message : "旁路提问执行失败",
+        );
+      }
     },
   );
 

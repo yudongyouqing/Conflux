@@ -1,4 +1,4 @@
-import { useMemo, useState, type RefObject } from "react";
+import { useMemo, useRef, useState, type RefObject } from "react";
 import type {
   AgentThread,
   GitFileChange,
@@ -17,9 +17,12 @@ import {
   GitPullRequest,
   Globe,
   Loader2,
+  MessageSquareQuote,
+  MoreVertical,
   Network,
   PanelRight,
   Search,
+  Square,
   Terminal,
   X,
 } from "lucide-react";
@@ -27,14 +30,54 @@ import { AnchoredPopover } from "./AnchoredPopover";
 import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
 
-export interface OverviewRelatedCall {
-  id: number;
-  partnerId: string;
-  partnerName: string;
-  status: string;
-  hop: number;
-  question?: string;
+export type OverviewSectionId = "files" | "pulls" | "subagents" | "tasks";
+
+export interface OverviewSectionPrefs {
+  files: boolean;
+  pulls: boolean;
+  subagents: boolean;
+  tasks: boolean;
 }
+
+const OVERVIEW_SECTIONS_STORAGE_KEY = "conflux.overview-sections";
+
+export const DEFAULT_OVERVIEW_SECTIONS: OverviewSectionPrefs = {
+  files: true,
+  pulls: true,
+  subagents: true,
+  tasks: true,
+};
+
+export function loadOverviewSectionPrefs(): OverviewSectionPrefs {
+  try {
+    const raw = window.localStorage.getItem(OVERVIEW_SECTIONS_STORAGE_KEY);
+    if (!raw) return DEFAULT_OVERVIEW_SECTIONS;
+    const parsed = JSON.parse(raw) as Partial<OverviewSectionPrefs>;
+    return {
+      files: typeof parsed.files === "boolean" ? parsed.files : true,
+      pulls: typeof parsed.pulls === "boolean" ? parsed.pulls : true,
+      subagents: typeof parsed.subagents === "boolean" ? parsed.subagents : true,
+      tasks: typeof parsed.tasks === "boolean" ? parsed.tasks : true,
+    };
+  } catch {
+    return DEFAULT_OVERVIEW_SECTIONS;
+  }
+}
+
+export function saveOverviewSectionPrefs(prefs: OverviewSectionPrefs): void {
+  try {
+    window.localStorage.setItem(OVERVIEW_SECTIONS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+const SECTION_LABELS: Array<{ id: OverviewSectionId; label: string }> = [
+  { id: "pulls", label: "Pull Requests" },
+  { id: "subagents", label: "Subagents" },
+  { id: "tasks", label: "Background Tasks" },
+  { id: "files", label: "Changed Files" },
+];
 
 export interface OverviewSubagentItem {
   id: string;
@@ -58,12 +101,18 @@ export interface WorkspaceOverviewDataProps {
   behind?: number;
   isGitRepo?: boolean;
   gitFiles: GitFileChange[];
+  totalAdditions?: number;
+  totalDeletions?: number;
   pr?: PrDetailInfo | null;
   pulls?: PrSummary[];
   subagents: OverviewSubagentItem[];
   backgroundTasks: LiveBackgroundTask[];
   previewPortLabel?: string;
+  sectionPrefs: OverviewSectionPrefs;
+  onToggleSection: (id: OverviewSectionId) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
+  onOpenSideQuestion?: () => void;
+  onStopTask?: (taskId: string) => Promise<void> | void;
   onSelectThread: (threadId: string) => void;
   onOpenGraph: () => void;
 }
@@ -86,6 +135,23 @@ function mergePullItems(pr: PrDetailInfo | null | undefined, pulls: PrSummary[] 
     });
   }
   return out;
+}
+
+function computeLineTotals(
+  files: GitFileChange[],
+  explicitAdd?: number,
+  explicitDel?: number,
+): { add: number; del: number } {
+  if (typeof explicitAdd === "number" || typeof explicitDel === "number") {
+    return { add: explicitAdd ?? 0, del: explicitDel ?? 0 };
+  }
+  let add = 0;
+  let del = 0;
+  for (const f of files) {
+    if (typeof f.additions === "number") add += f.additions;
+    if (typeof f.deletions === "number") del += f.deletions;
+  }
+  return { add, del };
 }
 
 function PrStateIcon({ state, isDraft }: { state: string; isDraft?: boolean }) {
@@ -128,9 +194,92 @@ function CountPill({ count }: { count: number }) {
   );
 }
 
+function DiffStatsBadge({
+  add,
+  del,
+  fileCount,
+}: {
+  add: number;
+  del: number;
+  fileCount: number;
+}) {
+  if (add > 0 || del > 0) {
+    return (
+      <span
+        data-testid="overview-review-line-stats"
+        className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums"
+      >
+        {add > 0 && <span className="text-success">+{add}</span>}
+        {del > 0 && <span className="text-danger">-{del}</span>}
+      </span>
+    );
+  }
+  if (fileCount > 0) return <CountPill count={fileCount} />;
+  return null;
+}
+
+function CustomizeSectionsMenu({
+  prefs,
+  onToggle,
+  testIdPrefix,
+}: {
+  prefs: OverviewSectionPrefs;
+  onToggle: (id: OverviewSectionId) => void;
+  testIdPrefix: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid={`${testIdPrefix}-customize-btn`}
+        aria-expanded={open}
+        title="自定义显示区块 (Customize Sections)"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+      >
+        <MoreVertical className="h-3.5 w-3.5" />
+      </button>
+      <AnchoredPopover
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        ariaLabel="自定义 Overview 区块"
+        testId={`${testIdPrefix}-customize-menu`}
+        placement="bottom"
+        align="right"
+        width={210}
+      >
+        <div className="p-1.5 text-xs">
+          <div className="px-2 py-1 text-2xs font-medium text-ink-faint">显示区块</div>
+          {SECTION_LABELS.map((sec) => {
+            const checked = prefs[sec.id];
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={checked}
+                data-testid={`${testIdPrefix}-section-toggle-${sec.id}`}
+                onClick={() => onToggle(sec.id)}
+                className="flex h-7 w-full items-center justify-between gap-2 rounded-lg px-2 text-left text-xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+              >
+                <span>{sec.label}</span>
+                {checked && <Check className="h-3.5 w-3.5 text-accent" />}
+              </button>
+            );
+          })}
+        </div>
+      </AnchoredPopover>
+    </>
+  );
+}
+
 /**
- * Image 1 (Expanded Right Panel Overview):
- * Search pill at top + clean vertical tool actions + hairline-free spacious
+ * Image 1 (Expanded Right Panel Overview / New Tab search hub):
+ * Search pill + Customize Sections menu + vertical tool actions + hairline-free
  * sections (Changed Files, Pull Requests, Subagents, Background Tasks).
  */
 export function WorkspaceOverviewPane({
@@ -140,12 +289,18 @@ export function WorkspaceOverviewPane({
   behind,
   isGitRepo,
   gitFiles,
+  totalAdditions,
+  totalDeletions,
   pr,
   pulls,
   subagents,
   backgroundTasks,
   previewPortLabel = "",
+  sectionPrefs,
+  onToggleSection,
   onSelectTool,
+  onOpenSideQuestion,
+  onStopTask,
   onSelectThread,
   onOpenGraph,
 }: WorkspaceOverviewDataProps) {
@@ -153,10 +308,21 @@ export function WorkspaceOverviewPane({
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [showAllPulls, setShowAllPulls] = useState(false);
   const [showAllTasks, setShowAllTasks] = useState(false);
+  const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
 
   const needle = query.trim().toLowerCase();
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
+  const totals = useMemo(
+    () => computeLineTotals(gitFiles, totalAdditions, totalDeletions),
+    [gitFiles, totalAdditions, totalDeletions],
+  );
+
+  const orderedTasks = useMemo(() => {
+    const running = backgroundTasks.filter((t) => t.status === "running");
+    const rest = backgroundTasks.filter((t) => t.status !== "running");
+    return [...running, ...rest];
+  }, [backgroundTasks]);
 
   const actions = useMemo(
     () => [
@@ -166,7 +332,7 @@ export function WorkspaceOverviewPane({
         label: "Review",
         keywords: "review git diff pr 变更 审查",
         icon: FileDiff,
-        badge: gitFiles.length > 0 ? String(gitFiles.length) : undefined,
+        kind: "tool" as const,
       },
       {
         id: "files" as const,
@@ -174,6 +340,7 @@ export function WorkspaceOverviewPane({
         label: "Open File",
         keywords: "open file files 文件 浏览",
         icon: FileText,
+        kind: "tool" as const,
       },
       {
         id: "term" as const,
@@ -181,6 +348,7 @@ export function WorkspaceOverviewPane({
         label: "Terminal",
         keywords: "terminal shell 终端 命令",
         icon: Terminal,
+        kind: "tool" as const,
       },
       {
         id: "preview" as const,
@@ -188,9 +356,22 @@ export function WorkspaceOverviewPane({
         label: previewPortLabel ? `Preview ${previewPortLabel.trim()}` : "Preview",
         keywords: "preview web 预览",
         icon: Globe,
+        kind: "tool" as const,
       },
+      ...(onOpenSideQuestion
+        ? [
+            {
+              id: "btw" as const,
+              testId: "overview-open-btw-btn",
+              label: "Side Question",
+              keywords: "btw side question 旁路 提问",
+              icon: MessageSquareQuote,
+              kind: "btw" as const,
+            },
+          ]
+        : []),
     ],
-    [gitFiles.length, previewPortLabel],
+    [previewPortLabel, onOpenSideQuestion],
   );
 
   const filteredActions = useMemo(
@@ -237,18 +418,18 @@ export function WorkspaceOverviewPane({
   const filteredTasks = useMemo(
     () =>
       needle
-        ? backgroundTasks.filter(
+        ? orderedTasks.filter(
             (t) =>
               t.description.toLowerCase().includes(needle) ||
               (t.summary ?? "").toLowerCase().includes(needle) ||
               (t.last_tool_name ?? "").toLowerCase().includes(needle),
           )
-        : backgroundTasks,
-    [backgroundTasks, needle],
+        : orderedTasks,
+    [orderedTasks, needle],
   );
 
-  const visibleFiles = showAllFiles || needle ? filteredFiles : filteredFiles.slice(0, 5);
-  const visiblePulls = showAllPulls || needle ? filteredPulls : filteredPulls.slice(0, 5);
+  const visibleFiles = showAllFiles || needle ? filteredFiles : filteredFiles.slice(0, 4);
+  const visiblePulls = showAllPulls || needle ? filteredPulls : filteredPulls.slice(0, 4);
   const visibleTasks = showAllTasks || needle ? filteredTasks : filteredTasks.slice(0, 4);
 
   const copyWorkdir = async () => {
@@ -261,35 +442,52 @@ export function WorkspaceOverviewPane({
     }
   };
 
+  const handleStopTask = async (taskId: string) => {
+    if (!onStopTask || stoppingTaskId) return;
+    setStoppingTaskId(taskId);
+    try {
+      await onStopTask(taskId);
+    } finally {
+      setStoppingTaskId(null);
+    }
+  };
+
   return (
     <div
       data-testid="workspace-overview-pane"
       className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain bg-paper px-4 py-4 text-xs"
     >
       <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col space-y-5">
-        {/* Top Search Pill (AGY Image 1 style) */}
-        <label className="flex h-9 items-center gap-2 rounded-full border border-line-strong bg-surface/80 px-3.5 text-ink-muted transition-colors focus-within:border-accent focus-within:bg-surface">
-          <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-          <input
-            type="search"
-            data-testid="overview-search-input"
-            aria-label="搜索标签、文件或 PR"
-            placeholder="搜索标签、文件、PR 或任务"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
+        {/* Top Search Pill + Customize Sections Menu */}
+        <div className="flex items-center gap-1.5">
+          <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-line-strong bg-surface/80 px-3.5 text-ink-muted transition-colors focus-within:border-accent focus-within:bg-surface">
+            <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+            <input
+              type="search"
+              data-testid="overview-search-input"
+              aria-label="搜索标签、文件或 PR"
+              placeholder="搜索标签、文件、PR 或任务"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                aria-label="清除搜索"
+                className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint hover:bg-tile-hover hover:text-ink"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </label>
+          <CustomizeSectionsMenu
+            prefs={sectionPrefs}
+            onToggle={onToggleSection}
+            testIdPrefix="overview-pane"
           />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              aria-label="清除搜索"
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint hover:bg-tile-hover hover:text-ink"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          )}
-        </label>
+        </div>
 
         {/* Primary Vertical Action Rows */}
         {filteredActions.length > 0 && (
@@ -301,12 +499,20 @@ export function WorkspaceOverviewPane({
                   key={act.id}
                   type="button"
                   data-testid={act.testId}
-                  onClick={() => onSelectTool(act.id)}
+                  onClick={() => {
+                    if (act.kind === "btw") onOpenSideQuestion?.();
+                    else onSelectTool(act.id);
+                  }}
                   className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
                 >
                   <Icon className="h-4 w-4 shrink-0 text-ink-faint" />
                   <span className="min-w-0 flex-1 truncate">{act.label}</span>
-                  {act.badge && <CountPill count={Number(act.badge)} />}
+                  {act.id === "git" && (
+                    <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
+                  )}
+                  {act.kind === "btw" && (
+                    <span className="font-mono text-2xs text-ink-faint">/btw</span>
+                  )}
                 </button>
               );
             })}
@@ -314,8 +520,8 @@ export function WorkspaceOverviewPane({
         )}
 
         {/* Changed Files */}
-        {(filteredFiles.length > 0 || (!needle && isGitRepo !== false)) && (
-          <section className="space-y-1.5">
+        {(sectionPrefs.files || Boolean(needle)) && (filteredFiles.length > 0 || (!needle && isGitRepo !== false)) && (
+          <section data-testid="overview-section-files" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">Changed Files</span>
               {filteredFiles.length > 0 && <CountPill count={filteredFiles.length} />}
@@ -347,13 +553,13 @@ export function WorkspaceOverviewPane({
                     </button>
                   );
                 })}
-                {!needle && filteredFiles.length > 5 && (
+                {!needle && filteredFiles.length > 4 && (
                   <button
                     type="button"
                     onClick={() => setShowAllFiles((v) => !v)}
                     className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                   >
-                    {showAllFiles ? "收起" : `查看全部 (${filteredFiles.length})`}
+                    {showAllFiles ? "收起" : `See all (${filteredFiles.length})`}
                   </button>
                 )}
               </div>
@@ -364,8 +570,8 @@ export function WorkspaceOverviewPane({
         )}
 
         {/* Pull Requests */}
-        {filteredPulls.length > 0 && (
-          <section className="space-y-1.5">
+        {(sectionPrefs.pulls || Boolean(needle)) && filteredPulls.length > 0 && (
+          <section data-testid="overview-section-pulls" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">Pull Requests</span>
               <CountPill count={filteredPulls.length} />
@@ -387,13 +593,13 @@ export function WorkspaceOverviewPane({
                   </span>
                 </button>
               ))}
-              {!needle && filteredPulls.length > 5 && (
+              {!needle && filteredPulls.length > 4 && (
                 <button
                   type="button"
                   onClick={() => setShowAllPulls((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {showAllPulls ? "收起" : `查看全部 (${filteredPulls.length})`}
+                  {showAllPulls ? "收起" : `See all (${filteredPulls.length})`}
                 </button>
               )}
             </div>
@@ -401,8 +607,8 @@ export function WorkspaceOverviewPane({
         )}
 
         {/* Subagents & Peer Calls */}
-        {filteredSubagents.length > 0 && (
-          <section className="space-y-1.5">
+        {(sectionPrefs.subagents || Boolean(needle)) && filteredSubagents.length > 0 && (
+          <section data-testid="overview-section-subagents" className="space-y-1.5">
             <div className="flex items-center justify-between px-2">
               <div className="flex items-center gap-2">
                 <span className="text-2xs font-medium text-ink-faint">Subagents & 协作</span>
@@ -440,9 +646,9 @@ export function WorkspaceOverviewPane({
           </section>
         )}
 
-        {/* Background Tasks */}
-        {filteredTasks.length > 0 && (
-          <section className="space-y-1.5">
+        {/* Background Tasks with hover Cancel Task */}
+        {(sectionPrefs.tasks || Boolean(needle)) && filteredTasks.length > 0 && (
+          <section data-testid="overview-section-tasks" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">Background Tasks</span>
               <CountPill count={filteredTasks.length} />
@@ -451,7 +657,7 @@ export function WorkspaceOverviewPane({
               {visibleTasks.map((task) => (
                 <div
                   key={task.task_id}
-                  className="flex h-7 items-center gap-2 rounded-lg px-2 text-xs text-ink-muted"
+                  className="group flex h-7 items-center gap-2 rounded-lg px-2 text-xs text-ink-muted transition-colors hover:bg-tile-hover"
                 >
                   {task.status === "running" ? (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
@@ -461,6 +667,19 @@ export function WorkspaceOverviewPane({
                   <span className="min-w-0 flex-1 truncate">
                     {task.description || task.summary || task.last_tool_name || task.task_id}
                   </span>
+                  {task.status === "running" && onStopTask && (
+                    <button
+                      type="button"
+                      data-testid={`overview-stop-task-${task.task_id}`}
+                      disabled={stoppingTaskId === task.task_id}
+                      title="停止后台任务"
+                      onClick={() => void handleStopTask(task.task_id)}
+                      className="inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-2xs text-danger opacity-0 transition-opacity hover:bg-danger-soft group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-50"
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>停止</span>
+                    </button>
+                  )}
                 </div>
               ))}
               {!needle && filteredTasks.length > 4 && (
@@ -529,7 +748,7 @@ export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProp
 /**
  * Image 2 (Floating Compact Toggle Overview Panel):
  * Compact frosted-glass card anchored below the top-right Overview toggle when
- * the full split pane is closed. Selecting any row docks into the right panel.
+ * the full side panel is closed.
  */
 export function WorkspaceOverviewPopover({
   open,
@@ -537,16 +756,26 @@ export function WorkspaceOverviewPopover({
   anchorRef,
   onOpenFullPanel,
   gitFiles,
+  totalAdditions,
+  totalDeletions,
   pr,
   pulls,
   subagents,
   backgroundTasks,
   previewPortLabel = "",
+  sectionPrefs,
+  onToggleSection,
   onSelectTool,
+  onOpenSideQuestion,
+  onStopTask,
   onSelectThread,
   onOpenGraph,
 }: WorkspaceOverviewPopoverProps) {
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
+  const totals = useMemo(
+    () => computeLineTotals(gitFiles, totalAdditions, totalDeletions),
+    [gitFiles, totalAdditions, totalDeletions],
+  );
   const [subagentsExpanded, setSubagentsExpanded] = useState(false);
   const [tasksExpanded, setTasksExpanded] = useState(false);
 
@@ -571,18 +800,25 @@ export function WorkspaceOverviewPopover({
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
             <span className="text-xs font-medium text-ink-muted">Overview</span>
-            <button
-              type="button"
-              data-testid="overview-popover-dock-btn"
-              title="在右侧分屏展开完整概览"
-              onClick={() => {
-                onClose();
-                onOpenFullPanel();
-              }}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
-            >
-              <PanelRight className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-0.5">
+              <CustomizeSectionsMenu
+                prefs={sectionPrefs}
+                onToggle={onToggleSection}
+                testIdPrefix="overview-popover"
+              />
+              <button
+                type="button"
+                data-testid="overview-popover-dock-btn"
+                title="在右侧分屏展开完整概览"
+                onClick={() => {
+                  onClose();
+                  onOpenFullPanel();
+                }}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="space-y-0.5">
@@ -594,7 +830,7 @@ export function WorkspaceOverviewPopover({
             >
               <FileDiff className="h-4 w-4 shrink-0 text-ink-muted" />
               <span className="flex-1">Review</span>
-              {gitFiles.length > 0 && <CountPill count={gitFiles.length} />}
+              <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
             </button>
             <button
               type="button"
@@ -626,11 +862,26 @@ export function WorkspaceOverviewPopover({
                 <span className="font-mono text-2xs text-ink-faint">{previewPortLabel.trim()}</span>
               )}
             </button>
+            {onOpenSideQuestion && (
+              <button
+                type="button"
+                data-testid="overview-popover-btw-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenSideQuestion();
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
+              >
+                <MessageSquareQuote className="h-4 w-4 shrink-0 text-ink-muted" />
+                <span className="flex-1">Side Question</span>
+                <span className="font-mono text-2xs text-ink-faint">/btw</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Pull Requests section */}
-        {allPulls.length > 0 && (
+        {sectionPrefs.pulls && allPulls.length > 0 && (
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
               <span className="text-xs font-medium text-ink-muted">Pull Requests</span>
@@ -658,7 +909,7 @@ export function WorkspaceOverviewPopover({
         )}
 
         {/* Subagents & Peer Calls */}
-        {subagents.length > 0 && (
+        {sectionPrefs.subagents && subagents.length > 0 && (
           <div className="p-2">
             <button
               type="button"
@@ -670,7 +921,7 @@ export function WorkspaceOverviewPopover({
             </button>
             {subagentsExpanded && (
               <div className="mt-0.5 space-y-0.5">
-                {subagents.slice(0, 5).map((item) => (
+                {subagents.slice(0, 4).map((item) => (
                   <button
                     key={item.id}
                     type="button"
@@ -697,7 +948,7 @@ export function WorkspaceOverviewPopover({
         )}
 
         {/* Background Tasks */}
-        {backgroundTasks.length > 0 && (
+        {sectionPrefs.tasks && backgroundTasks.length > 0 && (
           <div className="p-2">
             <button
               type="button"
@@ -707,30 +958,43 @@ export function WorkspaceOverviewPopover({
               <span className="text-xs font-medium text-ink-muted">Background Tasks</span>
               <CountPill count={backgroundTasks.length} />
             </button>
-            {tasksExpanded && (
+            {(tasksExpanded || backgroundTasks.some((t) => t.status === "running")) && (
               <div className="mt-0.5 space-y-0.5">
-                {backgroundTasks.slice(0, 5).map((task) => (
-                  <div
-                    key={task.task_id}
-                    className="flex h-7 items-center gap-2 rounded-lg px-2 text-xs text-ink-muted"
-                  >
-                    {task.status === "running" ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-                    ) : (
-                      <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-                    )}
-                    <span className="min-w-0 flex-1 truncate">
-                      {task.description || task.summary || task.last_tool_name || task.task_id}
-                    </span>
-                  </div>
-                ))}
+                {backgroundTasks
+                  .filter((t) => tasksExpanded || t.status === "running")
+                  .slice(0, 4)
+                  .map((task) => (
+                    <div
+                      key={task.task_id}
+                      className="group flex h-7 items-center gap-2 rounded-lg px-2 text-xs text-ink-muted hover:bg-tile-hover"
+                    >
+                      {task.status === "running" ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                      ) : (
+                        <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate">
+                        {task.description || task.summary || task.last_tool_name || task.task_id}
+                      </span>
+                      {task.status === "running" && onStopTask && (
+                        <button
+                          type="button"
+                          title="停止后台任务"
+                          onClick={() => void onStopTask(task.task_id)}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-danger opacity-0 transition-opacity hover:bg-danger-soft group-hover:opacity-100 focus-visible:opacity-100"
+                        >
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
               </div>
             )}
           </div>
         )}
 
         {/* Changed Files preview */}
-        {gitFiles.length > 0 && (
+        {sectionPrefs.files && gitFiles.length > 0 && (
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
               <span className="text-xs font-medium text-ink-muted">Changed Files</span>

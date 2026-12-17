@@ -8,6 +8,7 @@ import {
   GitBranch,
   Globe,
   Link2,
+  MessageSquarePlus,
   Network,
   PanelLeft,
   PanelRight,
@@ -34,6 +35,7 @@ export interface CommandPaletteProps {
   sidebarCollapsed: boolean;
   onSelectThread: (threadId: string) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
+  onOpenSideQuestion?: () => void;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenNewWorkspace: () => void;
   onOpenConnect: () => void;
@@ -78,6 +80,7 @@ export function CommandPalette({
   sidebarCollapsed,
   onSelectThread,
   onSelectTool,
+  onOpenSideQuestion,
   onSelectScreen,
   onOpenNewWorkspace,
   onOpenConnect,
@@ -196,6 +199,21 @@ export function CommandPalette({
           },
         });
       }
+      if (onOpenSideQuestion) {
+        items.push({
+          id: "tool-btw",
+          group: "当前工作区工具",
+          title: "打开 Side Question (/btw)",
+          subtitle: "不打断当前对话的只读旁路提问",
+          keywords: "btw side question 旁路 提问 只读",
+          shortcut: `${modKey}E`,
+          icon: MessageSquarePlus,
+          onRun: () => {
+            onOpenSideQuestion();
+            onClose();
+          },
+        });
+      }
     }
 
     // Commands contributed by enabled executable plugins.
@@ -265,10 +283,10 @@ export function CommandPalette({
       {
         id: "action-split",
         group: "快捷操作",
-        title: isSplit ? "收起概览面板" : "打开概览面板",
+        title: isSplit ? "收起右侧面板" : "打开右侧面板",
         subtitle: "切换右侧概览与工具面板",
-        keywords: "split overview panel 概览 分屏 面板",
-        shortcut: `${modKey}\\`,
+        keywords: "split side overview panel 概览 分屏 面板",
+        shortcut: `${modKey}⇧B`,
         icon: PanelRight,
         onRun: () => {
           onToggleSplit();
@@ -361,6 +379,7 @@ export function CommandPalette({
     pluginCommands,
     onSelectThread,
     onSelectTool,
+    onOpenSideQuestion,
     onSelectScreen,
     onOpenNewWorkspace,
     onOpenConnect,

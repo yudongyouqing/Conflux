@@ -18,6 +18,7 @@ import type {
   GitFileChange,
   GitMergeResult,
   GitPushResult,
+  GitReviewScope,
   GitStatusResponse,
   PrCheckItem,
   PrSummary,
@@ -429,7 +430,98 @@ function parsePorcelainStatus(output: string): GitFileChange[] {
   return files;
 }
 
-export function getGitStatus(workdir: string, baseBranch: string | null = null): GitStatusResponse {
+function countUntrackedLines(workdir: string, relPath: string): number | undefined {
+  const full = resolve(workdir, relPath);
+  const relCheck = relative(resolve(workdir), full);
+  if (relCheck.startsWith("..") || !existsSync(full)) return undefined;
+  try {
+    const st = statSync(full);
+    if (!st.isFile() || st.size > MAX_UNTRACKED_PREVIEW_BYTES) return undefined;
+    const content = readFileSync(full, "utf8");
+    if (content.includes("\u0000")) return undefined;
+    if (content.length === 0) return 0;
+    return content.replace(/\r?\n$/, "").split(/\r?\n/).length;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseNumstatOutput(stdout: string): Map<string, { additions: number; deletions: number }> {
+  const statMap = new Map<string, { additions: number; deletions: number }>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const add = Number.parseInt(parts[0], 10);
+    const del = Number.parseInt(parts[1], 10);
+    const rawPath = parts[parts.length - 1];
+    if (Number.isFinite(add) && Number.isFinite(del) && rawPath) {
+      statMap.set(rawPath, { additions: add, deletions: del });
+    }
+  }
+  return statMap;
+}
+
+function resolveCompareBaseRef(
+  workdir: string,
+  currentBranch: string | null,
+  baseBranch: string | null,
+): { ref: string; mergeBase: string } | null {
+  const candidates: string[] = [];
+  if (baseBranch) {
+    candidates.push(baseBranch, `origin/${baseBranch}`);
+  }
+  candidates.push("origin/dev", "dev", "origin/main", "main", "origin/master", "master");
+  const seen = new Set<string>();
+  for (const ref of candidates) {
+    const trimmed = ref.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    if (currentBranch && trimmed === currentBranch) continue;
+    const verify = runGit(workdir, ["rev-parse", "--verify", "--quiet", trimmed], { allowFailure: true });
+    if (!verify.ok || !verify.stdout.trim()) continue;
+    const mb = runGit(workdir, ["merge-base", trimmed, "HEAD"], { allowFailure: true });
+    if (mb.ok && mb.stdout.trim()) {
+      return { ref: trimmed, mergeBase: mb.stdout.trim() };
+    }
+  }
+  return null;
+}
+
+function parseNameStatusOutput(stdout: string): GitFileChange[] {
+  const files: GitFileChange[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2) continue;
+    const code = parts[0][0] ?? "M";
+    const filePath = parts.length >= 3 ? parts[2] : parts[1];
+    if (!filePath) continue;
+    let status: GitFileChange["status"] = "modified";
+    if (code === "A") status = "added";
+    else if (code === "D") status = "deleted";
+    else if (code === "R" || code === "C") status = "renamed";
+    else if (code === "U") status = "conflicted";
+    files.push({ path: filePath, status, staged: false });
+  }
+  return files;
+}
+
+function sumDiffTotals(files: GitFileChange[]): { total_additions: number; total_deletions: number } {
+  let total_additions = 0;
+  let total_deletions = 0;
+  for (const f of files) {
+    if (typeof f.additions === "number" && Number.isFinite(f.additions)) total_additions += f.additions;
+    if (typeof f.deletions === "number" && Number.isFinite(f.deletions)) total_deletions += f.deletions;
+  }
+  return { total_additions, total_deletions };
+}
+
+export function getGitStatus(
+  workdir: string,
+  baseBranch: string | null = null,
+  opts?: { scope?: GitReviewScope; agentFiles?: string[] },
+): GitStatusResponse {
+  const scope: GitReviewScope = opts?.scope ?? "uncommitted";
   if (!isGitRepo(workdir)) {
     return {
       is_git_repo: false,
@@ -438,30 +530,33 @@ export function getGitStatus(workdir: string, baseBranch: string | null = null):
       worktree_path: null,
       dirty: false,
       files: [],
+      scope,
+      total_additions: 0,
+      total_deletions: 0,
     };
   }
   const branch = getCurrentBranch(workdir);
   const statusRes = runGit(workdir, ["status", "--porcelain=v1", "-uall"], { allowFailure: true });
-  const files = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
+  const uncommittedFiles = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
 
-  // Enrich with numstat additions/deletions for tracked changes.
+  // Enrich with numstat additions/deletions for tracked changes + untracked line counts.
   const numstatRes = runGit(workdir, ["diff", "HEAD", "--numstat"], { allowFailure: true });
   if (numstatRes.ok && numstatRes.stdout) {
-    const statMap = new Map<string, { additions: number; deletions: number }>();
-    for (const line of numstatRes.stdout.split(/\r?\n/)) {
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const add = Number.parseInt(parts[0], 10);
-      const del = Number.parseInt(parts[1], 10);
-      if (Number.isFinite(add) && Number.isFinite(del)) {
-        statMap.set(parts[2], { additions: add, deletions: del });
-      }
-    }
-    for (const f of files) {
+    const statMap = parseNumstatOutput(numstatRes.stdout);
+    for (const f of uncommittedFiles) {
       const st = statMap.get(f.path);
       if (st) {
         f.additions = st.additions;
         f.deletions = st.deletions;
+      }
+    }
+  }
+  for (const f of uncommittedFiles) {
+    if (f.status === "untracked" && f.additions === undefined) {
+      const count = countUntrackedLines(workdir, f.path);
+      if (count !== undefined) {
+        f.additions = count;
+        f.deletions = 0;
       }
     }
   }
@@ -481,13 +576,73 @@ export function getGitStatus(workdir: string, baseBranch: string | null = null):
     }
   }
 
+  let files = uncommittedFiles;
+  let compareBase: string | null = null;
+
+  if (scope === "branch" || scope === "agent") {
+    const resolvedBase = resolveCompareBaseRef(workdir, branch, baseBranch);
+    if (resolvedBase) {
+      compareBase = resolvedBase.ref;
+      const ns = runGit(workdir, ["diff", "--name-status", resolvedBase.mergeBase], { allowFailure: true });
+      const branchFiles = ns.ok ? parseNameStatusOutput(ns.stdout) : [];
+      const bNum = runGit(workdir, ["diff", "--numstat", resolvedBase.mergeBase], { allowFailure: true });
+      if (bNum.ok && bNum.stdout) {
+        const statMap = parseNumstatOutput(bNum.stdout);
+        for (const f of branchFiles) {
+          const st = statMap.get(f.path);
+          if (st) {
+            f.additions = st.additions;
+            f.deletions = st.deletions;
+          }
+        }
+      }
+      const seenPaths = new Set(branchFiles.map((f) => f.path));
+      for (const uf of uncommittedFiles) {
+        if (uf.status === "untracked" && !seenPaths.has(uf.path)) {
+          branchFiles.push({ ...uf });
+        }
+      }
+      files = branchFiles;
+    }
+
+    if (scope === "agent") {
+      const allowed = new Set(
+        (opts?.agentFiles ?? []).map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")),
+      );
+      if (allowed.size === 0) {
+        files = [];
+      } else {
+        const byPath = new Map(files.map((f) => [f.path.replace(/\\/g, "/"), f]));
+        const matched: GitFileChange[] = [];
+        for (const rel of allowed) {
+          const existing = byPath.get(rel);
+          if (existing) {
+            matched.push(existing);
+          } else {
+            const full = resolve(workdir, rel);
+            if (!relative(resolve(workdir), full).startsWith("..") && existsSync(full)) {
+              matched.push({ path: rel, status: "modified", staged: false });
+            }
+          }
+        }
+        files = matched;
+      }
+    }
+  }
+
+  const { total_additions, total_deletions } = sumDiffTotals(files);
+
   return {
     is_git_repo: true,
     branch,
     base_branch: baseBranch,
     worktree_path: workdir,
-    dirty: files.length > 0,
+    dirty: uncommittedFiles.length > 0,
     files,
+    scope,
+    ...(compareBase ? { compare_base: compareBase } : {}),
+    total_additions,
+    total_deletions,
     ...(ahead !== undefined ? { ahead } : {}),
     ...(behind !== undefined ? { behind } : {}),
     gh_available: resolveGhBinary() !== null,
@@ -516,17 +671,29 @@ function buildUntrackedDiff(workdir: string, relPath: string): string {
   }
 }
 
-export function getGitDiff(workdir: string, targetPath?: string | null): GitDiffResponse {
+export function getGitDiff(
+  workdir: string,
+  targetPath?: string | null,
+  opts?: { scope?: GitReviewScope; baseBranch?: string | null; agentFiles?: string[] },
+): GitDiffResponse {
+  const scope: GitReviewScope = opts?.scope ?? "uncommitted";
   if (!isGitRepo(workdir)) {
-    return { path: targetPath ?? null, diff: "", truncated: false };
+    return { path: targetPath ?? null, diff: "", truncated: false, scope };
   }
+  const branch = getCurrentBranch(workdir);
+  const resolvedBase =
+    scope === "branch" || scope === "agent"
+      ? resolveCompareBaseRef(workdir, branch, opts?.baseBranch ?? null)
+      : null;
+  const diffRef = resolvedBase?.mergeBase ?? "HEAD";
+
   if (targetPath) {
     const resolvedTarget = resolve(workdir, targetPath);
     const rel = relative(resolve(workdir), resolvedTarget);
     if (rel.startsWith("..")) {
       throw Object.assign(new Error("invalid diff path outside workdir"), { statusCode: 400 });
     }
-    const tracked = runGit(workdir, ["diff", "HEAD", "--", targetPath], { allowFailure: true });
+    const tracked = runGit(workdir, ["diff", diffRef, "--", targetPath], { allowFailure: true });
     let diff = tracked.ok ? tracked.stdout : "";
     if (!diff.trim()) {
       diff = buildUntrackedDiff(workdir, targetPath);
@@ -536,12 +703,42 @@ export function getGitDiff(workdir: string, targetPath?: string | null): GitDiff
       path: targetPath,
       diff: truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,
       truncated,
+      scope,
     };
   }
 
-  const headCheck = runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
+  if (scope === "agent") {
+    const paths = (opts?.agentFiles ?? [])
+      .map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""))
+      .filter((p) => p && !relative(resolve(workdir), resolve(workdir, p)).startsWith(".."))
+      .slice(0, 64);
+    if (paths.length === 0) {
+      return { path: null, diff: "", truncated: false, scope };
+    }
+    const tracked = runGit(workdir, ["diff", diffRef, "--", ...paths], { allowFailure: true });
+    let combined = tracked.ok ? tracked.stdout : "";
+    const status = getGitStatus(workdir);
+    const untrackedSet = new Set(status.files.filter((f) => f.status === "untracked").map((f) => f.path));
+    for (const p of paths) {
+      if (untrackedSet.has(p) && combined.length < MAX_DIFF_CHARS) {
+        combined += (combined && !combined.endsWith("\n") ? "\n" : "") + buildUntrackedDiff(workdir, p);
+      }
+    }
+    const truncated = combined.length > MAX_DIFF_CHARS;
+    return {
+      path: null,
+      diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) : combined,
+      truncated,
+      scope,
+    };
+  }
+
+  const headCheck =
+    scope === "branch" && resolvedBase
+      ? { ok: true }
+      : runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   const tracked = headCheck.ok
-    ? runGit(workdir, ["diff", "HEAD"], { allowFailure: true })
+    ? runGit(workdir, ["diff", diffRef], { allowFailure: true })
     : runGit(workdir, ["diff"], { allowFailure: true });
   let combined = tracked.ok ? tracked.stdout : "";
 
@@ -556,6 +753,7 @@ export function getGitDiff(workdir: string, targetPath?: string | null): GitDiff
     path: null,
     diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) : combined,
     truncated,
+    scope,
   };
 }
 
