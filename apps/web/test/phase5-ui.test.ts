@@ -377,23 +377,17 @@ describe("Phase 5: sidebar locked filter, node pills & disconnected host label",
     );
   }
 
-  it("offers a locked filter, node pills and marks the disconnected host", async () => {
+  it("offers node pills, surfaces running threads in inbox, and marks the disconnected host", async () => {
     const view = renderSidebar();
     await waitFor(() => {
       assert.ok(view.getByTestId("node-filter-pills"));
     });
 
-    // Locked filter keeps only the running session.
-    fireEvent.click(view.getByTestId("sidebar-filter-locked"));
-    assert.equal(
-      view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
-      1,
-      "locked filter keeps only running/locked sessions",
-    );
-    assert.ok(view.getByTestId("sidebar-thread-remote::node-b::thr-r1"));
+    // Running remote session is pinned into the live inbox without needing a redundant filter bar.
+    assert.equal(view.queryByTestId("sidebar-filter-locked"), null);
+    assert.ok(view.getByTestId("inbox-thread-remote::node-b::thr-r1"));
 
-    // Back to all: node pills scope to the local machine only.
-    fireEvent.click(view.getByTestId("sidebar-filter-all"));
+    // Node pills scope to the local machine only.
     fireEvent.click(view.getByTestId("node-filter-local"));
     assert.equal(
       view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
@@ -482,7 +476,7 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
   it("surfaces only server-verified online sessions in Live Inbox and folds legacy localhost rows into this machine", async () => {
     const view = renderSidebar([offlineManaged, onlineExternal]);
     await waitFor(() => {
-      assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "全部");
+      assert.ok(view.getByTestId("sidebar-archived-toggle"));
       assert.ok(view.getByTestId("inbox-thread-thr-ext-on"));
     });
     assert.equal(

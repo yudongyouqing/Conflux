@@ -1,14 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
-  Columns2,
+  Compass,
   Copy,
   Download,
   Folder,
   GitBranch,
   GitPullRequest,
   Globe,
-  MessageSquare,
+  Maximize2,
+  Minimize2,
+  PanelRight,
   Terminal,
   Wrench,
   X,
@@ -48,6 +50,7 @@ import {
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
+import { WorkspaceOverviewPane } from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { sessionPr } from "./components/SessionRow";
@@ -91,17 +94,15 @@ const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
-type ToolDockMode = "top" | "side";
-type LeftTab = "chat" | WorkspaceToolTab;
+type SidePanelTab = "overview" | WorkspaceToolTab;
 
-function loadInitialToolDockMode(): ToolDockMode {
+function loadInitialPanelOpen(): boolean {
   try {
-    const raw = window.localStorage.getItem(TOOL_DOCK_MODE_STORAGE_KEY);
-    if (raw === "side" || raw === "top") return raw;
+    return window.localStorage.getItem(TOOL_DOCK_MODE_STORAGE_KEY) === "side";
   } catch {
     // ignore storage errors
   }
-  return "top";
+  return false;
 }
 
 function clampSplitPct(value: number): number {
@@ -150,12 +151,9 @@ export default function App() {
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [toolDockMode, setToolDockModeState] = useState<ToolDockMode>(() =>
-    loadInitialToolDockMode(),
-  );
-  const isSplit = toolDockMode === "side";
-  const [leftTab, setLeftTab] = useState<LeftTab>("chat");
-  const [rightTool, setRightTool] = useState<WorkspaceToolTab>("git");
+  const [panelOpen, setPanelOpenState] = useState<boolean>(() => loadInitialPanelOpen());
+  const [panelExpanded, setPanelExpanded] = useState(false);
+  const [sidePanelTab, setSidePanelTab] = useState<SidePanelTab>("overview");
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -216,7 +214,7 @@ export default function App() {
     }
   }, [activeThreadId, threads]);
 
-  // Global ⌘B / Ctrl+B (sidebar) and ⌘K / Ctrl+K (command palette) shortcuts
+  // Global ⌘B / Ctrl+B (sidebar), ⌘\ / Ctrl+\ (overview panel), and ⌘K / Ctrl+K (command palette)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -224,6 +222,18 @@ export default function App() {
       if (key === "b") {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
+      } else if (key === "\\") {
+        e.preventDefault();
+        setPanelOpenState((prev) => {
+          const next = !prev;
+          if (!next) setPanelExpanded(false);
+          try {
+            window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, next ? "side" : "top");
+          } catch {
+            // ignore storage quota failures
+          }
+          return next;
+        });
       } else if (key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -289,8 +299,8 @@ export default function App() {
   const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
   // Debounce secondary Git/PR subprocess queries when rapidly switching chats
-  // with the Git panel closed so they never contend with first-frame paint.
-  const gitPaneVisible = isSplit ? rightTool === "git" : leftTab === "git";
+  // with the Overview / Git panel closed so they never contend with first-frame paint.
+  const gitPaneVisible = panelOpen && (sidePanelTab === "git" || sidePanelTab === "overview");
   const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
     activeThread?.id ?? null,
   );
@@ -464,31 +474,31 @@ export default function App() {
     setScreen("settings");
   }, [updateBadgeVersion, setScreen]);
 
-  const setToolDockMode = useCallback(
-    (nextMode: ToolDockMode) => {
-      setToolDockModeState(nextMode);
-      try {
-        window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, nextMode);
-      } catch {
-        // ignore storage quota failures
-      }
-      if (nextMode === "side") {
-        if (leftTab !== "chat") {
-          setRightTool(leftTab);
-        }
-        setLeftTab("chat");
-      }
+  const setPanelOpen = useCallback((nextOpen: boolean) => {
+    setPanelOpenState(nextOpen);
+    if (!nextOpen) setPanelExpanded(false);
+    try {
+      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, nextOpen ? "side" : "top");
+    } catch {
+      // ignore storage quota failures
+    }
+  }, []);
+
+  const openPanelToTab = useCallback(
+    (tab: SidePanelTab) => {
+      setScreen("workspace");
+      setSidePanelTab(tab);
+      setPanelOpen(true);
     },
-    [leftTab],
+    [setPanelOpen, setScreen],
   );
 
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
       setActiveThreadId(threadId);
       setScreen("workspace");
-      if (isSplit) setLeftTab("chat");
     },
-    [isSplit],
+    [setScreen],
   );
 
   const handleCheckoutPr = (dir: string, number: number) => {
@@ -568,20 +578,9 @@ export default function App() {
     [],
   );
 
-  const handleToggleSplit = (force?: boolean) => {
-    const next = typeof force === "boolean" ? force : !isSplit;
-    setToolDockMode(next ? "side" : "top");
-  };
-
-  const handlePopToolToSide = (tool: WorkspaceToolTab) => {
-    setRightTool(tool);
-    setLeftTab("chat");
-    setToolDockModeState("side");
-    try {
-      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, "side");
-    } catch {
-      // ignore storage quota failures
-    }
+  const handleTogglePanel = (force?: boolean) => {
+    const next = typeof force === "boolean" ? force : !panelOpen;
+    setPanelOpen(next);
   };
 
   const handleCycleActiveCallMode = async () => {
@@ -599,27 +598,43 @@ export default function App() {
     } else {
       await api.sendPrompt(activeThread.id, { prompt: promptText.trim(), delivery_mode: "queue" });
     }
-    if (!isSplit) setLeftTab("chat");
+    if (panelExpanded) setPanelExpanded(false);
     void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-events", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
   };
 
   const handleSelectToolFromPalette = (tool: WorkspaceToolTab) => {
-    setScreen("workspace");
-    if (isSplit) {
-      setRightTool(tool);
-    } else {
-      setLeftTab(tool);
-      setRightTool(tool);
-    }
+    openPanelToTab(tool);
   };
 
-  const toolTabDefs: Array<{
-    id: WorkspaceToolTab;
+  const overviewRelatedCalls = useMemo(() => {
+    if (!activeThread) return [];
+    const byId = new Map(threads.map((t) => [t.id, t.name]));
+    return allCalls
+      .filter((c) => c.from_session === activeThread.id || c.to_session === activeThread.id)
+      .map((c) => {
+        const isOutgoing = c.from_session === activeThread.id;
+        const partnerId = isOutgoing ? c.to_session : c.from_session;
+        const partnerName =
+          (isOutgoing ? c.to_name : c.from_name) || byId.get(partnerId) || partnerId.slice(0, 8);
+        return {
+          id: c.id,
+          partnerId,
+          partnerName,
+          status: c.status,
+          hop: c.hop_count,
+          question: c.question,
+        };
+      });
+  }, [activeThread, allCalls, threads]);
+
+  const panelTabDefs: Array<{
+    id: SidePanelTab;
     label: string;
     icon: typeof GitBranch;
   }> = [
+    { id: "overview", label: "概览", icon: Compass },
     {
       id: "git",
       label: changedCount > 0 ? `Git & PR (${changedCount})` : "Git & PR",
@@ -769,10 +784,7 @@ export default function App() {
             data-testid="header-open-pr"
             title="打开 Git & PR 面板"
             className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-            onClick={() => {
-              if (window.innerWidth < 768) handleSelectToolFromPalette("git");
-              else handlePopToolToSide("git");
-            }}
+            onClick={() => openPanelToTab("git")}
           >
             <GitPullRequest size={14} />PR #{headerPr}
           </button>
@@ -818,17 +830,24 @@ export default function App() {
             <button
               type="button"
               data-testid="split-toggle-btn"
-              aria-pressed={isSplit}
-              title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
-              onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+              aria-pressed={panelOpen}
+              title={
+                panelOpen
+                  ? `收起概览面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
+                  : `打开概览与工具面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
+              }
+              onClick={() => handleTogglePanel()}
               className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
-                isSplit
+                panelOpen
                   ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
                   : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
               }`}
             >
-              <Columns2 className="h-3.5 w-3.5" />
-              <span>分屏</span>
+              <PanelRight className="h-3.5 w-3.5" />
+              <span>概览</span>
+              {!panelOpen && changedCount > 0 && (
+                <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
+              )}
             </button>
           </div>
         )}
@@ -889,81 +908,13 @@ export default function App() {
               hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
             }`}
           >
-          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER <-> SIDE SPLIT DOCKING) */}
+          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER + AGY-STYLE TOGGLE OVERVIEW PANEL) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {!isMacDesktop && (
                 <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
                   {workspaceHeaderInner}
                 </header>
-              )}
-
-              {/* Row 2 (36px): Dedicated Tool Strip — smoothly collapses when docked to right split */}
-              {activeThread && (
-                <div
-                  data-testid="workspace-tool-row"
-                  data-docked={isSplit ? "side" : "top"}
-                  className="cfx-tool-row-wrap shrink-0"
-                >
-                  <div className="cfx-tool-row-inner">
-                    <div className="flex h-10 items-center gap-1 overflow-x-auto px-3.5">
-                      <button
-                        type="button"
-                        data-testid="top-tab-chat"
-                        onClick={() => setLeftTab("chat")}
-                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs transition-colors ${
-                          leftTab === "chat"
-                            ? "bg-elev font-medium text-ink shadow-card"
-                            : "text-ink-faint hover:bg-tile-hover hover:text-ink"
-                        }`}
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                        <span>对话</span>
-                      </button>
-
-                      <span className="mx-1 h-3.5 w-px shrink-0 bg-line" />
-
-                      {toolTabDefs.map((tab) => {
-                        const Icon = tab.icon;
-                        const active = leftTab === tab.id;
-                        return (
-                          <div
-                            key={tab.id}
-                            className={`group inline-flex shrink-0 items-center rounded-full transition-colors ${
-                              active
-                                ? "bg-elev shadow-card"
-                                : "hover:bg-tile-hover"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              data-testid={`top-tab-${tab.id}`}
-                              onClick={() => {
-                                setLeftTab(tab.id);
-                                setRightTool(tab.id);
-                              }}
-                              className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap px-2.5 text-xs transition-colors ${
-                                active ? "font-medium text-ink" : "text-ink-faint group-hover:text-ink"
-                              }`}
-                            >
-                              <Icon className="h-3.5 w-3.5" />
-                              <span>{tab.label}</span>
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`top-tab-pop-${tab.id}`}
-                              title={`在右侧分屏打开「${tab.label}」`}
-                              onClick={() => handlePopToolToSide(tab.id)}
-                              className="mr-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-ink-faint opacity-0 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
-                            >
-                              <Columns2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
               )}
 
               {/* Workspace Split Container */}
@@ -989,8 +940,12 @@ export default function App() {
                 </div>
               ) : (
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
-                  {/* LEFT PANE */}
-                  <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+                  {/* LEFT PANE: Primary Chat Canvas */}
+                  <div
+                    className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface ${
+                      panelOpen && panelExpanded ? "hidden" : ""
+                    }`}
+                  >
                     <AgentWorkbench
                       threadId={activeThread.id}
                       cliProbes={cliProbes}
@@ -1010,30 +965,17 @@ export default function App() {
                       onOpenGraph={() => setScreen("graph")}
                       forkModalOpen={forkModalOpen}
                       onSetForkModalOpen={setForkModalOpen}
-                      hidden={!isSplit && leftTab !== "chat"}
+                      hidden={panelOpen && panelExpanded}
                     />
-
-                    {!isSplit && leftTab !== "chat" && (
-                      <WorkspaceToolPane
-                        key={activeThread.id}
-                        thread={activeThread}
-                        onCheckoutPr={handleCheckoutPr}
-                        onOpenThread={handleEnterWorkspace}
-                        tool={leftTab}
-                        layout="full"
-                        micaDomains={micaDomainsQuery.data?.domains}
-                        onSendPromptToAgent={handleSendPromptToActiveAgent}
-                      />
-                    )}
                   </div>
 
                   {/* DRAGGABLE RESIZE HANDLE */}
-                  {isSplit && (
+                  {panelOpen && !panelExpanded && (
                     <div
                       role="separator"
                       aria-orientation="vertical"
-                      aria-label="拖拽调整分屏比例，双击恢复 50/50"
-                      title="拖拽调整分屏比例（双击恢复 50/50）"
+                      aria-label="拖拽调整面板比例，双击恢复 50/50"
+                      title="拖拽调整面板比例（双击恢复 50/50）"
                       data-testid="split-resize-handle"
                       onPointerDown={handleStartSplitResize}
                       onDoubleClick={handleResetSplitRatio}
@@ -1051,28 +993,29 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* RIGHT RESIZABLE SPLIT PANE (Owns Git & PR | Terminal | Files | Preview) */}
+                  {/* RIGHT TOGGLE OVERVIEW & TOOLS PANEL */}
                   <div
                     ref={splitRightRef}
                     data-testid="workspace-split-right"
-                    data-open={isSplit ? "true" : "false"}
+                    data-open={panelOpen ? "true" : "false"}
+                    data-expanded={panelOpen && panelExpanded ? "true" : "false"}
                     style={{ ["--split-w" as string]: `${splitPct}%` }}
                     className={`cfx-split-right flex shrink-0 flex-col bg-paper ${
                       isResizingSplit ? "is-resizing" : ""
                     }`}
                   >
                     <div className="cfx-split-right-inner flex min-h-0 flex-1 flex-col">
-                    <div className="flex h-9 shrink-0 items-center justify-between border-b border-line bg-rail px-2">
-                      <div className="flex items-center gap-1 overflow-x-auto">
-                        {toolTabDefs.map((tab) => {
+                    <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-2">
+                      <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                        {panelTabDefs.map((tab) => {
                           const Icon = tab.icon;
-                          const active = rightTool === tab.id;
+                          const active = sidePanelTab === tab.id;
                           return (
                             <button
                               key={tab.id}
                               type="button"
                               data-testid={`split-tab-${tab.id}`}
-                              onClick={() => setRightTool(tab.id)}
+                              onClick={() => setSidePanelTab(tab.id)}
                               className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-2xs transition-colors ${
                                 active
                                   ? "bg-elev font-semibold text-ink"
@@ -1085,24 +1028,58 @@ export default function App() {
                           );
                         })}
                       </div>
-                      <button
-                        type="button"
-                        title="关闭分屏"
-                        onClick={() => handleToggleSplit(false)}
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          data-testid="panel-expand-btn"
+                          aria-pressed={panelExpanded}
+                          title={panelExpanded ? "恢复并排分屏" : "全屏展开面板"}
+                          onClick={() => setPanelExpanded((v) => !v)}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          {panelExpanded ? (
+                            <Minimize2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="panel-close-btn"
+                          title={`收起面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`}
+                          onClick={() => handleTogglePanel(false)}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
 
-                    {isSplit && (
+                    {panelOpen && sidePanelTab === "overview" && (
+                      <WorkspaceOverviewPane
+                        thread={activeThread}
+                        branch={headerBranch}
+                        ahead={gitStatus.data?.ahead}
+                        behind={gitStatus.data?.behind}
+                        isGitRepo={gitStatus.data?.is_git_repo}
+                        gitFiles={gitStatus.data?.files ?? []}
+                        pr={prDetail.data?.pr}
+                        relatedCalls={overviewRelatedCalls}
+                        previewPortLabel={previewPortLabel}
+                        onSelectTool={(tool) => setSidePanelTab(tool)}
+                        onSelectThread={handleEnterWorkspace}
+                        onOpenGraph={() => setScreen("graph")}
+                      />
+                    )}
+
+                    {panelOpen && sidePanelTab !== "overview" && (
                       <WorkspaceToolPane
                         key={activeThread.id}
                         thread={activeThread}
                         onCheckoutPr={handleCheckoutPr}
                         onOpenThread={handleEnterWorkspace}
-                        tool={rightTool}
-                        layout="split"
+                        tool={sidePanelTab}
+                        layout={panelExpanded ? "full" : "split"}
                         micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
@@ -1291,14 +1268,14 @@ export default function App() {
             threads={threads}
             activeThreadId={activeThreadId}
             localHostname={localHostname}
-            isSplit={isSplit}
+            isSplit={panelOpen}
             sidebarCollapsed={sidebarCollapsed}
             onSelectThread={handleEnterWorkspace}
             onSelectTool={handleSelectToolFromPalette}
             onSelectScreen={setScreen}
             onOpenNewWorkspace={() => setNewWsModal({ open: true })}
             onOpenConnect={() => setConnectOpen(true)}
-            onToggleSplit={() => handleToggleSplit()}
+            onToggleSplit={() => handleTogglePanel()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleTheme={handleToggleTheme}
             onResetThemeSafeMode={handleResetThemeSafeMode}

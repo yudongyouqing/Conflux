@@ -431,14 +431,19 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     // Duplicate footer import button is removed; project overflow menu is the single import entry.
     assert.equal(view.queryByTestId("sidebar-import-sessions-btn"), null);
 
-    // Filter pills stay clean text without noisy counters.
-    assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "全部");
-    assert.equal(view.getByTestId("sidebar-filter-locked").textContent?.trim(), "已锁");
-    assert.equal(view.getByTestId("sidebar-filter-calling").textContent?.trim(), "通话");
-    assert.equal(view.getByTestId("sidebar-filter-approval").textContent?.trim(), "待批");
+    // Redundant 5-way filter pills are removed; archived threads live in a quiet bottom disclosure.
+    assert.equal(view.queryByTestId("sidebar-filter-all"), null);
+    assert.equal(view.queryByTestId("sidebar-filter-locked"), null);
+    assert.equal(view.queryByTestId("sidebar-filter-calling"), null);
+    assert.equal(view.queryByTestId("sidebar-filter-approval"), null);
+    assert.equal(view.queryByTestId("sidebar-filter-archived"), null);
+    const archivedToggle = view.getByTestId("sidebar-archived-toggle");
+    assert.equal(archivedToggle.getAttribute("aria-expanded"), "false");
+    fireEvent.click(archivedToggle);
+    assert.equal(archivedToggle.getAttribute("aria-expanded"), "true");
   });
 
-  it("App defaults to Two-Row header with single [两行 | 分屏] switch and docks tools cleanly to side split", async () => {
+  it("App uses single-row header with AGY-style Toggle Overview Panel (overview, tools, expand, shortcut)", async () => {
     const project = makeProject();
     const thread = makeThread();
     const tree: WorkspaceTreeResponse = {
@@ -465,7 +470,16 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       }
       if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
       if (url.includes("/federation/nodes")) return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
-      if (url.includes("/git/status")) return jsonRes({ branch: "dev", files: [], is_git_repo: true });
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          branch: "dev",
+          base_branch: "main",
+          worktree_path: null,
+          dirty: true,
+          files: [{ path: "apps/web/src/App.tsx", status: "modified", staged: false, additions: 12, deletions: 4 }],
+          is_git_repo: true,
+        });
+      }
       if (url.includes("/git/pr")) return jsonRes({ pr: null });
       if (url.includes("/threads/thr-1/events")) return jsonRes({ events: [] });
       if (url.includes("/threads/thr-1")) {
@@ -477,16 +491,15 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     const view = render(withQueryClient(React.createElement(App)));
 
     await waitFor(() => {
-      assert.ok(view.getByTestId("workspace-tool-row"));
+      assert.ok(view.getByTestId("split-toggle-btn"));
     });
 
-    // Default Two-Row mode: Row 2 open, right split closed, single split toggle button
-    assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
-    assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    // Single-row chrome: no Row-2 tool strip or per-tab split buttons; right overview panel starts closed.
+    assert.equal(view.queryByTestId("workspace-tool-row"), null);
+    assert.equal(view.queryByTestId("top-tab-pop-term"), null);
     assert.equal(view.queryByTestId("two-row-toggle-btn"), null);
+    assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");
-    assert.ok(view.getByTestId("top-tab-git"));
-    assert.ok(view.getByTestId("top-tab-term"));
 
     // Noise-reduced chrome: no companion peer tab, no home / history rail buttons.
     assert.equal(view.queryByTestId("top-tab-peer"), null);
@@ -494,19 +507,36 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.equal(view.queryByTestId("rail-home-btn"), null);
     assert.equal(view.queryByTestId("rail-history-btn"), null);
 
-    // Pop terminal directly to right side split
-    fireEvent.click(view.getByTestId("top-tab-pop-term"));
+    // Open AGY-style Overview Panel via top-right toggle button
+    fireEvent.click(view.getByTestId("split-toggle-btn"));
     await waitFor(() => {
-      assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "side");
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+      assert.ok(view.getByTestId("workspace-overview-pane"));
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "true");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "side");
-
-    // Toggle single split button again to return to Two-Row mode
-    fireEvent.click(view.getByTestId("split-toggle-btn"));
+    assert.ok(view.getByTestId("split-tab-overview"));
+    assert.ok(view.getByTestId("split-tab-git"));
+    assert.ok(view.getByTestId("split-tab-term"));
     await waitFor(() => {
-      assert.equal(view.getByTestId("workspace-tool-row").getAttribute("data-docked"), "top");
+      assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /apps\/web\/src\/App\.tsx/);
+    });
+
+    // Expand panel to full width and restore
+    fireEvent.click(view.getByTestId("panel-expand-btn"));
+    assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "true");
+    fireEvent.click(view.getByTestId("panel-expand-btn"));
+    assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "false");
+
+    // Jump straight from Overview to Terminal tab
+    fireEvent.click(view.getByTestId("overview-open-term-btn"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("workspace-overview-pane"), null);
+    });
+
+    // Toggle Overview Panel closed with Ctrl+\ shortcut
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    await waitFor(() => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentThread } from "@conflux/shared";
-import { Lock, ShieldAlert, X } from "lucide-react";
+import { ShieldAlert, X } from "lucide-react";
 import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
 interface SessionRowProps {
@@ -256,7 +256,10 @@ export function SessionRow({
               className={`inline-flex items-center gap-1 ${waiting ? "text-warning" : "text-success"}`}
               data-testid={region + "-lock-badge-" + thread.id}
             >
-              <Lock size={11} />
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${waiting ? "bg-warning" : "bg-success animate-pulse"}`}
+              />
               {waiting ? "等待选择" : "运行中"}
             </span>
           ) : call ? (

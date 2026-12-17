@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
-import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
+import { Archive, ChevronRight, Download, MoreVertical, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
 import { useFederationNodes } from "../hooks";
 import {
@@ -10,8 +10,6 @@ import {
   runtimeBaseLabel,
 } from "./brand-icons";
 import { SessionRow, sessionPr } from "./SessionRow";
-
-type SidebarFilter = "all" | "calling" | "approval" | "locked" | "archived";
 
 interface WorkspaceSidebarProps {
   collapsed: boolean;
@@ -210,7 +208,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onQuickCreateSession,
   cliProbes = [],
 }: WorkspaceSidebarProps) {
-  const [filter, setFilter] = useState<SidebarFilter>("all");
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const [searchClosed, setSearchClosed] = useState<Record<string, boolean>>({});
@@ -337,53 +335,39 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return matching.filter((t) => t.remote_node_id === nodeFilter);
   }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds]);
 
-  // Archived sessions hide from the workspace tree; the filter fetches them
-  // on demand so idle clients never pay for the extra query.
+  // Archived sessions hide from the workspace tree; the bottom disclosure
+  // fetches them on demand so idle clients never pay for the extra query.
   const archivedQuery = useQuery({
     queryKey: ["archived-threads"],
     queryFn: api.listArchivedWorkspaceThreads,
-    enabled: filter === "archived",
+    enabled: archivedOpen,
     staleTime: 10_000,
     retry: false,
   });
 
-  const visibleThreads = useMemo(() => {
-    if (filter === "archived") {
-      const needleMatch = (t: AgentThread) =>
-        !needle ||
-        t.name.toLowerCase().includes(needle) ||
-        (t.workdir ?? "").toLowerCase().includes(needle);
-      return (archivedQuery.data?.threads ?? []).filter(
-        (t) =>
-          t.archived === true &&
-          needleMatch(t) &&
-          (nodeFilter === "all"
-            ? true
-            : nodeFilter === "local"
-              ? !t.remote_node_id
-              : t.remote_node_id === nodeFilter),
-      );
-    }
-    if (filter === "locked") {
-      return scopedThreads.filter((t) => isThreadLocked(t));
-    }
-    if (filter === "calling") {
-      return scopedThreads.filter((t) => callPartnerByThread.has(t.id));
-    }
-    if (filter === "approval") {
-      return scopedThreads.filter(
-        (t) => (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id),
-      );
-    }
-    return scopedThreads;
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds, archivedQuery.data, needle, nodeFilter]);
+  const archivedThreads = useMemo(() => {
+    if (!archivedOpen) return [];
+    const needleMatch = (t: AgentThread) =>
+      !needle ||
+      t.name.toLowerCase().includes(needle) ||
+      (t.workdir ?? "").toLowerCase().includes(needle);
+    return (archivedQuery.data?.threads ?? []).filter(
+      (t) =>
+        t.archived === true &&
+        needleMatch(t) &&
+        (nodeFilter === "all"
+          ? true
+          : nodeFilter === "local"
+            ? !t.remote_node_id
+            : t.remote_node_id === nodeFilter),
+    );
+  }, [archivedOpen, archivedQuery.data, needle, nodeFilter]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
   // workers stay quiet here unless they genuinely need a human (pending
   // approval / awaiting call) — monitoring lives in the Live Mesh Graph.
   const liveInboxThreads = useMemo(() => {
-    if (filter !== "all") return [];
     const items = scopedThreads.filter(
       (t) =>
         (t.origin === "delegated"
@@ -418,22 +402,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0)
       );
     });
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
-
-  // Server-driven verdict only: the filter bar keeps its clean labels and only
-  // needs to know whether locked / pending-approval states exist at all. The
-  // badges reflect the ACTIVE node scope, not the unfiltered thread list.
-  const { totalLockedCount, totalApprovalCount } = useMemo(() => {
-    let locked = 0;
-    let approval = 0;
-    for (const t of scopedThreads) {
-      if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
-        locked++;
-      }
-      if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
-    }
-    return { totalLockedCount: locked, totalApprovalCount: approval };
-  }, [scopedThreads, pendingCallThreadIds]);
+  }, [scopedThreads, callPartnerByThread, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
@@ -491,7 +460,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     };
 
     // Ensure registered local projects show up even before their first workspace is created
-    if (!needle && filter === "all" && (nodeFilter === "all" || nodeFilter === "local")) {
+    if (!needle && (nodeFilter === "all" || nodeFilter === "local")) {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
         if (!hostEntry) {
@@ -517,7 +486,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
-    for (const thread of visibleThreads) {
+    for (const thread of scopedThreads) {
       // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
       // project folders — they are monitored in the Live Mesh Graph and only
       // become reachable here when the user explicitly opens one.
@@ -611,13 +580,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
     return ordered;
   }, [
-    visibleThreads,
+    scopedThreads,
     needle,
     projects,
     projectsById,
     projectsByPath,
     localHostname,
-    filter,
     nodeFilter,
     federationNodes,
     activeThreadId,
@@ -678,39 +646,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             onChange={event => { setQuery(event.target.value); setSearchClosed({}); }}
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
-
-        {/* 5-Way Compact Filter (全部 / 已锁 / 通话 / 待批 / 归档) */}
-        <div className="grid grid-cols-5 gap-1 px-3 pb-2">
-          {(
-            [
-              { id: "all", label: "全部", accent: false, dot: false },
-              { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
-              { id: "calling", label: "通话", accent: false, dot: false },
-              { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
-              { id: "archived", label: "归档", accent: false, dot: false },
-            ] as const
-          ).map((item) => {
-            const active = filter === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`sidebar-filter-${item.id}`}
-                onClick={() => setFilter(item.id)}
-                className={`inline-flex h-6 items-center justify-center gap-1 rounded-lg text-2xs transition-colors ${
-                  active
-                    ? "bg-elev font-semibold text-ink shadow-card"
-                    : item.accent
-                      ? "text-warning hover:bg-tile-hover"
-                      : "text-ink-faint hover:bg-tile-hover hover:text-ink"
-                }`}
-              >
-                <span>{item.label}</span>
-                {item.dot && <span className="h-1.5 w-1.5 rounded-full bg-warning" />}
-              </button>
-            );
-          })}
-        </div>
 
         {/* Node scoping pills: only once federation peers exist */}
         {federationNodes.length > 0 && (
@@ -783,7 +718,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           {/* ZONE 2: Project Workspaces Tree */}
           {needle && !hostTree.length && !liveInboxThreads.length ? (
             <div className="py-5 text-center text-xs text-ink-faint">没有匹配的会话</div>
-          ) : curatedProjectsOnly && projects.length === 0 && filter === "all" && (nodeFilter === "all" || nodeFilter === "local") ? (
+          ) : curatedProjectsOnly && projects.length === 0 && (nodeFilter === "all" || nodeFilter === "local") ? (
             <section className="space-y-1.5" aria-label="项目工作区">
               <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
                 <span>项目工作区</span>
@@ -817,7 +752,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             const primaryDirs = allDirs.filter((d) => !d.isNoise);
             const noiseDirs = allDirs.filter((d) => d.isNoise);
             const otherOpen =
-              Boolean(needle) || filter !== "all" || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
+              Boolean(needle) || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
 
             const renderDirGroup = (dirGroup: (typeof allDirs)[number]) => {
               const dirKey = `dir:${hostGroup.host}:${dirGroup.dirPath}`;
@@ -1125,6 +1060,44 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               </div>
             );
           })}
+
+          {/* Quiet collapsed archive disclosure at the bottom of the sidebar */}
+          <div
+            data-testid="sidebar-archived-section"
+            data-open={archivedOpen ? "true" : "false"}
+            className="cfx-acc-group border-t border-line/60 pt-2"
+          >
+            <button
+              type="button"
+              data-testid="sidebar-archived-toggle"
+              aria-expanded={archivedOpen}
+              onClick={() => setArchivedOpen((v) => !v)}
+              className="flex w-full items-center gap-1.5 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              <ChevronRight
+                className={`h-3 w-3 shrink-0 transition-transform duration-150 ${
+                  archivedOpen ? "rotate-90" : ""
+                }`}
+              />
+              <Archive className="h-3 w-3 shrink-0" />
+              <span>已归档</span>
+            </button>
+            <div className="cfx-acc-body">
+              <div className="cfx-acc-inner">
+                <div className="space-y-0.5 pt-1">
+                  {archivedQuery.isFetching && archivedThreads.length === 0 ? (
+                    <div className="px-2 py-1.5 text-2xs text-ink-faint">加载中…</div>
+                  ) : archivedThreads.length === 0 ? (
+                    <div className="px-2 py-1.5 text-2xs text-ink-faint">暂无已归档会话</div>
+                  ) : (
+                    archivedThreads.map((thread) =>
+                      sessionRow(thread, false, dirDisplayName(baseWorkdirKey(thread, projectsById))),
+                    )
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </aside>
