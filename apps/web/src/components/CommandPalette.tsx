@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, PluginCommandInfo, TranscriptSearchHit } from "@conflux/shared";
 import { api } from "../api";
+import { ModalShell } from "./ModalShell";
 import {
   Columns2,
   Contrast,
@@ -400,11 +401,6 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((idx) => (filtered.length === 0 ? 0 : (idx + 1) % filtered.length));
@@ -435,8 +431,6 @@ export function CommandPalette({
     activeEl?.scrollIntoView({ block: "nearest" });
   }, [open, selectedIndex]);
 
-  if (!open) return null;
-
   // Group filtered items preserving order
   const groups: Array<{ name: PaletteItem["group"]; items: Array<{ item: PaletteItem; flatIdx: number }> }> = [];
   filtered.forEach((item, flatIdx) => {
@@ -449,19 +443,14 @@ export function CommandPalette({
   });
 
   return (
-    <div
-      data-testid="command-palette"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      align="top"
+      testId="command-palette"
+      ariaLabel="命令面板"
+      panelClassName="flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="命令面板"
-        className="cfx-glass-overlay flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
-      >
         {/* Search Input */}
         <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
           <Search className="h-4 w-4 shrink-0 text-ink-faint" />
@@ -564,7 +553,6 @@ export function CommandPalette({
           </div>
           <span className="font-mono">{modKey}K</span>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

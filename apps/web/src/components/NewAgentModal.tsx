@@ -10,6 +10,7 @@ import type {
 import { AlertTriangle, GitBranch, Shield, X, Zap } from "lucide-react";
 import { api } from "../api";
 import { RuntimeGlyph } from "./brand-icons";
+import { ModalShell } from "./ModalShell";
 
 interface NewAgentModalProps {
   open: boolean;
@@ -63,8 +64,6 @@ export function NewAgentModal({
     setError(null);
   }, [open, defaultProjectId, projects, cliProbes]);
 
-  if (!open) return null;
-
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
   const availableModels = activeProbe?.models ?? [];
 
@@ -112,16 +111,13 @@ export function NewAgentModal({
   };
 
   return (
-    <div
-      data-testid="new-agent-modal"
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="new-agent-modal"
+      ariaLabel="新建 Agent 线程"
+      panelClassName="flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="新建 Agent 线程"
-        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-xl"
-      >
         <div className="flex h-11 items-center justify-between border-b border-line px-4">
           <h2 className="text-[13.5px] font-semibold text-ink">新建 Agent 线程</h2>
           <button
@@ -365,11 +361,10 @@ export function NewAgentModal({
               data-testid="new-agent-submit-btn"
               className="inline-flex items-center gap-1.5 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50 transition-colors"
             >
-              {submitting ? "启动中..." : "创建并启动"}
+              {submitting ? "启动中…" : "创建并启动"}
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

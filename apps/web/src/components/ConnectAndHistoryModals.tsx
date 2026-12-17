@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Message, SystemNetworkInfo } from "@conflux/shared";
 import { Check, Copy, History, Link2, X } from "lucide-react";
+import { ModalShell } from "./ModalShell";
 
 type CliTab = "claude" | "codex" | "agy";
 
@@ -13,20 +14,6 @@ interface ConnectRemoteModalProps {
 export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModalProps) {
   const [cli, setCli] = useState<CliTab>("claude");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
 
   const hubUrl = network?.hub_url ?? "http://127.0.0.1:9527";
   const mcpUrl = network?.mcp_http_url ?? `${hubUrl}/mcp`;
@@ -53,27 +40,21 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
   };
 
   return (
-    <div
-      data-testid="connect-remote-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="connect-remote-modal"
+      ariaLabel="接入远程 Agent"
+      panelClassName="flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="接入本机 / 远程终端 Agent"
-        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl"
-      >
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <div>
             <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
               <Link2 className="h-4 w-4 text-ink-muted" />
-              <span>接入本机 / 远程终端 Agent（MCP + 原目录唤醒）</span>
+              <span>接入远程 Agent</span>
             </h2>
             <p className="mt-0.5 font-mono text-2xs text-ink-faint">
-              自动识别内网 / Tailscale 地址：{network?.preferred_ip ?? "127.0.0.1"}:{network?.port ?? 9527} · 零鉴权直连
+              {network?.preferred_ip ?? "127.0.0.1"}:{network?.port ?? 9527}
             </p>
           </div>
           <button
@@ -112,7 +93,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
 
           <div>
             <div className="mb-1.5 text-2xs font-medium text-ink-muted">
-              1. 挂载 Remote Streamable HTTP MCP（9 个内置工具 + 动态插件工具）
+              1. 配置 MCP 服务
             </div>
             <div className="relative overflow-x-auto rounded-lg border border-line bg-rail p-3 pr-20 font-mono text-2xs text-ink">
               <span>{commands[cli].mcp}</span>
@@ -138,7 +119,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
 
           <div>
             <div className="mb-1.5 text-2xs font-medium text-ink-muted">
-              2. 安装原目录唤醒 Hook（进入原目录按 session_id 续播，绝不起无头线程）
+              2. 安装原目录唤醒 Hook
             </div>
             <div className="relative overflow-x-auto rounded-lg border border-line bg-rail p-3 pr-20 font-mono text-2xs text-ink">
               <span>{commands[cli].hook}</span>
@@ -186,8 +167,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
                 </div>
               )}
               <div className="mt-1 text-ink-faint">
-                同 Tailnet 在线设备 {network.tailscale.peers.filter((p) => p.online).length} 台，
-                运行 Conflux 的节点将自动聚合到左侧栏。
+                同 Tailnet 在线设备 {network.tailscale.peers.filter((p) => p.online).length} 台
               </div>
             </div>
           )}
@@ -201,8 +181,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
 
@@ -213,38 +192,18 @@ interface CallHistoryModalProps {
 }
 
 export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
   return (
-    <div
-      data-testid="call-history-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="call-history-modal"
+      ariaLabel="历史通话"
+      panelClassName="flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="历史通话归档"
-        className="cfx-glass-overlay flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-xl"
-      >
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
             <History className="h-4 w-4 text-ink-muted" />
-            <span>历史通话归档（已完成 / 已挂断）</span>
+            <span>历史通话</span>
           </h2>
           <button
             type="button"
@@ -259,7 +218,7 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
         <div className="space-y-2.5 overflow-y-auto overscroll-contain p-4">
           {calls.length === 0 && (
             <div className="py-10 text-center text-xs text-ink-faint">
-              暂无历史通话记录。跨 Agent 完成的 MCP 互调将自动归档在这里。
+              暂无历史通话
             </div>
           )}
 
@@ -294,7 +253,6 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
             </div>
           ))}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

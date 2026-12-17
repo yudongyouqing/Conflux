@@ -5,6 +5,7 @@ import { api } from "../api";
 import { formatRelativeTime, orderedAgents, pathKey } from "../picker-utils";
 import { RuntimeBadge, RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 import { PickerEmpty, PickerFilters, PickerSelect } from "./PickerControls";
+import { ModalShell } from "./ModalShell";
 
 interface ImportSessionsModalProps {
   open: boolean;
@@ -134,22 +135,12 @@ export function ImportSessionsModal({
     };
   }, [open, initialDir, reload]);
 
-  useEffect(() => {
-    if (!open) return;
-    const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onClose();
-    };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [open, onClose]);
-
   const directories = useMemo(
     () => directoryOptions(projects, sessions, initialDir),
     [projects, sessions, initialDir],
   );
   const scoped = useMemo(() => sessions.filter((s) => inDirectory(s, dir)), [sessions, dir]);
   const available = useMemo(() => scoped.filter((s) => !s.already_imported), [scoped]);
-  if (!open) return null;
   const agents = new Map(cliProbes.map((p) => [p.runtime, p.label]));
   for (const s of sessions) if (!agents.has(s.runtime)) agents.set(s.runtime, runtimeBaseLabel(s.runtime));
   const agentOptions = [
@@ -234,19 +225,13 @@ export function ImportSessionsModal({
   }
 
   return (
-    <div
-      data-testid="import-sessions-modal"
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="import-sessions-modal"
+      ariaLabel="导入会话"
+      panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="导入会话"
-        className="cfx-glass-overlay flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
-      >
         <div className="flex items-center justify-between rounded-t-xl border-b border-line bg-paper/70 px-4 py-3">
           <h2 className="text-sm font-semibold text-ink">导入会话</h2>
           <button
@@ -440,7 +425,6 @@ export function ImportSessionsModal({
             {progress ? "导入中 " + progress.done + "/" + progress.total : "导入 (" + picked.length + ")"}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
