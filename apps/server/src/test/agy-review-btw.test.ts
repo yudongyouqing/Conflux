@@ -340,6 +340,37 @@ test("HTTP 3-scope Git Review routes and /btw Side Question never pollute thread
 test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single hunks and files", () => {
   const { repoDir, cleanup } = makeBranchGitRepo();
   try {
+    // Malformed, traversal, and oversized patches are rejected at boundary with 400
+    assert.throws(
+      () => stageGitHunk(repoDir, "diff --git a/x b/x\n--- a/x\n+++ b/x\nno hunk header"),
+      (err: { statusCode?: number }) => err.statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        revertGitHunk(
+          repoDir,
+          "diff --git a/../../evil.ts b/../../evil.ts\n--- a/../../evil.ts\n+++ b/../../evil.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        ),
+      (err: { statusCode?: number }) => err.statusCode === 400,
+    );
+    assert.throws(
+      () => stageGitHunk(repoDir, `@@ -1 +1 @@\n+${"x".repeat(260 * 1024)}\n`),
+      (err: { statusCode?: number }) => err.statusCode === 400,
+    );
+
+    // Non-ASCII (Chinese) filenames stay unquoted in getGitStatus and getGitDiff
+    writeFileSync(join(repoDir, "src", "中文配置.ts"), "export const v = 1;\n", "utf8");
+    git(repoDir, ["add", "src/中文配置.ts"]);
+    git(repoDir, ["commit", "-m", "add unicode file"]);
+    writeFileSync(join(repoDir, "src", "中文配置.ts"), "export const v = 2;\n", "utf8");
+    const unicodeStatus = getGitStatus(repoDir, "main", { scope: "uncommitted" });
+    assert.ok(
+      unicodeStatus.files.some((f) => f.path === "src/中文配置.ts"),
+      `expected unquoted Chinese path in status: ${unicodeStatus.files.map((f) => f.path).join(", ")}`,
+    );
+    const unicodeDiff = getGitDiff(repoDir, "src/中文配置.ts", { scope: "uncommitted" });
+    assert.match(unicodeDiff.diff, /diff --git a\/src\/中文配置\.ts b\/src\/中文配置\.ts/);
+
     const diff = getGitDiff(repoDir, "src/other.ts", { scope: "uncommitted" }).diff;
     const staged = stageGitHunk(repoDir, diff, false);
     assert.equal(staged.ok, true);

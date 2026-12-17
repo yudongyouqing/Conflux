@@ -1135,8 +1135,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listArchivedWorkspaceThreads: () =>
-    request<{ threads: AgentThread[] }>("/threads?include_archived=1"),
   prewarmRuntime: (body: { cwd?: string; model?: string } = {}) =>
     request<RuntimePrewarmResponse>("/runtime/prewarm", {
       method: "POST",

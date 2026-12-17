@@ -575,7 +575,27 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.ok(view.getByTestId("split-tab-overview"));
     });
 
-    // Toggle Overview Panel closed with Ctrl+\ shortcut
+    // Closing all dynamic tabs via their `×` buttons automatically collapses the right panel
+    const closeBtns = Array.from(view.container.querySelectorAll<HTMLButtonElement>('[data-testid^="panel-tab-close-"]'));
+    assert.equal(closeBtns.length, 2);
+    fireEvent.click(closeBtns[1]);
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("split-tab-overview"), null);
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+    });
+    const lastCloseBtn = view.container.querySelector<HTMLButtonElement>('[data-testid^="panel-tab-close-"]');
+    assert.ok(lastCloseBtn);
+    fireEvent.click(lastCloseBtn!);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    });
+
+    // Reopen via Ctrl+\ (automatically restores a fresh Overview tab), then close again
+    fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+      assert.ok(view.getByTestId("workspace-overview-pane"));
+    });
     fireEvent.keyDown(window, { key: "\\", ctrlKey: true });
     await waitFor(() => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
@@ -997,6 +1017,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     const stoppedTaskIds: string[] = [];
     const sentPrompts: string[] = [];
     const sideQuestions: string[] = [];
+    const hunkActions: string[] = [];
     let promotedTitle = "";
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1044,8 +1065,20 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
           files,
         });
       }
+      if (url.includes("/git/stage-hunk") && method === "POST") {
+        hunkActions.push("stage-hunk");
+        return jsonRes({ ok: true, message: "已暂存该代码块" });
+      }
+      if (url.includes("/git/revert-hunk") && method === "POST") {
+        hunkActions.push("revert-hunk");
+        return jsonRes({ ok: true, message: "已还原该代码块" });
+      }
       if (url.includes("/git/diff")) {
-        return jsonRes({ diff: "@@ -1 +1 @@\n-old\n+new\n", truncated: false, scope: "uncommitted" });
+        return jsonRes({
+          diff: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+          truncated: false,
+          scope: "uncommitted",
+        });
       }
       if (url.includes("/git/pulls")) {
         return jsonRes({
@@ -1197,12 +1230,28 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.ok(view.getByTestId("git-split-diff-grid"));
     });
 
-    // Switch scope via dropdown to Branch -> Commit trigger hides
+    // Per-hunk Stage/Revert actions are available in Uncommitted scope and invoke backend routes
+    await waitFor(() => {
+      assert.ok(view.getByTestId("diff-stage-hunk-0"));
+      assert.ok(view.getByTestId("diff-revert-hunk-0"));
+    });
+    fireEvent.click(view.getByTestId("diff-stage-hunk-0"));
+    await waitFor(() => {
+      assert.ok(hunkActions.includes("stage-hunk"));
+    });
+    fireEvent.click(view.getByTestId("diff-revert-hunk-0"));
+    await waitFor(() => {
+      assert.ok(hunkActions.includes("revert-hunk"));
+    });
+
+    // Switch scope via dropdown to Branch -> Commit trigger AND hunk mutation buttons hide
     fireEvent.click(view.getByTestId("git-scope-trigger"));
     fireEvent.click(view.getByTestId("git-scope-branch"));
     await waitFor(() => {
       assert.ok(requestedGitScopes.includes("branch"));
       assert.equal(view.queryByTestId("git-commit-trigger"), null, "Commit controls must hide outside Uncommitted");
+      assert.equal(view.queryByTestId("diff-stage-hunk-0"), null, "Hunk stage must hide outside Uncommitted");
+      assert.equal(view.queryByTestId("diff-revert-hunk-0"), null, "Hunk revert must hide outside Uncommitted");
     });
 
     // Switch scope to Agent Edits
@@ -1211,6 +1260,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     await waitFor(() => {
       assert.ok(requestedGitScopes.includes("agent"));
       assert.equal(view.queryByTestId("git-commit-trigger"), null);
+      assert.equal(view.queryByTestId("diff-stage-hunk-0"), null);
     });
 
     // Restore chat pane from maximized pill, then open composer-only /btw via Ctrl+E (never opens a right-panel tab)
