@@ -1250,7 +1250,7 @@ export function registerThreadRoutes(
         const oldestKey = gitStatusCache.keys().next().value;
         if (oldestKey !== undefined) gitStatusCache.delete(oldestKey);
       }
-      gitStatusCache.set(cacheKey, { at: now, payload });
+      gitStatusCache.set(cacheKey, { at: Date.now(), payload });
       return reply.send(payload);
     },
   );
