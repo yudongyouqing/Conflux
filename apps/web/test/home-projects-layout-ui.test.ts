@@ -42,7 +42,7 @@ if (!("EventSource" in globalThis)) {
   };
 }
 
-const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { cleanup, fireEvent, render, waitFor, within } = await import("@testing-library/react");
 const { default: App } = await import("../src/App.tsx");
 const { HomeProjectPicker } = await import("../src/components/HomeProjectPicker.tsx");
 const { AddProjectModal } = await import("../src/components/AddProjectModal.tsx");
@@ -1283,5 +1283,141 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     await waitFor(() => {
       assert.equal(promotedTitle, "Explain the cache TTL");
     });
+  });
+
+  it("isolates side panel open state, tabs, expanded layout, and /btw per thread when switching sessions", async () => {
+    const project = makeProject({ id: 21, name: "alpha", root_path: "/repo/alpha" });
+    const threadA = makeThread({
+      id: "t-iso-a",
+      name: "Session Alpha",
+      project_id: 21,
+      project_name: "alpha",
+      workdir: "/repo/alpha",
+      status: "ready",
+      worktree_branch: "feat/alpha",
+    });
+    const threadB = makeThread({
+      id: "t-iso-b",
+      name: "Session Beta",
+      project_id: 21,
+      project_name: "alpha",
+      workdir: "/repo/alpha",
+      status: "ready",
+      worktree_branch: "feat/beta",
+    });
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [threadA, threadB],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+    const byId: Record<string, AgentThread> = {
+      [threadA.id]: threadA,
+      [threadB.id]: threadB,
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/events")) return jsonRes({ events: [] });
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          is_git_repo: true,
+          branch: "feat/alpha",
+          ahead: 0,
+          behind: 0,
+          files: [{ path: "src/app.ts", status: "M", staged: false, additions: 3, deletions: 1 }],
+          total_additions: 3,
+          total_deletions: 1,
+          scope: "uncommitted",
+        });
+      }
+      if (url.includes("/git/diff")) {
+        return jsonRes({
+          diff: "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        });
+      }
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/pulls")) return jsonRes({ pulls: [] });
+      if (url.includes("/mica/status")) return jsonRes({ available: false, running: false, panes: [] });
+      if (url.includes("/preview/detect")) return jsonRes({ detected: [] });
+      if (url.includes("/threads/t-iso-a")) return jsonRes({ thread: byId[threadA.id], events: [] });
+      if (url.includes("/threads/t-iso-b")) return jsonRes({ thread: byId[threadB.id], events: [] });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    const sidebar = await waitFor(() => view.getByTestId("workspace-sidebar"));
+    const alphaItem = await waitFor(() => within(sidebar).getAllByText("Session Alpha")[0]);
+
+    // Select Session Alpha explicitly and open Review + expand + /btw on Alpha
+    fireEvent.click(alphaItem);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+    });
+
+    fireEvent.click(view.getByTestId("split-toggle-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("overview-open-git-btn")));
+    fireEvent.click(view.getByTestId("overview-open-git-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("split-tab-git")));
+
+    // Open /btw on Session Alpha and maximize side panel
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    await waitFor(() => assert.ok(view.getByTestId("composer-btw-card")));
+    fireEvent.click(view.getByTestId("panel-expand-btn"));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "true");
+    });
+
+    // Switch to Session Beta -> Alpha's Review tab, expanded layout, and /btw must NOT carry over
+    fireEvent.click(within(sidebar).getAllByText("Session Beta")[0]);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "false");
+    });
+    assert.equal(view.queryByTestId("composer-btw-card"), null, "/btw must not bleed into Session Beta");
+
+    // Open Terminal independently on Session Beta
+    fireEvent.click(view.getByTestId("split-toggle-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("overview-open-term-btn")));
+    fireEvent.click(view.getByTestId("overview-open-term-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("split-tab-term")));
+    assert.equal(view.queryByTestId("split-tab-git"), null, "Session Beta should only have Terminal");
+
+    // Switch back to Session Alpha -> restores Alpha's Review tab, expanded layout, and /btw state
+    fireEvent.click(within(sidebar).getAllByText("Session Alpha")[0]);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "true");
+      assert.ok(view.getByTestId("split-tab-git"));
+    });
+    assert.equal(view.queryByTestId("split-tab-term"), null, "Session Beta's Terminal must not bleed into Alpha");
+    fireEvent.click(view.getByTestId("maximized-restore-chat-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("composer-btw-card"), "Session Alpha's /btw card should still be open");
+    });
+
+    // Switch back to Session Beta -> restores Beta's Terminal tab (non-expanded, /btw closed)
+    fireEvent.click(within(sidebar).getAllByText("Session Beta")[0]);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
+      assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-expanded"), "false");
+      assert.ok(view.getByTestId("split-tab-term"));
+    });
+    assert.equal(view.queryByTestId("split-tab-git"), null);
+    assert.equal(view.queryByTestId("composer-btw-card"), null);
   });
 });
