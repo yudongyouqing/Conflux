@@ -131,13 +131,67 @@ type PanelAction =
   | { type: "open_kind"; kind: SidePanelTab; replaceActiveOverview?: boolean }
   | { type: "close_tab"; id: string };
 
-function createInitialPanelState(): PanelState {
+interface ThreadPanelStore {
+  byThread: Record<string, PanelState>;
+  hydratedInitial: boolean;
+}
+
+type ThreadPanelAction =
+  | (PanelAction & { threadId: string })
+  | { type: "hydrate_initial"; threadId: string; open: boolean }
+  | { type: "prune_thread"; threadId: string };
+
+function createThreadPanelState(open = false): PanelState {
   return {
-    open: loadInitialPanelOpen(),
+    open,
     expanded: false,
     tabs: [{ id: "tab-overview-1", kind: "overview" }],
     activeTabId: "tab-overview-1",
     nextSeq: 2,
+  };
+}
+
+const DEFAULT_CLOSED_PANEL_STATE: PanelState = createThreadPanelState(false);
+
+function createInitialThreadPanelStore(): ThreadPanelStore {
+  return {
+    byThread: {},
+    hydratedInitial: false,
+  };
+}
+
+function threadPanelStoreReducer(
+  store: ThreadPanelStore,
+  action: ThreadPanelAction,
+): ThreadPanelStore {
+  if (action.type === "hydrate_initial") {
+    if (store.hydratedInitial) return store;
+    if (!action.open || store.byThread[action.threadId]) {
+      return { ...store, hydratedInitial: true };
+    }
+    return {
+      hydratedInitial: true,
+      byThread: {
+        ...store.byThread,
+        [action.threadId]: createThreadPanelState(true),
+      },
+    };
+  }
+  if (action.type === "prune_thread") {
+    if (!(action.threadId in store.byThread)) return store;
+    const nextByThread = { ...store.byThread };
+    delete nextByThread[action.threadId];
+    return { ...store, byThread: nextByThread };
+  }
+  const current = store.byThread[action.threadId] ?? DEFAULT_CLOSED_PANEL_STATE;
+  const next = panelReducer(current, action);
+  if (next === current && action.threadId in store.byThread) return store;
+  return {
+    ...store,
+    byThread: {
+      ...store.byThread,
+      [action.threadId]: next,
+    },
   };
 }
 
@@ -285,7 +339,21 @@ export default function App() {
   }, []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [panelState, dispatchPanel] = useReducer(panelReducer, undefined, createInitialPanelState);
+  const activeThreadIdRef = useRef<string | null>(null);
+  activeThreadIdRef.current = activeThreadId;
+  const [panelStore, dispatchPanelStore] = useReducer(
+    threadPanelStoreReducer,
+    undefined,
+    createInitialThreadPanelStore,
+  );
+  const panelState = activeThreadId
+    ? (panelStore.byThread[activeThreadId] ?? DEFAULT_CLOSED_PANEL_STATE)
+    : DEFAULT_CLOSED_PANEL_STATE;
+  const dispatchPanel = useCallback((action: PanelAction, targetThreadId?: string | null) => {
+    const tid = targetThreadId ?? activeThreadIdRef.current;
+    if (!tid) return;
+    dispatchPanelStore({ ...action, threadId: tid });
+  }, []);
   const panelOpen = panelState.open;
   const panelExpanded = panelState.expanded;
   const openTabs = panelState.tabs;
@@ -299,7 +367,15 @@ export default function App() {
   const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
   );
-  const [btwOpen, setBtwOpen] = useState(false);
+  const [btwOpenByThread, setBtwOpenByThread] = useState<Record<string, boolean>>({});
+  const btwOpen = activeThreadId ? Boolean(btwOpenByThread[activeThreadId]) : false;
+  const setBtwOpenForThread = useCallback((nextOpen: boolean, targetThreadId?: string | null) => {
+    const tid = targetThreadId ?? activeThreadIdRef.current;
+    if (!tid) return;
+    setBtwOpenByThread((prev) =>
+      Boolean(prev[tid]) === nextOpen ? prev : { ...prev, [tid]: nextOpen },
+    );
+  }, []);
   const btwOpenRef = useRef(btwOpen);
   btwOpenRef.current = btwOpen;
   const [sideQuestionsByThread, setSideQuestionsByThread] = useState<
@@ -308,7 +384,17 @@ export default function App() {
   const [pendingBtwTrigger, setPendingBtwTrigger] = useState<{ id: number; question: string } | null>(
     null,
   );
-  const [maximizedPromptDraft, setMaximizedPromptDraft] = useState("");
+  const [maximizedPromptDraftByThread, setMaximizedPromptDraftByThread] = useState<
+    Record<string, string>
+  >({});
+  const maximizedPromptDraft = activeThreadId ? (maximizedPromptDraftByThread[activeThreadId] ?? "") : "";
+  const setMaximizedPromptDraft = useCallback((nextDraft: string) => {
+    const tid = activeThreadIdRef.current;
+    if (!tid) return;
+    setMaximizedPromptDraftByThread((prev) =>
+      (prev[tid] ?? "") === nextDraft ? prev : { ...prev, [tid]: nextDraft },
+    );
+  }, []);
   const [maximizedPromptBusy, setMaximizedPromptBusy] = useState(false);
   const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
@@ -371,12 +457,32 @@ export default function App() {
     }
   }, [activeThreadId, threads]);
 
-  // Persist panel dock state & dismiss the Overview popover whenever the side panel opens.
-  const panelMountRef = useRef(true);
+  // Hydrate initial dock preference once for the first active thread only;
+  // every other thread starts isolated with its own closed panel until opened.
+  useEffect(() => {
+    if (!activeThreadId) return;
+    dispatchPanelStore({
+      type: "hydrate_initial",
+      threadId: activeThreadId,
+      open: loadInitialPanelOpen(),
+    });
+  }, [activeThreadId]);
+
+  // Dismiss transient popovers / modals / pending triggers when switching threads.
+  useEffect(() => {
+    setOverviewPopoverOpen(false);
+    setPendingBtwTrigger(null);
+    setForkModalOpen(false);
+  }, [activeThreadId]);
+
+  // Persist panel dock state only when the user toggles open/close on the same
+  // thread (never merely from switching between threads with different layouts).
+  const prevPanelStateRef = useRef<{ threadId: string | null; open: boolean } | null>(null);
   useEffect(() => {
     if (panelOpen) setOverviewPopoverOpen(false);
-    if (panelMountRef.current) {
-      panelMountRef.current = false;
+    const prev = prevPanelStateRef.current;
+    prevPanelStateRef.current = { threadId: activeThreadId, open: panelOpen };
+    if (!prev || prev.threadId !== activeThreadId || prev.open === panelOpen) {
       return;
     }
     try {
@@ -384,7 +490,7 @@ export default function App() {
     } catch {
       // ignore storage quota failures
     }
-  }, [panelOpen]);
+  }, [activeThreadId, panelOpen]);
 
   // Global AGY-aligned shortcuts:
   // - ⌘B / Ctrl+B: toggle left sidebar
@@ -420,7 +526,7 @@ export default function App() {
         e.preventDefault();
         setScreen("workspace");
         const nextOpen = !btwOpenRef.current;
-        setBtwOpen(nextOpen);
+        setBtwOpenForThread(nextOpen);
         if (nextOpen) setPendingBtwTrigger({ id: Date.now(), question: "" });
       } else if (key === "k") {
         e.preventDefault();
@@ -429,7 +535,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setScreen]);
+  }, [dispatchPanel, setBtwOpenForThread, setScreen]);
 
   const handleStartSplitResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !splitContainerRef.current) return;
@@ -671,29 +777,36 @@ export default function App() {
     setScreen("settings");
   }, [updateBadgeVersion, setScreen]);
 
-  const setPanelOpen = useCallback((nextOpen: boolean) => {
-    dispatchPanel({ type: "set_open", open: nextOpen });
-  }, []);
+  const setPanelOpen = useCallback(
+    (nextOpen: boolean) => {
+      dispatchPanel({ type: "set_open", open: nextOpen });
+    },
+    [dispatchPanel],
+  );
 
   const openNewOverviewTab = useCallback(() => {
     setScreen("workspace");
     dispatchPanel({ type: "open_new_overview" });
-  }, [setScreen]);
+  }, [dispatchPanel, setScreen]);
 
   const openPanelToTab = useCallback(
     (kind: SidePanelTab, opts?: { replaceActiveOverview?: boolean }) => {
       setScreen("workspace");
       dispatchPanel({ type: "open_kind", kind, replaceActiveOverview: opts?.replaceActiveOverview });
     },
-    [setScreen],
+    [dispatchPanel, setScreen],
   );
 
-  const closePanelTab = useCallback((tabId: string) => {
-    dispatchPanel({ type: "close_tab", id: tabId });
-  }, []);
+  const closePanelTab = useCallback(
+    (tabId: string) => {
+      dispatchPanel({ type: "close_tab", id: tabId });
+    },
+    [dispatchPanel],
+  );
 
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
+      activeThreadIdRef.current = threadId;
       setActiveThreadId(threadId);
       setScreen("workspace");
     },
@@ -724,6 +837,25 @@ export default function App() {
     async (threadId: string) => {
       await api.dismissThread(threadId);
       setActiveThreadId((prev) => (prev === threadId ? null : prev));
+      dispatchPanelStore({ type: "prune_thread", threadId });
+      setBtwOpenByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setMaximizedPromptDraftByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setSideQuestionsByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
         qc.invalidateQueries({ queryKey: ["archive-sessions"] }),
@@ -801,10 +933,10 @@ export default function App() {
   const handleOpenSideQuestion = useCallback(
     (question = "") => {
       setScreen("workspace");
-      setBtwOpen(true);
+      setBtwOpenForThread(true);
       setPendingBtwTrigger({ id: Date.now(), question });
     },
-    [setScreen],
+    [setBtwOpenForThread, setScreen],
   );
 
   const handleStopOverviewTask = useCallback(
@@ -832,9 +964,8 @@ export default function App() {
       });
       await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       handleEnterWorkspace(created.thread.id);
-      setPanelOpen(false);
     },
-    [activeThread, handleEnterWorkspace, qc, setPanelOpen],
+    [activeThread, handleEnterWorkspace, qc],
   );
 
   const handleSendPromptToActiveAgent = async (
@@ -1256,6 +1387,7 @@ export default function App() {
                       onAskSideQuestion={handleOpenSideQuestion}
                       composerTopSlot={
                         <ComposerBtwCard
+                          key={activeThread.id}
                           open={btwOpen}
                           thread={activeThread}
                           entries={sideQuestionsByThread[activeThread.id] ?? []}
@@ -1268,7 +1400,7 @@ export default function App() {
                           pendingTrigger={pendingBtwTrigger}
                           onConsumeTrigger={() => setPendingBtwTrigger(null)}
                           onPromoteToThread={handlePromoteSideQuestion}
-                          onClose={() => setBtwOpen(false)}
+                          onClose={() => setBtwOpenForThread(false)}
                         />
                       }
                       forkModalOpen={forkModalOpen}
@@ -1407,6 +1539,7 @@ export default function App() {
 
                     {panelOpen && activeTab?.kind === "overview" && (
                       <WorkspaceOverviewPane
+                        key={activeThread.id}
                         thread={activeThread}
                         branch={headerBranch}
                         ahead={gitStatus.data?.ahead}
