@@ -111,6 +111,8 @@ interface AgentWorkbenchProps {
   onCheckpointRollback?: (checkpointId: number) => Promise<void>;
   /** Intercepts `/btw <question>` to answer a read-only side question without interrupting the main turn. */
   onAskSideQuestion?: (question: string) => void;
+  /** Optional floating slot rendered directly above the bottom composer (e.g., `/btw` card). */
+  composerTopSlot?: React.ReactNode;
   hidden?: boolean;
 }
 
@@ -1619,6 +1621,7 @@ export function AgentWorkbench({
   forkModalOpen,
   onSetForkModalOpen,
   onAskSideQuestion,
+  composerTopSlot,
   hidden = false,
 }: AgentWorkbenchProps) {
   const qc = useQueryClient();
@@ -2846,6 +2849,7 @@ export function AgentWorkbench({
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
       <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
+          {composerTopSlot}
           {/* Predicted next prompt: one click seeds the composer */}
           {promptSuggestion && !composerLocked && (
             <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">

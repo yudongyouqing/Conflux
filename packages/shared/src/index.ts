@@ -1462,6 +1462,21 @@ export interface GitPushResult {
   message: string;
 }
 
+export interface GitHunkActionRequest {
+  patch: string;
+  unstage?: boolean;
+}
+
+export interface GitRevertFileRequest {
+  path: string;
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  message: string;
+  status?: GitStatusResponse;
+}
+
 export interface PrCheckItem {
   name: string;
   status: "pass" | "fail" | "pending";

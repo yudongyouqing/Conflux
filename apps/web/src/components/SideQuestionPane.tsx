@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { AgentThread } from "@conflux/shared";
-import { ArrowUpRight, Check, Copy, Loader2, Send, Trash2 } from "lucide-react";
+import { ArrowUpRight, Check, Copy, Loader2, Send, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { MarkdownText } from "./MarkdownText";
 
@@ -8,46 +8,51 @@ export interface SideQuestionEntry {
   id: string;
   question: string;
   answer: string | null;
-  error: string | null;
+  error?: string | null;
   pending: boolean;
   durationMs?: number;
 }
 
-export interface SideQuestionPaneProps {
+export interface ComposerBtwCardProps {
+  open: boolean;
   thread: AgentThread;
   entries: SideQuestionEntry[];
   onEntriesChange: (updater: (prev: SideQuestionEntry[]) => SideQuestionEntry[]) => void;
-  /** Optional question pre-triggered via `/btw <question>` from the main composer. */
+  /** Optional trigger from typing `/btw <question>` in the composer or pressing ⌘E. */
   pendingTrigger?: { id: number; question: string } | null;
   onConsumeTrigger?: () => void;
   onPromoteToThread?: (question: string, answer: string) => Promise<void> | void;
+  onClose: () => void;
 }
 
-export function SideQuestionPane({
+/**
+ * Lightweight translucent `/btw` floating card docked right above the main chat
+ * composer. Never occupies a fixed right-panel tab, never interrupts an active
+ * turn, and never writes to the main thread timeline.
+ */
+export function ComposerBtwCard({
+  open,
   thread,
   entries,
   onEntriesChange,
   pendingTrigger,
   onConsumeTrigger,
   onPromoteToThread,
-}: SideQuestionPaneProps) {
+  onClose,
+}: ComposerBtwCardProps) {
   const [draft, setDraft] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [promotingId, setPromotingId] = useState<string | null>(null);
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const lastTriggerIdRef = useRef<number | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
 
-  const busy = entries.some((e) => e.pending);
-
-  const submitQuestion = async (rawQuestion: string) => {
-    const question = rawQuestion.trim();
-    if (!question || busy) return;
-    const entryId = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    onEntriesChange((prev) => [
-      ...prev,
-      { id: entryId, question, answer: null, error: null, pending: true },
-    ]);
+  const submitQuestion = async (raw: string) => {
+    const question = raw.trim();
+    if (!question) return;
+    const entryId = `btw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    onEntriesChange((prev) => [...prev, { id: entryId, question, answer: null, pending: true }]);
+    setDraft("");
     try {
       const res = await api.askSideQuestion(thread.id, question);
       onEntriesChange((prev) =>
@@ -74,13 +79,28 @@ export function SideQuestionPane({
     if (pendingTrigger.question.trim()) {
       void submitQuestion(pendingTrigger.question);
     } else {
-      inputRef.current?.focus();
+      window.setTimeout(() => inputRef.current?.focus(), 0);
     }
   }, [pendingTrigger]);
 
   useEffect(() => {
+    if (!open) return;
     endRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
-  }, [entries.length]);
+  }, [open, entries.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
 
   const copyAnswer = async (entry: SideQuestionEntry) => {
     if (!entry.answer) return;
@@ -98,139 +118,137 @@ export function SideQuestionPane({
     setPromotingId(entry.id);
     try {
       await onPromoteToThread(entry.question, entry.answer);
+      onClose();
     } finally {
       setPromotingId(null);
     }
   };
 
+  const latest = entries[entries.length - 1] ?? null;
+
   return (
     <div
-      data-testid="workspace-side-question-pane"
-      className="flex min-h-0 flex-1 flex-col bg-paper text-xs"
+      data-testid="composer-btw-card"
+      className="cfx-glass-overlay mb-2 overflow-hidden rounded-xl border border-line-strong/80 shadow-raised"
     >
-      <div className="flex items-center justify-between border-b border-line/60 px-4 py-2 text-2xs text-ink-faint">
-        <span>只读旁路提问（/btw）· 不打断主回合，不写入主对话</span>
-        {entries.length > 0 && !busy && (
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-line/60 px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-2xs font-semibold text-ink">
+            /btw
+          </span>
+          <span className="truncate text-2xs text-ink-faint">只读旁路提问 · 不写入对话</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {latest?.answer && (
+            <>
+              <button
+                type="button"
+                data-testid="btw-copy-btn"
+                onClick={() => void copyAnswer(latest)}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+              >
+                {copiedId === latest.id ? (
+                  <>
+                    <Check className="h-3 w-3 text-success" />
+                    <span>已复制</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    <span>复制</span>
+                  </>
+                )}
+              </button>
+              {onPromoteToThread && (
+                <button
+                  type="button"
+                  data-testid="btw-promote-btn"
+                  disabled={promotingId === latest.id}
+                  onClick={() => void handlePromote(latest)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                >
+                  <ArrowUpRight className="h-3 w-3" />
+                  <span>{promotingId === latest.id ? "创建中…" : "转为新会话"}</span>
+                </button>
+              )}
+            </>
+          )}
+          {entries.length > 0 && (
+            <button
+              type="button"
+              data-testid="btw-clear-btn"
+              title="清空"
+              onClick={() => onEntriesChange(() => [])}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
           <button
             type="button"
-            data-testid="btw-clear-btn"
-            onClick={() => onEntriesChange(() => [])}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+            data-testid="btw-close-btn"
+            aria-label="关闭旁路提问"
+            onClick={onClose}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
           >
-            <Trash2 className="h-3 w-3" />
-            <span>清空</span>
+            <X className="h-3.5 w-3.5" />
           </button>
-        )}
+        </div>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
-        {entries.length === 0 ? (
-          <div className="py-10 text-center text-2xs text-ink-faint">
-            直接输入问题，或随时在主输入框键入 <code className="font-mono text-ink-muted">/btw 问题</code>
-          </div>
-        ) : (
-          entries.map((entry) => (
-            <article
-              key={entry.id}
-              data-testid="btw-entry"
-              className="space-y-2 border-b border-line/60 pb-4 last:border-b-0"
-            >
-              <div className="rounded-xl bg-elev/80 px-3 py-2 text-xs font-medium text-ink">
-                {entry.question}
-              </div>
-
+      {/* Answer Stream (compact, scrollable up to 220px) */}
+      {entries.length > 0 && (
+        <div className="max-h-56 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-2.5">
+          {entries.map((entry) => (
+            <div key={entry.id} data-testid="btw-entry" className="space-y-1.5">
+              <div className="text-xs font-medium text-ink">{entry.question}</div>
               {entry.pending ? (
-                <div className="flex items-center gap-2 px-1 text-2xs text-ink-faint">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                  <span>正在只读检索上下文…</span>
+                <div className="flex items-center gap-2 text-2xs text-ink-faint">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>只读检索中…</span>
                 </div>
               ) : entry.error ? (
-                <div className="rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">
+                <div className="rounded-md bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
                   {entry.error}
                 </div>
               ) : (
-                <div className="space-y-2 px-1">
-                  <div className="text-[13px] leading-relaxed text-ink">
-                    <MarkdownText>{entry.answer ?? ""}</MarkdownText>
-                  </div>
-                  <div className="flex items-center gap-2 text-2xs text-ink-faint">
-                    {typeof entry.durationMs === "number" && (
-                      <span className="font-mono tabular-nums">
-                        {(entry.durationMs / 1000).toFixed(1)}s
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="btw-copy-btn"
-                      onClick={() => void copyAnswer(entry)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-tile-hover hover:text-ink"
-                    >
-                      {copiedId === entry.id ? (
-                        <Check className="h-3 w-3 text-success" />
-                      ) : (
-                        <Copy className="h-3 w-3" />
-                      )}
-                      <span>{copiedId === entry.id ? "已复制" : "复制"}</span>
-                    </button>
-                    {onPromoteToThread && (
-                      <button
-                        type="button"
-                        data-testid="btw-promote-btn"
-                        disabled={promotingId === entry.id}
-                        onClick={() => void handlePromote(entry)}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-50"
-                      >
-                        <ArrowUpRight className="h-3 w-3" />
-                        <span>{promotingId === entry.id ? "创建中…" : "转为新会话"}</span>
-                      </button>
-                    )}
-                  </div>
+                <div className="text-xs leading-relaxed text-ink-muted">
+                  <MarkdownText>{entry.answer ?? ""}</MarkdownText>
                 </div>
               )}
-            </article>
-          ))
-        )}
-        <div ref={endRef} />
-      </div>
+            </div>
+          ))}
+          <div ref={endRef} />
+        </div>
+      )}
 
+      {/* Inline Quick Input */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          const q = draft;
-          setDraft("");
-          void submitQuestion(q);
+          void submitQuestion(draft);
         }}
-        className="border-t border-line/60 bg-surface/80 p-3"
+        className="flex items-center gap-2 border-t border-line/60 bg-surface/60 px-3 py-1.5"
       >
-        <div className="flex items-end gap-2 rounded-xl border border-line-strong bg-surface px-3 py-2 focus-within:border-accent">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            data-testid="btw-input"
-            value={draft}
-            disabled={busy}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                const q = draft;
-                setDraft("");
-                void submitQuestion(q);
-              }
-            }}
-            placeholder="问一句不影响主任务的旁路问题…"
-            className="max-h-28 min-w-0 flex-1 resize-none bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none disabled:opacity-60"
-          />
-          <button
-            type="submit"
-            data-testid="btw-send-btn"
-            disabled={busy || !draft.trim()}
-            aria-label="发送旁路提问"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-40"
-          >
-            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-          </button>
-        </div>
+        <input
+          ref={inputRef}
+          type="text"
+          data-testid="btw-input"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          placeholder="继续只读提问… (Esc 关闭)"
+          className="h-7 min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
+        />
+        <button
+          type="submit"
+          data-testid="btw-send-btn"
+          disabled={!draft.trim()}
+          aria-label="发送旁路提问"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-accent text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-40"
+        >
+          <Send className="h-3 w-3" />
+        </button>
       </form>
     </div>
   );

@@ -17,7 +17,6 @@ import {
   GitPullRequest,
   Globe,
   Loader2,
-  MessageSquareQuote,
   MoreVertical,
   Network,
   PanelRight,
@@ -111,7 +110,6 @@ export interface WorkspaceOverviewDataProps {
   sectionPrefs: OverviewSectionPrefs;
   onToggleSection: (id: OverviewSectionId) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
-  onOpenSideQuestion?: () => void;
   onStopTask?: (taskId: string) => Promise<void> | void;
   onSelectThread: (threadId: string) => void;
   onOpenGraph: () => void;
@@ -299,7 +297,6 @@ export function WorkspaceOverviewPane({
   sectionPrefs,
   onToggleSection,
   onSelectTool,
-  onOpenSideQuestion,
   onStopTask,
   onSelectThread,
   onOpenGraph,
@@ -358,20 +355,8 @@ export function WorkspaceOverviewPane({
         icon: Globe,
         kind: "tool" as const,
       },
-      ...(onOpenSideQuestion
-        ? [
-            {
-              id: "btw" as const,
-              testId: "overview-open-btw-btn",
-              label: "Side Question",
-              keywords: "btw side question 旁路 提问",
-              icon: MessageSquareQuote,
-              kind: "btw" as const,
-            },
-          ]
-        : []),
     ],
-    [previewPortLabel, onOpenSideQuestion],
+    [previewPortLabel],
   );
 
   const filteredActions = useMemo(
@@ -499,19 +484,13 @@ export function WorkspaceOverviewPane({
                   key={act.id}
                   type="button"
                   data-testid={act.testId}
-                  onClick={() => {
-                    if (act.kind === "btw") onOpenSideQuestion?.();
-                    else onSelectTool(act.id);
-                  }}
+                  onClick={() => onSelectTool(act.id)}
                   className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
                 >
                   <Icon className="h-4 w-4 shrink-0 text-ink-faint" />
                   <span className="min-w-0 flex-1 truncate">{act.label}</span>
                   {act.id === "git" && (
                     <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
-                  )}
-                  {act.kind === "btw" && (
-                    <span className="font-mono text-2xs text-ink-faint">/btw</span>
                   )}
                 </button>
               );
@@ -766,7 +745,6 @@ export function WorkspaceOverviewPopover({
   sectionPrefs,
   onToggleSection,
   onSelectTool,
-  onOpenSideQuestion,
   onStopTask,
   onSelectThread,
   onOpenGraph,
@@ -862,21 +840,6 @@ export function WorkspaceOverviewPopover({
                 <span className="font-mono text-2xs text-ink-faint">{previewPortLabel.trim()}</span>
               )}
             </button>
-            {onOpenSideQuestion && (
-              <button
-                type="button"
-                data-testid="overview-popover-btw-btn"
-                onClick={() => {
-                  onClose();
-                  onOpenSideQuestion();
-                }}
-                className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
-              >
-                <MessageSquareQuote className="h-4 w-4 shrink-0 text-ink-muted" />
-                <span className="flex-1">Side Question</span>
-                <span className="font-mono text-2xs text-ink-faint">/btw</span>
-              </button>
-            )}
           </div>
         </div>
 

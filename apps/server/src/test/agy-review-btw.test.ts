@@ -9,7 +9,14 @@ import { fileURLToPath } from "node:url";
 import { startHttpServer } from "../http/server.js";
 import { resolveConfig } from "../config.js";
 import { openDb } from "../core/db.js";
-import { getGitDiff, getGitStatus, resolveGitBinary } from "../core/git-worktree.js";
+import {
+  getGitDiff,
+  getGitStatus,
+  resolveGitBinary,
+  revertGitFile,
+  revertGitHunk,
+  stageGitHunk,
+} from "../core/git-worktree.js";
 import {
   collectThreadAgentEditedFiles,
   setSideQuestionRunnerForTest,
@@ -285,10 +292,71 @@ test("HTTP 3-scope Git Review routes and /btw Side Question never pollute thread
     assert.equal(eventsRes.status, 200);
     const { events } = (await eventsRes.json()) as { events: unknown[] };
     assert.equal(events.length, eventsBefore, "/btw side-question must never write to thread_events");
+
+    // 4. Hunk-level Stage / Revert & File-level Revert over HTTP
+    const rawDiffRes = await fetch(`${baseUrl}/threads/${thread.id}/git/diff?scope=uncommitted&path=src/other.ts`);
+    assert.equal(rawDiffRes.status, 200);
+    const { diff: otherPatch } = (await rawDiffRes.json()) as { diff: string };
+    assert.match(otherPatch, /@@ /);
+
+    const stageHunkRes = await fetch(`${baseUrl}/threads/${thread.id}/git/stage-hunk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patch: otherPatch }),
+    });
+    assert.equal(stageHunkRes.status, 200);
+    const stageHunkBody = (await stageHunkRes.json()) as { ok: boolean; status?: { files: Array<{ path: string; staged: boolean }> } };
+    assert.equal(stageHunkBody.ok, true);
+    assert.equal(stageHunkBody.status?.files.find((f) => f.path === "src/other.ts")?.staged, true);
+
+    const revertHunkRes = await fetch(`${baseUrl}/threads/${thread.id}/git/revert-hunk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ patch: otherPatch }),
+    });
+    assert.equal(revertHunkRes.status, 200);
+    const revertHunkBody = (await revertHunkRes.json()) as { ok: boolean; status?: { files: Array<{ path: string }> } };
+    assert.equal(revertHunkBody.ok, true);
+    assert.equal(revertHunkBody.status?.files.some((f) => f.path === "src/other.ts"), false);
+
+    // Revert untracked file src/new.ts removes it cleanly
+    const revertFileRes = await fetch(`${baseUrl}/threads/${thread.id}/git/revert-file`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "src/new.ts" }),
+    });
+    assert.equal(revertFileRes.status, 200);
+    const revertFileBody = (await revertFileRes.json()) as { ok: boolean; status?: { files: Array<{ path: string }> } };
+    assert.equal(revertFileBody.ok, true);
+    assert.equal(revertFileBody.status?.files.some((f) => f.path === "src/new.ts"), false);
   } finally {
     setSideQuestionRunnerForTest(null);
     await app.close();
     cleanupRepo();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single hunks and files", () => {
+  const { repoDir, cleanup } = makeBranchGitRepo();
+  try {
+    const diff = getGitDiff(repoDir, "src/other.ts", { scope: "uncommitted" }).diff;
+    const staged = stageGitHunk(repoDir, diff, false);
+    assert.equal(staged.ok, true);
+    assert.equal(staged.status?.files.find((f) => f.path === "src/other.ts")?.staged, true);
+
+    const unstaged = stageGitHunk(repoDir, diff, true);
+    assert.equal(unstaged.ok, true);
+    assert.equal(unstaged.status?.files.find((f) => f.path === "src/other.ts")?.staged, false);
+
+    const reverted = revertGitHunk(repoDir, diff);
+    assert.equal(reverted.ok, true);
+    assert.equal(reverted.status?.files.some((f) => f.path === "src/other.ts"), false);
+
+    const removedUntracked = revertGitFile(repoDir, "src/new.ts");
+    assert.equal(removedUntracked.ok, true);
+    assert.equal(removedUntracked.status?.files.some((f) => f.path === "src/new.ts"), false);
+  } finally {
+    cleanup();
   }
 });

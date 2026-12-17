@@ -356,6 +356,8 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
       ),
     );
 
+    await waitFor(() => assert.ok(gitView.getByTestId("git-pr-trigger")));
+    fireEvent.click(gitView.getByTestId("git-pr-trigger"));
     await waitFor(() => assert.ok(gitView.getByTestId("send-review-fix-c1")));
     fireEvent.click(gitView.getByTestId("send-review-fix-c1"));
     assert.equal(sentPrompts.length, 1);
