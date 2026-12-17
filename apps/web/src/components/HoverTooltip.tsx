@@ -37,7 +37,7 @@ export function HoverTooltip({
       {!disabled && (
         <span
           role="tooltip"
-          className={`pointer-events-none absolute bottom-full z-50 mb-2 ${alignClass} flex max-w-64 translate-y-1 flex-col rounded-lg border border-line-strong bg-elev/95 px-2.5 py-1.5 text-left opacity-0 shadow-card backdrop-blur-md transition-all duration-150 group-hover/tip:translate-y-0 group-hover/tip:opacity-100 group-has-[:focus-visible]/tip:translate-y-0 group-has-[:focus-visible]/tip:opacity-100`}
+          className={`pointer-events-none absolute bottom-full z-50 mb-2 ${alignClass} flex max-w-64 origin-bottom translate-y-1 scale-[0.97] flex-col rounded-lg border border-line-strong bg-elev/95 px-2.5 py-1.5 text-left opacity-0 shadow-card backdrop-blur-md transition-[transform,opacity] duration-150 ease-out group-hover/tip:translate-y-0 group-hover/tip:scale-100 group-hover/tip:opacity-100 group-has-[:focus-visible]/tip:translate-y-0 group-has-[:focus-visible]/tip:scale-100 group-has-[:focus-visible]/tip:opacity-100`}
         >
           <span className="whitespace-nowrap text-2xs font-medium text-ink">{label}</span>
           {detail && (

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ModalShell } from "./ModalShell";
 import {
   joinModelEffort,
   type AgentThread,
@@ -129,10 +130,7 @@ export function NewWorkspaceModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !submitting) {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !submitting) {
         e.preventDefault();
         formRef.current?.requestSubmit();
       }
@@ -159,8 +157,6 @@ export function NewWorkspaceModal({
   }, [lookupKey, number, projectId]);
   const target = lookupKey && preview?.key === lookupKey ? preview.pr : undefined;
   const canSubmit = mode !== "pr" || (validNumber && (!!target || !defaultPrNumber));
-
-  if (!open) return null;
 
   const engineChoices = engineChoicesFor(cliProbes);
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
@@ -258,19 +254,13 @@ export function NewWorkspaceModal({
   );
 
   return (
-    <div
-      data-testid="new-workspace-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="new-workspace-modal"
+      ariaLabel="新建工作区"
+      panelClassName="flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="新建工作区"
-        className="cfx-glass-overlay flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
-      >
         <div className="flex items-center justify-between px-5 pt-4 pb-2">
           <h2 className="text-[15px] font-semibold tracking-tight text-ink">新建工作区</h2>
           <button
@@ -302,7 +292,7 @@ export function NewWorkspaceModal({
                       setEffort("");
                       setApprovalMode((probe?.default_mode as ApprovalMode | undefined) ?? "ask");
                     }}
-                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-all ${
+                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-[background-color,border-color,color,box-shadow] duration-150 ${
                       selected
                         ? "border-line-strong bg-tile-active font-semibold text-ink shadow-card"
                         : "border-transparent bg-elev/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
@@ -679,9 +669,6 @@ export function NewWorkspaceModal({
                         className="h-8 rounded-xl border border-line-strong/80 bg-surface px-2.5 font-mono text-2xs text-ink focus:border-ink focus:outline-none"
                       />
                     </div>
-                    <p className="mt-1 text-2xs text-ink-faint">
-                      预算 / 轮数超限时运行时自动停止；回退模型在主模型拒绝时接管；白/黑名单在协议层硬约束工具调用。
-                    </p>
                   </div>
                   )}
 
@@ -777,7 +764,6 @@ export function NewWorkspaceModal({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

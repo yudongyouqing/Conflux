@@ -385,7 +385,7 @@ export function RightInspector({
               无未提交改动
             </div>
           ) : (
-            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto"}>
+            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto overscroll-contain"}>
               {gitStatus.files.map((f) => {
                 const badge = statusBadge(f.status);
                 const active = selectedFile === f.path;
@@ -533,7 +533,7 @@ export function RightInspector({
           entries.map((entry) => (
             <div
               key={entry.id}
-              className="rounded-xl border border-line bg-paper/50 p-4 transition-colors hover:border-line-strong"
+              className="rounded-xl bg-tile p-4 transition-colors hover:bg-tile-hover"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
@@ -577,10 +577,10 @@ export function RightInspector({
           : "space-y-4"
       }
     >
-      <div className="rounded-xl border border-line bg-paper/50 p-4">
-        <div className="text-[13px] font-semibold text-ink">原地换引擎接力 (Fork & Handoff)</div>
+      <div className="rounded-xl bg-tile p-4">
+        <div className="text-[13px] font-semibold text-ink">切换引擎继续</div>
         <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-          停止当前线程并打包上下文摘要与置顶记忆，在相同工作目录 / Worktree 上启动另一引擎继续执行。
+          带当前上下文与置顶记忆，在同一 Worktree 切到另一引擎。
         </p>
         <button
           type="button"
@@ -589,13 +589,13 @@ export function RightInspector({
           className="mt-4 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep"
         >
           <ArrowRightLeft className="h-3.5 w-3.5" />
-          发起原地接力
+          切换引擎
         </button>
       </div>
 
       <form
         onSubmit={(e) => void handleCrossHandoff(e)}
-        className="space-y-2.5 rounded-xl border border-line bg-paper/50 p-4"
+        className="space-y-2.5 rounded-xl bg-tile p-4"
       >
         <div className="text-[13px] font-semibold text-ink">交接给已有线程</div>
         {otherThreads.length === 0 ? (
@@ -747,7 +747,7 @@ export function RightInspector({
 
             {/* Wide 2-Column Diff Review Body */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-              <div className="shrink-0 overflow-y-auto border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
+              <div className="shrink-0 overflow-y-auto overscroll-contain border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
                 {fileAndCheckpointSidebar}
               </div>
               <div className="min-w-0 flex-1 overflow-auto p-4">
@@ -757,8 +757,8 @@ export function RightInspector({
           </div>
         )}
 
-        {tab === "memory" && <div className="flex-1 overflow-y-auto">{memoryContent}</div>}
-        {tab === "handoff" && <div className="flex-1 overflow-y-auto">{handoffContent}</div>}
+        {tab === "memory" && <div className="flex-1 overflow-y-auto overscroll-contain">{memoryContent}</div>}
+        {tab === "handoff" && <div className="flex-1 overflow-y-auto overscroll-contain">{handoffContent}</div>}
       </div>
     );
   }
@@ -794,7 +794,7 @@ export function RightInspector({
         ))}
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+      <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain p-3.5">
         {tab === "git" && (
           <>
             <div className="flex items-center justify-between gap-2">

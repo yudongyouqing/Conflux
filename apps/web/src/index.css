@@ -327,7 +327,111 @@ body {
 }
 .cfx-popover-menu {
   transform-origin: top right;
-  animation: cfx-menu-in 140ms var(--ease-spring) both;
+  animation: cfx-menu-in 150ms var(--ease-spring) both;
+}
+
+/* Spatial enter/exit primitives for AnchoredPopover & ModalShell (exits shorter than enters) */
+@keyframes cfx-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(var(--cfx-pop-y, 6px)) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes cfx-popover-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(var(--cfx-pop-y, 6px)) scale(0.97);
+  }
+}
+.cfx-popover-enter {
+  animation: cfx-popover-in 180ms var(--ease-spring) both;
+}
+.cfx-popover-exit {
+  animation: cfx-popover-out 120ms ease-out both;
+  pointer-events: none;
+}
+
+@keyframes cfx-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes cfx-scrim-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+.cfx-scrim-enter {
+  animation: cfx-scrim-in 180ms ease-out both;
+}
+.cfx-scrim-exit {
+  animation: cfx-scrim-out 130ms ease-out both;
+  pointer-events: none;
+}
+
+@keyframes cfx-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes cfx-modal-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+}
+.cfx-modal-enter {
+  animation: cfx-modal-in 220ms var(--ease-expo) both;
+}
+.cfx-modal-exit {
+  animation: cfx-modal-out 130ms ease-out both;
+}
+
+/* One-shot restrained stagger for infrequent first-load onboarding moments only */
+@keyframes cfx-onboard-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.cfx-onboard-stagger > * {
+  animation: cfx-onboard-in 280ms var(--ease-expo) both;
+}
+.cfx-onboard-stagger > *:nth-child(2) {
+  animation-delay: 80ms;
+}
+.cfx-onboard-stagger > *:nth-child(3) {
+  animation-delay: 160ms;
+}
+.cfx-onboard-stagger > *:nth-child(4) {
+  animation-delay: 240ms;
 }
 
 /* ---- Screen, Contextual Sidebar & Panel Transition Primitives ---- */

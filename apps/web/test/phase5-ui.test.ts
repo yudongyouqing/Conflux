@@ -159,7 +159,7 @@ describe("Phase 5: remote tool pane degradation", () => {
       assert.ok(view.getByTestId("remote-federated-tool-pane"));
     });
     assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /mac-node/);
-    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /Git \/ 文件 \/ 终端 \/ 预览/);
+    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /Git、文件与终端/);
     const copyBtn = view.getByTestId("remote-ssh-copy-btn");
     assert.match(copyBtn.textContent ?? "", /复制 SSH 命令/);
     assert.equal(

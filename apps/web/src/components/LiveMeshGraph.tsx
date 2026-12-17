@@ -198,9 +198,6 @@ export function LiveMeshGraph({
           <span className="rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
             {activeCalls.length} 条活跃通话
           </span>
-          <span className="hidden whitespace-nowrap text-2xs text-ink-faint md:inline">
-            按 session_id 1:1 实时映射 · 仅显示存活会话
-          </span>
         </div>
       </header>
 
@@ -209,9 +206,9 @@ export function LiveMeshGraph({
         <div className="cfx-dot-grid relative flex-1 overflow-auto">
           {liveNodes.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
-              <div className="text-sm font-semibold text-ink">当前暂无在线会话节点</div>
-              <p className="max-w-md text-xs text-ink-faint">
-                点击左侧「+ 新建」创建工作区，或点击左下角「接入远程 Agent」把本机 / Tailscale 终端接入 Conflux MCP 总线后，节点将按 设备 → 目录 自动出现在此处。
+              <div className="text-sm font-semibold text-ink">暂无在线节点</div>
+              <p className="max-w-sm text-xs text-ink-faint">
+                新建工作区或接入远程 Agent 后，在线节点会显示在这里。
               </p>
             </div>
           ) : (
@@ -370,7 +367,7 @@ export function LiveMeshGraph({
                         data-testid={`mesh-node-${node.id}`}
                         onDoubleClick={() => onEnterWorkspace(node.id)}
                         style={{ left: x, top: y, width: NODE_W }}
-                        className="absolute z-[8] cursor-pointer rounded-[9px] border border-line-strong bg-surface p-2.5 shadow-raised transition-all hover:-translate-y-0.5 hover:border-ink"
+                        className="absolute z-[8] cursor-pointer rounded-[9px] border border-line-strong bg-surface p-2.5 shadow-raised transition-[transform,border-color,box-shadow] duration-150 ease-out hover:-translate-y-0.5 hover:border-ink"
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <strong className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink">

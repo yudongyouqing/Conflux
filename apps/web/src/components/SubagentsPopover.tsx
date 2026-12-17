@@ -257,7 +257,7 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
                 : "自定义 Agent 定义需在实时会话中读取；连接会话后再试"}
             </div>
           ) : (
-            <ul className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto" data-testid="subagent-defs-list">
+            <ul className="mt-2.5 max-h-52 space-y-1.5 overflow-y-auto overscroll-contain" data-testid="subagent-defs-list">
               {agents.map((ag) => (
                 <li
                   key={ag.name}
@@ -280,7 +280,7 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
             </ul>
           )
         ) : subagents.length > 0 && (
-          <ul className="mt-2.5 max-h-44 space-y-1 overflow-y-auto" data-testid="subagents-list">
+          <ul className="mt-2.5 max-h-44 space-y-1 overflow-y-auto overscroll-contain" data-testid="subagents-list">
             {subagents.map((sub) => {
               const badge = subagentStatusBadge(sub);
               const isOpen = selected === sub.agent_id;
@@ -319,7 +319,7 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
                       ) : messages.length === 0 ? (
                         <div className="text-2xs text-ink-faint">暂无消息记录</div>
                       ) : (
-                        <div className="max-h-44 space-y-1.5 overflow-y-auto">
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto overscroll-contain">
                           {messages.map((msg) => {
                             const text = subagentMessageText(msg.message);
                             return (

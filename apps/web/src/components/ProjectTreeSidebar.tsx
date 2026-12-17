@@ -314,7 +314,7 @@ export function ProjectTreeSidebar({
         </div>
 
         {/* Rich Thread & Room Card Stream */}
-        <div className="flex-1 space-y-2.5 overflow-y-auto p-2.5">
+        <div className="flex-1 space-y-2.5 overflow-y-auto overscroll-contain p-2.5">
           {visibleThreads.length === 0 ? (
             <div className="rounded-xl border border-dashed border-line-strong bg-surface/50 px-4 py-6 text-center">
               <p className="text-xs text-ink-muted">

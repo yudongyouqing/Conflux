@@ -6,6 +6,7 @@
  *    raw `bg-white`/`bg-black`/`text-black` surfaces unless annotated with `token-exception:`.
  * 3. Rejects raw Tailwind shadows (`shadow-sm`/`md`/`lg`/`xl`/`2xl`); use `shadow-card`/`raised`/`overlay`.
  * 4. Rejects pairing `bg-accent` with `text-white` (must use `text-on-accent`).
+ * 5. Rejects `transition-all` (name the exact changing CSS properties instead).
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -17,6 +18,7 @@ const SRC = join(ROOT, "apps/web/src");
 const RAW_GRAY_RE = /\b(?:text|bg|border|ring|from|to|via)-(?:gray|slate|zinc|neutral|stone)-\d{2,3}(?:\/\d+)?\b/g;
 const RAW_SURFACE_RE = /\b(?:bg-white|bg-black|text-black)(?!\/)\b/g;
 const RAW_SHADOW_RE = /\bshadow-(?:sm|md|lg|xl|2xl)\b/g;
+const TRANSITION_ALL_RE = /\btransition-all\b/g;
 
 export function checkTokenViolations(text, rel) {
   const violations = [];
@@ -51,6 +53,11 @@ export function checkTokenViolations(text, rel) {
       for (const m of line.matchAll(RAW_SHADOW_RE)) {
         violations.push(
           `${rel}:${i + 1}: raw shadow utility "${m[0]}" — use the three-tier shadow-card / shadow-raised / shadow-overlay tokens`,
+        );
+      }
+      for (const m of line.matchAll(TRANSITION_ALL_RE)) {
+        violations.push(
+          `${rel}:${i + 1}: "${m[0]}" transitions layout properties unexpectedly — specify exact properties (e.g. transition-colors or transition-[transform,opacity])`,
         );
       }
     }

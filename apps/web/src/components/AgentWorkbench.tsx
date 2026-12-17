@@ -73,6 +73,7 @@ import {
   useThreadTranscript,
 } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { ModalShell } from "./ModalShell";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { ElicitationCard } from "./ElicitationCard";
 import {
@@ -1141,7 +1142,7 @@ const TranscriptView = memo(function TranscriptView({
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
-        该会话暂无可展示的对话记录（transcript 为空或尚未写入），运行中的输出会实时追加到这里。
+        还没有对话记录
       </div>
     );
   }
@@ -1532,7 +1533,7 @@ function RewindFilesControl({
       >
         <div className="text-[13.5px] font-semibold text-ink">回滚文件到快照 #{checkpointId} 之前</div>
         <p className="mt-1 text-2xs leading-relaxed text-ink-muted">
-          把这次消息之后改动的文件恢复到发送前的版本。对话内容保持不变。
+          恢复此次消息之后修改的文件，对话保留不变。
         </p>
 
         {phase === "preview" && (
@@ -3018,7 +3019,7 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
+            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
               dragActive ? "border-accent" : "border-line-strong/75"
             }`}
           >
@@ -3346,7 +3347,7 @@ export function AgentWorkbench({
                           data-testid="composer-interrupt-btn"
                           aria-label="中断"
                           onClick={() => void handleInterrupt()}
-                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-all hover:opacity-90"
+                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-[transform,opacity,background-color] duration-150 hover:opacity-90"
                         >
                           <Square className="h-3.5 w-3.5 fill-current" />
                         </button>
@@ -3388,7 +3389,7 @@ export function AgentWorkbench({
                           data-testid="composer-send-btn"
                           aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
                           onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
-                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-all disabled:opacity-30 ${
+                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-[transform,opacity,background-color] duration-150 disabled:opacity-30 ${
                             isBusy && thread.supports_steer
                               ? "bg-warning text-on-accent hover:opacity-90"
                               : "bg-accent text-on-accent hover:bg-accent-deep"
@@ -3412,22 +3413,15 @@ export function AgentWorkbench({
       </div>
 
       {/* Fork & Handoff Modal */}
-      {forkModalOpen && (
-        <div
-          data-testid="fork-handoff-modal"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) onSetForkModalOpen(false);
-          }}
-          className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="原地接力"
-            className="cfx-glass-overlay w-full max-w-md rounded-xl p-4"
-          >
+      <ModalShell
+        open={forkModalOpen}
+        onClose={() => onSetForkModalOpen(false)}
+        testId="fork-handoff-modal"
+        ariaLabel="切换引擎继续"
+        panelClassName="w-full max-w-md rounded-xl p-4"
+      >
             <div className="flex items-center justify-between">
-              <h3 className="text-[13.5px] font-semibold text-ink">原地接力 (Fork & Handoff)</h3>
+              <h3 className="text-[13.5px] font-semibold text-ink">切换引擎继续</h3>
               <button
                 type="button"
                 aria-label="关闭"
@@ -3438,7 +3432,7 @@ export function AgentWorkbench({
               </button>
             </div>
             <p className="mt-1.5 text-xs text-ink-muted">
-              停止 <span className="font-medium text-ink">{thread.name}</span>，打包摘要并在相同目录启动目标引擎。
+              停止 <span className="font-medium text-ink">{thread.name}</span>，带上下文在同目录启动目标引擎。
             </p>
             <form onSubmit={(e) => void handleForkSubmit(e)} className="mt-3.5 space-y-3">
               <div className={`grid gap-1.5 ${forkChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}>
@@ -3512,7 +3506,7 @@ export function AgentWorkbench({
                 rows={2}
                 value={forkPrompt}
                 onChange={(e) => setForkPrompt(e.target.value)}
-                placeholder="给接棒 Agent 的下一步指令（可选）..."
+                placeholder="给下一位 Agent 的指令（可选）…"
                 className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
               />
 
@@ -3531,13 +3525,11 @@ export function AgentWorkbench({
                   className="inline-flex items-center gap-1 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
                 >
                   <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {forkBusy ? "接力中..." : "确认接力"}
+                  {forkBusy ? "切换中…" : "确认切换"}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </ModalShell>
     </>
   );
 }

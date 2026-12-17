@@ -473,7 +473,7 @@ describe("Plugins Manager UI", () => {
     await waitFor(() => {
       assert.ok(view.getByTestId("plugin-untrusted-badge-team.toolbelt"));
       assert.ok(view.getByTestId("plugin-trust-gate"));
-      assert.ok(view.getByText(/项目本地可执行插件未信任/));
+      assert.ok(view.getByText(/未信任的项目插件/));
     });
 
     // Reload is blocked while the plugin is untrusted.

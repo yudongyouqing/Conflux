@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
 interface AnchoredPopoverProps {
@@ -14,11 +14,22 @@ interface AnchoredPopoverProps {
   width?: number;
 }
 
+const EXIT_MS = 120;
+
+function shouldAnimateExit(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  if (/jsdom/i.test(navigator.userAgent)) return false;
+  if (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Frosted-glass panel anchored to a trigger button. Renders through a portal
- * so it never clips inside the composer or an overflow container, closes on
- * outside press / Escape / viewport change, and hands focus back to its
- * trigger — the same contract as the PillSelect menu.
+ * so it never clips inside the composer or an overflow container, scales out
+ * from the trigger's edge with spatial continuity, closes on outside press /
+ * Escape / viewport change, and hands focus back to its trigger.
  */
 export function AnchoredPopover({
   open,
@@ -33,12 +44,32 @@ export function AnchoredPopover({
 }: AnchoredPopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
+  const [rendered, setRendered] = useState(open);
+  const [exiting, setExiting] = useState(false);
 
   // Measure on open, before paint, so the panel never flashes at the wrong spot.
   useLayoutEffect(() => {
     if (!open) return;
     setRect(anchorRef.current?.getBoundingClientRect() ?? null);
+    setRendered(true);
+    setExiting(false);
   }, [open, anchorRef]);
+
+  useEffect(() => {
+    if (open) return;
+    if (!rendered) return;
+    if (!shouldAnimateExit()) {
+      setRendered(false);
+      setExiting(false);
+      return;
+    }
+    setExiting(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setExiting(false);
+    }, EXIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [open, rendered]);
 
   useEffect(() => {
     if (!open) return;
@@ -87,7 +118,16 @@ export function AnchoredPopover({
     };
   }, [open, onClose, anchorRef]);
 
-  if (!open || typeof document === "undefined") return null;
+  if ((!open && !rendered) || typeof document === "undefined") return null;
+
+  const { style, resolvedPlacement } = computePopoverLayout(rect, placement, align, width);
+  const originY = resolvedPlacement === "top" ? "bottom" : "top";
+  const originX = align === "right" ? "right" : "left";
+  const motionStyle: CSSProperties & { "--cfx-pop-y"?: string } = {
+    ...style,
+    transformOrigin: `${originX} ${originY}`,
+    "--cfx-pop-y": resolvedPlacement === "top" ? "6px" : "-6px",
+  };
 
   return createPortal(
     <div
@@ -95,8 +135,11 @@ export function AnchoredPopover({
       role="dialog"
       aria-label={ariaLabel}
       data-testid={testId}
-      style={popoverStyle(rect, placement, align, width)}
-      className="cfx-glass-overlay fixed z-[70] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong/80 p-3.5 shadow-overlay"
+      data-placement={resolvedPlacement}
+      style={motionStyle}
+      className={`cfx-glass-overlay fixed z-[70] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong/80 p-3.5 shadow-overlay ${
+        exiting ? "cfx-popover-exit" : "cfx-popover-enter"
+      }`}
     >
       {children}
     </div>,
@@ -104,18 +147,21 @@ export function AnchoredPopover({
   );
 }
 
-function popoverStyle(
+function computePopoverLayout(
   rect: DOMRect | null,
   placement: "top" | "bottom",
   align: "left" | "right",
   width: number,
-): React.CSSProperties {
+): { style: CSSProperties; resolvedPlacement: "top" | "bottom" } {
   const viewportW = window.innerWidth;
   const viewportH = window.innerHeight;
   const w = Math.max(180, Math.min(width, viewportW - 20));
   // No layout engine (unit tests): park it off-screen-free at a harmless spot.
   if (!rect || (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0)) {
-    return { left: 12, bottom: 60, width: w };
+    return {
+      style: { left: 12, bottom: 60, width: w },
+      resolvedPlacement: placement,
+    };
   }
   const rawLeft = align === "right" ? rect.right - w : rect.left;
   const left = Math.max(10, Math.min(rawLeft, viewportW - w - 10));
@@ -124,7 +170,13 @@ function popoverStyle(
   const preferTop =
     placement === "top" ? spaceAbove > 180 || spaceAbove > spaceBelow : spaceBelow < 180 && spaceAbove > spaceBelow;
   if (preferTop) {
-    return { left, bottom: viewportH - rect.top + 8, width: w, maxHeight: Math.max(160, spaceAbove - 16) };
+    return {
+      style: { left, bottom: viewportH - rect.top + 8, width: w, maxHeight: Math.max(160, spaceAbove - 16) },
+      resolvedPlacement: "top",
+    };
   }
-  return { left, top: rect.bottom + 8, width: w, maxHeight: Math.max(160, spaceBelow - 16) };
+  return {
+    style: { left, top: rect.bottom + 8, width: w, maxHeight: Math.max(160, spaceBelow - 16) },
+    resolvedPlacement: "bottom",
+  };
 }
