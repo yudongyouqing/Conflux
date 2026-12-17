@@ -552,12 +552,12 @@ export function ContextUsagePopover({
                   ? `已用 ${formatTokenCount(usage.total_tokens)} tokens`
                   : "上下文用量"}
             </div>
-            <div className="mt-0.5 text-2xs text-ink-muted">
+            <div className="mt-0.5 text-2xs tabular-nums text-ink-muted">
               {usage
                 ? `${formatTokenCount(usage.total_tokens)} tokens${
                     usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
                   }${isLocalSnapshot ? " · 本机记录" : ""}`
-                : "发送消息后自动统计"}
+                : "暂无用量记录"}
             </div>
           </div>
           {!isLive && canActivate && onActivate ? (
@@ -580,7 +580,7 @@ export function ContextUsagePopover({
                   type="button"
                   data-testid="claude-reinitialize-btn"
                   disabled={!isLive || reinitState === "working"}
-                  title="重新发送 initialize 请求，重载 CLI 配置与 Hooks"
+                  title="重新加载 CLI 配置与 Hooks"
                   onClick={() => void handleReinitialize()}
                   className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line bg-elev px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:text-ink disabled:opacity-45"
                 >
@@ -926,7 +926,7 @@ export function ContextUsagePopover({
             data-testid="context-provider-session"
             className="mt-3 space-y-1 border-t border-line pt-2.5 text-2xs text-ink-muted"
           >
-            <div className="font-medium text-ink-muted">官方会话元信息</div>
+            <div className="font-medium text-ink-muted">会话信息</div>
             {providerSession.info && (
               <div className="space-y-0.5">
                 {(providerSession.info.custom_title || providerSession.info.summary) && (

@@ -35,6 +35,7 @@ import {
 import { api } from "../api";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { HoverTooltip } from "./HoverTooltip";
+import { SmoothDisclosure } from "./SmoothDisclosure";
 import { getThreadEphemeralState, updateThreadEphemeralState } from "../thread-ephemeral-store";
 
 export type ComposerHubTab = "tuning" | "dirs" | "session";
@@ -380,7 +381,7 @@ export function ComposerControlHub({
       });
       refreshThread();
       if (live) setRestartHint(true);
-      setNotice("已保存高级 SDK 配置");
+      setNotice("已保存高级限制");
     });
   };
 
@@ -504,7 +505,7 @@ export function ComposerControlHub({
         token_budget: budgetNum,
       });
       if (!res.supported) {
-        setNotice("当前会话不支持原生会话目标");
+        setNotice("当前会话不支持目标设置");
         return;
       }
       setGoalInfo(res.goal);
@@ -515,7 +516,7 @@ export function ComposerControlHub({
     void run("goal-clear", async () => {
       const res = await api.clearThreadGoal(thread.id);
       if (!res.supported) {
-        setNotice("当前会话不支持原生会话目标");
+        setNotice("当前会话不支持目标设置");
         return;
       }
       setGoalInfo(null);
@@ -536,20 +537,20 @@ export function ComposerControlHub({
       }
       // Cleared only after the server accepted it.
       setInjectText("");
-      setNotice("上下文已注入，下轮对话生效");
+      setNotice("上下文已注入");
     });
   };
 
   return (
     <>
       <HoverTooltip
-        label="会话与 SDK 控制"
+        label="会话设置"
         detail={
           isClaude
-            ? "1M 上下文 · 调优 · 附加目录 · 标签与分叉"
+            ? "1M 上下文 · 调优 · 目录 · 分叉"
             : isCodex
-              ? "技能 · 实验特性 · 沙箱 · 插件 · 评审与 Shell"
-              : "附加目录 · 标签 · 归档 · 会话控制"
+              ? "技能 · 特性 · 沙箱 · 插件 · 评审"
+              : "目录 · 标签 · 归档"
         }
         disabled={open}
         align="right"
@@ -558,7 +559,7 @@ export function ComposerControlHub({
           ref={triggerRef}
           type="button"
           data-testid="composer-control-hub-btn"
-          aria-label="会话与 SDK 控制"
+          aria-label="会话设置"
           aria-haspopup="dialog"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
@@ -581,7 +582,7 @@ export function ComposerControlHub({
         open={open}
         onClose={() => setOpen(false)}
         anchorRef={triggerRef}
-        ariaLabel="会话与 SDK 控制"
+        ariaLabel="会话设置"
         testId="composer-control-hub-popover"
         align="right"
         width={344}
@@ -873,17 +874,18 @@ export function ComposerControlHub({
                   </div>
                 </div>
 
-                <details className="border-t border-line pt-2.5">
-                  <summary className="cursor-pointer select-none font-semibold text-ink-muted hover:text-ink">
-                    高级 SDK 配置（工具限制 / 预算 / Plan）
-                  </summary>
-                  <div className="mt-2 space-y-1.5">
+                <SmoothDisclosure
+                  className="border-t border-line pt-2.5"
+                  summary="高级限制"
+                  summaryClassName="font-semibold text-ink-muted hover:text-ink"
+                  bodyClassName="mt-2 space-y-1.5"
+                >
                     <input
                       type="text"
                       data-testid="hub-allowed-tools-input"
                       value={allowedToolsDraft}
                       onChange={(e) => setAllowedToolsDraft(e.target.value)}
-                      placeholder="允许工具白名单（逗号分隔）"
+                      placeholder="允许工具（逗号分隔）"
                       className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                     />
                     <input
@@ -891,7 +893,7 @@ export function ComposerControlHub({
                       data-testid="hub-disallowed-tools-input"
                       value={disallowedToolsDraft}
                       onChange={(e) => setDisallowedToolsDraft(e.target.value)}
-                      placeholder="禁用工具黑名单（逗号分隔）"
+                      placeholder="禁用工具（逗号分隔）"
                       className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                     />
                     <input
@@ -899,7 +901,7 @@ export function ComposerControlHub({
                       data-testid="hub-task-budget-input"
                       value={taskBudgetDraft}
                       onChange={(e) => setTaskBudgetDraft(e.target.value)}
-                      placeholder="单任务 Token 预算（如 200000）"
+                      placeholder="Token 预算（如 200000）"
                       className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                     />
                     <textarea
@@ -907,7 +909,7 @@ export function ComposerControlHub({
                       data-testid="hub-plan-instr-input"
                       value={planInstrDraft}
                       onChange={(e) => setPlanInstrDraft(e.target.value)}
-                      placeholder="Plan 模式附加指令…"
+                      placeholder="Plan 模式指令…"
                       className="w-full resize-none rounded border border-line bg-surface px-2 py-1 text-ink focus:border-ink focus:outline-none"
                     />
                     <div className="flex justify-end">
@@ -918,11 +920,10 @@ export function ComposerControlHub({
                         onClick={saveAdvancedSdkConfig}
                         className="h-6 rounded-full bg-accent px-2.5 font-medium text-on-accent hover:bg-accent-deep disabled:opacity-45"
                       >
-                        保存高级配置
+                        保存
                       </button>
                     </div>
-                  </div>
-                </details>
+                </SmoothDisclosure>
               </>
             )}
 
@@ -1199,17 +1200,18 @@ export function ComposerControlHub({
                   </div>
                 )}
 
-                <details className="border-t border-line pt-2.5">
-                  <summary className="cursor-pointer select-none font-semibold text-ink-muted hover:text-ink">
-                    写入原生配置项 (config/write)
-                  </summary>
-                  <div className="mt-2 space-y-1.5">
+                <SmoothDisclosure
+                  className="border-t border-line pt-2.5"
+                  summary="写入配置项"
+                  summaryClassName="font-semibold text-ink-muted hover:text-ink"
+                  bodyClassName="mt-2 space-y-1.5"
+                >
                     <input
                       type="text"
                       data-testid="hub-codex-cfg-key"
                       value={codexCfgKey}
                       onChange={(e) => setCodexCfgKey(e.target.value)}
-                      placeholder="key_path，如 model_reasoning_effort"
+                      placeholder="配置键，如 model_reasoning_effort"
                       className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                     />
                     <div className="flex items-center gap-1">
@@ -1218,7 +1220,7 @@ export function ComposerControlHub({
                         data-testid="hub-codex-cfg-val"
                         value={codexCfgVal}
                         onChange={(e) => setCodexCfgVal(e.target.value)}
-                        placeholder='JSON 或文本值，如 "high"'
+                        placeholder='值，如 "high"'
                         className="h-6 min-w-0 flex-1 rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                       />
                       <button
@@ -1244,8 +1246,7 @@ export function ComposerControlHub({
                         写入
                       </button>
                     </div>
-                  </div>
-                </details>
+                </SmoothDisclosure>
 
                 {providerInfo?.supported && (
                   <div
@@ -1352,16 +1353,15 @@ export function ComposerControlHub({
                     ) : (
                       <div className="text-ink-faint">暂无模型提供商</div>
                     )}
-                    <details
+                    <SmoothDisclosure
                       open={provEditorOpen}
-                      onToggle={(e) => setProvEditorOpen(e.currentTarget.open)}
-                      className="rounded-lg border border-line bg-surface px-2 py-1.5"
-                      data-testid="codex-provider-editor"
+                      onOpenChange={setProvEditorOpen}
+                      testId="codex-provider-editor"
+                      className="rounded-lg bg-tile px-2.5 py-1.5"
+                      summary={provEditingId ? "编辑自定义网关" : "新增自定义网关"}
+                      summaryClassName="text-ink-muted hover:text-ink"
+                      bodyClassName="mt-1.5 space-y-1.5"
                     >
-                      <summary className="cursor-pointer select-none text-ink-muted hover:text-ink">
-                        {provEditingId ? "编辑自定义网关" : "新增自定义网关"}
-                      </summary>
-                      <div className="mt-1.5 space-y-1.5">
                         <input
                           type="text"
                           data-testid="codex-provider-name-input"
@@ -1383,7 +1383,7 @@ export function ComposerControlHub({
                           data-testid="codex-provider-envkey-input"
                           value={provEnvKey}
                           onChange={(e) => setProvEnvKey(e.target.value)}
-                          placeholder="鉴权环境变量名（如 OPENAI_API_KEY，不填密钥本身）"
+                          placeholder="环境变量名（如 OPENAI_API_KEY）"
                           className="h-6 w-full rounded border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
                         />
                         <div className="flex items-center justify-end gap-1">
@@ -1395,7 +1395,7 @@ export function ComposerControlHub({
                               onClick={resetProviderEditor}
                               className="h-6 rounded border border-line bg-surface px-2 text-ink-muted hover:text-ink disabled:opacity-45"
                             >
-                              取消编辑
+                              取消
                             </button>
                           )}
                           <button
@@ -1408,17 +1408,14 @@ export function ComposerControlHub({
                             保存
                           </button>
                         </div>
-                      </div>
-                    </details>
+                    </SmoothDisclosure>
                   </div>
                 )}
               </>
             )}
 
             {!isClaude && !isCodex && (
-              <div className="text-ink-faint">
-                当前运行时为 {thread.runtime}；可在「目录」管理附加工作目录，或在「会话操作」管理标签与归档。
-              </div>
+              <div className="py-2 text-ink-faint">暂无专属调优项</div>
             )}
           </div>
         )}
@@ -1655,7 +1652,7 @@ export function ComposerControlHub({
                           void run("stop", async () => {
                             await api.stopThread(thread.id);
                             refreshThread();
-                            setNotice("已停止实时会话（锁已释放，可重启以应用启动期配置）");
+                            setNotice("已停止会话");
                           })
                         }
                         className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 font-medium text-warning hover:bg-warning-soft disabled:opacity-45"
@@ -1755,7 +1752,7 @@ export function ComposerControlHub({
                     value={goalObjective}
                     maxLength={2000}
                     onChange={(e) => setGoalObjective(e.target.value)}
-                    placeholder="目标描述（Objective），Codex 会围绕它推进"
+                    placeholder="输入本轮目标"
                     className="h-7 w-full rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
                   />
                   <div className="flex items-center gap-1.5">
@@ -1819,7 +1816,7 @@ export function ComposerControlHub({
                         injectContext();
                       }
                     }}
-                    placeholder="注入上下文（下轮生效），回车注入"
+                    placeholder="补充上下文，回车发送"
                     className="h-7 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-ink focus:border-ink focus:outline-none"
                   />
                   <button

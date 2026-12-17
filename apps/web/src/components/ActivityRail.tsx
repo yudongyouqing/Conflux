@@ -107,8 +107,8 @@ export const ActivityRail = memo(function ActivityRail({
       <button
         type="button"
         data-testid="rail-graph-btn"
-        title="MCP 实时通话图谱"
-        aria-label="MCP 实时通话图谱"
+        title="MCP 协作图谱"
+        aria-label="MCP 协作图谱"
         onClick={() => onSelectScreen("graph")}
         className={btnCls(screen === "graph")}
       >
@@ -149,8 +149,8 @@ export const ActivityRail = memo(function ActivityRail({
         <button
           type="button"
           data-testid="rail-command-palette-btn"
-          title="快速跳转与命令 (⌘K / Ctrl+K)"
-          aria-label="快速跳转与命令"
+          title="命令面板 (⌘K)"
+          aria-label="命令面板"
           onClick={onOpenCommandPalette}
           className={btnCls(false)}
         >
@@ -163,7 +163,7 @@ export const ActivityRail = memo(function ActivityRail({
       <button
         type="button"
         data-testid="rail-connect-btn"
-        title="接入本机 / 远程 Agent (MCP + 原目录唤醒)"
+        title="接入远程 Agent"
         aria-label="接入远程 Agent"
         onClick={onOpenConnect}
         className={btnCls(false)}

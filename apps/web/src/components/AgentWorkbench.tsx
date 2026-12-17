@@ -1141,7 +1141,7 @@ const TranscriptView = memo(function TranscriptView({
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
-        该会话暂无可展示的对话记录（transcript 为空或尚未写入），运行中的输出会实时追加到这里。
+        还没有对话记录
       </div>
     );
   }
@@ -1532,7 +1532,7 @@ function RewindFilesControl({
       >
         <div className="text-[13.5px] font-semibold text-ink">回滚文件到快照 #{checkpointId} 之前</div>
         <p className="mt-1 text-2xs leading-relaxed text-ink-muted">
-          把这次消息之后改动的文件恢复到发送前的版本。对话内容保持不变。
+          恢复此次消息之后修改的文件，对话保留不变。
         </p>
 
         {phase === "preview" && (
