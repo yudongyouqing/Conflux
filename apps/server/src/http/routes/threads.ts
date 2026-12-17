@@ -58,6 +58,7 @@ import {
   detectLocalPreviewUrls,
   execWorkspaceCommand,
   listWorkspaceDirectory,
+  openDefaultSystemTerminal,
   readWorkspaceFile,
 } from "../../core/workspace-tools.js";
 import {
@@ -1566,6 +1567,16 @@ export function registerThreadRoutes(
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const result = await execWorkspaceCommand(thread.workdir, req.body?.command ?? "");
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/threads/:id/terminal/open-system",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = await openDefaultSystemTerminal(thread.workdir);
       return reply.send(result);
     },
   );
