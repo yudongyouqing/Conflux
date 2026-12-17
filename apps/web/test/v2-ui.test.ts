@@ -713,6 +713,7 @@ describe("Conflux v2 Web UI components", () => {
     const bar = view.getByTestId("macos-titlebar");
     assert.equal(bar.hasAttribute("data-tauri-drag-region"), true);
     assert.ok(bar.className.includes("cfx-titlebar-drag"));
+    assert.ok(bar.className.includes("h-10"));
     assert.ok(bar.className.includes("pl-20"));
     assert.match(bar.textContent ?? "", /Conflux — Mica Agent/);
   });
