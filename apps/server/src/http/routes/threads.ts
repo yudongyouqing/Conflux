@@ -1558,6 +1558,7 @@ export function registerThreadRoutes(
         limit: safeLimit,
       },
     );
+    coordinator?.markThreadActive(thread.id, res.next_cursor);
     // Keep SQLite FTS5 index warm incrementally for opened transcripts —
     // deferred off the response hot path (deduplicated per thread) so the
     // first byte tracks only the JSONL read, never indexing.

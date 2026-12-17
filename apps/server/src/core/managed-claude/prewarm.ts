@@ -98,6 +98,16 @@ export async function prewarmClaudeIdleProcess(
     prewarming = (async () => {
       const options: ClaudeSdkOptions = {
         settingSources: ["user", "project", "local"],
+        // Spawn-time CLI flags cannot be toggled retroactively via `claim()`;
+        // enable partial streaming & observability upfront so claimed spares
+        // stream token-by-token identically to cold-started Claude sessions.
+        includePartialMessages: true,
+        enableFileCheckpointing: true,
+        agentProgressSummaries: true,
+        forwardSubagentText: true,
+        perTaskStopAffordance: true,
+        promptSuggestions: true,
+        includeHookEvents: true,
         ...(validatedCwd ? { cwd: validatedCwd } : {}),
         ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
         ...(opts.executable?.trim() ? { pathToClaudeCodeExecutable: opts.executable.trim() } : {}),

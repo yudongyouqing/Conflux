@@ -3688,6 +3688,13 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
     {
       options: {
         settingSources: ["user", "project", "local"],
+        includePartialMessages: true,
+        enableFileCheckpointing: true,
+        agentProgressSummaries: true,
+        forwardSubagentText: true,
+        perTaskStopAffordance: true,
+        promptSuggestions: true,
+        includeHookEvents: true,
         cwd: existingCwd,
         model: "claude-opus-4-6",
         pathToClaudeCodeExecutable: "/usr/local/bin/claude",

@@ -140,6 +140,7 @@ export function registerFederationRoutes(
         { thread_id: thread.id, runtime: thread.runtime, transcript_path: thread.transcript_path ?? null },
         { cursor: Number.isFinite(cursor) && cursor > 0 ? cursor : 0, limit: Number.isFinite(limit) ? limit : 400 },
       );
+      getDiscoveryCoordinator(db)?.markThreadActive(thread.id, res.next_cursor);
       return reply.send(res);
     },
   );

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ManagedConnection, TurnAttachment } from "../managed/adapter.js";
-import { buildClaudeUserContent } from "./sdk-connection.js";
+import { buildClaudeUserContent, splitAssistantNotificationFrames } from "./sdk-connection.js";
 import {
   RPC_DEFAULT_TIMEOUT_MS,
   RPC_MAX_FRAME_BYTES,
@@ -335,10 +335,9 @@ export class ClaudeStreamConnection implements ManagedConnection {
 
     // 4. Streamed turn notifications (assistant / user tool_result / result / system)
     if (msg.type === "assistant") {
-      this.handlers.onNotification?.("claude/assistant", {
-        ...msg,
-        turnId: this.activeTurnId,
-      });
+      for (const frame of splitAssistantNotificationFrames(msg, this.activeTurnId)) {
+        this.handlers.onNotification?.("claude/assistant", frame);
+      }
       return;
     }
 

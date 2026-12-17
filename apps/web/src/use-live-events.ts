@@ -468,6 +468,8 @@ export function useLiveEvents(enabled = true): void {
           scheduleInvalidate(["workspace-tree"]);
           scheduleInvalidate(["graph"]);
           scheduleInvalidate(["mesh-calls"]);
+          scheduleInvalidate(["thread-events"]);
+          scheduleInvalidate(["thread-transcript"]);
         }
       };
       source.onerror = () => {
