@@ -9,8 +9,10 @@ import {
   GitPullRequest,
   Globe,
   Maximize2,
+  MessageSquareQuote,
   Minimize2,
   PanelRight,
+  Send,
   Terminal,
   Wrench,
   X,
@@ -51,9 +53,14 @@ import {
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
+import { SideQuestionPane, type SideQuestionEntry } from "./components/SideQuestionPane";
 import {
+  loadOverviewSectionPrefs,
+  saveOverviewSectionPrefs,
   WorkspaceOverviewPane,
   WorkspaceOverviewPopover,
+  type OverviewSectionId,
+  type OverviewSectionPrefs,
   type OverviewSubagentItem,
 } from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
@@ -99,7 +106,7 @@ const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
-type SidePanelTab = "overview" | WorkspaceToolTab;
+type SidePanelTab = "overview" | "btw" | WorkspaceToolTab;
 
 function loadInitialPanelOpen(): boolean {
   try {
@@ -160,6 +167,17 @@ export default function App() {
   const [panelExpanded, setPanelExpanded] = useState(false);
   const [sidePanelTab, setSidePanelTab] = useState<SidePanelTab>("overview");
   const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
+  const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
+    loadOverviewSectionPrefs(),
+  );
+  const [sideQuestionsByThread, setSideQuestionsByThread] = useState<
+    Record<string, SideQuestionEntry[]>
+  >({});
+  const [pendingBtwTrigger, setPendingBtwTrigger] = useState<{ id: number; question: string } | null>(
+    null,
+  );
+  const [maximizedPromptDraft, setMaximizedPromptDraft] = useState("");
+  const [maximizedPromptBusy, setMaximizedPromptBusy] = useState(false);
   const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
@@ -221,26 +239,67 @@ export default function App() {
     }
   }, [activeThreadId, threads]);
 
-  // Global ⌘B / Ctrl+B (sidebar), ⌘\ / Ctrl+\ (overview panel), and ⌘K / Ctrl+K (command palette)
+  // Global AGY-aligned shortcuts:
+  // - ⌘B / Ctrl+B: toggle left sidebar
+  // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel
+  // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab)
+  // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel
+  // - ⌘E / Ctrl+E: open Side Question (/btw)
+  // - ⌘K / Ctrl+K: command palette
   useEffect(() => {
+    const toggleSidePanel = () => {
+      setPanelOpenState((prev) => {
+        const next = !prev;
+        if (next) setOverviewPopoverOpen(false);
+        if (!next) setPanelExpanded(false);
+        try {
+          window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, next ? "side" : "top");
+        } catch {
+          // ignore storage quota failures
+        }
+        return next;
+      });
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
-      if (key === "b") {
+      if (key === "b" && e.shiftKey) {
+        e.preventDefault();
+        toggleSidePanel();
+      } else if (key === "b" && !e.altKey) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
       } else if (key === "\\") {
         e.preventDefault();
-        setPanelOpenState((prev) => {
-          const next = !prev;
-          if (!next) setPanelExpanded(false);
-          try {
-            window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, next ? "side" : "top");
-          } catch {
-            // ignore storage quota failures
+        toggleSidePanel();
+      } else if (key === "o" && e.altKey) {
+        e.preventDefault();
+        setPanelOpenState((isOpen) => {
+          if (isOpen) {
+            setSidePanelTab("overview");
+          } else {
+            setOverviewPopoverOpen((v) => !v);
           }
-          return next;
+          return isOpen;
         });
+      } else if (key === "m" && e.shiftKey) {
+        e.preventDefault();
+        setPanelOpenState((isOpen) => {
+          if (isOpen) setPanelExpanded((v) => !v);
+          return isOpen;
+        });
+      } else if (key === "e" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setScreen("workspace");
+        setSidePanelTab("btw");
+        setOverviewPopoverOpen(false);
+        setPanelOpenState(true);
+        try {
+          window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, "side");
+        } catch {
+          // ignore storage quota failures
+        }
+        setPendingBtwTrigger({ id: Date.now(), question: "" });
       } else if (key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -248,7 +307,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [setScreen]);
 
   const handleStartSplitResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !splitContainerRef.current) return;
@@ -608,14 +667,63 @@ export default function App() {
     void qc.invalidateQueries({ queryKey: ["graph"] });
   };
 
-  const handleSendPromptToActiveAgent = async (promptText: string) => {
+  const handleToggleOverviewSection = useCallback((id: OverviewSectionId) => {
+    setOverviewSectionPrefs((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      saveOverviewSectionPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenSideQuestion = useCallback(
+    (question = "") => {
+      openPanelToTab("btw");
+      setPendingBtwTrigger({ id: Date.now(), question });
+    },
+    [openPanelToTab],
+  );
+
+  const handleStopOverviewTask = useCallback(
+    async (taskId: string) => {
+      if (!activeThread) return;
+      await api.stopThreadTask(activeThread.id, taskId);
+      void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
+    },
+    [activeThread, qc],
+  );
+
+  const handlePromoteSideQuestion = useCallback(
+    async (question: string, answer: string) => {
+      if (!activeThread) return;
+      const created = await api.createThread({
+        runtime: activeThread.runtime,
+        workdir: activeThread.workdir,
+        name: question.slice(0, 48),
+        approval_mode: activeThread.approval_mode ?? "ask",
+        use_worktree: false,
+      });
+      await api.sendPrompt(created.thread.id, {
+        prompt: `继续讨论刚才的旁路问题：\n\n问题：${question}\n\n已有结论：\n${answer}`,
+        delivery_mode: "queue",
+      });
+      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      handleEnterWorkspace(created.thread.id);
+      setPanelOpen(false);
+    },
+    [activeThread, handleEnterWorkspace, qc, setPanelOpen],
+  );
+
+  const handleSendPromptToActiveAgent = async (
+    promptText: string,
+    opts?: { keepExpanded?: boolean },
+  ) => {
     if (!activeThread || !promptText.trim()) return;
     if (activeThread.kind === "external") {
       await api.createMeshCall({ to_thread: activeThread.id, question: promptText.trim() });
     } else {
       await api.sendPrompt(activeThread.id, { prompt: promptText.trim(), delivery_mode: "queue" });
     }
-    if (panelExpanded) setPanelExpanded(false);
+    if (panelExpanded && !opts?.keepExpanded) setPanelExpanded(false);
     void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-events", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
@@ -683,6 +791,7 @@ export default function App() {
     { id: "term", label: "终端", icon: Terminal },
     { id: "files", label: "文件", icon: Folder },
     { id: "preview", label: `预览${previewPortLabel}`, icon: Globe },
+    { id: "btw", label: "/btw", icon: MessageSquareQuote },
   ];
 
   const prChecksSummary = useMemo(() => {
@@ -873,7 +982,7 @@ export default function App() {
                 type="button"
                 data-testid="overview-popover-btn"
                 aria-expanded={overviewPopoverOpen}
-                title="快速预览 Overview（Review / Files / Terminal / PR / 任务）"
+                title={`切换 Overview 浮层 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
                 onClick={() => setOverviewPopoverOpen((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
                   overviewPopoverOpen
@@ -895,8 +1004,8 @@ export default function App() {
               aria-pressed={panelOpen}
               title={
                 panelOpen
-                  ? `收起右侧面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
-                  : `展开右侧分屏面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
+                  ? `收起右侧面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
+                  : `展开右侧分屏面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
               }
               onClick={() => handleTogglePanel()}
               className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
@@ -1022,6 +1131,7 @@ export default function App() {
                       }
                       onSelectThread={handleEnterWorkspace}
                       onOpenGraph={() => setScreen("graph")}
+                      onAskSideQuestion={handleOpenSideQuestion}
                       forkModalOpen={forkModalOpen}
                       onSetForkModalOpen={setForkModalOpen}
                       hidden={panelOpen && panelExpanded}
@@ -1063,7 +1173,7 @@ export default function App() {
                       isResizingSplit ? "is-resizing" : ""
                     }`}
                   >
-                    <div className="cfx-split-right-inner flex min-h-0 flex-1 flex-col">
+                    <div className="cfx-split-right-inner relative flex min-h-0 flex-1 flex-col">
                     <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-2">
                       <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
                         {panelTabDefs.map((tab) => {
@@ -1092,7 +1202,11 @@ export default function App() {
                           type="button"
                           data-testid="panel-expand-btn"
                           aria-pressed={panelExpanded}
-                          title={panelExpanded ? "恢复并排分屏" : "全屏展开面板"}
+                          title={
+                            panelExpanded
+                              ? `恢复并排分屏 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
+                              : `全屏展开面板 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
+                          }
                           onClick={() => setPanelExpanded((v) => !v)}
                           className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
                         >
@@ -1105,7 +1219,7 @@ export default function App() {
                         <button
                           type="button"
                           data-testid="panel-close-btn"
-                          title={`收起面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`}
+                          title={`收起面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`}
                           onClick={() => handleTogglePanel(false)}
                           className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
                         >
@@ -1122,18 +1236,40 @@ export default function App() {
                         behind={gitStatus.data?.behind}
                         isGitRepo={gitStatus.data?.is_git_repo}
                         gitFiles={gitStatus.data?.files ?? []}
+                        totalAdditions={gitStatus.data?.total_additions}
+                        totalDeletions={gitStatus.data?.total_deletions}
                         pr={prDetail.data?.pr}
                         pulls={pullsQuery.data?.pulls}
                         subagents={overviewSubagents}
                         backgroundTasks={overviewBackgroundTasks}
                         previewPortLabel={previewPortLabel}
+                        sectionPrefs={overviewSectionPrefs}
+                        onToggleSection={handleToggleOverviewSection}
                         onSelectTool={(tool) => setSidePanelTab(tool)}
+                        onOpenSideQuestion={() => handleOpenSideQuestion()}
+                        onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
                         onSelectThread={handleEnterWorkspace}
                         onOpenGraph={() => setScreen("graph")}
                       />
                     )}
 
-                    {panelOpen && sidePanelTab !== "overview" && (
+                    {panelOpen && sidePanelTab === "btw" && (
+                      <SideQuestionPane
+                        thread={activeThread}
+                        entries={sideQuestionsByThread[activeThread.id] ?? []}
+                        onEntriesChange={(updater) =>
+                          setSideQuestionsByThread((prev) => ({
+                            ...prev,
+                            [activeThread.id]: updater(prev[activeThread.id] ?? []),
+                          }))
+                        }
+                        pendingTrigger={pendingBtwTrigger}
+                        onConsumeTrigger={() => setPendingBtwTrigger(null)}
+                        onPromoteToThread={handlePromoteSideQuestion}
+                      />
+                    )}
+
+                    {panelOpen && sidePanelTab !== "overview" && sidePanelTab !== "btw" && (
                       <WorkspaceToolPane
                         key={activeThread.id}
                         thread={activeThread}
@@ -1144,6 +1280,77 @@ export default function App() {
                         micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
+                    )}
+
+                    {/* AGY-style floating composer & status pill when the side panel is maximized */}
+                    {panelOpen && panelExpanded && sidePanelTab !== "btw" && (
+                      <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
+                        <form
+                          data-testid="maximized-composer-pill"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const text = maximizedPromptDraft.trim();
+                            if (!text || maximizedPromptBusy) return;
+                            setMaximizedPromptDraft("");
+                            setMaximizedPromptBusy(true);
+                            void handleSendPromptToActiveAgent(text, { keepExpanded: true }).finally(
+                              () => setMaximizedPromptBusy(false),
+                            );
+                          }}
+                          className="cfx-glass-overlay pointer-events-auto flex w-full max-w-[540px] items-center gap-2 rounded-full border border-line-strong/80 px-3 py-1.5 shadow-raised"
+                        >
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              (activeThread.pending_approvals ?? 0) > 0 ||
+                              activeThread.state === "waiting_approval"
+                                ? "bg-warning"
+                                : activeThread.state === "running"
+                                  ? "bg-success animate-pulse"
+                                  : activeThread.live
+                                    ? "bg-success"
+                                    : "bg-ink-faint/60"
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="shrink-0 text-2xs font-medium text-ink-muted">
+                            {(activeThread.pending_approvals ?? 0) > 0 ||
+                            activeThread.state === "waiting_approval"
+                              ? "待审批"
+                              : activeThread.state === "running"
+                                ? "运行中"
+                                : "就绪"}
+                          </span>
+                          <input
+                            type="text"
+                            data-testid="maximized-composer-input"
+                            aria-label="在全屏面板中继续发送消息"
+                            placeholder={`给 ${activeThread.name} 发消息…`}
+                            value={maximizedPromptDraft}
+                            disabled={maximizedPromptBusy}
+                            onChange={(e) => setMaximizedPromptDraft(e.target.value)}
+                            className="h-7 min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            data-testid="maximized-composer-send-btn"
+                            disabled={maximizedPromptBusy || !maximizedPromptDraft.trim()}
+                            aria-label="发送消息"
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-40"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="maximized-restore-chat-btn"
+                            title="恢复并排对话视图"
+                            onClick={() => setPanelExpanded(false)}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-elev/80 px-2.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                          >
+                            <Minimize2 className="h-3 w-3" />
+                            <span>对话</span>
+                          </button>
+                        </form>
+                      </div>
                     )}
                     </div>
                   </div>
@@ -1333,6 +1540,7 @@ export default function App() {
             sidebarCollapsed={sidebarCollapsed}
             onSelectThread={handleEnterWorkspace}
             onSelectTool={handleSelectToolFromPalette}
+            onOpenSideQuestion={() => handleOpenSideQuestion()}
             onSelectScreen={setScreen}
             onOpenNewWorkspace={() => setNewWsModal({ open: true })}
             onOpenConnect={() => setConnectOpen(true)}
@@ -1356,12 +1564,18 @@ export default function App() {
           behind={gitStatus.data?.behind}
           isGitRepo={gitStatus.data?.is_git_repo}
           gitFiles={gitStatus.data?.files ?? []}
+          totalAdditions={gitStatus.data?.total_additions}
+          totalDeletions={gitStatus.data?.total_deletions}
           pr={prDetail.data?.pr}
           pulls={pullsQuery.data?.pulls}
           subagents={overviewSubagents}
           backgroundTasks={overviewBackgroundTasks}
           previewPortLabel={previewPortLabel}
+          sectionPrefs={overviewSectionPrefs}
+          onToggleSection={handleToggleOverviewSection}
           onSelectTool={(tool) => openPanelToTab(tool)}
+          onOpenSideQuestion={() => handleOpenSideQuestion()}
+          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
           onSelectThread={handleEnterWorkspace}
           onOpenGraph={() => {
             setOverviewPopoverOpen(false);

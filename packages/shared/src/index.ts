@@ -1386,6 +1386,8 @@ export interface ThreadAttachmentUploadResponse {
   attachments: PromptAttachment[];
 }
 
+export type GitReviewScope = "uncommitted" | "branch" | "agent";
+
 export interface GitFileChange {
   path: string;
   status: "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
@@ -1401,6 +1403,10 @@ export interface GitStatusResponse {
   worktree_path: string | null;
   dirty: boolean;
   files: GitFileChange[];
+  scope?: GitReviewScope;
+  compare_base?: string | null;
+  total_additions?: number;
+  total_deletions?: number;
   ahead?: number;
   behind?: number;
   gh_available?: boolean;
@@ -1410,6 +1416,21 @@ export interface GitDiffResponse {
   path: string | null;
   diff: string;
   truncated: boolean;
+  scope?: GitReviewScope;
+}
+
+export interface ThreadSideQuestionRequest {
+  question: string;
+}
+
+export interface ThreadSideQuestionResponse {
+  ok: boolean;
+  thread_id: string;
+  runtime: RuntimeId;
+  question: string;
+  answer: string;
+  duration_ms: number;
+  model?: string | null;
 }
 
 export interface GitMergeResult {

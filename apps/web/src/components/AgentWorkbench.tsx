@@ -109,6 +109,8 @@ interface AgentWorkbenchProps {
   forkModalOpen: boolean;
   onSetForkModalOpen: (open: boolean) => void;
   onCheckpointRollback?: (checkpointId: number) => Promise<void>;
+  /** Intercepts `/btw <question>` to answer a read-only side question without interrupting the main turn. */
+  onAskSideQuestion?: (question: string) => void;
   hidden?: boolean;
 }
 
@@ -1616,6 +1618,7 @@ export function AgentWorkbench({
   onOpenGraph,
   forkModalOpen,
   onSetForkModalOpen,
+  onAskSideQuestion,
   hidden = false,
 }: AgentWorkbenchProps) {
   const qc = useQueryClient();
@@ -1925,7 +1928,20 @@ export function AgentWorkbench({
 
   const slashMatches = useMemo(() => {
     if (slashQuery === null) return [];
-    const list = commandsQuery.data?.commands ?? [];
+    const rawList = commandsQuery.data?.commands ?? [];
+    const hasBtw = rawList.some((c) => c.name.toLowerCase() === "btw");
+    const list =
+      onAskSideQuestion && !hasBtw
+        ? [
+            {
+              name: "btw",
+              description: "只读旁路提问（不打断当前回合，不写入主对话）",
+              argument_hint: "<问题>",
+              source: "host" as const,
+            },
+            ...rawList,
+          ]
+        : rawList;
     const needle = slashQuery.trim().toLowerCase();
     if (!needle) return list;
     const rank = (cmd: (typeof list)[number]) => {
@@ -1941,7 +1957,7 @@ export function AgentWorkbench({
       .filter((entry) => entry.score < 99)
       .sort((a, b) => a.score - b.score)
       .map((entry) => entry.cmd);
-  }, [commandsQuery.data?.commands, slashQuery]);
+  }, [commandsQuery.data?.commands, onAskSideQuestion, slashQuery]);
 
   const handlePromptChange = (val: string) => {
     setPrompt(val);
@@ -2025,6 +2041,12 @@ export function AgentWorkbench({
       if (slashExec) {
         const cmdName = slashExec[1].toLowerCase();
         const cmdArgs = (slashExec[2] ?? "").trim();
+        if (cmdName === "btw" && onAskSideQuestion) {
+          setPrompt("");
+          setSlashQuery(null);
+          onAskSideQuestion(cmdArgs);
+          return;
+        }
         if (cmdName === "export") {
           setPrompt("");
           setSlashQuery(null);

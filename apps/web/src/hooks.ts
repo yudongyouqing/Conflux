@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   AgentThread,
+  GitReviewScope,
   MicaScreenFrame,
   ToolApprovalDecision,
   ToolPolicyUpdateRequest,
@@ -104,21 +105,36 @@ export function useThreadEvents(threadId: string | null) {
   });
 }
 
-export function useThreadGitStatus(threadId: string | null) {
+export function useThreadGitStatus(
+  threadId: string | null,
+  scope: GitReviewScope = "uncommitted",
+) {
   const refetchInterval = useAdaptiveRefetchInterval(30_000, 10_000);
+  const queryKey =
+    scope === "uncommitted"
+      ? ["thread-git-status", threadId]
+      : ["thread-git-status", threadId, scope];
   return useQuery({
-    queryKey: ["thread-git-status", threadId],
-    queryFn: () => api.getGitStatus(threadId!),
+    queryKey,
+    queryFn: () => api.getGitStatus(threadId!, scope),
     enabled: Boolean(threadId),
     staleTime: 30_000,
     refetchInterval,
   });
 }
 
-export function useThreadGitDiff(threadId: string | null, filePath: string | null) {
+export function useThreadGitDiff(
+  threadId: string | null,
+  filePath: string | null,
+  scope: GitReviewScope = "uncommitted",
+) {
+  const queryKey =
+    scope === "uncommitted"
+      ? ["thread-git-diff", threadId, filePath]
+      : ["thread-git-diff", threadId, filePath, scope];
   return useQuery({
-    queryKey: ["thread-git-diff", threadId, filePath],
-    queryFn: () => api.getGitDiff(threadId!, filePath),
+    queryKey,
+    queryFn: () => api.getGitDiff(threadId!, filePath, scope),
     enabled: Boolean(threadId),
   });
 }

@@ -21,6 +21,7 @@ import {
   type GitDiffResponse,
   type GitMergeResult,
   type GitPushResult,
+  type GitReviewScope,
   type GitStatusResponse,
   type Graph,
   type HandoffResult,
@@ -132,6 +133,7 @@ import {
   type ThreadRewindFilesRequest,
   type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadSideQuestionResponse,
   type ThreadStopTaskResponse,
   type ThreadTranscriptResponse,
   type SubagentMessagesResponse,
@@ -672,11 +674,22 @@ export const api = {
     ),
 
   // Workspace Git & PR
-  getGitStatus: (threadId: string) => request<GitStatusResponse>(`/threads/${threadId}/git/status`),
-  getGitDiff: (threadId: string, path?: string | null) =>
-    request<GitDiffResponse>(
-      `/threads/${threadId}/git/diff${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+  getGitStatus: (threadId: string, scope: GitReviewScope = "uncommitted") =>
+    request<GitStatusResponse>(
+      `/threads/${threadId}/git/status${scope !== "uncommitted" ? `?scope=${encodeURIComponent(scope)}` : ""}`,
     ),
+  getGitDiff: (threadId: string, path?: string | null, scope: GitReviewScope = "uncommitted") => {
+    const qs = new URLSearchParams();
+    if (path) qs.set("path", path);
+    if (scope !== "uncommitted") qs.set("scope", scope);
+    const suffix = qs.toString();
+    return request<GitDiffResponse>(`/threads/${threadId}/git/diff${suffix ? `?${suffix}` : ""}`);
+  },
+  askSideQuestion: (threadId: string, question: string) =>
+    request<ThreadSideQuestionResponse>(`/threads/${threadId}/side-question`, {
+      method: "POST",
+      body: JSON.stringify({ question }),
+    }),
   stageGitFiles: (threadId: string, body: { paths?: string[]; staged: boolean }) =>
     request<GitStatusResponse>(`/threads/${threadId}/git/stage`, {
       method: "POST",

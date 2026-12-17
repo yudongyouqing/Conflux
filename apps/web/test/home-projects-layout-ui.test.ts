@@ -964,4 +964,244 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.equal(wsSidebar.className.includes("is-collapsed"), false);
     });
   });
+
+  it("AGY Side Panel parity: Overview stats & customize sections, task stop, maximized pill, 3-scope Git Review, and /btw", async () => {
+    const project = makeProject();
+    const thread = makeThread({
+      id: "thr-1",
+      name: "AGY Parity Session",
+      state: "running",
+      worktree_branch: "feat/515-agy-panel-review-btw",
+      base_branch: "dev",
+    });
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [{ runtime: "claude", available: true, binary: "claude", models: [] }],
+    };
+
+    const requestedGitScopes: string[] = [];
+    const stoppedTaskIds: string[] = [];
+    const sentPrompts: string[] = [];
+    const sideQuestions: string[] = [];
+    let promotedTitle = "";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) {
+        const parsed = new URL(url, "http://localhost:3120");
+        const scope = parsed.searchParams.get("scope") ?? "uncommitted";
+        requestedGitScopes.push(scope);
+        const files =
+          scope === "branch"
+            ? [
+                { path: "src/branch-only.ts", status: "M", staged: false, additions: 20, deletions: 5 },
+                { path: "src/a.ts", status: "M", staged: false, additions: 12, deletions: 4 },
+              ]
+            : scope === "agent"
+              ? [{ path: "src/agent-edit.ts", status: "M", staged: false, additions: 8, deletions: 1 }]
+              : [{ path: "src/a.ts", status: "M", staged: false, additions: 12, deletions: 4 }];
+        const totalAdd = files.reduce((s, f) => s + f.additions, 0);
+        const totalDel = files.reduce((s, f) => s + f.deletions, 0);
+        return jsonRes({
+          is_git_repo: true,
+          branch: "feat/515-agy-panel-review-btw",
+          ahead: 1,
+          behind: 0,
+          scope,
+          compare_base: "dev",
+          total_additions: totalAdd,
+          total_deletions: totalDel,
+          files,
+        });
+      }
+      if (url.includes("/git/diff")) {
+        return jsonRes({ diff: "@@ -1 +1 @@\n-old\n+new\n", truncated: false, scope: "uncommitted" });
+      }
+      if (url.includes("/git/pulls")) {
+        return jsonRes({
+          pulls: [
+            {
+              number: 515,
+              title: "feat: AGY panel parity",
+              state: "OPEN",
+              head_ref: "feat/515-agy-panel-review-btw",
+              base_ref: "dev",
+              url: "https://github.com/example/repo/pull/515",
+            },
+          ],
+        });
+      }
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/threads/thr-1/tasks/task-bg-1/stop") && method === "POST") {
+        stoppedTaskIds.push("task-bg-1");
+        return jsonRes({ ok: true });
+      }
+      if (url.includes("/threads/thr-1/side-question") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { question: string };
+        sideQuestions.push(body.question);
+        return jsonRes({
+          ok: true,
+          thread_id: "thr-1",
+          runtime: "claude",
+          question: body.question,
+          answer: `Answer for ${body.question}`,
+          duration_ms: 42,
+          model: "claude-sonnet-4-6",
+        });
+      }
+      if (url.includes("/threads/thr-1/prompt") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { prompt: string };
+        sentPrompts.push(body.prompt);
+        return jsonRes({ ok: true, run: null });
+      }
+      if (url.endsWith("/threads") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { name: string };
+        promotedTitle = body.name;
+        return jsonRes({
+          thread: makeThread({ id: "thr-promoted", name: body.name, state: "idle" }),
+        }, 201);
+      }
+      if (url.includes("/threads/thr-promoted/prompt") && method === "POST") {
+        return jsonRes({ ok: true, run: null });
+      }
+      if (url.includes("/threads/thr-1/events")) {
+        return jsonRes({
+          events: [
+            {
+              id: 1,
+              thread_id: "thr-1",
+              run_id: "run-1",
+              type: "status",
+              created_at: "2026-12-17T01:00:00Z",
+              payload: {
+                kind: "task_started",
+                task_id: "task-bg-1",
+                description: "Running vitest watch",
+                task_type: "shell",
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes("/threads/thr-1")) {
+        return jsonRes({
+          thread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+          background_tasks: [
+            {
+              task_id: "task-bg-1",
+              description: "Running vitest watch",
+              status: "running",
+              task_type: "shell",
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-top-tabstrip").textContent?.includes("AGY Parity Session"));
+    });
+
+    // 1. Open Side Panel via Ctrl+Shift+B and check Overview +add -del stats, Customize Sections, and Stop Task
+    fireEvent.keyDown(window, { key: "B", ctrlKey: true, shiftKey: true });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-overview-pane"));
+      assert.match(view.getByTestId("overview-review-line-stats").textContent ?? "", /\+12.*-4/);
+      assert.ok(view.getByTestId("overview-section-pulls"));
+      assert.ok(view.getByTestId("overview-stop-task-task-bg-1"));
+    });
+
+    // Customize Sections hides Pull Requests and persists to localStorage
+    fireEvent.click(view.getByTestId("overview-pane-customize-btn"));
+    fireEvent.click(view.getByTestId("overview-pane-section-toggle-pulls"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("overview-section-pulls"), null);
+    });
+    assert.equal(JSON.parse(dom.window.localStorage.getItem("conflux.overview-sections") ?? "{}").pulls, false);
+
+    // Stop running Background Task from Overview
+    fireEvent.click(view.getByTestId("overview-stop-task-task-bg-1"));
+    await waitFor(() => {
+      assert.deepEqual(stoppedTaskIds, ["task-bg-1"]);
+    });
+
+    // 2. Maximize panel via Ctrl+Shift+M -> floating composer pill appears and sends prompt without collapsing
+    fireEvent.keyDown(window, { key: "M", ctrlKey: true, shiftKey: true });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("maximized-composer-pill"));
+    });
+    fireEvent.change(view.getByTestId("maximized-composer-input"), {
+      target: { value: "Follow-up from maximized view" },
+    });
+    fireEvent.click(view.getByTestId("maximized-composer-send-btn"));
+    await waitFor(() => {
+      assert.deepEqual(sentPrompts, ["Follow-up from maximized view"]);
+    });
+    // Still maximized after sending
+    assert.ok(view.getByTestId("maximized-composer-pill"));
+
+    // 3. Switch to Review (Git) tab and verify 3 scopes (Uncommitted -> Branch -> Agent Edits)
+    fireEvent.click(view.getByTestId("split-tab-git"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("git-review-scope-bar"));
+      assert.ok(view.getByTestId("git-commit-input"));
+    });
+
+    fireEvent.click(view.getByTestId("git-scope-branch"));
+    await waitFor(() => {
+      assert.ok(requestedGitScopes.includes("branch"));
+      assert.equal(view.queryByTestId("git-commit-input"), null, "Commit controls must hide outside Uncommitted");
+    });
+
+    fireEvent.click(view.getByTestId("git-scope-agent"));
+    await waitFor(() => {
+      assert.ok(requestedGitScopes.includes("agent"));
+      assert.equal(view.queryByTestId("git-commit-input"), null);
+    });
+
+    // 4. Open /btw Side Question via Ctrl+E, submit question, verify answer and 1-click promote
+    fireEvent.keyDown(window, { key: "e", ctrlKey: true });
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-side-question-pane"));
+    });
+    fireEvent.change(view.getByTestId("btw-input"), {
+      target: { value: "Explain the cache TTL" },
+    });
+    fireEvent.click(view.getByTestId("btw-send-btn"));
+    await waitFor(() => {
+      assert.deepEqual(sideQuestions, ["Explain the cache TTL"]);
+      assert.match(view.getByTestId("btw-entry").textContent ?? "", /Answer for Explain the cache TTL/);
+    });
+
+    fireEvent.click(view.getByTestId("btw-promote-btn"));
+    await waitFor(() => {
+      assert.equal(promotedTitle, "Explain the cache TTL");
+    });
+  });
 });
