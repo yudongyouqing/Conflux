@@ -480,6 +480,24 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
           is_git_repo: true,
         });
       }
+      if (url.includes("/git/pulls")) {
+        return jsonRes({
+          directory: "/Users/dev/code/Conflux",
+          pulls: [
+            {
+              number: 512,
+              title: "refactor(web): AGY overview panel",
+              state: "OPEN",
+              url: "https://github.com/example/repo/pull/512",
+              headRefName: "refactor/511",
+              baseRefName: "dev",
+              isDraft: false,
+              updatedAt: "2026-12-17T03:00:00Z",
+            },
+          ],
+          more: false,
+        });
+      }
       if (url.includes("/git/pr")) return jsonRes({ pr: null });
       if (url.includes("/threads/thr-1/events")) return jsonRes({ events: [] });
       if (url.includes("/threads/thr-1")) {
@@ -492,6 +510,7 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
 
     await waitFor(() => {
       assert.ok(view.getByTestId("split-toggle-btn"));
+      assert.ok(view.getByTestId("overview-popover-btn"));
     });
 
     // Single-row chrome: no Row-2 tool strip or per-tab split buttons; right overview panel starts closed.
@@ -507,8 +526,14 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.equal(view.queryByTestId("rail-home-btn"), null);
     assert.equal(view.queryByTestId("rail-history-btn"), null);
 
-    // Open AGY-style Overview Panel via top-right toggle button
-    fireEvent.click(view.getByTestId("split-toggle-btn"));
+    // Floating compact Overview popover (AGY Image 2): opens below top-right toggle and lists PRs + tools.
+    fireEvent.click(view.getByTestId("overview-popover-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-overview-popover"));
+      assert.match(view.getByTestId("workspace-overview-popover").textContent ?? "", /#512/);
+    });
+    // Dock straight into full Overview panel (AGY Image 1) from popover header
+    fireEvent.click(view.getByTestId("overview-popover-dock-btn"));
     await waitFor(() => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
       assert.ok(view.getByTestId("workspace-overview-pane"));
@@ -520,7 +545,13 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.ok(view.getByTestId("split-tab-term"));
     await waitFor(() => {
       assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /apps\/web\/src\/App\.tsx/);
+      assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /#512/);
     });
+    // Search pill filters Overview items live
+    fireEvent.change(view.getByTestId("overview-search-input"), { target: { value: "App.tsx" } });
+    assert.match(view.getByTestId("workspace-overview-pane").textContent ?? "", /apps\/web\/src\/App\.tsx/);
+    assert.doesNotMatch(view.getByTestId("workspace-overview-pane").textContent ?? "", /#512/);
+    fireEvent.change(view.getByTestId("overview-search-input"), { target: { value: "" } });
 
     // Expand panel to full width and restore
     fireEvent.click(view.getByTestId("panel-expand-btn"));

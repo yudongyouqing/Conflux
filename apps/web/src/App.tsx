@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
@@ -26,6 +26,7 @@ import {
   useMicaDomains,
   useNetworkInfo,
   usePluginInventory,
+  useThreadDetail,
   useThreadGitStatus,
   useThreadPrDetail,
   useToolApprovals,
@@ -50,7 +51,11 @@ import {
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
-import { WorkspaceOverviewPane } from "./components/WorkspaceOverviewPane";
+import {
+  WorkspaceOverviewPane,
+  WorkspaceOverviewPopover,
+  type OverviewSubagentItem,
+} from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { sessionPr } from "./components/SessionRow";
@@ -154,6 +159,8 @@ export default function App() {
   const [panelOpen, setPanelOpenState] = useState<boolean>(() => loadInitialPanelOpen());
   const [panelExpanded, setPanelExpanded] = useState(false);
   const [sidePanelTab, setSidePanelTab] = useState<SidePanelTab>("overview");
+  const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
+  const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -300,7 +307,8 @@ export default function App() {
 
   // Debounce secondary Git/PR subprocess queries when rapidly switching chats
   // with the Overview / Git panel closed so they never contend with first-frame paint.
-  const gitPaneVisible = panelOpen && (sidePanelTab === "git" || sidePanelTab === "overview");
+  const overviewVisible = overviewPopoverOpen || (panelOpen && sidePanelTab === "overview");
+  const gitPaneVisible = overviewVisible || (panelOpen && sidePanelTab === "git");
   const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
     activeThread?.id ?? null,
   );
@@ -316,6 +324,14 @@ export default function App() {
 
   const gitStatus = useThreadGitStatus(deferredMetaThreadId);
   const prDetail = useThreadPrDetail(deferredMetaThreadId);
+  const activeThreadDetail = useThreadDetail(screen === "workspace" ? (activeThread?.id ?? null) : null);
+  const pullsQuery = useQuery({
+    queryKey: ["thread-pulls", activeThread?.id ?? null],
+    queryFn: () => api.listPulls(activeThread!.id, 8),
+    enabled: Boolean(activeThread && !activeIsRemote && overviewVisible),
+    staleTime: 30_000,
+    retry: false,
+  });
 
   // Background-warm the top 3 live/recent threads once workspace-tree lands so
   // the user's first clicks open from memory with 0ms wait.
@@ -476,6 +492,7 @@ export default function App() {
 
   const setPanelOpen = useCallback((nextOpen: boolean) => {
     setPanelOpenState(nextOpen);
+    if (nextOpen) setOverviewPopoverOpen(false);
     if (!nextOpen) setPanelExpanded(false);
     try {
       window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, nextOpen ? "side" : "top");
@@ -608,26 +625,49 @@ export default function App() {
     openPanelToTab(tool);
   };
 
-  const overviewRelatedCalls = useMemo(() => {
+  const overviewSubagents = useMemo<OverviewSubagentItem[]>(() => {
     if (!activeThread) return [];
-    const byId = new Map(threads.map((t) => [t.id, t.name]));
-    return allCalls
-      .filter((c) => c.from_session === activeThread.id || c.to_session === activeThread.id)
-      .map((c) => {
-        const isOutgoing = c.from_session === activeThread.id;
-        const partnerId = isOutgoing ? c.to_session : c.from_session;
-        const partnerName =
-          (isOutgoing ? c.to_name : c.from_name) || byId.get(partnerId) || partnerId.slice(0, 8);
-        return {
-          id: c.id,
-          partnerId,
-          partnerName,
-          status: c.status,
-          hop: c.hop_count,
-          question: c.question,
-        };
+    const items: OverviewSubagentItem[] = [];
+    const seen = new Set<string>();
+    const byId = new Map(threads.map((t) => [t.id, t]));
+    for (const t of threads) {
+      if (t.origin !== "delegated" || t.id === activeThread.id) continue;
+      seen.add(t.id);
+      items.push({
+        id: `delegated:${t.id}`,
+        name: t.name,
+        status:
+          t.state === "running"
+            ? "running"
+            : t.state === "waiting_approval"
+              ? "waiting"
+              : "completed",
+        subtitle: "委派",
+        threadId: t.id,
       });
+    }
+    for (const c of allCalls) {
+      if (c.from_session !== activeThread.id && c.to_session !== activeThread.id) continue;
+      const isOutgoing = c.from_session === activeThread.id;
+      const partnerId = isOutgoing ? c.to_session : c.from_session;
+      if (seen.has(partnerId)) continue;
+      seen.add(partnerId);
+      const partnerThread = byId.get(partnerId);
+      const partnerName =
+        (isOutgoing ? c.to_name : c.from_name) || partnerThread?.name || partnerId.slice(0, 8);
+      const isActiveCall =
+        c.status === "pending" || c.status === "seen" || c.status === "awaiting_approval";
+      items.push({
+        id: `call:${c.id}`,
+        name: partnerName,
+        status: isActiveCall ? "running" : "completed",
+        subtitle: isActiveCall ? `hop ${c.hop_count}` : undefined,
+        threadId: partnerId,
+      });
+    }
+    return items;
   }, [activeThread, allCalls, threads]);
+  const overviewBackgroundTasks = activeThreadDetail.data?.background_tasks ?? [];
 
   const panelTabDefs: Array<{
     id: SidePanelTab;
@@ -827,14 +867,36 @@ export default function App() {
               </button>
             )}
 
+            {!panelOpen && (
+              <button
+                ref={overviewBtnRef}
+                type="button"
+                data-testid="overview-popover-btn"
+                aria-expanded={overviewPopoverOpen}
+                title="快速预览 Overview（Review / Files / Terminal / PR / 任务）"
+                onClick={() => setOverviewPopoverOpen((v) => !v)}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+                  overviewPopoverOpen
+                    ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                    : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5" />
+                <span>概览</span>
+                {changedCount > 0 && (
+                  <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="split-toggle-btn"
               aria-pressed={panelOpen}
               title={
                 panelOpen
-                  ? `收起概览面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
-                  : `打开概览与工具面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
+                  ? `收起右侧面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
+                  : `展开右侧分屏面板 (${isMacDesktop ? "⌘\\" : "Ctrl+\\"})`
               }
               onClick={() => handleTogglePanel()}
               className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
@@ -844,10 +906,7 @@ export default function App() {
               }`}
             >
               <PanelRight className="h-3.5 w-3.5" />
-              <span>概览</span>
-              {!panelOpen && changedCount > 0 && (
-                <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
-              )}
+              <span>分屏</span>
             </button>
           </div>
         )}
@@ -1064,7 +1123,9 @@ export default function App() {
                         isGitRepo={gitStatus.data?.is_git_repo}
                         gitFiles={gitStatus.data?.files ?? []}
                         pr={prDetail.data?.pr}
-                        relatedCalls={overviewRelatedCalls}
+                        pulls={pullsQuery.data?.pulls}
+                        subagents={overviewSubagents}
+                        backgroundTasks={overviewBackgroundTasks}
                         previewPortLabel={previewPortLabel}
                         onSelectTool={(tool) => setSidePanelTab(tool)}
                         onSelectThread={handleEnterWorkspace}
@@ -1282,6 +1343,32 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {activeThread && screen === "workspace" && !panelOpen && (
+        <WorkspaceOverviewPopover
+          open={overviewPopoverOpen}
+          onClose={() => setOverviewPopoverOpen(false)}
+          anchorRef={overviewBtnRef}
+          onOpenFullPanel={() => openPanelToTab("overview")}
+          thread={activeThread}
+          branch={headerBranch}
+          ahead={gitStatus.data?.ahead}
+          behind={gitStatus.data?.behind}
+          isGitRepo={gitStatus.data?.is_git_repo}
+          gitFiles={gitStatus.data?.files ?? []}
+          pr={prDetail.data?.pr}
+          pulls={pullsQuery.data?.pulls}
+          subagents={overviewSubagents}
+          backgroundTasks={overviewBackgroundTasks}
+          previewPortLabel={previewPortLabel}
+          onSelectTool={(tool) => openPanelToTab(tool)}
+          onSelectThread={handleEnterWorkspace}
+          onOpenGraph={() => {
+            setOverviewPopoverOpen(false);
+            setScreen("graph");
+          }}
+        />
+      )}
     </div>
   );
 }
