@@ -189,6 +189,7 @@ export function defaultClaudeLaunch(
     "stream-json",
     "--output-format",
     "stream-json",
+    "--include-partial-messages",
     "--verbose",
     "--permission-prompts",
     "host",

@@ -689,8 +689,14 @@ export class DiscoveryCoordinator {
   }
 
   /** Register interest in a thread's transcript tail (HTTP read or takeover). */
-  markThreadActive(threadId: string): void {
+  markThreadActive(threadId: string, cursor?: number): void {
     this.activeThreadIds.set(threadId, Date.now());
+    if (typeof cursor === "number" && Number.isFinite(cursor) && cursor >= 0) {
+      const existing = this.transcriptCursors.get(threadId);
+      if (existing === undefined || cursor > existing) {
+        this.transcriptCursors.set(threadId, cursor);
+      }
+    }
   }
 
   isTranscriptAvailable(thread: AgentThread): boolean {
@@ -723,9 +729,17 @@ export class DiscoveryCoordinator {
     const now = Date.now();
     for (const [threadId, lastActive] of [...this.activeThreadIds.entries()]) {
       if (now - lastActive > ACTIVE_THREAD_TTL_MS) {
-        this.activeThreadIds.delete(threadId);
-        this.transcriptCursors.delete(threadId);
-        continue;
+        // Keep live external CLI sessions subscribed while their process is
+        // still running so open tabs never silently freeze after 5 minutes.
+        const thread = this.db.open ? getThread(this.db, threadId) : null;
+        const stillLive = Boolean(thread && this.getSessionForThread(thread));
+        if (stillLive) {
+          this.activeThreadIds.set(threadId, now);
+        } else {
+          this.activeThreadIds.delete(threadId);
+          this.transcriptCursors.delete(threadId);
+          continue;
+        }
       }
       this.tailThreadTranscript(threadId);
     }
@@ -759,6 +773,7 @@ export class DiscoveryCoordinator {
     );
     this.transcriptCursors.set(threadId, res.next_cursor);
     if (res.items.length > 0) {
+      this.activeThreadIds.set(threadId, Date.now());
       publishLiveEvent({
         type: "transcript.delta",
         project_id: thread.project_id,

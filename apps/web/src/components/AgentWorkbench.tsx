@@ -60,7 +60,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   activeStreams,
-  clearLiveOverlay,
   clearPromptSuggestion,
   useLiveOverlay,
   useLiveOverlaySelector,
@@ -1396,9 +1395,10 @@ function LiveStreamTail({
   useEffect(() => {
     if (!autoScroll || newestLength === 0) return;
     const el = scrollEndRef.current;
-    // Follow the stream only while the reader is already at the bottom.
+    // Pin immediately on high-frequency streaming deltas: smooth scroll
+    // animations cancel each other at 50ms intervals and can trip onScroll.
     if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "end" });
+      el.scrollIntoView({ behavior: "auto", block: "end" });
     }
   }, [newestLength, streams.length, autoScroll, scrollEndRef]);
 
@@ -1754,7 +1754,6 @@ export function AgentWorkbench({
     return () => {
       for (const item of pendingAttachmentsRef.current) revokePreviewUrl(item.previewUrl);
       pendingAttachmentsRef.current = [];
-      clearLiveOverlay(threadId);
     };
   }, [threadId]);
 

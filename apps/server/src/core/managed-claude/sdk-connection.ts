@@ -382,6 +382,49 @@ export function normalizeClaudeAnswers(
   return out;
 }
 
+/**
+ * Split a mixed-block `assistant` message (e.g. `[thinking, text, tool_use]`)
+ * into ordered per-category frames so `claudeAdapter.normalizeNotification`
+ * preserves every thinking, text, and tool block instead of dropping trailing
+ * categories when text is present. Single-category and subagent messages stay
+ * untouched as a single frame.
+ */
+export function splitAssistantNotificationFrames(
+  rec: Record<string, unknown>,
+  turnId: string | null,
+): Array<Record<string, unknown>> {
+  if (typeof rec.parent_tool_use_id === "string" && rec.parent_tool_use_id) {
+    return [{ ...rec, turnId }];
+  }
+  const message = isRecord(rec.message) ? rec.message : null;
+  const blocks = Array.isArray(message?.content) ? (message.content as unknown[]) : null;
+  if (!message || !blocks || blocks.length <= 1) {
+    return [{ ...rec, turnId }];
+  }
+  const thoughts: unknown[] = [];
+  const texts: unknown[] = [];
+  const tools: unknown[] = [];
+  for (const b of blocks) {
+    if (!isRecord(b)) continue;
+    if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
+      thoughts.push(b);
+    } else if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+      texts.push(b);
+    } else if (b.type === "tool_use" && typeof b.name === "string") {
+      tools.push(b);
+    }
+  }
+  const groups = [thoughts, texts, tools].filter((g) => g.length > 0);
+  if (groups.length <= 1) {
+    return [{ ...rec, turnId }];
+  }
+  return groups.map((group) => ({
+    ...rec,
+    message: { ...message, content: group },
+    turnId,
+  }));
+}
+
 let sdkGenCounter = 0;
 
 function readMcpServersFromConfig(configPath?: string | null): ClaudeSdkOptions["mcpServers"] | undefined {
@@ -910,10 +953,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (rec.type === "assistant") {
-      this.handlers.onNotification?.("claude/assistant", {
-        ...rec,
-        turnId: this.activeTurnId,
-      });
+      for (const frame of splitAssistantNotificationFrames(rec, this.activeTurnId)) {
+        this.handlers.onNotification?.("claude/assistant", frame);
+      }
       return;
     }
 
