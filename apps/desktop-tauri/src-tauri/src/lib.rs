@@ -1090,13 +1090,17 @@ pub fn run() {
                     NavigationDecision::Deny => false,
                 });
 
-            // macOS uses an overlay titlebar paired with the web UI's 36px draggable
-            // header strip so traffic lights sit cleanly clear of workspace controls.
+            // macOS uses an overlay titlebar paired with the web UI's 40px (`h-10`)
+            // draggable header strip. In tao, `title_bar_frame_height = close_h (~16pt) + y`,
+            // so `y = 24.0` produces a 40pt native titlebar container that vertically
+            // centers the traffic lights on the exact 20px midline of `MacOsTitlebar`,
+            // while `x = 14.0` clears `pl-20` (80px) with 14px breathing room.
             #[cfg(target_os = "macos")]
             {
                 win_builder = win_builder
                     .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true);
+                    .hidden_title(true)
+                    .traffic_light_position(tauri::LogicalPosition::new(14.0_f64, 24.0_f64));
             }
 
             let win = win_builder.build()?;

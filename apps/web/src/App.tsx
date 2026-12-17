@@ -740,7 +740,7 @@ export default function App() {
           </strong>
         )}
         {activeThread && (
-          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 py-0.5 text-2xs font-medium text-ink-muted">
+          <div className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 text-2xs font-medium text-ink-muted">
             <RuntimeGlyph runtime={activeThread.runtime} size={14} />
             <span>{runtimeBaseLabel(activeThread.runtime)}</span>
             {headerSource && (
@@ -787,7 +787,7 @@ export default function App() {
             data-testid="topbar-tool-approvals-btn"
             onClick={() => setScreen("plugins")}
             title="工具系统待审批（跳转到插件管理台的工具系统页签）"
-            className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
+            className="inline-flex h-7 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
           >
             <Wrench className="h-3.5 w-3.5" />
             <span>工具审批</span>
@@ -807,7 +807,7 @@ export default function App() {
                 data-testid="topbar-call-mode-btn"
                 title="切换来电策略"
                 onClick={() => void handleCycleActiveCallMode()}
-                className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+                className={`inline-flex h-7 items-center rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
                   activeThread.incoming_call_mode ?? "auto",
                 )}`}
               >
