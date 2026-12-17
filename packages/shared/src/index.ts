@@ -1547,6 +1547,13 @@ export interface WorkspaceTerminalRunResult {
   duration_ms: number;
 }
 
+export interface OpenSystemTerminalResponse {
+  ok: boolean;
+  terminal: string;
+  cwd: string;
+  message: string;
+}
+
 export interface WorkspaceFileEntry {
   name: string;
   path: string;

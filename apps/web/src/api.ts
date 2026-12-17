@@ -43,6 +43,7 @@ import {
   type MicaReadResult,
   type MicaSplitDirection,
   type MicaStatusResponse,
+  type OpenSystemTerminalResponse,
   type PrDetailResponse,
   type PrListResponse,
   type PrSummary,
@@ -750,6 +751,10 @@ export const api = {
     request<WorkspaceTerminalRunResult>(`/threads/${threadId}/terminal/exec`, {
       method: "POST",
       body: JSON.stringify({ command }),
+    }),
+  openSystemTerminal: (threadId: string) =>
+    request<OpenSystemTerminalResponse>(`/threads/${threadId}/terminal/open-system`, {
+      method: "POST",
     }),
   listWorkspaceFiles: (threadId: string, path = "") =>
     request<{ entries: WorkspaceFileEntry[] }>(
