@@ -1199,7 +1199,7 @@ const TranscriptView = memo(function TranscriptView({
       return (
         <CopyableTextRow text={item.text} onCopy={onCopyItem}>
           <div className="flex justify-end">
-            <div className="max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+            <div className="cfx-skin-msg-user max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
               <MarkdownText>{item.text}</MarkdownText>
             </div>
           </div>
@@ -1208,7 +1208,7 @@ const TranscriptView = memo(function TranscriptView({
     }
     return (
       <CopyableTextRow text={item.text} onCopy={onCopyItem}>
-        <div className="space-y-1.5">
+        <div className="cfx-skin-msg-assistant space-y-1.5">
           <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
             <RuntimeGlyph runtime={runtime} size={13} />
             <span className="font-medium text-ink-muted">{runtimeBaseLabel(runtime)}</span>
@@ -2402,7 +2402,7 @@ export function AgentWorkbench({
     <>
       <div
         data-testid="agent-workbench"
-        className={hidden ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
+        className={hidden ? "hidden" : "cfx-skin-workbench flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
       >
       {/* Transient feedback banner (only when needed) */}
       {(actionError || actionNotice) && (
@@ -2617,7 +2617,7 @@ export function AgentWorkbench({
                   )}
                   <div className="ml-auto flex max-w-[82%] flex-col items-end" data-testid="timeline-user-bubble">
                     {!isSteer && <UserAttachmentThumbs attachments={sentAttachments(item.payload)} />}
-                    <div className="rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                    <div className="cfx-skin-msg-user rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
                       {isSteer && (
                         <div className="mb-1 text-2xs font-medium text-warning">Steer 实时纠偏</div>
                       )}
@@ -2638,7 +2638,7 @@ export function AgentWorkbench({
 
             if (item.kind === "text") {
               return (
-                <div key={item.key} className="space-y-1.5">
+                <div key={item.key} className="cfx-skin-msg-assistant space-y-1.5">
                   <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
                     <RuntimeGlyph runtime={thread.runtime} size={13} />
                     <span className="font-medium text-ink-muted">{thread.name}</span>
@@ -2856,7 +2856,7 @@ export function AgentWorkbench({
       />
 
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
-      <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
+      <div className="cfx-skin-composer-dock shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
           {composerTopSlot}
           {/* Predicted next prompt: one click seeds the composer */}
@@ -3053,7 +3053,7 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
+            className={`cfx-skin-composer rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
               dragActive ? "border-accent" : "border-line-strong/75"
             }`}
           >

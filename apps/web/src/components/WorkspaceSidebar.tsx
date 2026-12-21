@@ -592,7 +592,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   return (
     <aside
       data-testid="workspace-sidebar"
-      className={`cfx-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
+      className={`cfx-sidebar cfx-skin-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
         {/* Top Header */}

@@ -5,6 +5,9 @@ import {
   type ApprovalDecision,
   type ApprovalMode,
   type ArchivedSessionSummary,
+  type BackdropMediaListResponse,
+  type DeleteBackdropMediaResponse,
+  type UploadBackdropMediaResponse,
   type CliProbeEntry,
   type CodexModelProviderDefaultResponse,
   type CodexModelProviderPatch,
@@ -1166,4 +1169,35 @@ export const api = {
       `/threads/${id}/attachments/${encodeURIComponent(file)}`,
       { method: "DELETE" },
     ),
+
+  // Workspace backdrop media (local image/video library)
+  listBackdropMedia: () => request<BackdropMediaListResponse>("/appearance/media"),
+  uploadBackdropMedia: async (file: File | Blob, filename?: string): Promise<UploadBackdropMediaResponse> => {
+    const resolvedName = filename ?? ("name" in file && typeof file.name === "string" ? file.name : "backdrop");
+    const res = await fetch(apiUrl("/appearance/media"), {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+        "X-Conflux-Filename": encodeURIComponent(resolvedName),
+        "X-Session-Id": WEB_CONSOLE_ID,
+      },
+      body: file,
+    });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string; message?: string };
+        if (body.error) msg = body.error;
+        else if (body.message) msg = body.message;
+      } catch {
+        /* ignore non-JSON error body */
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as UploadBackdropMediaResponse;
+  },
+  deleteBackdropMedia: (id: string) =>
+    request<DeleteBackdropMediaResponse>(`/appearance/media/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

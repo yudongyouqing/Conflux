@@ -728,3 +728,110 @@ html[data-theme="dark"] .cfx-tactile-primary:active:not(:disabled) {
 .picker-row {
   @apply flex w-full min-w-0 cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs hover:bg-tile-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ink/30;
 }
+
+/* ---- Workspace surface skin hooks & backdrop translucency -----------------
+ * Keeps workspace layout geometry immutable while allowing built-in skins and
+ * plugin theme `styles.css` to repaint bubbles, composer, sidebar, and chrome.
+ */
+:root {
+  --cfx-surface-alpha: 0.82;
+  --cfx-scrim-alpha: 0.58;
+  --cfx-media-blur: 0px;
+}
+
+html[data-cfx-backdrop="active"] .cfx-skin-shell {
+  background-color: transparent;
+}
+html[data-cfx-backdrop="active"] .cfx-skin-main,
+html[data-cfx-backdrop="active"] .cfx-skin-workbench,
+html[data-cfx-backdrop="active"] .cfx-skin-composer-dock {
+  background-color: transparent;
+}
+html[data-cfx-backdrop="active"] .cfx-skin-sidebar {
+  background-color: rgb(var(--tk-paper) / var(--cfx-surface-alpha));
+}
+html[data-cfx-backdrop="active"] .cfx-skin-header {
+  background-color: rgb(var(--tk-surface) / var(--cfx-surface-alpha));
+}
+html[data-cfx-backdrop="active"] .cfx-skin-statusbar {
+  background-color: rgb(var(--tk-paper) / var(--cfx-surface-alpha));
+}
+html[data-cfx-backdrop="active"] .cfx-skin-msg-user {
+  background-color: rgb(var(--tk-elev) / var(--cfx-surface-alpha));
+}
+html[data-cfx-backdrop="active"] .cfx-skin-msg-assistant {
+  background-color: rgb(var(--tk-surface) / calc(var(--cfx-surface-alpha) * 0.88));
+  border-radius: 16px;
+  padding: 12px 16px;
+}
+html[data-cfx-backdrop="active"] .cfx-skin-composer {
+  background-color: rgb(var(--tk-elev) / var(--cfx-surface-alpha));
+}
+
+/* Skin presets */
+html[data-cfx-skin="glass"] .cfx-skin-msg-user,
+html[data-cfx-skin="glass"] .cfx-skin-composer {
+  background-color: rgb(var(--tk-elev) / 0.72);
+  border: 1px solid rgb(var(--tk-line-strong) / 0.65);
+  backdrop-filter: blur(12px) saturate(135%);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+}
+html[data-cfx-skin="glass"] .cfx-skin-msg-assistant {
+  background-color: rgb(var(--tk-surface) / 0.68);
+  border: 1px solid rgb(var(--tk-line) / 0.6);
+  border-radius: 16px;
+  padding: 12px 16px;
+  backdrop-filter: blur(10px) saturate(125%);
+  -webkit-backdrop-filter: blur(10px) saturate(125%);
+}
+html[data-cfx-skin="glass"] .cfx-skin-sidebar,
+html[data-cfx-skin="glass"] .cfx-skin-header {
+  backdrop-filter: blur(12px) saturate(130%);
+  -webkit-backdrop-filter: blur(12px) saturate(130%);
+}
+
+html[data-cfx-skin="bordered"] .cfx-skin-msg-user {
+  background-color: rgb(var(--tk-paper) / var(--cfx-surface-alpha));
+  border: 1px solid rgb(var(--tk-line-strong) / 0.85);
+}
+html[data-cfx-skin="bordered"] .cfx-skin-msg-assistant {
+  background-color: rgb(var(--tk-paper) / var(--cfx-surface-alpha));
+  border: 1px solid rgb(var(--tk-line) / 0.85);
+  border-radius: 14px;
+  padding: 12px 16px;
+}
+html[data-cfx-skin="bordered"] .cfx-skin-composer {
+  border-color: rgb(var(--tk-line-strong) / 0.9);
+  box-shadow: none;
+}
+
+html[data-cfx-skin="soft"] .cfx-skin-msg-user {
+  background-color: rgb(var(--tk-accent-soft) / 0.85);
+}
+html[data-cfx-skin="soft"] .cfx-skin-msg-assistant {
+  background-color: rgb(var(--tk-paper) / 0.78);
+  border-radius: 18px;
+  padding: 12px 16px;
+}
+html[data-cfx-skin="soft"] .cfx-skin-composer {
+  background-color: rgb(var(--tk-paper) / 0.92);
+  border-color: rgb(var(--tk-line) / 0.7);
+}
+
+/* Bubble & composer corner radius presets */
+html[data-cfx-radius="sharp"] .cfx-skin-msg-user,
+html[data-cfx-radius="sharp"] .cfx-skin-msg-assistant {
+  border-radius: 8px;
+}
+html[data-cfx-radius="sharp"] .cfx-skin-composer {
+  border-radius: 12px;
+}
+html[data-cfx-radius="round"] .cfx-skin-msg-user {
+  border-radius: 26px;
+}
+html[data-cfx-radius="round"] .cfx-skin-msg-assistant {
+  border-radius: 22px;
+}
+html[data-cfx-radius="round"] .cfx-skin-composer {
+  border-radius: 28px;
+}

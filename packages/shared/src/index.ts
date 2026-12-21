@@ -2706,3 +2706,53 @@ export interface ToolApprovalDecideResponse {
   /** Current persisted status right after the decision (denied, or running→…). */
   status: ToolInvocationStatus;
 }
+
+// ---- Workspace Appearance: surface skins & local image/video backdrops ----
+
+export type BackdropMediaKind = "image" | "video";
+
+export interface BackdropMediaEntry {
+  id: string;
+  name: string;
+  kind: BackdropMediaKind;
+  mime: string;
+  size_bytes: number;
+  url: string;
+  created_at: string;
+}
+
+export interface BackdropMediaListResponse {
+  items: BackdropMediaEntry[];
+}
+
+export interface UploadBackdropMediaResponse {
+  item: BackdropMediaEntry;
+}
+
+export interface DeleteBackdropMediaResponse {
+  deleted: string;
+}
+
+export type WorkspaceSkinStyle = "default" | "glass" | "bordered" | "soft";
+export type WorkspaceBubbleRadius = "sharp" | "default" | "round";
+export type BackdropFit = "cover" | "contain";
+
+export interface WorkspaceAppearanceConfig {
+  mediaId: string | null;
+  mediaKind: BackdropMediaKind | null;
+  mediaUrl: string | null;
+  mediaName: string | null;
+  /** 0..90: paper-tinted veil opacity over background media for text legibility. */
+  scrimOpacity: number;
+  /** 0..16 (px): optional blur on background media (0 = sharpest / lowest GPU cost). */
+  mediaBlur: number;
+  /** 50..100 (%): opacity of primary panels and bubbles when a backdrop is active. */
+  surfaceOpacity: number;
+  fit: BackdropFit;
+  skinStyle: WorkspaceSkinStyle;
+  bubbleRadius: WorkspaceBubbleRadius;
+  /** Pause background video whenever the tab/window is unfocused or hidden. */
+  pauseVideoOnBlur: boolean;
+  /** Keep video paused on frame 0 for minimal battery/GPU usage. */
+  lowPowerStatic: boolean;
+}

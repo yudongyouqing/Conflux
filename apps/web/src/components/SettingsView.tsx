@@ -1,20 +1,27 @@
 import { orderedAgents } from "../picker-utils";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BackdropMediaEntry,
+  BackdropMediaListResponse,
   CliProbeEntry,
   DiscoveredProjectCandidate,
   Project,
   ResolvedPluginTheme,
   RuntimeSettings,
+  WorkspaceAppearanceConfig,
+  WorkspaceBubbleRadius,
+  WorkspaceSkinStyle,
 } from "@conflux/shared";
 import {
   ArrowLeft,
   Check,
   Download,
+  Film,
   Folder,
   FolderOpen,
   GitBranch,
   Globe,
+  Image as ImageIcon,
   Palette,
   Plus,
   Puzzle,
@@ -23,10 +30,13 @@ import {
   Search,
   ShieldAlert,
   Terminal,
+  Trash2,
+  Upload,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, apiUrl } from "../api";
 import {
+  useBackdropMedia,
   useDiscoveredProjects,
   useFederationNodes,
   useMicaStatus,
@@ -34,7 +44,14 @@ import {
   useSettings,
   useTakeoverSettings,
 } from "../hooks";
-import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
+import {
+  APPEARANCE_CHANGED_EVENT,
+  BUILTIN_THEMES,
+  DEFAULT_WORKSPACE_APPEARANCE,
+  getActiveCustomThemeName,
+  loadWorkspaceAppearance,
+  saveWorkspaceAppearance,
+} from "../theme";
 import { SmoothDisclosure } from "./SmoothDisclosure";
 import {
   checkForUpdates,
@@ -289,6 +306,85 @@ export function SettingsView({
   const [activeThemeName, setActiveThemeName] = useState<string>(
     () => getActiveCustomThemeName() ?? BUILTIN_THEMES[0].name,
   );
+  const [appearance, setAppearance] = useState<WorkspaceAppearanceConfig>(() =>
+    loadWorkspaceAppearance(),
+  );
+  const [backdropBusy, setBackdropBusy] = useState(false);
+  const [backdropError, setBackdropError] = useState<string | null>(null);
+  const backdropInputRef = useRef<HTMLInputElement | null>(null);
+  const backdropMediaQuery = useBackdropMedia(activeTab === "appearance");
+  const backdropItems = backdropMediaQuery.data?.items ?? [];
+
+  useEffect(() => {
+    const syncAppearance = (ev: Event) => {
+      const detail = (ev as CustomEvent<WorkspaceAppearanceConfig>).detail;
+      setAppearance(detail ?? loadWorkspaceAppearance());
+    };
+    window.addEventListener(APPEARANCE_CHANGED_EVENT, syncAppearance);
+    return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, syncAppearance);
+  }, []);
+
+  const updateAppearance = (patch: Partial<WorkspaceAppearanceConfig>) => {
+    const next = saveWorkspaceAppearance({ ...loadWorkspaceAppearance(), ...patch });
+    setAppearance(next);
+  };
+
+  const applyBackdropEntry = (entry: BackdropMediaEntry) => {
+    setBackdropError(null);
+    updateAppearance({
+      mediaId: entry.id,
+      mediaKind: entry.kind,
+      mediaUrl: entry.url,
+      mediaName: entry.name,
+    });
+  };
+
+  const clearBackdropMedia = () => {
+    setBackdropError(null);
+    updateAppearance({
+      mediaId: null,
+      mediaKind: null,
+      mediaUrl: null,
+      mediaName: null,
+    });
+  };
+
+  const handleUploadBackdrop = async (file: File | undefined) => {
+    if (!file) return;
+    setBackdropBusy(true);
+    setBackdropError(null);
+    try {
+      const res = await api.uploadBackdropMedia(file, file.name);
+      await qc.cancelQueries({ queryKey: ["appearance-media"] });
+      qc.setQueryData<BackdropMediaListResponse>(["appearance-media"], (prev) => ({
+        items: [res.item, ...(prev?.items ?? []).filter((entry) => entry.id !== res.item.id)],
+      }));
+      applyBackdropEntry(res.item);
+      void qc.invalidateQueries({ queryKey: ["appearance-media"] });
+    } catch (err) {
+      setBackdropError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackdropBusy(false);
+      if (backdropInputRef.current) backdropInputRef.current.value = "";
+    }
+  };
+
+  const handleDeleteBackdrop = async (entry: BackdropMediaEntry) => {
+    setBackdropError(null);
+    try {
+      await api.deleteBackdropMedia(entry.id);
+      if (appearance.mediaId === entry.id) {
+        clearBackdropMedia();
+      }
+      await qc.cancelQueries({ queryKey: ["appearance-media"] });
+      qc.setQueryData<BackdropMediaListResponse>(["appearance-media"], (prev) => ({
+        items: (prev?.items ?? []).filter((item) => item.id !== entry.id),
+      }));
+      void qc.invalidateQueries({ queryKey: ["appearance-media"] });
+    } catch (err) {
+      setBackdropError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     if (settingsQuery.data?.settings) {
@@ -940,6 +1036,283 @@ export function SettingsView({
                   </div>
                 )}
 
+                {/* Surface skin & bubble radius controls (layout stays immutable) */}
+                <div data-testid="settings-skin-section" className="space-y-3 rounded-xl border border-line bg-paper px-3.5 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-ink">会话皮肤</span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          ["default", "默认"],
+                          ["glass", "磨砂玻璃"],
+                          ["bordered", "细线卡片"],
+                          ["soft", "柔和圆润"],
+                        ] as Array<[WorkspaceSkinStyle, string]>
+                      ).map(([value, label]) => {
+                        const active = appearance.skinStyle === value;
+                        return (
+                          <button
+                            key={value}
+                            type="button"
+                            data-testid={`skin-style-${value}`}
+                            aria-pressed={active}
+                            onClick={() => updateAppearance({ skinStyle: value })}
+                            className={`h-7 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+                              active
+                                ? "border-accent bg-elev text-ink"
+                                : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5">
+                    <span className="text-xs text-ink-muted">消息与输入框圆角</span>
+                    <div className="flex items-center gap-1">
+                      {(
+                        [
+                          ["sharp", "方正"],
+                          ["default", "标准"],
+                          ["round", "圆润"],
+                        ] as Array<[WorkspaceBubbleRadius, string]>
+                      ).map(([value, label]) => {
+                        const active = appearance.bubbleRadius === value;
+                        return (
+                          <button
+                            key={value}
+                            type="button"
+                            data-testid={`skin-radius-${value}`}
+                            aria-pressed={active}
+                            onClick={() => updateAppearance({ bubbleRadius: value })}
+                            className={`h-6 rounded-md border px-2 text-2xs font-medium transition-colors ${
+                              active
+                                ? "border-accent bg-elev text-ink"
+                                : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Custom image / video workspace backdrop */}
+                <div data-testid="settings-backdrop-section" className="space-y-3 rounded-xl border border-line bg-paper px-3.5 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
+                      <span className="text-xs font-semibold text-ink">工作区背景</span>
+                      {appearance.mediaName && (
+                        <span className="max-w-[180px] truncate font-mono text-2xs text-ink-faint">
+                          {appearance.mediaName}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        ref={backdropInputRef}
+                        type="file"
+                        data-testid="backdrop-upload-input"
+                        accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
+                        onChange={(e) => void handleUploadBackdrop(e.target.files?.[0])}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        data-testid="backdrop-upload-btn"
+                        disabled={backdropBusy}
+                        onClick={() => backdropInputRef.current?.click()}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                      >
+                        <Upload className="h-3 w-3" />
+                        <span>{backdropBusy ? "上传中…" : "选择图片或视频"}</span>
+                      </button>
+                      {appearance.mediaUrl && (
+                        <button
+                          type="button"
+                          data-testid="backdrop-clear-btn"
+                          onClick={clearBackdropMedia}
+                          className="inline-flex h-7 items-center rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                        >
+                          清除背景
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {backdropError && (
+                    <div
+                      data-testid="backdrop-error"
+                      className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-2xs text-danger"
+                    >
+                      {backdropError}
+                    </div>
+                  )}
+
+                  {backdropItems.length > 0 && (
+                    <div data-testid="backdrop-media-grid" className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                      {backdropItems.map((item) => {
+                        const selected = appearance.mediaId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            className={`group relative overflow-hidden rounded-lg border transition-colors ${
+                              selected ? "border-accent ring-1 ring-accent/40" : "border-line hover:border-line-strong"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              data-testid={`backdrop-media-item-${item.id}`}
+                              onClick={() => applyBackdropEntry(item)}
+                              className="block w-full text-left"
+                              title={item.name}
+                            >
+                              {item.kind === "image" ? (
+                                <img
+                                  src={apiUrl(item.url)}
+                                  alt={item.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="h-14 w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-14 w-full flex-col items-center justify-center gap-1 bg-tile text-ink-muted">
+                                  <Film className="h-4 w-4" />
+                                  <span className="font-mono text-2xs uppercase">
+                                    {item.mime.split("/")[1] || "video"}
+                                  </span>
+                                </div>
+                              )}
+                              <div className="truncate bg-paper/90 px-1.5 py-1 text-2xs text-ink-muted">
+                                {item.name}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`backdrop-media-delete-${item.id}`}
+                              aria-label={`删除 ${item.name}`}
+                              onClick={() => void handleDeleteBackdrop(item)}
+                              className="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-paper/85 text-ink-muted opacity-0 transition-opacity hover:text-danger group-hover:opacity-100 focus:opacity-100"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {appearance.mediaUrl && (
+                    <div data-testid="backdrop-tuning-controls" className="space-y-2.5 border-t border-line/60 pt-2.5">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                        <label className="space-y-1 text-2xs text-ink-muted">
+                          <div className="flex items-center justify-between">
+                            <span>遮罩压暗</span>
+                            <span className="font-mono tabular-nums">{appearance.scrimOpacity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="backdrop-scrim-slider"
+                            min={0}
+                            max={90}
+                            step={2}
+                            value={appearance.scrimOpacity}
+                            onChange={(e) => updateAppearance({ scrimOpacity: Number(e.target.value) })}
+                            className="w-full accent-accent"
+                          />
+                        </label>
+                        <label className="space-y-1 text-2xs text-ink-muted">
+                          <div className="flex items-center justify-between">
+                            <span>背景模糊</span>
+                            <span className="font-mono tabular-nums">{appearance.mediaBlur}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="backdrop-blur-slider"
+                            min={0}
+                            max={16}
+                            step={1}
+                            value={appearance.mediaBlur}
+                            onChange={(e) => updateAppearance({ mediaBlur: Number(e.target.value) })}
+                            className="w-full accent-accent"
+                          />
+                        </label>
+                        <label className="space-y-1 text-2xs text-ink-muted">
+                          <div className="flex items-center justify-between">
+                            <span>面板不透明度</span>
+                            <span className="font-mono tabular-nums">{appearance.surfaceOpacity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="backdrop-surface-slider"
+                            min={50}
+                            max={100}
+                            step={2}
+                            value={appearance.surfaceOpacity}
+                            onChange={(e) => updateAppearance({ surfaceOpacity: Number(e.target.value) })}
+                            className="w-full accent-accent"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1">
+                          <span className="mr-1 text-2xs text-ink-muted">画面填充</span>
+                          {(
+                            [
+                              ["cover", "铺满"],
+                              ["contain", "完整"],
+                            ] as const
+                          ).map(([value, label]) => (
+                            <button
+                              key={value}
+                              type="button"
+                              data-testid={`backdrop-fit-${value}`}
+                              aria-pressed={appearance.fit === value}
+                              onClick={() => updateAppearance({ fit: value })}
+                              className={`h-6 rounded-md border px-2 text-2xs font-medium transition-colors ${
+                                appearance.fit === value
+                                  ? "border-accent bg-elev text-ink"
+                                  : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {appearance.mediaKind === "video" && (
+                          <div className="flex flex-wrap items-center gap-3">
+                            <label className="inline-flex items-center gap-1.5 text-2xs text-ink-muted">
+                              <input
+                                type="checkbox"
+                                data-testid="backdrop-pause-blur-toggle"
+                                checked={appearance.pauseVideoOnBlur}
+                                onChange={(e) => updateAppearance({ pauseVideoOnBlur: e.target.checked })}
+                              />
+                              <span>失焦自动暂停</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 text-2xs text-ink-muted">
+                              <input
+                                type="checkbox"
+                                data-testid="backdrop-low-power-toggle"
+                                checked={appearance.lowPowerStatic}
+                                onChange={(e) => updateAppearance({ lowPowerStatic: e.target.checked })}
+                              />
+                              <span>静态省电</span>
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* One-click Safe Mode Reset for plugin theme recovery */}
                 {onResetThemeSafeMode && (
                   <div
@@ -949,13 +1322,17 @@ export function SettingsView({
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-ink">安全模式重置</div>
                       <div className="mt-0.5 text-2xs text-ink-faint">
-                        插件自定义 CSS 破坏布局时，一键卸载并恢复内置默认主题。
+                        自定义样式或背景影响观感时，一键清除并恢复内置默认主题。
                       </div>
                     </div>
                     <button
                       type="button"
                       data-testid="settings-theme-safe-mode-btn"
-                      onClick={onResetThemeSafeMode}
+                      onClick={() => {
+                        setAppearance({ ...DEFAULT_WORKSPACE_APPEARANCE });
+                        setActiveThemeName(BUILTIN_THEMES[0].name);
+                        onResetThemeSafeMode();
+                      }}
                       className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 text-2xs font-medium text-warning hover:bg-warning-soft/80"
                     >
                       <ShieldAlert className="h-3 w-3" />
