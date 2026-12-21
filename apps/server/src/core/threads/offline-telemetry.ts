@@ -10,6 +10,7 @@ import type {
 } from "@conflux/shared";
 import { splitModelEffort } from "@conflux/shared";
 import { getDiscoveredModelContextWindow } from "../cli-probe.js";
+import { rateLimitFromClaudeEvent } from "../managed-claude/usage.js";
 import { normalizeCodexRateLimitSnapshot } from "../managed-codex/rate-limits.js";
 
 const TAIL_READ_BYTES = 256 * 1024;
@@ -150,6 +151,40 @@ function percentUsed(totalTokens: number, contextWindow: number | null): number 
   return Math.min(999, Math.round((totalTokens / contextWindow) * 1000) / 10);
 }
 
+/**
+ * Freshest persisted Claude rate-limit record per window. Rate-limit events
+ * land in the transcript as standalone rows without usage counters — often
+ * older than the final usage row — so they are scanned independently of the
+ * occupancy walk; the newest row per window bucket wins.
+ */
+function claudeTranscriptRateLimits(lines: string[]): ThreadRateLimitInfo[] {
+  const limits: ThreadRateLimitInfo[] = [];
+  const seen = new Set<string>();
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]?.trim();
+    if (!raw || raw[0] !== "{") continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!isRec(obj)) continue;
+    // Tolerate both persisted shapes: a `rate_limit_event` row wrapping the
+    // payload under `rate_limit_info`, and the payload fields inlined on the
+    // event row itself.
+    const info = isRec(obj.rate_limit_info)
+      ? rateLimitFromClaudeEvent(obj.rate_limit_info)
+      : obj.type === "rate_limit_event"
+        ? rateLimitFromClaudeEvent(obj)
+        : null;
+    if (!info || seen.has(info.rate_limit_type)) continue;
+    seen.add(info.rate_limit_type);
+    limits.push(info);
+  }
+  return limits;
+}
+
 function parseClaudeTranscriptUsage(
   lines: string[],
   thread: AgentThread,
@@ -195,6 +230,7 @@ function parseClaudeTranscriptUsage(
       totalTokens,
     );
     const updatedAt = str(obj.timestamp) ?? thread.updated_at ?? new Date().toISOString();
+    const rateLimits = claudeTranscriptRateLimits(lines);
 
     return {
       total_tokens: totalTokens,
@@ -204,6 +240,7 @@ function parseClaudeTranscriptUsage(
       ...(output !== undefined ? { output_tokens: output } : {}),
       ...(cacheRead !== undefined ? { cache_read_tokens: cacheRead } : {}),
       ...(cacheCreation !== undefined ? { cache_creation_tokens: cacheCreation } : {}),
+      ...(rateLimits.length > 0 ? { rate_limits: rateLimits } : {}),
       model,
       updated_at: updatedAt,
     };
