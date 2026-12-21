@@ -263,6 +263,15 @@ export interface ThreadSdkConfig {
   skills?: string[];
   /** Named Codex permission profile id (`permissions`, mutually exclusive with `sandbox`). */
   permission_profile?: string | null;
+  /**
+   * Persisted thinking token budget; applied on session start/resume so
+   * tuning done while the session is stopped takes effect automatically.
+   */
+  max_thinking_tokens?: number | null;
+  /** Persisted Fast Mode flag applied on session start/resume. */
+  fast_mode?: boolean | null;
+  /** Persisted output style id applied on session start/resume. */
+  output_style?: string | null;
 }
 
 export type ThreadSettingsSource = "localSettings" | "userSettings";
@@ -2368,6 +2377,9 @@ export interface PluginViewRenderResponse {
   model: PluginDeclarativeViewModel | null;
 }
 
+/** Marketplace grouping for a plugin; omitted manifests get an inferred category. */
+export type PluginCategory = "theme" | "tool" | "view" | "automation" | "general";
+
 export interface PluginManifest {
   /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
   id: string;
@@ -2376,6 +2388,8 @@ export interface PluginManifest {
   description?: string;
   author?: string;
   kind: PluginKind;
+  /** Explicit marketplace category; inferred from contributions when omitted. */
+  category?: PluginCategory;
   /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
   main?: string;
   /**
@@ -2420,6 +2434,8 @@ export interface PluginInventoryEntry {
   description: string | null;
   author: string | null;
   kind: PluginKind;
+  /** Resolved marketplace category (explicit manifest value or inferred). */
+  category: PluginCategory;
   scope: PluginScope;
   project_id: number | null;
   project_name: string | null;

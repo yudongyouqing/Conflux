@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import type {
   CreatePluginThemeRequest,
+  PluginCategory,
   PluginCommandContribution,
   PluginCommandInfo,
   PluginHookEvent,
@@ -176,6 +177,7 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
       description: "内置深色主题：东京夜色风暴蓝紫色谱，附带滚动条与选中态润色样式。",
       author: "Conflux",
       kind: "declarative",
+      category: "theme",
       contributes: {
         themes: [
           {
@@ -216,6 +218,7 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
       description: "内置浅色主题：玫瑰松林晨光暖色谱，附带滚动条与选中态润色样式。",
       author: "Conflux",
       kind: "declarative",
+      category: "theme",
       contributes: {
         themes: [
           {
@@ -253,6 +256,40 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
 // ---------------------------------------------------------------------------
 // Manifest validation
 // ---------------------------------------------------------------------------
+
+/** Marketplace categories a manifest may explicitly declare. */
+export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
+  "theme",
+  "tool",
+  "view",
+  "automation",
+  "general",
+];
+
+/**
+ * Infer a marketplace category from a manifest's contributions. Tool-providing
+ * integrations (tools/settings, e.g. the github plugin) win over everything;
+ * then hook-only automations, view/command surfaces, and themes. A manifest
+ * with no contributions lands in "general".
+ */
+export function inferPluginCategory(manifest: PluginManifest | null): PluginCategory {
+  const contributes = manifest?.contributes;
+  if (!contributes) return "general";
+  if ((contributes.tools?.length ?? 0) > 0 || (contributes.settings?.length ?? 0) > 0) {
+    return "tool";
+  }
+  if (contributes.hooks && contributes.hooks.events.length > 0) return "automation";
+  if ((contributes.views?.length ?? 0) > 0 || (contributes.commands?.length ?? 0) > 0) {
+    return "view";
+  }
+  if ((contributes.themes?.length ?? 0) > 0) return "theme";
+  return "general";
+}
+
+/** Explicit manifest category, or the contribution-inferred fallback. */
+export function resolvePluginCategory(manifest: PluginManifest | null): PluginCategory {
+  return manifest?.category ?? inferPluginCategory(manifest);
+}
 
 export interface ValidatedManifest {
   manifest: PluginManifest | null;
@@ -508,6 +545,13 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
     );
   }
   const kind: PluginKind = src.kind === "executable" ? "executable" : "declarative";
+  const category =
+    typeof src.category === "string" ? (src.category.trim().toLowerCase() as PluginCategory) : undefined;
+  if (src.category !== undefined && (category === undefined || !PLUGIN_CATEGORIES.includes(category))) {
+    issues.push(
+      issue("MANIFEST_INVALID", `category 必须是 ${PLUGIN_CATEGORIES.join(" / ")}，收到：${JSON.stringify(src.category ?? null)}`),
+    );
+  }
   const main = typeof src.main === "string" ? src.main.trim() : "";
   if (src.main !== undefined && typeof src.main !== "string") {
     issues.push(issue("MANIFEST_INVALID", "main 必须是字符串"));
@@ -686,6 +730,7 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
       : {}),
     ...(typeof src.author === "string" && src.author.trim() ? { author: src.author.trim() } : {}),
     kind,
+    ...(category !== undefined && PLUGIN_CATEGORIES.includes(category) ? { category } : {}),
     ...(main ? { main } : {}),
     ...(permissions.length > 0 ? { permissions } : {}),
     ...(activationEvents.length > 0 ? { activationEvents } : {}),
@@ -921,6 +966,7 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
         description: def.manifest.description ?? null,
         author: def.manifest.author ?? null,
         kind: def.manifest.kind,
+        category: resolvePluginCategory(def.manifest),
         scope: "builtin",
         project_id: null,
         project_name: null,
@@ -1034,6 +1080,8 @@ function scanDirectory(
           description: manifest?.description ?? null,
           author: manifest?.author ?? null,
           kind,
+          // A manifest that failed to parse has nothing to infer from.
+          category: manifest ? resolvePluginCategory(manifest) : "general",
           scope,
           project_id: projectId,
           project_name: projectName,

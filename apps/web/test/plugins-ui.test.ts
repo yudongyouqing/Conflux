@@ -182,6 +182,7 @@ describe("Plugins Manager UI", () => {
           description: "内置深色主题",
           author: "Conflux",
           kind: "declarative",
+          category: "theme",
           scope: "builtin",
           project_id: null,
           project_name: null,
@@ -207,6 +208,7 @@ describe("Plugins Manager UI", () => {
           description: "用户创建的主题插件",
           author: "Conflux 用户",
           kind: "declarative",
+          category: "theme",
           scope: "global",
           project_id: null,
           project_name: null,
@@ -232,6 +234,7 @@ describe("Plugins Manager UI", () => {
           description: null,
           author: null,
           kind: "declarative",
+          category: "general",
           scope: "global",
           project_id: null,
           project_name: null,
@@ -389,6 +392,154 @@ describe("Plugins Manager UI", () => {
     });
   });
 
+  it("filters plugins by category pills with counts and badges each row and detail header", async () => {
+    const inventory: PluginInventoryResponse = {
+      scanned_at: "2026-12-15T00:00:00Z",
+      plugins: [
+        {
+          id: "conflux.theme-tokyo-night",
+          name: "Tokyo Night Storm",
+          version: "1.0.0",
+          description: "内置深色主题",
+          author: "Conflux",
+          kind: "declarative",
+          category: "theme",
+          scope: "builtin",
+          project_id: null,
+          project_name: null,
+          dir: "",
+          manifest_path: "",
+          main: null,
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 1,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: false,
+        },
+        {
+          id: "conflux.github",
+          name: "GitHub 工具",
+          version: "1.0.0",
+          description: "工具与集成插件",
+          author: "Conflux",
+          kind: "executable",
+          category: "tool",
+          scope: "builtin",
+          project_id: null,
+          project_name: null,
+          dir: "",
+          manifest_path: "",
+          main: "index.mjs",
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          tool_count: 2,
+          settings_count: 3,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: false,
+        },
+        {
+          id: "broken.plugin",
+          name: "broken.plugin",
+          version: "0.0.0",
+          description: null,
+          author: null,
+          kind: "declarative",
+          category: "general",
+          scope: "global",
+          project_id: null,
+          project_name: null,
+          dir: "C:\\Users\\u\\.muiltchat\\plugins\\broken.plugin",
+          manifest_path: "C:\\Users\\u\\.muiltchat\\plugins\\broken.plugin\\conflux-plugin.json",
+          main: null,
+          enabled: true,
+          valid: false,
+          issues: [{ code: "MANIFEST_PARSE", message: "conflux-plugin.json 不是合法 JSON" }],
+          theme_count: 0,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: false,
+        },
+      ],
+      themes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/plugins") && method === "GET") return jsonRes(inventory);
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginsView, {
+          onApplyPluginTheme: () => {},
+          onResetThemeSafeMode: () => {},
+          activePluginThemeId: null,
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-row-conflux.theme-tokyo-night"));
+      assert.ok(view.getByTestId("plugin-row-conflux.github"));
+      assert.ok(view.getByTestId("plugin-row-broken.plugin"));
+    });
+
+    // Category pills carry per-category counts.
+    assert.match(view.getByTestId("plugins-filter-category-all").textContent ?? "", /3/);
+    assert.match(view.getByTestId("plugins-filter-category-theme").textContent ?? "", /外观主题/);
+    assert.match(view.getByTestId("plugins-filter-category-theme").textContent ?? "", /1/);
+    assert.match(view.getByTestId("plugins-filter-category-tool").textContent ?? "", /工具与集成/);
+    assert.match(view.getByTestId("plugins-filter-category-view").textContent ?? "", /面板与命令/);
+    assert.match(view.getByTestId("plugins-filter-category-automation").textContent ?? "", /自动化与 Hook/);
+    assert.match(view.getByTestId("plugins-filter-category-general").textContent ?? "", /通用/);
+    assert.match(view.getByTestId("plugins-filter-category-general").textContent ?? "", /1/);
+
+    // Theme filter narrows the list to the theme plugin.
+    fireEvent.click(view.getByTestId("plugins-filter-category-theme"));
+    assert.ok(view.getByTestId("plugin-row-conflux.theme-tokyo-night"));
+    assert.equal(view.queryByTestId("plugin-row-conflux.github"), null);
+    assert.equal(view.queryByTestId("plugin-row-broken.plugin"), null);
+
+    // The tool filter shows the github plugin with its category badge.
+    fireEvent.click(view.getByTestId("plugins-filter-category-tool"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-category-badge-conflux.github"));
+    });
+    assert.match(
+      view.getByTestId("plugin-category-badge-conflux.github").textContent ?? "",
+      /工具与集成/,
+    );
+    assert.equal(view.queryByTestId("plugin-row-conflux.theme-tokyo-night"), null);
+
+    // The general filter keeps only the broken plugin.
+    fireEvent.click(view.getByTestId("plugins-filter-category-general"));
+    assert.ok(view.getByTestId("plugin-row-broken.plugin"));
+    assert.equal(view.queryByTestId("plugin-row-conflux.github"), null);
+
+    // "全部" restores the full list.
+    fireEvent.click(view.getByTestId("plugins-filter-category-all"));
+    assert.ok(view.getByTestId("plugin-row-conflux.theme-tokyo-night"));
+    assert.ok(view.getByTestId("plugin-row-conflux.github"));
+    assert.ok(view.getByTestId("plugin-row-broken.plugin"));
+  });
+
   it("shows the trust gate for untrusted project executables and reload for executable plugins", async () => {
     const inventory: PluginInventoryResponse = {
       scanned_at: "2026-12-15T00:00:00Z",
@@ -400,6 +551,7 @@ describe("Plugins Manager UI", () => {
           description: "项目本地可执行插件",
           author: null,
           kind: "executable",
+          category: "tool",
           scope: "project",
           project_id: 3,
           project_name: "demo-repo",
@@ -510,6 +662,7 @@ describe("Plugins Manager UI", () => {
           description: "参考实现插件",
           author: "Conflux",
           kind: "executable",
+          category: "tool",
           scope: "builtin",
           project_id: null,
           project_name: null,

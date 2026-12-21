@@ -55,6 +55,9 @@ const THINKING_BUDGET_PRESETS: Array<{ value: number | null; label: string; key:
   { value: 32768, label: "32k", key: "32768" },
 ];
 
+/** Common Claude output styles offered offline; the live list refines it once connected. */
+const OFFLINE_OUTPUT_STYLE_PRESETS = ["default", "concise", "explanatory"] as const;
+
 /** Goal lifecycle states exposed for manual control (Codex reports more). */
 const GOAL_STATUS_OPTIONS: Array<{ value: CodexThreadGoalStatus; label: string }> = [
   { value: "active", label: "进行中" },
@@ -174,12 +177,20 @@ export function ComposerControlHub({
     setError(null);
     setRestartHint(false);
     setOutputStyles([]);
-    setCurrentOutputStyle(null);
     setOutputStylesSupported(false);
-    // Visual toggles survive thread switches through the per-thread store.
+    // Persisted tuning wins over the ephemeral store: values saved while the
+    // session was stopped hydrate the controls and apply on the next start.
+    const persisted = thread.sdk_config ?? null;
     const stored = getThreadEphemeralState(thread.id);
-    setFastMode(stored.fastMode === true);
-    setThinkingBudget(stored.thinkingBudget ?? null);
+    setFastMode(
+      persisted?.fast_mode != null ? persisted.fast_mode === true : stored.fastMode === true,
+    );
+    setThinkingBudget(
+      persisted?.max_thinking_tokens != null
+        ? persisted.max_thinking_tokens
+        : (stored.thinkingBudget ?? null),
+    );
+    setCurrentOutputStyle(persisted?.output_style ?? null);
     setAllowedToolsDraft((thread.sdk_config?.allowed_tools ?? []).join(", "));
     setDisallowedToolsDraft((thread.sdk_config?.disallowed_tools ?? []).join(", "));
     setTaskBudgetDraft(
@@ -328,7 +339,8 @@ export function ComposerControlHub({
       if (!res.supported) setNotice("当前会话不支持热更新配置");
       else if (res.ok) {
         onSuccess?.();
-        setNotice(okLabel);
+        refreshThread();
+        setNotice(live ? okLabel : "已保存（下次启动时生效）");
       } else {
         setNotice("配置应用失败");
       }
@@ -657,7 +669,7 @@ export function ComposerControlHub({
           <div className="mt-2.5 max-h-80 space-y-3 overflow-y-auto overscroll-contain pr-0.5 text-2xs">
             {!live && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface px-2.5 py-2 text-ink-muted">
-                <span>{canActivate ? "连接实时会话后可热更新运行时配置" : "发送消息激活后生效"}</span>
+                <span>{canActivate ? "修改会先保存，连接后自动生效" : "修改会先保存，启动会话后自动生效"}</span>
                 {canActivate && onActivate && (
                   <button
                     type="button"
@@ -703,7 +715,7 @@ export function ComposerControlHub({
                   <button
                     type="button"
                     data-testid="hub-fast-mode-btn"
-                    disabled={!live || busy !== null}
+                    disabled={busy !== null}
                     aria-pressed={fastMode}
                     onClick={() => {
                       const next = !fastMode;
@@ -742,7 +754,7 @@ export function ComposerControlHub({
                               if (!res.supported) setNotice("当前会话不支持调整思考展示");
                               else {
                                 refreshThread();
-                                setNotice(`思考展示：${opt.label}`);
+                                setNotice(live ? `思考展示：${opt.label}` : "已保存（下次启动时生效）");
                               }
                             })
                           }
@@ -767,7 +779,7 @@ export function ComposerControlHub({
                         key={preset.key}
                         type="button"
                         data-testid={`hub-budget-${preset.key}`}
-                        disabled={!live || busy !== null}
+                        disabled={busy !== null}
                         onClick={() =>
                           void run("budget", async () => {
                             const res = await api.setThreadThinking(thread.id, {
@@ -778,7 +790,8 @@ export function ComposerControlHub({
                             else {
                               setThinkingBudget(preset.value);
                               updateThreadEphemeralState(thread.id, { thinkingBudget: preset.value });
-                              setNotice(`思考预算：${preset.label}`);
+                              refreshThread();
+                              setNotice(live ? `思考预算：${preset.label}` : "已保存（下次启动时生效）");
                             }
                           })
                         }
@@ -815,14 +828,47 @@ export function ComposerControlHub({
                       重载
                     </button>
                   </div>
-                  {outputStylesSupported && outputStyles.length > 0 ? (
+                  {live ? (
+                    outputStylesSupported && outputStyles.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {outputStyles.map((style) => (
+                          <button
+                            key={style}
+                            type="button"
+                            data-testid={`hub-style-${style}`}
+                            disabled={busy !== null}
+                            onClick={() =>
+                              applyFlagPatch("style", { outputStyle: style }, `输出风格：${style}`, () =>
+                                setCurrentOutputStyle(style),
+                              )
+                            }
+                            className={`h-6 rounded-full border px-2 transition-colors disabled:opacity-45 ${
+                              currentOutputStyle === style
+                                ? "border-accent bg-accent/15 font-semibold text-accent"
+                                : "border-line bg-surface text-ink-muted hover:text-ink"
+                            }`}
+                          >
+                            {style}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-ink-faint">{currentOutputStyle ?? "默认风格"}</div>
+                    )
+                  ) : (
                     <div className="flex flex-wrap gap-1">
-                      {outputStyles.map((style) => (
+                      {[
+                        ...OFFLINE_OUTPUT_STYLE_PRESETS,
+                        ...(currentOutputStyle &&
+                        !(OFFLINE_OUTPUT_STYLE_PRESETS as readonly string[]).includes(currentOutputStyle)
+                          ? [currentOutputStyle]
+                          : []),
+                      ].map((style) => (
                         <button
                           key={style}
                           type="button"
                           data-testid={`hub-style-${style}`}
-                          disabled={!live || busy !== null}
+                          disabled={busy !== null}
                           onClick={() =>
                             applyFlagPatch("style", { outputStyle: style }, `输出风格：${style}`, () =>
                               setCurrentOutputStyle(style),
@@ -838,8 +884,6 @@ export function ComposerControlHub({
                         </button>
                       ))}
                     </div>
-                  ) : (
-                    <div className="text-ink-faint">{currentOutputStyle ?? "默认风格"}</div>
                   )}
                 </div>
 

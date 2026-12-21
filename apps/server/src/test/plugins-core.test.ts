@@ -7,6 +7,7 @@ import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
 import {
   createThemePlugin,
   deletePlugin,
+  inferPluginCategory,
   listPluginInventory,
   sanitizePluginCss,
   togglePluginEnabled,
@@ -152,6 +153,129 @@ test("manifest validator accepts a full declarative theme manifest and rejects m
   assert.equal(exec.manifest?.main, "dist/index.mjs");
   assert.equal(exec.manifest?.kind, "executable");
   assert.deepEqual(exec.issues, []);
+});
+
+test("plugin categories: explicit declaration, invalid rejection, contribution-based inference", () => {
+  // Explicit category round-trips validation untouched.
+  const explicit = validatePluginManifest(
+    JSON.stringify({ ...mintManifest("user.explicit", "显式", false), category: "tool" }),
+  );
+  assert.equal(explicit.manifest?.category, "tool");
+  assert.deepEqual(explicit.issues, []);
+
+  // An unknown category string is a fatal manifest issue.
+  const badCategory = validatePluginManifest(
+    JSON.stringify({ ...mintManifest("user.badcat", "坏分类", false), category: "wizardry" }),
+  );
+  assert.equal(badCategory.manifest, null);
+  assert.ok(badCategory.issues.some((i) => i.message.includes("category")));
+
+  // Inference priority: tools/settings > hooks > views/commands > themes > general.
+  const manifestOf = (raw: object) => validatePluginManifest(JSON.stringify(raw)).manifest;
+  assert.equal(
+    inferPluginCategory(
+      manifestOf({
+        id: "x.hooks",
+        name: "H",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { hooks: { events: ["tool.executed"] } },
+      }),
+    ),
+    "automation",
+  );
+  assert.equal(
+    inferPluginCategory(
+      manifestOf({
+        id: "x.bare",
+        name: "B",
+        version: "1.0.0",
+        kind: "declarative",
+      }),
+    ),
+    "general",
+  );
+
+  // Inventory entries resolve the same way, and broken manifests default to general.
+  const { db, cleanup } = makeMemoryDb();
+  const home = tempDir("cfx-plugins-cat-home-");
+  const globalRoot = join(home, ".muiltchat", "plugins");
+  try {
+    writePlugin(
+      join(globalRoot, "user.explicit"),
+      { ...mintManifest("user.explicit", "显式", false), category: "tool" },
+    );
+    writePlugin(
+      join(globalRoot, "user.badcat"),
+      { ...mintManifest("user.badcat", "坏分类", false), category: "wizardry" },
+    );
+    writePlugin(
+      join(globalRoot, "team.dashboard"),
+      {
+        id: "team.dashboard",
+        name: "仪表盘",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: {
+          commands: [{ name: "dash", title: "打开仪表盘" }],
+          views: [
+            {
+              id: "dash.main",
+              title: "仪表盘",
+              location: "plugins-panel",
+              renderer: "declarative",
+            },
+          ],
+        },
+      },
+    );
+    writePlugin(
+      join(globalRoot, "team.notifier"),
+      {
+        id: "team.notifier",
+        name: "通知器",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { hooks: { events: ["tool.executed"] } },
+      },
+    );
+    writePlugin(
+      join(globalRoot, "team.config"),
+      {
+        id: "team.config",
+        name: "配置中心",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { settings: [{ key: "endpoint", type: "string", label: "端点" }] },
+      },
+    );
+    writePlugin(join(globalRoot, "user.bare"), {
+      id: "user.bare",
+      name: "裸插件",
+      version: "0.1.0",
+      kind: "declarative",
+    });
+
+    const inv = listPluginInventory(db, { homeDir: home });
+    const byId = (id: string) => inv.plugins.find((p) => p.id === id)!;
+    assert.equal(byId("user.explicit").category, "tool", "explicit category wins");
+    assert.equal(byId("user.badcat").valid, false);
+    assert.equal(byId("user.badcat").category, "general", "unparseable manifest defaults to general");
+    assert.equal(byId("team.dashboard").category, "view");
+    assert.equal(byId("team.notifier").category, "automation");
+    assert.equal(byId("team.config").category, "tool");
+    assert.equal(byId("user.bare").category, "general");
+    // Builtin theme plugins are annotated as theme explicitly.
+    assert.equal(byId("conflux.theme-tokyo-night").category, "theme");
+    assert.equal(byId("conflux.theme-rose-pine-dawn").category, "theme");
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("plugin engine discovers builtin/global/project scopes, overrides by priority, reports malformed manifests", () => {
@@ -406,6 +530,7 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
     const github = body.plugins.find((p: { id: string }) => p.id === "conflux.github");
     assert.ok(github, "builtin github plugin discovered");
     assert.equal(github.kind, "executable");
+    assert.equal(github.category, "tool");
     assert.equal(github.tool_count, 2);
     assert.equal(body.themes.length, 2);
     assert.ok(typeof body.scanned_at === "string");
