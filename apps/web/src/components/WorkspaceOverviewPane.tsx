@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   AgentThread,
   GitFileChange,
@@ -63,12 +63,34 @@ export function loadOverviewSectionPrefs(): OverviewSectionPrefs {
   }
 }
 
+/** Same-tab broadcast so mounted Overview surfaces and Settings stay in sync instantly. */
+export const OVERVIEW_SECTIONS_CHANGED_EVENT = "conflux:overview-sections-changed";
+
+export function emitOverviewSectionPrefsChanged(prefs: OverviewSectionPrefs): void {
+  window.dispatchEvent(new CustomEvent<OverviewSectionPrefs>(OVERVIEW_SECTIONS_CHANGED_EVENT, { detail: prefs }));
+}
+
 export function saveOverviewSectionPrefs(prefs: OverviewSectionPrefs): void {
   try {
     window.localStorage.setItem(OVERVIEW_SECTIONS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage quota errors
   }
+  emitOverviewSectionPrefsChanged(prefs);
+}
+
+/**
+ * Section visibility is owned by localStorage so Settings toggles apply on every
+ * mount; the change event keeps already-mounted surfaces (pane / popover) live.
+ */
+function useLiveSectionPrefs(): OverviewSectionPrefs {
+  const [prefs, setPrefs] = useState<OverviewSectionPrefs>(() => loadOverviewSectionPrefs());
+  useEffect(() => {
+    const onPrefsChanged = (e: Event) => setPrefs((e as CustomEvent<OverviewSectionPrefs>).detail);
+    window.addEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+  }, []);
+  return prefs;
 }
 
 const SECTION_LABELS: Array<{ id: OverviewSectionId; label: string }> = [
@@ -107,8 +129,9 @@ export interface WorkspaceOverviewDataProps {
   subagents: OverviewSubagentItem[];
   backgroundTasks: LiveBackgroundTask[];
   previewPortLabel?: string;
-  sectionPrefs: OverviewSectionPrefs;
-  onToggleSection: (id: OverviewSectionId) => void;
+  /** Legacy prop kept for App wiring; visibility is storage-owned (see useLiveSectionPrefs). */
+  sectionPrefs?: OverviewSectionPrefs;
+  onToggleSection?: (id: OverviewSectionId) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
   onStopTask?: (taskId: string) => Promise<void> | void;
   onSelectThread: (threadId: string) => void;
@@ -294,19 +317,22 @@ export function WorkspaceOverviewPane({
   subagents,
   backgroundTasks,
   previewPortLabel = "",
-  sectionPrefs,
-  onToggleSection,
   onSelectTool,
   onStopTask,
   onSelectThread,
   onOpenGraph,
 }: WorkspaceOverviewDataProps) {
+  const sectionPrefs = useLiveSectionPrefs();
   const [query, setQuery] = useState("");
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [showAllPulls, setShowAllPulls] = useState(false);
   const [showAllTasks, setShowAllTasks] = useState(false);
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
+
+  const toggleSection = (id: OverviewSectionId) => {
+    saveOverviewSectionPrefs({ ...sectionPrefs, [id]: !sectionPrefs[id] });
+  };
 
   const needle = query.trim().toLowerCase();
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
@@ -469,7 +495,7 @@ export function WorkspaceOverviewPane({
           </label>
           <CustomizeSectionsMenu
             prefs={sectionPrefs}
-            onToggle={onToggleSection}
+            onToggle={toggleSection}
             testIdPrefix="overview-pane"
           />
         </div>
@@ -575,6 +601,7 @@ export function WorkspaceOverviewPane({
               {!needle && filteredPulls.length > 4 && (
                 <button
                   type="button"
+                  data-testid="overview-pulls-see-all-btn"
                   onClick={() => setShowAllPulls((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
@@ -742,13 +769,12 @@ export function WorkspaceOverviewPopover({
   subagents,
   backgroundTasks,
   previewPortLabel = "",
-  sectionPrefs,
-  onToggleSection,
   onSelectTool,
   onStopTask,
   onSelectThread,
   onOpenGraph,
 }: WorkspaceOverviewPopoverProps) {
+  const sectionPrefs = useLiveSectionPrefs();
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
   const totals = useMemo(
     () => computeLineTotals(gitFiles, totalAdditions, totalDeletions),
@@ -756,6 +782,12 @@ export function WorkspaceOverviewPopover({
   );
   const [subagentsExpanded, setSubagentsExpanded] = useState(false);
   const [tasksExpanded, setTasksExpanded] = useState(false);
+  const [pullsExpanded, setPullsExpanded] = useState(false);
+  const [filesExpanded, setFilesExpanded] = useState(false);
+
+  const toggleSection = (id: OverviewSectionId) => {
+    saveOverviewSectionPrefs({ ...sectionPrefs, [id]: !sectionPrefs[id] });
+  };
 
   const pickTool = (tool: WorkspaceToolTab) => {
     onClose();
@@ -781,7 +813,7 @@ export function WorkspaceOverviewPopover({
             <div className="flex items-center gap-0.5">
               <CustomizeSectionsMenu
                 prefs={sectionPrefs}
-                onToggle={onToggleSection}
+                onToggle={toggleSection}
                 testIdPrefix="overview-popover"
               />
               <button
@@ -851,7 +883,7 @@ export function WorkspaceOverviewPopover({
               <CountPill count={allPulls.length} />
             </div>
             <div className="space-y-0.5">
-              {allPulls.slice(0, 4).map((item) => (
+              {(pullsExpanded ? allPulls : allPulls.slice(0, 4)).map((item) => (
                 <button
                   key={item.number}
                   type="button"
@@ -867,6 +899,16 @@ export function WorkspaceOverviewPopover({
                   </span>
                 </button>
               ))}
+              {allPulls.length > 4 && (
+                <button
+                  type="button"
+                  data-testid="overview-popover-pulls-see-all-btn"
+                  onClick={() => setPullsExpanded((v) => !v)}
+                  className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
+                >
+                  {pullsExpanded ? "收起" : `See all (${allPulls.length})`}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -964,7 +1006,7 @@ export function WorkspaceOverviewPopover({
               <CountPill count={gitFiles.length} />
             </div>
             <div className="space-y-0.5">
-              {gitFiles.slice(0, 4).map((file) => {
+              {(filesExpanded ? gitFiles : gitFiles.slice(0, 4)).map((file) => {
                 const glyph = gitChangeGlyph(file.status);
                 return (
                   <button
@@ -982,6 +1024,16 @@ export function WorkspaceOverviewPopover({
                   </button>
                 );
               })}
+              {gitFiles.length > 4 && (
+                <button
+                  type="button"
+                  data-testid="overview-popover-files-see-all-btn"
+                  onClick={() => setFilesExpanded((v) => !v)}
+                  className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
+                >
+                  {filesExpanded ? "收起" : `See all (${gitFiles.length})`}
+                </button>
+              )}
             </div>
           </div>
         )}
