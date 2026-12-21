@@ -1629,6 +1629,14 @@ export interface FederationSettings {
   has_secret: boolean;
 }
 
+export interface RemoteNodeWorkspaceResponse {
+  node_id: string;
+  hostname: string;
+  connected: boolean;
+  projects: Project[];
+  cli_probes: CliProbeEntry[];
+}
+
 export interface CliProbeEntry {
   runtime: RuntimeId;
   label: string;

@@ -22,9 +22,11 @@ CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 
 - **SSRF guard**: Peer probing accepts only loopback, private LAN, and Tailscale addresses; public internet targets are rejected.
 - **Optional shared secret**: Configure matching `federation_secret` (printable ASCII) on both peers for authentication, or leave empty on trusted private networks.
-- **Per-node SSE aggregation**: Remote threads appear in the local topology and workbench under `remote::<node>::<id>`.
+- **Per-node SSE aggregation**: Remote threads appear in the local topology and workbench under `remote::<node>::<id>`, forwarding live thread events, approvals, and Git dirty notifications.
+- **Remote workspaces & session creation**: Switching the sidebar machine switcher to a connected peer loads its registered projects and CLI probes directly and lets you start new managed sessions on that remote host.
+- **Transparent workspace proxy**: Connected remote threads transparently proxy prompts, approvals, file tree & read-only preview, Git Review (diff, stage/hunk, commit, push, PR), and remote terminal execution through an allowlisted peer proxy while explicitly blocking host-local `terminal/open-system` and nested remote loops.
 - **MagicDNS CORS**: Multi-level `<machine>.<tailnet>.ts.net` origins are trusted automatically for cross-machine web access.
-- **Disconnect protection**: While a remote peer is offline, its threads enter protective lock mode and resync automatically on reconnect.
+- **Disconnect protection**: While a remote peer is offline, remote mutations fail fast and the tool pane degrades cleanly to an SSH fallback card until the peer reconnects.
 
 ## Mica External Terminal Bridge
 

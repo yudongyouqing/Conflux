@@ -137,14 +137,23 @@ describe("Phase 5: remote tool pane degradation", () => {
   });
 
 
-  it("shows the cross-machine card instead of firing local 404 queries", async () => {
+  it("shows the cross-machine disconnect card instead of firing queries when the remote node is offline", async () => {
     const fetchedUrls: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       fetchedUrls.push(String(input));
       return jsonRes({});
     }) as typeof fetch;
 
-    const thread = makeThread();
+    const thread = makeThread({
+      live: false,
+      lock: {
+        locked: true,
+        reason: "remote_disconnected",
+        source: "remote_federation",
+        host: "mac-node",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    });
     const view = render(
       withQueryClient(
         React.createElement(WorkspaceToolPane, {
@@ -159,13 +168,13 @@ describe("Phase 5: remote tool pane degradation", () => {
       assert.ok(view.getByTestId("remote-federated-tool-pane"));
     });
     assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /mac-node/);
-    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /Git、文件与终端/);
+    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /已断线/);
     const copyBtn = view.getByTestId("remote-ssh-copy-btn");
     assert.match(copyBtn.textContent ?? "", /复制 SSH 命令/);
     assert.equal(
       fetchedUrls.filter((u) => u.includes("remote::")).length,
       0,
-      "remote ids must never reach the local backend",
+      "disconnected remote ids must not fire workspace queries",
     );
   });
 });

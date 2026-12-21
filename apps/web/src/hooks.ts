@@ -439,6 +439,16 @@ export function useFederationNodes(enabled = true) {
   });
 }
 
+export function useRemoteNodeWorkspace(nodeId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["remote-node-workspace", nodeId],
+    queryFn: () => api.getRemoteNodeWorkspace(nodeId!),
+    enabled: Boolean(nodeId) && enabled,
+    staleTime: 15_000,
+    retry: false,
+  });
+}
+
 export function useSkillsInventory(enabled = true) {
   return useQuery({
     queryKey: ["skills-inventory"],

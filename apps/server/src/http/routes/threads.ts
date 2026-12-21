@@ -138,6 +138,49 @@ export function registerThreadRoutes(
   const gitStatusCacheKey = (workdir: string, baseBranch: string | null): string =>
     `${normalizePathKey(workdir)}\0${baseBranch ?? ""}`;
 
+  // Transparent allowlisted proxy for remote federated threads (`/threads/remote::<node>::<id>/*`).
+  // Dedicated `/transcript` and `/takeover` routes continue using their specialized handlers.
+  app.addHook("preHandler", async (req, reply) => {
+    const qIdx = req.url.indexOf("?");
+    const pathname = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+    const match = /^\/threads\/([^/]+)(\/.*)?$/.exec(pathname);
+    if (!match) return;
+    let decodedId: string;
+    try {
+      decodedId = decodeURIComponent(match[1]);
+    } catch {
+      return;
+    }
+    if (!parseRemoteThreadId(decodedId)) return;
+    const subPath = (match[2] ?? "").replace(/\/+$/, "");
+    if (
+      subPath === "/transcript" ||
+      subPath === "/takeover" ||
+      subPath === "/mica" ||
+      subPath.startsWith("/mica/")
+    ) {
+      return;
+    }
+    const aggregator = getFederationAggregator(db);
+    if (!aggregator) {
+      return sendHttpError(reply, 404, "remote thread not found");
+    }
+    const qs = qIdx >= 0 ? req.url.slice(qIdx) : "";
+    const contentType =
+      typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : undefined;
+    const proxied = await aggregator.proxyRemoteThreadRequest(decodedId, {
+      method: req.method,
+      subPath,
+      queryString: qs,
+      body: req.body,
+      contentType,
+    });
+    if (!proxied.isJson) {
+      reply.type(proxied.contentType);
+    }
+    return reply.code(proxied.status).send(proxied.body);
+  });
+
   app.get<{
     Querystring: { project_id?: string; kind?: "managed" | "external"; include_archived?: string };
   }>("/threads", async (req, reply) => {
@@ -180,8 +223,25 @@ export function registerThreadRoutes(
       sandbox_enabled?: boolean;
       output_schema?: Record<string, unknown> | null;
       sdk_config?: ThreadSdkConfig | null;
+      remote_node_id?: string | null;
     };
   }>("/threads", async (req, reply) => {
+    const remoteNodeId =
+      typeof req.body?.remote_node_id === "string" ? req.body.remote_node_id.trim() : "";
+    if (remoteNodeId) {
+      const aggregator = getFederationAggregator(db);
+      if (!aggregator) {
+        return sendHttpError(reply, 503, "联邦服务未启用，无法新建远程会话");
+      }
+      const created = await aggregator.createRemoteThread(
+        remoteNodeId,
+        req.body as unknown as Record<string, unknown>,
+      );
+      if (!created.ok) {
+        return sendHttpError(reply, created.status, created.message);
+      }
+      return reply.code(201).send({ thread: created.thread });
+    }
     const thread = await requireManager().createAndStartThread(req.body);
     return reply.code(201).send({ thread });
   });
