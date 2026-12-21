@@ -468,8 +468,13 @@ export default function App() {
     });
   }, [activeThreadId]);
 
-  // Dismiss transient popovers / modals / pending triggers when switching threads.
+  // Dismiss transient popovers / modals / pending triggers when switching threads
+  // (skip initial null -> thread selection so passive effects cannot overwrite an immediate click).
+  const prevDismissThreadIdRef = useRef<string | null>(null);
   useEffect(() => {
+    const prev = prevDismissThreadIdRef.current;
+    prevDismissThreadIdRef.current = activeThreadId;
+    if (!prev || prev === activeThreadId) return;
     setOverviewPopoverOpen(false);
     setPendingBtwTrigger(null);
     setForkModalOpen(false);
