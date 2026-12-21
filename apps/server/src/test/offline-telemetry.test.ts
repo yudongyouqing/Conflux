@@ -565,6 +565,96 @@ test("Codex offline usage takes rate limits and timestamp from the newest row, e
   }
 });
 
+test("Claude offline usage attaches persisted rate_limit_event rows around the occupancy row", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-offline-claude-limits-"));
+  try {
+    const path = join(root, "claude.jsonl");
+    writeFileSync(
+      path,
+      [
+        // Stale five_hour reading: a fresher row must win for the same bucket.
+        JSON.stringify({
+          type: "rate_limit_event",
+          timestamp: "2026-12-16T00:30:00Z",
+          rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 10 },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-16T01:00:00Z",
+          message: {
+            model: "claude-opus-4-7",
+            usage: { input_tokens: 1000, cache_read_input_tokens: 45_000, output_tokens: 1000 },
+          },
+        }),
+        // Limit rows without usage counters can sit older than the final usage
+        // row; the scan still picks them up as the latest known state.
+        JSON.stringify({
+          type: "rate_limit_event",
+          timestamp: "2026-12-16T00:55:00Z",
+          rate_limit_info: {
+            status: "allowed",
+            rateLimitType: "five_hour",
+            utilization: 0.42,
+            resetsAt: 1_800_000_000,
+          },
+        }),
+        // Inlined payload shape on the event row itself is tolerated too.
+        JSON.stringify({
+          type: "rate_limit_event",
+          timestamp: "2026-12-16T00:56:00Z",
+          status: "allowed_warning",
+          rateLimitType: "seven_day",
+          utilization: 85,
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-16T01:02:00Z",
+          message: {
+            model: "claude-opus-4-7",
+            usage: { input_tokens: 2000, cache_read_input_tokens: 60_000, output_tokens: 1200 },
+          },
+        }),
+      ].join("\n"),
+    );
+    const usage = readOfflineContextUsage(
+      makeThread({ runtime: "claude", transcript_path: path }),
+      { homeDir: root },
+    );
+    assert.ok(usage);
+    assert.equal(usage.total_tokens, 63_200);
+    assert.deepEqual(
+      usage.rate_limits?.map((r) => [r.rate_limit_type, r.status, r.utilization, r.resets_at]),
+      [
+        ["seven_day", "allowed_warning", 85, null],
+        ["five_hour", "allowed", 42, 1_800_000_000_000],
+      ],
+      "freshest row per bucket wins; fraction utilization scales, epoch seconds normalize",
+    );
+
+    // Transcripts without any persisted limit rows keep the payload lean.
+    const barePath = join(root, "claude-bare.jsonl");
+    writeFileSync(
+      barePath,
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-16T01:00:00Z",
+        message: {
+          model: "claude-opus-4-7",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 45_000, output_tokens: 1000 },
+        },
+      }),
+    );
+    const bare = readOfflineContextUsage(
+      makeThread({ runtime: "claude", transcript_path: barePath }),
+      { homeDir: root },
+    );
+    assert.ok(bare);
+    assert.equal(bare.rate_limits, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("readOfflineMcpServers reads Claude, Codex, and AGY local configs without leaking secrets", () => {
   const root = mkdtempSync(join(tmpdir(), "conflux-offline-mcp-"));
   const workdir = join(root, "repo");

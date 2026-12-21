@@ -53,6 +53,7 @@ const { CallHistoryModal, ConnectRemoteModal } = await import(
 const { ImportSessionsModal } = await import("../src/components/ImportSessionsModal.tsx");
 const { NewWorkspaceModal } = await import("../src/components/NewWorkspaceModal.tsx");
 const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
+const { GitReviewPane } = await import("../src/components/GitReviewPane.tsx");
 
 const originalFetch = globalThis.fetch;
 
@@ -1419,5 +1420,297 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     });
     assert.equal(view.queryByTestId("split-tab-git"), null);
     assert.equal(view.queryByTestId("composer-btw-card"), null);
+  });
+
+  it("Overview caps PRs and Changed Files at 4 with See all in both popover and full pane", async () => {
+    const project = makeProject();
+    const thread = makeThread();
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+    const sixPulls = [511, 512, 513, 514, 515, 516].map((n) => ({
+      number: n,
+      title: `Refactor round ${n}`,
+      state: "OPEN",
+      url: `https://github.com/example/repo/pull/${n}`,
+    }));
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          branch: "dev",
+          base_branch: "main",
+          worktree_path: null,
+          dirty: true,
+          files: [1, 2, 3, 4, 5].map((i) => ({
+            path: `src/file-${i}.ts`,
+            status: "modified",
+            staged: false,
+            additions: i,
+            deletions: 1,
+          })),
+          is_git_repo: true,
+        });
+      }
+      if (url.includes("/git/pulls")) {
+        return jsonRes({ directory: "/Users/dev/code/Conflux", pulls: sixPulls, more: false });
+      }
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/threads/thr-1/events")) return jsonRes({ events: [] });
+      if (url.includes("/threads/thr-1")) {
+        return jsonRes({ thread, runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => assert.ok(view.getByTestId("overview-popover-btn")));
+
+    // Compact popover: first 4 of 6 PRs + first 4 of 5 files, each with a See all toggle.
+    fireEvent.click(view.getByTestId("overview-popover-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("workspace-overview-popover")));
+    const popover = view.getByTestId("workspace-overview-popover");
+    await waitFor(() => assert.ok(popover.textContent?.includes("#514")));
+    assert.equal(popover.textContent?.includes("#515"), false);
+    assert.equal(popover.textContent?.includes("#516"), false);
+    assert.equal(popover.textContent?.includes("src/file-5.ts"), false);
+    fireEvent.click(view.getByTestId("overview-popover-pulls-see-all-btn"));
+    await waitFor(() => {
+      assert.ok(popover.textContent?.includes("#515"));
+      assert.ok(popover.textContent?.includes("#516"));
+    });
+    fireEvent.click(view.getByTestId("overview-popover-files-see-all-btn"));
+    await waitFor(() => assert.ok(popover.textContent?.includes("src/file-5.ts")));
+
+    // Dock into the full pane: fresh 4-of-6 default, See all expands, 收起 collapses again.
+    fireEvent.click(view.getByTestId("overview-popover-dock-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("workspace-overview-pane")));
+    const pane = view.getByTestId("workspace-overview-pane");
+    await waitFor(() => assert.ok(pane.textContent?.includes("#514")));
+    assert.equal(pane.textContent?.includes("#515"), false);
+    fireEvent.click(view.getByTestId("overview-pulls-see-all-btn"));
+    await waitFor(() => {
+      assert.ok(pane.textContent?.includes("#515"));
+      assert.ok(pane.textContent?.includes("#516"));
+    });
+    fireEvent.click(view.getByTestId("overview-pulls-see-all-btn"));
+    await waitFor(() => assert.equal(pane.textContent?.includes("#515"), false));
+  });
+
+  it("Settings overview toggles persist prefs, emit change events, and hide Overview sections", async () => {
+    const project = makeProject();
+    const thread = makeThread();
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          branch: "dev",
+          base_branch: "main",
+          worktree_path: null,
+          dirty: true,
+          files: [{ path: "apps/web/src/App.tsx", status: "modified", staged: false, additions: 12, deletions: 4 }],
+          is_git_repo: true,
+        });
+      }
+      if (url.includes("/git/pulls")) {
+        return jsonRes({
+          pulls: [
+            {
+              number: 512,
+              title: "refactor(web): AGY overview panel",
+              state: "OPEN",
+              url: "https://github.com/example/repo/pull/512",
+            },
+          ],
+          more: false,
+        });
+      }
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/threads/thr-1/events")) return jsonRes({ events: [] });
+      if (url.includes("/threads/thr-1")) {
+        return jsonRes({ thread, runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => assert.ok(view.getByTestId("overview-popover-btn")));
+
+    // Open the full Overview pane so both sections are visible before heading to Settings.
+    fireEvent.click(view.getByTestId("split-toggle-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("overview-section-pulls"));
+      assert.ok(view.getByTestId("overview-section-files"));
+    });
+
+    const emitted: Array<{ pulls?: boolean; files?: boolean }> = [];
+    const onPrefsChanged = (e: Event) => emitted.push((e as CustomEvent).detail);
+    window.addEventListener("conflux:overview-sections-changed", onPrefsChanged);
+
+    fireEvent.click(view.getByTestId("rail-settings-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("settings-view")));
+    fireEvent.click(view.getByTestId("settings-nav-sessions"));
+    await waitFor(() => assert.ok(view.getByTestId("settings-overview-toggle-pulls")));
+    assert.equal(view.getByTestId("settings-overview-toggle-pulls").getAttribute("aria-checked"), "true");
+
+    fireEvent.click(view.getByTestId("settings-overview-toggle-pulls"));
+    assert.equal(
+      JSON.parse(dom.window.localStorage.getItem("conflux.overview-sections") ?? "{}").pulls,
+      false,
+    );
+    assert.equal(emitted.at(-1)?.pulls, false);
+    assert.equal(view.getByTestId("settings-overview-toggle-pulls").getAttribute("aria-checked"), "false");
+    await waitFor(() => {
+      assert.match(view.getByTestId("settings-notice").textContent ?? "", /概览已隐藏 Pull Requests/);
+    });
+
+    fireEvent.click(view.getByTestId("settings-overview-toggle-files"));
+    assert.equal(
+      JSON.parse(dom.window.localStorage.getItem("conflux.overview-sections") ?? "{}").files,
+      false,
+    );
+    assert.equal(emitted.at(-1)?.files, false);
+
+    // Back in the workspace, disabled sections stay completely hidden.
+    fireEvent.click(view.getByTestId("settings-back-workspace-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("workspace-overview-pane"));
+      assert.equal(view.queryByTestId("overview-section-pulls"), null);
+      assert.equal(view.queryByTestId("overview-section-files"), null);
+    });
+
+    // Re-enabling restores the section.
+    fireEvent.click(view.getByTestId("rail-settings-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("settings-view")));
+    fireEvent.click(view.getByTestId("settings-nav-sessions"));
+    await waitFor(() => assert.ok(view.getByTestId("settings-overview-toggle-pulls")));
+    fireEvent.click(view.getByTestId("settings-overview-toggle-pulls"));
+    assert.equal(
+      JSON.parse(dom.window.localStorage.getItem("conflux.overview-sections") ?? "{}").pulls,
+      true,
+    );
+    assert.equal(emitted.at(-1)?.pulls, true);
+    window.removeEventListener("conflux:overview-sections-changed", onPrefsChanged);
+  });
+
+  it("GitReviewPane remembers Split view, file tree, and scope across remounts", async () => {
+    const thread = makeThread({ id: "thr-review" });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          is_git_repo: true,
+          branch: "dev",
+          ahead: 1,
+          behind: 0,
+          scope: "uncommitted",
+          compare_base: "main",
+          total_additions: 2,
+          total_deletions: 1,
+          files: [{ path: "src/a.ts", status: "M", staged: false, additions: 2, deletions: 1 }],
+        });
+      }
+      if (url.includes("/git/diff")) {
+        return jsonRes({
+          diff: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+          truncated: false,
+          scope: "uncommitted",
+        });
+      }
+      if (url.includes("/git/pulls")) return jsonRes({ pulls: [] });
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const first = render(
+      withQueryClient(
+        React.createElement(GitReviewPane, {
+          thread,
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => assert.ok(first.getByTestId("git-scope-trigger")));
+    // No stored preference yet: a split layout still opens in unified with the tree closed.
+    assert.equal(first.getByTestId("git-view-unified").getAttribute("aria-pressed"), "true");
+    assert.equal(first.queryByTestId("git-file-tree"), null);
+
+    fireEvent.click(first.getByTestId("git-view-split"));
+    await waitFor(() => assert.ok(first.getByTestId("git-split-diff-grid")));
+    fireEvent.click(first.getByTestId("git-tree-toggle-btn"));
+    await waitFor(() => assert.ok(first.getByTestId("git-file-tree")));
+    fireEvent.click(first.getByTestId("git-scope-trigger"));
+    fireEvent.click(first.getByTestId("git-scope-branch"));
+    await waitFor(() => {
+      assert.match(first.getByTestId("git-scope-trigger").textContent ?? "", /Branch vs main/);
+    });
+
+    assert.equal(dom.window.localStorage.getItem("conflux.review-view-mode"), "split");
+    assert.equal(dom.window.localStorage.getItem("conflux.review-tree-open"), "true");
+    assert.equal(dom.window.localStorage.getItem("conflux.review-scope"), "branch");
+    first.unmount();
+
+    // Remounting with layout="split" must keep Split / open tree / Branch scope
+    // instead of snapping back to the unified defaults.
+    const second = render(
+      withQueryClient(
+        React.createElement(GitReviewPane, {
+          thread,
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => assert.ok(second.getByTestId("git-split-diff-grid")));
+    assert.equal(second.getByTestId("git-view-split").getAttribute("aria-pressed"), "true");
+    assert.ok(second.getByTestId("git-file-tree"));
+    assert.match(second.getByTestId("git-scope-trigger").textContent ?? "", /Branch vs main/);
   });
 });

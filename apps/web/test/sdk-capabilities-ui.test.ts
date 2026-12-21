@@ -541,9 +541,10 @@ describe("context usage gauge", () => {
     assert.equal(contextUsageTone(75.1), "warning");
     assert.equal(contextUsageTone(90), "warning", "danger starts above 90%");
     assert.equal(contextUsageTone(90.5), "danger");
-    assert.equal(formatTokenCount(68_200), "68K");
-    assert.equal(formatTokenCount(4_300), "4.3K");
-    assert.equal(formatTokenCount(1_500_000), "1.5M");
+    assert.equal(formatTokenCount(68_200), "68k");
+    assert.equal(formatTokenCount(4_300), "4.3k");
+    assert.equal(formatTokenCount(1_000_000), "1m");
+    assert.equal(formatTokenCount(1_500_000), "1.5m");
     assert.equal(formatTokenCount(Number.NaN), "—");
     assert.equal(formatSessionCost(0.0412), "$0.04");
     assert.equal(formatSessionCost(0.001), "<$0.01");
@@ -583,8 +584,8 @@ describe("context usage gauge", () => {
     const popover = screen.getByTestId("context-usage-popover");
     const text = popover.textContent ?? "";
     assert.match(text, /上下文已用 34%/);
-    assert.match(text, /68K tokens \/ 200K 窗口/);
-    for (const label of ["输入", "1.2K", "输出", "430", "缓存读取", "60K", "缓存写入", "2.6K", "本次会话花费", "$0.04", "系统提示", "MCP 工具", "剩余空间", "自动压缩预留"]) {
+    assert.match(text, /68k \/ 200k/);
+    for (const label of ["输入", "1.2k", "输出", "430", "缓存读取", "60k", "缓存写入", "2.6k", "本次会话花费", "$0.04", "系统提示", "MCP 工具", "剩余空间", "自动压缩预留"]) {
       assert.ok(text.includes(label), `popover should show ${label}`);
     }
     assert.equal(screen.getAllByTestId("context-rate-limit-alert").length, 1, "only the window near its limit is an alert");
