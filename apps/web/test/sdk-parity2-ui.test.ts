@@ -968,7 +968,7 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
 
     const trigger = screen.getByTestId("workbench-model-select");
     assert.match(trigger.textContent ?? "", /Claude Opus 4\.7/);
-    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "(High)");
+    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "High");
 
     // Open Level 1 menu
     fireEvent.click(trigger);

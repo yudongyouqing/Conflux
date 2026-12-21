@@ -51,6 +51,7 @@ import {
   setActivePluginTheme,
 } from "./theme";
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
+import { ScreenStatusBar } from "./components/ScreenStatusBar";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { ComposerBtwCard, type SideQuestionEntry } from "./components/ComposerBtwCard";
@@ -325,6 +326,8 @@ export default function App() {
   const qc = useQueryClient();
 
   const [screen, setScreenState] = useState<MainScreen>("workspace");
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
   const hasSwitchedScreenRef = useRef(false);
   const setScreen = useCallback((next: MainScreen) => {
     setScreenState((prev) => {
@@ -499,25 +502,31 @@ export default function App() {
 
   // Global AGY-aligned shortcuts:
   // - ⌘B / Ctrl+B: toggle left sidebar
-  // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel
-  // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab)
-  // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel
+  // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel (workspace only)
+  // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab) (workspace only)
+  // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel (workspace only)
   // - ⌘E / Ctrl+E: toggle composer Side Question (/btw)
   // - ⌘K / Ctrl+K: command palette
+  // Side-panel shortcuts never fire outside the workspace screen, so a hidden
+  // workspace panel cannot be mutated from graph/skills/plugins/settings.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
+      const onWorkspace = screenRef.current === "workspace";
       if (key === "b" && e.shiftKey) {
+        if (!onWorkspace) return;
         e.preventDefault();
         dispatchPanel({ type: "toggle_open" });
       } else if (key === "b" && !e.altKey) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
       } else if (key === "\\") {
+        if (!onWorkspace) return;
         e.preventDefault();
         dispatchPanel({ type: "toggle_open" });
       } else if (key === "o" && e.altKey) {
+        if (!onWorkspace) return;
         e.preventDefault();
         if (panelOpenRef.current) {
           dispatchPanel({ type: "open_kind", kind: "overview" });
@@ -525,6 +534,7 @@ export default function App() {
           setOverviewPopoverOpen((v) => !v);
         }
       } else if (key === "m" && e.shiftKey) {
+        if (!onWorkspace) return;
         e.preventDefault();
         dispatchPanel({ type: "toggle_expanded" });
       } else if (key === "e" && !e.shiftKey && !e.altKey) {
@@ -541,6 +551,14 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [dispatchPanel, setBtwOpenForThread, setScreen]);
+
+  // Keep the Overview section toggles in sync when Settings (or any other
+  // surface) persists new prefs and announces them on window.
+  useEffect(() => {
+    const syncSections = () => setOverviewSectionPrefs(loadOverviewSectionPrefs());
+    window.addEventListener("conflux:overview-sections-changed", syncSections);
+    return () => window.removeEventListener("conflux:overview-sections-changed", syncSections);
+  }, []);
 
   const handleStartSplitResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !splitContainerRef.current) return;
@@ -614,13 +632,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, gitPaneVisible, deferredMetaThreadId]);
 
-  const gitStatus = useThreadGitStatus(deferredMetaThreadId);
-  const prDetail = useThreadPrDetail(deferredMetaThreadId);
+  // Workspace-only metadata: git/PR subprocess polling goes quiet on other
+  // screens so graph/skills/plugins/settings never query workspace git state.
+  const workspaceMetaThreadId = screen === "workspace" ? deferredMetaThreadId : null;
+  const gitStatus = useThreadGitStatus(workspaceMetaThreadId);
+  const prDetail = useThreadPrDetail(workspaceMetaThreadId);
   const activeThreadDetail = useThreadDetail(screen === "workspace" ? (activeThread?.id ?? null) : null);
+  const pullsThreadId = screen === "workspace" ? (activeThread?.id ?? null) : null;
   const pullsQuery = useQuery({
-    queryKey: ["thread-pulls", activeThread?.id ?? null],
-    queryFn: () => api.listPulls(activeThread!.id, 8),
-    enabled: Boolean(activeThread && !activeIsRemote && overviewVisible),
+    queryKey: ["thread-pulls", pullsThreadId],
+    queryFn: () => api.listPulls(pullsThreadId!, 8),
+    enabled: Boolean(pullsThreadId && !activeIsRemote && overviewVisible),
     staleTime: 30_000,
     retry: false,
   });
@@ -1744,38 +1766,34 @@ export default function App() {
         </div>
       )}
 
-      {/* 4. Bottom 24px Status Bar */}
-      <footer
-        data-testid="workspace-statusbar"
-        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
-      >
-        <div className="flex items-center gap-3 overflow-hidden">
-          <span className="truncate">
-            ⎇ {gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch || "—"}
-          </span>
-          {(diffTotals.add > 0 || diffTotals.del > 0) && (
-            <span>
-              <span className="text-success">+{diffTotals.add}</span>{" "}
-              <span className="text-danger">-{diffTotals.del}</span>
-            </span>
-          )}
-          {prChecksSummary && prChecksSummary.total > 0 && (
-            <span className={prChecksSummary.passed < prChecksSummary.total ? "text-warning" : "text-success"}>
-              PR #{prChecksSummary.number} · {prChecksSummary.passed}/{prChecksSummary.total} checks
-            </span>
-          )}
-
-        </div>
-
-        <div className="hidden items-center gap-3 sm:flex">
-          <span
-            className="text-success"
-            title={network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
-          >
-            ● MCP 已就绪
-          </span>
-        </div>
-      </footer>
+      {/* 4. Bottom 24px Status Bar — isolated per screen: workspace git/context/
+          quota facts never leak into graph, skills, plugins or settings. */}
+      <ScreenStatusBar
+        screen={screen}
+        activeThread={activeThread}
+        branch={
+          gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch || null
+        }
+        diffAdded={diffTotals.add}
+        diffDeleted={diffTotals.del}
+        prChecks={prChecksSummary}
+        graph={
+          graphQuery.data?.nodes && graphQuery.data?.edges
+            ? { nodes: graphQuery.data.nodes.length, edges: graphQuery.data.edges.length }
+            : null
+        }
+        activeCallCount={activeCalls.length}
+        network={network ?? null}
+        cliProbes={cliProbes}
+        pluginCounts={
+          pluginsQuery.data?.plugins
+            ? {
+                enabled: pluginsQuery.data.plugins.filter((p) => p.enabled).length,
+                total: pluginsQuery.data.plugins.length,
+              }
+            : null
+        }
+      />
 
       {/* Modals (lazy-loaded on first open so they never bloat initial startup) */}
       <Suspense fallback={null}>

@@ -31,9 +31,9 @@ export function contextUsageTone(percent: number | null): ContextUsageTone {
 export function formatTokenCount(tokens: number): string {
   if (!Number.isFinite(tokens)) return "—";
   if (tokens < 1000) return String(Math.round(tokens));
-  if (tokens < 10_000) return `${(tokens / 1000).toFixed(1)}K`;
-  if (tokens < 1_000_000) return `${Math.round(tokens / 1000)}K`;
-  return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens < 10_000) return `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1000)}k`;
+  return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
 }
 
 /** Session cost as the runtime estimates it; tiny spends read as under a cent. */
@@ -549,13 +549,13 @@ export function ContextUsagePopover({
               {percent !== null
                 ? `上下文已用 ${Math.round(percent)}%`
                 : usage && usage.total_tokens > 0
-                  ? `已用 ${formatTokenCount(usage.total_tokens)} tokens`
+                  ? `已用 ${formatTokenCount(usage.total_tokens)}`
                   : "上下文用量"}
             </div>
             <div className="mt-0.5 text-2xs tabular-nums text-ink-muted">
               {usage
-                ? `${formatTokenCount(usage.total_tokens)} tokens${
-                    usage.context_window ? ` / ${formatTokenCount(usage.context_window)} 窗口` : ""
+                ? `${formatTokenCount(usage.total_tokens)}${
+                    usage.context_window ? ` / ${formatTokenCount(usage.context_window)}` : ""
                   }${isLocalSnapshot ? " · 本机记录" : ""}`
                 : "暂无用量记录"}
             </div>
