@@ -377,27 +377,33 @@ describe("Phase 5: sidebar locked filter, node pills & disconnected host label",
     );
   }
 
-  it("offers node pills, surfaces running threads in inbox, and marks the disconnected host", async () => {
+  it("offers machine switcher popover, surfaces running threads in inbox, and marks the disconnected host", async () => {
     const view = renderSidebar();
     await waitFor(() => {
-      assert.ok(view.getByTestId("node-filter-pills"));
+      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /全部电脑 · 2 台/);
     });
+    // Legacy horizontal pill strip is gone; machine switching lives in the workspace header popover.
+    assert.equal(view.queryByTestId("node-filter-pills"), null);
 
     // Running remote session is pinned into the live inbox without needing a redundant filter bar.
     assert.equal(view.queryByTestId("sidebar-filter-locked"), null);
     assert.ok(view.getByTestId("inbox-thread-remote::node-b::thr-r1"));
 
-    // Node pills scope to the local machine only.
-    fireEvent.click(view.getByTestId("node-filter-local"));
+    // Machine switcher scopes cleanly to the local machine only.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    fireEvent.click(view.getByTestId("machine-option-local"));
     assert.equal(
       view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
       1,
-      "local pill hides remote threads",
+      "local machine scope hides remote threads",
     );
     assert.ok(view.getByTestId("sidebar-thread-thr-side-local"));
 
-    // Disconnected remote host is flagged on its group header.
-    fireEvent.click(view.getByTestId("node-filter-all"));
+    // Switching back to all machines flags the disconnected remote host on its header.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    fireEvent.click(view.getByTestId("machine-option-all"));
     await waitFor(() => {
       assert.match(
         view.getByTestId("sidebar-host-mac-node").textContent ?? "",
