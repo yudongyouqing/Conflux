@@ -5,6 +5,7 @@
   "description": "参考实现：通过 Conflux 工具网关列出 PR 并发表 PR 评论（读取自动放行，写入走三级审批，可暴露给 MCP）。",
   "author": "Conflux",
   "kind": "executable",
+  "category": "tool",
   "main": "index.mjs",
   "permissions": [
     "network:https://api.github.com",

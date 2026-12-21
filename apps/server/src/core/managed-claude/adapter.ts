@@ -174,6 +174,18 @@ function claudeLaunchPermissionMode(mode: string | null | undefined): string | n
   return null;
 }
 
+/**
+ * Launch options widened with the persisted runtime tuning carried from
+ * `ThreadSdkConfig` (set while the session was stopped): the thinking budget
+ * seeds the SDK's `maxThinkingTokens`, and fast mode / output style ride the
+ * initial flag-settings overlay so they are in force before the first prompt.
+ */
+export type TunableClaudeSdkOptions = NonNullable<ManagedLaunchConfig["sdkOptions"]> & {
+  maxThinkingTokens?: number | null;
+  fastMode?: boolean | null;
+  outputStyle?: string | null;
+};
+
 export function defaultClaudeLaunch(
   db: DB,
   spec: ThreadLaunchSpec,
@@ -226,47 +238,53 @@ export function defaultClaudeLaunch(
     }
   }
 
+  const sdkOptions: TunableClaudeSdkOptions = {
+    model: baseModel || null,
+    effort: effort || null,
+    appendSystemPrompt: spec.instructions?.trim() || null,
+    resumeSessionId: opts?.resumeThreadId ?? null,
+    agent: spec.agent?.trim() || null,
+    agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
+    mcpConfigPath,
+    maxBudgetUsd: spec.max_budget_usd ?? null,
+    maxTurns: spec.max_turns ?? null,
+    fallbackModel: spec.fallback_model ?? null,
+    // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
+    // config accepts 'summarized' | 'omitted', so it reads as summarized.
+    thinkingDisplay: spec.thinking_display
+      ? spec.thinking_display === "omitted"
+        ? "omitted"
+        : "summarized"
+      : null,
+    additionalDirectories:
+      spec.additional_directories && spec.additional_directories.length > 0
+        ? spec.additional_directories
+        : null,
+    sandboxEnabled: spec.sandbox_enabled === true,
+    outputSchema: spec.output_schema ?? null,
+    permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
+    betas: spec.sdk_config?.betas ?? null,
+    allowedTools: spec.sdk_config?.allowed_tools ?? null,
+    disallowedTools: spec.sdk_config?.disallowed_tools ?? null,
+    taskBudgetTokens: spec.sdk_config?.task_budget_tokens ?? null,
+    planModeInstructions: spec.sdk_config?.plan_mode_instructions ?? null,
+    title: spec.name?.trim() || null,
+    pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
+    skills: spec.sdk_config?.skills ?? null,
+    // Persisted tuning edited while the session was stopped.
+    maxThinkingTokens: spec.sdk_config?.max_thinking_tokens ?? null,
+    fastMode: spec.sdk_config?.fast_mode ?? null,
+    outputStyle: spec.sdk_config?.output_style ?? null,
+    // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
+    confluxThreadId: spec.id,
+  };
+
   return {
     executable,
     args,
     env,
     cwd: spec.workdir || process.cwd(),
-    sdkOptions: {
-      model: baseModel || null,
-      effort: effort || null,
-      appendSystemPrompt: spec.instructions?.trim() || null,
-      resumeSessionId: opts?.resumeThreadId ?? null,
-      agent: spec.agent?.trim() || null,
-      agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
-      mcpConfigPath,
-      maxBudgetUsd: spec.max_budget_usd ?? null,
-      maxTurns: spec.max_turns ?? null,
-      fallbackModel: spec.fallback_model ?? null,
-      // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
-      // config accepts 'summarized' | 'omitted', so it reads as summarized.
-      thinkingDisplay: spec.thinking_display
-        ? spec.thinking_display === "omitted"
-          ? "omitted"
-          : "summarized"
-        : null,
-      additionalDirectories:
-        spec.additional_directories && spec.additional_directories.length > 0
-          ? spec.additional_directories
-          : null,
-      sandboxEnabled: spec.sandbox_enabled === true,
-      outputSchema: spec.output_schema ?? null,
-      permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
-      betas: spec.sdk_config?.betas ?? null,
-      allowedTools: spec.sdk_config?.allowed_tools ?? null,
-      disallowedTools: spec.sdk_config?.disallowed_tools ?? null,
-      taskBudgetTokens: spec.sdk_config?.task_budget_tokens ?? null,
-      planModeInstructions: spec.sdk_config?.plan_mode_instructions ?? null,
-      title: spec.name?.trim() || null,
-      pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
-      skills: spec.sdk_config?.skills ?? null,
-      // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
-      confluxThreadId: spec.id,
-    },
+    sdkOptions,
   };
 }
 

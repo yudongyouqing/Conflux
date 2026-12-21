@@ -30,6 +30,7 @@ import type {
   ManagedProcessLike,
   TurnAttachment,
 } from "../managed/adapter.js";
+import type { TunableClaudeSdkOptions } from "./adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
 import { getToolRegistry } from "../tools.js";
@@ -551,6 +552,14 @@ export class ClaudeSdkConnection implements ManagedConnection {
     const mcpServers = await this.mergeInProcessToolBridge(
       readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath),
     );
+    // Persisted tuning edited while the session was stopped: the thinking
+    // budget seeds the SDK option; fast mode / output style ride the initial
+    // flag-settings overlay so they are in force before the first prompt.
+    const tuning = this.launch.sdkOptions as TunableClaudeSdkOptions | undefined;
+    const initialSettings: Record<string, unknown> = {
+      ...(tuning?.fastMode != null ? { fastMode: tuning.fastMode } : {}),
+      ...(tuning?.outputStyle ? { outputStyle: tuning.outputStyle } : {}),
+    };
 
     const options: ClaudeSdkOptions = {
       cwd: this.launch.cwd,
@@ -689,6 +698,12 @@ export class ClaudeSdkConnection implements ManagedConnection {
                 this.launch.sdkOptions.thinkingDisplay === "omitted" ? "omitted" : "summarized",
             } as ClaudeSdkOptions["thinking"],
           }
+        : {}),
+      ...(tuning?.maxThinkingTokens != null && Number.isFinite(tuning.maxThinkingTokens)
+        ? { maxThinkingTokens: Math.max(0, Math.floor(tuning.maxThinkingTokens)) }
+        : {}),
+      ...(Object.keys(initialSettings).length > 0
+        ? { settings: initialSettings as ClaudeSdkOptions["settings"] }
         : {}),
       ...(this.launch.sdkOptions?.outputSchema
         ? {

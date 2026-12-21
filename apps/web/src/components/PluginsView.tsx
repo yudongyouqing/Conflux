@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ModalShell } from "./ModalShell";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
+  PluginCategory,
   PluginInventoryEntry,
   PluginScope,
   PluginSettingView,
@@ -46,6 +47,19 @@ const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
   global: { label: "全局", tone: "border-success/35 bg-success-soft text-success" },
   project: { label: "项目", tone: "border-info/35 bg-info-soft text-info" },
 };
+
+const CATEGORY_META: Record<PluginCategory, { label: string; tone: string }> = {
+  theme: { label: "外观主题", tone: "border-accent/35 bg-accent-soft text-accent" },
+  tool: { label: "工具与集成", tone: "border-line bg-elev text-ink-muted" },
+  view: { label: "面板与命令", tone: "border-line bg-elev text-ink-muted" },
+  automation: { label: "自动化与 Hook", tone: "border-line bg-elev text-ink-muted" },
+  general: { label: "通用", tone: "border-line bg-elev text-ink-muted" },
+};
+
+/** Runtime-safe category read: an older server's rows degrade to "general". */
+function pluginCategoryOf(plugin: PluginInventoryEntry): PluginCategory {
+  return CATEGORY_META[plugin.category] ? plugin.category : "general";
+}
 
 const PALETTE_KEYS: Array<{ key: keyof PluginThemePalette; label: string }> = [
   { key: "paper", label: "纸面 paper" },
@@ -434,7 +448,7 @@ function PluginViewsPanel() {
             {selected ? `${selected.title}（${selected.plugin_name}）` : "插件面板"}
           </span>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5">
           {selected ? (
             <PluginViewRenderer
               key={`${selected.plugin_id}:${selected.id}`}
@@ -468,6 +482,7 @@ export function PluginsView({
 
   const [sectionTab, setSectionTab] = useState<"plugins" | "tools" | "views">("plugins");
   const [scopeFilter, setScopeFilter] = useState<PluginScope | "all">("all");
+  const [categoryFilter, setCategoryFilter] = useState<PluginCategory | "all">("all");
   const [search, setSearch] = useState("");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -495,15 +510,25 @@ export function PluginsView({
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<PluginCategory, number>();
+    for (const p of plugins) {
+      const cat = pluginCategoryOf(p);
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    return counts;
+  }, [plugins]);
+
   const filteredPlugins = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return plugins.filter((p) => {
       if (scopeFilter !== "all" && p.scope !== scopeFilter) return false;
+      if (categoryFilter !== "all" && pluginCategoryOf(p) !== categoryFilter) return false;
       if (!needle) return true;
       const hay = [p.id, p.name, p.description ?? "", p.project_name ?? ""].join(" ").toLowerCase();
       return hay.includes(needle);
     });
-  }, [plugins, scopeFilter, search]);
+  }, [plugins, scopeFilter, categoryFilter, search]);
 
   const selectedPlugin = useMemo<PluginInventoryEntry | null>(() => {
     if (filteredPlugins.length === 0) return null;
@@ -759,7 +784,7 @@ export function PluginsView({
             }`}
           >
             <Puzzle className="h-3.5 w-3.5" />
-            主题插件
+            插件市场
           </button>
           <button
             type="button"
@@ -875,6 +900,37 @@ export function PluginsView({
               </button>
             ))}
           </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {(
+              [
+                { id: "all", label: "全部" },
+                { id: "theme", label: CATEGORY_META.theme.label },
+                { id: "tool", label: CATEGORY_META.tool.label },
+                { id: "view", label: CATEGORY_META.view.label },
+                { id: "automation", label: CATEGORY_META.automation.label },
+                { id: "general", label: CATEGORY_META.general.label },
+              ] as const
+            ).map((item) => {
+              const count =
+                item.id === "all" ? plugins.length : (categoryCounts.get(item.id) ?? 0);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`plugins-filter-category-${item.id}`}
+                  onClick={() => setCategoryFilter(item.id)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-2xs transition-colors ${
+                    categoryFilter === item.id
+                      ? "border-line-strong bg-tile-active font-semibold text-ink"
+                      : "border-transparent bg-elev text-ink-muted hover:text-ink"
+                  }`}
+                >
+                  {item.label}
+                  <span className="font-mono tabular-nums opacity-60">{count}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Scrollable plugin list */}
@@ -889,6 +945,7 @@ export function PluginsView({
             filteredPlugins.map((plugin) => {
               const active = selectedPlugin?.id === plugin.id;
               const meta = SCOPE_META[plugin.scope];
+              const category = pluginCategoryOf(plugin);
               return (
                 <button
                   key={`${plugin.scope}:${plugin.id}`}
@@ -906,10 +963,17 @@ export function PluginsView({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-xs font-semibold text-ink">{plugin.name}</span>
-                    <span
-                      className={`shrink-0 rounded border px-1.5 py-0.2 font-mono text-2xs ${meta.tone}`}
-                    >
-                      {meta.label}
+                    <span className="flex shrink-0 items-center gap-1">
+                      <span
+                        className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[category].tone}`}
+                      >
+                        {CATEGORY_META[category].label}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.2 font-mono text-2xs ${meta.tone}`}
+                      >
+                        {meta.label}
+                      </span>
                     </span>
                   </div>
                   <span className="truncate font-mono text-2xs text-ink-faint">{plugin.id}</span>
@@ -998,7 +1062,7 @@ export function PluginsView({
             <div className="text-sm font-medium text-ink">选择一个插件</div>
           </div>
         ) : (
-          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-6 py-5">
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-6 py-5">
             {/* Plugin header */}
             <div className="border-b border-line pb-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1012,6 +1076,12 @@ export function PluginsView({
                       className={`rounded border px-1.5 py-0.2 font-mono text-2xs ${SCOPE_META[selectedPlugin.scope].tone}`}
                     >
                       {SCOPE_META[selectedPlugin.scope].label}
+                    </span>
+                    <span
+                      data-testid={`plugin-category-badge-${selectedPlugin.id}`}
+                      className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[pluginCategoryOf(selectedPlugin)].tone}`}
+                    >
+                      {CATEGORY_META[pluginCategoryOf(selectedPlugin)].label}
                     </span>
                     <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
                       {selectedPlugin.kind === "executable" ? "executable" : "declarative"}

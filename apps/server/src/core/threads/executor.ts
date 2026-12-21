@@ -646,6 +646,32 @@ function sanitizeSdkConfig(
         out.permission_profile = trimmed;
       }
     }
+    // Persisted runtime tuning: applied on the next session start/resume so
+    // edits made while the session is stopped are never lost.
+    if (rec.max_thinking_tokens !== undefined && rec.max_thinking_tokens !== null) {
+      if (
+        typeof rec.max_thinking_tokens !== "number" ||
+        !Number.isInteger(rec.max_thinking_tokens) ||
+        rec.max_thinking_tokens < 0 ||
+        rec.max_thinking_tokens > 1_000_000
+      ) {
+        throw bad("max_thinking_tokens", "必须为 0-1000000 之间的整数");
+      }
+      out.max_thinking_tokens = rec.max_thinking_tokens;
+    }
+    if (rec.fast_mode !== undefined && rec.fast_mode !== null) {
+      if (typeof rec.fast_mode !== "boolean") {
+        throw bad("fast_mode", "必须为布尔值");
+      }
+      out.fast_mode = rec.fast_mode;
+    }
+    if (rec.output_style !== undefined && rec.output_style !== null) {
+      if (typeof rec.output_style !== "string" || rec.output_style.length > 64) {
+        throw bad("output_style", "必须为不超过 64 字符的字符串");
+      }
+      const trimmed = rec.output_style.trim();
+      if (trimmed) out.output_style = trimmed;
+    }
   }
   // B2: Protocol-level read-only enforcement for delegated read-only Claude threads.
   if (opts.readOnly === true && opts.runtime === "claude" && !out.allowed_tools) {
@@ -1869,12 +1895,32 @@ export class ThreadManager {
     ) {
       throw errorWithStatus("thinking_display 必须为 summarized | omitted | highlights 或 null", 400);
     }
-    // Persist the display choice so resumes and reloads keep it.
-    const updated = updateThread(this.db, threadId, {
-      ...(touchDisplay ? { thinking_display: opts.thinking_display ?? null } : {}),
-    })!;
+    // Persist the display choice so resumes and reloads keep it; the token
+    // budget rides sdk_config so tuning a stopped session applies on next start.
+    const updated =
+      updateThread(this.db, threadId, {
+        ...(touchDisplay ? { thinking_display: opts.thinking_display ?? null } : {}),
+        ...(touchTokens
+          ? {
+              sdk_config: sanitizeSdkConfig(
+                { ...(thread.sdk_config ?? {}), max_thinking_tokens: opts.max_thinking_tokens ?? null },
+                { readOnly: isReadOnlyDelegatedThread(this.db, thread), runtime: thread.runtime },
+              ),
+            }
+          : {}),
+      }) ?? thread;
     const live = this.live.get(threadId);
-    if (!live || !live.adapter.setThinking) {
+    if (!live) {
+      // Offline tuning: saved now, applied automatically once the session starts.
+      publishLiveEvent({
+        type: "thread.updated",
+        project_id: updated.project_id,
+        thread_id: threadId,
+        payload: { action: "thinking_updated", thread: this.decorateThread(updated) },
+      });
+      return { ok: true, supported: true, thread: this.decorateThread(updated) };
+    }
+    if (!live.adapter.setThinking) {
       return { ok: false, supported: false, thread: this.decorateThread(updated) };
     }
     let applied: boolean;
@@ -1913,19 +1959,53 @@ export class ThreadManager {
     return { ok: applied, supported: true, thread: this.decorateThread(updated) };
   }
 
-  /** Merge settings into the flag-settings layer of a live Claude session. */
+  /**
+   * Merge settings into the flag-settings layer of a live Claude session.
+   * `fastMode` / `outputStyle` are also persisted onto the thread so edits made
+   * while the session is stopped apply automatically on the next start.
+   */
   async applyThreadFlagSettings(
     threadId: string,
     settings: Record<string, unknown>,
-  ): Promise<{ ok: boolean; supported: boolean }> {
+  ): Promise<{ ok: boolean; supported: boolean; deferred?: boolean }> {
     if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
       throw errorWithStatus("settings 必须为对象", 400);
     }
     const safeSettings = sanitizeFlagSettings(settings);
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
+    const tunables = safeSettings as { fastMode?: unknown; outputStyle?: unknown };
+    if (tunables.fastMode !== undefined || tunables.outputStyle !== undefined) {
+      const persisted = updateThread(this.db, threadId, {
+        sdk_config: sanitizeSdkConfig(
+          {
+            ...(thread.sdk_config ?? {}),
+            ...(tunables.fastMode !== undefined
+              ? { fast_mode: tunables.fastMode === true }
+              : {}),
+            ...(tunables.outputStyle !== undefined
+              ? { output_style: typeof tunables.outputStyle === "string" ? tunables.outputStyle : null }
+              : {}),
+          },
+          { readOnly: isReadOnlyDelegatedThread(this.db, thread), runtime: thread.runtime },
+        ),
+      });
+      if (persisted) {
+        const decorated = this.decorateThread(persisted);
+        publishLiveEvent({
+          type: "thread.updated",
+          project_id: decorated.project_id,
+          thread_id: threadId,
+          payload: { action: "sdk_config_updated", thread: decorated },
+        });
+      }
+    }
     const live = this.live.get(threadId);
-    if (!live || !live.adapter.applyFlagSettings) {
+    if (!live) {
+      // Offline tuning: saved now, applied automatically once the session starts.
+      return { ok: true, supported: thread.runtime === "claude", deferred: true };
+    }
+    if (!live.adapter.applyFlagSettings) {
       return { ok: false, supported: false };
     }
     let applied: boolean;
