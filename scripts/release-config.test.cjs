@@ -97,6 +97,7 @@ test("desktop updater plugin is configured with pubkey, endpoint, and passive Wi
   // The strict Webview CSP must stay localhost-only: Rust owns updater HTTP.
   assert.doesNotMatch(conf.app.security.csp, /github\.com/);
   assert.match(conf.app.security.csp, /connect-src 'self' http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
+  assert.match(conf.app.security.csp, /media-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
 });
 
 test("updater artifacts are signed at bundle time and capabilities grant updater + process", () => {

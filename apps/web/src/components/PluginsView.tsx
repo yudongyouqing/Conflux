@@ -1343,6 +1343,32 @@ export function PluginsView({
                       禁止 @import 与远程 url；上限 128 KB
                     </span>
                   </div>
+                  <div data-testid="plugin-css-skin-hooks" className="flex flex-wrap items-center gap-1">
+                    <span className="text-2xs text-ink-faint">快捷皮肤挂钩：</span>
+                    {(
+                      [
+                        [".cfx-skin-msg-user", "用户气泡"],
+                        [".cfx-skin-msg-assistant", "回复块"],
+                        [".cfx-skin-composer", "输入框"],
+                        [".cfx-skin-sidebar", "侧边栏"],
+                        [".cfx-skin-header", "顶栏"],
+                      ] as const
+                    ).map(([selector, label]) => (
+                      <button
+                        key={selector}
+                        type="button"
+                        data-testid={`plugin-css-hook-${selector.slice(1)}`}
+                        onClick={() => {
+                          const snippet = `${selector} {\n  \n}`;
+                          previewDraftCss(draftCss.trim() ? `${draftCss.trimEnd()}\n\n${snippet}\n` : `${snippet}\n`);
+                        }}
+                        className="rounded border border-line bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-muted hover:border-line-strong hover:text-ink"
+                        title={`插入 ${selector}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <textarea
                     data-testid="plugin-css-editor"
                     rows={10}

@@ -52,6 +52,7 @@ import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 import { registerPluginRoutes } from "./routes/plugins.js";
 import { registerToolRoutes } from "./routes/tools.js";
+import { registerAppearanceRoutes } from "./routes/appearance.js";
 import {
   createToolRegistry,
   getToolRegistry,
@@ -302,6 +303,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // The registry travels explicitly: two servers in one process (tests) must
   // never route /tools through the other server's gateway.
   registerToolRoutes(app, ctx, { toolRegistry });
+  registerAppearanceRoutes(app, ctx);
 
   try {
     await app.listen({ host, port });

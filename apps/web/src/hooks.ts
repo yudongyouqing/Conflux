@@ -448,6 +448,15 @@ export function useSkillsInventory(enabled = true) {
   });
 }
 
+export function useBackdropMedia(enabled = true) {
+  return useQuery({
+    queryKey: ["appearance-media"],
+    queryFn: api.listBackdropMedia,
+    enabled,
+    staleTime: 15_000,
+  });
+}
+
 export function usePluginInventory(enabled = true) {
   return useQuery({
     queryKey: ["plugins-inventory"],

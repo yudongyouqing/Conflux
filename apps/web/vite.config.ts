@@ -73,6 +73,7 @@ export default defineConfig({
       "/skills": API_TARGET,
       "/plugins": API_TARGET,
       "/tools": API_TARGET,
+      "/appearance": API_TARGET,
     },
   },
 });

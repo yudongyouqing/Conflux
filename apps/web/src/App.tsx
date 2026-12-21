@@ -43,8 +43,11 @@ import {
   subscribeUpdaterStatus,
 } from "./updater";
 import {
+  APPEARANCE_CHANGED_EVENT,
+  applyWorkspaceAppearance,
   BUILTIN_THEMES,
   getActivePluginThemeId,
+  loadWorkspaceAppearance,
   reconcilePersistedPluginTheme,
   resetThemeSafeMode,
   setActiveCustomTheme,
@@ -52,6 +55,7 @@ import {
 } from "./theme";
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { ScreenStatusBar } from "./components/ScreenStatusBar";
+import { WorkspaceBackdrop } from "./components/WorkspaceBackdrop";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { ComposerBtwCard, type SideQuestionEntry } from "./components/ComposerBtwCard";
@@ -446,6 +450,31 @@ export default function App() {
   const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
     typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
+  const [appearanceConfig, setAppearanceConfig] = useState(() =>
+    typeof window === "undefined"
+      ? loadWorkspaceAppearance({
+          getItem: () => null,
+          setItem: () => {},
+          removeItem: () => {},
+          clear: () => {},
+          key: () => null,
+          length: 0,
+        })
+      : loadWorkspaceAppearance(),
+  );
+
+  useEffect(() => {
+    applyWorkspaceAppearance(appearanceConfig);
+  }, [appearanceConfig]);
+
+  useEffect(() => {
+    const onAppearanceChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      setAppearanceConfig(detail ? detail : loadWorkspaceAppearance());
+    };
+    window.addEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
+    return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
+  }, []);
 
   // Auto-select first live session, falling back to managed or readable history
   useEffect(() => {
@@ -1308,14 +1337,17 @@ export default function App() {
   return (
     <div
       data-mac-titlebar={isMacDesktop ? "true" : undefined}
-      className="relative flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
+      className="cfx-skin-shell relative flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
     >
+      <WorkspaceBackdrop config={appearanceConfig} />
       {isMacDesktop && (
-        <MacOsTitlebar activeTitle={activeThread?.name}>
-          {screen === "workspace" ? workspaceHeaderInner : undefined}
-        </MacOsTitlebar>
+        <div className="relative z-10">
+          <MacOsTitlebar activeTitle={activeThread?.name}>
+            {screen === "workspace" ? workspaceHeaderInner : undefined}
+          </MacOsTitlebar>
+        </div>
       )}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
         {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail
           screen={screen}
@@ -1351,7 +1383,7 @@ export default function App() {
         />
 
         {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+        <main className="cfx-skin-main flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
           <div
             key={screen}
             className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
@@ -1362,7 +1394,7 @@ export default function App() {
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {!isMacDesktop && (
-                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
+                <header className="cfx-skin-header flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
                   {workspaceHeaderInner}
                 </header>
               )}

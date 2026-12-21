@@ -255,7 +255,7 @@ export function ScreenStatusBar({
   return (
     <footer
       data-testid={`${screen}-statusbar`}
-      className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
+      className="cfx-skin-statusbar relative z-10 flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
     >
       {left}
       {right}
