@@ -1,0 +1,41 @@
+area/server:
+  - changed-files:
+      - any-glob-to-any-file:
+          - apps/server/**
+
+area/web:
+  - changed-files:
+      - any-glob-to-any-file:
+          - apps/web/**
+
+area/desktop:
+  - changed-files:
+      - any-glob-to-any-file:
+          - apps/desktop-tauri/**
+
+area/plugins:
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/plugin-sdk/**
+          - apps/server/src/core/plugins.ts
+          - apps/server/src/core/extension-host/**
+          - apps/server/src/core/builtin-plugins/**
+          - apps/web/src/components/PluginsView.tsx
+          - apps/web/src/components/PluginViewRenderer.tsx
+
+area/shared:
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/shared/**
+
+area/docs:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "*.md"
+          - docs/**
+
+area/ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+          - scripts/**

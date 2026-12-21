@@ -1,0 +1,9 @@
+# Core architecture, security & release boundaries
+/packages/shared/                             @yudongyouqing
+/packages/plugin-sdk/                         @yudongyouqing
+/apps/server/src/core/                        @yudongyouqing
+/apps/desktop-tauri/src-tauri/permissions/    @yudongyouqing
+/apps/desktop-tauri/src-tauri/capabilities/   @yudongyouqing
+/.github/                                     @yudongyouqing
+/AGENTS.md                                    @yudongyouqing
+/CLAUDE.md                                    @yudongyouqing
