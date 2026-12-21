@@ -67,7 +67,7 @@ import {
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { sessionPr } from "./components/SessionRow";
-import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
+import { sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 import type { SettingsTab } from "./components/SettingsView";
 
@@ -1084,7 +1084,10 @@ export default function App() {
   const headerBranch = gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch;
   const headerProject = activeThread && (activeThread.project_name ||
     projects.find(p => p.id === activeThread.project_id)?.name || shortDirName(activeThread.workdir));
-  const headerSource = activeThread?.kind === "external" ? sourceVariantTag(activeThread.source_variant) : null;
+  const headerSource = activeThread
+    ? sourceVariantTag(activeThread.source_variant) ??
+      (activeThread.kind === "managed" || activeThread.source_variant === "conflux" ? "SDK" : null)
+    : null;
   const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
   const [headerRenaming, setHeaderRenaming] = useState(false);
@@ -1183,14 +1186,13 @@ export default function App() {
             {activeThread ? activeThread.name : "未选择工作区"}
           </strong>
         )}
-        {activeThread && (
-          <div className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 text-2xs font-medium text-ink-muted">
-            <RuntimeGlyph runtime={activeThread.runtime} size={14} />
-            <span>{runtimeBaseLabel(activeThread.runtime)}</span>
-            {headerSource && (
-              <span className="text-ink-faint">· {headerSource}</span>
-            )}
-          </div>
+        {headerSource && (
+          <span
+            data-testid="header-source-tag"
+            className="inline-flex h-5 shrink-0 items-center rounded-md border border-line/70 bg-elev/80 px-1.5 font-mono text-2xs font-medium text-ink-muted"
+          >
+            {headerSource}
+          </span>
         )}
         {activeThread && (
           <button

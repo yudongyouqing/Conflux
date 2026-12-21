@@ -971,14 +971,15 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
       assert.ok(strip.textContent?.includes("AGY Session"));
     });
 
-    const headerText = view.getByTestId("workspace-top-tabstrip").textContent ?? "";
-    assert.ok(headerText.includes("Antigravity"), `expected base runtime label in header: ${headerText}`);
-    assert.ok(headerText.includes("IDE"), `expected provenance tag in header: ${headerText}`);
-    assert.equal(
-      headerText.includes("AGY IDE"),
-      false,
-      `expected header not to duplicate provenance as "AGY IDE" + "IDE": ${headerText}`,
-    );
+    const headerStrip = view.getByTestId("workspace-top-tabstrip");
+    const headerText = headerStrip.textContent ?? "";
+    const tag = view.getByTestId("header-source-tag");
+    assert.equal(tag.textContent, "IDE");
+    assert.equal(tag.querySelector("svg, img"), null, "top header tag must not render runtime logo");
+    assert.equal(headerText.includes("Antigravity"), false, `top header must not show runtime name: ${headerText}`);
+    assert.equal(headerText.includes("AGY IDE"), false, `top header must not show AGY IDE: ${headerText}`);
+    assert.equal(headerText.includes("Claude Code"), false);
+    assert.equal(headerText.includes("Codex"), false);
 
     // Switching to Settings collapses WorkspaceSidebar so Settings owns the left sidebar slot cleanly.
     const wsSidebar = view.getByTestId("workspace-sidebar");
@@ -1712,5 +1713,93 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.equal(second.getByTestId("git-view-split").getAttribute("aria-pressed"), "true");
     assert.ok(second.getByTestId("git-file-tree"));
     assert.match(second.getByTestId("git-scope-trigger").textContent ?? "", /Branch vs main/);
+  });
+
+  it("App top header renders only CLI/SDK/App/IDE tag across managed and external sessions without runtime name or logo", async () => {
+    const project = makeProject();
+    const managedSdk = makeThread({
+      id: "thr-managed-sdk",
+      name: "Managed Auth Session",
+      kind: "managed",
+      runtime: "claude",
+      source_variant: null,
+    });
+    const externalCli = makeThread({
+      id: "thr-ext-cli",
+      name: "CLI Fix Session",
+      kind: "external",
+      runtime: "claude",
+      source_variant: "claude-cli",
+      live: false,
+    });
+    const externalApp = makeThread({
+      id: "thr-ext-app",
+      name: "Desktop App Session",
+      kind: "external",
+      runtime: "codex",
+      source_variant: "codex-app",
+      live: false,
+    });
+    const byId = Object.fromEntries([managedSdk, externalCli, externalApp].map((t) => [t.id, t]));
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [managedSdk, externalCli, externalApp],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) return jsonRes({ branch: "dev", files: [], is_git_repo: true });
+      if (url.includes("/git/pr")) return jsonRes({ pr: null });
+      if (url.includes("/pulls")) return jsonRes({ pulls: [] });
+      for (const tid of Object.keys(byId)) {
+        if (url.includes(`/threads/${tid}/events`)) return jsonRes({ events: [] });
+        if (url.includes(`/threads/${tid}`)) {
+          return jsonRes({ thread: byId[tid], runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+        }
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    const sidebar = await waitFor(() => view.getByTestId("workspace-sidebar"));
+
+    await waitFor(() => {
+      assert.equal(view.getByTestId("header-source-tag").textContent, "SDK");
+    });
+    const strip = view.getByTestId("workspace-top-tabstrip");
+    assert.equal((strip.textContent ?? "").includes("Claude Code"), false);
+    assert.equal(view.getByTestId("header-source-tag").querySelector("svg, img"), null);
+
+    fireEvent.click(within(sidebar).getAllByText("CLI Fix Session")[0]);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("header-source-tag").textContent, "CLI");
+    });
+    assert.equal((strip.textContent ?? "").includes("Claude Code"), false);
+
+    fireEvent.click(within(sidebar).getAllByText("Desktop App Session")[0]);
+    await waitFor(() => {
+      assert.equal(view.getByTestId("header-source-tag").textContent, "App");
+    });
+    assert.equal((strip.textContent ?? "").includes("Codex"), false);
+    assert.equal(view.getByTestId("header-source-tag").querySelector("svg, img"), null);
   });
 });

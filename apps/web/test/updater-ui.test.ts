@@ -227,6 +227,9 @@ describe("SettingsView 软件更新 desktop flows", () => {
       assert.match(view.getByTestId("updater-version-badge").textContent ?? "", /v0\.5\.0/);
     });
     assert.match(view.getByTestId("updater-status-pill").textContent ?? "", /未检查/);
+    const statusCard = view.getByTestId("updater-status-card");
+    assert.ok(statusCard.contains(view.getByTestId("updater-auto-check-toggle")));
+    assert.ok(statusCard.contains(view.getByTestId("updater-check-btn")));
 
     fireEvent.click(view.getByTestId("updater-check-btn"));
     await waitFor(() => {
@@ -259,6 +262,9 @@ describe("SettingsView 软件更新 desktop flows", () => {
     await waitFor(() => {
       assert.ok(view.getByTestId("updater-uptodate-note"));
     });
+    const statusCard = view.getByTestId("updater-status-card");
+    assert.ok(statusCard.contains(view.getByTestId("updater-auto-check-toggle")));
+    assert.ok(statusCard.contains(view.getByTestId("updater-uptodate-note")));
     assert.match(view.getByTestId("updater-uptodate-note").textContent ?? "", /已跳过 v0\.6\.0/);
   });
 

@@ -1710,7 +1710,7 @@ export function SettingsView({
             )}
             {/* TAB 6: Desktop auto-updater */}
             {activeTab === "update" && (
-              <section data-testid="settings-updater-section" className="space-y-5">
+              <section data-testid="settings-updater-section" className="space-y-4">
                 <div className="border-b border-line pb-4">
                   <h1 className="text-[15px] font-semibold text-ink">软件更新</h1>
                 </div>
@@ -1718,14 +1718,9 @@ export function SettingsView({
                 {!updaterSupported ? (
                   <div
                     data-testid="updater-browser-note"
-                    className="flex items-start justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-2.5"
                   >
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-ink">浏览器模式不支持自动更新</div>
-                      <div className="mt-0.5 text-2xs text-ink-faint">
-                        自动更新仅在 Conflux 桌面应用中可用；可前往 GitHub Releases 手动下载最新版本。
-                      </div>
-                    </div>
+                    <span className="text-xs text-ink-muted">仅 Conflux 桌面应用支持自动更新</span>
                     <a
                       data-testid="updater-releases-link"
                       href="https://github.com/yudongyouqing/Conflux/releases"
@@ -1738,13 +1733,13 @@ export function SettingsView({
                     </a>
                   </div>
                 ) : (
-                  <>
-                    {/* Version + status card */}
-                    <div
-                      data-testid="updater-status-card"
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
+                  <div
+                    data-testid="updater-status-card"
+                    className="rounded-xl border border-line bg-paper px-3.5 py-2.5"
+                  >
+                    {/* Single-row primary updater bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <span
                           data-testid="updater-version-badge"
                           className="rounded-md bg-tile px-2 py-0.5 font-mono text-2xs font-semibold text-ink"
@@ -1772,46 +1767,72 @@ export function SettingsView({
                           />
                           {UPDATER_STATUS_LABELS[updaterState?.status ?? "idle"]}
                         </span>
+                        {updaterState?.status === "up_to_date" && (
+                          <span
+                            data-testid="updater-uptodate-note"
+                            className="text-2xs text-ink-faint"
+                          >
+                            {getSkippedVersion()
+                              ? `已跳过 v${getSkippedVersion()}`
+                              : "已是最新"}
+                          </span>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        data-testid="updater-check-btn"
-                        disabled={updaterBusy}
-                        onClick={() => void handleUpdaterCheck()}
-                        className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${updaterState?.status === "checking" ? "animate-spin" : ""}`} />
-                        <span>立即检查更新</span>
-                      </button>
+
+                      <div className="flex shrink-0 items-center gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-2xs text-ink-muted">自动检查</span>
+                          <AutoCheckToggle />
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="updater-check-btn"
+                          disabled={updaterBusy}
+                          onClick={() => void handleUpdaterCheck()}
+                          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${updaterState?.status === "checking" ? "animate-spin" : ""}`} />
+                          <span>立即检查更新</span>
+                        </button>
+                      </div>
                     </div>
 
-                    {/* Auto-check on launch toggle */}
-                    <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-paper px-3.5 py-3">
-                      <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
-                      <AutoCheckToggle />
-                    </div>
-
-                    {/* Available update card */}
+                    {/* Available update expansion */}
                     {updaterState?.status === "available" && updaterState.availableVersion && (
                       <div
                         data-testid="updater-available-card"
-                        className="space-y-3 rounded-xl border border-accent/40 bg-accent-soft/40 px-3.5 py-3"
+                        className="mt-2.5 space-y-2 border-t border-line/60 pt-2.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-xs font-semibold text-ink">
-                            新版本 v{updaterState.availableVersion} 可用
-                            {updaterState.currentVersion && (
-                              <span className="font-normal text-ink-faint">
-                                {" "}
-                                （当前 v{updaterState.currentVersion}）
+                          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
+                            <span>新版本 v{updaterState.availableVersion} 可用</span>
+                            {updaterState.pubDate && (
+                              <span className="font-mono text-2xs font-normal text-ink-faint">
+                                {formatPubDate(updaterState.pubDate)}
                               </span>
                             )}
                           </div>
-                          {updaterState.pubDate && (
-                            <span className="font-mono text-2xs text-ink-faint">
-                              {formatPubDate(updaterState.pubDate)}
-                            </span>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid="updater-download-btn"
+                              onClick={() => void handleUpdaterDownload()}
+                              className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                            >
+                              <Download className="h-3 w-3" />
+                              <span>下载并安装</span>
+                            </button>
+                            {getSkippedVersion() !== updaterState.availableVersion && (
+                              <button
+                                type="button"
+                                data-testid="updater-skip-btn"
+                                onClick={handleUpdaterSkip}
+                                className="inline-flex h-7 items-center rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                              >
+                                跳过此版本
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {updaterState.releaseNotes && (
@@ -1819,45 +1840,23 @@ export function SettingsView({
                             testId="updater-release-notes"
                             summary="更新日志"
                             summaryClassName="text-2xs font-medium text-ink-muted hover:text-ink"
-                            bodyClassName="mt-2"
+                            bodyClassName="mt-1.5"
                           >
-                            <div className="max-h-44 overflow-y-auto overscroll-contain whitespace-pre-wrap rounded-md bg-paper px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
+                            <div className="max-h-40 overflow-y-auto overscroll-contain whitespace-pre-wrap rounded-md bg-elev/60 px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
                               {updaterState.releaseNotes}
                             </div>
                           </SmoothDisclosure>
                         )}
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid="updater-download-btn"
-                            onClick={() => void handleUpdaterDownload()}
-                            className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                          >
-                            <Download className="h-3 w-3" />
-                            <span>下载并安装更新</span>
-                          </button>
-                          {getSkippedVersion() !== updaterState.availableVersion && (
-                            <button
-                              type="button"
-                              data-testid="updater-skip-btn"
-                              onClick={handleUpdaterSkip}
-                              className="inline-flex h-7 items-center rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
-                            >
-                              跳过此版本
-                            </button>
-                          )}
-                        </div>
                       </div>
                     )}
 
-                    {/* Download progress card */}
+                    {/* Download progress expansion */}
                     {(updaterState?.status === "downloading" ||
                       updaterState?.status === "ready" ||
                       updaterState?.status === "installing") && (
                       <div
                         data-testid="updater-progress-card"
-                        className="space-y-2 rounded-xl border border-line bg-paper px-3.5 py-3"
+                        className="mt-2.5 space-y-1.5 border-t border-line/60 pt-2.5"
                       >
                         <div className="flex items-center justify-between gap-2 text-2xs">
                           <span className="font-medium text-ink">
@@ -1910,17 +1909,16 @@ export function SettingsView({
                       </div>
                     )}
 
-                    {/* Error card with retry + manual fallback */}
+                    {/* Error expansion */}
                     {updaterState?.status === "error" && (
                       <div
                         data-testid="updater-error-card"
-                        className="space-y-2.5 rounded-xl border border-danger/30 bg-danger-soft px-3.5 py-3"
+                        className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5"
                       >
-                        <div className="text-xs font-medium text-danger">更新失败</div>
-                        <div className="whitespace-pre-wrap break-words text-2xs leading-relaxed text-danger/90">
-                          {updaterState.error || "未知错误"}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
+                        <span className="min-w-0 break-words text-2xs text-danger">
+                          更新失败：{updaterState.error || "未知错误"}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
                           <button
                             type="button"
                             data-testid="updater-retry-btn"
@@ -1935,26 +1933,15 @@ export function SettingsView({
                             href="https://github.com/yudongyouqing/Conflux/releases"
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
                           >
                             <Download className="h-3 w-3" />
-                            <span>前往 GitHub Releases 手动下载</span>
+                            <span>手动下载</span>
                           </a>
                         </div>
                       </div>
                     )}
-
-                    {updaterState?.status === "up_to_date" && (
-                      <div
-                        data-testid="updater-uptodate-note"
-                        className="rounded-xl border border-line bg-paper px-3.5 py-3 text-2xs text-ink-faint"
-                      >
-                        {getSkippedVersion()
-                          ? `已跳过 v${getSkippedVersion()}；发布更新的版本后会再次提醒。`
-                          : "当前已是最新版本。"}
-                      </div>
-                    )}
-                  </>
+                  </div>
                 )}
               </section>
             )}
