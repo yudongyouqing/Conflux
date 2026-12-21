@@ -111,17 +111,18 @@ git diff --check
 
 日常开发目标是 **`dev`**；`main` 只接受来自 `dev` 的合并，发布节奏由此控制：
 
-- 功能/修复分支的 PR 一律以 **`dev`** 为 base（`dev` 有与 `main` 相同的 CI 检查保护）。
-- `dev` → `main` 走独立 PR，由 **`main-merge-gate`** 工作流强制只放行 `dev` 来源。
-- `dev` 与 `main` 同受 branch protection：必需 CI 检查全绿 + 禁 force push。
+- 功能/修复分支的 PR 一律以 **`dev`** 为 base（PR 合入 `dev` 前须跑过必需 CI；`dev` 不强制跨 PR 串行重跑，且 PR 正文中的 `Closes #...` 会在合入 `dev` 时自动关闭对应 Issue）。
+- `dev` → `main` 走独立发版 PR，由 **`main-merge-gate`** 工作流强制只放行 `dev` 来源，并开启严格的最新分支校验（`strict: true`）。
+- AI 编程代理与仓库级精细审美/闭环约束另见 [AGENTS.md](./AGENTS.md)（英文）与 [CLAUDE.md](./CLAUDE.md)（中文）；安全漏洞请通过 [SECURITY.md](./SECURITY.md) 的私密渠道报告。
 
 ### Pull Request 检查项
 
-- 说明用户可观察到的行为变化和兼容性影响。
-- 为新行为补充 server、web 或 desktop 测试。
-- 通过 `npm run build`、`npm test -w apps/server`、`npm test -w apps/web`、`npm run test:desktop`、`npm run lint`、`npm run check:tokens`、`npm run check:invariants`。
-- 分支落后 base 时先同步再合并。
-- 修改 workflow、发布配置或示例时通过 `npm run check:secrets`。
+PR 正文与检查需按 [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) 与 [CLAUDE.md](./CLAUDE.md#pull-request-规范) 填写完整：
+
+- 说明改动动机（Why）、用户可感知变化（What）并关联对应 Issue（`Closes #...`）。
+- 列出涉及模块与架构边界（HTTP/SSE 路由、`#[tauri::command]` + ACL、共享/插件契约、持久化键或回滚方案）。
+- 为新行为补充 server、web 或 desktop 测试，并附上**实际运行的命令与观察结果**（`npm run build`、`npm test -w apps/server`、`npm test -w apps/web`、`npm run test:desktop`、`npm run lint`、`npm run check:tokens`、`npm run check:invariants`、`npm run check:secrets`）。
+- 涉及 UI / 桌面壳变更时附前/后截图或运行时验证说明。
 - 不在 PR 中提交数据库、凭据、个人路径或无关格式化变更。
 
 ### Commit 约定
@@ -149,6 +150,6 @@ Keep business rules in `apps/server/src/core/` (including native SDK adapters `m
 
 Never commit `conflux-v2.db` (or legacy `data.db`), SQLite WAL/SHM sidecars, `.muiltchat`, `plugin-secrets.key`, build output, `.env` files, or real credentials. Redact credentials, personal paths, and database contents before sharing logs.
 
-All work happens on purpose-named branches (`feat/`, `fix/`, `refactor/`, `docs/`, `chore/`) cut from the latest `dev` (worktrees under `.worktrees/<branch>`); all changes go through pull requests, and merged branches are deleted immediately. UI changes must use the semantic design tokens in `apps/web/tailwind.config.js` and `apps/web/src/index.css` (enforced by `npm run check:tokens`) and maintain parallel English/Chinese documentation (`AGENTS.md` / `CLAUDE.md`, `README.md` / `docs/README.en.md`, and VitePress guides).
+All work happens on purpose-named branches (`feat/`, `fix/`, `refactor/`, `docs/`, `chore/`) cut from the latest `dev`; pull requests target `dev` (required checks pass once without cascading reruns; linked `Closes #...` issues close automatically on merge), while `dev -> main` release PRs go through the strict `main-merge-gate` check. See [AGENTS.md](./AGENTS.md) / [CLAUDE.md](./CLAUDE.md) for detailed PR & AI-collaboration standards, and [SECURITY.md](./SECURITY.md) for private vulnerability reporting. UI changes must use the semantic design tokens in `apps/web/tailwind.config.js` and `apps/web/src/index.css` (enforced by `npm run check:tokens`) and maintain parallel English/Chinese documentation (`AGENTS.md` / `CLAUDE.md`, `README.md` / `docs/README.en.md`, and VitePress guides).
 
 Use Conventional Commit subjects such as `feat:`, `fix:`, `docs:`, `test:`, `build:`, and `ci:` so release notes remain easy to generate.

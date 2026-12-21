@@ -8,8 +8,8 @@
 
 | 版本 | 是否支持安全更新 |
 | --- | --- |
-| `0.4.x` / `dev` | 支持 |
-| `< 0.4.0` | 不再维护（建议升级） |
+| `0.5.x` / `dev` | 支持 |
+| `< 0.5.0` | 不再维护（建议升级） |
 
 ### 内置安全边界
 
@@ -48,8 +48,8 @@ Security fixes are provided for the latest stable release and the active `dev` b
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` / `dev` | Yes |
-| `< 0.4.0` | No |
+| `0.5.x` / `dev` | Yes |
+| `< 0.5.0` | No |
 
 ### Built-in Security Boundaries
 
