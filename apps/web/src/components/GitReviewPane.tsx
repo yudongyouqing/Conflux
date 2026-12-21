@@ -51,6 +51,28 @@ const SCOPE_OPTIONS: Array<{ id: GitReviewScope; label: string; desc: string }> 
   { id: "agent", label: "Agent Edits", desc: "仅本会话 Agent 修改的文件" },
 ];
 
+// View state persists across tab switches and session switches so an explicit
+// user choice (e.g. Split) never snaps back to the layout-derived default.
+const REVIEW_VIEW_MODE_KEY = "conflux.review-view-mode";
+const REVIEW_TREE_OPEN_KEY = "conflux.review-tree-open";
+const REVIEW_SCOPE_KEY = "conflux.review-scope";
+
+function loadStoredString(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredString(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function GitReviewPane({
   thread,
   layout,
@@ -59,12 +81,23 @@ export function GitReviewPane({
   onSendPromptToAgent,
 }: GitReviewPaneProps) {
   const qc = useQueryClient();
-  const [reviewScope, setReviewScope] = useState<GitReviewScope>("uncommitted");
+  const [reviewScope, setReviewScope] = useState<GitReviewScope>(() => {
+    const saved = loadStoredString(REVIEW_SCOPE_KEY);
+    return saved === "branch" || saved === "agent" ? saved : "uncommitted";
+  });
   const [selectedGitFile, setSelectedGitFile] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"unified" | "split">(() =>
-    layout === "full" ? "split" : "unified",
-  );
-  const [treeOpen, setTreeOpen] = useState<boolean>(() => layout === "full");
+  const [viewMode, setViewMode] = useState<"unified" | "split">(() => {
+    const saved = loadStoredString(REVIEW_VIEW_MODE_KEY);
+    if (saved === "unified" || saved === "split") return saved;
+    return layout === "full" ? "split" : "unified";
+  });
+  const [treeOpen, setTreeOpen] = useState<boolean>(() => {
+    const saved = loadStoredString(REVIEW_TREE_OPEN_KEY);
+    if (saved === "true") return true;
+    if (saved === "false") return false;
+    return layout === "full";
+  });
+  const hasStoredTreePrefRef = useRef(loadStoredString(REVIEW_TREE_OPEN_KEY) !== null);
   const userToggledTreeRef = useRef(false);
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
@@ -99,8 +132,10 @@ export function GitReviewPane({
     };
   }, [highlighter]);
 
+  // Layout-driven default only applies while neither an explicit toggle nor a
+  // stored preference exists.
   useEffect(() => {
-    if (!userToggledTreeRef.current) {
+    if (!userToggledTreeRef.current && !hasStoredTreePrefRef.current) {
       setTreeOpen(layout === "full");
     }
   }, [layout]);
@@ -440,7 +475,10 @@ export function GitReviewPane({
               data-testid="git-view-unified"
               aria-pressed={viewMode === "unified"}
               title="Unified 视图"
-              onClick={() => setViewMode("unified")}
+              onClick={() => {
+                setViewMode("unified");
+                saveStoredString(REVIEW_VIEW_MODE_KEY, "unified");
+              }}
               className={`inline-flex h-full items-center gap-1 rounded px-2 text-2xs transition-colors ${
                 viewMode === "unified"
                   ? "bg-tile-active font-medium text-ink"
@@ -455,7 +493,10 @@ export function GitReviewPane({
               data-testid="git-view-split"
               aria-pressed={viewMode === "split"}
               title="Split 并排视图"
-              onClick={() => setViewMode("split")}
+              onClick={() => {
+                setViewMode("split");
+                saveStoredString(REVIEW_VIEW_MODE_KEY, "split");
+              }}
               className={`inline-flex h-full items-center gap-1 rounded px-2 text-2xs transition-colors ${
                 viewMode === "split"
                   ? "bg-tile-active font-medium text-ink"
@@ -474,7 +515,9 @@ export function GitReviewPane({
             title={treeOpen ? "收起文件树" : "展开文件树"}
             onClick={() => {
               userToggledTreeRef.current = true;
-              setTreeOpen((v) => !v);
+              const next = !treeOpen;
+              setTreeOpen(next);
+              saveStoredString(REVIEW_TREE_OPEN_KEY, String(next));
             }}
             className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
               treeOpen
@@ -553,6 +596,7 @@ export function GitReviewPane({
                 aria-pressed={active}
                 onClick={() => {
                   setReviewScope(opt.id);
+                  saveStoredString(REVIEW_SCOPE_KEY, opt.id);
                   setSelectedGitFile(null);
                   setScopeMenuOpen(false);
                 }}
@@ -958,7 +1002,7 @@ export function GitReviewPane({
                         </div>
 
                         {viewMode === "unified" ? (
-                          <div className="overflow-x-auto font-mono text-2xs leading-[1.6]">
+                          <div className="overflow-x-auto overscroll-contain font-mono text-2xs leading-[1.6]">
                             {hunk.lines.map((line) => {
                               const rowCls =
                                 line.kind === "add"
@@ -1019,7 +1063,7 @@ export function GitReviewPane({
                         ) : (
                           <div
                             data-testid="git-split-diff-grid"
-                            className="overflow-x-auto font-mono text-2xs leading-[1.6]"
+                            className="overflow-x-auto overscroll-contain font-mono text-2xs leading-[1.6]"
                           >
                             {buildSplitRows(hunk.lines).map((pair, pIdx) => {
                               const anchorLine = pair.right ?? pair.left;

@@ -49,6 +49,13 @@ import {
   type UpdaterSnapshot,
 } from "../updater";
 import { RuntimeBadge, RuntimeGlyph } from "./brand-icons";
+import {
+  OVERVIEW_SECTIONS_CHANGED_EVENT,
+  loadOverviewSectionPrefs,
+  saveOverviewSectionPrefs,
+  type OverviewSectionId,
+  type OverviewSectionPrefs,
+} from "./WorkspaceOverviewPane";
 
 export type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "network" | "update";
 
@@ -149,6 +156,13 @@ const RUNTIME_PLACEHOLDERS: Record<string, string> = {
   acp: "例如：opencode 或 gemini",
   mica: "mica",
 };
+
+const OVERVIEW_SETTING_SECTIONS: Array<{ id: OverviewSectionId; label: string; hint?: string }> = [
+  { id: "pulls", label: "Pull Requests", hint: "默认展示前 4 个，其余可通过 See all 展开" },
+  { id: "files", label: "Changed Files" },
+  { id: "subagents", label: "Subagents" },
+  { id: "tasks", label: "Background Tasks" },
+];
 
 function normalizePath(p: string): string {
   return p.trim().replace(/[\\/]+$/, "").toLowerCase();
@@ -460,6 +474,27 @@ export function SettingsView({
     }
   };
 
+  // Workspace Overview default sections: instant switches backed by localStorage.
+  const [overviewPrefs, setOverviewPrefs] = useState<OverviewSectionPrefs>(() =>
+    loadOverviewSectionPrefs(),
+  );
+  // Stay in sync when the Overview customize menu writes prefs elsewhere in-tab.
+  useEffect(() => {
+    const onPrefsChanged = (e: Event) =>
+      setOverviewPrefs((e as CustomEvent<OverviewSectionPrefs>).detail);
+    window.addEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+  }, []);
+
+  const handleToggleOverviewSection = (id: OverviewSectionId) => {
+    const current = loadOverviewSectionPrefs();
+    const next = { ...current, [id]: !current[id] };
+    saveOverviewSectionPrefs(next);
+    setOverviewPrefs(next);
+    const label = OVERVIEW_SETTING_SECTIONS.find((s) => s.id === id)?.label ?? "";
+    setNotice(next[id] ? `概览已显示 ${label}` : `概览已隐藏 ${label}`);
+  };
+
   const handleReprobe = async () => {
     setProbing(true);
     try {
@@ -610,7 +645,7 @@ export function SettingsView({
           )}
         </div>
 
-        <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-3">
+        <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2.5 py-3">
           <div className="px-2.5 pb-1 text-2xs font-semibold text-ink-faint">通用</div>
           {generalTabs.map((item) => {
             const Icon = item.icon;
@@ -714,7 +749,7 @@ export function SettingsView({
         </nav>
 
         {/* Right Focused Content Canvas */}
-        <div className="min-w-0 flex-1 overflow-y-auto px-5 py-6 pb-20 sm:px-9">
+        <div className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 pb-20 sm:px-9">
           <div key={activeTab} className="cfx-panel-enter mx-auto max-w-2xl space-y-6">
             {/* TAB 1: Appearance */}
             {activeTab === "appearance" && (
@@ -1172,6 +1207,43 @@ export function SettingsView({
                   <p className="text-2xs text-ink-faint">
                     在外部终端发现的历史会话中发送第一条消息时按此方式接管；发送按钮旁的「改用 Worktree」仍可临时覆盖。
                   </p>
+                </div>
+
+                {/* Workspace Overview default sections */}
+                <div className="space-y-2.5" data-testid="settings-overview-section">
+                  <div className="text-xs font-semibold text-ink">工作区概览默认显示</div>
+                  <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                    {OVERVIEW_SETTING_SECTIONS.map((sec) => {
+                      const on = overviewPrefs[sec.id];
+                      return (
+                        <div key={sec.id} className="flex items-center justify-between gap-4 px-3.5 py-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-ink">{sec.label}</div>
+                            {sec.hint && (
+                              <div className="mt-0.5 text-2xs text-ink-faint">{sec.hint}</div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={on}
+                            aria-label={`概览显示 ${sec.label}`}
+                            data-testid={`settings-overview-toggle-${sec.id}`}
+                            onClick={() => handleToggleOverviewSection(sec.id)}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                              on ? "bg-accent" : "bg-line-strong"
+                            }`}
+                          >
+                            <span
+                              className={`block h-4 w-4 rounded-full transition-transform ${
+                                on ? "translate-x-4 bg-on-accent" : "translate-x-0 bg-surface"
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </section>
             )}
