@@ -194,17 +194,20 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
     );
 
     await waitFor(() => {
-      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /全部电脑 · 3 台/);
+      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /dev-win · 本机/);
     });
     assert.equal(view.queryByTestId("node-filter-pills"), null);
+    // Strict single-machine view: defaults to this machine only (remote sessions never coexist with local).
+    assert.ok(view.getByTestId("sidebar-thread-thr-local-1"));
+    assert.ok(view.queryByTestId("sidebar-thread-remote::node-mac::thr-r1") === null);
 
-    // Clicking the workspace header opens the switcher popover and NEVER collapses sessions.
+    // Clicking the workspace header opens the switcher popover (no "all machines" option) and NEVER collapses sessions.
     fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
     await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    assert.ok(view.queryByTestId("machine-option-all") === null);
     assert.ok(view.getByTestId("sidebar-thread-thr-local-1"));
-    assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::thr-r1"));
 
-    // Switch to mac-studio remote machine.
+    // Switch to mac-studio remote machine -> local disappears, only mac-studio is shown.
     fireEvent.click(view.getByTestId("machine-option-node-node-mac"));
     assert.equal(dom.window.localStorage.getItem("conflux.sidebar_machine_filter.v1"), "node-mac");
     assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /mac-studio · 远程/);
@@ -359,7 +362,7 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
     assert.deepEqual(manualPeers, ["http://100.88.12.10:9527"]);
   });
 
-  it("recovers cleanly to all machines when a persisted remote node disappears", async () => {
+  it("recovers cleanly to this machine when a persisted remote node disappears", async () => {
     dom.window.localStorage.setItem("conflux.sidebar_machine_filter.v1", "node-gone");
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -388,7 +391,7 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
     );
 
     await waitFor(() => {
-      assert.equal(dom.window.localStorage.getItem("conflux.sidebar_machine_filter.v1"), "all");
+      assert.equal(dom.window.localStorage.getItem("conflux.sidebar_machine_filter.v1"), "local");
       assert.ok(view.getByTestId("sidebar-thread-thr-local-1"));
     });
   });

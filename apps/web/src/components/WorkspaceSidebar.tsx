@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId, TailscalePeerInfo } from "@conflux/shared";
-import { Check, ChevronDown, Download, Layers, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
+import { Check, ChevronDown, Download, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useFederationNodes, useNetworkInfo } from "../hooks";
@@ -43,10 +43,11 @@ const SIDEBAR_MACHINE_FILTER_KEY = "conflux.sidebar_machine_filter.v1";
 
 function loadSavedMachineFilter(): string {
   try {
-    const raw = window.localStorage.getItem(SIDEBAR_MACHINE_FILTER_KEY);
-    return raw && raw.trim() ? raw.trim() : "all";
+    const raw = window.localStorage.getItem(SIDEBAR_MACHINE_FILTER_KEY)?.trim();
+    if (!raw || raw === "all") return "local";
+    return raw;
   } catch {
-    return "all";
+    return "local";
   }
 }
 
@@ -275,7 +276,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
   const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
-  // Active machine scope: all machines, this machine only, a federation node, or a direct remote host.
+  // Active machine scope: strictly one computer at a time (this machine, a federation node, or a direct remote host).
   const [nodeFilter, setNodeFilter] = useState<string>(() => loadSavedMachineFilter());
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
@@ -328,24 +329,24 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
   }, [threads, isLocalHostLabel]);
 
-  // On first load, if a previously persisted remote machine no longer exists, recover back to "all".
+  // On first load, if a previously persisted remote machine no longer exists, recover back to "local".
   useEffect(() => {
     if (initialRecoveryDoneRef.current) return;
     if (!federationQuery.isSuccess) return;
     initialRecoveryDoneRef.current = true;
-    if (nodeFilter === "all" || nodeFilter === "local") return;
+    if (nodeFilter === "local") return;
     if (nodeFilter.startsWith("host:")) {
       if (!directRemoteHosts.some((h) => h.key === nodeFilter)) {
-        setNodeFilter("all");
-        saveMachineFilter("all");
+        setNodeFilter("local");
+        saveMachineFilter("local");
       }
       return;
     }
     const existsInNodes = federationNodes.some((n) => n.node_id === nodeFilter);
     const existsInThreads = threads.some((t) => t.remote_node_id === nodeFilter);
     if (!existsInNodes && !existsInThreads) {
-      setNodeFilter("all");
-      saveMachineFilter("all");
+      setNodeFilter("local");
+      saveMachineFilter("local");
     }
   }, [nodeFilter, federationQuery.isSuccess, federationNodes, directRemoteHosts, threads]);
 
@@ -409,7 +410,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           },
         );
       }
-      selectMachine(probe.node_id || "all");
+      selectMachine(probe.node_id || "local");
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
     } catch (err) {
@@ -525,7 +526,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         runtimeBaseLabel(t.runtime), t.runtime, t.source_variant, t.tag, pr && "PR #" + pr]
         .some(value => value?.toLowerCase().includes(needle));
     }) : meaningful;
-    if (nodeFilter === "all") return matching;
     if (nodeFilter === "local") {
       return matching.filter(
         (t) => !t.id.startsWith("remote::") && !t.remote_node_id && isLocalHostLabel(t.host),
@@ -637,7 +637,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     };
 
     // Ensure registered local projects show up even before their first workspace is created
-    if (!needle && (nodeFilter === "all" || nodeFilter === "local")) {
+    if (!needle && nodeFilter === "local") {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
         if (!hostEntry) {
@@ -777,7 +777,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       ).length,
     [threads, isLocalHostLabel],
   );
-  const remoteMachineCount = federationNodes.length + directRemoteHosts.length;
+  const hasRemoteMachines = federationNodes.length > 0 || directRemoteHosts.length > 0;
   const selectedFederationNode = useMemo(
     () => federationNodes.find((n) => n.node_id === nodeFilter) ?? null,
     [federationNodes, nodeFilter],
@@ -786,27 +786,23 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     () => directRemoteHosts.find((h) => h.key === nodeFilter) ?? null,
     [directRemoteHosts, nodeFilter],
   );
-  const isViewingRemote = nodeFilter !== "all" && nodeFilter !== "local";
-  const singleHostView = hostTree.length <= 1;
+  const isViewingRemote = nodeFilter !== "local";
 
   const switcherLabel = useMemo(() => {
-    if (nodeFilter === "local") return `${localLabel} · 本机`;
     if (selectedFederationNode) {
       return `${selectedFederationNode.hostname || formatPeerHost(selectedFederationNode.base_url)} · 远程`;
     }
     if (selectedDirectHost) return `${selectedDirectHost.host} · 远程`;
-    if (remoteMachineCount > 0) return `全部电脑 · ${remoteMachineCount + 1} 台`;
-    return "项目工作区";
-  }, [nodeFilter, localLabel, selectedFederationNode, selectedDirectHost, remoteMachineCount]);
+    return hasRemoteMachines ? `${localLabel} · 本机` : "项目工作区";
+  }, [localLabel, selectedFederationNode, selectedDirectHost, hasRemoteMachines]);
 
   const switcherDotTone = useMemo(() => {
-    if (nodeFilter === "local") return "bg-success";
     if (selectedFederationNode) {
       return selectedFederationNode.connected ? "bg-success" : "bg-danger";
     }
     if (selectedDirectHost) return "bg-info";
-    return null;
-  }, [nodeFilter, selectedFederationNode, selectedDirectHost]);
+    return "bg-success";
+  }, [selectedFederationNode, selectedDirectHost]);
 
   function sessionRow(thread: AgentThread, inbox: boolean, project: string) {
     const isRemote = thread.remote_node_id || thread.id.startsWith("remote::");
@@ -905,11 +901,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                     : "text-ink-faint hover:bg-tile-hover hover:text-ink"
               }`}
             >
-              {switcherDotTone ? (
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${switcherDotTone}`} />
-              ) : (
-                <Monitor className="h-3 w-3 shrink-0 opacity-75" />
-              )}
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${switcherDotTone}`} />
               <span className="truncate">{switcherLabel}</span>
               <ChevronDown
                 className={`ml-auto h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
@@ -946,28 +938,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               <div className="px-2 pb-1 pt-0.5 text-2xs font-semibold text-ink-faint">
                 切换电脑
               </div>
-
-              {(remoteMachineCount > 0 || nodeFilter !== "all") && (
-                <button
-                  type="button"
-                  data-testid="machine-option-all"
-                  onClick={() => selectMachine("all")}
-                  className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                    nodeFilter === "all"
-                      ? "bg-elev font-medium text-ink"
-                      : "text-ink-muted hover:bg-tile-hover hover:text-ink"
-                  }`}
-                >
-                  <Layers className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-xs">全部电脑</div>
-                    <div className="truncate text-2xs text-ink-faint">
-                      共 {remoteMachineCount + 1} 台设备
-                    </div>
-                  </div>
-                  {nodeFilter === "all" && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
-                </button>
-              )}
 
               <button
                 type="button"
@@ -1153,7 +1123,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 切回本机
               </button>
             </div>
-          ) : curatedProjectsOnly && projects.length === 0 && (nodeFilter === "all" || nodeFilter === "local") ? (
+          ) : curatedProjectsOnly && projects.length === 0 && nodeFilter === "local" ? (
             <section className="space-y-1.5" aria-label="项目工作区">
               <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
                 <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
@@ -1200,9 +1170,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   key={dirKey}
                   data-testid={`sidebar-dir-${dirGroup.dirName}`}
                   data-open={dirOpen ? "true" : "false"}
-                  className={`cfx-acc-group ${
-                    singleHostView ? "" : "ml-2 border-l border-line pl-2"
-                  }`}
+                  className="cfx-acc-group"
                 >
                   <div
                     data-dir-menu-root={anyPopoverOpen ? "true" : undefined}
@@ -1394,40 +1362,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 }
                 className="space-y-1"
               >
-                {!singleHostView ? (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      selectMachine(
-                        hostGroup.nodeId ?? (hostGroup.isRemote ? hostGroup.key : "local"),
-                      )
-                    }
-                    title={`仅查看 ${hostGroup.host}`}
-                    className="flex w-full items-center gap-1.5 rounded-[5px] px-2 py-1 text-left text-xs transition-colors hover:bg-tile-hover"
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        hostDisconnected
-                          ? "bg-danger"
-                          : hostGroup.isRemote
-                            ? "bg-info"
-                            : "bg-success"
-                      }`}
-                    />
-                    <span
-                      className={`truncate font-semibold ${
-                        hostGroup.isRemote ? "text-info" : "text-ink"
-                      }`}
-                    >
-                      {hostGroup.host} · {hostGroup.isRemote ? "远程" : "本机"}
-                    </span>
-                    {hostDisconnected && (
-                      <span className="shrink-0 rounded bg-danger-soft px-1 py-0.5 text-2xs font-medium text-danger">
-                        已断线 · 只读锁定
-                      </span>
-                    )}
-                  </button>
-                ) : hostDisconnected ? (
+                {hostDisconnected && (
                   <div className="flex items-center justify-between gap-2 rounded-md bg-danger-soft px-2 py-1 text-2xs font-medium text-danger">
                     <span>已断线 · 只读锁定</span>
                     <button
@@ -1438,7 +1373,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       切回本机
                     </button>
                   </div>
-                ) : null}
+                )}
 
                 <div className="space-y-1">
                   {primaryDirs.map(renderDirGroup)}
