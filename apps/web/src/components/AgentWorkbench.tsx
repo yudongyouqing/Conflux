@@ -1559,7 +1559,10 @@ function RewindFilesControl({
               )}
             </div>
             {files.length > 0 && (
-              <ul className="mt-2 max-h-28 space-y-0.5 overflow-y-auto" data-testid="rewind-preview-files">
+              <ul
+                className="mt-2 max-h-28 space-y-0.5 overflow-y-auto overscroll-contain"
+                data-testid="rewind-preview-files"
+              >
                 {files.slice(0, 8).map((file) => (
                   <li key={file} className="truncate font-mono text-2xs text-ink-muted" title={file}>
                     {file}
@@ -2757,33 +2760,39 @@ export function AgentWorkbench({
       {sessionLocked && thread && (
         <div
           data-testid="session-lock-banner"
-          className="cfx-glass flex shrink-0 items-center gap-2 border-t border-warning/40 px-5 py-2 lg:px-8"
+          className="shrink-0 border-t border-line/70 bg-paper/90 px-4 py-1.5 lg:px-8"
         >
-          <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
-          <span className="min-w-0 flex-1 truncate text-xs text-warning">
-            {thread.lock?.reason === "remote_disconnected"
-              ? "远程节点连接中断/重连中，屏幕已保护性锁定，恢复后自动同步"
-              : thread.lock?.reason === "waiting_user_input"
-                ? `该会话正在 ${thread.lock?.host || thread.host} 上等待你的选项/输入，屏幕已锁定，完成选择后自动解锁`
-                : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
-            {thread.lock?.source && (
-              <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
-                {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
-              </span>
+          <div className="mx-auto flex max-w-[760px] items-center gap-2">
+            <Lock
+              className={`h-3 w-3 shrink-0 ${
+                thread.lock?.reason === "remote_disconnected" ? "text-warning" : "text-ink-faint"
+              }`}
+            />
+            <span className="min-w-0 flex-1 truncate text-2xs text-ink-muted">
+              {thread.lock?.reason === "remote_disconnected"
+                ? "远程节点已断线，当前为只读锁定"
+                : thread.lock?.reason === "waiting_user_input"
+                  ? `${thread.lock?.host || thread.host} 上等待你的选项/输入（已锁定）`
+                  : `${thread.lock?.host || thread.host} 上运行中（已锁定）`}
+              {thread.lock?.source && (
+                <span className="ml-1.5 rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-faint">
+                  {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
+                </span>
+              )}
+            </span>
+            {thread.lock?.reason !== "remote_disconnected" && (
+              <button
+                type="button"
+                data-testid="lock-worktree-fork-btn"
+                disabled={sending}
+                onClick={() => void handleWorktreeFork()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line/70 bg-elev/80 px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+              >
+                <GitBranch className="h-3 w-3" />
+                Worktree 分叉
+              </button>
             )}
-          </span>
-          {thread.lock?.reason !== "remote_disconnected" && (
-            <button
-              type="button"
-              data-testid="lock-worktree-fork-btn"
-              disabled={sending}
-              onClick={() => void handleWorktreeFork()}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-warning/40 px-2 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-50"
-            >
-              <GitBranch className="h-3 w-3" />
-              改用 Worktree 新开分支会话
-            </button>
-          )}
+          </div>
         </div>
       )}
 

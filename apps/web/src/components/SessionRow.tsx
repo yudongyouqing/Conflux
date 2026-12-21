@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentThread } from "@conflux/shared";
-import { ShieldAlert, X } from "lucide-react";
+import { X } from "lucide-react";
 import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
 interface SessionRowProps {
@@ -248,7 +248,7 @@ export function SessionRow({
               className="inline-flex items-center gap-1 text-warning"
               data-testid={region + "-approval-badge-" + thread.id}
             >
-              <ShieldAlert size={12} />
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning" />
               待批 {pending || 1}
             </span>
           ) : locked ? (
@@ -258,12 +258,15 @@ export function SessionRow({
             >
               <span
                 aria-hidden="true"
-                className={`h-1.5 w-1.5 rounded-full ${waiting ? "bg-warning" : "bg-success animate-pulse"}`}
+                className={`h-1.5 w-1.5 rounded-full ${waiting ? "bg-warning" : "bg-success"}`}
               />
               {waiting ? "等待选择" : "运行中"}
             </span>
           ) : call ? (
-            <span className="text-info">互调</span>
+            <span className="inline-flex items-center gap-1 text-info">
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-info" />
+              互调
+            </span>
           ) : pr ? (
             <span>PR #{pr}</span>
           ) : remote ? (

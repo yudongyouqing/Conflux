@@ -199,8 +199,7 @@ describe("Unified execution lock & transcript workbench UI", () => {
     await waitFor(() => {
       assert.ok(view.getByTestId("session-lock-banner"));
     });
-    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /yuqi-desktop/);
-    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /已锁定/);
+    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /yuqi-desktop 上运行中（已锁定）/);
     assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
     assert.equal(view.getByTestId("composer-send-btn").getAttribute("disabled"), "");
 
@@ -1302,7 +1301,9 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     );
 
     await waitFor(() => {
-      assert.ok(wbView.getByTestId("session-lock-banner").textContent?.includes("等待你的选项/输入"));
+      assert.ok(
+        wbView.getByTestId("session-lock-banner").textContent?.includes("yuqi-desktop 上等待你的选项/输入（已锁定）"),
+      );
       const card = wbView.getByTestId("transcript-choice-card");
       assert.ok(card.textContent?.includes("要采用哪个 SDK？"));
       assert.ok(card.textContent?.includes("官方原生 SDK"));
