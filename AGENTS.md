@@ -8,6 +8,23 @@
 - Use `gh` CLI for PR operations. Initiate `dev -> main` PRs only with user confirmation. Delete merged local branches when done.
 - Maintain `AGENTS.md` and `CLAUDE.md` in parallel (English/Chinese).
 
+## Pull Request Standards
+
+Every PR targeting `dev` (or `main` for release PRs) must follow mature open-source review standards so maintainers can audit intent, blast radius, and verification without guessing:
+
+- **Scope & Sizing**: One cohesive issue or capability per PR (`<type>(<scope>): <summary> (#<issue>)`); never bundle unrelated fixes or drive-by refactors. Keep PRs small enough to review cleanly, or split multi-slice work into stacked/independent PRs. Always target `dev` unless explicitly opening a user-confirmed `dev -> main` release PR.
+- **Required PR Sections** (must all be explicitly populated — never leave placeholders or unchecked generic boxes without context):
+  1. **Summary & Motivation**: State **why** the change is needed, **what** user-visible behavior changed, and the problem/root cause it addresses.
+  2. **Linked Issue**: Include `Closes #<issue>` (or `Refs #<issue>` for partial slices) in the PR description.
+  3. **Key Changes & Architecture Boundary**: List touched packages/modules and explicitly call out any new or modified HTTP/SSE routes, `#[tauri::command]` + ACL capabilities, `@conflux/shared` / `@conflux/plugin-sdk` contracts, DB migrations, or persisted state keys (`localStorage` / config files).
+  4. **Compatibility, Security & Rollback**: Note breaking changes, backward compatibility for existing sessions/configs/data directories, security/permission/secret boundaries, and how to revert safely if needed (write `None` explicitly when no breaking change applies).
+  5. **Verification Evidence**: Report **exact commands run and observed results** (never claim passes from memory or alter assertions/thresholds to force green):
+     - Always run & report: `npm run build`, `npm run lint`, `npm run check:tokens`, `npm run check:invariants`, `npm run check:secrets`.
+     - Run & report affected suites: `npm test -w apps/server`, `npm run test:process-e2e -w apps/server` (serial), `npm test -w apps/web`, `npm run test:desktop`, `npm run test:e2e:web`, `node scripts/e2e/chat-first-smoke.mjs` (explicitly state scope if any check was not applicable).
+  6. **Visual / Runtime Proof** (mandatory for UI, motion, or desktop changes): Attach before/after screenshots, Playwright layout/geometry verification, or desktop build/runtime confirmation covering non-happy paths (empty, stopped/cold-start, `observed`, error/retry).
+  7. **Documentation Sync**: Confirm whether bilingual docs (`AGENTS.md` / `CLAUDE.md`, `README.md` / `docs/README.en.md`, VitePress guides) were updated or why no doc change is required.
+- **Pre- & Post-Merge Hygiene**: Resolve conflicts cleanly before merge; never ship dead code, `WIP` commits, debug logs, secrets, local DB/env files, or newly suppressed lint/TS rules (`eslint-disable`, `@ts-ignore`). After merge, remove the merged local/remote branch and `.worktrees/<branch>`.
+
 ## End-to-End Closure (No Half-Built Features)
 
 Every user-facing feature, SDK capability, or bug fix MUST close the full loop before being reported as done — **never** ship orphaned backend routes, unused `api.*` helpers, or hidden controls that users cannot reach in real sessions:

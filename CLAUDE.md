@@ -8,6 +8,23 @@
 - PR 操作仅用 `gh` CLI；`dev -> main` 需用户确认；合并后清理本地分支。
 - `AGENTS.md` 与 `CLAUDE.md` 同步维护（英/中并行）。
 
+## Pull Request 规范
+
+所有合入 `dev`（以及发版合入 `main`）的 PR 均须按大型开源项目审阅标准编写，确保维护者无需猜测即可看清改动意图、影响面与实测证据：
+
+- **粒度与目标分支**：一个 PR 只解决一个聚焦主题或单一 Issue（标题遵循 Conventional Commits：`<type>(<scope>): <summary> (#<issue>)`），严禁夹带无关修复或顺手重构；大改动拆分为独立小 PR。日常 PR 一律以 `dev` 为 base，`dev -> main` 发版 PR 仅在用户确认后发起。
+- **PR 描述必须明确列出的核心要素**（全部必填，禁止留空占位或只打空勾不写依据）：
+  1. **摘要与动机（Summary & Motivation）**：说明**为什么**需要此改动、**解决了什么根因/痛点**，以及用户可感知的行为变化。
+  2. **关联 Issue（Linked Issue）**：正文写明 `Closes #<issue>`（拆分子 PR 时写 `Refs #<issue>`）。
+  3. **关键改动与架构边界（Key Changes & Architecture Boundary）**：列出涉及模块/核心文件，并显式标出新增或变更的 HTTP/SSE 路由、`#[tauri::command]` 与桌面 ACL 权限、`@conflux/shared` / `@conflux/plugin-sdk` 契约、数据库迁移或持久化存储键（`localStorage` / 配置）。
+  4. **兼容性、安全与回滚（Compatibility, Security & Rollback）**：说明是否存在破坏性变更、对存量会话/配置/数据目录的向后兼容策略、权限与密钥边界、以及出现问题时的回滚方式（无破坏性变更时显式注明 `无`）。
+  5. **实测验证证据（Verification Evidence）**：列出**实际运行过的命令与真实结果数据**（禁止凭记忆报绿，禁止篡改或放宽断言/阈值）：
+     - 基础构建与静态守卫：`npm run build`、`npm run lint`、`npm run check:tokens`、`npm run check:invariants`、`npm run check:secrets`；
+     - 对应受影响测试：`npm test -w apps/server`、`npm run test:process-e2e -w apps/server`（串行）、`npm test -w apps/web`、`npm run test:desktop`、`npm run test:e2e:web`、`node scripts/e2e/chat-first-smoke.mjs`（未涉及项需明示跳过原因）。
+  6. **视觉与真实运行态证明（Visual / Runtime Proof）**：涉及前端 UI、动效或桌面壳改动时，必须提供改前/改后截图、Playwright 布局几何断言或真实桌面包验证说明，并覆盖空态、已停止/冷启动、`observed` 会话与报错重试路径。
+  7. **文档同步（Documentation Sync）**：说明双语文档（`AGENTS.md` / `CLAUDE.md`、`README.md` / `docs/README.en.md`、VitePress 指南）是否已同步更新或无需改动的原因。
+- **合入前后卫生**：合入前彻底解冲突且确认必需 CI 全绿，禁止夹带调试日志、临时文件、敏感凭据或新增规则屏蔽（`eslint-disable`、`@ts-ignore`）糊弄过检；合入后立即清理已合并的远端/本地分支及 `.worktrees/<branch>`。
+
 ## 全链路闭环铁律（禁止半拉子交付）
 
 任何面向用户的新功能、SDK 能力或缺陷修复，在宣告完成前必须做到**全链路闭环、前后端闭环、逻辑闭环**——严禁只写后端路由/接口不接前端、严禁留孤儿 `api.*` 方法、严禁功能藏在真实会话压根看不到的死角里：
