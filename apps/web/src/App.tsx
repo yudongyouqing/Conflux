@@ -833,6 +833,11 @@ export default function App() {
     setScreen("settings");
   }, [updateBadgeVersion, setScreen]);
 
+  const handleOpenNetworkSettings = useCallback(() => {
+    setSettingsFocusTab("network");
+    setScreen("settings");
+  }, [setScreen]);
+
   const setPanelOpen = useCallback(
     (nextOpen: boolean) => {
       dispatchPanel({ type: "set_open", open: nextOpen });
@@ -1380,6 +1385,7 @@ export default function App() {
           onRenameThread={handleRenameThread}
           onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
+          onOpenNetworkSettings={handleOpenNetworkSettings}
         />
 
         {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}

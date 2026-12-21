@@ -238,7 +238,11 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     );
 
     assert.ok(view.getByTestId("sidebar-host-yuqi"));
+    assert.ok(view.queryByTestId("sidebar-host-mac-mini") === null);
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    fireEvent.click(view.getByTestId("machine-option-host-mac-mini"));
     assert.ok(view.getByTestId("sidebar-host-mac-mini"));
+    assert.ok(view.queryByTestId("sidebar-host-yuqi") === null);
     fireEvent.click(view.getByTestId("sidebar-thread-codex-mac"));
     assert.equal(entered, "codex-mac");
   });
