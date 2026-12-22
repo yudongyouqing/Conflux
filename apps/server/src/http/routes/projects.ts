@@ -25,7 +25,6 @@ import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
 import { listPendingThreadApprovals, listThreads } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
-import { computeThreadLive } from "../../core/threads/live.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
 import { resourceId, type ServerContext } from "../context.js";
@@ -89,7 +88,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const now = Date.now();
     const cacheKey = `${readDbVersionKey(remoteSig(remoteThreads), ttlMs)}:${probes.length}`;
     if (!treeCache || treeCache.key !== cacheKey || now >= treeCache.validUntilMs) {
-      const manager = getThreadManager();
+      const manager = ctx.threadManager ?? getThreadManager();
       const threads = manager ? manager.listDecoratedThreads() : listThreads(db);
       const tree: WorkspaceTreeResponse = {
         projects: listProjects(db),
@@ -113,43 +112,21 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     return reply.type("application/json; charset=utf-8").send(treeCache.json);
   });
 
-  app.get("/graph", async (req, reply) => {
+  app.get<{ Querystring: { include_stale_edges?: string } }>("/graph", async (req, reply) => {
     const aggregator = getFederationAggregator(db);
     const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
     const ttlMs = readPeerTtlMs();
     const now = Date.now();
-    const cacheKey = readDbVersionKey(remoteSig(remoteThreads), ttlMs);
+    const includeStaleEdges =
+      req.query.include_stale_edges === "1" || req.query.include_stale_edges === "true";
+    const cacheKey = `${readDbVersionKey(remoteSig(remoteThreads), ttlMs)}:${includeStaleEdges ? 1 : 0}`;
     if (!graphCache || graphCache.key !== cacheKey || now >= graphCache.validUntilMs) {
-      const graph = buildGraph(db);
-      if (remoteThreads.length > 0) {
-        // Remote federation nodes join the topology as first-class vertices,
-        // gated by liveness. The sender's verdict travels with the cached
-        // thread (skew-immune); only legacy senders without one fall back to
-        // the local TTL check. Offline/stopped/disconnected sessions are
-        // history, not topology.
-        for (const thread of remoteThreads) {
-          if (!(thread.live ?? computeThreadLive(thread))) continue;
-          graph.nodes.push({
-            id: thread.id,
-            name: thread.name,
-            kind: thread.kind,
-            runtime: thread.runtime,
-            state: thread.state,
-            host: thread.host,
-            incoming_call_mode: thread.incoming_call_mode,
-            external_session_id: thread.external_session_id ?? null,
-            project_id: null,
-            project_name: null,
-            workdir: thread.workdir,
-            worktree_branch: thread.worktree_branch,
-            pending_approvals: 0,
-            context_count: 0,
-            room_ids: [],
-            live: true,
-            remote_node_id: thread.remote_node_id ?? null,
-          });
-        }
-      }
+      const graph = buildGraph(db, {
+        remoteThreads,
+        includeStaleEdges,
+        nowMs: now,
+        threadManager: ctx.threadManager ?? getThreadManager(),
+      });
       const json = JSON.stringify(graph);
       const etag =
         graphCache && graphCache.json === json ? graphCache.etag : `W/"graph-${++cacheRevision}"`;

@@ -37,6 +37,7 @@ const POST_EXACT_SUBPATHS = new Set([
   "/resume",
   "/model",
   "/approval-mode",
+  "/call-mode",
   "/name",
   "/tag",
   "/archive",

@@ -11,7 +11,7 @@ import type Database from "better-sqlite3";
 import { hostname } from "node:os";
 import type { DB } from "./db.js";
 import { listThreads } from "./threads/store.js";
-import { getThreadManager } from "./threads/executor.js";
+import { getThreadManager, type ThreadManager } from "./threads/executor.js";
 import { computeThreadLive } from "./threads/live.js";
 
 const LOCAL_HOST = hostname() || "localhost";
@@ -73,12 +73,27 @@ interface RawGraphEdgeRow {
   hop_count: number | null;
 }
 
-export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Graph {
-  const manager = getThreadManager();
+export const DEFAULT_GRAPH_EDGE_MAX_IDLE_MS = 30 * 60_000;
+
+const ACTIVE_EDGE_STATUSES = new Set<string>(["pending", "awaiting_approval", "seen"]);
+
+export function buildGraph(
+  db: DB,
+  opts: {
+    includeOffline?: boolean;
+    remoteThreads?: AgentThread[];
+    edgeMaxIdleMs?: number;
+    includeStaleEdges?: boolean;
+    nowMs?: number;
+    threadManager?: ThreadManager | null;
+  } = {},
+): Graph {
+  const manager = opts.threadManager !== undefined ? opts.threadManager : getThreadManager();
   const allThreads = manager ? manager.listDecoratedThreads() : listThreads(db);
-  const nowMs = Date.now();
+  const nowMs = opts.nowMs ?? Date.now();
+  const isLocalLive = (t: AgentThread) => computeThreadLive(t, { manager, nowMs });
   const liveIds = new Set(
-    allThreads.filter((t) => isThreadCurrentlyLive(t, nowMs)).map((t) => t.id),
+    allThreads.filter((t) => isLocalLive(t)).map((t) => t.id),
   );
   // Delegated workers stay inspectable in the graph while live OR while their
   // orchestrator parent is live, so completed delegations remain visible right
@@ -113,16 +128,55 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
     pending_approvals: t.pending_approvals ?? 0,
     context_count: ctxCounts.get(t.id) ?? 0,
     room_ids: t.room_ids ?? [],
-    live: isThreadCurrentlyLive(t, nowMs),
+    live: isLocalLive(t),
     origin: t.origin ?? "managed",
     parent_thread_id: t.parent_thread_id ?? null,
   }));
 
+  // Remote federation nodes join the topology BEFORE edge filtering so
+  // cross-machine edges (`local -> remote::<node>::<id>`) stay attached to
+  // their live remote vertices. Offline/stopped/disconnected remote threads
+  // are omitted unless includeOffline is explicitly requested.
+  for (const thread of opts.remoteThreads ?? []) {
+    const isLive = thread.live ?? computeThreadLive(thread, { nowMs });
+    if (!opts.includeOffline && !isLive) continue;
+    nodes.push({
+      id: thread.id,
+      name: thread.name,
+      kind: thread.kind,
+      runtime: thread.runtime,
+      state: thread.state,
+      host: thread.host,
+      incoming_call_mode: thread.incoming_call_mode,
+      external_session_id: thread.external_session_id ?? null,
+      project_id: null,
+      project_name: null,
+      workdir: thread.workdir,
+      worktree_branch: thread.worktree_branch,
+      pending_approvals: 0,
+      context_count: 0,
+      room_ids: [],
+      live: isLive,
+      origin: thread.origin ?? "managed",
+      parent_thread_id: thread.parent_thread_id ?? null,
+      remote_node_id: thread.remote_node_id ?? null,
+    });
+  }
+
   const rawEdges = stmts.edgesWithLastMessage.all() as RawGraphEdgeRow[];
+  const edgeMaxIdleMs = opts.edgeMaxIdleMs ?? DEFAULT_GRAPH_EDGE_MAX_IDLE_MS;
+  const isEdgeFresh = (e: RawGraphEdgeRow): boolean => {
+    if (opts.includeStaleEdges || opts.includeOffline) return true;
+    if (e.last_status && ACTIVE_EDGE_STATUSES.has(e.last_status)) return true;
+    const ts = Date.parse(e.last_interact_at);
+    if (!Number.isFinite(ts)) return false;
+    return nowMs - ts <= edgeMaxIdleMs;
+  };
 
   const knownIds = new Set(nodes.map((n) => n.id));
+  const freshRawEdges = rawEdges.filter(isEdgeFresh);
   if (
-    rawEdges.some(
+    freshRawEdges.some(
       (e) =>
         (e.from === WEB_CONSOLE_ID && knownIds.has(e.to)) ||
         (e.to === WEB_CONSOLE_ID && knownIds.has(e.from)),
@@ -149,7 +203,7 @@ export function buildGraph(db: DB, opts: { includeOffline?: boolean } = {}): Gra
     knownIds.add(WEB_CONSOLE_ID);
   }
 
-  const edges: GraphEdge[] = rawEdges
+  const edges: GraphEdge[] = freshRawEdges
     .filter((e) => knownIds.has(e.from) && knownIds.has(e.to))
     .map((e) => ({
       id: e.id,

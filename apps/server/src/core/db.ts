@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 37;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -257,25 +257,32 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_last_interact ON edges(last_interact_at DESC);
 
 CREATE TABLE IF NOT EXISTS messages (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  edge_id      INTEGER,
-  from_thread  TEXT NOT NULL,
-  to_thread    TEXT NOT NULL,
-  question     TEXT NOT NULL,
-  context      TEXT,
-  reply        TEXT,
-  status       TEXT NOT NULL DEFAULT 'pending',
-  room_id      INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
-  trace_id     TEXT,
-  hop_count    INTEGER NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL,
-  replied_at   TEXT
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  edge_id           INTEGER,
+  from_thread       TEXT NOT NULL,
+  to_thread         TEXT NOT NULL,
+  question          TEXT NOT NULL,
+  context           TEXT,
+  reply             TEXT,
+  status            TEXT NOT NULL DEFAULT 'pending',
+  room_id           INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
+  trace_id          TEXT,
+  hop_count         INTEGER NOT NULL DEFAULT 0,
+  remote_node_id    TEXT,
+  remote_message_id INTEGER,
+  remote_from_name  TEXT,
+  remote_from_host  TEXT,
+  remote_to_name    TEXT,
+  remote_to_host    TEXT,
+  created_at        TEXT NOT NULL,
+  replied_at        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_thread, status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_thread, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(from_thread, to_thread, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_status_id ON messages(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_messages_remote_ref ON messages(remote_node_id, remote_message_id);
 
 CREATE TABLE IF NOT EXISTS room_tasks (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -633,6 +640,27 @@ export function openDb(config: Config): DB {
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
     }
+    if (!msgCols.has("remote_node_id")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_node_id TEXT`);
+    }
+    if (!msgCols.has("remote_message_id")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_message_id INTEGER`);
+    }
+    if (!msgCols.has("remote_from_name")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_from_name TEXT`);
+    }
+    if (!msgCols.has("remote_from_host")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_from_host TEXT`);
+    }
+    if (!msgCols.has("remote_to_name")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_to_name TEXT`);
+    }
+    if (!msgCols.has("remote_to_host")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_to_host TEXT`);
+    }
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_messages_remote_ref ON messages(remote_node_id, remote_message_id)`,
+    );
     const workflowStepCols = new Set(
       (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
     );
