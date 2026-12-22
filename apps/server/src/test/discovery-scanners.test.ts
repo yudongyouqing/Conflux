@@ -9,7 +9,11 @@ import { pathToFileURL } from "node:url";
 import type { LiveEventEnvelope } from "@conflux/shared";
 import { makeDb } from "./helpers.js";
 import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
-import { DiscoveryCoordinator } from "../core/discovery/coordinator.js";
+import {
+  DiscoveryCoordinator,
+  isAntigravityIdeSession,
+} from "../core/discovery/coordinator.js";
+import type { ThreadManager } from "../core/threads/executor.js";
 import { createClaudeScanner } from "../core/discovery/claude-scanner.js";
 import { createCodexScanner } from "../core/discovery/codex-scanner.js";
 import {
@@ -1662,5 +1666,168 @@ test("pruneObservedSubagentThreads cleans previously-imported observed subagent 
   } finally {
     cleanup();
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("antigravity-ide takeover falls back to in-directory managed handoff while respecting locks and keeping antigravity-cli resume", async () => {
+  const { db, cleanup } = makeDb();
+  const root = tempDir("cfx-agy-takeover-");
+  const workdir = join(root, "repo");
+  const ideHome = join(root, ".gemini", "antigravity");
+  const cliHome = join(root, ".gemini", "antigravity-cli");
+
+  assert.equal(
+    isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-ide", transcript_path: null }),
+    true,
+  );
+  assert.equal(
+    isAntigravityIdeSession({
+      runtime: "antigravity",
+      source_variant: null,
+      transcript_path: "C:\\Users\\demo\\.gemini\\antigravity\\brain\\conv-1\\.system_generated\\logs\\transcript.jsonl",
+    }),
+    true,
+  );
+  assert.equal(
+    isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-cli", transcript_path: null }),
+    false,
+  );
+  assert.equal(
+    isAntigravityIdeSession({ runtime: "claude", source_variant: "antigravity-ide", transcript_path: null }),
+    false,
+  );
+
+  try {
+    mkdirSync(workdir, { recursive: true });
+    const ideTranscript = join(ideHome, "brain", "ide-conv-1", ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      ideTranscript,
+      [
+        JSON.stringify({ type: "USER_INPUT", content: "先排查登录回调超时问题", created_at: new Date().toISOString() }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", content: "已定位到 token 刷新竞态，准备修复", status: "DONE", created_at: new Date().toISOString() }),
+      ].join("\n") + "\n",
+    );
+    const cliTranscript = join(cliHome, "brain", "cli-conv-1", ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      cliTranscript,
+      JSON.stringify({ type: "PLANNER_RESPONSE", content: "CLI ready", status: "DONE", created_at: new Date().toISOString() }) + "\n",
+    );
+
+    const ideThread = insertThread(db, {
+      id: "t-agy-ide-1",
+      name: "IDE Chat",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      source_variant: "antigravity-ide",
+      external_session_id: "ide-conv-1",
+      workdir,
+      transcript_path: ideTranscript,
+    });
+    const cliThread = insertThread(db, {
+      id: "t-agy-cli-1",
+      name: "CLI Chat",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      source_variant: "antigravity-cli",
+      external_session_id: "cli-conv-1",
+      workdir,
+      transcript_path: cliTranscript,
+    });
+
+    const createdCalls: Array<Record<string, unknown>> = [];
+    const fakeManager = {
+      decorateThread: (t: unknown) => t,
+      createAndStartThread: async (opts: Record<string, unknown>) => {
+        createdCalls.push(opts);
+        return insertThread(db, {
+          id: "t-managed-handoff-1",
+          name: String(opts.name ?? "Managed"),
+          kind: "managed",
+          origin: "managed",
+          runtime: "antigravity",
+          workdir: String(opts.workdir ?? workdir),
+        });
+      },
+    } as unknown as ThreadManager;
+
+    const coordinator = new DiscoveryCoordinator(db, {
+      enabled: false,
+      claudeHome: join(root, ".claude"),
+      codexHome: join(root, ".codex"),
+      agyHomes: [
+        { root: ideHome, variant: "antigravity-ide" },
+        { root: cliHome, variant: "antigravity-cli" },
+      ],
+      threadManager: fakeManager,
+      execOverrides: { antigravity: process.execPath },
+    });
+
+    // 1. Unlocked antigravity-ide thread falls back to in-directory managed handoff
+    const fallbackRes = await coordinator.takeover(ideThread.id, {
+      prompt: "继续完成修复并补单测",
+      mode: "resume_wait",
+    });
+    assert.equal(fallbackRes.ok, true);
+    if (fallbackRes.ok) {
+      assert.equal(fallbackRes.mode, "resume_wait");
+      assert.equal(fallbackRes.fallback, "managed_handoff");
+      assert.match(fallbackRes.fallback_reason ?? "", /Antigravity IDE/);
+      assert.equal(fallbackRes.thread.id, "t-managed-handoff-1");
+    }
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].use_worktree, false);
+    assert.equal(createdCalls[0].runtime, "antigravity");
+    assert.equal(createdCalls[0].workdir, workdir);
+    assert.match(String(createdCalls[0].initial_prompt ?? ""), /先排查登录回调超时问题/);
+    assert.match(String(createdCalls[0].initial_prompt ?? ""), /继续完成修复并补单测/);
+
+    // 2. Locked antigravity-ide thread (live turn in progress) must still refuse with 409
+    ensureFile(
+      join(ideHome, "presence", "ide-conv-1.lock"),
+      JSON.stringify({ pid: process.pid }),
+    );
+    ensureFile(
+      ideTranscript,
+      JSON.stringify({ type: "USER_INPUT", content: "running turn", created_at: new Date().toISOString() }) + "\n",
+    );
+    await coordinator.scanOnce();
+    const lockedRes = await coordinator.takeover(ideThread.id, {
+      prompt: "不要打断运行中的会话",
+      mode: "resume_wait",
+    });
+    assert.equal(lockedRes.ok, false);
+    if (!lockedRes.ok) {
+      assert.equal(lockedRes.status, 409);
+      assert.equal(lockedRes.lock?.locked, true);
+    }
+    assert.equal(createdCalls.length, 1, "locked IDE thread must never spawn a handoff thread");
+
+    // 3. antigravity-cli thread keeps native in-place CLI resume (no fallback)
+    const cliRes = await coordinator.takeover(cliThread.id, {
+      prompt: "hi cli",
+      mode: "resume_wait",
+    });
+    assert.equal(cliRes.ok, true);
+    if (cliRes.ok) {
+      assert.equal(cliRes.fallback, undefined);
+      assert.equal(cliRes.thread.id, cliThread.id);
+      if (cliRes.pid) {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline && isPidAlive(cliRes.pid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+    }
+    assert.equal(createdCalls.length, 1, "antigravity-cli must not create a new managed thread");
+    await coordinator.stop();
+  } finally {
+    cleanup();
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Best-effort temp cleanup on Windows if an external handle lingers briefly.
+    }
   }
 });

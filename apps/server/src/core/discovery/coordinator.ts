@@ -8,6 +8,7 @@ import {
   type ArchivedSessionSummary,
   type RuntimeId,
   type SessionLockState,
+  type TakeoverFallbackKind,
   type ThreadState,
 } from "@conflux/shared";
 import type { DB } from "../db.js";
@@ -129,6 +130,22 @@ function yieldEventLoop(): Promise<void> {
 }
 
 type LockThreadInput = Pick<AgentThread, "id" | "kind" | "origin" | "state" | "host" | "runtime" | "external_session_id">;
+
+/**
+ * True when an Antigravity thread originates from the IDE/Desktop brain root
+ * (`~/.gemini/antigravity`) rather than `~/.gemini/antigravity-cli`.
+ * Top-level `agy --resume` only indexes `antigravity-cli` conversations, so
+ * in-place CLI resume cannot open IDE sessions directly.
+ */
+export function isAntigravityIdeSession(
+  thread: Pick<AgentThread, "runtime" | "source_variant" | "transcript_path">,
+): boolean {
+  if (thread.runtime !== "antigravity") return false;
+  if (thread.source_variant === "antigravity-ide") return true;
+  if (thread.source_variant === "antigravity-cli") return false;
+  const normalized = (thread.transcript_path ?? "").replace(/\\/g, "/").toLowerCase();
+  return normalized.includes("/.gemini/antigravity/brain/");
+}
 
 export class DiscoveryCoordinator {
   readonly db: DB;
@@ -978,16 +995,39 @@ export class DiscoveryCoordinator {
     return this.opts.execOverrides?.[runtime] ?? resolveRuntimeExecutable(this.db, runtime);
   }
 
+  private readTakeoverContextSummary(thread: AgentThread): string {
+    if (!thread.transcript_path || !existsSync(thread.transcript_path)) return "";
+    const res = readTranscript(
+      { thread_id: thread.id, runtime: thread.runtime, transcript_path: thread.transcript_path },
+      { limit: 200 },
+    );
+    const tail = res.items
+      .filter((it) => it.kind === "text" || it.kind === "summary")
+      .slice(-6)
+      .map((it) => `[${it.role}] ${it.text.slice(0, 500)}`)
+      .join("\n");
+    return tail ? `\n--- 原会话最近上下文 ---\n${tail}` : "";
+  }
+
   /**
    * Take over an external session: `worktree_fork` always succeeds (isolated
    * branch); `resume_wait` refuses with 409 while the unified lock is held and
-   * otherwise resumes the exact original session in its original cwd.
+   * otherwise resumes the exact original session in its original cwd (or falls
+   * back to an in-directory managed handoff when the variant cannot be resumed
+   * by the CLI, such as `antigravity-ide`).
    */
   async takeover(
     threadId: string,
     input: { prompt: string; mode?: "resume_wait" | "worktree_fork" },
   ): Promise<
-    | { ok: true; mode: "resume_wait" | "worktree_fork"; thread: AgentThread; pid?: number | null }
+    | {
+        ok: true;
+        mode: "resume_wait" | "worktree_fork";
+        thread: AgentThread;
+        pid?: number | null;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
+      }
     | { ok: false; status: number; reason: string; lock?: SessionLockState }
   > {
     const thread = getThread(this.db, threadId);
@@ -1005,19 +1045,7 @@ export class DiscoveryCoordinator {
       }
       const manager = this.resolveManager();
       if (!manager) return { ok: false, status: 503, reason: "thread executor unavailable" };
-      let contextSummary = "";
-      if (thread.transcript_path && existsSync(thread.transcript_path)) {
-        const res = readTranscript(
-          { thread_id: thread.id, runtime: thread.runtime, transcript_path: thread.transcript_path },
-          { limit: 200 },
-        );
-        const tail = res.items
-          .filter((it) => it.kind === "text" || it.kind === "summary")
-          .slice(-6)
-          .map((it) => `[${it.role}] ${it.text.slice(0, 500)}`)
-          .join("\n");
-        if (tail) contextSummary = `\n--- 原会话最近上下文 ---\n${tail}`;
-      }
+      const contextSummary = this.readTakeoverContextSummary(thread);
       const forkPrompt = prompt
         ? prompt
         : contextSummary
@@ -1051,6 +1079,45 @@ export class DiscoveryCoordinator {
     const lock = this.computeEffectiveLock(thread);
     if (lock.locked) {
       return { ok: false, status: 409, reason: "会话正在运行中，已上锁保护；待本轮结束后重试。", lock };
+    }
+    if (isAntigravityIdeSession(thread)) {
+      const manager = this.resolveManager();
+      if (!manager) {
+        return {
+          ok: false,
+          status: 503,
+          reason: "Antigravity IDE 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用",
+        };
+      }
+      const contextSummary = this.readTakeoverContextSummary(thread);
+      const handoffPrompt = contextSummary
+        ? `你正在原目录接手 Antigravity IDE 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
+        : prompt;
+      try {
+        const newThread = await manager.createAndStartThread({
+          workdir: thread.workdir,
+          name: `${thread.name} · 接管`,
+          runtime: thread.runtime,
+          model: thread.model ?? undefined,
+          approval_mode: thread.approval_mode,
+          use_worktree: false,
+          initial_prompt: handoffPrompt,
+        });
+        return {
+          ok: true,
+          mode,
+          fallback: "managed_handoff",
+          fallback_reason: `Antigravity IDE 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
+          thread: newThread,
+        };
+      } catch (err) {
+        const e = err as { statusCode?: number; message?: string };
+        return {
+          ok: false,
+          status: typeof e.statusCode === "number" ? e.statusCode : 500,
+          reason: e.message ?? "Antigravity IDE 托管接管失败",
+        };
+      }
     }
     const sessionId = thread.external_session_id?.trim() || thread.id;
     const { model: baseModel, effort } = splitModelEffort(thread.model);
