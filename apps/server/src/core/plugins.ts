@@ -906,7 +906,9 @@ function globalPluginsRoot(opts: PluginManagerOptions): string {
 
 /** Real (on-disk) builtin plugins shipped with the server build. */
 function builtinPluginsRoot(): string {
-  return join(__dirname, "builtin-plugins");
+  const sibling = join(__dirname, "builtin-plugins");
+  if (existsSync(sibling)) return sibling;
+  return join(__dirname, "core", "builtin-plugins");
 }
 
 interface PluginStateRow {

@@ -1,8 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
-import swagger from "@fastify/swagger";
-import swaggerUi from "@fastify/swagger-ui";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -69,6 +67,12 @@ export interface HttpServerOptions {
   overrideDataDir?: string;
   /** Override static web dist root (defaults to CONFLUX_WEB_DIST or apps/web/dist). */
   webDist?: string;
+  /**
+   * Register OpenAPI / Swagger UI (`/docs`). Defaults to disabled in desktop
+   * shell launches (`CONFLUX_DESKTOP=1`) unless `CONFLUX_ENABLE_DOCS=1`, saving
+   * cold-start latency and keeping Swagger UI static assets out of the desktop bundle.
+   */
+  enableDocs?: boolean;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
   /**
@@ -138,7 +142,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     ? resolve(opts.webDist)
     : process.env.CONFLUX_WEB_DIST
       ? resolve(process.env.CONFLUX_WEB_DIST)
-      : resolve(__dirname, "../../../web/dist");
+      : existsSync(resolve(__dirname, "../../../web/dist"))
+        ? resolve(__dirname, "../../../web/dist")
+        : resolve(__dirname, "../../web/dist");
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
@@ -249,16 +255,29 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await closeResources();
   });
 
-  await app.register(swagger, {
-    openapi: {
-      info: {
-        title: "Conflux v2",
-        version: APP_VERSION,
-        description: "Project-first multi-agent workbench & orchestration control plane.",
-      },
-    },
-  });
-  await app.register(swaggerUi, { routePrefix: "/docs" });
+  const enableDocs =
+    opts.enableDocs ??
+    (process.env.CONFLUX_ENABLE_DOCS === "1" || process.env.CONFLUX_DESKTOP !== "1");
+  if (enableDocs) {
+    try {
+      const [{ default: swagger }, { default: swaggerUi }] = await Promise.all([
+        import("@fastify/swagger"),
+        import("@fastify/swagger-ui"),
+      ]);
+      await app.register(swagger, {
+        openapi: {
+          info: {
+            title: "Conflux v2",
+            version: APP_VERSION,
+            description: "Project-first multi-agent workbench & orchestration control plane.",
+          },
+        },
+      });
+      await app.register(swaggerUi, { routePrefix: "/docs" });
+    } catch (err) {
+      logger.debug({ err }, "swagger docs skipped (optional package unavailable)");
+    }
+  }
 
   await app.register(cors, {
     origin: (origin, cb) => cb(null, isAllowedCorsOrigin(origin)),

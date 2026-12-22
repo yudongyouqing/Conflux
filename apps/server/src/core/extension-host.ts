@@ -306,7 +306,9 @@ export class ExtensionHost {
 
   private workerEntryPath(): string {
     const ext = __filename.endsWith(".ts") ? ".ts" : ".js";
-    return join(__dirname, `extension-host-worker${ext}`);
+    const sibling = join(__dirname, `extension-host-worker${ext}`);
+    if (existsSync(sibling)) return sibling;
+    return join(__dirname, "core", `extension-host-worker${ext}`);
   }
 
   private currentBackoffMs(slotKey: string): number {
