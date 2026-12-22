@@ -249,3 +249,365 @@ describe("machine switch keeps the active session on the selected computer", () 
     assert.ok(view.queryByTestId("sidebar-thread-thr-local-1") === null);
   });
 });
+
+const NETWORK = {
+  hostname: "dev-win",
+  addresses: ["127.0.0.1"],
+  preferred_ip: "100.88.12.1",
+  port: 9527,
+};
+
+const GIT_STATUS = {
+  is_git_repo: true,
+  branch: "dev",
+  base_branch: "dev",
+  ahead: 0,
+  behind: 0,
+  dirty: false,
+  files: [],
+  total_additions: 0,
+  total_deletions: 0,
+};
+
+const NODES = {
+  nodes: [
+    { node_id: "node-mac", base_url: "http://100.88.12.5:9527", hostname: "mac-studio", connected: true, thread_count: 2 },
+  ],
+  settings: { manual_peers: [], has_secret: false, auto_discovery: true },
+};
+
+const BACKEND_PROJECT = { id: 9, name: "backend", root_path: "/Users/dev/backend" } as const;
+
+function baseTree(threads: AgentThread[]): WorkspaceTreeResponse {
+  return {
+    projects: [makeProject()],
+    threads,
+    rooms: [],
+    workflows: [],
+    pending_approvals: [],
+    cli_probes: PROBES,
+  };
+}
+
+function remoteWorkspaceRes(projectPaths: string[]) {
+  return {
+    node_id: "node-mac",
+    hostname: "mac-studio",
+    connected: true,
+    projects: projectPaths.map((root_path, idx) =>
+      makeProject({ id: 9 + idx, name: root_path.split("/").pop() ?? `proj-${idx}`, root_path }),
+    ),
+    cli_probes: [],
+  };
+}
+
+describe("remote machine session flows on the real App", () => {
+  it("boots directly onto the persisted remote machine's session", async () => {
+    dom.window.localStorage.setItem("conflux.sidebar_machine_filter.v1", "node-mac");
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) {
+        return jsonRes(baseTree([LOCAL_THREAD, REMOTE_MANAGED, REMOTE_OBSERVED_NOISE]));
+      }
+      if (url.includes("/system/network")) return jsonRes(NETWORK);
+      if (url.includes("/git/status")) return jsonRes(GIT_STATUS);
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes/")) return jsonRes(remoteWorkspaceRes([BACKEND_PROJECT.root_path]));
+      if (url.includes("/federation/nodes")) return jsonRes(NODES);
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+
+    // Startup lands on the Mac session — not the local one — and stays there
+    // once the remote project registry resolves.
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /Mac 远程构建/);
+    });
+    assert.equal(
+      dom.window.localStorage.getItem("conflux.sidebar_machine_filter.v1"),
+      "node-mac",
+      "persisted machine filter survives the boot pick",
+    );
+    assert.ok(view.queryByTestId("sidebar-thread-thr-local-1") === null);
+    assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::thr-r1"));
+  });
+
+  it("reconciles a cold machine-switch pick once the remote project registry loads", async () => {
+    const REMOTE_STRAY = makeThread({
+      id: "remote::node-mac::thr-stray",
+      remote_node_id: "node-mac",
+      remote_thread_id: "thr-stray",
+      project_id: null,
+      name: "未整理目录的会话",
+      host: "mac-studio",
+      workdir: "/Users/dev/stray-dir",
+      live: true,
+      last_seen_at: "2026-12-22T10:00:00Z",
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) {
+        return jsonRes(baseTree([LOCAL_THREAD, REMOTE_MANAGED, REMOTE_STRAY]));
+      }
+      if (url.includes("/system/network")) return jsonRes(NETWORK);
+      if (url.includes("/git/status")) return jsonRes(GIT_STATUS);
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes/node-mac/workspace")) {
+        // Registry loads noticeably after the switch, like a cold peer fetch.
+        await new Promise((r) => setTimeout(r, 250));
+        return jsonRes(remoteWorkspaceRes([BACKEND_PROJECT.root_path]));
+      }
+      if (url.includes("/federation/nodes")) return jsonRes(NODES);
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /本地工作流/);
+    });
+
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    fireEvent.click(view.getByTestId("machine-option-node-node-mac"));
+
+    // Cold pick ran against an empty registry: the most recent remote thread wins.
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /未整理目录的会话/);
+    });
+    // Once the registry resolves, the curated session replaces the stray pick.
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /Mac 远程构建/);
+    });
+    assert.ok(
+      view.queryByTestId("sidebar-thread-remote::node-mac::thr-stray") === null,
+      "stray-directory session leaves the curated sidebar",
+    );
+    assert.ok(view.getByTestId("sidebar-dir-backend"), "curated remote project stays listed");
+  });
+
+  it("enters an imported session once the delayed workspace-tree refetch lands", async () => {
+    const IMPORTED = makeThread({
+      id: "thr-imported",
+      name: "导入的历史",
+      kind: "external",
+      origin: "observed",
+      imported_at: "2026-12-22T09:00:00Z",
+      transcript_available: true,
+      live: false,
+    });
+    let treeCalls = 0;
+    let treeThreads: AgentThread[] = [LOCAL_THREAD];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/workspace/tree")) {
+        treeCalls += 1;
+        if (treeCalls > 1) await new Promise((r) => setTimeout(r, 250));
+        return jsonRes(baseTree(treeThreads));
+      }
+      if (url.includes("/threads/archive/import") && method === "POST") {
+        return jsonRes({ thread: IMPORTED }, 201);
+      }
+      if (url.includes("/threads/archive")) {
+        return jsonRes({
+          sessions: [
+            {
+              runtime: "claude",
+              external_session_id: "sess-local-1",
+              cwd: "/repo/conflux",
+              title: "本地历史会话",
+              transcript_path: "/repo/conflux/.claude/sess-local-1.jsonl",
+              last_activity_at: "2026-12-20T09:00:00Z",
+              online: false,
+              already_imported: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/system/network")) return jsonRes(NETWORK);
+      if (url.includes("/git/status")) return jsonRes(GIT_STATUS);
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], has_secret: false, auto_discovery: true } });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /本地工作流/);
+    });
+
+    // Open the local archive picker from the project directory menu.
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));
+    fireEvent.click(view.getByTestId("sidebar-dir-import-Conflux"));
+    await waitFor(() => assert.ok(view.getByTestId("import-sessions-modal")));
+    await waitFor(() => assert.ok(view.getAllByTestId("import-session-row").length === 1));
+
+    // Import while the workspace-tree refetch is delayed: the explicit jump is
+    // held (never auto-cleared) until the refetch lands with the new thread.
+    treeThreads = [LOCAL_THREAD, IMPORTED];
+    fireEvent.click(view.getByTestId("import-session-single-btn"));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /未选择工作区/);
+    });
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /导入的历史/);
+    });
+  });
+
+  it("self-heals a ghost import id once the settled refetch proves it gone", async () => {
+    const GHOST = makeThread({
+      id: "thr-ghost",
+      name: "幽灵会话",
+      kind: "external",
+      origin: "observed",
+      imported_at: "2026-12-22T09:00:00Z",
+      transcript_available: true,
+      live: false,
+    });
+    let treeCalls = 0;
+    const treeThreads: AgentThread[] = [LOCAL_THREAD];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/workspace/tree")) {
+        treeCalls += 1;
+        if (treeCalls > 1) await new Promise((r) => setTimeout(r, 250));
+        // The settled refetch never includes the imported thread (e.g. the
+        // import was rolled back or the session was dismissed server-side).
+        return jsonRes(baseTree(treeThreads));
+      }
+      if (url.includes("/threads/archive/import") && method === "POST") {
+        return jsonRes({ thread: GHOST }, 201);
+      }
+      if (url.includes("/threads/archive")) {
+        return jsonRes({
+          sessions: [
+            {
+              runtime: "claude",
+              external_session_id: "sess-local-2",
+              cwd: "/repo/conflux",
+              title: "本地历史会话",
+              transcript_path: "/repo/conflux/.claude/sess-local-2.jsonl",
+              last_activity_at: "2026-12-20T09:00:00Z",
+              online: false,
+              already_imported: false,
+            },
+          ],
+        });
+      }
+      if (url.includes("/system/network")) return jsonRes(NETWORK);
+      if (url.includes("/git/status")) return jsonRes(GIT_STATUS);
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], has_secret: false, auto_discovery: true } });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /本地工作流/);
+    });
+
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-Conflux"));
+    fireEvent.click(view.getByTestId("sidebar-dir-import-Conflux"));
+    await waitFor(() => assert.ok(view.getByTestId("import-sessions-modal")));
+    await waitFor(() => assert.ok(view.getAllByTestId("import-session-row").length === 1));
+    fireEvent.click(view.getByTestId("import-session-single-btn"));
+
+    // The ghost id strands the pane only while the refetch is in flight…
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /未选择工作区/);
+    });
+    // …then the settled refetch self-heals back to the machine's real session.
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /本地工作流/);
+    });
+  });
+
+  it("invalidates the remote workspace registry when creating a remote session in a fresh directory", async () => {
+    const CREATED = makeThread({
+      id: "remote::node-mac::thr-new",
+      remote_node_id: "node-mac",
+      remote_thread_id: "thr-new",
+      project_id: null,
+      name: "远程新会话",
+      host: "mac-studio",
+      workdir: "/Users/dev/newdir",
+      live: true,
+    });
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    let created = false;
+    let treeThreads: AgentThread[] = [LOCAL_THREAD, REMOTE_MANAGED];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      requests.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.includes("/workspace/tree")) {
+        if (created) treeThreads = [LOCAL_THREAD, REMOTE_MANAGED, CREATED];
+        return jsonRes(baseTree(treeThreads));
+      }
+      if (url.includes("/system/network")) return jsonRes(NETWORK);
+      if (url.includes("/git/status")) return jsonRes(GIT_STATUS);
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes/node-mac/workspace")) {
+        return jsonRes(
+          remoteWorkspaceRes(
+            created
+              ? [BACKEND_PROJECT.root_path, "/Users/dev/newdir"]
+              : [BACKEND_PROJECT.root_path],
+          ),
+        );
+      }
+      if (url.includes("/federation/nodes")) return jsonRes(NODES);
+      if (url.includes("/threads") && method === "POST") {
+        created = true;
+        return jsonRes({ thread: CREATED }, 201);
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /本地工作流/);
+    });
+
+    // Switch to the remote machine, then create a workspace in a fresh directory.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    fireEvent.click(view.getByTestId("machine-option-node-node-mac"));
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /Mac 远程构建/);
+    });
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-dir-backend")));
+
+    fireEvent.click(view.getByTestId("sidebar-new-workspace-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("new-workspace-modal")));
+    fireEvent.change(view.getByTestId("new-workspace-dir-input"), {
+      target: { value: "/Users/dev/newdir" },
+    });
+    fireEvent.click(view.getByTestId("new-agent-submit-btn"));
+
+    const createReq = requests.find((r) => r.method === "POST" && r.url.endsWith("/threads"));
+    assert.ok(createReq, "remote create must POST /threads");
+    assert.equal(
+      (createReq?.body as { remote_node_id?: string } | undefined)?.remote_node_id,
+      "node-mac",
+      "create must carry the remote node id",
+    );
+
+    // The remote workspace registry was invalidated, so the fresh directory
+    // appears in Zone 2 without waiting out the 15s staleTime.
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-dir-newdir")));
+    const workspaceGets = requests.filter(
+      (r) => r.method === "GET" && r.url.includes("/federation/nodes/node-mac/workspace"),
+    );
+    assert.ok(workspaceGets.length >= 2, "remote-node-workspace must refetch after create");
+    await waitFor(() => {
+      assert.match(view.getByTestId("header-thread-title").textContent ?? "", /远程新会话/);
+    });
+  });
+});

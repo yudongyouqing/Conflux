@@ -1,15 +1,27 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId, TailscalePeerInfo } from "@conflux/shared";
+import type {
+  AgentThread,
+  CliProbeEntry,
+  Message,
+  Project,
+  RemoteNodeWorkspaceResponse,
+  RuntimeId,
+  TailscalePeerInfo,
+} from "@conflux/shared";
 import { Check, ChevronDown, Download, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
+  compareThreadRecency,
   isLocalHostLabelFor,
-  isRemoteUnimportedObserved,
+  isMeaningfulSidebarThread,
   isThreadLocked,
   isThreadOnline,
   isVisibleInMachineWorkspace,
   machineIdForThread,
+  normalizeDirKey,
+  threadTier,
+  workdirScope,
 } from "../machine-scope";
 import { useFederationNodes, useNetworkInfo } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
@@ -146,9 +158,7 @@ function ProjectDirBadge({ name }: { name: string }) {
   );
 }
 
-function normalizePathKey(dirPath: string): string {
-  return dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-}
+const normalizePathKey = normalizeDirKey;
 
 function dirDisplayName(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
@@ -161,12 +171,7 @@ function baseWorkdirKey(thread: AgentThread, projectsById: Map<number, Project>)
     const proj = projectsById.get(thread.project_id);
     if (proj?.root_path) return proj.root_path;
   }
-  // Collapse .conflux-worktrees/<slug> back under its parent repository directory
-  const wtIdx = thread.workdir.indexOf(".conflux-worktrees");
-  if (wtIdx > 0) {
-    return thread.workdir.slice(0, wtIdx).replace(/[\\/]+$/, "");
-  }
-  return thread.workdir;
+  return workdirScope(thread);
 }
 
 const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string }> = [
@@ -176,6 +181,9 @@ const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string 
 ];
 
 const isServerOnline = isThreadOnline;
+
+/** Stable empty array so cached-registry fallbacks keep one identity. */
+const EMPTY_PROJECTS: Project[] = [];
 
 /**
  * Identify non-project noise directories (home dir, tool dotfiles like .codex /
@@ -234,20 +242,8 @@ function parentDisambiguatedDirName(dirPath: string): string {
 }
 
 /** Running / locked threads pin to the top, followed by live online, then recency. */
-function threadTier(thread: AgentThread): number {
-  if (isThreadLocked(thread)) return 0;
-  if (isServerOnline(thread)) return 1;
-  if (thread.kind === "managed") return 2;
-  return 3;
-}
-
 function sortThreadRows(threads: AgentThread[]): AgentThread[] {
-  return [...threads].sort(
-    (a, b) =>
-      threadTier(a) - threadTier(b) ||
-      (Date.parse(b.last_seen_at ?? b.updated_at ?? "") || 0) -
-        (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0),
-  );
+  return [...threads].sort((a, b) => threadTier(a) - threadTier(b) || compareThreadRecency(a, b));
 }
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
@@ -291,10 +287,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const setNodeFilterValue = useCallback(
     (next: string) => {
       if (onSelectMachine) {
+        // Controlled mode: App.tsx's handler persists the filter itself.
         onSelectMachine(next);
-      } else {
-        setInternalNodeFilter(next);
+        return;
       }
+      setInternalNodeFilter(next);
       saveMachineFilter(next);
     },
     [onSelectMachine],
@@ -303,7 +300,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
   const machineTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const initialRecoveryDoneRef = useRef(false);
   const federationQuery = useFederationNodes();
   const networkQuery = useNetworkInfo();
   const federationNodes = useMemo(
@@ -349,11 +345,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
   }, [threads, isLocalHostLabel]);
 
-  // On first load, if a previously persisted remote machine no longer exists, recover back to "local".
+  // Recover to "local" whenever the selected remote machine no longer exists —
+  // both on first load (after federationNodes arrives, so a saved remote filter
+  // is never wiped prematurely) and mid-session when a node vanishes while the
+  // console stays open.
   useEffect(() => {
-    if (initialRecoveryDoneRef.current) return;
     if (!federationQuery.isSuccess) return;
-    initialRecoveryDoneRef.current = true;
     if (nodeFilter === "local") return;
     if (nodeFilter.startsWith("host:")) {
       if (!directRemoteHosts.some((h) => h.key === nodeFilter)) {
@@ -536,6 +533,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return set;
   }, [activeCalls]);
 
+  // Threads demanding human attention: pending approvals, active or
+  // awaiting mesh-call partners. Shared by the row filter and machine counts.
+  const attentionThreadIds = useMemo(
+    () => new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]),
+    [pendingCallThreadIds, callPartnerByThread],
+  );
+
   // Apply node scoping first, then filter mode. Keep:
   // - all managed workspaces (backed by thread_events),
   // - all online / locked / active-call / pending-approval / selected sessions,
@@ -545,21 +549,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   // workspace: they surface only when opened or demanding human attention, and
   // are otherwise reachable via the on-demand archive import flow.
   const scopedThreads = useMemo(() => {
-    const meaningful = threads.filter(
-      (t) =>
-        (t.kind === "managed" ||
-          t.id === activeThreadId ||
-          isServerOnline(t) ||
-          isThreadLocked(t) ||
-          t.transcript_available === true ||
-          (t.pending_approvals ?? 0) > 0 ||
-          callPartnerByThread.has(t.id) ||
-          pendingCallThreadIds.has(t.id)) &&
-        (!isRemoteUnimportedObserved(t) ||
-          t.id === activeThreadId ||
-          (t.pending_approvals ?? 0) > 0 ||
-          pendingCallThreadIds.has(t.id) ||
-          callPartnerByThread.has(t.id)),
+    const meaningful = threads.filter((t) =>
+      isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds }),
     );
     const matching = needle ? meaningful.filter(t => {
       const pr = sessionPr(t);
@@ -582,7 +573,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       );
     }
     return matching.filter((t) => t.remote_node_id === nodeFilter);
-  }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds, isLocalHostLabel]);
+  }, [threads, activeThreadId, nodeFilter, needle, attentionThreadIds, isLocalHostLabel]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
@@ -851,32 +842,31 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   // Popover counts reflect what each machine's workspace actually shows after
   // curation (passive noise hidden), never the raw aggregator cache size. The
-  // remote project registry is only known for the currently viewed node, so
-  // other nodes count without the project requirement instead of guessing.
+  // active node reads the live registry prop; other federated nodes fall back
+  // to their cached remote workspace so badge counts stay stable across
+  // switches instead of flipping between strict and lenient. Direct `host:`
+  // machines display their own thread counts and never consult this map.
   const visibleThreadCountByMachine = useMemo(() => {
-    const attention = new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]);
     const counts = new Map<string, number>();
     for (const t of threads) {
-      if (
-        t.kind !== "managed" &&
-        t.id !== activeThreadId &&
-        !isServerOnline(t) &&
-        !isThreadLocked(t) &&
-        t.transcript_available !== true &&
-        (t.pending_approvals ?? 0) <= 0 &&
-        !attention.has(t.id)
-      ) {
+      if (!isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds })) {
         continue;
       }
       const machine = machineIdForThread(t, localLabel);
+      if (machine.startsWith("host:")) continue;
+      const machineProjects =
+        machine === nodeFilter
+          ? remoteProjects
+          : qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machine])
+              ?.projects ?? EMPTY_PROJECTS;
       if (
         !isVisibleInMachineWorkspace(t, {
           localHostname: localLabel,
           localProjects: projects,
-          remoteProjects: machine === nodeFilter ? remoteProjects : [],
+          remoteProjects: machineProjects,
           curatedProjectsOnly,
           activeThreadId,
-          attentionThreadIds: attention,
+          attentionThreadIds,
         })
       ) {
         continue;
@@ -887,13 +877,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [
     threads,
     activeThreadId,
-    pendingCallThreadIds,
-    callPartnerByThread,
+    attentionThreadIds,
     localLabel,
     projects,
     remoteProjects,
     curatedProjectsOnly,
     nodeFilter,
+    qc,
   ]);
   const localThreadCount = visibleThreadCountByMachine.get("local") ?? 0;
   const onlineUnlinkedTailscaleCount = useMemo(

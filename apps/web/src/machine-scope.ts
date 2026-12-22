@@ -65,24 +65,69 @@ export function isThreadOnline(thread: AgentThread): boolean {
   return thread.live === true || (thread.live !== false && Boolean(thread.remote_node_id));
 }
 
-function threadTier(thread: AgentThread): number {
+export function threadTier(thread: AgentThread): number {
   if (isThreadLocked(thread)) return 0;
   if (isThreadOnline(thread)) return 1;
   if (thread.kind === "managed") return 2;
   return 3;
 }
 
-function normalizeDirKey(dirPath: string): string {
-  return dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+/** Most-recently-seen first; ties fall through to the caller's next rule. */
+export function compareThreadRecency(a: AgentThread, b: AgentThread): number {
+  return (
+    (Date.parse(b.last_seen_at ?? b.updated_at ?? "") || 0) -
+    (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0)
+  );
+}
+
+/**
+ * Canonical directory key for curated-project matching. Windows drive / UNC
+ * paths fold case (the filesystem does too); POSIX paths stay case-sensitive
+ * so `/home/Alice/app` and `/home/alice/app` on a remote Mac/Linux box never
+ * collide.
+ */
+export function normalizeDirKey(dirPath: string): string {
+  const normalized = dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^(?:[A-Za-z]:|\/\/)/.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
 /** Collapse `.conflux-worktrees/<slug>` back under its parent repository. */
-function workdirScope(thread: AgentThread): string {
+export function workdirScope(thread: AgentThread): string {
   const wtIdx = thread.workdir.indexOf(".conflux-worktrees");
   if (wtIdx > 0) {
     return thread.workdir.slice(0, wtIdx).replace(/[\\/]+$/, "");
   }
   return thread.workdir;
+}
+
+/**
+ * Whether a thread earns a sidebar row at all: managed workspaces, the open
+ * session, online/locked sessions, readable history, or anything demanding
+ * human attention (pending approvals, active/awaiting mesh calls). Passive
+ * unimported remote observed sessions only qualify via attention or being
+ * the currently open thread.
+ */
+export function isMeaningfulSidebarThread(
+  thread: AgentThread,
+  opts: {
+    activeThreadId?: string | null;
+    /** Threads with pending approvals or an active/awaiting mesh call. */
+    attentionThreadIds?: ReadonlySet<string>;
+  },
+): boolean {
+  const active = thread.id === opts.activeThreadId;
+  const demandsAttention =
+    (thread.pending_approvals ?? 0) > 0 || opts.attentionThreadIds?.has(thread.id) === true;
+  const headline =
+    thread.kind === "managed" ||
+    active ||
+    isThreadOnline(thread) ||
+    isThreadLocked(thread) ||
+    thread.transcript_available === true ||
+    demandsAttention;
+  if (!headline) return false;
+  if (!isRemoteUnimportedObserved(thread)) return true;
+  return active || demandsAttention;
 }
 
 function matchesCuratedProject(thread: AgentThread, projects: Project[]): boolean {
@@ -198,10 +243,7 @@ export function pickThreadForMachine(opts: PickThreadForMachineOptions): string 
     : undefined;
   if (preferred) return preferred.id;
   const ranked = [...candidates].sort(
-    (a, b) =>
-      threadTier(a) - threadTier(b) ||
-      (Date.parse(b.last_seen_at ?? b.updated_at ?? "") || 0) -
-        (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0),
+    (a, b) => threadTier(a) - threadTier(b) || compareThreadRecency(a, b),
   );
   return ranked[0]?.id ?? null;
 }

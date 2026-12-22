@@ -140,7 +140,8 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function mockFederationFetch() {
+function mockFederationFetch(opts: { connected?: boolean } = {}) {
+  const connected = opts.connected ?? true;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/federation/nodes")) {
@@ -150,7 +151,7 @@ function mockFederationFetch() {
             node_id: "node-mac",
             base_url: "http://100.88.12.5:9527",
             hostname: "mac-studio",
-            connected: true,
+            connected,
             thread_count: 99,
           },
         ],
@@ -370,5 +371,194 @@ describe("ImportSessionsModal remote mode", () => {
       external_session_id: "sess-remote-77",
       ensure_project: true,
     });
+  });
+});
+
+const REMOTE_ARCHIVE_SESSION = {
+  runtime: "claude",
+  external_session_id: "sess-remote-88",
+  cwd: "/Users/dev/remote-api",
+  title: "远程归档会话",
+  transcript_path: "/Users/dev/.claude/projects/x/sess-remote-88.jsonl",
+  last_activity_at: "2026-12-21T08:30:00Z",
+  online: false,
+  already_imported: false,
+};
+
+describe("Remote machine import entry points", () => {
+  it("remote empty state triggers the import callback for that node", async () => {
+    mockFederationFetch();
+    const importCalls: Array<string | null | undefined> = [];
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [],
+          threads: [],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "dev-win",
+          curatedProjectsOnly: true,
+          activeMachine: "node-mac",
+          remoteProjects: [],
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onOpenImportSessions: (dirPath?: string | null) => {
+            importCalls.push(dirPath ?? null);
+          },
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-remote-empty")));
+    // The import button appears once the federation node list resolves.
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-remote-import-btn")));
+    fireEvent.click(view.getByTestId("sidebar-remote-import-btn"));
+    assert.deepEqual(importCalls, [null], "empty-state import must open the archive picker for this node");
+  });
+
+  it("remote directory menu renders for a connected node and imports that directory", async () => {
+    mockFederationFetch();
+    const importCalls: Array<string | null | undefined> = [];
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [],
+          threads: [makeRemoteThread({ id: "remote::node-mac::m1", remote_thread_id: "m1" })],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "dev-win",
+          curatedProjectsOnly: true,
+          activeMachine: "node-mac",
+          remoteProjects: REMOTE_PROJECTS,
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onOpenImportSessions: (dirPath?: string | null) => {
+            importCalls.push(dirPath ?? null);
+          },
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-dir-remote-api")));
+    // The overflow menu appears once the connected node list resolves.
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-dir-menu-remote-api")));
+    fireEvent.click(view.getByTestId("sidebar-dir-menu-remote-api"));
+    fireEvent.click(view.getByTestId("sidebar-dir-import-remote-api"));
+    assert.deepEqual(importCalls, [REMOTE_PROJECTS[0].root_path]);
+  });
+
+  it("hides the remote directory import action when the node is disconnected", async () => {
+    mockFederationFetch({ connected: false });
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceSidebar, {
+          collapsed: false,
+          projects: [],
+          threads: [makeRemoteThread({ id: "remote::node-mac::m1", remote_thread_id: "m1" })],
+          activeCalls: [],
+          activeThreadId: null,
+          localHostname: "dev-win",
+          curatedProjectsOnly: true,
+          activeMachine: "node-mac",
+          remoteProjects: REMOTE_PROJECTS,
+          onSelectThread: () => {},
+          onOpenNewWorkspace: () => {},
+          onOpenImportSessions: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-dir-remote-api")));
+    // Wait until the disconnected node verdict actually arrives (switcher label
+    // reflects the federation node list), then the import action must be gone.
+    await waitFor(() => {
+      assert.match(
+        view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "",
+        /mac-studio · 远程/,
+      );
+    });
+    assert.ok(
+      view.queryByTestId("sidebar-dir-menu-remote-api") === null,
+      "disconnected nodes must not offer directory imports",
+    );
+  });
+});
+
+describe("ImportSessionsModal failure & disconnect handling", () => {
+  it("shows the error state on a 503 and recovers after Retry", async () => {
+    let archiveCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/federation/nodes/node-mac/archive")) {
+        archiveCalls += 1;
+        if (archiveCalls === 1) {
+          return jsonRes({ message: "mac-studio 已断线，无法读取会话归档" }, 503);
+        }
+        return jsonRes({ sessions: [REMOTE_ARCHIVE_SESSION] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      React.createElement(ImportSessionsModal, {
+        open: true,
+        initialDir: null,
+        projects: REMOTE_PROJECTS,
+        cliProbes: REMOTE_PROBES,
+        remoteTarget: { nodeId: "node-mac", hostname: "mac-studio", connected: true },
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      assert.match(
+        view.getByTestId("import-sessions-modal").textContent ?? "",
+        /mac-studio 已断线/,
+      );
+    });
+    fireEvent.click(view.getByRole("button", { name: "重试" }));
+    await waitFor(() => {
+      assert.ok(view.getAllByTestId("import-session-row").length === 1);
+    });
+    assert.equal(archiveCalls, 2, "Retry must re-fetch the remote archive");
+  });
+
+  it("disables import actions and badges the dialog when the remote node is disconnected", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/federation/nodes/node-mac/archive")) {
+        return jsonRes({ sessions: [REMOTE_ARCHIVE_SESSION] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      React.createElement(ImportSessionsModal, {
+        open: true,
+        initialDir: null,
+        projects: REMOTE_PROJECTS,
+        cliProbes: REMOTE_PROBES,
+        remoteTarget: { nodeId: "node-mac", hostname: "mac-studio", connected: false },
+        onClose: () => {},
+        onImported: () => {},
+      }),
+    );
+
+    await waitFor(() => {
+      assert.match(
+        view.getByTestId("import-sessions-remote-badge").textContent ?? "",
+        /已断线/,
+      );
+    });
+    await waitFor(() => {
+      assert.ok(view.getAllByTestId("import-session-row").length === 1);
+    });
+    const single = view.getByTestId("import-session-single-btn") as HTMLButtonElement;
+    const batch = view.getByTestId("import-sessions-batch-btn") as HTMLButtonElement;
+    assert.equal(single.disabled, true, "per-row import must be disabled while disconnected");
+    assert.equal(batch.disabled, true, "batch import must be disabled while disconnected");
   });
 });

@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import type { AgentThread, Project } from "@conflux/shared";
 import {
   isLocalHostLabelFor,
+  isMeaningfulSidebarThread,
   isRemoteUnimportedObserved,
   isVisibleInMachineWorkspace,
   machineIdForThread,
+  normalizeDirKey,
   pickThreadForMachine,
 } from "../src/machine-scope.ts";
 
@@ -127,6 +129,91 @@ describe("isRemoteUnimportedObserved", () => {
     assert.equal(
       isRemoteUnimportedObserved(makeThread({ kind: "external", origin: "observed" })),
       false,
+    );
+  });
+});
+
+describe("normalizeDirKey", () => {
+  it("preserves POSIX case sensitivity while folding Windows drive and UNC paths", () => {
+    // POSIX remote paths are case-sensitive filesystems: distinct keys.
+    assert.notEqual(normalizeDirKey("/home/Alice/app"), normalizeDirKey("/home/alice/app"));
+    assert.equal(normalizeDirKey("/Home/Alice/App"), normalizeDirKey("/Home/Alice/App/"));
+    // Windows drive letters and UNC shares fold case like the fs does.
+    assert.equal(normalizeDirKey("C:\\Users\\Alice\\App"), normalizeDirKey("c:/users/alice/app"));
+    assert.equal(normalizeDirKey("//Server/Share/Repo"), normalizeDirKey("//server/share/repo"));
+    // Backslash/separator and trailing-slash normalization still apply everywhere.
+    assert.equal(normalizeDirKey("/home/alice/app\\"), normalizeDirKey("/home/alice/app"));
+  });
+});
+
+describe("isMeaningfulSidebarThread", () => {
+  it("keeps managed, online, locked, readable-history and attention threads", () => {
+    const attention = new Set(["thr-attention"]);
+    assert.equal(
+      isMeaningfulSidebarThread(makeThread({ kind: "managed" }), { attentionThreadIds: attention }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread(makeThread({ live: true }), { attentionThreadIds: attention }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread(makeThread({ state: "waiting_approval", live: false }), {
+        attentionThreadIds: attention,
+      }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread(makeThread({ transcript_available: true, live: false }), {
+        attentionThreadIds: attention,
+      }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread(makeThread({ id: "thr-attention", live: false }), {
+        attentionThreadIds: attention,
+      }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread(
+        makeThread({ id: "thr-open", live: false, transcript_available: false }),
+        { activeThreadId: "thr-open", attentionThreadIds: attention },
+      ),
+      true,
+    );
+    // A disconnected external shell with no transcript and no attention is noise.
+    assert.equal(
+      isMeaningfulSidebarThread(
+        makeThread({ kind: "external", live: false, transcript_available: false }),
+        { attentionThreadIds: attention },
+      ),
+      false,
+    );
+  });
+
+  it("hides unimported remote observed sessions unless open or demanding attention", () => {
+    const attention = new Set<string>();
+    const observed = makeThread({
+      id: "remote::node-mac::obs-1",
+      remote_node_id: "node-mac",
+      kind: "external",
+      origin: "observed",
+      live: true,
+    });
+    assert.equal(isMeaningfulSidebarThread(observed, { attentionThreadIds: attention }), false);
+    assert.equal(
+      isMeaningfulSidebarThread(observed, {
+        activeThreadId: observed.id,
+        attentionThreadIds: attention,
+      }),
+      true,
+    );
+    assert.equal(
+      isMeaningfulSidebarThread({ ...observed, id: "remote::node-mac::obs-2", pending_approvals: 1 }, {
+        attentionThreadIds: attention,
+      }),
+      true,
     );
   });
 });

@@ -517,6 +517,24 @@ export class FederationAggregator {
           }
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
+          if ((action === "offline" || action === "presence_offline") && removed.imported_at) {
+            // Explicitly imported sessions are curated content: an offline
+            // transition flips their liveness instead of evicting them (same
+            // exemption as the upsert path below and the sender's presence
+            // sweep). Dismiss / archive / delete still remove them — those
+            // actions drop the thread from the peer's export set for good.
+            const updated = { ...removed, live: false };
+            session.threads.set(rawThreadId, updated);
+            if (typeof envelope?.id === "number" && envelope.id > session.appliedSeq) {
+              session.appliedSeq = envelope.id;
+            }
+            publishLiveEvent({
+              type: "thread.updated",
+              thread_id: updated.id,
+              payload: { action: "remote_updated", thread: updated },
+            });
+            return;
+          }
           session.threads.delete(rawThreadId);
           publishLiveEvent({
             type: "thread.updated",
@@ -953,8 +971,14 @@ export class FederationAggregator {
         };
       }
       const rawThread = body.thread;
-      if (!rawThread?.id) {
-        return { ok: false, status: 502, message: "远程节点未返回有效会话对象" };
+      if (
+        typeof rawThread?.id !== "string" ||
+        rawThread.id.length === 0 ||
+        rawThread.id.startsWith("remote::")
+      ) {
+        // A misbehaving peer returning an already-namespaced (or malformed) id
+        // must never poison the local cache with a double-namespaced key.
+        return { ok: false, status: 502, message: "Invalid remote thread payload from peer" };
       }
       const remoteThread = this.toRemoteThread(session, rawThread);
       session.threads.set(rawThread.id, remoteThread);

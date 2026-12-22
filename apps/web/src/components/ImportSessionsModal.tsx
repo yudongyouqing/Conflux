@@ -93,6 +93,7 @@ export function ImportSessionsModal({
     if (list.current) list.current.scrollTop = 0;
   }, [agent, query, dir, failedOnly]);
   const task = useRef<{ navigate: boolean } | null>(null);
+  const remoteDisconnected = Boolean(remoteTarget && !remoteTarget.connected);
 
   function resetFilters() {
     setAgent("all");
@@ -191,6 +192,12 @@ export function ImportSessionsModal({
 
   async function runImport(items: Session[]) {
     if (task.current || !items.length) return;
+    // Keyboard Enter bypasses the disabled buttons; block the same way the
+    // NewWorkspaceModal does when the remote computer dropped mid-dialog.
+    if (remoteTarget && !remoteTarget.connected) {
+      setLoadError(`${remoteTarget.hostname} 已断线，恢复连接后即可导入其会话`);
+      return;
+    }
     const current = { navigate: true };
     task.current = current;
     setProgress({ done: 0, total: items.length });
@@ -261,7 +268,9 @@ export function ImportSessionsModal({
                     remoteTarget.connected ? "bg-success" : "bg-danger"
                   }`}
                 />
-                <span>{remoteTarget.hostname} · 远程</span>
+                <span>
+                  {remoteTarget.hostname} · {remoteTarget.connected ? "远程" : "远程 · 已断线"}
+                </span>
               </span>
             )}
           </div>
@@ -406,7 +415,7 @@ export function ImportSessionsModal({
                     <button
                       type="button"
                       data-testid="import-session-single-btn"
-                      disabled={!!progress}
+                      disabled={!!progress || remoteDisconnected}
                       onClick={(e) => {
                         e.stopPropagation();
                         void runImport([s]);
@@ -449,7 +458,7 @@ export function ImportSessionsModal({
           </button>
           <button
             data-testid="import-sessions-batch-btn"
-            disabled={!picked.length || !!progress || loading || !!loadError}
+            disabled={!picked.length || !!progress || loading || !!loadError || remoteDisconnected}
             className="h-8 rounded-md bg-accent px-3 text-on-accent disabled:opacity-45"
             onClick={() => void runImport(picked)}
           >

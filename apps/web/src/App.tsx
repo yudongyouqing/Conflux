@@ -18,9 +18,17 @@ import {
   X,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
+import type {
+  AgentThread,
+  IncomingCallMode,
+  Project,
+  RemoteNodeWorkspaceResponse,
+  ResolvedPluginTheme,
+  RuntimeId,
+} from "@conflux/shared";
 import { api } from "./api";
 import {
+  isVisibleInMachineWorkspace,
   machineIdForRemoteThreadId,
   machineIdForThread,
   pickThreadForMachine,
@@ -120,6 +128,9 @@ const SPLIT_RATIO_STORAGE_KEY = "conflux.split-ratio";
 const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
+
+/** Stable empty array so `remoteProjects ?? EMPTY_PROJECTS` keeps one identity. */
+const EMPTY_PROJECTS: Project[] = [];
 
 type SidePanelTab = "overview" | WorkspaceToolTab;
 
@@ -508,17 +519,39 @@ export default function App() {
   const lastThreadByMachineRef = useRef<Record<string, string>>({});
   // Thread id explicitly requested via handleEnterWorkspace (e.g. fresh import or
   // remote create) before workspace-tree refetch includes it — must not be wiped
-  // by the auto-pick effect while the refetch is in flight.
-  const pendingEnterThreadIdRef = useRef<string | null>(null);
+  // by the auto-pick effect while the refetch is in flight. `setAtDataUpdatedAt`
+  // anchors the wait to the tree snapshot seen at request time, so a settled
+  // refetch that still lacks the thread can self-heal the stale request.
+  const pendingEnterThreadIdRef = useRef<{ threadId: string; setAtDataUpdatedAt: number } | null>(
+    null,
+  );
+  // Whether the active thread was chosen by the user ("explicit": sidebar row,
+  // graph, palette, import) or automatically ("auto": machine switch, empty
+  // machine pick). Only auto selections get reconciled when a remote machine's
+  // curated project registry finishes loading.
+  const selectionSourceRef = useRef<"auto" | "explicit">("auto");
   useEffect(() => {
     if (!activeThreadId) return;
     const active = threads.find((t) => t.id === activeThreadId);
     if (!active) return;
-    if (pendingEnterThreadIdRef.current === activeThreadId) {
+    if (pendingEnterThreadIdRef.current?.threadId === activeThreadId) {
       pendingEnterThreadIdRef.current = null;
     }
     lastThreadByMachineRef.current[machineIdForThread(active, localHostname)] = activeThreadId;
   }, [activeThreadId, threads, localHostname]);
+
+  // Self-heal a stale explicit navigation: once a settled workspace-tree fetch
+  // newer than the request still does not contain the thread (dismissed FTS
+  // hit, vanished remote session), drop the pending marker so the auto-pick
+  // below can recover that machine's session instead of stranding an empty pane.
+  useEffect(() => {
+    const pending = pendingEnterThreadIdRef.current;
+    if (!pending) return;
+    if (treeQuery.isFetching) return;
+    if (treeQuery.dataUpdatedAt <= pending.setAtDataUpdatedAt) return;
+    if (threads.some((t) => t.id === pending.threadId)) return;
+    pendingEnterThreadIdRef.current = null;
+  }, [treeQuery.isFetching, treeQuery.dataUpdatedAt, threads]);
 
   // Hydrate initial dock preference once for the first active thread only;
   // every other thread starts isolated with its own closed panel until opened.
@@ -686,8 +719,37 @@ export default function App() {
         : null,
     [activeFederationNode],
   );
-  const remoteProjects = remoteWorkspaceQuery.data?.projects ?? [];
+  const remoteProjects = remoteWorkspaceQuery.data?.projects ?? EMPTY_PROJECTS;
   const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
+
+  // Project registry for any machine: the active federated node reads the
+  // live query data; other federated nodes fall back to their cached remote
+  // workspace, so a machine switch curates against the last known registry
+  // instead of an always-empty guess.
+  const projectsForMachine = useCallback(
+    (machineId: string): Project[] => {
+      if (machineId === "local" || machineId.startsWith("host:")) return EMPTY_PROJECTS;
+      if (machineId === activeFederationNode?.node_id) return remoteProjects;
+      return (
+        qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
+          ?.projects ?? EMPTY_PROJECTS
+      );
+    },
+    [activeFederationNode?.node_id, remoteProjects, qc],
+  );
+  const pickForMachine = useCallback(
+    (machineId: string, preferredThreadId: string | null): string | null =>
+      pickThreadForMachine({
+        machineId,
+        threads,
+        localHostname,
+        preferredThreadId,
+        localProjects: projects,
+        remoteProjects: projectsForMachine(machineId),
+        curatedProjectsOnly: true,
+      }),
+    [threads, localHostname, projects, projectsForMachine],
+  );
 
   // Auto-select the selected machine's session: remembered thread when still
   // visible, otherwise its top live/managed/readable session, otherwise none.
@@ -695,29 +757,20 @@ export default function App() {
   // silently reopening another computer's conversation.
   useEffect(() => {
     if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
-    if (activeThreadId && pendingEnterThreadIdRef.current === activeThreadId) return;
-    const picked = pickThreadForMachine({
-      machineId: activeMachine,
-      threads,
-      localHostname,
-      preferredThreadId: activeThreadId ?? lastThreadByMachineRef.current[activeMachine],
-      localProjects: projects,
-      remoteProjects: activeMachine === activeFederationNode?.node_id ? remoteProjects : [],
-      curatedProjectsOnly: true,
-    });
+    if (activeThreadId && pendingEnterThreadIdRef.current?.threadId === activeThreadId) return;
+    const picked = pickForMachine(
+      activeMachine,
+      activeThreadId ?? lastThreadByMachineRef.current[activeMachine],
+    );
     if (picked !== activeThreadId) {
+      selectionSourceRef.current = "auto";
       activeThreadIdRef.current = picked;
       setActiveThreadId(picked);
     }
-  }, [
-    activeThreadId,
-    threads,
-    activeMachine,
-    localHostname,
-    projects,
-    remoteProjects,
-    activeFederationNode?.node_id,
-  ]);
+    // `treeQuery.dataUpdatedAt` matters: a settled refetch with structurally
+    // shared (identical) data keeps the old `threads` identity, and the
+    // self-healed pending navigation above still needs this re-pick.
+  }, [activeThreadId, threads, activeMachine, pickForMachine, treeQuery.dataUpdatedAt]);
 
   // Reconcile after startup with a persisted machine filter, or when the
   // sidebar recovers from a vanished remote node back to "local": the open
@@ -729,17 +782,43 @@ export default function App() {
     const current = threads.find((t) => t.id === activeThreadId);
     if (!current) return;
     if (machineIdForThread(current, localHostname) === activeMachine) return;
-    const picked = pickThreadForMachine({
-      machineId: activeMachine,
-      threads,
-      localHostname,
-      preferredThreadId: lastThreadByMachineRef.current[activeMachine],
-      localProjects: projects,
-      remoteProjects: activeMachine === activeFederationNode?.node_id ? remoteProjects : [],
-      curatedProjectsOnly: true,
-    });
+    const picked = pickForMachine(activeMachine, lastThreadByMachineRef.current[activeMachine]);
+    selectionSourceRef.current = "auto";
     activeThreadIdRef.current = picked;
     setActiveThreadId(picked);
+  }, [activeThreadId, threads, activeMachine, localHostname, pickForMachine]);
+
+  // A cold machine switch picks the remote machine's session before its
+  // curated project registry loads (empty registry keeps everything visible).
+  // Once the registry arrives, an auto-picked session that is not visible in
+  // that machine's curated workspace is swapped for the curated pick — or a
+  // clean empty state. Explicitly opened sessions are exempt: the user asked
+  // for that exact thread.
+  useEffect(() => {
+    if (selectionSourceRef.current !== "auto") return;
+    if (!activeThreadId || pendingEnterThreadIdRef.current) return;
+    if (!activeFederationNode?.node_id || activeMachine !== activeFederationNode.node_id) return;
+    if (!remoteWorkspaceQuery.isSuccess) return;
+    const current = threads.find((t) => t.id === activeThreadId);
+    if (!current) return;
+    if (machineIdForThread(current, localHostname) !== activeMachine) return;
+    if (
+      isVisibleInMachineWorkspace(current, {
+        localHostname,
+        localProjects: projects,
+        remoteProjects,
+        activeThreadId: null,
+        curatedProjectsOnly: true,
+      })
+    ) {
+      return;
+    }
+    const picked = pickForMachine(activeMachine, lastThreadByMachineRef.current[activeMachine]);
+    if (picked !== activeThreadId) {
+      selectionSourceRef.current = "auto";
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    }
   }, [
     activeThreadId,
     threads,
@@ -748,6 +827,8 @@ export default function App() {
     projects,
     remoteProjects,
     activeFederationNode?.node_id,
+    remoteWorkspaceQuery.isSuccess,
+    pickForMachine,
   ]);
 
   const activeThread = useMemo(
@@ -983,8 +1064,11 @@ export default function App() {
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
       activeThreadIdRef.current = threadId;
+      selectionSourceRef.current = "explicit";
       const target = threads.find((t) => t.id === threadId);
-      pendingEnterThreadIdRef.current = target ? null : threadId;
+      pendingEnterThreadIdRef.current = target
+        ? null
+        : { threadId, setAtDataUpdatedAt: treeQuery.dataUpdatedAt };
       setActiveThreadId(threadId);
       const nextMachine = target
         ? machineIdForThread(target, localHostname)
@@ -994,12 +1078,14 @@ export default function App() {
       saveMachineFilter(nextMachine);
       setScreen("workspace");
     },
-    [setScreen, threads, localHostname],
+    [setScreen, threads, localHostname, treeQuery.dataUpdatedAt],
   );
 
   // Machine switcher: follow the selected computer with its own remembered or
   // top-ranked session; machines with an empty workspace fall back to a clean
-  // null selection instead of keeping another machine's chat open.
+  // null selection instead of keeping another machine's chat open. Federated
+  // machines curate against their cached project registry so the pick is
+  // curated even before the workspace query refetches.
   const handleSelectMachine = useCallback(
     (nextMachine: string) => {
       pendingEnterThreadIdRef.current = null;
@@ -1007,33 +1093,46 @@ export default function App() {
       setActiveMachine(nextMachine);
       const currentId = activeThreadIdRef.current;
       const current = currentId ? threads.find((t) => t.id === currentId) : null;
+      // Re-clicking the machine that already owns the open session keeps it:
+      // an explicitly opened thread must not become reconcilable from this.
       if (current && machineIdForThread(current, localHostname) === nextMachine) return;
-      const picked = pickThreadForMachine({
-        machineId: nextMachine,
-        threads,
-        localHostname,
-        preferredThreadId: lastThreadByMachineRef.current[nextMachine],
-        localProjects: projects,
-        remoteProjects: nextMachine === activeFederationNode?.node_id ? remoteProjects : [],
-        curatedProjectsOnly: true,
-      });
+      selectionSourceRef.current = "auto";
+      const picked = pickForMachine(nextMachine, lastThreadByMachineRef.current[nextMachine]);
       activeThreadIdRef.current = picked;
       setActiveThreadId(picked);
     },
-    [threads, localHostname, projects, remoteProjects, activeFederationNode?.node_id],
+    [threads, localHostname, pickForMachine],
   );
 
   const handleCheckoutPr = (dir: string, number: number) => {
     setNewWsModal({ open: true, prefillDir: dir, prNumber: number });
   };
 
-  const handleRefreshWorkspace = useCallback(async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
-      qc.invalidateQueries({ queryKey: ["discovered-projects"] }),
-      qc.invalidateQueries({ queryKey: ["thread-pulls"] }),
-    ]);
-  }, [qc]);
+  // One shared invalidation for every flow that creates or imports sessions:
+  // the workspace tree plus — for remote targets — the machine's node list and
+  // curated project registry, so a freshly used remote directory shows up in
+  // Zone 2 right away instead of waiting out the 15s staleTime.
+  const invalidateWorkspaceQueries = useCallback(
+    async (remoteNodeId?: string | null) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["discovered-projects"] }),
+        qc.invalidateQueries({ queryKey: ["thread-pulls"] }),
+        ...(remoteNodeId
+          ? [
+              qc.invalidateQueries({ queryKey: ["federation-nodes"] }),
+              qc.invalidateQueries({ queryKey: ["remote-node-workspace", remoteNodeId] }),
+            ]
+          : []),
+      ]);
+    },
+    [qc],
+  );
+
+  const handleRefreshWorkspace = useCallback(
+    () => invalidateWorkspaceQueries(),
+    [invalidateWorkspaceQueries],
+  );
 
   const handleRemoveProject = useCallback(
     async (projectId: number) => {
@@ -1046,6 +1145,12 @@ export default function App() {
   const handleDismissThread = useCallback(
     async (threadId: string) => {
       await api.dismissThread(threadId);
+      // Forget the dismissed thread as any machine's remembered session so the
+      // SSE removal cannot transiently resurrect it via lastThreadByMachine.
+      for (const [machine, rememberedId] of Object.entries(lastThreadByMachineRef.current)) {
+        if (rememberedId === threadId) delete lastThreadByMachineRef.current[machine];
+      }
+      selectionSourceRef.current = "auto";
       setActiveThreadId((prev) => (prev === threadId ? null : prev));
       dispatchPanelStore({ type: "prune_thread", threadId });
       setBtwOpenByThread((prev) => {
@@ -1094,10 +1199,10 @@ export default function App() {
         use_worktree: false,
         ...(activeRemoteTarget ? { remote_node_id: activeRemoteTarget.nodeId } : {}),
       });
-      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      await invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
       handleEnterWorkspace(res.thread.id);
     },
-    [activeRemoteTarget, handleEnterWorkspace, qc],
+    [activeRemoteTarget, handleEnterWorkspace, invalidateWorkspaceQueries],
   );
 
   const handleOpenAddProject = useCallback(() => setAddProjectOpen(true), []);
@@ -2015,7 +2120,7 @@ export default function App() {
             cliProbes={activeRemoteTarget ? (remoteCliProbes ?? []) : cliProbes}
             remoteTarget={activeRemoteTarget}
             onCreated={(thread) => {
-              void handleRefreshWorkspace();
+              void invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
               handleEnterWorkspace(thread.id);
             }}
           />
@@ -2040,9 +2145,7 @@ export default function App() {
             remoteTarget={activeRemoteTarget}
             onClose={() => setImportModal({ ...importModal, open: false })}
             onImported={(threadId) => {
-              void handleRefreshWorkspace();
-              void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
-              void qc.invalidateQueries({ queryKey: ["remote-node-workspace"] });
+              void invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
               handleEnterWorkspace(threadId);
             }}
           />

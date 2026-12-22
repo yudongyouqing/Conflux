@@ -140,12 +140,12 @@ test("federation curation: aggregator removes dismissed/archived/offline remote 
     },
   });
 
-  const remoteIdsOnA = async (): Promise<string[]> => {
+  const remoteThreadsOnA = async (): Promise<AgentThread[]> => {
     const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
-    return (await res).threads
-      .filter((t) => t.id.startsWith("remote::"))
-      .map((t) => t.remote_thread_id ?? t.id);
+    return (await res).threads.filter((t) => t.id.startsWith("remote::"));
   };
+  const remoteIdsOnA = async (): Promise<string[]> =>
+    (await remoteThreadsOnA()).map((t) => t.remote_thread_id ?? t.id);
 
   try {
     await until("snapshot threads aggregated", async () => {
@@ -220,6 +220,23 @@ test("federation curation: aggregator removes dismissed/archived/offline remote 
       "imported session survives a generic offline payload",
     );
 
+    // …and explicit offline / presence_offline transitions flip the curated
+    // import's liveness instead of evicting it from the aggregated cache.
+    emit({ id: 216, type: "thread.updated", thread_id: "imp1", payload: { action: "offline" } });
+    await until("offline transition keeps imported session with live=false", async () => {
+      const t = (await remoteThreadsOnA()).find((x) => x.remote_thread_id === "imp1");
+      return Boolean(t && t.live === false);
+    });
+    emit({ id: 217, type: "thread.updated", thread_id: "imp1", payload: { action: "presence_offline" } });
+    await new Promise((r) => setTimeout(r, 400));
+    const afterPresence = (await remoteThreadsOnA()).find((x) => x.remote_thread_id === "imp1");
+    assert.ok(afterPresence, "presence_offline must keep the imported session cached");
+    assert.equal(afterPresence?.live, false, "presence_offline only flips liveness");
+
+    // …while an explicit dismiss still evicts even an imported session.
+    emit({ id: 218, type: "thread.updated", thread_id: "imp1", payload: { action: "dismissed" } });
+    await until("dismissed imported session removed", async () => !(await remoteIdsOnA()).includes("imp1"));
+
     // 5. A removal whose seq is at/below the installed snapshot must not delete
     //    an entry the snapshot still exports.
     emit({ id: 150, type: "thread.updated", thread_id: "r1", payload: { action: "dismissed" } });
@@ -248,6 +265,10 @@ test("federation curation: aggregator removes dismissed/archived/offline remote 
  */
 test("federation curation: dismiss propagates to peers; loopback archive browse & import return remote:: threads with imported_at", async () => {
   resetLiveEventBusForTest();
+  // Short presence sweep so the test crosses ≥2 sweep ticks while watching
+  // curated imports survive the online/offline transition machinery.
+  const prevSweepMs = process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
+  process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = "200";
   const dataA = mkdtempSync(join(tmpdir(), "cfx-cur2-a-"));
   const dataB = mkdtempSync(join(tmpdir(), "cfx-cur2-b-"));
   const claudeHome = mkdtempSync(join(tmpdir(), "cfx-cur2-claude-"));
@@ -424,7 +445,112 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
       workspace.projects.some((p) => p.root_path.replace(/\\/g, "/") === repoDir.replace(/\\/g, "/")),
       "ensure_project registers the imported directory on the peer",
     );
+
+    // 6. Re-import the previously-live (dismissed) session too, so both an
+    //    offline import and a previously-live import sit in the caches.
+    const reimportRes = await fetch(
+      `${baseA}/federation/nodes/${encodeURIComponent(info.node_id)}/archive/import`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          runtime: "claude",
+          external_session_id: liveSessionId,
+          ensure_project: true,
+        }),
+      },
+    );
+    assert.equal(reimportRes.status, 201);
+
+    // 7. Presence sweeps converge without evicting curated imports: after
+    //    ≥2 sweep ticks (200ms interval, ~550ms wait) both the peer's
+    //    federation export and A's aggregated cache still list the imports.
+    await new Promise((r) => setTimeout(r, 550));
+    const exportB = ((await (
+      await fetch(`${baseB}/api/federation/threads`)
+    ).json()) as { threads: AgentThread[] }).threads;
+    assert.ok(
+      exportB.some((t) => t.external_session_id === archiveSessionId && Boolean(t.imported_at)),
+      "peer federation export keeps the offline imported session across presence sweeps",
+    );
+    assert.ok(
+      exportB.some((t) => t.external_session_id === liveSessionId && Boolean(t.imported_at)),
+      "peer federation export keeps the previously-live imported session across presence sweeps",
+    );
+    const threadsOnAAfterSweeps = await threadsOn(baseA);
+    assert.ok(
+      threadsOnAAfterSweeps.some(
+        (t) => t.id === importedThread.id && Boolean(t.imported_at),
+      ),
+      "aggregator keeps the imported remote session across presence sweep ticks",
+    );
+    assert.ok(
+      threadsOnAAfterSweeps.some((t) => t.external_session_id === liveSessionId && Boolean(t.imported_at)),
+      "aggregator keeps the previously-live imported remote session across sweep ticks",
+    );
+
+    // 7b. Flip the external heartbeat TTL to zero so the previously-live
+    //     re-imported session genuinely crosses the online→offline boundary,
+    //     then confirm ≥2 more sweep ticks keep both imports everywhere.
+    const prevTtl = process.env.CONFLUX_PEER_TTL_MS;
+    process.env.CONFLUX_PEER_TTL_MS = "0";
+    try {
+      await new Promise((r) => setTimeout(r, 550));
+      const exportAfterTtl = ((await (
+        await fetch(`${baseB}/api/federation/threads`)
+      ).json()) as { threads: AgentThread[] }).threads;
+      assert.ok(
+        exportAfterTtl.some((t) => t.external_session_id === liveSessionId && Boolean(t.imported_at)),
+        "peer export keeps the imported session through its offline transition",
+      );
+      const onAAfterTtl = await threadsOn(baseA);
+      assert.ok(
+        onAAfterTtl.some((t) => t.external_session_id === liveSessionId && Boolean(t.imported_at)),
+        "aggregator keeps the imported session through its offline transition",
+      );
+      assert.ok(
+        onAAfterTtl.some(
+          (t) =>
+            t.external_session_id === liveSessionId &&
+            Boolean(t.imported_at) &&
+            t.live === true,
+        ),
+        "presence sweep must not emit offline transitions for curated imports",
+      );
+      assert.ok(
+        onAAfterTtl.some((t) => t.id === importedThread.id && Boolean(t.imported_at)),
+        "aggregator keeps the offline import through the TTL flip sweeps",
+      );
+    } finally {
+      if (prevTtl === undefined) delete process.env.CONFLUX_PEER_TTL_MS;
+      else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
+    }
+
+    // 8. Strict body validation on both federation archive-import endpoints:
+    //    non-string external_session_id and unsupported runtime both 400.
+    for (const badBody of [
+      { runtime: "claude", external_session_id: 5 },
+      { runtime: "invalid", external_session_id: "some-session" },
+    ]) {
+      const peerRes = await fetch(`${baseB}/api/federation/archive/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(peerRes.status, 400, `peer import must reject ${JSON.stringify(badBody)}`);
+      const proxyRes = await fetch(
+        `${baseA}/federation/nodes/${encodeURIComponent(info.node_id)}/archive/import`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(badBody),
+        },
+      );
+      assert.equal(proxyRes.status, 400, `proxy import must reject ${JSON.stringify(badBody)}`);
+    }
   } finally {
+    if (prevSweepMs === undefined) delete process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
+    else process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = prevSweepMs;
     try {
       await appA.close();
     } catch {
