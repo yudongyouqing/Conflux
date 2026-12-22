@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId, TailscalePeerInfo } from "@conflux/shared";
-import { Check, ChevronDown, Download, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
+import { Check, ChevronDown, Download, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { useFederationNodes, useNetworkInfo } from "../hooks";
@@ -834,7 +834,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       ).length,
     [threads, isLocalHostLabel],
   );
-  const hasRemoteMachines = federationNodes.length > 0 || directRemoteHosts.length > 0;
+  const onlineUnlinkedTailscaleCount = useMemo(
+    () => unlinkedTailscalePeers.filter((p) => p.online).length,
+    [unlinkedTailscalePeers],
+  );
   const selectedFederationNode = useMemo(
     () => federationNodes.find((n) => n.node_id === nodeFilter) ?? null,
     [federationNodes, nodeFilter],
@@ -853,8 +856,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       return `${selectedFederationNode.hostname || formatPeerHost(selectedFederationNode.base_url)} · 远程`;
     }
     if (selectedDirectHost) return `${selectedDirectHost.host} · 远程`;
-    return hasRemoteMachines ? `${localLabel} · 本机` : "项目工作区";
-  }, [localLabel, selectedFederationNode, selectedDirectHost, hasRemoteMachines]);
+    return `${localLabel} · 本机`;
+  }, [localLabel, selectedFederationNode, selectedDirectHost]);
 
   const switcherDotTone = useMemo(() => {
     if (selectedFederationNode) {
@@ -950,8 +953,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </section>
           )}
 
-          {/* ZONE 2: Machine Switcher Header + Project Workspaces Tree */}
-          <div className="flex items-center justify-between gap-1 px-0.5">
+          {/* ZONE 2: Machine Switcher Pill (Option B) + Project Workspaces Tree */}
+          <div className="flex items-center justify-between gap-1.5 px-1">
             <button
               ref={machineTriggerRef}
               type="button"
@@ -963,17 +966,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 setMachineMenuOpen((prev) => !prev);
               }}
               title="切换电脑或连接 Tailscale 节点"
-              className={`inline-flex h-6 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-left text-2xs font-semibold transition-colors ${
+              className={`inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 text-left text-2xs font-medium transition-colors ${
                 machineMenuOpen
-                  ? "bg-elev text-ink"
+                  ? "border-line-strong bg-elev text-ink"
                   : isViewingRemote
-                    ? "text-info hover:bg-tile-hover"
-                    : "text-ink-faint hover:bg-tile-hover hover:text-ink"
+                    ? "border-info/40 bg-info-soft/45 text-info hover:border-info/60"
+                    : "border-line bg-surface text-ink hover:border-line-strong hover:bg-tile-hover"
               }`}
             >
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${switcherDotTone}`} />
+              <Monitor aria-hidden="true" className="h-3 w-3 shrink-0 opacity-75" />
               <span className="truncate">{switcherLabel}</span>
+              {!isViewingRemote && onlineUnlinkedTailscaleCount > 0 && (
+                <span
+                  data-testid="sidebar-tailscale-online-badge"
+                  title={`${onlineUnlinkedTailscaleCount} 台在线 Tailscale 设备可连接`}
+                  className="shrink-0 rounded-full bg-tile px-1.5 py-0.2 font-mono text-2xs tabular-nums text-ink-muted"
+                >
+                  +{onlineUnlinkedTailscaleCount}
+                </span>
+              )}
               <ChevronDown
+                aria-hidden="true"
                 className={`ml-auto h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
                   machineMenuOpen ? "rotate-180" : ""
                 }`}
@@ -984,12 +998,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               <button
                 type="button"
                 data-testid="sidebar-add-project-btn"
+                aria-label="添加项目目录"
                 title="添加项目目录"
                 onClick={onOpenAddProject}
-                className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
               >
                 <Plus className="h-3 w-3" />
-                <span>添加项目</span>
+                <span>项目</span>
               </button>
             )}
           </div>
