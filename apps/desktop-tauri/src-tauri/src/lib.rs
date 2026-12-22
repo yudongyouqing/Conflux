@@ -23,6 +23,11 @@ const DEFAULT_PORT: u16 = 9527;
 const FALLBACK_PORTS: &[u16] = &[19527, 29527, 39527];
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
 const MIN_NODE_MAJOR_VERSION: u32 = 22;
+/// Cold-start readiness budget for spawning the local Node server.
+/// Early crashes still fail immediately via `try_wait()`, while 45s gives
+/// first-time Windows Defender scans of freshly staged `node_modules` enough
+/// headroom to finish cleanly instead of tripping a false 15s timeout.
+pub const COLD_START_TIMEOUT_SECS: u64 = 45;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
 
@@ -1180,7 +1185,7 @@ pub fn run() {
                 let app_handle = handle.clone();
                 let target_url = build_app_url(port);
                 std::thread::spawn(move || {
-                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let deadline = Instant::now() + Duration::from_secs(COLD_START_TIMEOUT_SECS);
                     let failure = loop {
                         if check_port_listening(port, 25) {
                             if let Some(win) = app_handle.get_webview_window("main") {
@@ -1206,7 +1211,9 @@ pub fn run() {
                             }
                         }
                         if Instant::now() >= deadline {
-                            break format!("等待后端监听 127.0.0.1:{port} 超时（15 秒）");
+                            break format!(
+                                "等待后端监听 127.0.0.1:{port} 超时（{COLD_START_TIMEOUT_SECS} 秒）"
+                            );
                         }
                         thread::sleep(Duration::from_millis(20));
                     };
@@ -1255,6 +1262,10 @@ mod tests {
     #[test]
     fn resolves_default_and_custom_ports() {
         assert_eq!(resolve_port(None), 9527);
+        assert!(
+            COLD_START_TIMEOUT_SECS >= 45,
+            "cold-start timeout must leave headroom for first-launch Windows Defender scans"
+        );
         assert_eq!(resolve_port(Some("")), 9527);
         assert_eq!(resolve_port(Some("0")), 9527);
         assert_eq!(resolve_port(Some("invalid")), 9527);

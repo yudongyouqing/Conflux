@@ -27,9 +27,18 @@ import { listPendingThreadApprovals, listThreads } from "../../core/threads/stor
 import { getThreadManager } from "../../core/threads/executor.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
+import { RESET_ALL_CONFIRM_TOKEN, type ResetAllResult } from "../../core/reset-storage.js";
 import { resourceId, type ServerContext } from "../context.js";
 
-export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext): void {
+export interface ProjectRoutesOptions {
+  onResetAll?: () => Promise<ResetAllResult>;
+}
+
+export function registerProjectRoutes(
+  app: FastifyInstance,
+  ctx: ServerContext,
+  opts: ProjectRoutesOptions = {},
+): void {
   const { db, sendHttpError, write } = ctx;
 
   // Per-DB cached serialized payloads for heavy read endpoints (/workspace/tree, /graph).
@@ -167,6 +176,24 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     treeCache = null;
     discoveredProjectsCache = null;
     return reply.send({ settings });
+  });
+
+  app.post<{ Body: { confirm?: string } }>("/settings/reset-all", async (req, reply) => {
+    if (req.body?.confirm !== RESET_ALL_CONFIRM_TOKEN) {
+      return sendHttpError(
+        reply,
+        400,
+        `缺少有效确认参数：请传 { confirm: "${RESET_ALL_CONFIRM_TOKEN}" }`,
+      );
+    }
+    if (!opts.onResetAll) {
+      return sendHttpError(reply, 503, "当前服务实例不支持清空存储");
+    }
+    const result = await opts.onResetAll();
+    treeCache = null;
+    graphCache = null;
+    discoveredProjectsCache = null;
+    return reply.send(result);
   });
 
   // ---- Projects ----

@@ -89,6 +89,11 @@ export class PluginSecretsStore {
     this.dataDir = dataDir;
   }
 
+  /** Drop the cached AES key so a fresh key file is created after a full data reset. */
+  clearCachedKey(): void {
+    this.key = null;
+  }
+
   /** Load (or atomically create with 0600 permissions) the AES-256 key. */
   private loadKey(): Buffer {
     if (this.key) return this.key;

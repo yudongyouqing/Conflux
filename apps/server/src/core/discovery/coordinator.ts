@@ -254,6 +254,35 @@ export class DiscoveryCoordinator {
     this.transcriptExistsCache.clear();
   }
 
+  /** Stop watchers/timers, await any in-flight scan, and clear cached snapshots before a full DB reset. */
+  async pauseForReset(): Promise<void> {
+    this.stop();
+    if (this.activeScanPromise) {
+      try {
+        await this.activeScanPromise;
+      } catch {
+        // ignore in-flight scan error during reset
+      }
+    }
+    this.sessionsByKey.clear();
+    this.threadIdBySessionKey.clear();
+    this.lockByThreadId.clear();
+    this.transcriptCursors.clear();
+    this.activeThreadIds.clear();
+    this.takeovers.clear();
+    for (const scanner of this.scanners) {
+      scanner.invalidate?.();
+    }
+    this.started = false;
+  }
+
+  /** Resume discovery on a freshly wiped database. */
+  resumeAfterReset(): void {
+    this.stopped = false;
+    this.started = false;
+    this.start();
+  }
+
   private scheduleScan(): void {
     if (this.debounceTimer) return;
     this.debounceTimer = setTimeout(() => {

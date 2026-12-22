@@ -53,6 +53,7 @@ import {
   saveWorkspaceAppearance,
 } from "../theme";
 import { SmoothDisclosure } from "./SmoothDisclosure";
+import { ModalShell } from "./ModalShell";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -74,7 +75,14 @@ import {
   type OverviewSectionPrefs,
 } from "./WorkspaceOverviewPane";
 
-export type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "network" | "update";
+export type SettingsTab =
+  | "appearance"
+  | "projects"
+  | "sessions"
+  | "runtimes"
+  | "network"
+  | "update"
+  | "storage";
 
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
@@ -94,6 +102,8 @@ interface SettingsViewProps {
   /** Jump straight to a tab (e.g. the update badge focusing 软件更新); consumed once. */
   focusTab?: SettingsTab | null;
   onFocusTabConsumed?: () => void;
+  /** Optional post-reset callback (defaults to `window.location.reload()`). */
+  onAfterResetAll?: () => void;
 }
 
 const TAB_LABELS: Record<SettingsTab, string> = {
@@ -103,6 +113,7 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   runtimes: "引擎与终端",
   network: "多机联邦",
   update: "软件更新",
+  storage: "数据与重置",
 };
 
 const UPDATER_STATUS_LABELS: Record<string, string> = {
@@ -217,8 +228,12 @@ export function SettingsView({
   onDoneProjects,
   focusTab,
   onFocusTabConsumed,
+  onAfterResetAll,
 }: SettingsViewProps) {
   const qc = useQueryClient();
+  const [resetAllOpen, setResetAllOpen] = useState(false);
+  const [resetAllBusy, setResetAllBusy] = useState(false);
+  const [resetAllError, setResetAllError] = useState<string | null>(null);
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
   const networkQuery = useNetworkInfo();
@@ -697,11 +712,47 @@ export function SettingsView({
     }
   };
 
+  const handleConfirmResetAll = async () => {
+    setResetAllBusy(true);
+    setResetAllError(null);
+    try {
+      await api.resetAllSettingsAndStorage();
+      try {
+        window.localStorage.clear();
+      } catch {
+        /* ignore private storage errors */
+      }
+      try {
+        window.sessionStorage.clear();
+      } catch {
+        /* ignore private storage errors */
+      }
+      qc.clear();
+      onResetThemeSafeMode?.();
+      try {
+        window.confluxDesktop?.setNativeTheme?.("dark", "#09090b");
+      } catch {
+        /* ignore non-desktop environment */
+      }
+      setResetAllOpen(false);
+      if (onAfterResetAll) {
+        onAfterResetAll();
+      } else {
+        window.location.reload();
+      }
+    } catch (err) {
+      setResetAllError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResetAllBusy(false);
+    }
+  };
+
   const generalTabs: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
     { id: "appearance", label: "外观", icon: Palette },
     ...(hasProjectsTab ? [{ id: "projects" as const, label: "项目目录", icon: Folder }] : []),
     { id: "sessions", label: "会话与护栏", icon: GitBranch },
     { id: "update", label: "软件更新", icon: Download },
+    { id: "storage", label: "数据与重置", icon: Trash2 },
   ];
 
   const integrationTabs: Array<{ id: SettingsTab; label: string; icon: typeof Terminal; dot?: boolean }> = [
@@ -2315,8 +2366,94 @@ export function SettingsView({
                 )}
               </section>
             )}
+
+            {/* TAB 7: Data & Factory Reset */}
+            {activeTab === "storage" && (
+              <section data-testid="settings-storage-section" className="space-y-4">
+                <div className="border-b border-line pb-4">
+                  <h1 className="text-[15px] font-semibold text-ink">数据与重置</h1>
+                </div>
+
+                <div
+                  data-testid="settings-reset-all-card"
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-danger/30 bg-paper px-4 py-3.5"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="text-xs font-semibold text-ink">清空全部设置与本地存储</div>
+                    <p className="m-0 text-2xs leading-relaxed text-ink-muted">
+                      清除本地项目列表、会话索引、插件配置与密钥、自定义背景及界面缓存，恢复全新初始状态。
+                    </p>
+                    <p className="m-0 text-2xs text-ink-faint">
+                      不会修改项目代码，也不影响 Claude、Codex、Antigravity 原始记录。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="settings-reset-all-btn"
+                    onClick={() => {
+                      setResetAllError(null);
+                      setResetAllOpen(true);
+                    }}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-danger/40 bg-danger-soft px-3 text-xs font-medium text-danger transition-colors hover:bg-danger/15"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>清空全部数据</span>
+                  </button>
+                </div>
+              </section>
+            )}
           </div>
         </div>
+
+        <ModalShell
+          open={resetAllOpen}
+          onClose={() => {
+            if (!resetAllBusy) setResetAllOpen(false);
+          }}
+          testId="settings-reset-all-dialog"
+          ariaLabel="确认清空全部设置与本地存储"
+          dismissible={!resetAllBusy}
+          panelClassName="w-full max-w-md rounded-2xl border border-line-strong p-5 space-y-4"
+        >
+          <div className="space-y-1.5">
+            <h2 className="m-0 text-sm font-semibold text-ink">确认清空全部设置与本地存储？</h2>
+            <p className="m-0 text-xs leading-relaxed text-ink-muted">
+              将停止正在运行的托管会话，并永久清空 Conflux 本地数据库、附件、自定义背景、插件密钥与界面偏好设置。项目源码和外部 CLI 原始记录不会被改动。
+            </p>
+          </div>
+
+          {resetAllError && (
+            <div
+              role="alert"
+              data-testid="settings-reset-all-error"
+              className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              清空失败：{resetAllError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              data-testid="settings-reset-all-cancel-btn"
+              disabled={resetAllBusy}
+              onClick={() => setResetAllOpen(false)}
+              className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="settings-reset-all-confirm-btn"
+              disabled={resetAllBusy}
+              onClick={() => void handleConfirmResetAll()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-danger/50 bg-danger-soft px-3 text-xs font-semibold text-danger transition-colors hover:bg-danger/20 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{resetAllBusy ? "清空中…" : "确认清空并重载"}</span>
+            </button>
+          </div>
+        </ModalShell>
 
         {/* Unified Floating Frosted Unsaved-Changes Bar */}
         {isDirty && form && (

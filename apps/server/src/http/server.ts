@@ -60,6 +60,7 @@ import {
 } from "../core/tools.js";
 import { ExtensionHost } from "../core/extension-host.js";
 import { PluginSecretsStore } from "../core/plugin-secrets.js";
+import { resetAllLocalStorage } from "../core/reset-storage.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -294,7 +295,21 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     return ctx.sendError(reply, err);
   });
 
-  registerProjectRoutes(app, ctx);
+  registerProjectRoutes(app, ctx, {
+    onResetAll: () =>
+      resetAllLocalStorage({
+        db,
+        dbPath: config.dbPath,
+        dataDir: config.dataDir,
+        threadManager,
+        discovery,
+        federation,
+        federationEnabled: Boolean(opts.federationOptions?.enabled),
+        extensionHost,
+        extensionHostAutoSync: Boolean(opts.extensionHostOptions?.autoSync),
+        pluginSecrets,
+      }),
+  });
   registerThreadRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
   registerRoomAndMemoryRoutes(app, ctx);
   registerWorkflowRoutes(app, ctx);
