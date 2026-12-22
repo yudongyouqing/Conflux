@@ -940,7 +940,7 @@ export function WorkspaceToolPane({
                   value={selectedMicaDomain}
                   disabled={micaBusy}
                   onChange={(e) => setSelectedMicaDomain(e.target.value)}
-                  className="h-6 max-w-[190px] cursor-pointer truncate rounded-md border border-line bg-elev px-2 font-mono text-2xs text-ink focus:outline-none"
+                  className="h-6 max-w-[190px] cursor-pointer truncate rounded-md border border-line bg-elev px-2 font-mono text-2xs text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
                 >
                   <option value="local">本机 (local)</option>
                   {remoteDomains.map((d) => (
@@ -982,7 +982,7 @@ export function WorkspaceToolPane({
                       if (v) void handleMicaAttach(Number(v));
                       e.target.value = "";
                     }}
-                    className="h-5 max-w-[220px] cursor-pointer truncate rounded bg-transparent font-mono text-2xs text-ink focus:outline-none"
+                    className="h-5 max-w-[220px] cursor-pointer truncate rounded bg-transparent font-mono text-2xs text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
                   >
                     <option value="">绑定已有 Pane…</option>
                     {attachablePanes.map((p) => (

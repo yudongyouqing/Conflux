@@ -173,7 +173,7 @@ export function SessionRow({
                 cancelRename();
               }
             }}
-            className="min-w-0 flex-1 rounded-lg border border-accent bg-elev px-2 py-0.5 text-[13px] font-medium text-ink focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-accent bg-elev px-2 py-0.5 text-[13px] font-medium text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
           />
         </div>
       ) : (
@@ -215,7 +215,13 @@ export function SessionRow({
         }}
         className={`flex min-h-[36px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors
           ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
-          ${active ? "bg-tile-active font-medium text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
+          ${
+            active
+              ? inbox
+                ? "bg-tile font-medium text-ink ring-1 ring-inset ring-line-strong/60"
+                : "bg-tile-active font-medium text-ink"
+              : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          }`}
       >
         <span
           className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"
@@ -282,7 +288,7 @@ export function SessionRow({
           aria-label="从列表移除会话"
           title="从侧边栏移除（不删除本机记录文件，可随时重新导入）"
           onClick={() => onDismiss(thread.id)}
-          className="pointer-events-none absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-ink-faint opacity-0 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+          className="pointer-events-none absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-ink-faint opacity-0 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
         >
           <X size={12} />
         </button>

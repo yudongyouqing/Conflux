@@ -796,7 +796,7 @@ export function SettingsView({
           <div className="flex min-w-0 items-center gap-2 text-xs">
             <strong className="font-semibold text-ink md:hidden">系统设置</strong>
             <span className="text-ink-faint md:hidden">/</span>
-            <span className="truncate font-semibold text-ink">{TAB_LABELS[activeTab]}</span>
+            <h1 className="m-0 truncate text-xs font-semibold text-ink">{TAB_LABELS[activeTab]}</h1>
           </div>
           {errorNotice && (
             <span
@@ -849,11 +849,7 @@ export function SettingsView({
           <div key={activeTab} className="cfx-panel-enter mx-auto max-w-2xl space-y-6">
             {/* TAB 1: Appearance */}
             {activeTab === "appearance" && (
-              <section data-testid="settings-appearance-section" className="space-y-5">
-                <div className="border-b border-line pb-4">
-                  <h1 className="text-[15px] font-semibold text-ink">外观</h1>
-                </div>
-
+              <section data-testid="settings-appearance-section" className="space-y-6">
                 <div className="space-y-2.5">
                   <div className="text-xs font-semibold text-ink">内置主题</div>
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
@@ -944,12 +940,9 @@ export function SettingsView({
                 {/* Plugin themes contributed by enabled plugins */}
                 {pluginThemes && pluginThemes.length > 0 && (
                   <div data-testid="settings-plugin-themes" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                        <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
-                        插件主题
-                      </div>
-                      <span className="text-2xs text-ink-faint">来自已启用插件的 themes 贡献</span>
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                      <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
+                      插件主题
                     </div>
                     <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                       {pluginThemes.map((theme) => {
@@ -1036,8 +1029,8 @@ export function SettingsView({
                   </div>
                 )}
 
-                {/* Surface skin & bubble radius controls (layout stays immutable) */}
-                <div data-testid="settings-skin-section" className="space-y-3 rounded-xl border border-line bg-paper px-3.5 py-3">
+                {/* Surface skin & bubble radius controls (hairline-separated open section) */}
+                <div data-testid="settings-skin-section" className="space-y-3 border-t border-line pt-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-ink">会话皮肤</span>
                     <div className="flex flex-wrap items-center gap-1">
@@ -1101,8 +1094,8 @@ export function SettingsView({
                   </div>
                 </div>
 
-                {/* Custom image / video workspace backdrop */}
-                <div data-testid="settings-backdrop-section" className="space-y-3 rounded-xl border border-line bg-paper px-3.5 py-3">
+                {/* Custom image / video workspace backdrop (hairline-separated open section) */}
+                <div data-testid="settings-backdrop-section" className="space-y-3 border-t border-line pt-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
@@ -1317,7 +1310,7 @@ export function SettingsView({
                 {onResetThemeSafeMode && (
                   <div
                     data-testid="settings-theme-safe-mode"
-                    className="flex items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                    className="flex items-center justify-between gap-3 border-t border-line pt-5"
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-ink">安全模式重置</div>

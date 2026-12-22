@@ -185,9 +185,9 @@ export function PeerReplyDock({
   return (
     <div
       data-testid="peer-reply-dock"
-      className="pointer-events-none absolute right-4 bottom-3 z-20 flex max-w-[344px] flex-col items-end"
+      className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end sm:inset-x-auto sm:right-4 sm:max-w-[344px]"
     >
-      <div className="cfx-glass-overlay pointer-events-auto w-[332px] max-w-[calc(100vw-32px)] overflow-hidden rounded-xl border border-line-strong/85 shadow-raised">
+      <div className="cfx-glass-overlay pointer-events-auto w-full max-w-[332px] overflow-hidden rounded-xl border border-line-strong/80 shadow-card">
         {/* Compact Header */}
         <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
           <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink">
@@ -267,7 +267,7 @@ export function PeerReplyDock({
                         aria-label="忽略此条回复"
                         data-testid={`peer-dock-dismiss-${call.id}`}
                         onClick={() => dismissCall(call.id)}
-                        className="rounded p-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -281,7 +281,7 @@ export function PeerReplyDock({
                 </div>
 
                 {call.status === "replied" && call.reply && (
-                  <div className="rounded-lg bg-tile px-2.5 py-2 text-xs leading-relaxed text-ink">
+                  <div className="border-l-2 border-success/65 pl-2.5 py-0.5 text-xs leading-relaxed text-ink">
                     <div
                       className={`whitespace-pre-wrap break-words ${
                         replyExpanded ? "" : "line-clamp-4"

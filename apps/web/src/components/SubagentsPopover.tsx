@@ -174,14 +174,14 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
               refresh();
             }
           }}
-          className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
-            subagents.length > 0 ? "gap-1 px-2" : "w-7"
-          } ${
-            open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          className={`inline-flex h-6 items-center justify-center gap-1 rounded-full border px-2 text-2xs font-medium transition-colors ${
+            open
+              ? "border-line-strong bg-tile-active text-ink"
+              : "border-line/70 bg-elev/80 text-ink-muted hover:border-line-strong hover:bg-tile-hover hover:text-ink"
           }`}
         >
-          <Bot className="h-3.5 w-3.5" />
-          {subagents.length > 0 && <span className="tabular-nums">{subagents.length}</span>}
+          <Bot className="h-3 w-3 shrink-0" />
+          <span>{subagents.length > 0 ? `子 Agent ${subagents.length}` : "子 Agent"}</span>
         </button>
       </HoverTooltip>
 
