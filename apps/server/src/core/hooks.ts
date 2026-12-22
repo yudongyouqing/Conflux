@@ -214,13 +214,17 @@ export function buildOriginalDirectoryWakePlan(input: {
     };
   }
   if (input.runtime === "antigravity" || input.runtime === "acp") {
-    const args = ["chat", "--resume", sessionId];
+    const args = ["--resume", sessionId];
     if (model) args.push("--model", model);
     if (effort) args.push("--effort", effort);
-    if (mode && mode !== "ask" && mode !== "default") {
+    if (mode === "bypassPermissions") {
+      args.push("--dangerously-skip-permissions");
+    } else if (mode === "acceptEdits" || mode === "accept-edits") {
+      args.push("--mode", "accept-edits");
+    } else if (mode === "auto" || mode === "plan") {
       args.push("--mode", mode);
     }
-    args.push(prompt);
+    args.push("-p", prompt);
     return {
       executable: input.executableOverride?.trim() || "agy",
       args,

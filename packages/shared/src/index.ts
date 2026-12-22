@@ -476,6 +476,18 @@ export interface ThreadCodexPluginsResponse {
 
 export type TakeoverMode = "resume_wait" | "worktree_fork";
 
+export type TakeoverFallbackKind = "managed_handoff";
+
+export interface ThreadTakeoverResponse {
+  ok: true;
+  mode: TakeoverMode;
+  thread: AgentThread;
+  pid?: number | null;
+  /** Set when in-place resume is unsupported for this variant (e.g. antigravity-ide) and Conflux fell back cleanly. */
+  fallback?: TakeoverFallbackKind;
+  fallback_reason?: string;
+}
+
 export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote" | "delegated";
 
 // ---- Native multi-agent delegation (orchestrator -> worker threads) ----

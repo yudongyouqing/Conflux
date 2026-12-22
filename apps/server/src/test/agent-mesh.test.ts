@@ -236,6 +236,45 @@ test("original-directory hook install preserves existing settings & wake refuses
     assert.equal(codexPlan.cwd, validCwd);
     assert.deepEqual(codexPlan.args, ["exec", "resume", "codex_m7710", "check swift auth"]);
 
+    const agyPlan = buildOriginalDirectoryWakePlan({
+      runtime: "antigravity",
+      sessionId: "agy-conv-99",
+      cwd: validCwd,
+      prompt: "continue fix",
+      model: "gemini-4-neon",
+      effort: "high",
+      approvalMode: "acceptEdits",
+    });
+    assert.equal(agyPlan.executable, "agy");
+    assert.equal(agyPlan.cwd, validCwd);
+    assert.deepEqual(agyPlan.args, [
+      "--resume",
+      "agy-conv-99",
+      "--model",
+      "gemini-4-neon",
+      "--effort",
+      "high",
+      "--mode",
+      "accept-edits",
+      "-p",
+      "continue fix",
+    ]);
+
+    const agyBypassPlan = buildOriginalDirectoryWakePlan({
+      runtime: "antigravity",
+      sessionId: "agy-conv-100",
+      cwd: validCwd,
+      prompt: "ship it",
+      approvalMode: "bypassPermissions",
+    });
+    assert.deepEqual(agyBypassPlan.args, [
+      "--resume",
+      "agy-conv-100",
+      "--dangerously-skip-permissions",
+      "-p",
+      "ship it",
+    ]);
+
     // Strictly refuses missing cwd — never spawns orphan headless thread
     assert.throws(
       () =>

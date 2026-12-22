@@ -1,6 +1,7 @@
 import type {
   AgentThread,
   RemoteNodeWorkspaceResponse,
+  TakeoverFallbackKind,
   TakeoverMode,
   ThreadTranscriptResponse,
 } from "@conflux/shared";
@@ -656,7 +657,14 @@ export class FederationAggregator {
     id: string,
     input: { prompt: string; mode?: TakeoverMode },
   ): Promise<
-    | { ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }
+    | {
+        ok: true;
+        mode: TakeoverMode;
+        thread: AgentThread;
+        pid?: number | null;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
+      }
     | { ok: false; status: number; reason: string; lock?: AgentThread["lock"] }
   > {
     const resolved = this.resolveRemoteThread(id);
@@ -678,6 +686,8 @@ export class FederationAggregator {
         mode?: TakeoverMode;
         thread?: AgentThread;
         pid?: number | null;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
         reason?: string;
         lock?: AgentThread["lock"];
       };
@@ -705,6 +715,8 @@ export class FederationAggregator {
         mode: body.mode ?? input.mode ?? "resume_wait",
         thread: remoteThread,
         ...(body.pid !== undefined ? { pid: body.pid } : {}),
+        ...(body.fallback ? { fallback: body.fallback } : {}),
+        ...(body.fallback_reason ? { fallback_reason: body.fallback_reason } : {}),
       };
     } catch (err) {
       return {

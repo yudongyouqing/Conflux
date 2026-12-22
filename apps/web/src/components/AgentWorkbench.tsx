@@ -28,6 +28,7 @@ import {
   type ThreadRewindFilesResponse,
   type ThreadTranscriptResponse,
   type TranscriptItem,
+  type WorkspaceTreeResponse,
 } from "@conflux/shared";
 import {
   AlertTriangle,
@@ -1621,6 +1622,9 @@ function RewindFilesControl({
   );
 }
 
+/** One-shot notices carried across a takeover jump to a freshly created thread (survives remounts). */
+const pendingThreadNotices = new Map<string, string>();
+
 const PRIMARY_FORK_RUNTIMES: RuntimeId[] = ["antigravity", "claude", "codex"];
 
 export function AgentWorkbench({
@@ -1703,7 +1707,13 @@ export function AgentWorkbench({
     setPastedTexts([]);
     setHubOpenReq(null);
     setActionError(null);
-    setActionNotice(null);
+    const pendingNotice = pendingThreadNotices.get(threadId);
+    if (pendingNotice) {
+      pendingThreadNotices.delete(threadId);
+      setActionNotice(pendingNotice);
+    } else {
+      setActionNotice(null);
+    }
     setSlashQuery(null);
     setDollarSkillQuery(null);
     setDollarSkillActiveIdx(0);
@@ -2348,12 +2358,26 @@ export function AgentWorkbench({
             prompt: trimmed,
             mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
           });
-          setActionNotice(
-            res.mode === "worktree_fork"
+          const switchedToNewThread = res.mode === "worktree_fork" || res.thread.id !== threadId;
+          const notice = res.fallback_reason
+            ? res.fallback_reason
+            : res.mode === "worktree_fork"
               ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
-              : "已在原目录恢复原会话执行，执行期间保持锁定",
-          );
-          if (res.mode === "worktree_fork") onSelectThread(res.thread.id);
+              : switchedToNewThread
+                ? `已切换为托管会话「${res.thread.name}」继续执行`
+                : "已在原目录恢复原会话执行，执行期间保持锁定";
+          if (switchedToNewThread) {
+            pendingThreadNotices.set(res.thread.id, notice);
+            qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) => {
+              if (!prev) return prev;
+              if (prev.threads.some((t) => t.id === res.thread.id)) return prev;
+              return { ...prev, threads: [res.thread, ...prev.threads] };
+            });
+            void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+            onSelectThread(res.thread.id);
+          } else {
+            setActionNotice(notice);
+          }
         } else {
           await api.createMeshCall({ to_thread: threadId, question: trimmed });
           setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");

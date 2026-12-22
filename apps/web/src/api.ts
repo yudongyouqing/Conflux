@@ -80,6 +80,7 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type ThreadTakeoverResponse,
   type ToolApprovalDecision,
   type ToolApprovalDecideResponse,
   type ToolInvokeRequest,
@@ -687,7 +688,7 @@ export const api = {
       body: JSON.stringify({ takeover_mode }),
     }),
   takeoverThread: (threadId: string, body: { prompt: string; mode?: TakeoverMode }) =>
-    request<{ ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }>(
+    request<ThreadTakeoverResponse>(
       `/threads/${threadId}/takeover`,
       { method: "POST", body: JSON.stringify(body) },
     ),
