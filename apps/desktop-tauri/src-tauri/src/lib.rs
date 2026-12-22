@@ -1218,6 +1218,9 @@ pub fn run() {
                     if quitting {
                         return;
                     }
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
                     let detail = read_log_tail(&log_path, 8)
                         .map(|tail| format!("\n\n后端日志（{}）：\n{tail}", log_path.display()))
                         .unwrap_or_else(|| format!("\n\n日志文件：{}", log_path.display()));
@@ -1226,6 +1229,7 @@ pub fn run() {
                         node_bin.display(),
                         entry.display()
                     ));
+                    app_handle.exit(1);
                 });
             }
 
