@@ -66,6 +66,8 @@ export interface HttpServerOptions {
   port?: number;
   scope?: Scope;
   overrideDataDir?: string;
+  /** Override static web dist root (defaults to CONFLUX_WEB_DIST or apps/web/dist). */
+  webDist?: string;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
   /**
@@ -105,6 +107,8 @@ export interface HttpServerOptions {
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|(?:[a-z0-9-]+\.)+ts\.net)(?::\d+)?$/i;
 
+const UNHASHED_WEB_ENTRY_RE = /(?:^|[\\/])(?:index\.html|theme-preload\.js)$/i;
+
 export function isAllowedCorsOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
   return TRUSTED_LOCAL_OR_LAN_CORS_RE.test(origin);
@@ -129,9 +133,11 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
 
   const host = resolveHttpHost(opts.host);
   const port = resolveHttpPort(opts.port);
-  const webDist = process.env.CONFLUX_WEB_DIST
-    ? resolve(process.env.CONFLUX_WEB_DIST)
-    : resolve(__dirname, "../../../web/dist");
+  const webDist = opts.webDist
+    ? resolve(opts.webDist)
+    : process.env.CONFLUX_WEB_DIST
+      ? resolve(process.env.CONFLUX_WEB_DIST)
+      : resolve(__dirname, "../../../web/dist");
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
@@ -262,6 +268,13 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       root: webDist,
       prefix: "/",
       decorateReply: false,
+      setHeaders(reply, filePath) {
+        // Prevent WebView2 and browsers from holding stale SPA entrypoints
+        // across rebuilds while leaving content-hashed /assets/* cacheable.
+        if (UNHASHED_WEB_ENTRY_RE.test(filePath)) {
+          reply.header("Cache-Control", "no-store, must-revalidate");
+        }
+      },
     });
   }
 

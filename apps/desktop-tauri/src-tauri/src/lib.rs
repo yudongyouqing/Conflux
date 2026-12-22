@@ -415,37 +415,90 @@ fn normalize_host_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
+/// Build the ordered list of candidate root directories searched when locating
+/// the local Node server entry and built Web UI dist.
+///
+/// In debug/dev builds (`npm run dev:desktop` / `cargo run`), prefer the
+/// monorepo workspace root (`apps/server/dist` & `apps/web/dist`) ahead of
+/// `src-tauri/resources/`, because `dev:desktop` rebuilds workspace packages
+/// without re-running `stage:server` and would otherwise load stale staged
+/// resources left behind by an earlier `build:desktop` / `refresh:desktop`.
+/// In release/packaged builds, keep `resource_dir()` and the executable's
+/// directory first so installed bundles remain self-contained.
+pub fn build_candidate_roots(
+    resource_dir: Option<PathBuf>,
+    exe_path: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    repo_root: Option<PathBuf>,
+    prefer_workspace_first: bool,
+) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(res_dir) = app.path().resource_dir() {
-        roots.push(normalize_host_path(res_dir));
-    }
-    if let Ok(exe) = env::current_exe() {
-        let exe = normalize_host_path(exe);
-        if let Some(parent) = exe.parent() {
-            roots.push(parent.to_path_buf());
-            for ancestor in parent.ancestors().take(5) {
-                roots.push(ancestor.to_path_buf());
+    let mut push_unique = |p: PathBuf| {
+        let normalized = normalize_host_path(p);
+        if !roots.contains(&normalized) {
+            roots.push(normalized);
+        }
+    };
+
+    if prefer_workspace_first {
+        if let Some(root) = repo_root.clone() {
+            push_unique(root);
+        }
+        if let Some(dir) = cwd.clone() {
+            let dir = normalize_host_path(dir);
+            push_unique(dir.clone());
+            for ancestor in dir.ancestors().take(4) {
+                push_unique(ancestor.to_path_buf());
             }
         }
     }
-    if let Ok(cwd) = env::current_dir() {
-        let cwd = normalize_host_path(cwd);
-        roots.push(cwd.clone());
-        for ancestor in cwd.ancestors().take(4) {
-            roots.push(ancestor.to_path_buf());
+
+    if let Some(res_dir) = resource_dir {
+        push_unique(res_dir);
+    }
+    if let Some(exe) = exe_path {
+        let exe = normalize_host_path(exe);
+        if let Some(parent) = exe.parent() {
+            push_unique(parent.to_path_buf());
+            for ancestor in parent.ancestors().take(6) {
+                push_unique(ancestor.to_path_buf());
+            }
         }
     }
-    // Compile-time monorepo root fallback for local cargo run / dev builds
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
+
+    if !prefer_workspace_first {
+        if let Some(dir) = cwd {
+            let dir = normalize_host_path(dir);
+            push_unique(dir.clone());
+            for ancestor in dir.ancestors().take(4) {
+                push_unique(ancestor.to_path_buf());
+            }
+        }
+        if let Some(root) = repo_root {
+            push_unique(root);
+        }
+    }
+
+    roots
+}
+
+fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
+    let resource_dir = app.path().resource_dir().ok();
+    let exe_path = env::current_exe().ok();
+    let cwd = env::current_dir().ok();
+    // Compile-time monorepo root for local cargo run / dev builds and fallback.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
-    {
-        roots.push(normalize_host_path(repo_root.to_path_buf()));
-    }
-    roots
+        .map(|p| p.to_path_buf());
+    build_candidate_roots(
+        resource_dir,
+        exe_path,
+        cwd,
+        repo_root,
+        cfg!(debug_assertions),
+    )
 }
 
 fn discover_server_entry(app: &AppHandle) -> Option<PathBuf> {
@@ -1475,6 +1528,87 @@ mod tests {
         assert_eq!(
             resolve_web_dist_from_roots(&[base.clone()]).as_deref(),
             Some(web_index.parent().unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dev_builds_prefer_workspace_dist_over_stale_staged_resources_while_release_prefers_resources() {
+        let base = env::temp_dir().join(format!(
+            "conflux-tauri-dev-vs-release-roots-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Fresh monorepo workspace build outputs.
+        let ws_server = base.join("apps").join("server").join("dist").join("index.js");
+        let ws_web_index = base.join("apps").join("web").join("dist").join("index.html");
+        fs::create_dir_all(ws_server.parent().unwrap()).unwrap();
+        fs::create_dir_all(ws_web_index.parent().unwrap()).unwrap();
+        fs::write(&ws_server, "// workspace server").unwrap();
+        fs::write(&ws_web_index, "<!doctype html><!-- workspace -->").unwrap();
+
+        // Stale staged resources left in src-tauri/resources from an earlier build:desktop.
+        let src_tauri = base.join("apps").join("desktop-tauri").join("src-tauri");
+        let staged_server = src_tauri
+            .join("resources")
+            .join("server")
+            .join("dist")
+            .join("index.js");
+        let staged_web_index = src_tauri
+            .join("resources")
+            .join("web")
+            .join("dist")
+            .join("index.html");
+        fs::create_dir_all(staged_server.parent().unwrap()).unwrap();
+        fs::create_dir_all(staged_web_index.parent().unwrap()).unwrap();
+        fs::write(&staged_server, "// stale staged server").unwrap();
+        fs::write(&staged_web_index, "<!doctype html><!-- stale -->").unwrap();
+
+        let debug_exe = src_tauri.join("target").join("debug").join("conflux-tauri.exe");
+
+        // Debug (`npm run dev:desktop`): must choose fresh workspace dist over stale src-tauri/resources.
+        let dev_roots = build_candidate_roots(
+            Some(src_tauri.join("target").join("debug")),
+            Some(debug_exe),
+            Some(src_tauri.clone()),
+            Some(base.clone()),
+            true,
+        );
+        assert_eq!(
+            resolve_server_entry_from_roots(&dev_roots).as_deref(),
+            Some(ws_server.as_path())
+        );
+        assert_eq!(
+            resolve_web_dist_from_roots(&dev_roots).as_deref(),
+            Some(ws_web_index.parent().unwrap())
+        );
+
+        // Release / installed bundle: must prefer its own bundled resources ahead of any workspace checkout.
+        let installed_dir = base.join("installed");
+        let bundled_res = installed_dir.join("resources");
+        let bundled_server = bundled_res.join("server").join("dist").join("index.js");
+        let bundled_web_index = bundled_res.join("web").join("dist").join("index.html");
+        fs::create_dir_all(bundled_server.parent().unwrap()).unwrap();
+        fs::create_dir_all(bundled_web_index.parent().unwrap()).unwrap();
+        fs::write(&bundled_server, "// bundled server").unwrap();
+        fs::write(&bundled_web_index, "<!doctype html><!-- bundled -->").unwrap();
+
+        let release_roots = build_candidate_roots(
+            Some(bundled_res.clone()),
+            Some(installed_dir.join("conflux-tauri.exe")),
+            Some(installed_dir),
+            Some(base.clone()),
+            false,
+        );
+        assert_eq!(
+            resolve_server_entry_from_roots(&release_roots).as_deref(),
+            Some(bundled_server.as_path())
+        );
+        assert_eq!(
+            resolve_web_dist_from_roots(&release_roots).as_deref(),
+            Some(bundled_web_index.parent().unwrap())
         );
 
         let _ = fs::remove_dir_all(&base);
