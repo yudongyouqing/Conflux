@@ -3,6 +3,14 @@ import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId, Tailscale
 import { Check, ChevronDown, Download, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import {
+  isLocalHostLabelFor,
+  isRemoteUnimportedObserved,
+  isThreadLocked,
+  isThreadOnline,
+  isVisibleInMachineWorkspace,
+  machineIdForThread,
+} from "../machine-scope";
 import { useFederationNodes, useNetworkInfo } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
 import {
@@ -167,17 +175,7 @@ const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string 
   { id: "antigravity", slug: "agy", label: "Antigravity" },
 ];
 
-function isServerOnline(thread: AgentThread): boolean {
-  return thread.live === true || (thread.live !== false && Boolean(thread.remote_node_id));
-}
-
-function isThreadLocked(thread: AgentThread): boolean {
-  return (
-    thread.lock?.locked === true ||
-    thread.state === "running" ||
-    thread.state === "waiting_approval"
-  );
-}
+const isServerOnline = isThreadOnline;
 
 /**
  * Identify non-project noise directories (home dir, tool dotfiles like .codex /
@@ -321,10 +319,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const localLabel = localHostname || "localhost";
   const isLocalHostLabel = useCallback(
-    (h: string | null | undefined) =>
-      !h?.trim() ||
-      h.trim().toLowerCase() === "localhost" ||
-      h.trim().toLowerCase() === localLabel.toLowerCase(),
+    (h: string | null | undefined) => isLocalHostLabelFor(h, localLabel),
     [localLabel],
   );
 
@@ -500,6 +495,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return m;
   }, [projects]);
 
+  // Remote federation nodes curate against their OWN project registry, never
+  // this machine's: same-named local paths must not absorb remote sessions and
+  // remote threads must group under their real remote project directories.
+  const remoteProjectsByPath = useMemo(() => {
+    const m = new Map<string, Project>();
+    for (const p of remoteProjects) {
+      m.set(p.root_path, p);
+      m.set(normalizePathKey(p.root_path), p);
+    }
+    return m;
+  }, [remoteProjects]);
+
   const callPartnerByThread = useMemo(() => {
     const map = new Map<string, { partnerName: string; status: Message["status"]; hop: number }>();
     for (const c of activeCalls) {
@@ -534,17 +541,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   // - all online / locked / active-call / pending-approval / selected sessions,
   // - offline external sessions ONLY when they have a readable transcript on disk
   //   (filters out disconnected empty MCP/hook ghost shells with zero content).
+  // Unimported passive remote observed sessions never auto-flood the machine's
+  // workspace: they surface only when opened or demanding human attention, and
+  // are otherwise reachable via the on-demand archive import flow.
   const scopedThreads = useMemo(() => {
     const meaningful = threads.filter(
       (t) =>
-        t.kind === "managed" ||
-        t.id === activeThreadId ||
-        isServerOnline(t) ||
-        isThreadLocked(t) ||
-        t.transcript_available === true ||
-        (t.pending_approvals ?? 0) > 0 ||
-        callPartnerByThread.has(t.id) ||
-        pendingCallThreadIds.has(t.id),
+        (t.kind === "managed" ||
+          t.id === activeThreadId ||
+          isServerOnline(t) ||
+          isThreadLocked(t) ||
+          t.transcript_available === true ||
+          (t.pending_approvals ?? 0) > 0 ||
+          callPartnerByThread.has(t.id) ||
+          pendingCallThreadIds.has(t.id)) &&
+        (!isRemoteUnimportedObserved(t) ||
+          t.id === activeThreadId ||
+          (t.pending_approvals ?? 0) > 0 ||
+          pendingCallThreadIds.has(t.id) ||
+          callPartnerByThread.has(t.id)),
     );
     const matching = needle ? meaningful.filter(t => {
       const pr = sessionPr(t);
@@ -727,16 +742,22 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         continue;
       }
       const hostEntry = entryFor(thread);
+      const isFederationHost = hostEntry.nodeId !== null;
+      const hostProjectsByPath = isFederationHost ? remoteProjectsByPath : projectsByPath;
       const rawDirPath = baseWorkdirKey(thread, projectsById);
       const matchedProj =
-        (thread.project_id ? projectsById.get(thread.project_id) : null) ??
-        projectsByPath.get(rawDirPath) ??
-        projectsByPath.get(normalizePathKey(rawDirPath)) ??
+        (thread.project_id && !isFederationHost ? projectsById.get(thread.project_id) : null) ??
+        hostProjectsByPath.get(rawDirPath) ??
+        hostProjectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
-      // In curated mode, local Zone 2 only lists explicitly selected project directories,
-      // and newly added directories start clean (passive offline observed CLI history
-      // stays in the archive modal until explicitly imported, created, or actively running).
-      if (curatedProjectsOnly && !hostEntry.isRemote) {
+      // Curated mode keeps both machines clean: local Zone 2 only lists
+      // explicitly selected project directories, and federation remotes only
+      // list the projects registered on that node (passively scanned CLI
+      // sessions and uncurated noise directories stop leaking in). Direct
+      // `host:` machines carry no project registry on this console.
+      const hostHasCuratedRegistry =
+        hostEntry.key === "local" || (isFederationHost && remoteProjects.length > 0);
+      if (curatedProjectsOnly && hostHasCuratedRegistry) {
         if (!matchedProj) continue;
         const isPassiveOfflineObserved =
           thread.kind === "external" &&
@@ -818,6 +839,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     projects,
     projectsById,
     projectsByPath,
+    remoteProjectsByPath,
     localLabel,
     isLocalHostLabel,
     nodeFilter,
@@ -827,13 +849,53 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     curatedProjectsOnly,
   ]);
 
-  const localThreadCount = useMemo(
-    () =>
-      threads.filter(
-        (t) => !t.id.startsWith("remote::") && !t.remote_node_id && isLocalHostLabel(t.host),
-      ).length,
-    [threads, isLocalHostLabel],
-  );
+  // Popover counts reflect what each machine's workspace actually shows after
+  // curation (passive noise hidden), never the raw aggregator cache size. The
+  // remote project registry is only known for the currently viewed node, so
+  // other nodes count without the project requirement instead of guessing.
+  const visibleThreadCountByMachine = useMemo(() => {
+    const attention = new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]);
+    const counts = new Map<string, number>();
+    for (const t of threads) {
+      if (
+        t.kind !== "managed" &&
+        t.id !== activeThreadId &&
+        !isServerOnline(t) &&
+        !isThreadLocked(t) &&
+        t.transcript_available !== true &&
+        (t.pending_approvals ?? 0) <= 0 &&
+        !attention.has(t.id)
+      ) {
+        continue;
+      }
+      const machine = machineIdForThread(t, localLabel);
+      if (
+        !isVisibleInMachineWorkspace(t, {
+          localHostname: localLabel,
+          localProjects: projects,
+          remoteProjects: machine === nodeFilter ? remoteProjects : [],
+          curatedProjectsOnly,
+          activeThreadId,
+          attentionThreadIds: attention,
+        })
+      ) {
+        continue;
+      }
+      counts.set(machine, (counts.get(machine) ?? 0) + 1);
+    }
+    return counts;
+  }, [
+    threads,
+    activeThreadId,
+    pendingCallThreadIds,
+    callPartnerByThread,
+    localLabel,
+    projects,
+    remoteProjects,
+    curatedProjectsOnly,
+    nodeFilter,
+  ]);
+  const localThreadCount = visibleThreadCountByMachine.get("local") ?? 0;
   const onlineUnlinkedTailscaleCount = useMemo(
     () => unlinkedTailscalePeers.filter((p) => p.online).length,
     [unlinkedTailscalePeers],
@@ -1054,6 +1116,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 const active = nodeFilter === node.node_id;
                 const hostAddr = formatPeerHost(node.base_url);
                 const label = node.hostname || hostAddr;
+                const visibleCount = visibleThreadCountByMachine.get(node.node_id) ?? 0;
                 return (
                   <button
                     key={node.node_id}
@@ -1081,7 +1144,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         )}
                       </div>
                       <div className="truncate font-mono text-2xs text-ink-faint">
-                        {hostAddr} · {node.thread_count} 个会话
+                        {hostAddr} · {visibleCount} 个会话
                       </div>
                     </div>
                     {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
@@ -1199,6 +1262,17 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   已断线 · 只读锁定
                 </span>
               )}
+              {selectedFederationNode?.connected && onOpenImportSessions && (
+                <button
+                  type="button"
+                  data-testid="sidebar-remote-import-btn"
+                  onClick={() => onOpenImportSessions(null)}
+                  className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>导入会话</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="sidebar-switch-local-btn"
@@ -1241,7 +1315,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               const hasThreads = dirGroup.threads.length > 0;
               const dirOpen = hasThreads && !closedGroups[dirKey];
 
-              const canImport = Boolean(!hostGroup.isRemote && onOpenImportSessions);
+              const canImport = Boolean(
+                onOpenImportSessions &&
+                  (!hostGroup.isRemote ||
+                    (selectedFederationNode?.connected &&
+                      hostGroup.nodeId === selectedFederationNode.node_id)),
+              );
               const canRemove = Boolean(
                 !hostGroup.isRemote && curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject,
               );

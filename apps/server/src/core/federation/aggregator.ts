@@ -1,6 +1,8 @@
 import type {
   AgentThread,
+  ArchivedSessionSummary,
   RemoteNodeWorkspaceResponse,
+  RuntimeId,
   TakeoverFallbackKind,
   TakeoverMode,
   ThreadTranscriptResponse,
@@ -491,13 +493,20 @@ export class FederationAggregator {
     const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
     switch (envelope.type) {
       case "thread.updated": {
-        // Removal actions (explicit close, deletion, TTL sweep) carry only the
-        // thread id; dropping an already-absent entry is a harmless no-op, so
-        // duplicates and late deliveries stay idempotent. The same seq anchor
-        // as upserts applies: a removal older than the installed snapshot
-        // must not delete an entry the snapshot still exports.
+        // Removal actions (explicit close, deletion, dismiss, archive, TTL
+        // sweep) carry only the thread id or a dead payload; dropping an
+        // already-absent entry is a harmless no-op, so duplicates and late
+        // deliveries stay idempotent. The same seq anchor as upserts applies:
+        // a removal older than the installed snapshot must not delete an
+        // entry the snapshot still exports.
         const action = envelope.payload?.action;
-        if (action === "deleted" || action === "presence_offline" || action === "offline") {
+        if (
+          action === "deleted" ||
+          action === "presence_offline" ||
+          action === "offline" ||
+          action === "dismissed" ||
+          action === "archived"
+        ) {
           if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
           if (
             typeof envelope?.id === "number" &&
@@ -532,6 +541,33 @@ export class FederationAggregator {
           // re-enter via an event newer than that snapshot's seq; anything
           // older is a delayed delivery that would resurrect an entry the
           // peer already removed.
+          return;
+        }
+        // Archived or offline payloads describe a thread that left the peer's
+        // export set — cache the departure as a removal instead of retaining
+        // a ghost. Explicitly imported sessions are exempt from the offline
+        // rule: the peer keeps exporting them (curated content), and an
+        // import is usually offline yet must stay browsable remotely.
+        if (
+          action !== "remote_disconnected" &&
+          action !== "imported" &&
+          action !== "archive_imported" &&
+          (thread.archived === true || (thread.live === false && !thread.imported_at))
+        ) {
+          if (
+            typeof envelope?.id === "number" &&
+            session.appliedSeq > 0 &&
+            envelope.id <= session.appliedSeq
+          ) {
+            return;
+          }
+          if (!prev) return;
+          session.threads.delete(thread.id);
+          publishLiveEvent({
+            type: "thread.updated",
+            thread_id: prev.id,
+            payload: { action: "remote_removed", thread_id: prev.id, node_id: session.nodeId },
+          });
           return;
         }
         const next = this.toRemoteThread(session, thread);
@@ -823,6 +859,100 @@ export class FederationAggregator {
         };
       }
       const rawThread = body.thread as AgentThread | undefined;
+      if (!rawThread?.id) {
+        return { ok: false, status: 502, message: "远程节点未返回有效会话对象" };
+      }
+      const remoteThread = this.toRemoteThread(session, rawThread);
+      session.threads.set(rawThread.id, remoteThread);
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: remoteThread.id,
+        payload: { action: "remote_updated", thread: remoteThread },
+      });
+      return { ok: true, thread: remoteThread };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /** Browse the peer's archived CLI sessions (loopback console proxy). */
+  async fetchRemoteArchive(
+    nodeId: string,
+    queryString: string,
+  ): Promise<
+    { ok: true; sessions: ArchivedSessionSummary[] } | { ok: false; status: number; message: string }
+  > {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: "未找到指定的远程节点" };
+    }
+    if (!session.connected) {
+      return { ok: false, status: 503, message: `${session.hostname} 已断线，无法读取会话归档` };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/archive${queryString}`, {
+        signal: AbortSignal.timeout(15_000),
+        headers: { ...this.authHeaders(), Accept: "application/json" },
+      });
+      if (!res.ok) {
+        return { ok: false, status: res.status, message: `远程归档读取失败 (${res.status})` };
+      }
+      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[] };
+      return { ok: true, sessions: Array.isArray(body.sessions) ? body.sessions : [] };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /**
+   * Import an archived session ON the peer, then cache the returned thread
+   * locally under the remote:: namespace (imported_at preserved) so it shows
+   * up in this console's remote workspace immediately.
+   */
+  async importRemoteArchivedSession(
+    nodeId: string,
+    input: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean },
+  ): Promise<
+    { ok: true; thread: AgentThread } | { ok: false; status: number; message: string }
+  > {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: "未找到指定的远程节点" };
+    }
+    if (!session.connected) {
+      return { ok: false, status: 503, message: `${session.hostname} 已断线，无法导入会话` };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/archive/import`, {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          ...this.authHeaders(),
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        thread?: AgentThread;
+        message?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: body.message || `远程导入会话失败 (${res.status})`,
+        };
+      }
+      const rawThread = body.thread;
       if (!rawThread?.id) {
         return { ok: false, status: 502, message: "远程节点未返回有效会话对象" };
       }

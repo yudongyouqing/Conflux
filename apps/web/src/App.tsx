@@ -21,6 +21,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
 import { api } from "./api";
 import {
+  machineIdForRemoteThreadId,
+  machineIdForThread,
+  pickThreadForMachine,
+} from "./machine-scope";
+import {
   prefetchThreadData,
   useFederationNodes,
   useGraph,
@@ -498,18 +503,22 @@ export default function App() {
     return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
   }, []);
 
-  // Auto-select first live session, falling back to managed or readable history
+  // Remember the last-opened thread per machine so switching computers returns
+  // to that machine's previous conversation instead of pinning a foreign one.
+  const lastThreadByMachineRef = useRef<Record<string, string>>({});
+  // Thread id explicitly requested via handleEnterWorkspace (e.g. fresh import or
+  // remote create) before workspace-tree refetch includes it — must not be wiped
+  // by the auto-pick effect while the refetch is in flight.
+  const pendingEnterThreadIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
-    if (threads.length > 0) {
-      const preferred =
-        threads.find((t) => t.live === true) ??
-        threads.find((t) => t.kind === "managed") ??
-        threads.find((t) => t.transcript_available === true) ??
-        threads[0];
-      setActiveThreadId(preferred.id);
+    if (!activeThreadId) return;
+    const active = threads.find((t) => t.id === activeThreadId);
+    if (!active) return;
+    if (pendingEnterThreadIdRef.current === activeThreadId) {
+      pendingEnterThreadIdRef.current = null;
     }
-  }, [activeThreadId, threads]);
+    lastThreadByMachineRef.current[machineIdForThread(active, localHostname)] = activeThreadId;
+  }, [activeThreadId, threads, localHostname]);
 
   // Hydrate initial dock preference once for the first active thread only;
   // every other thread starts isolated with its own closed panel until opened.
@@ -679,6 +688,67 @@ export default function App() {
   );
   const remoteProjects = remoteWorkspaceQuery.data?.projects ?? [];
   const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
+
+  // Auto-select the selected machine's session: remembered thread when still
+  // visible, otherwise its top live/managed/readable session, otherwise none.
+  // A machine with an empty workspace keeps the clean empty state instead of
+  // silently reopening another computer's conversation.
+  useEffect(() => {
+    if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
+    if (activeThreadId && pendingEnterThreadIdRef.current === activeThreadId) return;
+    const picked = pickThreadForMachine({
+      machineId: activeMachine,
+      threads,
+      localHostname,
+      preferredThreadId: activeThreadId ?? lastThreadByMachineRef.current[activeMachine],
+      localProjects: projects,
+      remoteProjects: activeMachine === activeFederationNode?.node_id ? remoteProjects : [],
+      curatedProjectsOnly: true,
+    });
+    if (picked !== activeThreadId) {
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    }
+  }, [
+    activeThreadId,
+    threads,
+    activeMachine,
+    localHostname,
+    projects,
+    remoteProjects,
+    activeFederationNode?.node_id,
+  ]);
+
+  // Reconcile after startup with a persisted machine filter, or when the
+  // sidebar recovers from a vanished remote node back to "local": the open
+  // session must follow the selected computer. Explicit jumps (handleEnterWorkspace
+  // from graph / palette / reply dock / imports) set both ids atomically, so
+  // they never fight this reconciliation.
+  useEffect(() => {
+    if (!activeThreadId) return;
+    const current = threads.find((t) => t.id === activeThreadId);
+    if (!current) return;
+    if (machineIdForThread(current, localHostname) === activeMachine) return;
+    const picked = pickThreadForMachine({
+      machineId: activeMachine,
+      threads,
+      localHostname,
+      preferredThreadId: lastThreadByMachineRef.current[activeMachine],
+      localProjects: projects,
+      remoteProjects: activeMachine === activeFederationNode?.node_id ? remoteProjects : [],
+      curatedProjectsOnly: true,
+    });
+    activeThreadIdRef.current = picked;
+    setActiveThreadId(picked);
+  }, [
+    activeThreadId,
+    threads,
+    activeMachine,
+    localHostname,
+    projects,
+    remoteProjects,
+    activeFederationNode?.node_id,
+  ]);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? null,
@@ -913,16 +983,44 @@ export default function App() {
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
       activeThreadIdRef.current = threadId;
-      setActiveThreadId(threadId);
       const target = threads.find((t) => t.id === threadId);
-      if (target) {
-        const nextMachine = target.remote_node_id ? target.remote_node_id : "local";
-        setActiveMachine(nextMachine);
-        saveMachineFilter(nextMachine);
-      }
+      pendingEnterThreadIdRef.current = target ? null : threadId;
+      setActiveThreadId(threadId);
+      const nextMachine = target
+        ? machineIdForThread(target, localHostname)
+        : (machineIdForRemoteThreadId(threadId) ?? "local");
+      lastThreadByMachineRef.current[nextMachine] = threadId;
+      setActiveMachine(nextMachine);
+      saveMachineFilter(nextMachine);
       setScreen("workspace");
     },
-    [setScreen, threads],
+    [setScreen, threads, localHostname],
+  );
+
+  // Machine switcher: follow the selected computer with its own remembered or
+  // top-ranked session; machines with an empty workspace fall back to a clean
+  // null selection instead of keeping another machine's chat open.
+  const handleSelectMachine = useCallback(
+    (nextMachine: string) => {
+      pendingEnterThreadIdRef.current = null;
+      saveMachineFilter(nextMachine);
+      setActiveMachine(nextMachine);
+      const currentId = activeThreadIdRef.current;
+      const current = currentId ? threads.find((t) => t.id === currentId) : null;
+      if (current && machineIdForThread(current, localHostname) === nextMachine) return;
+      const picked = pickThreadForMachine({
+        machineId: nextMachine,
+        threads,
+        localHostname,
+        preferredThreadId: lastThreadByMachineRef.current[nextMachine],
+        localProjects: projects,
+        remoteProjects: nextMachine === activeFederationNode?.node_id ? remoteProjects : [],
+        curatedProjectsOnly: true,
+      });
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    },
+    [threads, localHostname, projects, remoteProjects, activeFederationNode?.node_id],
   );
 
   const handleCheckoutPr = (dir: string, number: number) => {
@@ -1429,7 +1527,7 @@ export default function App() {
           curatedProjectsOnly
           cliProbes={cliProbes}
           activeMachine={activeMachine}
-          onSelectMachine={setActiveMachine}
+          onSelectMachine={handleSelectMachine}
           remoteProjects={remoteProjects}
           remoteCliProbes={remoteCliProbes}
           onSelectThread={handleEnterWorkspace}
@@ -1937,11 +2035,14 @@ export default function App() {
           <ImportSessionsModal
             open={importModal.open}
             initialDir={importModal.initialDir}
-            projects={projects}
-            cliProbes={cliProbes}
+            projects={activeRemoteTarget ? remoteProjects : projects}
+            cliProbes={activeRemoteTarget ? (remoteCliProbes ?? []) : cliProbes}
+            remoteTarget={activeRemoteTarget}
             onClose={() => setImportModal({ ...importModal, open: false })}
             onImported={(threadId) => {
               void handleRefreshWorkspace();
+              void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
+              void qc.invalidateQueries({ queryKey: ["remote-node-workspace"] });
               handleEnterWorkspace(threadId);
             }}
           />

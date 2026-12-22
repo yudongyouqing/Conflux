@@ -12,6 +12,8 @@ interface ImportSessionsModalProps {
   initialDir?: string | null;
   projects: Project[];
   cliProbes?: CliProbeEntry[];
+  /** When set, browses & imports archived sessions on the selected remote computer. */
+  remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onClose: () => void;
   onImported: (threadId: string) => void;
 }
@@ -70,6 +72,7 @@ export function ImportSessionsModal({
   initialDir,
   projects,
   cliProbes = [],
+  remoteTarget = null,
   onClose,
   onImported,
 }: ImportSessionsModalProps) {
@@ -111,8 +114,13 @@ export function ImportSessionsModal({
     let cancelled = false;
     setLoading(true);
     setLoadError("");
-    api
-      .searchArchiveSessions("", undefined, PAGE_SIZE, { includeRecent: true, catalog: true })
+    const fetchSessions = remoteTarget
+      ? api.listRemoteArchivedSessions(remoteTarget.nodeId, {
+          includeRecent: true,
+          catalog: true,
+        })
+      : api.searchArchiveSessions("", undefined, PAGE_SIZE, { includeRecent: true, catalog: true });
+    fetchSessions
       .then(({ sessions: items }) => {
         if (cancelled) return;
         setSessions(items);
@@ -133,7 +141,7 @@ export function ImportSessionsModal({
     return () => {
       cancelled = true;
     };
-  }, [open, initialDir, reload]);
+  }, [open, initialDir, reload, remoteTarget?.nodeId]);
 
   const directories = useMemo(
     () => directoryOptions(projects, sessions, initialDir),
@@ -192,11 +200,17 @@ export function ImportSessionsModal({
     for (const item of items) {
       const key = keyOf(item);
       try {
-        const result = await api.importArchiveSession({
-          runtime: item.runtime,
-          external_session_id: item.external_session_id,
-          ensure_project: true,
-        });
+        const result = remoteTarget
+          ? await api.importRemoteArchivedSession(remoteTarget.nodeId, {
+              runtime: item.runtime,
+              external_session_id: item.external_session_id,
+              ensure_project: true,
+            })
+          : await api.importArchiveSession({
+              runtime: item.runtime,
+              external_session_id: item.external_session_id,
+              ensure_project: true,
+            });
         last = result.thread.id;
         successful.add(key);
         errors.delete(key);
@@ -233,7 +247,24 @@ export function ImportSessionsModal({
       panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
     >
         <div className="flex items-center justify-between rounded-t-xl border-b border-line bg-paper/70 px-4 py-3">
-          <h2 className="text-sm font-semibold text-ink">导入会话</h2>
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="text-sm font-semibold text-ink">导入会话</h2>
+            {remoteTarget && (
+              <span
+                data-testid="import-sessions-remote-badge"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium ${
+                  remoteTarget.connected ? "bg-info-soft text-info" : "bg-danger-soft text-danger"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    remoteTarget.connected ? "bg-success" : "bg-danger"
+                  }`}
+                />
+                <span>{remoteTarget.hostname} · 远程</span>
+              </span>
+            )}
+          </div>
           <button
             type="button"
             aria-label="关闭"
