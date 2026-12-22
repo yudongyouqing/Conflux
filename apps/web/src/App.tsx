@@ -59,6 +59,7 @@ import { ScreenStatusBar } from "./components/ScreenStatusBar";
 import { WorkspaceBackdrop } from "./components/WorkspaceBackdrop";
 import {
   loadSavedMachineFilter,
+  saveMachineFilter,
   WorkspaceSidebar,
 } from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
@@ -896,9 +897,15 @@ export default function App() {
     (threadId: string) => {
       activeThreadIdRef.current = threadId;
       setActiveThreadId(threadId);
+      const target = threads.find((t) => t.id === threadId);
+      if (target) {
+        const nextMachine = target.remote_node_id ? target.remote_node_id : "local";
+        setActiveMachine(nextMachine);
+        saveMachineFilter(nextMachine);
+      }
       setScreen("workspace");
     },
-    [setScreen],
+    [setScreen, threads],
   );
 
   const handleCheckoutPr = (dir: string, number: number) => {

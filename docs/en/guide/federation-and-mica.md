@@ -28,6 +28,15 @@ CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 - **MagicDNS CORS**: Multi-level `<machine>.<tailnet>.ts.net` origins are trusted automatically for cross-machine web access.
 - **Disconnect protection**: While a remote peer is offline, remote mutations fail fast and the tool pane degrades cleanly to an SSH fallback card until the peer reconnects.
 
+## Cross-Machine Multi-Agent Collaboration & Graph-as-Swarm
+
+Conflux unifies inline `@peer` mentions, MCP inter-agent tools, and the live topology graph into one cross-machine dataflow model:
+
+- **Inline `@peer` direct edges**: Typing `@` in any composer groups live local and Tailscale remote Agents above project files. Selecting a peer (with optional Git diff context) dispatches directly over `POST /mesh/calls`, activating an `A → B` edge without burning a local LLM turn.
+- **Bottom-right reply dock with one-click inject**: When a peer replies, the response streams back over federation SSE to the initiator's bottom-right dock with one-click **Inject into conversation**, editable composer fill, and inline approval/hangup controls.
+- **Cross-machine MCP parity**: `list_peers`, `ask_peer` (including synchronous `wait_seconds` wakeups), and `delegate_task` (with optional `remote_node_id`) work across live `remote::` federated peers while preserving 5-hop loop limits, cooldowns, and `auto`/`ask`/`dnd` incoming-call policies.
+- **Graph-as-Swarm**: The live graph displays only active online nodes and fresh/active edges. Single-clicking any node opens its full workbench (automatically switching the sidebar to that host); clicking an edge opens the full bidirectional `A ↔ B` stream with follow-up input; and the header toggles cleanly between **Graph** and **Board (Message Stream)** views alongside a bottom `@` quick-dispatch bar.
+
 ## Mica External Terminal Bridge
 
 Conflux integrates with Mica external terminals and degrades gracefully whenever Mica is absent or not running:
