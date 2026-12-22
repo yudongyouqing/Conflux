@@ -199,7 +199,6 @@ CREATE TABLE IF NOT EXISTS agent_threads (
 CREATE INDEX IF NOT EXISTS idx_threads_project ON agent_threads(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_threads_workdir ON agent_threads(workdir, state);
 CREATE INDEX IF NOT EXISTS idx_threads_kind_state ON agent_threads(kind, state);
-CREATE INDEX IF NOT EXISTS idx_threads_runtime_ext ON agent_threads(runtime, external_session_id);
 
 CREATE TABLE IF NOT EXISTS agent_templates (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,7 +281,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_thread, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_pair_id ON messages(from_thread, to_thread, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_status_id ON messages(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id ASC);
-CREATE INDEX IF NOT EXISTS idx_messages_remote_ref ON messages(remote_node_id, remote_message_id);
 
 CREATE TABLE IF NOT EXISTS room_tasks (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -554,6 +552,9 @@ export function openDb(config: Config): DB {
     if (!threadCols.has("external_session_id")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN external_session_id TEXT`);
     }
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_threads_runtime_ext ON agent_threads(runtime, external_session_id)`,
+    );
     if (!threadCols.has("mica_pane_id")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN mica_pane_id INTEGER`);
     }
