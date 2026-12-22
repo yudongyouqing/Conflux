@@ -338,8 +338,11 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
       ),
     );
 
-    // Single machine before connecting -> header reads 项目工作区, clicking opens switcher with Tailscale peers.
-    assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /项目工作区/);
+    // Even before linking a remote node, the pill always shows this computer name and online Tailscale count.
+    await waitFor(() => {
+      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /dev-win · 本机/);
+      assert.equal(view.getByTestId("sidebar-tailscale-online-badge").textContent?.trim(), "+2");
+    });
     fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("machine-tailscale-peer-100.88.12.10"));
