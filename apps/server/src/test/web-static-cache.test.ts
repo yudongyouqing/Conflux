@@ -54,3 +54,26 @@ test("serves unhashed web entrypoints with no-store while keeping hashed assets 
     rmSync(webDist, { recursive: true, force: true });
   }
 });
+
+test("skips Swagger /docs registration when enableDocs is false (desktop mode)", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-no-docs-data-"));
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port,
+    overrideDataDir: dataDir,
+    enableDocs: false,
+    discoveryOptions: { enabled: false },
+  });
+
+  try {
+    const health = await fetch(`${baseUrl}/healthz`);
+    assert.equal(health.status, 200);
+    const docs = await fetch(`${baseUrl}/docs`);
+    assert.equal(docs.status, 404);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

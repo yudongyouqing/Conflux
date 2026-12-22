@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,7 +53,7 @@ test("stageServerBundle copies server dist, web dist, shared workspace, and tran
       JSON.stringify({ name: "dev-only", version: "1.0.0" }),
     );
 
-    const res = stageServerBundle({ repoRoot: root, outDir });
+    const res = stageServerBundle({ repoRoot: root, outDir, bundle: false });
     assert.equal(existsSync(res.serverEntry), true);
     assert.equal(existsSync(res.webIndex), true);
     assert.equal(existsSync(join(outDir, "server/node_modules/@conflux/shared/dist/index.js")), true);
@@ -91,7 +92,7 @@ test("stageServerBundle prunes foreign-platform native prebuilds to keep bundles
       writeFileSync(join(root, "node_modules/better-sqlite3/prebuilds", name), "binary");
     }
 
-    stageServerBundle({ repoRoot: root, outDir, platform: "linux", arch: "x64" });
+    stageServerBundle({ repoRoot: root, outDir, platform: "linux", arch: "x64", bundle: false });
     const stagedPrebuilds = join(outDir, "server/node_modules/better-sqlite3/prebuilds");
     assert.equal(existsSync(join(stagedPrebuilds, "linux-x64.node")), true);
     assert.equal(existsSync(join(stagedPrebuilds, "linuxmusl-x64.node")), false);
@@ -169,6 +170,7 @@ test("stageServerBundle skips incompatible optional platform and musl packages o
       platform: "linux",
       arch: "x64",
       libc: "glibc",
+      bundle: false,
     });
     assert.equal(res.copiedPackages.includes("native-wrapper-linux-x64"), true);
     assert.equal(res.copiedPackages.includes("native-wrapper-linux-x64-musl"), false);
@@ -244,7 +246,7 @@ test("stageServerBundle stages @anthropic-ai/claude-agent-sdk JS package but exc
       { platform: "darwin", arch: "arm64", libc: null },
       { platform: "win32", arch: "x64", libc: null },
     ]) {
-      const res = stageServerBundle({ repoRoot: root, outDir, ...target });
+      const res = stageServerBundle({ repoRoot: root, outDir, ...target, bundle: false });
       assert.equal(res.copiedPackages.includes("@anthropic-ai/claude-agent-sdk"), true);
       assert.equal(existsSync(join(outDir, "server/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs")), true);
       for (const suffix of ["linux-x64", "linux-x64-musl", "darwin-arm64", "win32-x64"]) {
@@ -255,6 +257,113 @@ test("stageServerBundle stages @anthropic-ai/claude-agent-sdk JS package but exc
         );
       }
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stageServerBundle bundles server & worker with esbuild by default and stages only pruned runtime externals", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-tauri-esbuild-"));
+  const outDir = join(root, "staged");
+  try {
+    mkdirSync(join(root, "apps/server/dist/core/builtin-plugins/github"), { recursive: true });
+    mkdirSync(join(root, "apps/web/dist"), { recursive: true });
+    mkdirSync(join(root, "packages/plugin-sdk/dist"), { recursive: true });
+    mkdirSync(join(root, "node_modules/pure-js-dep"), { recursive: true });
+    mkdirSync(join(root, "node_modules/better-sqlite3/prebuilds"), { recursive: true });
+    mkdirSync(join(root, "node_modules/better-sqlite3/src"), { recursive: true });
+    mkdirSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk"), { recursive: true });
+
+    writeFileSync(
+      join(root, "node_modules/pure-js-dep/package.json"),
+      JSON.stringify({ name: "pure-js-dep", version: "1.0.0", main: "index.js" }),
+    );
+    writeFileSync(join(root, "node_modules/pure-js-dep/index.js"), "exports.answer = 42;");
+
+    writeFileSync(
+      join(root, "apps/server/dist/index.js"),
+      "const dep = require('pure-js-dep'); console.log('BUNDLED_OK:' + dep.answer);",
+    );
+    writeFileSync(
+      join(root, "apps/server/dist/core/extension-host-worker.js"),
+      "const dep = require('pure-js-dep'); console.log('WORKER_OK:' + dep.answer);",
+    );
+    writeFileSync(
+      join(root, "apps/server/dist/core/builtin-plugins/github/conflux-plugin.json"),
+      JSON.stringify({ id: "conflux.github", name: "GitHub" }),
+    );
+    writeFileSync(join(root, "apps/web/dist/index.html"), "<!doctype html>");
+
+    writeFileSync(
+      join(root, "packages/plugin-sdk/package.json"),
+      JSON.stringify({ name: "@conflux/plugin-sdk", version: "0.5.3", main: "dist/index.js" }),
+    );
+    writeFileSync(join(root, "packages/plugin-sdk/dist/index.js"), "exports.definePlugin = (p) => p;");
+
+    writeFileSync(
+      join(root, "node_modules/better-sqlite3/package.json"),
+      JSON.stringify({ name: "better-sqlite3", version: "13.2.0" }),
+    );
+    writeFileSync(join(root, "node_modules/better-sqlite3/src/sqlite.cpp"), "// cpp source");
+    writeFileSync(join(root, "node_modules/better-sqlite3/binding.gyp"), "{}");
+    writeFileSync(join(root, "node_modules/better-sqlite3/prebuilds/win32-x64.node"), "win");
+    writeFileSync(join(root, "node_modules/better-sqlite3/prebuilds/darwin-arm64.node"), "mac");
+
+    writeFileSync(
+      join(root, "node_modules/@anthropic-ai/claude-agent-sdk/package.json"),
+      JSON.stringify({ name: "@anthropic-ai/claude-agent-sdk", version: "0.3.339" }),
+    );
+    writeFileSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"), "export const query = () => {};");
+    writeFileSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts"), "export type X = string;");
+    writeFileSync(join(root, "node_modules/@anthropic-ai/claude-agent-sdk/browser-sdk.js"), "// browser");
+
+    writeFileSync(
+      join(root, "apps/server/package.json"),
+      JSON.stringify({
+        name: "conflux",
+        version: "0.5.3",
+        dependencies: {
+          "pure-js-dep": "1.0.0",
+          "better-sqlite3": "13.2.0",
+          "@anthropic-ai/claude-agent-sdk": "0.3.339",
+          "@conflux/plugin-sdk": "*",
+        },
+      }),
+    );
+
+    const res = stageServerBundle({ repoRoot: root, outDir, platform: "win32", arch: "x64" });
+    assert.equal(res.bundled, true);
+    assert.equal(existsSync(res.serverEntry), true);
+    assert.equal(existsSync(join(outDir, "server/dist/extension-host-worker.js")), true);
+    assert.equal(existsSync(join(outDir, "server/dist/builtin-plugins/github/conflux-plugin.json")), true);
+
+    // Pure JS dep was inlined by esbuild — not copied to node_modules.
+    assert.equal(existsSync(join(outDir, "server/node_modules/pure-js-dep")), false);
+    assert.deepEqual(
+      res.copiedPackages.sort(),
+      ["@anthropic-ai/claude-agent-sdk", "@conflux/plugin-sdk", "better-sqlite3"],
+    );
+
+    // better-sqlite3 keeps only target prebuild and drops C++ build sources.
+    assert.equal(existsSync(join(outDir, "server/node_modules/better-sqlite3/prebuilds/win32-x64.node")), true);
+    assert.equal(existsSync(join(outDir, "server/node_modules/better-sqlite3/prebuilds/darwin-arm64.node")), false);
+    assert.equal(existsSync(join(outDir, "server/node_modules/better-sqlite3/src")), false);
+    assert.equal(existsSync(join(outDir, "server/node_modules/better-sqlite3/binding.gyp")), false);
+
+    // claude-agent-sdk keeps runtime ESM and drops .d.ts / browser bundle.
+    assert.equal(existsSync(join(outDir, "server/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs")), true);
+    assert.equal(existsSync(join(outDir, "server/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts")), false);
+    assert.equal(existsSync(join(outDir, "server/node_modules/@anthropic-ai/claude-agent-sdk/browser-sdk.js")), false);
+
+    // Bundled server & worker execute cleanly with Node without pure-js-dep on disk.
+    const outMain = execFileSync(process.execPath, [res.serverEntry], { encoding: "utf8" }).trim();
+    const outWorker = execFileSync(
+      process.execPath,
+      [join(outDir, "server/dist/extension-host-worker.js")],
+      { encoding: "utf8" },
+    ).trim();
+    assert.equal(outMain, "BUNDLED_OK:42");
+    assert.equal(outWorker, "WORKER_OK:42");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -788,10 +788,16 @@ fn read_log_tail(log_path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join("\n"))
 }
 
+/// Persistent V8 bytecode compile cache directory for Node.js >= 22 (`NODE_COMPILE_CACHE`).
+pub fn node_compile_cache_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("node-compile-cache")
+}
+
 fn spawn_local_node_server(
     node_bin: &Path,
     entry: &Path,
     web_dist: Option<&Path>,
+    compile_cache_dir: Option<&Path>,
     bind_host: &str,
     port: u16,
     log_path: &Path,
@@ -804,6 +810,19 @@ fn spawn_local_node_server(
         .arg("--port")
         .arg(port.to_string())
         .stdin(Stdio::null());
+
+    // Mark desktop-launched servers so non-essential Swagger UI assets are skipped
+    // on startup unless the user opts in via CONFLUX_ENABLE_DOCS=1.
+    cmd.env("CONFLUX_DESKTOP", "1");
+
+    // Enable Node 22 native V8 compile cache unless explicitly overridden so
+    // repeat launches skip parsing/compiling the server bundle.
+    if env::var_os("NODE_COMPILE_CACHE").is_none() {
+        if let Some(cache_dir) = compile_cache_dir {
+            let _ = std::fs::create_dir_all(cache_dir);
+            cmd.env("NODE_COMPILE_CACHE", cache_dir);
+        }
+    }
 
     // Redirect stdout/stderr to a log file instead of inheriting potentially
     // invalid GUI handles on Windows Explorer launches, and preserve real
@@ -1025,11 +1044,18 @@ pub fn run() {
                     }
                 };
                 let web_dist = discover_web_dist(handle);
+                let compile_cache_dir = app
+                    .path()
+                    .app_local_data_dir()
+                    .or_else(|_| app.path().app_cache_dir())
+                    .ok()
+                    .map(|base| node_compile_cache_dir(&normalize_host_path(base)));
                 let log_path = server_startup_log_path();
                 match spawn_local_node_server(
                     &node_bin,
                     &entry,
                     web_dist.as_deref(),
+                    compile_cache_dir.as_deref(),
                     &bind_host,
                     port,
                     &log_path,
@@ -1262,6 +1288,10 @@ mod tests {
     #[test]
     fn resolves_default_and_custom_ports() {
         assert_eq!(resolve_port(None), 9527);
+        assert_eq!(
+            node_compile_cache_dir(Path::new("/tmp/conflux-local")),
+            PathBuf::from("/tmp/conflux-local/node-compile-cache")
+        );
         assert!(
             COLD_START_TIMEOUT_SECS >= 45,
             "cold-start timeout must leave headroom for first-launch Windows Defender scans"

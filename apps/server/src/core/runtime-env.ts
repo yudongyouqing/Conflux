@@ -202,8 +202,10 @@ export function buildThreadEnv(
 }
 
 function defaultServerEntry(): string {
-  const distEntry = resolve(__dirname, "../index.js");
-  if (existsSync(distEntry)) return distEntry;
+  const parentDistEntry = resolve(__dirname, "../index.js");
+  if (existsSync(parentDistEntry)) return parentDistEntry;
+  const bundledDistEntry = resolve(__dirname, "index.js");
+  if (existsSync(bundledDistEntry)) return bundledDistEntry;
   return resolve(__dirname, "../index.ts");
 }
 
