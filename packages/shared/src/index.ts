@@ -1707,6 +1707,8 @@ export interface Message {
   room_id: number | null;
   trace_id?: string | null;
   hop_count: number;
+  remote_node_id?: string | null;
+  remote_message_id?: number | null;
   created_at: string;
   replied_at: string | null;
 }

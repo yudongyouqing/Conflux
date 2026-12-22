@@ -7,6 +7,7 @@ import type {
 import type { DB } from "../db.js";
 import { logger } from "../../log.js";
 import { publishLiveEvent } from "../event-bus.js";
+import { syncMirroredRemoteMessage } from "../messages.js";
 import {
   isAllowedRemoteThreadSubpath,
   rewriteRemoteThreadPayload,
@@ -587,6 +588,15 @@ export class FederationAggregator {
         });
         return;
       }
+      case "peer.message": {
+        const remoteMsg = envelope.payload?.message as
+          | { id?: number; status?: string; reply?: string | null; replied_at?: string | null }
+          | undefined;
+        if (remoteMsg && typeof remoteMsg.id === "number") {
+          syncMirroredRemoteMessage(this.db, session.nodeId, remoteMsg);
+        }
+        return;
+      }
       default:
         return;
     }
@@ -978,22 +988,147 @@ export class FederationAggregator {
 
   async forwardMeshCall(
     id: string,
-    input: { from_thread: string; question: string; context?: string | null },
-  ): Promise<{ ok: boolean; status: number; message: unknown; reason?: string }> {
+    input: {
+      from_thread: string;
+      from_name?: string | null;
+      from_host?: string | null;
+      question: string;
+      context?: string | null;
+      trace_id?: string | null;
+      hop_count?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    message: {
+      id?: number;
+      status?: string;
+      reply?: string | null;
+      replied_at?: string | null;
+      trace_id?: string | null;
+      hop_count?: number;
+    } | null;
+    delivered?: boolean;
+    delivery_method?: string;
+    reason?: string;
+  }> {
     const parsed = parseRemoteThreadId(id);
     const session = parsed ? this.sessions.get(parsed.node_id) : null;
     if (!session || !parsed) {
       return { ok: false, status: 404, message: null, reason: "remote node not found" };
     }
+    if (!session.connected) {
+      return {
+        ok: false,
+        status: 503,
+        message: null,
+        reason: `远程节点「${session.hostname}」已断线`,
+      };
+    }
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/mesh/calls`, {
         method: "POST",
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(10_000),
         headers: { ...this.authHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify({ ...input, to_thread: parsed.thread_id }),
       });
-      const body = (await res.json()) as Record<string, unknown>;
-      return { ok: res.ok, status: res.status, message: body };
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: {
+          id?: number;
+          status?: string;
+          reply?: string | null;
+          replied_at?: string | null;
+          trace_id?: string | null;
+          hop_count?: number;
+        } | string;
+        delivered?: boolean;
+        delivery_method?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: null,
+          reason: typeof body.message === "string" ? body.message : `远程呼叫被拒绝 (${res.status})`,
+        };
+      }
+      const msgObj =
+        body.message && typeof body.message === "object" ? body.message : null;
+      return {
+        ok: true,
+        status: res.status,
+        message: msgObj,
+        delivered: body.delivered,
+        delivery_method: body.delivery_method,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: null,
+        reason: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async forwardMeshCallAction(
+    nodeId: string,
+    remoteMessageId: number,
+    action: "approve" | "hangup",
+    reason?: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    message: { id?: number; status?: string; reply?: string | null } | null;
+    delivered?: boolean;
+    delivery_method?: string;
+    reason?: string;
+  }> {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: null, reason: "remote node not found" };
+    }
+    if (!session.connected) {
+      return {
+        ok: false,
+        status: 503,
+        message: null,
+        reason: `远程节点「${session.hostname}」已断线`,
+      };
+    }
+    try {
+      const res = await this.fetchImpl(
+        `${session.baseUrl}/api/federation/mesh/calls/${remoteMessageId}/${action}`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(10_000),
+          headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify(reason ? { reason } : {}),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: { id?: number; status?: string; reply?: string | null } | string;
+        delivered?: boolean;
+        delivery_method?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: null,
+          reason:
+            typeof body.message === "string"
+              ? body.message
+              : `远程通话操作失败 (${res.status})`,
+        };
+      }
+      return {
+        ok: true,
+        status: res.status,
+        message: body.message && typeof body.message === "object" ? body.message : null,
+        delivered: body.delivered,
+        delivery_method: body.delivery_method,
+      };
     } catch (err) {
       return {
         ok: false,

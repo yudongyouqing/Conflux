@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import type { AgentThread, TakeoverMode } from "@conflux/shared";
 import { getLiveEventSeq, subscribeLiveEvents } from "../../core/event-bus.js";
-import { askThread } from "../../core/messages.js";
+import { approvePendingCall, askThread, hangupCall } from "../../core/messages.js";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
 import { getThread, listThreads } from "../../core/threads/store.js";
@@ -25,7 +25,7 @@ import {
 } from "../../core/federation/types.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { logger } from "../../log.js";
-import { WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
 const FEDERATION_EVENT_TYPES = new Set([
   "thread.updated",
@@ -36,6 +36,7 @@ const FEDERATION_EVENT_TYPES = new Set([
   "thread.elicitation.requested",
   "thread.elicitation.resolved",
   "git.dirty",
+  "peer.message",
 ]);
 
 function isLoopback(ip: string): boolean {
@@ -313,17 +314,35 @@ export function registerFederationRoutes(
   );
 
   app.post<{
-    Body: { from_thread?: string; to_thread: string; question: string; context?: string | null };
+    Body: {
+      from_thread?: string;
+      from_name?: string | null;
+      from_host?: string | null;
+      to_thread: string;
+      question: string;
+      context?: string | null;
+      trace_id?: string | null;
+      hop_count?: number;
+    };
   }>("/api/federation/mesh/calls", async (req, reply) => {
-    if (!req.body?.to_thread?.trim() || !req.body?.question?.trim()) {
+    const rawTarget = req.body?.to_thread?.trim() ?? "";
+    if (!rawTarget || !req.body?.question?.trim()) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: "to_thread and question are required" });
+    }
+    if (rawTarget.startsWith("remote::")) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "禁止跨节点递归转发远程呼叫" });
     }
     try {
       const result = await askThread(db, {
         from_thread: req.body.from_thread?.trim() || "federation-peer",
-        to_thread: req.body.to_thread.trim(),
+        from_name: req.body.from_name ?? null,
+        from_host: req.body.from_host ?? null,
+        to_thread: rawTarget,
         question: req.body.question,
         context: req.body.context ?? null,
+        trace_id: req.body.trace_id ?? null,
+        hop_count: typeof req.body.hop_count === "number" ? req.body.hop_count : undefined,
+        threadManager: manager,
       });
       return reply.code(201).send(result);
     } catch (err) {
@@ -332,6 +351,35 @@ export function registerFederationRoutes(
       return reply.code(status).send({ code: "BAD_REQUEST", message: (err as Error).message });
     }
   });
+
+  app.post<{ Params: { id: string } }>("/api/federation/mesh/calls/:id/approve", async (req, reply) => {
+    try {
+      const result = await approvePendingCall(db, resourceId(req.params.id), {
+        threadManager: manager,
+      });
+      return reply.send(result);
+    } catch (err) {
+      const status = (err as { statusCode?: number }).statusCode ?? 500;
+      return reply.code(status).send({ code: "BAD_REQUEST", message: (err as Error).message });
+    }
+  });
+
+  app.post<{ Params: { id: string }; Body: { reason?: string } }>(
+    "/api/federation/mesh/calls/:id/hangup",
+    async (req, reply) => {
+      try {
+        const message = hangupCall(
+          db,
+          resourceId(req.params.id),
+          req.body?.reason?.trim() || "已由远端用户手动挂断",
+        );
+        return reply.send({ message });
+      } catch (err) {
+        const status = (err as { statusCode?: number }).statusCode ?? 500;
+        return reply.code(status).send({ code: "BAD_REQUEST", message: (err as Error).message });
+      }
+    },
+  );
 
   // ---- Local-side federation settings & discovery controls ----
   // These mutate machine-local config / drive the local aggregator, so they

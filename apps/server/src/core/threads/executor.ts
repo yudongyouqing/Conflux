@@ -109,6 +109,7 @@ import { compactAgyConversation, readAgyCliUsage, type AgyCliUsage } from "../ma
 import { acpAdapter, antigravityAdapter } from "../managed-acp/adapter.js";
 import { resolveRuntimeExecutable, type ThreadLaunchSpec } from "../runtime-env.js";
 import { collectIncrementalPinnedMemory, publishContext } from "../context.js";
+import { completeLinkedMessageReply } from "../messages.js";
 import {
   getDiscoveredDefaultEffort,
   getDiscoveredDefaultModel,
@@ -5877,12 +5878,7 @@ export class ThreadManager {
       // Reply linked message if this run came from a cross-thread ask, room summon, or workflow step.
       if (updatedRun.message_id !== null) {
         const reply = replyTextFor(state, finalText, errorCode);
-        this.db
-          .prepare(
-            `UPDATE messages SET reply = ?, status = 'replied', replied_at = ?
-             WHERE id = ? AND status IN ('pending', 'seen')`,
-          )
-          .run(reply, nowIso(), updatedRun.message_id);
+        completeLinkedMessageReply(this.db, updatedRun.message_id, reply);
       }
       this.notifyFinalized(updatedRun, state, finalText, errorCode, structuredOutput);
     }

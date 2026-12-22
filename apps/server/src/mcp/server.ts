@@ -28,16 +28,20 @@ import { isThreadCurrentlyLive } from "../core/graph.js";
 import {
   askThread,
   checkInbox,
+  recordRemoteDelegationEdge,
   replyMessage,
   waitForMessageOutcome,
 } from "../core/messages.js";
 import { onWorkflowStepMessageCompleted } from "../core/workflows.js";
 import { publishLiveEvent } from "../core/event-bus.js";
 import {
+  buildDelegatedPrompt,
   cancelDelegation,
   delegateTask,
   getDelegationResult,
 } from "../core/delegation.js";
+import { getFederationAggregator } from "../core/federation/registry.js";
+import { computeThreadLive } from "../core/threads/live.js";
 import { resolveMicaExecutable } from "../core/runtime-env.js";
 import {
   createDefaultMicaRunner,
@@ -206,14 +210,28 @@ function resolvePeerTarget(db: DB, rawTarget: string): string {
   const direct = getThread(db, key);
   if (direct) return direct.id;
 
-  const all = listThreads(db);
-  const byExtId = all.find((t) => t.external_session_id === key);
+  const aggregator = getFederationAggregator(db);
+  const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+  const directRemote = remoteThreads.find((t) => t.id === key);
+  if (directRemote) return directRemote.id;
+
+  const allLocal = listThreads(db);
+  const byExtId = allLocal.find((t) => t.external_session_id === key);
   if (byExtId) return byExtId.id;
+  const byRemoteRaw = remoteThreads.filter(
+    (t) => t.remote_thread_id === key || t.external_session_id === key,
+  );
+  if (byRemoteRaw.length === 1) return byRemoteRaw[0].id;
 
   const lower = key.toLowerCase();
-  const byName = all.filter((t) => t.name.toLowerCase() === lower && isThreadCurrentlyLive(t));
-  if (byName.length === 1) return byName[0].id;
-  const anyByName = all.filter((t) => t.name.toLowerCase() === lower);
+  const combinedLive = [
+    ...allLocal.filter((t) => isThreadCurrentlyLive(t)),
+    ...remoteThreads.filter((t) => t.live ?? computeThreadLive(t)),
+  ];
+  const byLiveName = combinedLive.filter((t) => t.name.toLowerCase() === lower);
+  if (byLiveName.length === 1) return byLiveName[0].id;
+
+  const anyByName = [...allLocal, ...remoteThreads].filter((t) => t.name.toLowerCase() === lower);
   if (anyByName.length === 1) return anyByName[0].id;
 
   return key;
@@ -291,7 +309,7 @@ export function createMcpServer(
       try {
         touchHeartbeat();
         const nowMs = Date.now();
-        let peers = listThreads(db).map((t) => ({
+        const localPeers = listThreads(db).map((t) => ({
           id: t.id,
           name: t.name,
           host: t.host,
@@ -302,9 +320,27 @@ export function createMcpServer(
           incoming_call_mode: t.incoming_call_mode,
           external_session_id: t.external_session_id ?? null,
           mica_pane_id: t.mica_pane_id ?? null,
+          remote_node_id: null as string | null,
           live: isThreadCurrentlyLive(t, nowMs),
           is_self: t.id === currentThreadId,
         }));
+        const aggregator = getFederationAggregator(db);
+        const remotePeers = (aggregator ? aggregator.getRemoteThreads() : []).map((t) => ({
+          id: t.id,
+          name: t.name,
+          host: t.host,
+          workdir: t.workdir,
+          runtime: t.runtime,
+          kind: t.kind,
+          state: t.state,
+          incoming_call_mode: t.incoming_call_mode,
+          external_session_id: t.external_session_id ?? null,
+          mica_pane_id: null,
+          remote_node_id: t.remote_node_id ?? null,
+          live: t.live ?? computeThreadLive(t, { nowMs }),
+          is_self: false,
+        }));
+        let peers = [...localPeers, ...remotePeers];
         if (!args.include_offline) {
           peers = peers.filter((p) => p.live);
         }
@@ -527,6 +563,11 @@ export function createMcpServer(
         .describe("Existing delegated worker thread id to send a delta rework prompt to"),
       name: z.string().max(120).optional().describe("Optional display name for the worker thread"),
       model: z.string().max(200).optional().describe("Optional model override for the worker"),
+      remote_node_id: z
+        .string()
+        .max(120)
+        .optional()
+        .describe("Optional connected Tailscale/LAN federation node_id to spawn the delegated worker on a remote host"),
       wait_seconds: z
         .number()
         .int()
@@ -538,6 +579,57 @@ export function createMcpServer(
     async (args) => {
       try {
         touchHeartbeat();
+        const remoteNodeId = args.remote_node_id?.trim();
+        if (remoteNodeId) {
+          const aggregator = getFederationAggregator(db);
+          if (!aggregator) {
+            throw Object.assign(new Error("联邦服务未启用，无法委派到远程节点"), { statusCode: 503 });
+          }
+          const caller = getThread(db, currentThreadId);
+          const mode = args.mode ?? "implement";
+          const approvalMode = args.approval_mode ?? caller?.approval_mode ?? "ask";
+          const guardedPrompt = buildDelegatedPrompt(
+            args.brief,
+            mode,
+            caller?.name || currentThreadId,
+          );
+          const created = await aggregator.createRemoteThread(remoteNodeId, {
+            runtime: args.runtime,
+            workdir: args.cwd,
+            name: args.name,
+            model: args.model,
+            use_worktree: args.use_worktree ?? false,
+            approval_mode: approvalMode,
+            initial_prompt: guardedPrompt,
+            origin: "delegated",
+            read_only: mode === "read_only",
+          });
+          if (!created.ok) {
+            throw Object.assign(
+              new Error(created.message || "在远程节点创建委派 Worker 失败"),
+              { statusCode: created.status || 502 },
+            );
+          }
+          const edgeMsg = recordRemoteDelegationEdge(db, {
+            from_thread: currentThreadId,
+            to_thread: created.thread.id,
+            remote_node_id: remoteNodeId,
+            remote_to_name: created.thread.name,
+            remote_to_host: created.thread.host,
+            brief: args.brief,
+          });
+          return ok({
+            thread_id: created.thread.id,
+            run_id: null,
+            status: "running",
+            worktree_path: created.thread.worktree_path,
+            worktree_branch: created.thread.worktree_branch,
+            mode,
+            approval_mode: approvalMode,
+            message_id: edgeMsg.id,
+            remote_node_id: remoteNodeId,
+          });
+        }
         const manager = resolveThreadManager();
         const res = await delegateTask(db, manager, currentThreadId, {
           runtime: args.runtime,

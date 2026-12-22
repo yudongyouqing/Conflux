@@ -7,7 +7,7 @@ import {
   approvePendingCall,
   askThread,
   checkInbox,
-  hangupCall,
+  hangupCallAsync,
   listMessages,
   replyMessage,
 } from "../../core/messages.js";
@@ -19,7 +19,6 @@ import {
 } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
-import { getFederationAggregator } from "../../core/federation/registry.js";
 import { isLoopbackAddress } from "../../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
 import {
@@ -98,40 +97,30 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   }>("/mesh/calls", async (req, reply) => {
     const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
     const toThread = req.body?.to_thread ?? "";
-    // Remote-federation targets are forwarded to the owning node instead of
-    // being resolved against the local thread registry.
-    if (toThread.startsWith("remote::")) {
-      const aggregator = getFederationAggregator(db);
-      if (!aggregator) return sendHttpError(reply, 503, "federation unavailable");
-      const forwarded = await aggregator.forwardMeshCall(toThread, {
-        from_thread: from,
-        question: req.body?.question ?? "",
-        context: req.body?.context ?? null,
-      });
-      if (!forwarded.ok) {
-        return sendHttpError(reply, forwarded.status, forwarded.reason ?? "远程呼叫转发失败");
-      }
-      return reply.code(201).send(forwarded.message);
-    }
     const result = await askThread(db, {
       from_thread: from,
       to_thread: toThread,
       question: req.body?.question ?? "",
       context: req.body?.context ?? null,
+      threadManager: ctx.threadManager,
     });
     return reply.code(201).send(result);
   });
 
   app.post<{ Params: { id: string } }>("/mesh/calls/:id/approve", async (req, reply) => {
-    const result = await approvePendingCall(db, resourceId(req.params.id));
+    const result = await approvePendingCall(db, resourceId(req.params.id), {
+      threadManager: ctx.threadManager,
+    });
     return reply.send(result);
   });
 
   app.post<{ Params: { id: string }; Body: { reason?: string } }>(
     "/mesh/calls/:id/hangup",
     async (req, reply) => {
-      const message = await write(() =>
-        hangupCall(db, resourceId(req.params.id), req.body?.reason?.trim() || "已由用户手动挂断"),
+      const message = await hangupCallAsync(
+        db,
+        resourceId(req.params.id),
+        req.body?.reason?.trim() || "已由用户手动挂断",
       );
       return reply.send({ message });
     },
@@ -217,7 +206,7 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
         updateThread(db, req.params.id, { incoming_call_mode: mode }),
       );
       if (!updated) return sendHttpError(reply, 404, "thread not found");
-      const manager = getThreadManager();
+      const manager = ctx.threadManager ?? getThreadManager();
       const decorated = manager ? manager.decorateThread(updated) : updated;
       publishLiveEvent({
         type: "thread.updated",
