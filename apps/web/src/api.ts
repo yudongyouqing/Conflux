@@ -118,6 +118,7 @@ import {
   type ThreadSdkConfig,
   type ThreadSettingsSource,
   type ThreadAuthInfoResponse,
+  type TurnSkillReference,
   type ThreadAuthLoginResponse,
   type ThreadCodexConfigResponse,
   type ThreadCodexPluginsResponse,
@@ -558,6 +559,8 @@ export const api = {
       room_id?: number | null;
       /** References to images already uploaded through `uploadThreadAttachment`. */
       attachments?: PromptAttachment[];
+      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex `$skill`). */
+      skills?: TurnSkillReference[];
     },
   ) =>
     request<{ run: ThreadRun | null; steered?: boolean }>(`/threads/${id}/prompt`, {
