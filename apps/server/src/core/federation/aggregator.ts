@@ -136,6 +136,13 @@ export class FederationAggregator {
     this.sessions.clear();
   }
 
+  /** Restart peer probing cleanly after settings and DB state are wiped. */
+  restart(): void {
+    this.stop();
+    this.stopped = false;
+    this.start();
+  }
+
   refreshDiscovery(): void {
     this.pruneRemovedPeers();
     this.prober?.refreshNow();

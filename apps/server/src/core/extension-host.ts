@@ -1128,6 +1128,19 @@ export class ExtensionHost {
 
   // -- teardown ------------------------------------------------------------------
 
+  /** Stop all active plugin workers and clear runtime state while keeping the host reusable. */
+  async resetAll(): Promise<void> {
+    if (this.disposed) return;
+    for (const pluginId of [...this.activePlugins.keys()]) {
+      this.unregisterPluginTools(pluginId);
+      this.activePlugins.delete(pluginId);
+    }
+    this.crashStates.clear();
+    const slots = [...this.workers.values()];
+    this.workers.clear();
+    await Promise.all(slots.map((slot) => this.killSlot(slot)));
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;

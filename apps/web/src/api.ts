@@ -255,6 +255,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(patch),
     }),
+  resetAllSettingsAndStorage: () =>
+    request<{ ok: true; cleared_tables: number; cleared_paths: number }>("/settings/reset-all", {
+      method: "POST",
+      body: JSON.stringify({ confirm: "RESET_ALL" }),
+    }),
 
   // MCP Mesh Calls & Per-node Incoming Policy
   listMeshCalls: (status: "active" | "history" | "all" = "all", limit = 100) =>
