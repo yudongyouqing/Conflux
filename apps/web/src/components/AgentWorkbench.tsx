@@ -21,6 +21,7 @@ import {
   type ProjectFileMatch,
   type PromptAttachment,
   type RuntimeId,
+  type SlashCommandItem,
   type ThreadApproval,
   type ThreadCheckpoint,
   type ThreadEvent,
@@ -58,6 +59,13 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import {
+  buildCodexSkillOptions,
+  collectCodexTurnSkills,
+  extractDollarSkillTrigger,
+  filterCodexSkillOptions,
+  insertDollarSkillToken,
+} from "../codex-skills";
 import {
   activeStreams,
   clearPromptSuggestion,
@@ -1662,6 +1670,10 @@ export function AgentWorkbench({
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
+  // $ Codex native skill autocomplete (anywhere in prompt, sends UserInput { type: "skill" })
+  const [dollarSkillQuery, setDollarSkillQuery] = useState<string | null>(null);
+  const [dollarSkillActiveIdx, setDollarSkillActiveIdx] = useState(0);
+
   // Fork & Handoff modal state
   const [forkRuntime, setForkRuntime] = useState<RuntimeId>("claude");
   const [forkModel, setForkModel] = useState("");
@@ -1693,6 +1705,8 @@ export function AgentWorkbench({
     setActionError(null);
     setActionNotice(null);
     setSlashQuery(null);
+    setDollarSkillQuery(null);
+    setDollarSkillActiveIdx(0);
     setAtQuery(null);
     setPeerTargetId(null);
     setAttachPeerDiff(false);
@@ -1713,6 +1727,7 @@ export function AgentWorkbench({
   const timelineRef = useRef<HTMLDivElement>(null);
   const modelSelectRef = useRef<HTMLButtonElement>(null);
   const slashPopoverRef = useRef<HTMLDivElement>(null);
+  const dollarSkillPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
   // Use the already-loaded thread entry from `allThreads` immediately on switch
@@ -1777,6 +1792,12 @@ export function AgentWorkbench({
     const active = slashPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
     active?.scrollIntoView?.({ block: "nearest" });
   }, [slashQuery, slashActiveIdx]);
+
+  useEffect(() => {
+    if (dollarSkillQuery === null) return;
+    const active = dollarSkillPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [dollarSkillQuery, dollarSkillActiveIdx]);
 
   useEffect(() => {
     if (atQuery === null) return;
@@ -1971,16 +1992,46 @@ export function AgentWorkbench({
       .map((entry) => entry.cmd);
   }, [commandsQuery.data?.commands, onAskSideQuestion, slashQuery]);
 
+  const codexSkillOptions = useMemo(
+    () =>
+      thread?.runtime === "codex"
+        ? buildCodexSkillOptions(commandsQuery.data?.commands ?? [])
+        : [],
+    [commandsQuery.data?.commands, thread?.runtime],
+  );
+
+  const dollarSkillMatches = useMemo(() => {
+    if (dollarSkillQuery === null || thread?.runtime !== "codex") return [];
+    return filterCodexSkillOptions(codexSkillOptions, dollarSkillQuery);
+  }, [codexSkillOptions, dollarSkillQuery, thread?.runtime]);
+
+  useEffect(() => {
+    if (dollarSkillActiveIdx >= dollarSkillMatches.length) {
+      setDollarSkillActiveIdx(0);
+    }
+  }, [dollarSkillActiveIdx, dollarSkillMatches.length]);
+
   const handlePromptChange = (val: string) => {
     setPrompt(val);
     const slashMatch = /^\/([^\s]*)$/.exec(val);
     if (slashMatch) {
       setSlashQuery(slashMatch[1]);
       setSlashActiveIdx(0);
+      setDollarSkillQuery(null);
       setAtQuery(null);
       return;
     }
     setSlashQuery(null);
+    if (thread?.runtime === "codex") {
+      const dollarMatch = extractDollarSkillTrigger(val);
+      if (dollarMatch !== null) {
+        setDollarSkillQuery(dollarMatch);
+        setDollarSkillActiveIdx(0);
+        setAtQuery(null);
+        return;
+      }
+    }
+    setDollarSkillQuery(null);
     const match = /(?:^|\s)@([^\s@]*)$/.exec(val);
     if (match) {
       setAtQuery(match[1]);
@@ -1989,12 +2040,21 @@ export function AgentWorkbench({
     }
   };
 
-  const insertSlashCommand = (cmdName: string) => {
-    // First Enter/Tab/click strictly inserts `/cmd ` and closes the popover;
-    // pressing Enter a second time executes to prevent accidental misfires.
-    setPrompt(`/${cmdName} `);
+  const insertSlashCommand = (cmd: Pick<SlashCommandItem, "name" | "source" | "skill_path">) => {
+    // First Enter/Tab/click strictly inserts `/cmd ` (or `$skill ` on Codex) and
+    // closes the popover; pressing Enter a second time executes to prevent accidental misfires.
+    const prefix =
+      thread?.runtime === "codex" && cmd.source === "skill" && cmd.skill_path ? "$" : "/";
+    setPrompt(`${prefix}${cmd.name} `);
     setSlashQuery(null);
     setSlashActiveIdx(0);
+    textareaRef.current?.focus();
+  };
+
+  const insertDollarSkill = (skillName: string) => {
+    setPrompt((prev) => insertDollarSkillToken(prev, skillName));
+    setDollarSkillQuery(null);
+    setDollarSkillActiveIdx(0);
     textareaRef.current?.focus();
   };
 
@@ -2173,6 +2233,7 @@ export function AgentWorkbench({
         if (activeThreadIdRef.current === targetThreadId) {
           setPastedTexts([]);
           setPrompt("");
+          setDollarSkillQuery(null);
           setAtQuery(null);
           setPeerTargetId(null);
           setAttachPeerDiff(false);
@@ -2300,6 +2361,10 @@ export function AgentWorkbench({
       } else if (mode === "steer") {
         await api.steerThread(threadId, trimmed);
       } else {
+        const turnSkills =
+          thread?.runtime === "codex"
+            ? collectCodexTurnSkills(trimmed, codexSkillOptions)
+            : [];
         if (attachmentsToSend.length > 0) {
           // Upload each image first; the prompt then carries only the stored
           // references, so the image bytes are sent exactly once.
@@ -2318,6 +2383,7 @@ export function AgentWorkbench({
               prompt: trimmed,
               delivery_mode: mode,
               attachments: uploaded,
+              ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
             });
           } catch (err) {
             // Nothing was sent, so the uploads are orphans on the server: release them.
@@ -2328,7 +2394,11 @@ export function AgentWorkbench({
             throw err;
           }
         } else {
-          await api.sendPrompt(targetThreadId, { prompt: trimmed, delivery_mode: mode });
+          await api.sendPrompt(targetThreadId, {
+            prompt: trimmed,
+            delivery_mode: mode,
+            ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
+          });
         }
       }
       const sentIds = new Set(attachmentsToSend.map((item) => item.localId));
@@ -2337,6 +2407,7 @@ export function AgentWorkbench({
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
         setPastedTexts([]);
         setPrompt("");
+        setDollarSkillQuery(null);
         setAtQuery(null);
       }
       invalidateThread();
@@ -3049,7 +3120,7 @@ export function AgentWorkbench({
                   type="button"
                   data-testid={`slash-cmd-option-${cmd.name}`}
                   data-active={idx === slashActiveIdx ? "true" : undefined}
-                  onClick={() => insertSlashCommand(cmd.name)}
+                  onClick={() => insertSlashCommand(cmd)}
                   className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
                     idx === slashActiveIdx
                       ? "bg-tile-active text-ink"
@@ -3058,7 +3129,11 @@ export function AgentWorkbench({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 font-mono">
-                      <span className="font-semibold text-ink">/{cmd.name}</span>
+                      <span className="font-semibold text-ink">
+                        {thread.runtime === "codex" && cmd.source === "skill" && cmd.skill_path
+                          ? `$${cmd.name}`
+                          : `/${cmd.name}`}
+                      </span>
                       {cmd.argument_hint && (
                         <span className="text-2xs text-ink-faint">{cmd.argument_hint}</span>
                       )}
@@ -3085,6 +3160,39 @@ export function AgentWorkbench({
                         : cmd.source === "plugin"
                           ? "插件"
                           : "原生"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {dollarSkillQuery !== null && dollarSkillMatches.length > 0 && (
+            <div
+              ref={dollarSkillPopoverRef}
+              data-testid="codex-skill-popover"
+              className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
+            >
+              {dollarSkillMatches.map((skill, idx) => (
+                <button
+                  key={`${skill.name}-${skill.path}`}
+                  type="button"
+                  data-testid={`codex-skill-option-${skill.name}`}
+                  data-active={idx === dollarSkillActiveIdx ? "true" : undefined}
+                  onClick={() => insertDollarSkill(skill.name)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    idx === dollarSkillActiveIdx
+                      ? "bg-tile-active text-ink"
+                      : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <span className="font-semibold text-ink">${skill.name}</span>
+                    </div>
+                    <div className="truncate text-2xs text-ink-faint">{skill.description}</div>
+                  </div>
+                  <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.2 font-mono text-2xs text-info">
+                    {skill.scope === "project" ? "项目 Skill" : "Skill"}
                   </span>
                 </button>
               ))}
@@ -3429,11 +3537,36 @@ export function AgentWorkbench({
                   if (e.key === "Enter" || e.key === "Tab") {
                     e.preventDefault();
                     const picked = slashMatches[Math.min(slashActiveIdx, slashMatches.length - 1)];
-                    if (picked) insertSlashCommand(picked.name);
+                    if (picked) insertSlashCommand(picked);
                     return;
                   }
                   if (e.key === "Escape") {
                     setSlashQuery(null);
+                    return;
+                  }
+                }
+                if (dollarSkillQuery !== null && dollarSkillMatches.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setDollarSkillActiveIdx((i) => (i + 1) % dollarSkillMatches.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setDollarSkillActiveIdx(
+                      (i) => (i - 1 + dollarSkillMatches.length) % dollarSkillMatches.length,
+                    );
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    const picked =
+                      dollarSkillMatches[Math.min(dollarSkillActiveIdx, dollarSkillMatches.length - 1)];
+                    if (picked) insertDollarSkill(picked.name);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    setDollarSkillQuery(null);
                     return;
                   }
                 }
@@ -3482,7 +3615,9 @@ export function AgentWorkbench({
                       ? "发送消息到外部终端 MCP 收件箱..."
                       : isBusy
                         ? "输入 Steer 纠偏指令或排队消息..."
-                        : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
+                        : thread.runtime === "codex"
+                          ? "输入编码指令... ($ 调用 Skill，@ 呼叫同伴或检索文件，Enter 发送)"
+                          : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
               }
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />

@@ -1919,11 +1919,20 @@ export function registerThreadRoutes(
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
     const manager = ctx.threadManager;
-    const liveRuntimeCommands = manager ? await manager.listLiveRuntimeCommands(thread.id) : [];
+    const [liveRuntimeCommands, liveRuntimeSkills] = await Promise.all([
+      manager ? manager.listLiveRuntimeCommands(thread.id) : Promise.resolve([]),
+      manager && thread.runtime === "codex"
+        ? manager
+            .listThreadRuntimeSkills(thread.id)
+            .then((res) => (res.supported ? res.skills : undefined))
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
     return reply.send(
       listThreadSlashCommands(db, thread, {
         homeDir: opts.homeDir,
         liveRuntimeCommands,
+        liveRuntimeSkills,
       }),
     );
   });

@@ -2139,6 +2139,8 @@ export interface SlashCommandItem {
   argument_hint?: string;
   source: SlashCommandSource;
   scope?: SkillScope | null;
+  /** Absolute SKILL.md path when backed by a local or runtime skill (used by Codex `$skill`). */
+  skill_path?: string | null;
   native_rpc?: boolean;
   /** Contributing plugin id (present when source is "plugin"). */
   plugin_id?: string | null;

@@ -93,8 +93,64 @@ test("listThreadSlashCommands merges live runtime commands, enabled scoped skill
     );
     const codexCompact = codexRes.commands.find((c) => c.name === "compact")!;
     assert.equal(codexCompact.native_rpc, true);
-    assert.equal(codexRes.commands.some((c) => c.name === "codex-bench"), true);
+    const codexBench = codexRes.commands.find((c) => c.name === "codex-bench");
+    assert.ok(codexBench);
+    assert.equal(codexBench.skill_path, join(home, ".codex", "skills", "codex-bench", "SKILL.md"));
     assert.equal(codexRes.commands.some((c) => c.name === "proj-a-audit"), false);
+
+    // Live Codex runtime skills supplement disk discovery, respect runtime disabled state,
+    // and attach skill_path without clobbering native RPC built-ins of the same name.
+    const codexLiveRes = listThreadSlashCommands(
+      db,
+      { id: "thr-codex", runtime: "codex", project_id: idA, workdir: projA },
+      {
+        homeDir: home,
+        liveRuntimeSkills: [
+          {
+            name: "codex-bench",
+            description: "Disabled in live Codex config",
+            path: join(home, ".codex", "skills", "codex-bench", "SKILL.md"),
+            scope: "user",
+            enabled: false,
+          },
+          {
+            name: "system-debug",
+            description: "Codex system skill",
+            path: join(home, ".codex", "skills", ".system", "system-debug", "SKILL.md"),
+            scope: "system",
+            enabled: true,
+          },
+          {
+            name: "review",
+            description: "Custom review skill",
+            path: join(projA, ".codex", "skills", "review", "SKILL.md"),
+            scope: "repo",
+            enabled: true,
+          },
+        ],
+      },
+    );
+    assert.equal(
+      codexLiveRes.commands.some((c) => c.name === "codex-bench"),
+      false,
+      "live-disabled Codex skills must be hidden",
+    );
+    const sysSkill = codexLiveRes.commands.find((c) => c.name === "system-debug");
+    assert.ok(sysSkill);
+    assert.equal(sysSkill.source, "skill");
+    assert.equal(sysSkill.scope, "global");
+    assert.equal(
+      sysSkill.skill_path,
+      join(home, ".codex", "skills", ".system", "system-debug", "SKILL.md"),
+    );
+    const reviewCmd = codexLiveRes.commands.find((c) => c.name === "review");
+    assert.ok(reviewCmd);
+    assert.equal(reviewCmd.native_rpc, true, "native /review RPC must be preserved");
+    assert.equal(
+      reviewCmd.skill_path,
+      join(projA, ".codex", "skills", "review", "SKILL.md"),
+      "colliding $review skill_path must still be attached",
+    );
 
     // Antigravity / generic ACP runtimes have no native compaction RPC:
     // autocomplete must not advertise /compact there.
