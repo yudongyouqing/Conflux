@@ -228,7 +228,10 @@ describe("Slice 3: LiveMeshGraph Graph-as-Swarm upgrades", () => {
     assert.deepEqual(entered, ["remote::mac-1::worker-1"]);
 
     // Click edge pill -> right drawer renders BOTH chronological messages on A <-> B edge.
-    fireEvent.click(view.getByTestId("mesh-edge-pill-201"));
+    const edgePill = view.getByTestId("mesh-edge-pill-201");
+    assert.equal(edgePill.getAttribute("role"), "button");
+    assert.equal(edgePill.getAttribute("tabindex"), "0");
+    fireEvent.keyDown(edgePill, { key: "Enter" });
     assert.ok(view.getByTestId("edge-stream-item-201"));
     assert.ok(view.getByTestId("edge-stream-item-202"));
 

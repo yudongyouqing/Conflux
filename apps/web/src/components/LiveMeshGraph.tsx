@@ -386,6 +386,18 @@ export function LiveMeshGraph({
     return nodeById.get(id)?.name || fallback || id.slice(0, 8);
   };
 
+  const dirBasename = (dirPath: string) => {
+    const parts = dirPath.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || dirPath;
+  };
+
+  const callStatusLabel = (status: string) => {
+    if (status === "awaiting_approval") return "待放行";
+    if (status === "replied") return "已回复";
+    if (status === "cancelled") return "已挂断";
+    return "处理中";
+  };
+
   const awaitingCount = activeCalls.filter((c) => c.status === "awaiting_approval").length;
 
   return (
@@ -396,17 +408,21 @@ export function LiveMeshGraph({
       {/* Top Bar: Status + Graph / Board Toggle */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line bg-paper px-4">
         <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
-          <strong className="whitespace-nowrap text-[13px] font-semibold text-ink">
-            实时会话图谱
-          </strong>
-          <span className="rounded bg-success-soft px-1.5 py-0.5 font-mono text-2xs text-success">
+          <h1 className="m-0 whitespace-nowrap text-[13px] font-semibold text-ink">
+            {viewMode === "board" ? "协作消息流" : "实时会话图谱"}
+          </h1>
+          <span className="rounded bg-success-soft px-1.5 py-0.5 font-mono text-2xs tabular-nums text-success">
             {liveNodes.length} 在线
           </span>
-          <span className="rounded bg-info-soft px-1.5 py-0.5 font-mono text-2xs text-info">
+          <span
+            className={`rounded px-1.5 py-0.5 font-mono text-2xs tabular-nums ${
+              activeCalls.length > 0 ? "bg-info-soft text-info" : "bg-tile text-ink-faint"
+            }`}
+          >
             {activeCalls.length} 活跃流
           </span>
           {awaitingCount > 0 && (
-            <span className="rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs text-warning">
+            <span className="rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs tabular-nums text-warning">
               {awaitingCount} 待放行
             </span>
           )}
@@ -497,12 +513,15 @@ export function LiveMeshGraph({
                       {h.dirs.map((d) => (
                         <div
                           key={`${h.host}:${d.dirPath}`}
-                          className="pointer-events-none absolute rounded-lg border border-line bg-rail/45 px-2.5 py-1.5"
+                          className="pointer-events-none absolute rounded-lg bg-rail/55 px-2.5 py-1.5"
                           style={{ left: d.x, top: d.y, width: d.w, height: d.h }}
                         >
-                          <div className="flex items-center gap-1.5 truncate font-mono text-2xs text-ink-faint">
-                            <Folder className="h-3 w-3 shrink-0" />
-                            <span className="truncate">{d.dirPath}</span>
+                          <div
+                            title={d.dirPath}
+                            className="pointer-events-auto flex items-center gap-1.5 truncate text-2xs font-medium text-ink-muted"
+                          >
+                            <Folder className="h-3 w-3 shrink-0 text-ink-faint" />
+                            <span className="truncate">{dirBasename(d.dirPath)}</span>
                           </div>
                         </div>
                       ))}
@@ -622,12 +641,22 @@ export function LiveMeshGraph({
                       <div
                         key={`pill-${bundle.key}`}
                         data-testid={`mesh-edge-pill-${displayCall.id}`}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`查看协作数据流：${displayCall.question.slice(0, 32)}`}
                         onClick={() => {
                           setSelectedCallId(displayCall.id);
                           setDrawerReversed(false);
                         }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedCallId(displayCall.id);
+                            setDrawerReversed(false);
+                          }
+                        }}
                         style={{ left: mx, top: my }}
-                        className={`absolute z-10 inline-flex -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-2.5 py-1 text-2xs shadow-raised transition-colors hover:border-ink ${
+                        className={`absolute z-10 inline-flex min-h-6 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-2.5 py-1 text-2xs shadow-raised transition-colors hover:border-ink ${
                           isWaiting
                             ? "border-warning"
                             : bundle.hasActive
@@ -744,12 +773,9 @@ export function LiveMeshGraph({
                                   委派
                                 </span>
                               )}
-                              <span className="truncate">
-                                {node.worktree_branch ||
-                                  (node.external_session_id || node.id)
-                                    .replace(/^remote::[^:]+::/, "")
-                                    .slice(0, 12)}
-                              </span>
+                              {node.worktree_branch && (
+                                <span className="truncate">{node.worktree_branch}</span>
+                              )}
                             </div>
 
                             <div className="mt-2 flex items-center justify-between gap-1.5 border-t border-line pt-2">
@@ -787,7 +813,7 @@ export function LiveMeshGraph({
                                     e.stopPropagation();
                                     onEnterWorkspace(node.id);
                                   }}
-                                  className="h-6 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                                  className="h-6 rounded-md bg-tile px-2 text-2xs font-medium text-ink-muted transition-colors group-hover:bg-accent group-hover:text-on-accent hover:bg-accent-deep hover:text-on-accent"
                                 >
                                   进入 →
                                 </button>
@@ -852,11 +878,22 @@ export function LiveMeshGraph({
                         <div
                           key={call.id}
                           data-testid={`board-call-${call.id}`}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`查看 ${displayName(call.from_session, call.from_name)} 给 ${displayName(call.to_session, call.to_name)} 的消息：${call.question.slice(0, 40)}`}
                           onClick={() => {
                             setSelectedCallId(call.id);
                             setDrawerReversed(false);
                           }}
-                          className="cursor-pointer space-y-2 py-3.5 transition-colors hover:bg-tile/35 px-2.5 rounded-lg"
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedCallId(call.id);
+                              setDrawerReversed(false);
+                            }
+                          }}
+                          className="cursor-pointer space-y-2 rounded-lg px-2.5 py-3.5 transition-colors hover:bg-tile/35"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
                             <div className="flex min-w-0 items-center gap-1.5">
@@ -873,7 +910,7 @@ export function LiveMeshGraph({
                                   e.stopPropagation();
                                   if (fromNode) onEnterWorkspace(fromNode.id);
                                 }}
-                                className={`font-semibold text-ink ${fromNode ? "hover:underline" : "cursor-default"}`}
+                                className={`inline-flex min-h-6 items-center font-semibold text-ink ${fromNode ? "hover:underline" : "cursor-default"}`}
                               >
                                 {displayName(call.from_session, call.from_name)}
                               </button>
@@ -891,7 +928,7 @@ export function LiveMeshGraph({
                                   e.stopPropagation();
                                   if (toNode) onEnterWorkspace(toNode.id);
                                 }}
-                                className={`font-semibold text-accent ${toNode ? "hover:underline" : "cursor-default"}`}
+                                className={`inline-flex min-h-6 items-center font-semibold text-accent ${toNode ? "hover:underline" : "cursor-default"}`}
                               >
                                 @{displayName(call.to_session, call.to_name)}
                               </button>
@@ -989,45 +1026,62 @@ export function LiveMeshGraph({
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="发起方"
-                  data-testid="mesh-dispatch-from"
-                  value={dispatchFrom}
-                  onChange={(e) => setDispatchFrom(e.target.value)}
-                  className="h-8 max-w-[160px] rounded-lg border border-line bg-surface px-2 text-xs text-ink focus:border-line-strong focus:outline-none"
-                >
-                  <option value={WEB_CONSOLE_ID}>控制台</option>
-                  {liveNodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name}
-                    </option>
-                  ))}
-                </select>
-                <span className="text-xs text-ink-faint">→ @</span>
-                <select
-                  aria-label="目标在线节点"
-                  data-testid="mesh-dispatch-target"
-                  value={effectiveDispatchTo}
-                  onChange={(e) => setDispatchTo(e.target.value)}
-                  className="h-8 max-w-[200px] rounded-lg border border-line bg-surface px-2 text-xs font-medium text-ink focus:border-line-strong focus:outline-none"
-                >
-                  {liveNodes
-                    .filter((n) => n.id !== dispatchFrom)
-                    .map((n) => (
+                <div className="relative flex items-center">
+                  <select
+                    aria-label="发起方"
+                    data-testid="mesh-dispatch-from"
+                    value={dispatchFrom}
+                    onChange={(e) => setDispatchFrom(e.target.value)}
+                    className="h-8 max-w-[160px] appearance-none rounded-lg border border-line bg-elev pl-2.5 pr-7 text-xs text-ink transition-colors hover:border-line-strong focus-visible:ring-2 focus-visible:ring-ink/30"
+                  >
+                    <option value={WEB_CONSOLE_ID}>控制台</option>
+                    {liveNodes.map((n) => (
                       <option key={n.id} value={n.id}>
                         {n.name}
-                        {n.remote_node_id ? ` (远程 · ${n.host})` : ""}
                       </option>
                     ))}
-                </select>
+                  </select>
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-ink-faint"
+                  />
+                </div>
+                <span className="text-xs text-ink-faint">→ @</span>
+                <div className="relative flex items-center">
+                  <select
+                    aria-label="目标在线节点"
+                    data-testid="mesh-dispatch-target"
+                    value={effectiveDispatchTo}
+                    onChange={(e) => setDispatchTo(e.target.value)}
+                    className="h-8 max-w-[200px] appearance-none rounded-lg border border-line bg-elev pl-2.5 pr-7 text-xs font-medium text-ink transition-colors hover:border-line-strong focus-visible:ring-2 focus-visible:ring-ink/30"
+                  >
+                    {liveNodes
+                      .filter((n) => n.id !== dispatchFrom)
+                      .map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name}
+                          {n.remote_node_id ? ` (远程 · ${n.host})` : ""}
+                        </option>
+                      ))}
+                  </select>
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-ink-faint"
+                  />
+                </div>
                 <input
                   ref={dispatchInputRef}
                   type="text"
+                  aria-label="协作指令输入"
                   data-testid="mesh-dispatch-input"
                   value={dispatchPrompt}
                   onChange={(e) => setDispatchPrompt(e.target.value)}
-                  placeholder="输入指令，直接向选中在线节点建边发信…"
-                  className="h-8 min-w-[200px] flex-1 rounded-lg border border-line bg-surface px-3 text-xs text-ink placeholder:text-ink-faint focus:border-line-strong focus:outline-none"
+                  placeholder={
+                    viewMode === "board"
+                      ? "向选中节点发送协作指令…"
+                      : "输入指令，直接向选中在线节点发送…"
+                  }
+                  className="h-8 min-w-[200px] flex-1 rounded-lg border border-line bg-surface px-3 text-xs text-ink placeholder:text-ink-faint focus:border-line-strong focus-visible:ring-2 focus-visible:ring-ink/30"
                 />
                 <button
                   type="submit"
@@ -1036,7 +1090,7 @@ export function LiveMeshGraph({
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-40"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  <span>发信建边</span>
+                  <span>{viewMode === "board" ? "发送" : "发送指令"}</span>
                 </button>
               </div>
             </form>
@@ -1057,10 +1111,11 @@ export function LiveMeshGraph({
                     {displayName(selectedCall.from_session, selectedCall.from_name)} ↔{" "}
                     {displayName(selectedCall.to_session, selectedCall.to_name)}
                   </div>
-                  <div className="mt-0.5 font-mono text-2xs text-ink-faint">
-                    共 {selectedEdgeStream.length} 条数据流 ·{" "}
-                    {selectedCall.trace_id || `call_${selectedCall.id}`} · hop{" "}
-                    {selectedCall.hop_count}/5
+                  <div
+                    className="mt-0.5 text-2xs tabular-nums text-ink-faint"
+                    title={`${selectedCall.trace_id || `call_${selectedCall.id}`} · hop ${selectedCall.hop_count}/5`}
+                  >
+                    共 {selectedEdgeStream.length} 条协作记录
                   </div>
                 </div>
 
@@ -1110,7 +1165,7 @@ export function LiveMeshGraph({
                             {displayName(item.to_session, item.to_name)}
                           </span>
                         </div>
-                        <span className="shrink-0 font-mono">{item.status}</span>
+                        <span className="shrink-0 text-2xs">{callStatusLabel(item.status)}</span>
                       </div>
 
                       {item.status === "awaiting_approval" && (
@@ -1162,12 +1217,12 @@ export function LiveMeshGraph({
                       )}
 
                       {item.reply && (
-                        <div className="rounded-md border border-line border-l-2 border-l-success bg-surface p-2.5">
+                        <div className="border-l-2 border-success/65 pl-2.5 py-0.5">
                           <div className="mb-1 flex items-center justify-between text-2xs text-ink-faint">
                             <strong className="text-success">
                               {displayName(item.to_session, item.to_name)}
                             </strong>
-                            <span className="font-mono">reply</span>
+                            <span>回复</span>
                           </div>
                           <div className="whitespace-pre-wrap text-ink">{item.reply}</div>
                         </div>
@@ -1217,7 +1272,7 @@ export function LiveMeshGraph({
                       type="button"
                       data-testid="edge-drawer-swap-dir"
                       onClick={() => setDrawerReversed((v) => !v)}
-                      className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                      className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-ink-muted hover:bg-tile-hover hover:text-ink"
                     >
                       <ArrowLeftRight className="h-3 w-3" />
                       <span>换向</span>
@@ -1227,11 +1282,12 @@ export function LiveMeshGraph({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    aria-label="沿当前边继续追问"
                     data-testid="edge-drawer-followup-input"
                     value={drawerDraft}
                     onChange={(e) => setDrawerDraft(e.target.value)}
                     placeholder="沿当前边继续追问…"
-                    className="h-7 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-xs text-ink placeholder:text-ink-faint focus:border-line-strong focus:outline-none"
+                    className="h-7 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-xs text-ink placeholder:text-ink-faint focus:border-line-strong focus-visible:ring-2 focus-visible:ring-ink/30"
                   />
                   <button
                     type="submit"

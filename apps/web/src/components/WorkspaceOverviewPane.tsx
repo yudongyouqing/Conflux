@@ -95,9 +95,9 @@ function useLiveSectionPrefs(): OverviewSectionPrefs {
 
 const SECTION_LABELS: Array<{ id: OverviewSectionId; label: string }> = [
   { id: "pulls", label: "Pull Requests" },
-  { id: "subagents", label: "Subagents" },
-  { id: "tasks", label: "Background Tasks" },
-  { id: "files", label: "Changed Files" },
+  { id: "subagents", label: "子 Agent 与协作" },
+  { id: "tasks", label: "后台任务" },
+  { id: "files", label: "变更文件" },
 ];
 
 export interface OverviewSubagentItem {
@@ -256,8 +256,9 @@ function CustomizeSectionsMenu({
         ref={triggerRef}
         type="button"
         data-testid={`${testIdPrefix}-customize-btn`}
+        aria-label="自定义显示区块"
         aria-expanded={open}
-        title="自定义显示区块 (Customize Sections)"
+        title="自定义显示区块"
         onClick={() => setOpen((v) => !v)}
         className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
       >
@@ -352,7 +353,7 @@ export function WorkspaceOverviewPane({
       {
         id: "git" as const,
         testId: "overview-open-git-btn",
-        label: "Review",
+        label: "变更审查",
         keywords: "review git diff pr 变更 审查",
         icon: FileDiff,
         kind: "tool" as const,
@@ -360,7 +361,7 @@ export function WorkspaceOverviewPane({
       {
         id: "files" as const,
         testId: "overview-open-files-btn",
-        label: "Open File",
+        label: "打开文件",
         keywords: "open file files 文件 浏览",
         icon: FileText,
         kind: "tool" as const,
@@ -368,7 +369,7 @@ export function WorkspaceOverviewPane({
       {
         id: "term" as const,
         testId: "overview-open-term-btn",
-        label: "Terminal",
+        label: "终端",
         keywords: "terminal shell 终端 命令",
         icon: Terminal,
         kind: "tool" as const,
@@ -376,7 +377,7 @@ export function WorkspaceOverviewPane({
       {
         id: "preview" as const,
         testId: "overview-open-preview-btn",
-        label: previewPortLabel ? `Preview ${previewPortLabel.trim()}` : "Preview",
+        label: previewPortLabel ? `预览 ${previewPortLabel.trim()}` : "预览",
         keywords: "preview web 预览",
         icon: Globe,
         kind: "tool" as const,
@@ -528,7 +529,7 @@ export function WorkspaceOverviewPane({
         {(sectionPrefs.files || Boolean(needle)) && (filteredFiles.length > 0 || (!needle && isGitRepo !== false)) && (
           <section data-testid="overview-section-files" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
-              <span className="text-2xs font-medium text-ink-faint">Changed Files</span>
+              <span className="text-2xs font-medium text-ink-faint">变更文件</span>
               {filteredFiles.length > 0 && <CountPill count={filteredFiles.length} />}
             </div>
             {visibleFiles.length > 0 ? (
@@ -617,13 +618,13 @@ export function WorkspaceOverviewPane({
           <section data-testid="overview-section-subagents" className="space-y-1.5">
             <div className="flex items-center justify-between px-2">
               <div className="flex items-center gap-2">
-                <span className="text-2xs font-medium text-ink-faint">Subagents & 协作</span>
+                <span className="text-2xs font-medium text-ink-faint">子 Agent 与协作</span>
                 <CountPill count={filteredSubagents.length} />
               </div>
               <button
                 type="button"
                 onClick={onOpenGraph}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
               >
                 <Network className="h-3 w-3" />
                 <span>图谱</span>
@@ -656,7 +657,7 @@ export function WorkspaceOverviewPane({
         {(sectionPrefs.tasks || Boolean(needle)) && filteredTasks.length > 0 && (
           <section data-testid="overview-section-tasks" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
-              <span className="text-2xs font-medium text-ink-faint">Background Tasks</span>
+              <span className="text-2xs font-medium text-ink-faint">后台任务</span>
               <CountPill count={filteredTasks.length} />
             </div>
             <div className="space-y-0.5">
@@ -809,7 +810,7 @@ export function WorkspaceOverviewPopover({
         {/* Top section: Overview + quick tool rows */}
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
-            <span className="text-xs font-medium text-ink-muted">Overview</span>
+            <span className="text-xs font-medium text-ink-muted">概览</span>
             <div className="flex items-center gap-0.5">
               <CustomizeSectionsMenu
                 prefs={sectionPrefs}
@@ -819,6 +820,7 @@ export function WorkspaceOverviewPopover({
               <button
                 type="button"
                 data-testid="overview-popover-dock-btn"
+                aria-label="在右侧分屏展开完整概览"
                 title="在右侧分屏展开完整概览"
                 onClick={() => {
                   onClose();
@@ -839,7 +841,7 @@ export function WorkspaceOverviewPopover({
               className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
             >
               <FileDiff className="h-4 w-4 shrink-0 text-ink-muted" />
-              <span className="flex-1">Review</span>
+              <span className="flex-1">变更审查</span>
               <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
             </button>
             <button
@@ -849,7 +851,7 @@ export function WorkspaceOverviewPopover({
               className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
             >
               <FileText className="h-4 w-4 shrink-0 text-ink-muted" />
-              <span className="flex-1">Files</span>
+              <span className="flex-1">打开文件</span>
             </button>
             <button
               type="button"
@@ -858,7 +860,7 @@ export function WorkspaceOverviewPopover({
               className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
             >
               <Terminal className="h-4 w-4 shrink-0 text-ink-muted" />
-              <span className="flex-1">Terminal</span>
+              <span className="flex-1">终端</span>
             </button>
             <button
               type="button"
@@ -867,7 +869,7 @@ export function WorkspaceOverviewPopover({
               className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover"
             >
               <Globe className="h-4 w-4 shrink-0 text-ink-muted" />
-              <span className="flex-1">Preview</span>
+              <span className="flex-1">预览</span>
               {previewPortLabel && (
                 <span className="font-mono text-2xs text-ink-faint">{previewPortLabel.trim()}</span>
               )}
@@ -921,7 +923,7 @@ export function WorkspaceOverviewPopover({
               onClick={() => setSubagentsExpanded((v) => !v)}
               className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-tile-hover"
             >
-              <span className="text-xs font-medium text-ink-muted">Subagents</span>
+              <span className="text-xs font-medium text-ink-muted">子 Agent 与协作</span>
               <CountPill count={subagents.length} />
             </button>
             {subagentsExpanded && (
@@ -960,7 +962,7 @@ export function WorkspaceOverviewPopover({
               onClick={() => setTasksExpanded((v) => !v)}
               className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-tile-hover"
             >
-              <span className="text-xs font-medium text-ink-muted">Background Tasks</span>
+              <span className="text-xs font-medium text-ink-muted">后台任务</span>
               <CountPill count={backgroundTasks.length} />
             </button>
             {(tasksExpanded || backgroundTasks.some((t) => t.status === "running")) && (
@@ -1002,7 +1004,7 @@ export function WorkspaceOverviewPopover({
         {sectionPrefs.files && gitFiles.length > 0 && (
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
-              <span className="text-xs font-medium text-ink-muted">Changed Files</span>
+              <span className="text-xs font-medium text-ink-muted">变更文件</span>
               <CountPill count={gitFiles.length} />
             </div>
             <div className="space-y-0.5">

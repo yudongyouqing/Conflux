@@ -253,7 +253,7 @@ function PluginSettingsForm({ pluginId }: { pluginId: string }) {
           {error ?? notice}
         </div>
       )}
-      <div className="space-y-2.5">
+      <div className="divide-y divide-line border-t border-line">
         {settings.map((item) => (
           <PluginSettingRow
             key={item.key}
@@ -298,10 +298,9 @@ function PluginSettingRow({
 }) {
   const isSecret = item.type === "secret";
   return (
-    <label className="flex flex-col gap-1 rounded-lg border border-line bg-paper px-3 py-2.5">
+    <label className="flex flex-col gap-1.5 py-3">
       <span className="flex min-w-0 flex-wrap items-center gap-1.5">
         <span className="truncate text-xs font-medium text-ink">{item.label}</span>
-        <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">{item.key}</span>
         {isSecret && (
           <span
             data-testid={`plugin-setting-secret-status-${item.key}`}
@@ -332,7 +331,7 @@ function PluginSettingRow({
             placeholder={
               item.env_fallback ? `留空保持不变；未配置时回退 ${item.env_fallback}` : "留空保持不变"
             }
-            className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+            className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus-visible:ring-2 focus-visible:ring-ink/30"
           />
           <button
             type="button"
@@ -350,7 +349,7 @@ function PluginSettingRow({
           data-testid={`plugin-setting-input-${item.key}`}
           value={draft.plain[item.key] ?? "false"}
           onChange={(e) => onPlainChange(item.key, e.target.value)}
-          className="h-7 w-36 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink focus:outline-none"
+          className="h-7 w-36 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
         >
           <option value="true">true</option>
           <option value="false">false</option>
@@ -363,7 +362,7 @@ function PluginSettingRow({
           value={draft.plain[item.key] ?? ""}
           onChange={(e) => onPlainChange(item.key, e.target.value)}
           placeholder={item.default !== undefined ? `默认 ${String(item.default)}` : ""}
-          className="h-7 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+          className="h-7 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus-visible:ring-2 focus-visible:ring-ink/30"
         />
       )}
     </label>
@@ -818,7 +817,7 @@ export function PluginsView({
             }`}
           >
             <LayoutDashboard className="h-3.5 w-3.5" />
-            面板预览 / Views
+            面板预览
           </button>
         </div>
         {onBackToWorkspace && (
@@ -851,6 +850,7 @@ export function PluginsView({
             <button
               type="button"
               data-testid="plugins-refresh-btn"
+              aria-label="重新扫描插件目录"
               onClick={() => void handleRescan()}
               disabled={busyAction === "rescan"}
               title="重新扫描插件目录"
@@ -869,6 +869,7 @@ export function PluginsView({
             <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
             <input
               type="text"
+              aria-label="搜索插件"
               data-testid="plugins-search-input"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -890,7 +891,7 @@ export function PluginsView({
                 type="button"
                 data-testid={`plugins-filter-scope-${item.id}`}
                 onClick={() => setScopeFilter(item.id)}
-                className={`rounded-md border px-2 py-0.5 text-2xs transition-colors ${
+                className={`inline-flex h-6 items-center rounded-md border px-2 text-2xs transition-colors ${
                   scopeFilter === item.id
                     ? "border-line-strong bg-tile-active font-semibold text-ink"
                     : "border-transparent bg-elev text-ink-muted hover:text-ink"
@@ -919,10 +920,12 @@ export function PluginsView({
                   type="button"
                   data-testid={`plugins-filter-category-${item.id}`}
                   onClick={() => setCategoryFilter(item.id)}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-2xs transition-colors ${
+                  className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-2xs transition-colors ${
                     categoryFilter === item.id
                       ? "border-line-strong bg-tile-active font-semibold text-ink"
-                      : "border-transparent bg-elev text-ink-muted hover:text-ink"
+                      : count === 0
+                        ? "border-transparent bg-elev/60 text-ink-faint opacity-60 hover:opacity-100 hover:text-ink"
+                        : "border-transparent bg-elev text-ink-muted hover:text-ink"
                   }`}
                 >
                   {item.label}
@@ -1002,13 +1005,13 @@ export function PluginsView({
           )}
         </div>
 
-        {/* Footer: create new theme plugin */}
+        {/* Footer: create new theme plugin (secondary so Save Settings stays primary CTA) */}
         <div className="shrink-0 border-t border-line px-3 py-2.5">
           <button
             type="button"
             data-testid="plugins-create-btn"
             onClick={() => setCreateOpen(true)}
-            className="cfx-tactile-primary inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+            className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-line-strong bg-elev px-3 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
           >
             <Plus className="h-3 w-3" />
             新建主题插件
@@ -1049,7 +1052,7 @@ export function PluginsView({
               setNotice("已进入安全模式：插件 CSS 已卸载并恢复默认主题");
             }}
             title="卸载所有插件主题 CSS 并恢复内置默认主题"
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-warning-soft px-2 text-2xs font-medium text-warning hover:bg-warning-soft/80"
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-warning-soft hover:text-warning"
           >
             <ShieldAlert className="h-3 w-3" />
             安全模式重置
@@ -1083,9 +1086,6 @@ export function PluginsView({
                     >
                       {CATEGORY_META[pluginCategoryOf(selectedPlugin)].label}
                     </span>
-                    <span className="rounded bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-faint">
-                      {selectedPlugin.kind === "executable" ? "executable" : "declarative"}
-                    </span>
                     {selectedPlugin.kind === "executable" &&
                       (selectedPlugin.trust_required && !selectedPlugin.trusted ? (
                         <span
@@ -1102,9 +1102,12 @@ export function PluginsView({
                         </span>
                       ))}
                   </div>
-                  <div className="mt-1 truncate font-mono text-2xs text-ink-faint">
+                  <div
+                    className="mt-1 truncate font-mono text-2xs text-ink-faint"
+                    title={selectedPlugin.dir || undefined}
+                  >
                     {selectedPlugin.id}
-                    {selectedPlugin.dir ? ` · ${selectedPlugin.dir}` : " · 内置虚拟插件（只读）"}
+                    {selectedPlugin.tool_count > 0 ? ` · ${selectedPlugin.tool_count} 个工具` : ""}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -1184,12 +1187,6 @@ export function PluginsView({
                   {selectedPlugin.project_name}
                 </div>
               )}
-              {selectedPlugin.main && (
-                <div className="mt-1 font-mono text-2xs text-ink-faint">
-                  main: {selectedPlugin.main}
-                  {selectedPlugin.tool_count > 0 ? ` · 贡献 ${selectedPlugin.tool_count} 个工具` : ""}
-                </div>
-              )}
             </div>
 
             {/* Validation issues (non-fatal) */}
@@ -1217,19 +1214,22 @@ export function PluginsView({
               <PluginSettingsForm pluginId={selectedPlugin.id} />
             )}
 
-            {/* Contributed themes */}
+            {/* Contributed themes (hidden when a non-theme plugin has zero themes) */}
+            {(pluginThemes.length > 0 ||
+              pluginCategoryOf(selectedPlugin) === "theme" ||
+              selectedPlugin.theme_count > 0) && (
             <div data-testid="plugin-themes" className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-ink">贡献的主题</h2>
-                <span className="text-2xs text-ink-faint">
-                  {selectedPlugin.enabled ? "应用后立即生效" : "启用插件后才能应用其主题"}
-                </span>
+                {pluginThemes.length > 0 && (
+                  <span className="text-2xs text-ink-faint">
+                    {selectedPlugin.enabled ? "应用后立即生效" : "启用插件后才能应用其主题"}
+                  </span>
+                )}
               </div>
               {pluginThemes.length === 0 ? (
                 <div className="rounded-lg border border-line bg-paper px-3.5 py-4 text-center text-xs text-ink-faint">
-                  {selectedPlugin.enabled && selectedPlugin.valid
-                    ? "该插件没有贡献主题"
-                    : "插件被禁用或清单无效，主题未参与解析"}
+                  插件被禁用或清单无效，主题未参与解析
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1280,6 +1280,7 @@ export function PluginsView({
                 </div>
               )}
             </div>
+            )}
 
             {/* Live palette + styles.css editor for writable theme plugins */}
             {editableTheme && (
@@ -1325,7 +1326,7 @@ export function PluginsView({
                           onChange={(e) =>
                             previewDraft({ ...draftColors, [key]: e.target.value })
                           }
-                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus:outline-none ${
+                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus-visible:ring-2 focus-visible:ring-ink/30 ${
                             HEX_RE.test(draftColors[key] ?? "")
                               ? "border-line text-ink"
                               : "border-danger/50 text-danger"
@@ -1455,7 +1456,7 @@ export function PluginsView({
                   value={createId}
                   onChange={(e) => setCreateId(e.target.value)}
                   placeholder="my-theme.brand-blue"
-                  className="h-7 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                  className="h-7 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus-visible:ring-2 focus-visible:ring-ink/30"
                 />
               </label>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1488,7 +1489,7 @@ export function PluginsView({
                   data-testid="plugins-create-appearance-select"
                   value={createAppearance}
                   onChange={(e) => setCreateAppearance(e.target.value === "light" ? "light" : "dark")}
-                  className="h-7 w-40 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink focus:outline-none"
+                  className="h-7 w-40 rounded-md border border-line-strong bg-elev px-2 text-xs text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
                 >
                   <option value="dark">深色 dark</option>
                   <option value="light">浅色 light</option>
@@ -1518,7 +1519,7 @@ export function PluginsView({
                           onChange={(e) =>
                             setCreateColors({ ...createColors, [key]: e.target.value })
                           }
-                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus:outline-none ${
+                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus-visible:ring-2 focus-visible:ring-ink/30 ${
                             HEX_RE.test(createColors[key] ?? "")
                               ? "border-line text-ink"
                               : "border-danger/50 text-danger"

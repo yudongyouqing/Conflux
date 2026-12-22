@@ -1296,9 +1296,10 @@ function PeerCallCard({
             <button
               type="button"
               data-testid={`peer-call-jump-${call.id}`}
+              aria-label={`跳转到 ${partnerName}`}
               title={`跳转到 ${partnerName}`}
               onClick={() => onSelectThread(partnerId)}
-              className="inline-flex h-6 items-center gap-0.5 rounded px-1.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
             >
               <ArrowUpRight className="h-3 w-3" />
             </button>
@@ -1307,7 +1308,7 @@ function PeerCallCard({
             <button
               type="button"
               onClick={onOpenGraph}
-              className="rounded px-1.5 py-0.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
+              className="inline-flex h-6 items-center rounded px-1.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
             >
               图谱
             </button>
@@ -3378,6 +3379,7 @@ export function AgentWorkbench({
             )}
             <textarea
               ref={textareaRef}
+              aria-label="编码指令输入框"
               data-testid="workbench-composer-input"
               rows={2}
               value={prompt}
@@ -3486,7 +3488,7 @@ export function AgentWorkbench({
             />
             <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
               {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
-              <div className="flex min-w-0 items-center gap-1">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {canAttach && (
                   <>
                     <input

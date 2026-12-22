@@ -280,7 +280,7 @@ export function RoomView({
               data-testid="room-target-select"
               value={targetId}
               onChange={(e) => setTargetId(e.target.value)}
-              className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus:outline-none"
+              className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
             >
               <option value="__broadcast__">全员广播 ({members.length})</option>
               {members.map((m) => (
@@ -293,7 +293,7 @@ export function RoomView({
               <select
                 value={deliveryMode}
                 onChange={(e) => setDeliveryMode(e.target.value as ManagedDeliveryMode)}
-                className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus:outline-none"
+                className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
               >
                 <option value="queue">Queue</option>
                 <option value="steer">Steer</option>

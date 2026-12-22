@@ -1286,6 +1286,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <button
                           type="button"
                           data-testid={`sidebar-dir-new-${dirGroup.dirName}`}
+                          aria-label={`在 ${dirGroup.dirName} 快速新建会话`}
                           title={`在 ${dirGroup.dirName} 快速新建会话`}
                           aria-haspopup={onQuickCreateSession ? "menu" : undefined}
                           aria-expanded={onQuickCreateSession ? quickLaunchOpen : undefined}
@@ -1310,6 +1311,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           <button
                             type="button"
                             data-testid={`sidebar-dir-menu-${dirGroup.dirName}`}
+                            aria-label={`${dirGroup.dirName} 更多操作`}
                             title="更多操作"
                             aria-haspopup="menu"
                             aria-expanded={menuOpen}

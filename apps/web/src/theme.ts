@@ -218,10 +218,29 @@ export function getActiveCustomThemeName(storage: Storage = window.localStorage)
   }
 }
 
+/** Temporarily suppress CSS transitions during a theme swap so colors change cleanly in 1 frame. */
+function suppressThemeTransitions(root: StyleTarget): void {
+  const el = root as unknown as { classList?: DOMTokenList };
+  if (!el.classList || typeof window === "undefined") return;
+  el.classList.add("cfx-theme-switching");
+  // Force a style flush before restoring transitions on the next animation frame.
+  void (typeof document !== "undefined" && document.documentElement?.offsetHeight);
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        el.classList?.remove("cfx-theme-switching");
+      });
+    });
+  } else {
+    el.classList.remove("cfx-theme-switching");
+  }
+}
+
 /** 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
  *  深色色板会联动 data-theme（原生控件 color-scheme 跟随）。
  *  显式选择内置/自定义主题会同时退出插件主题（卸载插件 CSS）。 */
 export function setActiveCustomTheme(name: string | null, storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
+  suppressThemeTransitions(root);
   clearActivePluginTheme(storage);
   if (name !== null) {
     const theme = listCustomThemes(storage).find((t) => t.name === name) ?? BUILTIN_THEMES.find((t) => t.name === name);
@@ -332,6 +351,7 @@ export function applyPluginTheme(
   root: StyleTarget = document.documentElement,
   doc: PluginDoc = pluginDoc(),
 ): void {
+  suppressThemeTransitions(root);
   try {
     storage.setItem(ACTIVE_PLUGIN_THEME_KEY, theme.id);
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);

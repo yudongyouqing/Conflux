@@ -349,7 +349,9 @@ export default function App() {
       setSidebarCollapsed(false);
     }
   }, []);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
@@ -375,6 +377,21 @@ export default function App() {
   );
   const panelOpenRef = useRef(panelOpen);
   panelOpenRef.current = panelOpen;
+  // Automatically exit side-by-side split pane when viewport narrows below 768px
+  // (also covers 200% browser zoom where effective CSS width drops to ~720px).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let wasNarrow = window.innerWidth < 768;
+    const onResize = () => {
+      const narrow = window.innerWidth < 768;
+      if (narrow && !wasNarrow && panelOpenRef.current) {
+        dispatchPanel({ type: "set_open", open: false });
+      }
+      wasNarrow = narrow;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [dispatchPanel]);
   const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
   const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
@@ -1235,13 +1252,13 @@ export default function App() {
                 cancelHeaderRename();
               }
             }}
-            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus:outline-none"
+            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
           />
         ) : (
-          <strong
+          <h1
             data-testid="header-thread-title"
             onDoubleClick={activeThread && !activeIsRemote ? startHeaderRename : undefined}
-            className={`min-w-0 truncate text-sm font-semibold text-ink ${
+            className={`m-0 min-w-0 truncate text-sm font-semibold text-ink ${
               activeThread && !activeIsRemote ? "cfx-titlebar-no-drag cursor-text" : ""
             }`}
             title={
@@ -1253,7 +1270,7 @@ export default function App() {
             }
           >
             {activeThread ? activeThread.name : "未选择工作区"}
-          </strong>
+          </h1>
         )}
         {headerSource && (
           <span
@@ -1427,6 +1444,17 @@ export default function App() {
           onOpenNetworkSettings={handleOpenNetworkSettings}
         />
 
+        {/* Mobile slide-over backdrop scrim so narrow viewports never leave the sidebar stuck over chat */}
+        {!workspaceSidebarCollapsed && (
+          <button
+            type="button"
+            aria-label="关闭工作区侧边栏"
+            data-testid="mobile-sidebar-scrim"
+            onClick={() => setSidebarCollapsed(true)}
+            className="fixed inset-0 left-12 z-40 bg-scrim/45 backdrop-blur-[1px] md:hidden"
+          />
+        )}
+
         {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
         <main className="cfx-skin-main flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
           <div
@@ -1586,18 +1614,18 @@ export default function App() {
                                   {delCount > 0 && <span className="text-danger">-{delCount}</span>}
                                 </span>
                               )}
-                              <button
-                                type="button"
-                                data-testid={`panel-tab-close-${tab.id}`}
-                                aria-label={`关闭 ${meta.label}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  closePanelTab(tab.id);
-                                }}
-                                className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-ink-faint opacity-60 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
+                                <button
+                                  type="button"
+                                  data-testid={`panel-tab-close-${tab.id}`}
+                                  aria-label={`关闭 ${meta.label}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    closePanelTab(tab.id);
+                                  }}
+                                  className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint opacity-60 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
                             </div>
                           );
                         })}
@@ -1616,6 +1644,7 @@ export default function App() {
                         <button
                           type="button"
                           data-testid="panel-expand-btn"
+                          aria-label={panelExpanded ? "恢复并排分屏" : "全屏展开面板"}
                           aria-pressed={panelExpanded}
                           title={
                             panelExpanded
@@ -1634,6 +1663,7 @@ export default function App() {
                         <button
                           type="button"
                           data-testid="panel-close-btn"
+                          aria-label="收起面板"
                           title={`收起面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`}
                           onClick={() => handleTogglePanel(false)}
                           className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
