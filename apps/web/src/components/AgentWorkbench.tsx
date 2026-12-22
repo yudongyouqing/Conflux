@@ -91,6 +91,7 @@ import { ComposerControlHub, type ComposerHubTab } from "./ComposerControlHub";
 import { ContextUsagePopover } from "./ContextUsagePopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
+import { PeerReplyDock } from "./PeerReplyDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
 import { MarkdownText } from "./MarkdownText";
@@ -1649,10 +1650,12 @@ export function AgentWorkbench({
     pendingAttachmentsRef.current = pendingAttachments;
   }, [pendingAttachments]);
 
-  // @ project file search autocomplete
+  // @ project file + online peer Agent autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atMatches, setAtMatches] = useState<ProjectFileMatch[]>([]);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [peerTargetId, setPeerTargetId] = useState<string | null>(null);
+  const [attachPeerDiff, setAttachPeerDiff] = useState(false);
 
   // / slash command & skills autocomplete (two-step Enter: first inserts, second executes)
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
@@ -1690,6 +1693,8 @@ export function AgentWorkbench({
     setActionNotice(null);
     setSlashQuery(null);
     setAtQuery(null);
+    setPeerTargetId(null);
+    setAttachPeerDiff(false);
   }, [threadId]);
 
   // Stable identity so the memoized TranscriptView skips re-rendering on
@@ -1992,11 +1997,110 @@ export function AgentWorkbench({
     textareaRef.current?.focus();
   };
 
+  const onlinePeers = useMemo(
+    () =>
+      allThreads.filter(
+        (t) =>
+          t.id !== threadId &&
+          t.live === true &&
+          t.state !== "stopped" &&
+          t.lock?.reason !== "remote_disconnected",
+      ),
+    [allThreads, threadId],
+  );
+
+  const peerTarget = useMemo(
+    () => (peerTargetId ? (allThreads.find((t) => t.id === peerTargetId) ?? null) : null),
+    [allThreads, peerTargetId],
+  );
+
+  const atPeerMatches = useMemo(() => {
+    if (atQuery === null) return [];
+    const needle = atQuery.trim().toLowerCase();
+    const matched = needle
+      ? onlinePeers.filter(
+          (p) =>
+            p.name.toLowerCase().includes(needle) ||
+            (p.host ?? "").toLowerCase().includes(needle) ||
+            p.runtime.toLowerCase().includes(needle) ||
+            (p.worktree_branch ?? "").toLowerCase().includes(needle),
+        )
+      : onlinePeers;
+    return matched.slice(0, 6);
+  }, [atQuery, onlinePeers]);
+
+  const atItems = useMemo(
+    () => [
+      ...atPeerMatches.map((peer) => ({ kind: "peer" as const, peer })),
+      ...atMatches.map((file, fileIdx) => ({ kind: "file" as const, file, fileIdx })),
+    ],
+    [atPeerMatches, atMatches],
+  );
+
+  useEffect(() => {
+    if (atActiveIdx >= atItems.length) {
+      setAtActiveIdx(0);
+    }
+  }, [atActiveIdx, atItems.length]);
+
+  const selectAtPeer = (peer: AgentThread) => {
+    setPrompt((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, "$1"));
+    setPeerTargetId(peer.id);
+    setAtQuery(null);
+    setAtMatches([]);
+    setAtActiveIdx(0);
+    textareaRef.current?.focus();
+  };
+
   const insertAtFile = (filePath: string) => {
     setPrompt((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, `$1@${filePath} `));
     setAtQuery(null);
     setAtMatches([]);
+    setAtActiveIdx(0);
     textareaRef.current?.focus();
+  };
+
+  const formatPeerReplyForPrompt = (call: Message, partnerName: string) =>
+    `[同伴 @${partnerName} 的回复]\n原问题：${call.question}\n\n${call.reply ?? ""}`;
+
+  const handleInjectPeerReplyDirect = async (call: Message, partnerName: string) => {
+    setActionError(null);
+    try {
+      const formatted = formatPeerReplyForPrompt(call, partnerName);
+      await api.sendPrompt(threadId, { prompt: formatted, delivery_mode: "queue" });
+      setActionNotice(`已将 @${partnerName} 的回复投入对话`);
+      invalidateThread();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleFillPeerReply = (call: Message, partnerName: string) => {
+    const formatted = formatPeerReplyForPrompt(call, partnerName);
+    setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${formatted}` : formatted));
+    textareaRef.current?.focus();
+  };
+
+  const handleApprovePeerCall = async (callId: number) => {
+    setActionError(null);
+    try {
+      await api.approveMeshCall(callId);
+      void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+      void qc.invalidateQueries({ queryKey: ["graph"] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleHangupPeerCall = async (callId: number) => {
+    setActionError(null);
+    try {
+      await api.hangupMeshCall(callId);
+      void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+      void qc.invalidateQueries({ queryKey: ["graph"] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const addAttachmentFiles = (files: File[]) => {
@@ -2043,6 +2147,46 @@ export function AgentWorkbench({
     setSending(true);
     setActionError(null);
     try {
+      // Way 1 Direct @Peer Edge Dispatch: route directly to the chosen peer
+      // (local or remote Tailscale) via POST /mesh/calls without burning a
+      // turn on the current thread's LLM.
+      if (peerTarget) {
+        let contextPayload: string | null = null;
+        if (attachPeerDiff) {
+          try {
+            const diffRes = await api.getGitDiff(targetThreadId);
+            const rawDiff = (diffRes.diff ?? "").trim();
+            if (rawDiff) {
+              contextPayload = rawDiff.length > 16_000 ? `${rawDiff.slice(0, 16_000)}\n... [truncated]` : rawDiff;
+            }
+          } catch {
+            // Non-git or unavailable diff: proceed with the direct call text.
+          }
+        }
+        const callRes = await api.createMeshCall({
+          from_thread: targetThreadId,
+          to_thread: peerTarget.id,
+          question: trimmed,
+          context: contextPayload,
+        });
+        if (activeThreadIdRef.current === targetThreadId) {
+          setPastedTexts([]);
+          setPrompt("");
+          setAtQuery(null);
+          setPeerTargetId(null);
+          setAttachPeerDiff(false);
+        }
+        void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+        void qc.invalidateQueries({ queryKey: ["graph"] });
+        void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+        setActionNotice(
+          callRes.message.status === "awaiting_approval"
+            ? `已直连呼叫 @${peerTarget.name}，等待放行`
+            : `已直连呼叫 @${peerTarget.name}，边数据流已建立`,
+        );
+        return;
+      }
+
       const slashExec = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
       if (slashExec) {
         const cmdName = slashExec[1].toLowerCase();
@@ -2436,7 +2580,8 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Spacious 100%-wide execution stream */}
+      {/* Spacious 100%-wide execution stream + bottom-right peer collaboration dock */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={timelineRef}
         tabIndex={0}
@@ -2756,6 +2901,20 @@ export function AgentWorkbench({
         )}
       </div>
 
+      <PeerReplyDock
+        threadId={threadId}
+        peerCalls={peerCalls}
+        allThreads={allThreads}
+        canInjectDirect={Boolean(thread && thread.kind === "managed" && !composerLocked)}
+        onInjectDirect={handleInjectPeerReplyDirect}
+        onFillComposer={handleFillPeerReply}
+        onSelectThread={onSelectThread}
+        onOpenGraph={onOpenGraph}
+        onApproveCall={handleApprovePeerCall}
+        onHangupCall={handleHangupPeerCall}
+      />
+      </div>
+
       {/* Unified execution lock: local or remote, input freezes while running */}
       {sessionLocked && thread && (
         <div
@@ -2931,29 +3090,88 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {atQuery !== null && atMatches.length > 0 && (
+          {atQuery !== null && atItems.length > 0 && (
             <div
               ref={atPopoverRef}
               data-testid="at-file-popover"
-              className="cfx-glass mb-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
+              className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
-              {atMatches.map((file, idx) => (
-                <button
-                  key={file.path}
-                  type="button"
-                  data-testid={`at-file-option-${idx}`}
-                  data-active={idx === atActiveIdx ? "true" : undefined}
-                  onClick={() => insertAtFile(file.path)}
-                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-xs transition-colors ${
-                    idx === atActiveIdx
-                      ? "bg-tile-active text-ink"
-                      : "text-ink-muted hover:bg-tile-hover"
-                  }`}
-                >
-                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-                  <span className="truncate">{file.path}</span>
-                </button>
-              ))}
+              {atPeerMatches.length > 0 && (
+                <div>
+                  <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">
+                    在线 Agent（直连建边）
+                  </div>
+                  {atPeerMatches.map((peer, idx) => {
+                    const isRemote = Boolean(peer.remote_node_id || peer.id.startsWith("remote::"));
+                    const active = idx === atActiveIdx;
+                    return (
+                      <button
+                        key={peer.id}
+                        type="button"
+                        data-testid={`at-peer-option-${peer.id}`}
+                        data-active={active ? "true" : undefined}
+                        onClick={() => selectAtPeer(peer)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                          active ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <RuntimeGlyph runtime={peer.runtime} size={13} className="shrink-0" />
+                          <span className="truncate font-medium text-ink">@{peer.name}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {peer.incoming_call_mode === "dnd" && (
+                            <span className="rounded bg-danger-soft px-1.5 py-0.2 text-2xs text-danger">
+                              免打扰
+                            </span>
+                          )}
+                          {peer.incoming_call_mode === "ask" && (
+                            <span className="rounded bg-warning-soft px-1.5 py-0.2 text-2xs text-warning">
+                              需放行
+                            </span>
+                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.2 font-mono text-2xs ${
+                              isRemote ? "bg-info-soft text-info" : "bg-tile text-ink-faint"
+                            }`}
+                          >
+                            {isRemote ? `远程 · ${peer.host}` : "本机"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {atMatches.length > 0 && (
+                <div className={atPeerMatches.length > 0 ? "mt-1 border-t border-line pt-1" : ""}>
+                  {atPeerMatches.length > 0 && (
+                    <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">项目文件</div>
+                  )}
+                  {atMatches.map((file, idx) => {
+                    const globalIdx = atPeerMatches.length + idx;
+                    const active = globalIdx === atActiveIdx;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        data-testid={`at-file-option-${idx}`}
+                        data-active={active ? "true" : undefined}
+                        onClick={() => insertAtFile(file.path)}
+                        className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-xs transition-colors ${
+                          active
+                            ? "bg-tile-active text-ink"
+                            : "text-ink-muted hover:bg-tile-hover"
+                        }`}
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                        <span className="truncate">{file.path}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -3108,6 +3326,56 @@ export function AgentWorkbench({
                 ))}
               </div>
             )}
+            {peerTarget && (
+              <div
+                data-testid="composer-peer-target-chip"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3.5 py-2 text-2xs"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <RuntimeGlyph runtime={peerTarget.runtime} size={13} className="shrink-0 text-info" />
+                  <span className="truncate font-semibold text-ink">直连 @{peerTarget.name}</span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-faint"
+                    }`}
+                  >
+                    {peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                      ? `远程 · ${peerTarget.host}`
+                      : "本机"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="composer-peer-diff-toggle"
+                    aria-pressed={attachPeerDiff}
+                    onClick={() => setAttachPeerDiff((v) => !v)}
+                    className={`inline-flex h-5 items-center gap-1 rounded-full px-2 font-medium transition-colors ${
+                      attachPeerDiff
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <GitBranch className="h-2.5 w-2.5" />
+                    <span>{attachPeerDiff ? "已附带 Diff" : "附带 Diff"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="取消直连同伴"
+                    data-testid="composer-peer-target-clear"
+                    onClick={() => {
+                      setPeerTargetId(null);
+                      setAttachPeerDiff(false);
+                    }}
+                    className="rounded p-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               data-testid="workbench-composer-input"
@@ -3167,20 +3435,25 @@ export function AgentWorkbench({
                     return;
                   }
                 }
-                if (atQuery !== null && atMatches.length > 0) {
+                if (atQuery !== null && atItems.length > 0) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
-                    setAtActiveIdx((i) => (i + 1) % atMatches.length);
+                    setAtActiveIdx((i) => (i + 1) % atItems.length);
                     return;
                   }
                   if (e.key === "ArrowUp") {
                     e.preventDefault();
-                    setAtActiveIdx((i) => (i - 1 + atMatches.length) % atMatches.length);
+                    setAtActiveIdx((i) => (i - 1 + atItems.length) % atItems.length);
                     return;
                   }
                   if (e.key === "Enter" || e.key === "Tab") {
                     e.preventDefault();
-                    insertAtFile(atMatches[atActiveIdx].path);
+                    const picked = atItems[Math.min(atActiveIdx, atItems.length - 1)];
+                    if (picked?.kind === "peer") {
+                      selectAtPeer(picked.peer);
+                    } else if (picked?.kind === "file") {
+                      insertAtFile(picked.file.path);
+                    }
                     return;
                   }
                   if (e.key === "Escape") {
@@ -3201,11 +3474,13 @@ export function AgentWorkbench({
               placeholder={
                 composerLocked
                   ? "会话运行中已锁定，等待本轮结束..."
-                  : thread.kind === "external" && thread.origin !== "observed"
-                    ? "发送消息到外部终端 MCP 收件箱..."
-                    : isBusy
-                      ? "输入 Steer 纠偏指令或排队消息..."
-                      : "输入编码指令... (@ 检索文件，Enter 发送)"
+                  : peerTarget
+                    ? `给 @${peerTarget.name} 发消息（直连建边，不消耗当前会话推理）...`
+                    : thread.kind === "external" && thread.origin !== "observed"
+                      ? "发送消息到外部终端 MCP 收件箱..."
+                      : isBusy
+                        ? "输入 Steer 纠偏指令或排队消息..."
+                        : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
               }
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />
@@ -3407,11 +3682,13 @@ export function AgentWorkbench({
                         label={
                           composerLocked
                             ? "会话执行中已锁定"
-                            : isBusy && thread.supports_steer
-                              ? "Steer 插话引导"
-                              : isBusy
-                                ? "加入下一轮队列"
-                                : "发送消息"
+                            : peerTarget
+                              ? `直连发送给 @${peerTarget.name}`
+                              : isBusy && thread.supports_steer
+                                ? "Steer 插话引导"
+                                : isBusy
+                                  ? "加入下一轮队列"
+                                  : "发送消息"
                         }
                         detail={composerLocked ? undefined : "Enter 发送 · Shift+Enter 换行"}
                         align="right"
@@ -3421,12 +3698,22 @@ export function AgentWorkbench({
                           type="button"
                           disabled={composerLocked || sending || !hasDraft}
                           data-testid="composer-send-btn"
-                          aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                          aria-label={
+                            composerLocked
+                              ? "已锁定"
+                              : peerTarget
+                                ? `发送给 ${peerTarget.name}`
+                                : isBusy
+                                  ? "排队"
+                                  : "发送"
+                          }
                           onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
                           className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-[transform,opacity,background-color] duration-150 disabled:opacity-30 ${
-                            isBusy && thread.supports_steer
-                              ? "bg-warning text-on-accent hover:opacity-90"
-                              : "bg-accent text-on-accent hover:bg-accent-deep"
+                            peerTarget
+                              ? "bg-info text-on-accent hover:opacity-90"
+                              : isBusy && thread.supports_steer
+                                ? "bg-warning text-on-accent hover:opacity-90"
+                                : "bg-accent text-on-accent hover:bg-accent-deep"
                           }`}
                         >
                           {composerLocked ? (
@@ -3536,7 +3823,57 @@ export function AgentWorkbench({
                 className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
               />
 
-              <textarea
+              {peerTarget && (
+              <div
+                data-testid="composer-peer-target-chip"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3.5 py-2 text-2xs"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <RuntimeGlyph runtime={peerTarget.runtime} size={13} className="shrink-0 text-info" />
+                  <span className="truncate font-semibold text-ink">直连 @{peerTarget.name}</span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-faint"
+                    }`}
+                  >
+                    {peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                      ? `远程 · ${peerTarget.host}`
+                      : "本机"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="composer-peer-diff-toggle"
+                    aria-pressed={attachPeerDiff}
+                    onClick={() => setAttachPeerDiff((v) => !v)}
+                    className={`inline-flex h-5 items-center gap-1 rounded-full px-2 font-medium transition-colors ${
+                      attachPeerDiff
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <GitBranch className="h-2.5 w-2.5" />
+                    <span>{attachPeerDiff ? "已附带 Diff" : "附带 Diff"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="取消直连同伴"
+                    data-testid="composer-peer-target-clear"
+                    onClick={() => {
+                      setPeerTargetId(null);
+                      setAttachPeerDiff(false);
+                    }}
+                    className="rounded p-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <textarea
                 rows={2}
                 value={forkPrompt}
                 onChange={(e) => setForkPrompt(e.target.value)}
