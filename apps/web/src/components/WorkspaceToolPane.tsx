@@ -174,11 +174,14 @@ export function WorkspaceToolPane({
 }: WorkspaceToolPaneProps) {
   const qc = useQueryClient();
 
-  // Federated threads live on another machine: local Mica binding, the local
-  // embedded shell and every workspace query are meaningless for them — the
-  // pane degrades into a cross-machine summary card with either a one-click
-  // Mica SSH Domain launch (when matched) or an SSH copy one-liner.
+  // Federated threads live on another machine: connected peers proxy Git,
+  // Files, and embedded terminal commands transparently through the local
+  // server, while local-only Mica / system-terminal hooks stay disabled and
+  // disconnected peers or Preview degrade cleanly to the SSH summary card.
   const remoteFederated = isRemoteFederatedThread(thread);
+  const remoteDisconnected = Boolean(
+    remoteFederated && thread.lock?.reason === "remote_disconnected",
+  );
   const remoteSshCommand = useMemo(() => buildRemoteSshCommand(thread), [thread]);
   const [sshCopied, setSshCopied] = useState(false);
   const [remoteMicaBusy, setRemoteMicaBusy] = useState(false);
@@ -222,7 +225,7 @@ export function WorkspaceToolPane({
     }
   };
 
-  const queryableThreadId = remoteFederated ? null : thread.id;
+  const queryableThreadId = remoteDisconnected ? null : thread.id;
 
   // ---- Terminal State ----
   const [termInput, setTermInput] = useState("");
@@ -332,11 +335,8 @@ export function WorkspaceToolPane({
     }
   }, [tool, previewUrl, previewDetect.data]);
 
-  // ---- Remote federation degradation ----
-  // Git / Files / Terminal / Preview all execute against THIS machine; for a
-  // federated thread they would only produce local 404s, so the whole pane
-  // collapses into one cross-machine card instead.
-  if (remoteFederated) {
+  // ---- Remote federation degradation (disconnected or local-only Preview) ----
+  if (remoteDisconnected || (remoteFederated && tool === "preview")) {
     return (
       <div
         data-testid="remote-federated-tool-pane"
@@ -346,9 +346,13 @@ export function WorkspaceToolPane({
           <MonitorSmartphone className="h-5 w-5" />
         </div>
         <div className="space-y-1">
-          <div className="text-sm font-semibold text-ink">该会话位于远程节点</div>
+          <div className="text-sm font-semibold text-ink">
+            {remoteDisconnected ? "远程节点已断线" : "该会话位于远程节点"}
+          </div>
           <div className="text-xs text-ink-muted">
-            Git、文件与终端仅在来源主机本地可用。
+            {remoteDisconnected
+              ? "恢复连接后可继续查看远程 Git、文件树与终端；当前可通过 SSH 访问来源主机。"
+              : "远程主机的本地预览端口暂不支持直接内嵌，可通过 SSH 端口转发访问。"}
           </div>
         </div>
         <div className="w-full max-w-md space-y-1.5 rounded-lg border border-line bg-paper px-3 py-2.5 text-left text-2xs">
@@ -691,17 +695,19 @@ export function WorkspaceToolPane({
                 {preset}
               </button>
             ))}
-            <button
-              type="button"
-              disabled={sysTermBusy}
-              data-testid="open-system-terminal-btn"
-              title={`在系统默认终端中打开 ${thread.workdir}`}
-              onClick={() => void handleOpenSystemTerminal()}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev px-2 font-sans text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-40"
-            >
-              <ExternalLink className="h-3 w-3 text-ink-muted" />
-              <span>{sysTermBusy ? "正在打开…" : "打开系统终端"}</span>
-            </button>
+            {!remoteFederated && (
+              <button
+                type="button"
+                disabled={sysTermBusy}
+                data-testid="open-system-terminal-btn"
+                title={`在系统默认终端中打开 ${thread.workdir}`}
+                onClick={() => void handleOpenSystemTerminal()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-elev px-2 font-sans text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-40"
+              >
+                <ExternalLink className="h-3 w-3 text-ink-muted" />
+                <span>{sysTermBusy ? "正在打开…" : "打开系统终端"}</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -726,8 +732,67 @@ export function WorkspaceToolPane({
           </div>
         )}
 
+        {/* Remote node SSH strip: keeps Mica SSH launch & SSH copy one-click on remote Terminal */}
+        {remoteFederated && (
+          <div
+            data-testid="remote-federated-tool-pane"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5 font-sans text-2xs"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded bg-info-soft px-1.5 py-0.5 font-medium text-info">
+                <MonitorSmartphone className="h-3 w-3" />
+                <span>远程节点 · {thread.host}</span>
+              </span>
+              {matchedRemoteSshDomain && (
+                <span data-testid="remote-mica-ssh-meta" className="truncate font-mono text-ink-faint">
+                  {matchedRemoteSshDomain.kind === "ssh_mux" ? "ssh+mica-mux" : "raw ssh"}
+                  {matchedRemoteSshDomain.rtt_ms != null ? ` · RTT ${matchedRemoteSshDomain.rtt_ms}ms` : ""}
+                </span>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {matchedRemoteSshDomain && (
+                <button
+                  type="button"
+                  data-testid="remote-mica-ssh-open-btn"
+                  disabled={remoteMicaBusy}
+                  onClick={() => void openRemoteInMicaSsh()}
+                  className="inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
+                >
+                  <AppWindow className="h-3 w-3" />
+                  <span>
+                    {remoteMicaBusy
+                      ? "正在打开…"
+                      : `Mica SSH (${matchedRemoteSshDomain.domain_id})`}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="remote-ssh-copy-btn"
+                onClick={() => void copyRemoteSsh()}
+                title={remoteSshCommand}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-line bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover"
+              >
+                {sshCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>{sshCopied ? "已复制 SSH" : "复制 SSH 命令"}</span>
+              </button>
+            </div>
+            {remoteMicaNotice && (
+              <div
+                data-testid="remote-mica-ssh-notice"
+                className={`w-full rounded px-2 py-1 text-2xs ${
+                  remoteMicaNotice.ok ? "bg-success-soft text-success" : "bg-danger-soft text-danger"
+                }`}
+              >
+                {remoteMicaNotice.text}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Mica bridge strip: shown only when a Mica pane is bound or Mica is actually detected */}
-        {(boundPaneId != null || micaAvailable) && (
+        {!remoteFederated && (boundPaneId != null || micaAvailable) && (
           <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
             {boundPaneId != null ? (
             <>

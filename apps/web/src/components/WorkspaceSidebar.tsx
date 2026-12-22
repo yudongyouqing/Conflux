@@ -35,13 +35,20 @@ interface WorkspaceSidebarProps {
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
   cliProbes?: CliProbeEntry[];
+  /** Optional controlled active machine scope lifted into App.tsx. */
+  activeMachine?: string;
+  onSelectMachine?: (machineId: string) => void;
+  /** Projects registered on the currently selected remote federation node. */
+  remoteProjects?: Project[];
+  /** CLI probes reported by the currently selected remote federation node. */
+  remoteCliProbes?: CliProbeEntry[];
   /** Jump straight to Settings -> 多机联邦 from the machine switcher popover. */
   onOpenNetworkSettings?: () => void;
 }
 
-const SIDEBAR_MACHINE_FILTER_KEY = "conflux.sidebar_machine_filter.v1";
+export const SIDEBAR_MACHINE_FILTER_KEY = "conflux.sidebar_machine_filter.v1";
 
-function loadSavedMachineFilter(): string {
+export function loadSavedMachineFilter(): string {
   try {
     const raw = window.localStorage.getItem(SIDEBAR_MACHINE_FILTER_KEY)?.trim();
     if (!raw || raw === "all") return "local";
@@ -51,7 +58,7 @@ function loadSavedMachineFilter(): string {
   }
 }
 
-function saveMachineFilter(value: string): void {
+export function saveMachineFilter(value: string): void {
   try {
     window.localStorage.setItem(SIDEBAR_MACHINE_FILTER_KEY, value);
   } catch {
@@ -263,6 +270,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
+  activeMachine,
+  onSelectMachine,
+  remoteProjects = [],
+  remoteCliProbes,
   onOpenNetworkSettings,
 }: WorkspaceSidebarProps) {
   const qc = useQueryClient();
@@ -276,8 +287,20 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
   const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
-  // Active machine scope: strictly one computer at a time (this machine, a federation node, or a direct remote host).
-  const [nodeFilter, setNodeFilter] = useState<string>(() => loadSavedMachineFilter());
+  // Active machine scope: strictly one computer at a time (controlled by App.tsx when provided).
+  const [internalNodeFilter, setInternalNodeFilter] = useState<string>(() => loadSavedMachineFilter());
+  const nodeFilter = activeMachine ?? internalNodeFilter;
+  const setNodeFilterValue = useCallback(
+    (next: string) => {
+      if (onSelectMachine) {
+        onSelectMachine(next);
+      } else {
+        setInternalNodeFilter(next);
+      }
+      saveMachineFilter(next);
+    },
+    [onSelectMachine],
+  );
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
@@ -305,12 +328,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [localLabel],
   );
 
-  const selectMachine = useCallback((next: string) => {
-    setNodeFilter(next);
-    saveMachineFilter(next);
-    setMachineMenuOpen(false);
-    setMachineConnectError(null);
-  }, []);
+  const selectMachine = useCallback(
+    (next: string) => {
+      setNodeFilterValue(next);
+      setMachineMenuOpen(false);
+      setMachineConnectError(null);
+    },
+    [setNodeFilterValue],
+  );
 
   // Direct remote hosts seen in threads without a federation node id (e.g. direct LAN MCP clients).
   const directRemoteHosts = useMemo(() => {
@@ -337,18 +362,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     if (nodeFilter === "local") return;
     if (nodeFilter.startsWith("host:")) {
       if (!directRemoteHosts.some((h) => h.key === nodeFilter)) {
-        setNodeFilter("local");
-        saveMachineFilter("local");
+        setNodeFilterValue("local");
       }
       return;
     }
     const existsInNodes = federationNodes.some((n) => n.node_id === nodeFilter);
     const existsInThreads = threads.some((t) => t.remote_node_id === nodeFilter);
     if (!existsInNodes && !existsInThreads) {
-      setNodeFilter("local");
-      saveMachineFilter("local");
+      setNodeFilterValue("local");
     }
-  }, [nodeFilter, federationQuery.isSuccess, federationNodes, directRemoteHosts, threads]);
+  }, [nodeFilter, federationQuery.isSuccess, federationNodes, directRemoteHosts, threads, setNodeFilterValue]);
 
   const unlinkedTailscalePeers = useMemo(() => {
     if (!tailscale?.running || !Array.isArray(tailscale.peers)) return [];
@@ -422,11 +445,14 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
   };
 
+  const effectiveCliProbes =
+    nodeFilter !== "local" && remoteCliProbes !== undefined ? remoteCliProbes : cliProbes;
+
   const probeByRuntime = useMemo(() => {
     const map = new Map<RuntimeId, CliProbeEntry>();
-    for (const p of cliProbes) map.set(p.runtime, p);
+    for (const p of effectiveCliProbes) map.set(p.runtime, p);
     return map;
-  }, [cliProbes]);
+  }, [effectiveCliProbes]);
 
   // Generic ACP joins the quick launcher only when its CLI is actually probed.
   const quickLaunchRuntimes = useMemo(
@@ -663,6 +689,36 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
+    // Populate registered projects of the active remote federation computer so users can
+    // launch remote sessions directly even when that machine currently has 0 active threads.
+    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjects.length > 0) {
+      const nodeMeta = federationNodes.find((n) => n.node_id === nodeFilter);
+      const nodeKey = `node:${nodeFilter}`;
+      let hostEntry = hosts.get(nodeKey);
+      if (!hostEntry) {
+        hostEntry = {
+          key: nodeKey,
+          nodeId: nodeFilter,
+          host: nodeMeta?.hostname || "remote node",
+          isRemote: true,
+          dirs: new Map(),
+        };
+        hosts.set(nodeKey, hostEntry);
+      }
+      for (const proj of remoteProjects) {
+        if (!hostEntry.dirs.has(proj.root_path)) {
+          hostEntry.dirs.set(proj.root_path, {
+            dirPath: proj.root_path,
+            dirName: proj.name || dirDisplayName(proj.root_path),
+            projectId: proj.id,
+            isNoise: false,
+            isGitRepo: true,
+            threads: [],
+          });
+        }
+      }
+    }
+
     for (const thread of scopedThreads) {
       // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
       // project folders — they are monitored in the Live Mesh Graph and only
@@ -728,7 +784,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           (dir) =>
             dir.threads.length > 0 ||
             dir.isGitRepo ||
-            (curatedProjectsOnly && dir.projectId !== null),
+            ((curatedProjectsOnly || host.isRemote) && dir.projectId !== null),
         )
         .map((dir) => ({
           ...dir,
@@ -766,6 +822,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     isLocalHostLabel,
     nodeFilter,
     federationNodes,
+    remoteProjects,
     activeThreadId,
     curatedProjectsOnly,
   ]);
@@ -787,6 +844,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [directRemoteHosts, nodeFilter],
   );
   const isViewingRemote = nodeFilter !== "local";
+  const remoteCreateBlocked = Boolean(
+    isViewingRemote && (!selectedFederationNode || !selectedFederationNode.connected),
+  );
 
   const switcherLabel = useMemo(() => {
     if (selectedFederationNode) {
@@ -842,8 +902,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           <button
             type="button"
             data-testid="sidebar-new-workspace-btn"
+            disabled={remoteCreateBlocked}
+            title={
+              remoteCreateBlocked
+                ? selectedFederationNode
+                  ? `${selectedFederationNode.hostname} 已断线，无法新建远程会话`
+                  : "直连远程主机暂不支持新建会话"
+                : selectedFederationNode
+                  ? `在 ${selectedFederationNode.hostname} 上新建远程会话`
+                  : "新建会话"
+            }
             onClick={() => onOpenNewWorkspace()}
-            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
+            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-45 transition-colors"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>新建</span>
@@ -1160,6 +1230,10 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               const canRemove = Boolean(
                 !hostGroup.isRemote && curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject,
               );
+              const canQuickCreate = Boolean(
+                !hostGroup.isRemote ||
+                  (selectedFederationNode?.connected && hostGroup.nodeId === selectedFederationNode.node_id),
+              );
               const hasOverflowMenu = canImport || canRemove;
               const menuOpen = openMenuDirKey === dirKey;
               const quickLaunchOpen = openQuickLaunchDirKey === dirKey;
@@ -1183,15 +1257,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       onClick={() => {
                         if (hasThreads) {
                           toggleGroup(dirKey);
-                        } else if (onQuickCreateSession) {
+                        } else if (canQuickCreate && onQuickCreateSession) {
                           setOpenMenuDirKey(null);
                           setOpenQuickLaunchDirKey((prev) => (prev === dirKey ? null : dirKey));
-                        } else {
+                        } else if (canQuickCreate) {
                           onOpenNewWorkspace(dirGroup.dirPath);
                         }
                       }}
                       className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[13px] font-semibold text-ink transition-colors ${
-                        !hostGroup.isRemote
+                        canQuickCreate
                           ? anyPopoverOpen
                             ? "pr-14"
                             : "group-hover/dir:pr-14 group-focus-within/dir:pr-14"
@@ -1201,7 +1275,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       <ProjectDirBadge name={dirGroup.dirName} />
                       <span className="truncate">{dirGroup.dirName}</span>
                     </button>
-                    {!hostGroup.isRemote && (
+                    {canQuickCreate && (
                       <div
                         className={`absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity duration-150 ${
                           anyPopoverOpen

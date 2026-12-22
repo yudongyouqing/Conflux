@@ -8,11 +8,16 @@ import { readTranscript } from "../../core/discovery/transcript-reader.js";
 import { getThread, listThreads } from "../../core/threads/store.js";
 import type { ThreadManager } from "../../core/threads/executor.js";
 import { computeThreadLive } from "../../core/threads/live.js";
+import { listProjects } from "../../core/projects.js";
+import { probeLocalClisAsync } from "../../core/cli-probe.js";
+import { ATTACHMENT_UPLOAD_BODY_LIMIT } from "../../core/threads/attachments.js";
 import { startPresenceSweep } from "../../core/federation/presence.js";
+import { isAllowedRemoteThreadSubpath } from "../../core/federation/proxy-policy.js";
 import {
   assertPrivatePeerUrl,
   buildLocalNodeInfo,
   getFederationSettings,
+  getOrCreateFederationNodeId,
   isLoopbackAddress,
   isValidPeerUrl,
   saveFederationSettings,
@@ -20,9 +25,18 @@ import {
 } from "../../core/federation/types.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { logger } from "../../log.js";
-import type { ServerContext } from "../context.js";
+import { WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 
-const FEDERATION_EVENT_TYPES = new Set(["thread.updated", "session.lock_changed", "transcript.delta"]);
+const FEDERATION_EVENT_TYPES = new Set([
+  "thread.updated",
+  "session.lock_changed",
+  "transcript.delta",
+  "thread.event",
+  "approval.updated",
+  "thread.elicitation.requested",
+  "thread.elicitation.resolved",
+  "git.dirty",
+]);
 
 function isLoopback(ip: string): boolean {
   return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
@@ -110,6 +124,86 @@ export function registerFederationRoutes(
 
   app.get("/api/federation/info", async (_req, reply) => {
     return reply.send(buildLocalNodeInfo(db, ctx.port, localFederationThreads(ctx, manager)));
+  });
+
+  app.get("/api/federation/workspace", async (_req, reply) => {
+    const info = buildLocalNodeInfo(db, ctx.port, localFederationThreads(ctx, manager));
+    const cliProbes = await probeLocalClisAsync(db);
+    return reply.send({
+      node_id: getOrCreateFederationNodeId(db),
+      hostname: info.hostname,
+      connected: true,
+      projects: listProjects(db),
+      cli_probes: cliProbes,
+    });
+  });
+
+  app.post<{ Body: Record<string, unknown> }>("/api/federation/threads", async (req, reply) => {
+    if (!manager) {
+      return reply.code(503).send({ code: "SERVICE_UNAVAILABLE", message: "thread executor unavailable" });
+    }
+    const body = req.body ?? {};
+    if (typeof body.remote_node_id === "string" && body.remote_node_id.trim()) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "禁止跨节点递归创建远程会话" });
+    }
+    try {
+      const thread = await manager.createAndStartThread(
+        body as unknown as Parameters<ThreadManager["createAndStartThread"]>[0],
+      );
+      return reply.code(201).send({ thread });
+    } catch (err) {
+      return ctx.sendError(reply, err);
+    }
+  });
+
+  const handleFederationThreadProxy = async (
+    req: FastifyRequest<{ Params: { id: string; "*"?: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const rawId = req.params.id;
+    if (!rawId || rawId.startsWith("remote::")) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: "禁止跨节点递归代理远程会话" });
+    }
+    const rest = req.params["*"] ? `/${req.params["*"]}` : "";
+    const verdict = isAllowedRemoteThreadSubpath(req.method, rest);
+    if (!verdict.allowed) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: verdict.reason ?? "远程操作不被允许" });
+    }
+    const qIdx = req.url.indexOf("?");
+    const qs = qIdx >= 0 ? req.url.slice(qIdx) : "";
+    const targetUrl = `/threads/${encodeURIComponent(rawId)}${rest}${qs}`;
+    const upper = req.method.toUpperCase();
+    const contentType = req.headers["content-type"];
+    const hasBody = upper !== "GET" && upper !== "HEAD" && req.body !== undefined;
+    const injectRes = await app.inject({
+      method: upper as "GET" | "POST" | "PUT" | "DELETE",
+      url: targetUrl,
+      headers: {
+        "x-session-id": WEB_CONSOLE_ID,
+        ...(hasBody && typeof contentType === "string" ? { "content-type": contentType } : {}),
+      },
+      ...(hasBody
+        ? { payload: typeof req.body === "string" ? req.body : JSON.stringify(req.body) }
+        : {}),
+    });
+    const outType = injectRes.headers["content-type"];
+    if (typeof outType === "string") {
+      reply.type(outType);
+    }
+    return reply.code(injectRes.statusCode).send(injectRes.rawPayload);
+  };
+
+  app.route<{ Params: { id: string } }>({
+    method: ["GET", "DELETE"],
+    url: "/api/federation/proxy/threads/:id",
+    handler: handleFederationThreadProxy,
+  });
+
+  app.route<{ Params: { id: string; "*": string } }>({
+    method: ["GET", "POST", "PUT", "DELETE"],
+    url: "/api/federation/proxy/threads/:id/*",
+    bodyLimit: ATTACHMENT_UPLOAD_BODY_LIMIT,
+    handler: handleFederationThreadProxy,
   });
 
   app.get<{ Querystring: { include_offline?: string } }>(
@@ -249,6 +343,21 @@ export function registerFederationRoutes(
       nodes: aggregator ? aggregator.listDiscoveredNodes() : [],
       settings: toWireFederationSettings(getFederationSettings(db)),
     });
+  });
+
+  app.get<{ Params: { nodeId: string } }>("/federation/nodes/:nodeId/workspace", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机读取远程节点工作区" });
+    }
+    const aggregator = getFederationAggregator(db);
+    if (!aggregator) {
+      return reply.code(404).send({ code: "NOT_FOUND", message: "联邦服务未启用" });
+    }
+    const workspace = await aggregator.fetchRemoteWorkspace(req.params.nodeId);
+    if (!workspace) {
+      return reply.code(404).send({ code: "NOT_FOUND", message: "未找到指定的远程节点" });
+    }
+    return reply.send(workspace);
   });
 
   app.put<{

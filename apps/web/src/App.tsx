@@ -28,6 +28,7 @@ import {
   useMicaDomains,
   useNetworkInfo,
   usePluginInventory,
+  useRemoteNodeWorkspace,
   useThreadDetail,
   useThreadGitStatus,
   useThreadPrDetail,
@@ -56,7 +57,10 @@ import {
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
 import { ScreenStatusBar } from "./components/ScreenStatusBar";
 import { WorkspaceBackdrop } from "./components/WorkspaceBackdrop";
-import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import {
+  loadSavedMachineFilter,
+  WorkspaceSidebar,
+} from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
 import { ComposerBtwCard, type SideQuestionEntry } from "./components/ComposerBtwCard";
 import {
@@ -635,6 +639,29 @@ export default function App() {
     }
   }, []);
 
+  const [activeMachine, setActiveMachine] = useState<string>(() => loadSavedMachineFilter());
+  const activeFederationNode = useMemo(() => {
+    if (activeMachine === "local" || activeMachine.startsWith("host:")) return null;
+    return (federationNodesQuery.data?.nodes ?? []).find((n) => n.node_id === activeMachine) ?? null;
+  }, [activeMachine, federationNodesQuery.data?.nodes]);
+  const remoteWorkspaceQuery = useRemoteNodeWorkspace(
+    activeFederationNode?.node_id ?? null,
+    screen === "workspace" && Boolean(activeFederationNode?.connected),
+  );
+  const activeRemoteTarget = useMemo(
+    () =>
+      activeFederationNode
+        ? {
+            nodeId: activeFederationNode.node_id,
+            hostname: activeFederationNode.hostname || activeFederationNode.base_url,
+            connected: activeFederationNode.connected,
+          }
+        : null,
+    [activeFederationNode],
+  );
+  const remoteProjects = remoteWorkspaceQuery.data?.projects ?? [];
+  const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
+
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? null,
     [threads, activeThreadId],
@@ -671,7 +698,7 @@ export default function App() {
   const pullsQuery = useQuery({
     queryKey: ["thread-pulls", pullsThreadId],
     queryFn: () => api.listPulls(pullsThreadId!, 8),
-    enabled: Boolean(pullsThreadId && !activeIsRemote && overviewVisible),
+    enabled: Boolean(pullsThreadId && overviewVisible),
     staleTime: 30_000,
     retry: false,
   });
@@ -943,11 +970,12 @@ export default function App() {
         workdir,
         approval_mode: "ask",
         use_worktree: false,
+        ...(activeRemoteTarget ? { remote_node_id: activeRemoteTarget.nodeId } : {}),
       });
       await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       handleEnterWorkspace(res.thread.id);
     },
-    [handleEnterWorkspace, qc],
+    [activeRemoteTarget, handleEnterWorkspace, qc],
   );
 
   const handleOpenAddProject = useCallback(() => setAddProjectOpen(true), []);
@@ -1376,6 +1404,10 @@ export default function App() {
           localHostname={localHostname}
           curatedProjectsOnly
           cliProbes={cliProbes}
+          activeMachine={activeMachine}
+          onSelectMachine={setActiveMachine}
+          remoteProjects={remoteProjects}
+          remoteCliProbes={remoteCliProbes}
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
           onOpenAddProject={handleOpenAddProject}
@@ -1841,11 +1873,12 @@ export default function App() {
           <NewWorkspaceModal
             open={newWsModal.open}
             onClose={() => setNewWsModal({ open: false })}
-            projects={projects}
+            projects={activeRemoteTarget ? remoteProjects : projects}
             defaultDir={newWsModal.prefillDir}
             defaultPrNumber={newWsModal.prNumber}
             threads={threads}
-            cliProbes={cliProbes}
+            cliProbes={activeRemoteTarget ? (remoteCliProbes ?? []) : cliProbes}
+            remoteTarget={activeRemoteTarget}
             onCreated={(thread) => {
               void handleRefreshWorkspace();
               handleEnterWorkspace(thread.id);

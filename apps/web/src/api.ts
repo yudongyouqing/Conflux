@@ -53,6 +53,7 @@ import {
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
+  type RemoteNodeWorkspaceResponse,
   type CreatePluginThemeRequest,
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
@@ -216,6 +217,10 @@ export const api = {
       }>;
       settings: FederationSettings;
     }>("/federation/nodes"),
+  getRemoteNodeWorkspace: (nodeId: string) =>
+    request<RemoteNodeWorkspaceResponse>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/workspace`,
+    ),
   saveFederationSettings: (
     patch: Partial<Omit<FederationSettings, "has_secret">> & {
       /** Only sent when the user typed/cleared a value; empty string clears. */
@@ -319,6 +324,7 @@ export const api = {
     sandbox_enabled?: boolean;
     output_schema?: Record<string, unknown> | null;
     sdk_config?: ThreadSdkConfig | null;
+    remote_node_id?: string | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),

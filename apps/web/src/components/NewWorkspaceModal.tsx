@@ -36,6 +36,8 @@ interface NewWorkspaceModalProps {
   defaultPrNumber?: number;
   threads?: AgentThread[];
   cliProbes: CliProbeEntry[];
+  /** When set, creates a managed session directly on the selected remote federation computer. */
+  remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onCreated: (thread: AgentThread) => void;
 }
 
@@ -60,6 +62,7 @@ export function NewWorkspaceModal({
   defaultPrNumber,
   threads = [],
   cliProbes,
+  remoteTarget = null,
   onCreated,
 }: NewWorkspaceModalProps) {
   const [runtime, setRuntime] = useState<RuntimeId>("claude");
@@ -173,10 +176,16 @@ export function NewWorkspaceModal({
     if (picked) setWorkdir(picked);
   };
 
+  const remoteDisconnected = Boolean(remoteTarget && !remoteTarget.connected);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (remoteDisconnected) {
+      setError(`${remoteTarget?.hostname ?? "远程电脑"} 已断线，无法新建远程会话`);
+      return;
+    }
     if (!workdir.trim()) {
-      setError("请输入或选择一个本地项目目录");
+      setError(remoteTarget ? "请输入或选择一个远程项目目录" : "请输入或选择一个本地项目目录");
       return;
     }
     if (!canSubmit || submitting) {
@@ -203,6 +212,7 @@ export function NewWorkspaceModal({
       const res = await api.createThread({
         project_id: matchedProject?.id ?? null,
         workdir: workdir.trim(),
+        ...(remoteTarget ? { remote_node_id: remoteTarget.nodeId } : {}),
         name: name.trim() || undefined,
         runtime,
         model: joinModelEffort(model, effort) || null,
@@ -249,7 +259,8 @@ export function NewWorkspaceModal({
   };
 
   const hasNativePicker = Boolean(
-    typeof window !== "undefined" &&
+    !remoteTarget &&
+      typeof window !== "undefined" &&
       (window.confluxDesktop?.pickProjectDirectory || window.confluxDesktop?.pickDirectory),
   );
 
@@ -258,11 +269,32 @@ export function NewWorkspaceModal({
       open={open}
       onClose={onClose}
       testId="new-workspace-modal"
-      ariaLabel="新建工作区"
+      ariaLabel={remoteTarget ? `新建远程工作区 · ${remoteTarget.hostname}` : "新建工作区"}
       panelClassName="flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
         <div className="flex items-center justify-between px-5 pt-4 pb-2">
-          <h2 className="text-[15px] font-semibold tracking-tight text-ink">新建工作区</h2>
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="text-[15px] font-semibold tracking-tight text-ink">
+              {remoteTarget ? "新建远程工作区" : "新建工作区"}
+            </h2>
+            {remoteTarget && (
+              <span
+                data-testid="new-workspace-remote-badge"
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-medium ${
+                  remoteTarget.connected
+                    ? "bg-info-soft text-info"
+                    : "bg-danger-soft text-danger"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    remoteTarget.connected ? "bg-success" : "bg-danger"
+                  }`}
+                />
+                <span>{remoteTarget.hostname} · 远程</span>
+              </span>
+            )}
+          </div>
           <button
             type="button"
             aria-label="关闭"
@@ -313,7 +345,9 @@ export function NewWorkspaceModal({
 
           {/* Local Directory Picker */}
           <div>
-            <label className="mb-1.5 block text-2xs font-medium text-ink-muted">本地项目目录</label>
+            <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
+              {remoteTarget ? "远程项目目录" : "本地项目目录"}
+            </label>
             <div className="flex gap-1.5">
               <input
                 type="text"
@@ -740,6 +774,15 @@ export function NewWorkspaceModal({
             </div>
           </div>
 
+          {remoteDisconnected && (
+            <div
+              data-testid="new-workspace-remote-disconnected"
+              className="rounded-xl bg-danger-soft px-3.5 py-2 text-xs text-danger"
+            >
+              {remoteTarget?.hostname} 已断线，恢复连接后即可在其上新建远程会话。
+            </div>
+          )}
+
           {error && (
             <div className="rounded-xl bg-danger-soft px-3.5 py-2 text-xs text-danger">{error}</div>
           )}
@@ -755,7 +798,7 @@ export function NewWorkspaceModal({
             </button>
             <button
               type="submit"
-              disabled={submitting || !canSubmit}
+              disabled={submitting || !canSubmit || remoteDisconnected}
               data-testid="new-agent-submit-btn"
               className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >

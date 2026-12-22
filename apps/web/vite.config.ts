@@ -74,6 +74,7 @@ export default defineConfig({
       "/plugins": API_TARGET,
       "/tools": API_TARGET,
       "/appearance": API_TARGET,
+      "/federation": API_TARGET,
     },
   },
 });
