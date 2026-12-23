@@ -198,6 +198,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T;
 }
 
+/**
+ * Parsed 409 WORKTREE_DIRTY refusal (thrown by `request` when the server
+ * blocks worktree cleanup). `count` is null when the server could not verify
+ * dirtiness (crashed git state) — both shapes offer the same force escape.
+ */
+export interface WorktreeDirtyRefusal {
+  count: number | null;
+}
+
+export function readWorktreeDirtyRefusal(err: unknown): WorktreeDirtyRefusal | null {
+  if (!(err instanceof Error)) return null;
+  const { status, payload } = err as Error & { status?: unknown; payload?: unknown };
+  if (status !== 409 || !payload || typeof payload !== "object") return null;
+  const body = payload as { code?: unknown; dirty_count?: unknown };
+  if (body.code !== "WORKTREE_DIRTY") return null;
+  return {
+    count:
+      typeof body.dirty_count === "number" && Number.isFinite(body.dirty_count)
+        ? body.dirty_count
+        : null,
+  };
+}
+
 export const api = {
   // Workspace tree, network & system
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
@@ -753,7 +776,11 @@ export const api = {
     }),
   mergeGitPr: (
     threadId: string,
-    body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean } = {},
+    body: {
+      method?: "squash" | "merge" | "rebase";
+      cleanup_worktree?: boolean;
+      force?: boolean;
+    } = {},
   ) =>
     request<PrMergeResult>(`/threads/${threadId}/git/pr/merge`, {
       method: "POST",
@@ -761,8 +788,11 @@ export const api = {
     }),
   mergeWorktree: (threadId: string) =>
     request<GitMergeResult>(`/threads/${threadId}/git/merge`, { method: "POST" }),
-  cleanupWorktree: (threadId: string) =>
-    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, { method: "POST" }),
+  cleanupWorktree: (threadId: string, opts: { force?: boolean } = {}) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, {
+      method: "POST",
+      ...(opts.force ? { body: JSON.stringify({ force: true }) } : {}),
+    }),
 
   // Workspace Tools: Embedded Terminal, File Explorer, Live Preview
   execTerminalCommand: (threadId: string, command: string) =>
