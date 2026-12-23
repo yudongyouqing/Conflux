@@ -153,8 +153,18 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     });
     assert.equal(treeAfterStop.status, 200);
     assert.notEqual(treeAfterStop.headers.get("etag"), treeEtag);
+    // Uncommitted changes (hello.ts above) must be refused without force.
+    const dirtyCleanRes = await fetch(`${baseUrl}/threads/${thread.id}/worktree/cleanup`, {
+      method: "POST",
+    });
+    assert.equal(dirtyCleanRes.status, 409);
+    const dirtyBody = (await dirtyCleanRes.json()) as { code: string; dirty_count: number };
+    assert.equal(dirtyBody.code, "WORKTREE_DIRTY");
+    assert.ok(dirtyBody.dirty_count >= 1);
     const cleanRes = await fetch(`${baseUrl}/threads/${thread.id}/worktree/cleanup`, {
       method: "POST",
+      headers: { "Content-Type": "application/json", "X-Session-Id": WEB_CONSOLE_ID },
+      body: JSON.stringify({ force: true }),
     });
     assert.equal(cleanRes.status, 200);
 

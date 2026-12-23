@@ -121,12 +121,14 @@ import { ensureProjectForDir, getProject } from "../projects.js";
 import {
   checkoutPrWorktree,
   cleanupWorktree,
+  countWorktreeDirtyFiles,
   createInvisibleCheckpoint,
   createWorktree,
   deleteThreadCheckpoints,
   getCurrentBranch,
   isGitRepo,
   rollbackToCheckpoint,
+  WorktreeDirtyError,
 } from "../git-worktree.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getDiscoveryCoordinator } from "../discovery/registry.js";
@@ -4391,8 +4393,14 @@ export class ThreadManager {
     }
   }
 
-  /** Clean up worktree after ensuring thread is stopped. */
-  async cleanupThreadWorktree(threadId: string): Promise<AgentThread> {
+  /**
+   * Clean up worktree after ensuring thread is stopped. Refuses with
+   * `WorktreeDirtyError` (409 WORKTREE_DIRTY) while the worktree holds
+   * uncommitted changes and `force` was not explicitly requested; checkpoints
+   * are only deleted after the worktree removal succeeded, so a refusal or a
+   * failed cleanup always leaves both files and recovery refs intact.
+   */
+  async cleanupThreadWorktree(threadId: string, opts: { force?: boolean } = {}): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
     if (!thread.worktree_path) {
@@ -4401,12 +4409,19 @@ export class ThreadManager {
     if (this.live.has(threadId)) {
       await this.stopThread(threadId);
     }
-    deleteThreadCheckpoints(thread.workdir, threadId);
+    if (opts.force !== true) {
+      const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path);
+      if (dirtyCount > 0) throw new WorktreeDirtyError(dirtyCount);
+    }
     const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
     if (!project) {
       throw Object.assign(new Error("找不到所属项目，无法清理 Worktree"), { statusCode: 400 });
     }
     cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
+    // Checkpoint refs live in the repo-wide shared ref store and `thread.workdir`
+    // (the worktree itself) no longer exists here, so prune them from the
+    // project root only after the removal succeeded.
+    deleteThreadCheckpoints(project.root_path, threadId);
     const updated = this.decorateThread(
       updateThread(this.db, threadId, {
         workdir: project.root_path,

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, GitFileChange, GitReviewScope } from "@conflux/shared";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -19,7 +20,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, readWorktreeDirtyRefusal } from "../api";
 import { useThreadGitDiff, useThreadGitStatus, useThreadPrDetail } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { GitPrPopover } from "./GitPrPopover";
@@ -115,6 +116,12 @@ export function GitReviewPane({
   const [gitBusy, setGitBusy] = useState(false);
   const [gitNotice, setGitNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmRevertFile, setConfirmRevertFile] = useState<string | null>(null);
+  // Set when the server refused merge/cleanup with 409 WORKTREE_DIRTY; count
+  // is null when dirtiness could not be verified (crashed git state).
+  const [dirtyGuard, setDirtyGuard] = useState<{
+    kind: "mergePr" | "cleanup";
+    count: number | null;
+  } | null>(null);
   const [annotatingRowIdx, setAnnotatingRowIdx] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [queuedNotes, setQueuedNotes] = useState<InlineDiffNote[]>([]);
@@ -199,6 +206,7 @@ export function GitReviewPane({
     setQueuedNotes([]);
     setGitNotice(null);
     setConfirmRevertFile(null);
+    setDirtyGuard(null);
   }, [thread.id]);
 
   const agentShortName = thread.name || thread.runtime;
@@ -212,20 +220,58 @@ export function GitReviewPane({
     void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
   };
 
-  const runGitAction = async (fn: () => Promise<{ ok: boolean; message: string } | void>) => {
+  const runGitAction = async (
+    fn: () => Promise<{ ok: boolean; message: string } | void>,
+    dirtyKind?: "mergePr" | "cleanup",
+  ) => {
     setGitBusy(true);
     setGitNotice(null);
+    setDirtyGuard(null);
     try {
       const res = await fn();
       if (res) setGitNotice({ ok: res.ok, text: res.message });
       invalidateGit();
       return res?.ok ?? true;
     } catch (err) {
-      setGitNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      const refusal = readWorktreeDirtyRefusal(err);
+      if (refusal && dirtyKind) {
+        setDirtyGuard({ kind: dirtyKind, count: refusal.count });
+      } else {
+        setGitNotice({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      }
       return false;
     } finally {
       setGitBusy(false);
     }
+  };
+
+  // Each guarded action is defined once with a `force` param so the dirty-guard
+  // retry can never drift from the normal (non-forced) request shape.
+  const runMergePr = (force = false) =>
+    runGitAction(
+      () =>
+        api.mergeGitPr(thread.id, {
+          method: "squash",
+          cleanup_worktree: Boolean(thread.worktree_path),
+          ...(force ? { force: true } : {}),
+        }),
+      "mergePr",
+    );
+
+  const runCleanupWorktree = (force = false) =>
+    runGitAction(
+      async () => {
+        await api.cleanupWorktree(thread.id, { force });
+        return { ok: true, message: "已清理 Worktree 目录" };
+      },
+      "cleanup",
+    );
+
+  const handleForceDirtyAction = () => {
+    const guard = dirtyGuard;
+    if (!guard) return;
+    if (guard.kind === "mergePr") void runMergePr(true);
+    else void runCleanupWorktree(true);
   };
 
   const handleToggleStage = (path: string, nextStaged: boolean) =>
@@ -692,26 +738,51 @@ export function GitReviewPane({
         onRefetchPr={() => void prDetail.refetch()}
         onCreatePr={(opts) => runGitAction(() => api.createWorktreePr(thread.id, opts))}
         onMergePr={async () => {
-          await runGitAction(() =>
-            api.mergeGitPr(thread.id, {
-              method: "squash",
-              cleanup_worktree: Boolean(thread.worktree_path),
-            }),
-          );
+          await runMergePr();
         }}
         onMergeWorktree={async () => {
           await runGitAction(() => api.mergeWorktree(thread.id));
         }}
         onCleanupWorktree={async () => {
-          await runGitAction(async () => {
-            await api.cleanupWorktree(thread.id);
-            return { ok: true, message: "已清理 Worktree 目录" };
-          });
+          await runCleanupWorktree();
         }}
         onCheckoutPr={onCheckoutPr}
         onOpenThread={onOpenThread}
         onSendPromptToAgent={onSendPromptToAgent}
       />
+
+      {dirtyGuard && (
+        <div
+          data-testid="dirty-worktree-warn"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line/60 bg-danger-soft/70 px-3 py-1.5 text-2xs text-danger"
+        >
+          <span className="min-w-0">
+            {dirtyGuard.count !== null
+              ? `Worktree 有 ${dirtyGuard.count} 个文件未提交，${dirtyGuard.kind === "mergePr" ? "合并并清理" : "清理"}将丢弃这些改动`
+              : `Worktree 状态无法确认，${dirtyGuard.kind === "mergePr" ? "合并并清理" : "清理"}可能丢弃未提交改动`}
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="dirty-worktree-cancel"
+              onClick={() => setDirtyGuard(null)}
+              className="h-6 rounded-md px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={gitBusy}
+              data-testid="dirty-worktree-force"
+              onClick={handleForceDirtyAction}
+              className="inline-flex h-6 items-center gap-1 rounded-md bg-danger px-2.5 font-semibold text-white hover:opacity-90 disabled:opacity-50"
+            >
+              <AlertTriangle className="h-3 w-3" />
+              <span>强制清理（丢弃未提交改动）</span>
+            </button>
+          </span>
+        </div>
+      )}
 
       {gitNotice && (
         <div
