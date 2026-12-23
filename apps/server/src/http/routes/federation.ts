@@ -1,5 +1,4 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { timingSafeEqual } from "node:crypto";
 import type { AgentThread, RuntimeId, TakeoverMode } from "@conflux/shared";
 import { getLiveEventSeq, publishLiveEvent, subscribeLiveEvents } from "../../core/event-bus.js";
 import { approvePendingCall, askThread, hangupCall } from "../../core/messages.js";
@@ -29,6 +28,7 @@ import {
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { logger } from "../../log.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import { federationAdmission } from "../admission.js";
 
 const FEDERATION_EVENT_TYPES = new Set([
   "thread.updated",
@@ -41,54 +41,6 @@ const FEDERATION_EVENT_TYPES = new Set([
   "git.dirty",
   "peer.message",
 ]);
-
-function isLoopback(ip: string): boolean {
-  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
-}
-
-function isPrivateLan(ip: string): boolean {
-  const parts = ip.replace("::ffff:", "").split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n))) return false;
-  if (parts[0] === 10) return true;
-  if (parts[0] === 192 && parts[1] === 168) return true;
-  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-  return false;
-}
-
-function secretsMatch(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
-
-/**
- * Federation admission: only loopback, RFC1918 LAN and Tailscale CGNAT callers
- * may reach these endpoints; an optional shared secret (multi-user tailnets)
- * is compared with a constant-time check.
- */
-function federationAdmission(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  secret: string,
-): FastifyReply | null {
-  const ip = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
-  if (!isLoopback(ip) && !isPrivateLan(ip)) {
-    return reply.code(403).send({
-      code: "FORBIDDEN",
-      message: "联邦接口仅允许来自本机 / 局域网 / Tailscale 网段的请求",
-    });
-  }
-  if (secret) {
-    const header = req.headers["x-conflux-federation-secret"];
-    const provided = Array.isArray(header) ? header[0] : header;
-    if (typeof provided !== "string" || !secretsMatch(provided, secret)) {
-      return reply.code(403).send({ code: "FORBIDDEN", message: "联邦密钥校验失败" });
-    }
-  }
-  return null;
-}
 
 /**
  * Local threads only — remote aggregates are never re-broadcast (no loops).

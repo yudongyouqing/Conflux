@@ -11,6 +11,7 @@ import type {
   ThreadRun,
 } from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
+import { isRelativeEscape } from "./path-confine.js";
 import { getGitDiff, getGitStatus, isGitRepo } from "./git-worktree.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { logger } from "../log.js";
@@ -131,7 +132,7 @@ function captureBaseline(cwd: string): { snapshot: BaselineSnapshot; fingerprint
       if (st.isDirectory()) walk(full, depth + 1);
       else if (st.isFile()) {
         const rel = toPosixRel(cwd, full);
-        if (!rel || rel.startsWith("..")) continue;
+        if (!rel || isRelativeEscape(rel)) continue;
         files[rel] = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       }
     }
@@ -210,7 +211,7 @@ function computeReadOnlyViolations(
       if (st.isDirectory()) walk(full, depth + 1);
       else if (st.isFile()) {
         const rel = toPosixRel(cwd, full);
-        if (!rel || rel.startsWith("..")) continue;
+        if (!rel || isRelativeEscape(rel)) continue;
         current[rel] = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       }
     }

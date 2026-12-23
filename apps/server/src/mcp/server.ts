@@ -9,7 +9,7 @@ import { resolveConfig, type Scope } from "../config.js";
 import { APP_VERSION } from "../version.js";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
 import { createToolRegistry, getToolRegistry, type ToolRegistry } from "../core/tools.js";
-import { ensureProjectForDir } from "../core/projects.js";
+import { ensureProjectForDir, findExistingProjectForDir } from "../core/projects.js";
 import {
   getThread,
   heartbeatThread,
@@ -54,6 +54,15 @@ import { logger } from "../log.js";
 
 const LOCAL_HOST = hostname() || "localhost";
 
+/** True when `host` names THIS machine (local-origin thread, F8-01 boundary). */
+export function isLocalHostName(host: string | null | undefined): boolean {
+  const normalized = host?.trim().toLowerCase();
+  // `localhost` is the schema default / legacy backfill for "this machine",
+  // so it must judge as local too — otherwise remote callers could bind or
+  // spoof those rows.
+  return normalized === LOCAL_HOST.toLowerCase() || normalized === "localhost";
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
@@ -94,6 +103,12 @@ export function ensureMcpThread(
     mica_pane_id?: number | null;
     /** Registration generation token; its connection alone may stop the session. */
     presence_owner?: string;
+    /**
+     * Non-loopback HTTP registration: apply remote semantics (no local project
+     * auto-registration, no pane binding, unresolved workdir) even when the
+     * claimed host string collides with this machine's hostname (F8-01).
+     */
+    force_remote?: boolean;
   } = {},
 ): string {
   const externalSessionId =
@@ -110,7 +125,8 @@ export function ensureMcpThread(
 
   const existing = getThread(db, id);
   const host = opts.host?.trim() || existing?.host || process.env.CONFLUX_HOST_NAME?.trim() || LOCAL_HOST;
-  const isRemoteHost = host.toLowerCase() !== LOCAL_HOST.toLowerCase();
+  const isRemoteHost =
+    opts.force_remote === true || host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const rawDir = opts.project_dir?.trim() || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workdir = isRemoteHost ? rawDir : resolve(rawDir);
   const project = isRemoteHost ? null : ensureProjectForDir(db, workdir);
@@ -138,6 +154,9 @@ export function ensureMcpThread(
       const patch: Parameters<typeof updateThread>[2] = {
         ...(fresh.state === "stopped" ? { state: "idle" } : {}),
         ...(paneId !== null && paneId !== fresh.mica_pane_id ? { mica_pane_id: paneId } : {}),
+        // force_remote promises "no pane binding": a stale binding on the row
+        // must not survive the remote rebind either.
+        ...(opts.force_remote === true && fresh.mica_pane_id != null ? { mica_pane_id: null } : {}),
         ...(host && host !== fresh.host ? { host } : {}),
         ...(opts.project_dir?.trim() && workdir !== fresh.workdir ? { workdir } : {}),
         ...(project?.id && fresh.project_id !== project.id ? { project_id: project.id } : {}),
@@ -260,8 +279,18 @@ export function createMcpServer(
     name?: string;
     allowMicaEnv?: boolean;
   } = {},
-  opts: { threadManager?: ThreadManager | null; toolRegistry?: ToolRegistry | null } = {},
+  opts: {
+    threadManager?: ThreadManager | null;
+    toolRegistry?: ToolRegistry | null;
+    /**
+     * Source address of a non-loopback Streamable HTTP caller (F8-01). Absent
+     * (stdio, in-process bridges, loopback HTTP) = fully trusted local session;
+     * present = remote posture for identity binding, pane reads and delegation.
+     */
+    remoteAddress?: string;
+  } = {},
 ): McpServer {
+  const isRemoteCaller = Boolean(opts.remoteAddress);
   let currentThreadId =
     defaultThreadId ||
     ensureMcpThread(db, {
@@ -294,6 +323,37 @@ export function createMcpServer(
       );
     }
     return manager;
+  };
+
+  /**
+   * F8-01 identity guard for mid-session rebinding (`register_peer`): a
+   * connection may declare a fresh/offline thread as itself, but never steal a
+   * thread that another live connection or managed process currently owns.
+   * Remote callers additionally may not claim managed or local-origin threads.
+   */
+  const assertPeerRebindAllowed = (targetId: string): void => {
+    if (targetId === currentThreadId) return;
+    const target = getThread(db, targetId);
+    if (!target) return;
+    if (isRemoteCaller && (target.kind === "managed" || isLocalHostName(target.host))) {
+      throw Object.assign(
+        new Error(
+          `远程会话不能绑定本机线程 ${target.id}（managed 或本机主机名）`,
+        ),
+        { statusCode: 403 },
+      );
+    }
+    if (
+      isThreadCurrentlyLive(target) &&
+      (target.kind === "managed" || target.presence_owner)
+    ) {
+      throw Object.assign(
+        new Error(
+          `线程 ${target.id} 正被另一个活跃会话持有，拒绝身份抢占；请使用新的 session_id`,
+        ),
+        { statusCode: 409 },
+      );
+    }
   };
 
   // ---- 4 Golden Inter-Agent Mesh Tools ----
@@ -444,15 +504,22 @@ export function createMcpServer(
     },
     async (args) => {
       try {
+        const targetId = args.session_id?.trim() || currentThreadId;
+        assertPeerRebindAllowed(targetId);
+        // A remote caller may never claim this machine's hostname: fall back
+        // to its observed source address so the row stays remote-origin.
+        let host = args.host?.trim() || getThread(db, currentThreadId)?.host;
+        if (isRemoteCaller && (!host || isLocalHostName(host))) host = opts.remoteAddress;
         currentThreadId = ensureMcpThread(db, {
-          id: args.session_id?.trim() || currentThreadId,
+          id: targetId,
           name: args.name,
           project_dir: args.cwd,
-          host: args.host ?? getThread(db, currentThreadId)?.host,
+          host,
           runtime: args.runtime,
           external_session_id: args.session_id,
           incoming_call_mode: args.incoming_call_mode,
           mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
+          ...(isRemoteCaller ? { force_remote: true } : {}),
         });
         return ok({ peer: getThread(db, currentThreadId) });
       } catch (err) {
@@ -496,6 +563,18 @@ export function createMcpServer(
         let paneId: number;
         let resolvedThreadId: string | null = null;
         if (args.pane_id != null) {
+          // F8-01: a raw pane_id bypasses thread attribution, so it must
+          // address a pane THIS session owns — read other peers' terminals
+          // through their thread_id instead.
+          const caller = getThread(db, currentThreadId);
+          if (caller?.mica_pane_id !== args.pane_id) {
+            throw Object.assign(
+              new Error(
+                `pane_id ${args.pane_id} 未绑定到当前会话；请通过 thread_id 读取对应会话的终端`,
+              ),
+              { statusCode: 403 },
+            );
+          }
           paneId = args.pane_id;
         } else {
           const targetId = args.thread_id ? resolvePeerTarget(db, args.thread_id) : currentThreadId;
@@ -505,6 +584,14 @@ export function createMcpServer(
           }
           if (thread.mica_pane_id == null) {
             throw new Error(`thread "${thread.name}" is not bound to a Mica pane`);
+          }
+          // Panes are local-machine resources: a non-loopback session may
+          // never read another thread's local terminal through this server.
+          if (isRemoteCaller && thread.id !== currentThreadId) {
+            throw Object.assign(
+              new Error("远程会话只能读取自身会话的终端，不允许跨线程读取本机 pane"),
+              { statusCode: 403 },
+            );
           }
           paneId = thread.mica_pane_id;
           resolvedThreadId = thread.id;
@@ -579,6 +666,22 @@ export function createMcpServer(
     async (args) => {
       try {
         touchHeartbeat();
+        // F8-01: a non-loopback session may only run auto-approval workers —
+        // explicitly requested OR inherited from its thread's mode — inside
+        // directories already registered as projects on this machine;
+        // everywhere else the ask-mode approval flow stays mandatory.
+        const effectiveApproval =
+          args.approval_mode ?? getThread(db, currentThreadId)?.approval_mode ?? "ask";
+        if (
+          isRemoteCaller &&
+          effectiveApproval === "auto" &&
+          !findExistingProjectForDir(db, args.cwd)
+        ) {
+          throw Object.assign(
+            new Error("远程会话仅在已注册的项目目录内允许 auto 审批委派"),
+            { statusCode: 403 },
+          );
+        }
         const remoteNodeId = args.remote_node_id?.trim();
         if (remoteNodeId) {
           const aggregator = getFederationAggregator(db);
