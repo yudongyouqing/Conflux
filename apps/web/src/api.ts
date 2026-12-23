@@ -159,6 +159,37 @@ import {
 
 const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_API_BASE || "";
 
+const CONSOLE_FEDERATION_SECRET_KEY = "conflux.console-federation-secret";
+
+/**
+ * Remote-console bootstrap: when the server is bound to the LAN / Tailnet,
+ * console-only mutations require the federation shared secret. Opening the
+ * workspace once with `?conflux_secret=<secret>` stashes it for this browser
+ * (and scrubs it from the address bar) so every API call carries it.
+ */
+function readConsoleFederationSecret(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get("conflux_secret");
+    if (fromUrl) {
+      // Server-side secrets are printable ASCII only; anything else is a
+      // crafted or mangled link and must never reach request headers (an
+      // invalid header value would break every subsequent API call).
+      if (/^[\x20-\x7e]+$/.test(fromUrl)) {
+        window.localStorage.setItem(CONSOLE_FEDERATION_SECRET_KEY, fromUrl);
+      }
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("conflux_secret");
+      window.history.replaceState(null, "", cleaned);
+    }
+    return window.localStorage.getItem(CONSOLE_FEDERATION_SECRET_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+const consoleFederationSecret = readConsoleFederationSecret();
+
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
 }
@@ -166,6 +197,7 @@ export function apiUrl(path: string): string {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "X-Session-Id": WEB_CONSOLE_ID,
+    ...(consoleFederationSecret ? { "X-Conflux-Federation-Secret": consoleFederationSecret } : {}),
     ...(init.headers as Record<string, string> | undefined),
   };
   if (init.body !== undefined && !headers["Content-Type"]) {
