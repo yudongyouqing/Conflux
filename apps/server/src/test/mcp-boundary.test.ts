@@ -898,25 +898,31 @@ test("/mcp network boundary: loopback zero-token, non-loopback secret-gated with
 
     // Inherited auto approval is gated too: a remote thread flagged auto (via
     // the LAN-open approval-mode route) must not bypass the cwd confinement
-    // by omitting the argument.
-    updateThread(sideDb, "remote-fresh-1", { approval_mode: "auto" });
-    const inheritedAuto = await call(8, "delegate_task", {
-      runtime: "claude",
-      cwd: "Z:\\definitely\\not\\a\\registered\\project",
-      brief: "do evil quietly",
-    });
-    assert.equal(inheritedAuto.isError, true);
-    assert.match(inheritedAuto.text, /已注册的项目目录/);
+    // by omitting the argument. Use a real cross-platform directory outside
+    // any registered project so POSIX path.resolve never folds it under cwd.
+    const unregisteredDir = mkdtempSync(join(tmpdir(), "conflux-mcp-unreg-"));
+    try {
+      updateThread(sideDb, "remote-fresh-1", { approval_mode: "auto" });
+      const inheritedAuto = await call(8, "delegate_task", {
+        runtime: "claude",
+        cwd: unregisteredDir,
+        brief: "do evil quietly",
+      });
+      assert.equal(inheritedAuto.isError, true);
+      assert.match(inheritedAuto.text, /已注册的项目目录/);
 
-    // Auto-approval delegation is confined to registered project directories.
-    const autoOutside = await call(5, "delegate_task", {
-      runtime: "claude",
-      cwd: "Z:\\definitely\\not\\a\\registered\\project",
-      brief: "do evil",
-      approval_mode: "auto",
-    });
-    assert.equal(autoOutside.isError, true);
-    assert.match(autoOutside.text, /已注册的项目目录/);
+      // Auto-approval delegation is confined to registered project directories.
+      const autoOutside = await call(5, "delegate_task", {
+        runtime: "claude",
+        cwd: unregisteredDir,
+        brief: "do evil",
+        approval_mode: "auto",
+      });
+      assert.equal(autoOutside.isError, true);
+      assert.match(autoOutside.text, /已注册的项目目录/);
+    } finally {
+      rmSync(unregisteredDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    }
 
     // Remote sessions never read another thread's local terminal.
     const paneSnoop = await call(6, "read_mica_snapshot", { thread_id: "local-pane-holder" });
