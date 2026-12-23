@@ -25,6 +25,7 @@ import {
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { logger } from "../../log.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 import { federationAdmission } from "../admission.js";
 
 const FEDERATION_EVENT_TYPES = new Set([
@@ -430,7 +431,12 @@ export function registerFederationRoutes(
   // These mutate machine-local config / drive the local aggregator, so they
   // are restricted to loopback callers (the desktop UI on this machine).
 
-  app.get("/federation/nodes", async (_req, reply) => {
+  // Topology disclosure: node base URLs / hostnames / connection states /
+  // secret existence are local-console-only, matching the sibling workspace
+  // route below so the whole /federation/* console API stays loopback-only.
+  app.get("/federation/nodes", async (req, reply) => {
+    const denied = rejectNonLoopback(req, reply, "仅允许本机查看联邦节点");
+    if (denied) return denied;
     const aggregator = getFederationAggregator(db);
     return reply.send({
       nodes: aggregator ? aggregator.listDiscoveredNodes() : [],
@@ -439,9 +445,8 @@ export function registerFederationRoutes(
   });
 
   app.get<{ Params: { nodeId: string } }>("/federation/nodes/:nodeId/workspace", async (req, reply) => {
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机读取远程节点工作区" });
-    }
+    const denied = rejectNonLoopback(req, reply, "仅允许本机读取远程节点工作区");
+    if (denied) return denied;
     const aggregator = getFederationAggregator(db);
     if (!aggregator) {
       return reply.code(404).send({ code: "NOT_FOUND", message: "联邦服务未启用" });
@@ -501,9 +506,8 @@ export function registerFederationRoutes(
   app.put<{
     Body: { manual_peers?: string[]; federation_secret?: string; auto_discovery?: boolean };
   }>("/federation/settings", async (req, reply) => {
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return reply.code(403).send({ code: "FORBIDDEN", message: "联邦设置仅允许本机修改" });
-    }
+    const denied = rejectNonLoopback(req, reply, "联邦设置仅允许本机修改");
+    if (denied) return denied;
     if (
       req.body?.manual_peers !== undefined &&
       !req.body.manual_peers.every((p) => typeof p === "string" && isValidPeerUrl(p))
@@ -539,17 +543,15 @@ export function registerFederationRoutes(
   });
 
   app.post("/federation/refresh", async (req, reply) => {
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机触发联邦扫描" });
-    }
+    const denied = rejectNonLoopback(req, reply, "仅允许本机触发联邦扫描");
+    if (denied) return denied;
     getFederationAggregator(db)?.refreshDiscovery();
     return reply.send({ ok: true });
   });
 
   app.post<{ Body: { base_url?: string } }>("/federation/nodes/test", async (req, reply) => {
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机测试联邦连通性" });
-    }
+    const denied = rejectNonLoopback(req, reply, "仅允许本机测试联邦连通性");
+    if (denied) return denied;
     const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "");
     // SSRF guard: probe targets are restricted to loopback / LAN / Tailnet
     // addresses so a crafted body can never make us fetch public URLs.

@@ -19,13 +19,13 @@ import {
 } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
-import { isLoopbackAddress } from "../../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
 import {
   disableTailscaleServe,
   enableTailscaleServe,
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 import {
   consoleMutationAdmission,
@@ -63,9 +63,8 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Body: { enabled?: boolean } }>("/system/tailscale/serve", async (req, reply) => {
     // Mutating the machine's Tailscale serve config is a local-console-only
     // action; remote LAN/Tailnet callers get refused.
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return sendHttpError(reply, 403, "tailscale serve 开关仅允许本机操作");
-    }
+    const denied = rejectNonLoopback(req, reply, "tailscale serve 开关仅允许本机操作");
+    if (denied) return denied;
     if (typeof req.body?.enabled !== "boolean") {
       return sendHttpError(reply, 400, "enabled (boolean) is required");
     }

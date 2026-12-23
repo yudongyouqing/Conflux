@@ -28,8 +28,8 @@ import { getThreadManager } from "../../core/threads/executor.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
 import { RESET_ALL_CONFIRM_TOKEN, type ResetAllResult } from "../../core/reset-storage.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 import { resourceId, type ServerContext } from "../context.js";
-import { consoleMutationAdmission } from "../console-guard.js";
 
 export interface ProjectRoutesOptions {
   onResetAll?: () => Promise<ResetAllResult>;
@@ -172,10 +172,9 @@ export function registerProjectRoutes(
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
 
   app.put<{ Body: Partial<RuntimeSettings> }>("/settings", async (req, reply) => {
-    // Runtime settings include the autonomous-loop guardrails (hop limit,
-    // pair cooldown): changing them is a console-only action.
-    const denied = consoleMutationAdmission(db, req);
-    if (denied) return sendHttpError(reply, 403, denied);
+    // Settings rewrite CLI paths and autonomous-loop guardrails; loopback only.
+    const denied = rejectNonLoopback(req, reply, "设置修改仅允许本机操作");
+    if (denied) return denied;
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
     clearCliProbeCache();
     treeCache = null;
@@ -184,9 +183,10 @@ export function registerProjectRoutes(
   });
 
   app.post<{ Body: { confirm?: string } }>("/settings/reset-all", async (req, reply) => {
-    // A full storage wipe must never be reachable from the LAN: console-only.
-    const denied = consoleMutationAdmission(db, req);
-    if (denied) return sendHttpError(reply, 403, denied);
+    // Wiping every table + dataDir artifact must never be reachable from
+    // LAN/Tailnet peers, even with the (public constant) confirm token.
+    const denied = rejectNonLoopback(req, reply, "清空存储仅允许本机操作");
+    if (denied) return denied;
     if (req.body?.confirm !== RESET_ALL_CONFIRM_TOKEN) {
       return sendHttpError(
         reply,

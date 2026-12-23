@@ -83,6 +83,7 @@ import {
   resolveAttachmentFile,
 } from "../../core/threads/attachments.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 
 /**
  * Pending deferred FTS index syncs, keyed by thread id: transcript reads must
@@ -1917,6 +1918,9 @@ export function registerThreadRoutes(
   });
 
   app.put<{ Body: { takeover_mode?: TakeoverMode } }>("/settings/takeover", async (req, reply) => {
+    // Machine-local takeover policy: local console only (reads stay open).
+    const denied = rejectNonLoopback(req, reply, "接管模式修改仅允许本机操作");
+    if (denied) return denied;
     const mode = req.body?.takeover_mode;
     if (mode !== "resume_wait" && mode !== "worktree_fork") {
       return sendHttpError(reply, 400, "takeover_mode must be resume_wait | worktree_fork");
