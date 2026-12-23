@@ -86,8 +86,11 @@ export function registerProjectRoutes(
   const DISCOVERED_CACHE_TTL_MS = 20_000;
   let discoveredProjectsCache: { at: number; projects: DiscoveredProjectCandidate[] } | null = null;
 
+  // `service` marks the listener as a Conflux server so the Tauri desktop
+  // shell can verify identity (not just TCP liveness) before reusing a port;
+  // shells older than the marker still accept via the `schema` signature.
   app.get("/healthz", async (_req, reply) =>
-    reply.send({ ok: true, version: APP_VERSION, schema: "v2" }),
+    reply.send({ ok: true, service: "conflux", version: APP_VERSION, schema: "v2" }),
   );
 
   app.get("/workspace/tree", async (req, reply) => {

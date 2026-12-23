@@ -83,6 +83,7 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     const health = await fetch(`${baseUrl}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
     assert.equal(health.schema, "v2");
+    assert.equal(health.service, "conflux");
 
     const projRes = await fetch(`${baseUrl}/projects`, {
       method: "POST",

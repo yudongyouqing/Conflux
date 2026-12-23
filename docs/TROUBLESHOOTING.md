@@ -27,7 +27,7 @@
 
 ### 桌面壳状态与 MCP 会话在线
 
-桌面端已迁移到 Tauri v2（`apps/desktop-tauri`）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
+桌面端已迁移到 Tauri v2（`apps/desktop-tauri`）。Tauri 桌面实例的职责是：发现或拉起本地 server 子进程（复用已监听端口前先经 `/healthz` 校验确是 Conflux；其他程序占用的端口会被跳过，`CONFLUX_PORT` 指定的端口被占用且不是 Conflux 时启动报错）、等待健康检查通过后加载窗口、退出时回收自己拉起的子进程。
 
 这套生命周期只描述桌面壳，不写入会话数据库，也不改变 Agent 会话状态。本地服务健康检查以 `http://127.0.0.1:9527/healthz` 为准；健康检查失败时桌面实例会给出启动错误提示，但不会回收 MCP 会话。
 
@@ -154,7 +154,7 @@ Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time. T
 
 ### Desktop shell health and MCP session liveness
 
-The desktop app runs on Tauri v2 (`apps/desktop-tauri`). The Tauri desktop instance discovers or launches the local server child process, loads the window once health checks pass, and reclaims only the children it spawned on exit.
+The desktop app runs on Tauri v2 (`apps/desktop-tauri`). The Tauri desktop instance discovers or launches the local server child process (a listening port is reused only after `/healthz` verifies it is Conflux; ports held by other programs are skipped, and a `CONFLUX_PORT` occupied by a foreign listener fails startup with a clear error), loads the window once health checks pass, and reclaims only the children it spawned on exit.
 
 This lifecycle describes only the desktop shell. It is not written to the session database and does not change Agent session state. Local service health is measured against `http://127.0.0.1:9527/healthz`; on failure the desktop instance surfaces a startup error but never reclaims MCP sessions.
 
