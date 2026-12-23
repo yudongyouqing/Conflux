@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { InlineConfirmActions } from "./InlineConfirmActions";
 import { PullRequestPicker, type usePulls } from "./PullRequestPicker";
 
 export interface GitPrPopoverProps {
@@ -63,6 +64,9 @@ export function GitPrPopover({
   const [prTitle, setPrTitle] = useState("");
   const [prDraft, setPrDraft] = useState(false);
   const [ciChecksExpanded, setCiChecksExpanded] = useState(false);
+  // Two-step confirm guards for the destructive merge/cleanup actions.
+  const [confirmMerge, setConfirmMerge] = useState(false);
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
 
   const prFailedChecks = pr ? pr.checks.filter((c) => c.status === "fail").length : 0;
   const prPendingChecks = pr ? pr.checks.filter((c) => c.status === "pending").length : 0;
@@ -154,20 +158,42 @@ export function GitPrPopover({
                 >
                   <RefreshCw className="h-3 w-3" />
                 </button>
-                {!browsingPr && (
-                  <button
-                    type="button"
-                    disabled={gitBusy}
-                    data-testid="merge-pr-btn"
-                    onClick={() => void onMergePr()}
-                    className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
-                  >
-                    <GitMerge className="h-3 w-3" />
-                    <span>合并 PR</span>
-                  </button>
-                )}
+                {!browsingPr &&
+                  (confirmMerge ? (
+                    <InlineConfirmActions
+                      prefix="merge-pr"
+                      busy={gitBusy}
+                      icon={<GitMerge className="h-3 w-3" />}
+                      confirmLabel="确认合并"
+                      onConfirm={() => {
+                        setConfirmMerge(false);
+                        void onMergePr();
+                      }}
+                      onCancel={() => setConfirmMerge(false)}
+                      cancelCls="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-2xs text-ink-muted hover:bg-tile-hover"
+                      confirmCls="inline-flex h-7 items-center gap-1 rounded-md bg-danger px-2.5 text-2xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={gitBusy}
+                      data-testid="merge-pr-btn"
+                      onClick={() => setConfirmMerge(true)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+                    >
+                      <GitMerge className="h-3 w-3" />
+                      <span>合并 PR</span>
+                    </button>
+                  ))}
               </div>
             </div>
+
+            {confirmMerge && !browsingPr && (
+              <div data-testid="merge-pr-confirm-hint" className="text-2xs text-ink-faint">
+                将合并 #{pr.number}（{pr.head_branch} → {pr.base_branch}）
+                {thread.worktree_path ? "，并删除分支与清理 Worktree" : ""}
+              </div>
+            )}
 
             {checkoutAction && <div>{checkoutAction}</div>}
 
@@ -308,15 +334,32 @@ export function GitPrPopover({
                       <GitMerge className="h-3 w-3" />
                       <span>合并回 {thread.base_branch || "main"}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={gitBusy}
-                      title="清理 Worktree"
-                      onClick={() => void onCleanupWorktree()}
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-line-strong bg-surface text-ink-muted hover:text-danger"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                    {confirmCleanup ? (
+                      <InlineConfirmActions
+                        prefix="cleanup-worktree"
+                        busy={gitBusy}
+                        icon={<Trash2 className="h-3 w-3" />}
+                        confirmLabel="确认清理"
+                        onConfirm={() => {
+                          setConfirmCleanup(false);
+                          void onCleanupWorktree();
+                        }}
+                        onCancel={() => setConfirmCleanup(false)}
+                        cancelCls="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2 text-2xs text-ink-muted hover:bg-tile-hover"
+                        confirmCls="inline-flex h-7 items-center gap-1 rounded-md bg-danger px-2 text-2xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={gitBusy}
+                        title="清理 Worktree"
+                        data-testid="cleanup-worktree-btn"
+                        onClick={() => setConfirmCleanup(true)}
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-line-strong bg-surface text-ink-muted hover:text-danger"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
                   </>
                 )}
                 <button

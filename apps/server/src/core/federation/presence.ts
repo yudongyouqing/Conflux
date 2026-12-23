@@ -45,6 +45,10 @@ export function startPresenceSweep(
     const nowMs = Date.now();
     for (const thread of threads) {
       byId.set(thread.id, thread);
+      // Explicitly imported sessions are curated content: the federation
+      // export keeps them regardless of liveness, so they never participate
+      // in presence transitions (an offline import must not be swept away).
+      if (thread.imported_at) continue;
       if (!computeThreadLive(thread, { manager, nowMs })) continue;
       next.add(thread.id);
       if (seeded && !online.has(thread.id)) {
@@ -61,6 +65,7 @@ export function startPresenceSweep(
       for (const id of online) {
         if (next.has(id)) continue;
         const thread = byId.get(id);
+        if (thread?.imported_at) continue;
         publishLiveEvent({
           type: "thread.updated",
           project_id: thread?.project_id ?? null,

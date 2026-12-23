@@ -1,5 +1,5 @@
 import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, openSync } from "node:fs";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   PROMPT_ATTACHMENT_MAX_BYTES,
   type ApprovalMode,
@@ -39,6 +39,7 @@ import { getSetting, setSetting } from "../../core/runtime-env.js";
 import { getProject, searchProjectFiles } from "../../core/projects.js";
 import {
   commitGitChanges,
+  countWorktreeDirtyFiles,
   createWorktreePr,
   getCurrentBranch,
   getGitDiff,
@@ -53,6 +54,7 @@ import {
   revertGitHunk,
   stageGitFiles,
   stageGitHunk,
+  WorktreeDirtyError,
 } from "../../core/git-worktree.js";
 import {
   detectLocalPreviewUrls,
@@ -1590,20 +1592,65 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
+  // Direct structured 409 that bypasses sendError's generic CONFLICT mapping so
+  // clients receive the exact `WORKTREE_DIRTY` code and dirty file count (null
+  // when dirtiness could not be verified — same force escape hatch either way).
+  const sendWorktreeDirty = (reply: FastifyReply, dirtyCount: number | null): FastifyReply =>
+    reply.code(409).send({
+      code: "WORKTREE_DIRTY",
+      message:
+        dirtyCount !== null
+          ? `Worktree 有 ${dirtyCount} 个文件未提交，清理将丢弃这些改动`
+          : "无法确认 Worktree 是否有未提交改动，清理可能丢弃这些改动",
+      ...(dirtyCount !== null ? { dirty_count: dirtyCount } : {}),
+    });
+
   app.post<{
     Params: { id: string };
-    Body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean };
+    Body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean; force?: boolean };
   }>("/threads/:id/git/pr/merge", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const result = mergeGitPr(thread.workdir, {
+    const wantsCleanup = Boolean(req.body?.cleanup_worktree && thread.worktree_path);
+    // Guard before `gh pr merge` runs: a dirty refusal must leave the PR and
+    // the worktree completely untouched instead of half-merged. Unverifiable
+    // dirtiness refuses the same way so the UI can offer the force escape.
+    if (wantsCleanup && req.body?.force !== true) {
+      try {
+        const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path!);
+        if (dirtyCount > 0) return sendWorktreeDirty(reply, dirtyCount);
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    }
+    let result = mergeGitPr(thread.workdir, {
       method: req.body?.method ?? "squash",
       deleteBranch: Boolean(thread.worktree_path),
     });
     invalidateGitStatusCache(thread.workdir);
     if (result.ok) {
-      if (req.body?.cleanup_worktree && thread.worktree_path) {
-        await requireManager().cleanupThreadWorktree(thread.id);
+      if (wantsCleanup) {
+        // A forced request already carries the user's explicit consent to
+        // discard the dirty state the 409 reported, so clean up directly.
+        // Otherwise the tree was clean at T0: re-check right before the
+        // destructive removal because the gh call can take seconds and a live
+        // agent may have written files in that window — new (or unverifiable)
+        // dirtiness keeps the worktree instead of destroying it.
+        let retained: string | null = null;
+        if (req.body?.force !== true) {
+          try {
+            const newlyDirty = countWorktreeDirtyFiles(thread.worktree_path!);
+            if (newlyDirty > 0) retained = `Worktree 有 ${newlyDirty} 个文件未提交，已保留 Worktree`;
+          } catch {
+            retained = "Worktree 状态无法确认，已保留 Worktree";
+          }
+        }
+        if (retained) {
+          result = { ...result, message: `${result.message}；${retained}` };
+        } else {
+          await requireManager().cleanupThreadWorktree(thread.id, { force: true });
+        }
       }
       publishLiveEvent({
         type: "git.dirty",
@@ -1615,8 +1662,19 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
-  app.post<{ Params: { id: string } }>("/threads/:id/worktree/cleanup", async (req, reply) =>
-    reply.send({ thread: await requireManager().cleanupThreadWorktree(req.params.id) }),
+  app.post<{ Params: { id: string }; Body: { force?: boolean } }>(
+    "/threads/:id/worktree/cleanup",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().cleanupThreadWorktree(req.params.id, {
+          force: req.body?.force === true,
+        });
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
   );
 
   // ---- Workspace Tools: Embedded Terminal, File Explorer & Live Preview ----

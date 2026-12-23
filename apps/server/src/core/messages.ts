@@ -907,9 +907,38 @@ export function replyMessage(
   if (existing.to_session !== replierThreadId && replierThreadId !== WEB_CONSOLE_ID) {
     throw Object.assign(new Error("not the addressee of this message"), { statusCode: 403 });
   }
-  db.prepare(
-    `UPDATE messages SET reply = ?, status = 'replied', replied_at = ? WHERE id = ?`,
-  ).run(replyText, nowIso(), messageId);
+  // Only pending/seen calls are replyable (audit F7-02): a call parked in
+  // awaiting_approval must go through human approval first, and a cancelled or
+  // already-replied call can never be flipped back to replied by a late write.
+  const res = db
+    .prepare(
+      `UPDATE messages SET reply = ?, status = 'replied', replied_at = ?
+       WHERE id = ? AND status IN ('pending', 'seen')`,
+    )
+    .run(replyText, nowIso(), messageId);
+  if (res.changes === 0) {
+    const status = getMessage(db, messageId)?.status ?? existing.status;
+    if (status === "awaiting_approval") {
+      throw Object.assign(
+        new Error("call is awaiting human approval; approve it before replying"),
+        { statusCode: 409 },
+      );
+    }
+    if (status === "cancelled") {
+      throw Object.assign(new Error("call was cancelled and can no longer be replied"), {
+        statusCode: 409,
+      });
+    }
+    if (status === "replied") {
+      // Most often a retry whose first response was lost: point the caller at
+      // verification instead of implying their reply never landed.
+      throw Object.assign(
+        new Error("call was already replied; fetch the message to verify before retrying"),
+        { statusCode: 409 },
+      );
+    }
+    throw Object.assign(new Error(`call is not replyable (status=${status})`), { statusCode: 409 });
+  }
   heartbeatThread(db, replierThreadId);
   const updated = getMessage(db, messageId)!;
   notifyMessageWaiters(updated);

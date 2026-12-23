@@ -1345,6 +1345,10 @@ export function cleanupWorktree(
     const args = ["worktree", "remove", ...(force ? ["--force"] : []), worktreePath];
     const res = runGit(projectRoot, args, { allowFailure: true });
     if (!res.ok) {
+      logger.warn(
+        { worktreePath, stderr: res.stderr.trim().slice(0, 200) },
+        "git worktree remove failed; falling back to directory delete",
+      );
       rmSync(worktreePath, { recursive: true, force: true });
       runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
     }
@@ -1352,11 +1356,70 @@ export function cleanupWorktree(
     rmSync(worktreePath, { recursive: true, force: true });
   }
   if (isGitRepo(projectRoot)) {
-    runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+    const prune = runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+    if (!prune.ok) {
+      logger.warn(
+        { projectRoot, stderr: prune.stderr.trim().slice(0, 200) },
+        "git worktree prune failed after cleanup",
+      );
+    }
     if (branchName && branchName.startsWith("conflux/")) {
-      runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
+      const del = runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
+      if (!del.ok) {
+        logger.warn(
+          { projectRoot, branchName, stderr: del.stderr.trim().slice(0, 200) },
+          "branch deletion failed after worktree cleanup; branch may linger",
+        );
+      }
     }
   }
+}
+
+/**
+ * Refusal thrown when a destructive worktree operation targets a dirty tree
+ * without an explicit `force`. Carries the machine-readable `WORKTREE_DIRTY`
+ * code plus the dirty file count (null when dirtiness could not be verified)
+ * so HTTP routes can answer with a structured 409 instead of the generic
+ * conflict body — both shapes expose the same force escape hatch in the UI.
+ */
+export class WorktreeDirtyError extends Error {
+  readonly statusCode = 409;
+  readonly code = "WORKTREE_DIRTY";
+  readonly dirtyCount: number | null;
+
+  constructor(dirtyCount: number | null, detail?: string) {
+    super(
+      dirtyCount !== null
+        ? `Worktree 有 ${dirtyCount} 个文件未提交，已阻止清理以保护未提交改动`
+        : `无法确认 Worktree 是否有未提交改动，已拒绝清理${detail ? `（${detail}）` : ""}`,
+    );
+    this.name = "WorktreeDirtyError";
+    this.dirtyCount = dirtyCount;
+  }
+}
+
+/**
+ * Count uncommitted files (staged, unstaged, untracked; `.conflux-worktrees/`
+ * excluded) in a working directory. Fails CLOSED: when the directory exists
+ * but `git status` cannot run (stale index.lock, corrupted index, dubious
+ * ownership, non-repo), it throws `WorktreeDirtyError` with a null count
+ * instead of reporting 0 — crashed-git states correlate with exactly the dirty
+ * trees this guard exists to protect, so an unverifiable worktree must never
+ * be treated as clean. A missing directory has nothing left to protect and
+ * reports 0.
+ */
+export function countWorktreeDirtyFiles(workdir: string): number {
+  if (!existsSync(workdir)) return 0;
+  const res = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+    allowFailure: true,
+  });
+  if (!res.ok) {
+    throw new WorktreeDirtyError(
+      null,
+      `git status 失败：${(res.stderr || res.stdout).trim().slice(0, 200) || "无输出"}`,
+    );
+  }
+  return parsePorcelainStatus(res.stdout).length;
 }
 
 export interface CheckpointSnapshot {
@@ -1494,11 +1557,23 @@ export function deleteThreadCheckpoints(workdir: string, threadId: string): numb
   const listed = runGit(workdir, ["for-each-ref", "--format=%(refname)", prefix], {
     allowFailure: true,
   });
-  if (!listed.ok) return 0;
+  if (!listed.ok) {
+    logger.warn(
+      { workdir, threadId, stderr: listed.stderr.trim().slice(0, 200) },
+      "checkpoint ref listing failed; refs may linger",
+    );
+    return 0;
+  }
   let removed = 0;
   for (const ref of listed.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
     const res = runGit(workdir, ["update-ref", "-d", ref], { allowFailure: true });
     if (res.ok) removed++;
+    else {
+      logger.warn(
+        { ref, stderr: res.stderr.trim().slice(0, 200) },
+        "checkpoint ref deletion failed; ref may linger",
+      );
+    }
   }
   return removed;
 }

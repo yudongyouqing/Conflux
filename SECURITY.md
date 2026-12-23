@@ -55,7 +55,7 @@ Security fixes are provided for the latest stable release and the active `dev` b
 
 Conflux is local-first by design and enforces the following defaults:
 
-- **Loopback-only by default**: The server binds to `127.0.0.1:9527` unless `-H 0.0.0.0` / `CONFLUX_HOST=0.0.0.0` is explicitly configured.
+- **Loopback-only by default**: The server and the desktop app's embedded server bind to `127.0.0.1:9527` unless `-H 0.0.0.0` / `CONFLUX_HOST=0.0.0.0` is explicitly configured.
 - **SSRF-guarded federation**: Peer probing allows only loopback, private LAN, and Tailscale targets, rejecting public internet endpoints; optional shared-secret auth is available via `federation_secret`. Remote terminal execution over the federation proxy (`/api/federation/proxy/.../terminal/exec`) unconditionally requires a non-empty `federation_secret` on the serving peer and fails with `403 FEDERATION_SECRET_REQUIRED` otherwise; the local UI keeps calling `/threads/:id/terminal/exec` directly. Note that binding `0.0.0.0` trusts the whole LAN with direct access to the local API (local routes included) under the product's trust model — always configure the secret on shared networks.
 - **Shell-free control channels**: External Mica terminal commands avoid shell interpolation, and remote Streamable HTTP MCP clients never inherit local process environment variables.
 - **Masked credentials**: Settings views and API responses report configuration status only and never echo plaintext secrets.
