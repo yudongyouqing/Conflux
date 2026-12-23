@@ -26,7 +26,12 @@ import {
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
-import { resourceId, type ServerContext } from "../context.js";
+import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import {
+  consoleMutationAdmission,
+  explicitSessionId,
+  isConsoleImpersonation,
+} from "../console-guard.js";
 
 export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write, port } = ctx;
@@ -94,7 +99,19 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
       context?: string | null;
     };
   }>("/mesh/calls", async (req, reply) => {
+    // An explicitly identified agent session may not claim the web-console
+    // identity — that would bypass DND, approval, hop and cooldown guardrails.
+    const headerSession = explicitSessionId(req);
+    if (isConsoleImpersonation(headerSession, req.body?.from_thread)) {
+      return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 发起呼叫");
+    }
     const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
+    // Calls placed AS the console are a human action: machine-local only, or a
+    // remote caller holding the federation shared secret.
+    if (from === WEB_CONSOLE_ID) {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
+    }
     const toThread = req.body?.to_thread ?? "";
     const result = await askThread(db, {
       from_thread: from,
@@ -107,6 +124,8 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   });
 
   app.post<{ Params: { id: string } }>("/mesh/calls/:id/approve", async (req, reply) => {
+    const denied = consoleMutationAdmission(db, req);
+    if (denied) return sendHttpError(reply, 403, denied);
     const result = await approvePendingCall(db, resourceId(req.params.id), {
       threadManager: ctx.threadManager,
     });
@@ -116,6 +135,8 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Params: { id: string }; Body: { reason?: string } }>(
     "/mesh/calls/:id/hangup",
     async (req, reply) => {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
       const message = await hangupCallAsync(
         db,
         resourceId(req.params.id),
@@ -129,7 +150,17 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
     "/mesh/calls/:id/reply",
     async (req, reply) => {
       if (!req.body?.reply?.trim()) return sendHttpError(reply, 400, "reply is required");
+      if (isConsoleImpersonation(explicitSessionId(req), req.body?.from_thread)) {
+        return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 回复呼叫");
+      }
       const replier = req.body.from_thread?.trim() || ctx.requireSession(req);
+      // Replying AS the console (explicitly or by missing-header default)
+      // settles any pending call on the human's behalf: machine-local only, or
+      // a remote caller holding the federation shared secret.
+      if (replier === WEB_CONSOLE_ID) {
+        const denied = consoleMutationAdmission(db, req);
+        if (denied) return sendHttpError(reply, 403, denied);
+      }
       const message = await write(() =>
         replyMessage(db, resourceId(req.params.id), replier, req.body.reply.trim()),
       );
@@ -195,6 +226,10 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Params: { id: string }; Body: { incoming_call_mode: IncomingCallMode } }>(
     "/threads/:id/call-mode",
     async (req, reply) => {
+      // Changing a thread's incoming-call policy is a human console decision:
+      // loopback only, or a remote caller holding the federation shared secret.
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
       const mode = req.body?.incoming_call_mode;
       if (!isValidIncomingCallMode(mode)) {
         return sendHttpError(reply, 400, "incoming_call_mode must be auto | ask | dnd");

@@ -159,6 +159,37 @@ import {
 
 const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_API_BASE || "";
 
+const CONSOLE_FEDERATION_SECRET_KEY = "conflux.console-federation-secret";
+
+/**
+ * Remote-console bootstrap: when the server is bound to the LAN / Tailnet,
+ * console-only mutations require the federation shared secret. Opening the
+ * workspace once with `?conflux_secret=<secret>` stashes it for this browser
+ * (and scrubs it from the address bar) so every API call carries it.
+ */
+function readConsoleFederationSecret(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get("conflux_secret");
+    if (fromUrl) {
+      // Server-side secrets are printable ASCII only; anything else is a
+      // crafted or mangled link and must never reach request headers (an
+      // invalid header value would break every subsequent API call).
+      if (/^[\x20-\x7e]+$/.test(fromUrl)) {
+        window.localStorage.setItem(CONSOLE_FEDERATION_SECRET_KEY, fromUrl);
+      }
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("conflux_secret");
+      window.history.replaceState(null, "", cleaned);
+    }
+    return window.localStorage.getItem(CONSOLE_FEDERATION_SECRET_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+const consoleFederationSecret = readConsoleFederationSecret();
+
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
 }
@@ -166,6 +197,7 @@ export function apiUrl(path: string): string {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "X-Session-Id": WEB_CONSOLE_ID,
+    ...(consoleFederationSecret ? { "X-Conflux-Federation-Secret": consoleFederationSecret } : {}),
     ...(init.headers as Record<string, string> | undefined),
   };
   if (init.body !== undefined && !headers["Content-Type"]) {
@@ -196,6 +228,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw err;
   }
   return payload as T;
+}
+
+/**
+ * Parsed 409 WORKTREE_DIRTY refusal (thrown by `request` when the server
+ * blocks worktree cleanup). `count` is null when the server could not verify
+ * dirtiness (crashed git state) — both shapes offer the same force escape.
+ */
+export interface WorktreeDirtyRefusal {
+  count: number | null;
+}
+
+export function readWorktreeDirtyRefusal(err: unknown): WorktreeDirtyRefusal | null {
+  if (!(err instanceof Error)) return null;
+  const { status, payload } = err as Error & { status?: unknown; payload?: unknown };
+  if (status !== 409 || !payload || typeof payload !== "object") return null;
+  const body = payload as { code?: unknown; dirty_count?: unknown };
+  if (body.code !== "WORKTREE_DIRTY") return null;
+  return {
+    count:
+      typeof body.dirty_count === "number" && Number.isFinite(body.dirty_count)
+        ? body.dirty_count
+        : null,
+  };
 }
 
 export const api = {
@@ -681,6 +736,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listRemoteArchivedSessions: (
+    nodeId: string,
+    opts?: { q?: string; dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean },
+    limit = 50,
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.catalog) qs.set("catalog", "1");
+    if (opts?.includeRecent) qs.set("include_recent", "1");
+    if (opts?.days) qs.set("days", String(opts.days));
+    qs.set("limit", String(limit));
+    return request<{ sessions: ArchivedSessionSummary[] }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
+    );
+  },
+  importRemoteArchivedSession: (
+    nodeId: string,
+    body: {
+      runtime: RuntimeId;
+      external_session_id: string;
+      ensure_project?: boolean;
+    },
+  ) =>
+    request<{ thread: AgentThread }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive/import`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   getTakeoverSettings: () => request<{ takeover_mode: TakeoverMode }>("/settings/takeover"),
   saveTakeoverSettings: (takeover_mode: TakeoverMode) =>
     request<{ takeover_mode: TakeoverMode }>("/settings/takeover", {
@@ -753,7 +836,11 @@ export const api = {
     }),
   mergeGitPr: (
     threadId: string,
-    body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean } = {},
+    body: {
+      method?: "squash" | "merge" | "rebase";
+      cleanup_worktree?: boolean;
+      force?: boolean;
+    } = {},
   ) =>
     request<PrMergeResult>(`/threads/${threadId}/git/pr/merge`, {
       method: "POST",
@@ -761,8 +848,11 @@ export const api = {
     }),
   mergeWorktree: (threadId: string) =>
     request<GitMergeResult>(`/threads/${threadId}/git/merge`, { method: "POST" }),
-  cleanupWorktree: (threadId: string) =>
-    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, { method: "POST" }),
+  cleanupWorktree: (threadId: string, opts: { force?: boolean } = {}) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, {
+      method: "POST",
+      ...(opts.force ? { body: JSON.stringify({ force: true }) } : {}),
+    }),
 
   // Workspace Tools: Embedded Terminal, File Explorer, Live Preview
   execTerminalCommand: (threadId: string, command: string) =>

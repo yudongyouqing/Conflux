@@ -1,11 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { timingSafeEqual } from "node:crypto";
-import type { AgentThread, TakeoverMode } from "@conflux/shared";
-import { getLiveEventSeq, subscribeLiveEvents } from "../../core/event-bus.js";
+import type { AgentThread, RuntimeId, TakeoverMode } from "@conflux/shared";
+import { getLiveEventSeq, publishLiveEvent, subscribeLiveEvents } from "../../core/event-bus.js";
 import { approvePendingCall, askThread, hangupCall } from "../../core/messages.js";
 import { getDiscoveryCoordinator } from "../../core/discovery/registry.js";
 import { readTranscript } from "../../core/discovery/transcript-reader.js";
-import { getThread, listThreads } from "../../core/threads/store.js";
+import { getThread, isValidRuntime, listThreads } from "../../core/threads/store.js";
 import type { ThreadManager } from "../../core/threads/executor.js";
 import { computeThreadLive } from "../../core/threads/live.js";
 import { listProjects } from "../../core/projects.js";
@@ -87,7 +87,11 @@ function federationAdmission(
 /**
  * Local threads only — remote aggregates are never re-broadcast (no loops).
  * Default export is the ONLINE set (the same verdict every other surface
- * uses); `include_offline` returns full history for browsing endpoints.
+ * uses), plus explicitly imported sessions: those are curated user content
+ * that must survive on peers even while offline (parity with the local
+ * curated sidebar). Passive unimported `observed` rows that fail live /
+ * scanner verification are never exported. `include_offline` returns full
+ * history for browsing endpoints.
  */
 function localFederationThreads(
   ctx: ServerContext,
@@ -97,7 +101,30 @@ function localFederationThreads(
   return listThreads(ctx.db)
     .filter((t) => !t.id.startsWith("remote::"))
     .map((t) => (manager ? manager.decorateThread(t) : t))
-    .filter((t) => opts.includeOffline || computeThreadLive(t, { manager }));
+    .filter((t) => opts.includeOffline || computeThreadLive(t, { manager }) || Boolean(t.imported_at));
+}
+
+/**
+ * Peer-side cap for `catalog=1` archive browsing: a remote console may list
+ * every CLI session on this disk, but the response stays bounded so a huge
+ * archive cannot stall the peer (local browsing keeps its own limits).
+ */
+const FEDERATION_ARCHIVE_PEER_LIMIT = 500;
+
+/** Strict import-body validation shared by both federation archive-import routes. */
+function validateArchiveImportBody(
+  body: { external_session_id?: unknown; runtime?: unknown } | undefined,
+): { ok: true; runtime: RuntimeId; externalSessionId: string } | { ok: false; message: string } {
+  const externalSessionId =
+    typeof body?.external_session_id === "string" ? body.external_session_id.trim() : "";
+  if (!externalSessionId) {
+    return { ok: false, message: "external_session_id is required" };
+  }
+  const runtime = body?.runtime;
+  if (!isValidRuntime(runtime)) {
+    return { ok: false, message: "runtime 仅支持 claude / codex / antigravity / acp" };
+  }
+  return { ok: true, runtime, externalSessionId };
 }
 
 export function registerFederationRoutes(
@@ -121,7 +148,13 @@ export function registerFederationRoutes(
   app.addHook("onClose", async () => stopPresenceSweep());
 
   app.get("/api/federation/info", async (_req, reply) => {
-    return reply.send(buildLocalNodeInfo(db, ctx.port, localFederationThreads(ctx, manager)));
+    // The node card advertises the live verdict only: explicitly imported
+    // sessions stay exported via /api/federation/threads for browsing, but an
+    // offline import must not inflate this machine's live-session count.
+    const liveThreads = localFederationThreads(ctx, manager).filter((t) =>
+      computeThreadLive(t, { manager }),
+    );
+    return reply.send(buildLocalNodeInfo(db, ctx.port, liveThreads));
   });
 
   app.get("/api/federation/workspace", async (_req, reply) => {
@@ -236,6 +269,66 @@ export function registerFederationRoutes(
       return reply.send(res);
     },
   );
+
+  // Peer-side archive browsing & import: same contract as the local
+  // /threads/archive endpoints, exposed to admitted federation peers so a
+  // remote console can curate sessions that live on this machine.
+  app.get<{
+    Querystring: {
+      q?: string;
+      runtime?: string;
+      limit?: string;
+      dir?: string;
+      include_recent?: string;
+      catalog?: string;
+      days?: string;
+    };
+  }>("/api/federation/archive", async (req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    if (!coordinator) return reply.send({ sessions: [] });
+    const limit = req.query.limit ? Number(req.query.limit) : 50;
+    const days = req.query.days ? Number(req.query.days) : undefined;
+    const includeRecent = req.query.include_recent === "1" || req.query.include_recent === "true";
+    const sessions = coordinator.searchArchivedSessions(
+      req.query.q ?? "",
+      req.query.runtime,
+      Number.isFinite(limit) ? limit : 50,
+      {
+        ...(req.query.dir ? { dir: req.query.dir } : {}),
+        ...(includeRecent ? { includeRecent: true } : {}),
+        catalog: req.query.catalog === "1",
+        ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
+      },
+    );
+    return reply.send({ sessions: sessions.slice(0, FEDERATION_ARCHIVE_PEER_LIMIT) });
+  });
+
+  app.post<{
+    Body: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean };
+  }>("/api/federation/archive/import", async (req, reply) => {
+    const coordinator = getDiscoveryCoordinator(db);
+    if (!coordinator) {
+      return reply.code(503).send({ code: "SERVICE_UNAVAILABLE", message: "discovery unavailable" });
+    }
+    const validated = validateArchiveImportBody(req.body);
+    if (!validated.ok) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: validated.message });
+    }
+    const thread = coordinator.importArchivedSession({
+      runtime: validated.runtime,
+      external_session_id: validated.externalSessionId,
+      ensure_project: Boolean(req.body?.ensure_project),
+    });
+    if (!thread) return reply.code(404).send({ code: "NOT_FOUND", message: "archived session not found" });
+    const decorated = manager ? manager.decorateThread(thread) : thread;
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: decorated.project_id,
+      thread_id: decorated.id,
+      payload: { action: "archive_imported", thread: decorated },
+    });
+    return reply.code(201).send({ thread: decorated });
+  });
 
   app.get("/api/federation/events", {}, async (_req, reply) => {
     for (const [k, v] of Object.entries(reply.getHeaders())) {
@@ -407,6 +500,51 @@ export function registerFederationRoutes(
       return reply.code(404).send({ code: "NOT_FOUND", message: "未找到指定的远程节点" });
     }
     return reply.send(workspace);
+  });
+
+  // Loopback console proxies onto the peer's archive endpoints: browsing and
+  // importing sessions that live on the selected remote computer.
+  app.get<{ Params: { nodeId: string } }>("/federation/nodes/:nodeId/archive", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机读取远程节点会话归档" });
+    }
+    const aggregator = getFederationAggregator(db);
+    if (!aggregator) {
+      return reply.code(404).send({ code: "NOT_FOUND", message: "联邦服务未启用" });
+    }
+    const qIdx = req.url.indexOf("?");
+    const qs = qIdx >= 0 ? req.url.slice(qIdx) : "";
+    const res = await aggregator.fetchRemoteArchive(req.params.nodeId, qs);
+    if (!res.ok) {
+      return reply.code(res.status).send({ code: "REMOTE_ARCHIVE_FAILED", message: res.message });
+    }
+    return reply.send({ sessions: res.sessions });
+  });
+
+  app.post<{
+    Params: { nodeId: string };
+    Body: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean };
+  }>("/federation/nodes/:nodeId/archive/import", async (req, reply) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
+      return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机导入远程节点会话" });
+    }
+    const aggregator = getFederationAggregator(db);
+    if (!aggregator) {
+      return reply.code(404).send({ code: "NOT_FOUND", message: "联邦服务未启用" });
+    }
+    const validated = validateArchiveImportBody(req.body);
+    if (!validated.ok) {
+      return reply.code(400).send({ code: "BAD_REQUEST", message: validated.message });
+    }
+    const res = await aggregator.importRemoteArchivedSession(req.params.nodeId, {
+      runtime: validated.runtime,
+      external_session_id: validated.externalSessionId,
+      ensure_project: Boolean(req.body?.ensure_project),
+    });
+    if (!res.ok) {
+      return reply.code(res.status).send({ code: "REMOTE_ARCHIVE_IMPORT_FAILED", message: res.message });
+    }
+    return reply.code(201).send({ thread: res.thread });
   });
 
   app.put<{

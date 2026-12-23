@@ -18,12 +18,16 @@ Or via environment variable:
 CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 ```
 
+The desktop app likewise binds only `127.0.0.1` by default. For cross-machine access to a desktop instance, set the user-level environment variable `CONFLUX_HOST=0.0.0.0` before launching it (the variable also applies to `conflux serve`, where it takes precedence over `-H`); the safer alternative is keeping the loopback default and proxying Tailnet traffic with `tailscale serve` to `http://127.0.0.1:9527`.
+
 ### Security & Federation Behavior
 
 - **SSRF guard**: Peer probing accepts only loopback, private LAN, and Tailscale addresses; public internet targets are rejected.
 - **Optional shared secret**: Configure matching `federation_secret` (printable ASCII) on both peers for authentication, or leave empty on trusted private networks.
+- **Console mutations are local-only (or secret-bearing)**: call approve/hangup, incoming-call policy, room & workflow authoring/runs, and calls placed as the web console accept machine-local callers only. To use them from a remote browser, configure `federation_secret` and open the workspace once with `?conflux_secret=<secret>` — the browser stores it and attaches it to every API call. Read-only browsing is unaffected.
 - **Per-node SSE aggregation**: Remote threads appear in the local topology and workbench under `remote::<node>::<id>`, forwarding live thread events, approvals, and Git dirty notifications.
-- **Remote workspaces & session creation**: Switching the sidebar machine switcher to a connected peer loads its registered projects and CLI probes directly and lets you start new managed sessions on that remote host.
+- **Remote workspaces & session creation**: Switching the sidebar machine switcher to a connected peer loads its registered projects and CLI probes directly and lets you start new managed sessions on that remote host. The open session always follows the selected computer, and passively scanned unimported sessions never flood the remote workspace.
+- **Remote session archive & import**: On a connected peer, open **Import Sessions** from the remote empty state or a project directory menu to browse and import its real scanner-discovered CLI history on demand; imported sessions join that node's project directories, mirroring the local import experience.
 - **Transparent workspace proxy**: Connected remote threads transparently proxy prompts, approvals, file tree & read-only preview, Git Review (diff, stage/hunk, commit, push, PR), and remote terminal execution through an allowlisted peer proxy while explicitly blocking host-local `terminal/open-system` and nested remote loops.
 - **MagicDNS CORS**: Multi-level `<machine>.<tailnet>.ts.net` origins are trusted automatically for cross-machine web access.
 - **Disconnect protection**: While a remote peer is offline, remote mutations fail fast and the tool pane degrades cleanly to an SSH fallback card until the peer reconnects.

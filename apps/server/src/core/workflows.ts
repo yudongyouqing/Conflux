@@ -791,6 +791,23 @@ export async function completeWorkflowStep(
     | WorkflowStepRow
     | undefined;
   if (!row) throw Object.assign(new Error("workflow step not found"), { statusCode: 404 });
+  // Terminal steps are immutable: a late/duplicate completion must never
+  // rewrite an already-settled outcome or corrupt the run state.
+  if (row.status === "done" || row.status === "failed" || row.status === "skipped") {
+    throw Object.assign(new Error(`step is already terminal (status=${row.status})`), {
+      statusCode: 409,
+    });
+  }
+  // human_gate outcomes are human decisions only: completing one through the
+  // agent-facing completion endpoint would bypass the approval flow (audit F7-05).
+  if (row.kind === "human_gate" || row.status === "waiting_human") {
+    throw Object.assign(
+      new Error(
+        "human_gate steps must be approved via the human approval flow (/workflow-steps/:id/approve)",
+      ),
+      { statusCode: 403 },
+    );
+  }
   const nextStatus = input.status === "failed" ? "failed" : "done";
   restoreStepOutputSchema(db, stepId);
   db.prepare(

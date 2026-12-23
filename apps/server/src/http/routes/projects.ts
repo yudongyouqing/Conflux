@@ -172,7 +172,7 @@ export function registerProjectRoutes(
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
 
   app.put<{ Body: Partial<RuntimeSettings> }>("/settings", async (req, reply) => {
-    // Settings rewrite CLI paths / guardrails; local console only.
+    // Settings rewrite CLI paths and autonomous-loop guardrails; loopback only.
     const denied = rejectNonLoopback(req, reply, "设置修改仅允许本机操作");
     if (denied) return denied;
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));

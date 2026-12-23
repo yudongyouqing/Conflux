@@ -397,6 +397,9 @@ export function applyLiveEventToCache(
       scheduleInvalidate(["workspace-tree"]);
       scheduleInvalidate(["graph"]);
       scheduleInvalidate(["federation-nodes"]);
+      // Node churn can also change the remote workspace registry (projects
+      // registered on that machine), so the cached remote tree follows.
+      scheduleInvalidate(["remote-node-workspace"]);
       break;
 
     case "plugin.updated":
