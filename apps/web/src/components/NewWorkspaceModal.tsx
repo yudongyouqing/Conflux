@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { pathKey } from "../picker-utils";
+import { normalizeGitBranchName, validateGitBranchName } from "../git-branch";
 import { api } from "../api";
 import { ModelEffortSelect } from "./ModelEffortSelect";
 import { PillSelect } from "./PillSelect";
@@ -159,7 +160,13 @@ export function NewWorkspaceModal({
     return () => { stale = true; clearTimeout(timer); };
   }, [lookupKey, number, projectId]);
   const target = lookupKey && preview?.key === lookupKey ? preview.pr : undefined;
-  const canSubmit = mode !== "pr" || (validNumber && (!!target || !defaultPrNumber));
+  // Same rules the server enforces in createWorktree: invalid custom branch
+  // names are flagged inline and block submission instead of surfacing raw
+  // git stderr after the request fails.
+  const branchIssue =
+    mode === "worktree" && branchName.trim() ? validateGitBranchName(branchName) : null;
+  const canSubmit =
+    !branchIssue && (mode !== "pr" || (validNumber && (!!target || !defaultPrNumber)));
 
   const engineChoices = engineChoicesFor(cliProbes);
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
@@ -186,6 +193,10 @@ export function NewWorkspaceModal({
     }
     if (!workdir.trim()) {
       setError(remoteTarget ? "请输入或选择一个远程项目目录" : "请输入或选择一个本地项目目录");
+      return;
+    }
+    if (branchIssue) {
+      // The inline hint under the branch input already shows the reason.
       return;
     }
     if (!canSubmit || submitting) {
@@ -219,7 +230,8 @@ export function NewWorkspaceModal({
         approval_mode: approvalMode,
         workspace_mode: mode,
         use_worktree: mode === "worktree",
-        branch_name: mode === "worktree" && branchName.trim() ? branchName.trim() : null,
+        branch_name:
+          mode === "worktree" && branchName.trim() ? normalizeGitBranchName(branchName) : null,
         pr_number: mode === "pr" ? number : null,
         initial_prompt: initialPrompt.trim() || null,
         ...(supportsAgentPick && agentName.trim() ? { agent: agentName.trim() } : {}),
@@ -424,14 +436,30 @@ export function NewWorkspaceModal({
             </div>
 
             {mode === "worktree" && (
-              <input
-                type="text"
-                data-testid="new-workspace-branch-input"
-                value={branchName}
-                onChange={(e) => setBranchName(e.target.value)}
-                placeholder="新分支名（留空自动生成，如 feat/login）"
-                className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
-              />
+              <>
+                <input
+                  type="text"
+                  data-testid="new-workspace-branch-input"
+                  value={branchName}
+                  onChange={(e) => setBranchName(e.target.value)}
+                  placeholder="新分支名（留空自动生成，如 feat/login）"
+                  aria-invalid={branchIssue ? true : undefined}
+                  aria-describedby={branchIssue ? "new-workspace-branch-error" : undefined}
+                  className={`mt-2 h-8 w-full rounded-md border bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink ${
+                    branchIssue ? "border-danger/50" : "border-line-strong"
+                  }`}
+                />
+                {branchIssue && (
+                  <div
+                    id="new-workspace-branch-error"
+                    role="alert"
+                    data-testid="new-workspace-branch-error"
+                    className="mt-1 text-2xs text-danger"
+                  >
+                    {branchIssue}
+                  </div>
+                )}
+              </>
             )}
 
             {mode === "pr" && (
