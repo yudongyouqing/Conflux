@@ -704,6 +704,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listRemoteArchivedSessions: (
+    nodeId: string,
+    opts?: { q?: string; dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean },
+    limit = 50,
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.catalog) qs.set("catalog", "1");
+    if (opts?.includeRecent) qs.set("include_recent", "1");
+    if (opts?.days) qs.set("days", String(opts.days));
+    qs.set("limit", String(limit));
+    return request<{ sessions: ArchivedSessionSummary[] }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
+    );
+  },
+  importRemoteArchivedSession: (
+    nodeId: string,
+    body: {
+      runtime: RuntimeId;
+      external_session_id: string;
+      ensure_project?: boolean;
+    },
+  ) =>
+    request<{ thread: AgentThread }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive/import`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   getTakeoverSettings: () => request<{ takeover_mode: TakeoverMode }>("/settings/takeover"),
   saveTakeoverSettings: (takeover_mode: TakeoverMode) =>
     request<{ takeover_mode: TakeoverMode }>("/settings/takeover", {
