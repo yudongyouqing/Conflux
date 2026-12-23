@@ -18,6 +18,8 @@ npx tsx apps/server/src/index.ts serve -H 0.0.0.0
 CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 ```
 
+桌面应用同样默认仅绑定 `127.0.0.1`。需要跨机访问桌面端时，设置用户级环境变量 `CONFLUX_HOST=0.0.0.0` 后启动桌面应用（该变量同时作用于 `conflux serve`，优先级高于 `-H`）；更安全的替代方案是保持默认监听，用 `tailscale serve` 将 Tailnet 流量反向代理到 `http://127.0.0.1:9527`。
+
 ### 安全边界与机制
 
 - **SSRF 护栏**：节点探测仅允许本机、私网段与 Tailscale 地址，公网目标会被直接拒绝。

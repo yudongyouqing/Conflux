@@ -18,6 +18,8 @@ Or via environment variable:
 CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 ```
 
+The desktop app likewise binds only `127.0.0.1` by default. For cross-machine access to a desktop instance, set the user-level environment variable `CONFLUX_HOST=0.0.0.0` before launching it (the variable also applies to `conflux serve`, where it takes precedence over `-H`); the safer alternative is keeping the loopback default and proxying Tailnet traffic with `tailscale serve` to `http://127.0.0.1:9527`.
+
 ### Security & Federation Behavior
 
 - **SSRF guard**: Peer probing accepts only loopback, private LAN, and Tailscale addresses; public internet targets are rejected.
