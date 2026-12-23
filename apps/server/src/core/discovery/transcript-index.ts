@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { SqliteError } from "better-sqlite3";
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import type {
   AgentThread,
@@ -13,7 +14,8 @@ import type {
   TranscriptSearchResponse,
 } from "@conflux/shared";
 import { nowIso, type DB } from "../db.js";
-import { getThread, listThreadEvents } from "../threads/store.js";
+import { logger } from "../../log.js";
+import { isValidRuntime, listThreadEvents } from "../threads/store.js";
 import { parserForRuntime, readTranscript } from "./transcript-reader.js";
 
 /** Cap bytes indexed per single sync call so gigantic legacy transcripts never block the loop. */
@@ -23,6 +25,11 @@ const MAX_INDEXED_TEXT_CHARS = 8_000;
 const MAX_INDEXED_TOOL_INPUT_CHARS = 2_000;
 /** Max unindexed external threads lazily warmed on a cold cross-session search. */
 const MAX_LAZY_WARM_THREADS = 24;
+/**
+ * Dismissed/archived threads stay hidden from cross-session search exactly like
+ * list endpoints; searching their text must never resurrect a hidden session.
+ */
+const VISIBLE_THREAD_SQL = "t.dismissed_at IS NULL AND t.archived = 0";
 
 interface IndexStateRow {
   thread_id: string;
@@ -43,6 +50,7 @@ interface IndexStatements {
   >;
   insertFts: Database.Statement<[string, number, string]>;
   listRecentUnindexed: Database.Statement<[number]>;
+  getVisibleWarmTarget: Database.Statement<[string]>;
 }
 
 const stmtCache = new WeakMap<DB, IndexStatements>();
@@ -83,8 +91,13 @@ function getIndexStmts(db: DB): IndexStatements {
         `SELECT t.id, t.runtime, t.transcript_path
          FROM agent_threads t
          WHERE t.transcript_path IS NOT NULL AND t.transcript_path != ''
+           AND ${VISIBLE_THREAD_SQL}
          ORDER BY t.last_seen_at DESC
          LIMIT ?`,
+      ),
+      getVisibleWarmTarget: db.prepare<[string]>(
+        `SELECT id, runtime, transcript_path FROM agent_threads t
+         WHERE t.id = ? AND ${VISIBLE_THREAD_SQL}`,
       ),
     };
     stmtCache.set(db, cached);
@@ -285,13 +298,20 @@ export function searchTranscripts(
   // Lazily index recently active external threads that have not been indexed yet.
   if (opts.warmUnindexed !== false) {
     if (opts.threadId) {
-      const target = getThread(db, opts.threadId);
+      const target = getIndexStmts(db).getVisibleWarmTarget.get(opts.threadId) as
+        | { id: string; runtime: string; transcript_path: string | null }
+        | undefined;
       if (target?.transcript_path) {
-        syncThreadTranscriptIndex(db, {
-          thread_id: target.id,
-          runtime: target.runtime,
-          transcript_path: target.transcript_path,
-        });
+        try {
+          syncThreadTranscriptIndex(db, {
+            thread_id: target.id,
+            runtime: isValidRuntime(target.runtime) ? target.runtime : "claude",
+            transcript_path: target.transcript_path,
+          });
+        } catch (err) {
+          // One unreadable/locked transcript must never 500 the whole search.
+          logger.warn({ err, threadId: target.id }, "transcript lazy warm skipped");
+        }
       }
     } else {
       const stmts = getIndexStmts(db);
@@ -301,11 +321,15 @@ export function searchTranscripts(
         transcript_path: string;
       }>;
       for (const row of pending) {
-        syncThreadTranscriptIndex(db, {
-          thread_id: row.id,
-          runtime: row.runtime,
-          transcript_path: row.transcript_path,
-        });
+        try {
+          syncThreadTranscriptIndex(db, {
+            thread_id: row.id,
+            runtime: row.runtime,
+            transcript_path: row.transcript_path,
+          });
+        } catch (err) {
+          logger.warn({ err, threadId: row.id }, "transcript lazy warm skipped");
+        }
       }
     }
   }
@@ -343,6 +367,7 @@ export function searchTranscripts(
         JOIN transcript_entries e ON e.id = f.entry_id
         JOIN agent_threads t ON t.id = e.thread_id
         WHERE transcript_entries_fts MATCH ?
+          AND ${VISIBLE_THREAD_SQL}
           ${opts.threadId ? "AND e.thread_id = ?" : ""}
         ORDER BY bm25(transcript_entries_fts), e.id DESC
         LIMIT ?
@@ -366,8 +391,12 @@ export function searchTranscripts(
           raw_offset: r.raw_offset,
         });
       }
-    } catch {
-      // Malformed FTS syntax falls through cleanly to LIKE fallback below.
+    } catch (err) {
+      // Malformed FTS syntax falls through cleanly to LIKE fallback below;
+      // anything that does not look like an FTS syntax problem gets logged.
+      if (!(err instanceof SqliteError) || !/fts5|syntax|match/i.test(err.message)) {
+        logger.warn({ err, query }, "transcript FTS search failed; falling back to LIKE");
+      }
     }
   }
 
@@ -381,6 +410,7 @@ export function searchTranscripts(
       FROM transcript_entries e
       JOIN agent_threads t ON t.id = e.thread_id
       WHERE (e.text LIKE ? ESCAPE '\\' OR COALESCE(e.tool_name, '') LIKE ? ESCAPE '\\')
+        AND ${VISIBLE_THREAD_SQL}
         ${opts.threadId ? "AND e.thread_id = ?" : ""}
       ORDER BY e.id DESC
       LIMIT ?
@@ -417,6 +447,7 @@ export function searchTranscripts(
       JOIN agent_threads t ON t.id = ev.thread_id
       WHERE ev.type IN ('user', 'text', 'thinking', 'tool', 'error')
         AND ev.payload_json LIKE ? ESCAPE '\\'
+        AND ${VISIBLE_THREAD_SQL}
         ${opts.threadId ? "AND ev.thread_id = ?" : ""}
       ORDER BY ev.seq DESC
       LIMIT ?

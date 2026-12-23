@@ -132,7 +132,9 @@ export function CommandPalette({
     return () => window.clearTimeout(id);
   }, [open]);
 
-  // Cross-session SQLite FTS5 content search when query >= 2 chars.
+  // Cross-session SQLite FTS5 content search when query >= 2 chars. Each run
+  // owns an AbortController so a superseded keystroke (or closing the palette)
+  // tears down its in-flight HTTP request instead of only ignoring the result.
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 2) {
@@ -140,18 +142,25 @@ export function CommandPalette({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void api
-        .searchTranscripts(trimmed, { limit: 8 })
+        .searchTranscripts(trimmed, { limit: 8, signal: controller.signal })
         .then((res) => {
           if (!cancelled) setFtsHits(res.hits ?? []);
         })
-        .catch(() => {
-          if (!cancelled) setFtsHits([]);
+        .catch((err: unknown) => {
+          // Aborts are expected on supersede/close; real failures get a hint.
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          if (!cancelled) {
+            setFtsHits([]);
+            setCommandNotice(`搜索失败：${err instanceof Error ? err.message : String(err)}`);
+          }
         });
     }, 180);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [open, query]);
