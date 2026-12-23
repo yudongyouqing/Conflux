@@ -10,6 +10,7 @@ import {
   saveBackdropMedia,
 } from "../../core/appearance-media.js";
 import type { ServerContext } from "../context.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 
 const RAW_MEDIA_CONTENT_TYPES = [
   "application/octet-stream",
@@ -69,6 +70,10 @@ export function registerAppearanceRoutes(app: FastifyInstance, ctx: ServerContex
   });
 
   app.delete<{ Params: { id: string } }>("/appearance/media/:id", async (req, reply) => {
+    // Deleting the user's backdrop library is a local-console-only action;
+    // reads above stay reachable so remote browser UIs keep rendering.
+    const denied = rejectNonLoopback(req, reply, "背景媒体删除仅允许本机操作");
+    if (denied) return denied;
     const id = req.params.id ?? "";
     const removed = deleteBackdropMedia(ctx.dataDir, id);
     if (!removed) {
@@ -92,6 +97,11 @@ export function registerAppearanceRoutes(app: FastifyInstance, ctx: ServerContex
       "/appearance/media",
       { bodyLimit: MAX_BACKDROP_VIDEO_BYTES },
       async (req, reply) => {
+        // 80 MB binary writes to the user's dataDir: local console only.
+        // Accepted trade-off: Fastify buffers the (bodyLimit-capped) body
+        // before the handler runs, but rejected callers never touch disk.
+        const denied = rejectNonLoopback(req, reply, "背景媒体上传仅允许本机操作");
+        if (denied) return denied;
         const raw = req.body;
         if (!Buffer.isBuffer(raw)) {
           return ctx.sendHttpError(reply, 400, "请直接上传原始图片或视频二进制数据");
