@@ -92,7 +92,7 @@ npm run dev:desktop
 > Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time — both share ports and the local SQLite data directory. Use `npm run dev:web-stack` for browser-only development, or `npm start` for a local production build.
 
 > [!TIP]
-> The server binds to `127.0.0.1` by default. For cross-machine Streamable HTTP MCP or LAN / Tailscale federation, pass `-H 0.0.0.0` explicitly (`npx tsx apps/server/src/index.ts serve -H 0.0.0.0`).
+> The server and desktop app bind to `127.0.0.1` by default. For cross-machine Streamable HTTP MCP or LAN / Tailscale federation, pass `-H 0.0.0.0` explicitly (`npx tsx apps/server/src/index.ts serve -H 0.0.0.0`), or launch the desktop app with `CONFLUX_HOST=0.0.0.0` set.
 
 ## Architecture
 
