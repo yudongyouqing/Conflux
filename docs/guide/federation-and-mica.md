@@ -22,6 +22,7 @@ CONFLUX_HOST=0.0.0.0 npx tsx apps/server/src/index.ts serve
 
 - **SSRF 护栏**：节点探测仅允许本机、私网段与 Tailscale 地址，公网目标会被直接拒绝。
 - **可选共享密钥**：两端配置一致的 `federation_secret`（仅限可打印 ASCII）即可开启节点鉴权；留空表示内网免密。
+- **MCP 端点同源边界**：`/mcp` 端点本机始终免密；跨机连接同样仅限私网与 Tailscale 网段，配置 `federation_secret` 后须携带同一密钥（`X-Conflux-Federation-Secret` 或 `Authorization: Bearer`）。
 - **按节点 SSE 聚合**：远程线程统一以 `remote::<node>::<id>` 命名空间合入本地拓扑图与工作台，实时转发会话事件、审批状态与 Git 变更通知。
 - **远程工作区与会话创建**：在侧边栏「项目工作区」切换到已连接的对等节点后，直接浏览该节点的已注册项目与可用 CLI，并在远端节点上新建托管会话。
 - **透明工作区代理**：已连接的远程会话通过白名单代理直接支持对话发送、审批、文件树浏览与只读预览、Git Review（Diff / Stage / Hunk / Commit / Push / PR）及远端终端命令执行；显式阻止本机弹窗命令（`terminal/open-system`）与嵌套远程回环。
