@@ -622,6 +622,46 @@ describe("Mica split open and remote-session guard", () => {
     );
   });
 
+  it("remote terminal exec refused for a missing federation secret surfaces the guidance message inline", async () => {
+    const thread = makeThread({ id: "remote::node-mac::thread-10" }) as AgentThread & {
+      remote_node_id?: string | null;
+    };
+    thread.remote_node_id = "node-mac";
+    const SECRET_REQUIRED_MSG =
+      "远程终端执行需要双方配置相同的联邦共享密钥（设置 → 多机联邦）";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/threads/${thread.id}/terminal/exec`) && init?.method === "POST") {
+        return Response.json(
+          { code: "FEDERATION_SECRET_REQUIRED", message: SECRET_REQUIRED_MSG },
+          { status: 403 },
+        );
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("remote-federated-tool-pane")));
+    fireEvent.change(view.getByTestId("workspace-terminal-input"), {
+      target: { value: "git status" },
+    });
+    fireEvent.keyDown(view.getByTestId("workspace-terminal-input"), { key: "Enter" });
+    await waitFor(() =>
+      assert.match(view.getByTestId("workspace-terminal-pane").textContent ?? "", /联邦共享密钥/),
+    );
+  });
+
   it("applyMicaScreenFrame handles full, append, and redraw frames cleanly", () => {
     const f1: MicaScreenFrame = {
       pane_id: 7,

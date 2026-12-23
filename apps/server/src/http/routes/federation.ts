@@ -11,7 +11,10 @@ import { listProjects } from "../../core/projects.js";
 import { probeLocalClisAsync } from "../../core/cli-probe.js";
 import { ATTACHMENT_UPLOAD_BODY_LIMIT } from "../../core/threads/attachments.js";
 import { startPresenceSweep } from "../../core/federation/presence.js";
-import { isAllowedRemoteThreadSubpath } from "../../core/federation/proxy-policy.js";
+import {
+  isAllowedRemoteThreadSubpath,
+  requiresFederationSecret,
+} from "../../core/federation/proxy-policy.js";
 import {
   assertPrivatePeerUrl,
   buildLocalNodeInfo,
@@ -155,6 +158,19 @@ export function registerFederationRoutes(
     const verdict = isAllowedRemoteThreadSubpath(req.method, rest);
     if (!verdict.allowed) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: verdict.reason ?? "远程操作不被允许" });
+    }
+    // Remote command execution is gated behind the shared secret even from
+    // loopback: the local UI calls /threads/:id/terminal/exec directly, so
+    // anything arriving here crossed a host boundary. Enforced on the serving
+    // peer, so older consoles cannot bypass it either.
+    if (
+      requiresFederationSecret(req.method, rest) &&
+      !getFederationSettings(db).federation_secret.trim()
+    ) {
+      return reply.code(403).send({
+        code: "FEDERATION_SECRET_REQUIRED",
+        message: "远程终端执行需要双方配置相同的联邦共享密钥（设置 → 多机联邦）",
+      });
     }
     const qIdx = req.url.indexOf("?");
     const qs = qIdx >= 0 ? req.url.slice(qIdx) : "";
