@@ -21,7 +21,10 @@ pub mod updater;
 
 const DEFAULT_PORT: u16 = 9527;
 const FALLBACK_PORTS: &[u16] = &[19527, 29527, 39527];
-const DEFAULT_BIND_HOST: &str = "0.0.0.0";
+/// Default bind host for the desktop-launched local server. Loopback keeps
+/// the unauthenticated local HTTP routes (command execution, settings reset)
+/// off the LAN; intentional cross-machine access opts in via `CONFLUX_HOST=0.0.0.0`.
+const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 const MIN_NODE_MAJOR_VERSION: u32 = 22;
 /// Cold-start readiness budget for spawning the local Node server.
 /// Early crashes still fail immediately via `try_wait()`, while 45s gives
@@ -72,6 +75,19 @@ pub fn resolve_port(raw: Option<&str>) -> u16 {
     raw.and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(DEFAULT_PORT)
+}
+
+/// Resolve the bind host for the local Conflux server: an explicit, non-blank
+/// `CONFLUX_HOST` wins verbatim (trimmed) so intentional LAN / multi-machine
+/// federation hubs can opt in with `0.0.0.0`; anything else defaults to
+/// loopback so unauthenticated local routes never leak onto the network.
+/// The shell itself always probes and loads the app via `127.0.0.1`, so only
+/// loopback or wildcard (`0.0.0.0`) hosts are actually usable from the desktop.
+pub fn resolve_bind_host(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BIND_HOST)
+        .to_string()
 }
 
 pub fn build_app_url(port: u16) -> String {
@@ -989,10 +1005,7 @@ fn set_native_theme(app: AppHandle, mode: String, bg: Option<String>) {
 }
 
 pub fn run() {
-    let bind_host = env::var("CONFLUX_HOST")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BIND_HOST.to_string());
+    let bind_host = resolve_bind_host(env::var("CONFLUX_HOST").ok().as_deref());
     let explicit_port = env::var("CONFLUX_PORT").ok();
     let (port, already_listening) = select_launch_port_status(explicit_port.as_deref(), &bind_host);
 
@@ -1554,6 +1567,38 @@ mod tests {
         assert!(check_port_listening(port, 200));
         drop(listener);
         assert!(!check_port_listening(port, 120));
+    }
+
+    #[test]
+    fn resolves_bind_host_defaulting_to_loopback_with_explicit_lan_opt_in() {
+        // Desktop binds loopback by default so unauthenticated local routes
+        // (command execution, settings reset) stay off the LAN.
+        assert_eq!(DEFAULT_BIND_HOST, "127.0.0.1");
+        assert_eq!(resolve_bind_host(None), "127.0.0.1");
+        assert_eq!(resolve_bind_host(Some("")), "127.0.0.1");
+        assert_eq!(resolve_bind_host(Some("  \t ")), "127.0.0.1");
+        // Explicit opt-in wins verbatim after trimming; the shell itself always
+        // reaches the server via 127.0.0.1, so 0.0.0.0 is the working LAN opt-in.
+        assert_eq!(resolve_bind_host(Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(resolve_bind_host(Some(" ::1 ")), "::1");
+        assert_eq!(resolve_bind_host(Some(" 192.168.1.23 ")), "192.168.1.23");
+    }
+
+    #[test]
+    fn webview_url_and_readiness_probe_stay_on_loopback_even_when_bound_to_all_interfaces() {
+        // With the LAN opt-in (0.0.0.0) the WebView URL, readiness probe, and
+        // navigation allowlist must still target loopback only — never 0.0.0.0.
+        let listener = TcpListener::bind(("0.0.0.0", 0)).expect("bind all interfaces");
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(build_app_url(port), format!("http://127.0.0.1:{port}/"));
+        assert!(
+            check_port_listening(port, 200),
+            "readiness probe must reach a 0.0.0.0-bound server via 127.0.0.1"
+        );
+        assert_eq!(
+            classify_navigation(&format!("http://0.0.0.0:{port}/"), port),
+            NavigationDecision::OpenExternal(format!("http://0.0.0.0:{port}/"))
+        );
     }
 
     #[test]

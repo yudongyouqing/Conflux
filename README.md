@@ -92,7 +92,7 @@ npm run dev:desktop
 > 不要同时运行 `npm run dev:desktop` 和 `npm run dev:web-stack`，两者共用端口与本机 SQLite 数据目录。纯浏览器开发请使用 `npm run dev:web-stack`；本地生产模式运行 `npm start`。
 
 > [!TIP]
-> 服务端默认仅绑定 `127.0.0.1`。跨机接入 Streamable HTTP MCP 或 LAN / Tailscale 联邦时，请显式传入 `-H 0.0.0.0`（如 `npx tsx apps/server/src/index.ts serve -H 0.0.0.0`）。
+> 服务端与桌面端默认仅绑定 `127.0.0.1`。跨机接入 Streamable HTTP MCP 或 LAN / Tailscale 联邦时，请显式传入 `-H 0.0.0.0`（如 `npx tsx apps/server/src/index.ts serve -H 0.0.0.0`），桌面端则设置环境变量 `CONFLUX_HOST=0.0.0.0` 后启动。
 
 ## 架构
 

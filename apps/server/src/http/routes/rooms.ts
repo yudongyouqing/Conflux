@@ -23,6 +23,11 @@ import {
 import { onWorkflowStepMessageCompleted } from "../../core/workflows.js";
 import { listPendingThreadApprovals } from "../../core/threads/store.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import {
+  consoleMutationAdmission,
+  explicitSessionId,
+  isConsoleImpersonation,
+} from "../console-guard.js";
 
 export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, requireSession, sendHttpError, write } = ctx;
@@ -42,6 +47,10 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
   app.post<{
     Body: { name: string; description?: string | null; project_id?: number | null; members?: string[] };
   }>("/rooms", async (req, reply) => {
+    // Room lifecycle is a human console action: loopback only, or a remote
+    // caller holding the federation shared secret (audit F7-01).
+    const denied = consoleMutationAdmission(db, req);
+    if (denied) return sendHttpError(reply, 403, denied);
     const room = await write(() => createRoom(db, req.body));
     return reply.code(201).send({ room });
   });
@@ -58,6 +67,8 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
   });
 
   app.delete<{ Params: { id: string } }>("/rooms/:id", async (req, reply) => {
+    const denied = consoleMutationAdmission(db, req);
+    if (denied) return sendHttpError(reply, 403, denied);
     const ok = await write(() => deleteRoom(db, resourceId(req.params.id)));
     if (!ok) return sendHttpError(reply, 404, "room not found");
     return reply.send({ ok: true });
@@ -66,6 +77,9 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
   app.post<{ Params: { id: string }; Body: { thread_id: string } }>(
     "/rooms/:id/join",
     async (req, reply) => {
+      // Room membership is part of the room lifecycle the console owns.
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
       const room = await write(() => joinRoom(db, resourceId(req.params.id), req.body.thread_id));
       return reply.send({ room });
     },
@@ -74,6 +88,8 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
   app.post<{ Params: { id: string }; Body: { thread_id: string } }>(
     "/rooms/:id/leave",
     async (req, reply) => {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
       const room = await write(() => leaveRoom(db, resourceId(req.params.id), req.body.thread_id));
       if (!room) return sendHttpError(reply, 404, "room not found");
       return reply.send({ room });
@@ -89,11 +105,23 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
       delivery_mode?: ManagedDeliveryMode;
     };
   }>("/rooms/:id/summon", async (req, reply) => {
+    // The initiator defaults to the console identity, which is exempt from
+    // DND/approval guardrails: same admission rules as console-placed calls.
+    // Normalize with trim + || exactly like the core fold, so an empty-string
+    // sender can never reach askThread as the console.
+    const initiator = req.body.sender_thread_id?.trim() || WEB_CONSOLE_ID;
+    if (isConsoleImpersonation(explicitSessionId(req), req.body?.sender_thread_id)) {
+      return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 发起召唤");
+    }
+    if (initiator === WEB_CONSOLE_ID) {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
+    }
     const res = await summonRoomAgent(db, {
       room_id: resourceId(req.params.id),
       executor_thread_id: req.body.executor_thread_id,
       prompt: req.body.prompt,
-      initiator_thread_id: req.body.sender_thread_id ?? WEB_CONSOLE_ID,
+      initiator_thread_id: initiator,
       delivery_mode: req.body.delivery_mode,
     });
     return reply.send(res);
@@ -103,6 +131,8 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
     Params: { id: string };
     Body: { prompt: string; sender_thread_id?: string };
   }>("/rooms/:id/broadcast", async (req, reply) => {
+    const denied = consoleMutationAdmission(db, req);
+    if (denied) return sendHttpError(reply, 403, denied);
     const res = await broadcastRoom(db, {
       room_id: resourceId(req.params.id),
       prompt: req.body.prompt,
@@ -146,6 +176,12 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
       delivery_mode?: ManagedDeliveryMode;
     };
   }>("/messages/ask", async (req, reply) => {
+    // A missing x-session-id folds into the console identity, which bypasses
+    // DND/approval/hop guardrails: console-defaulted asks need admission.
+    if (requireSession(req) === WEB_CONSOLE_ID) {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
+    }
     const outcome = await askThread(db, {
       from_thread: requireSession(req),
       to_thread: req.body.to_thread,
@@ -159,7 +195,14 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
   app.post<{ Params: { id: string }; Body: { reply: string } }>(
     "/messages/:id/reply",
     async (req, reply) => {
+      // The console replier (explicit or missing-header default) can answer
+      // any pending call and settle message-bound workflow steps: same
+      // console admission as the mesh reply route.
       const sid = requireSession(req);
+      if (sid === WEB_CONSOLE_ID) {
+        const denied = consoleMutationAdmission(db, req);
+        if (denied) return sendHttpError(reply, 403, denied);
+      }
       const msgId = resourceId(req.params.id);
       const msg = await write(() => replyMessage(db, msgId, sid, req.body.reply));
       await onWorkflowStepMessageCompleted(db, msgId, { ok: true, output: req.body.reply });
