@@ -2350,6 +2350,52 @@ export function AgentWorkbench({
         }
       }
 
+      // Shared queue delivery: uploads attachments, resolves native Codex
+      // $skill references, and posts the prompt as a queued turn. The steer
+      // fallback reuses it so a rejected steer degrades to the exact same
+      // submission a plain queued send would have produced.
+      const deliverQueuedTurn = async (queueMode: ManagedDeliveryMode) => {
+        const turnSkills =
+          thread?.runtime === "codex"
+            ? collectCodexTurnSkills(trimmed, codexSkillOptions)
+            : [];
+        if (attachmentsToSend.length > 0) {
+          // Upload each image first; the prompt then carries only the stored
+          // references, so the image bytes are sent exactly once.
+          const uploaded: PromptAttachment[] = [];
+          try {
+            for (const item of attachmentsToSend) {
+              const dataBase64 = await fileToBase64(item.file);
+              const res = await api.uploadThreadAttachment(targetThreadId, {
+                name: item.name,
+                mime_type: item.mimeType,
+                data_base64: dataBase64,
+              });
+              uploaded.push(...res.attachments);
+            }
+            await api.sendPrompt(targetThreadId, {
+              prompt: trimmed,
+              delivery_mode: queueMode,
+              attachments: uploaded,
+              ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
+            });
+          } catch (err) {
+            // Nothing was sent, so the uploads are orphans on the server: release them.
+            for (const att of uploaded) {
+              const file = attachmentFileName(att.url);
+              if (file) void api.deleteThreadAttachment(targetThreadId, file).catch(() => {});
+            }
+            throw err;
+          }
+        } else {
+          await api.sendPrompt(targetThreadId, {
+            prompt: trimmed,
+            delivery_mode: queueMode,
+            ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
+          });
+        }
+      };
+
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
           // Locally discovered sessions follow the saved takeover preference:
@@ -2383,47 +2429,16 @@ export function AgentWorkbench({
           setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
         }
       } else if (mode === "steer") {
-        await api.steerThread(threadId, trimmed);
-      } else {
-        const turnSkills =
-          thread?.runtime === "codex"
-            ? collectCodexTurnSkills(trimmed, codexSkillOptions)
-            : [];
-        if (attachmentsToSend.length > 0) {
-          // Upload each image first; the prompt then carries only the stored
-          // references, so the image bytes are sent exactly once.
-          const uploaded: PromptAttachment[] = [];
-          try {
-            for (const item of attachmentsToSend) {
-              const dataBase64 = await fileToBase64(item.file);
-              const res = await api.uploadThreadAttachment(targetThreadId, {
-                name: item.name,
-                mime_type: item.mimeType,
-                data_base64: dataBase64,
-              });
-              uploaded.push(...res.attachments);
-            }
-            await api.sendPrompt(targetThreadId, {
-              prompt: trimmed,
-              delivery_mode: mode,
-              attachments: uploaded,
-              ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
-            });
-          } catch (err) {
-            // Nothing was sent, so the uploads are orphans on the server: release them.
-            for (const att of uploaded) {
-              const file = attachmentFileName(att.url);
-              if (file) void api.deleteThreadAttachment(targetThreadId, file).catch(() => {});
-            }
-            throw err;
-          }
-        } else {
-          await api.sendPrompt(targetThreadId, {
-            prompt: trimmed,
-            delivery_mode: mode,
-            ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
-          });
+        // The active turn can end between render and this request; the server
+        // then answers { accepted: false } without consuming the text. Fall
+        // back to a queued turn so the submission is never dropped.
+        const steerRes = await api.steerThread(targetThreadId, trimmed);
+        if (!steerRes.accepted) {
+          await deliverQueuedTurn("queue");
+          setActionNotice("本轮已结束，消息已加入下一轮队列");
         }
+      } else {
+        await deliverQueuedTurn(mode);
       }
       const sentIds = new Set(attachmentsToSend.map((item) => item.localId));
       for (const item of attachmentsToSend) revokePreviewUrl(item.previewUrl);
