@@ -11,6 +11,7 @@ import { nowIso, type DB } from "./db.js";
 import { getRuntimeSettings } from "./runtime-env.js";
 import { getThread, heartbeatThread } from "./threads/store.js";
 import { getThreadManager, type ThreadManager } from "./threads/executor.js";
+import { failRoomTasksForMessage } from "./rooms.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { parseRemoteThreadId } from "./federation/types.js";
 import { getFederationAggregator } from "./federation/registry.js";
@@ -885,6 +886,10 @@ export function hangupCall(db: DB, messageId: number, reason = "已由用户手�
     `UPDATE messages SET status = 'cancelled', reply = COALESCE(reply, ?), replied_at = ? WHERE id = ?`,
   ).run(reason, nowIso(), messageId);
   const updated = getMessage(db, messageId)!;
+  // The call can never complete now: fail room tasks still linked to this
+  // message (they would otherwise hang as pending/running forever), and a
+  // later turn completion can no longer resurrect them (audit F7-06).
+  failRoomTasksForMessage(db, messageId, `呼叫已挂断：${reason}`);
   notifyMessageWaiters(updated);
   const target = getThread(db, updated.to_session);
   publishLiveEvent({

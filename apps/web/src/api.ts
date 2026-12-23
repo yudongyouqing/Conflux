@@ -987,10 +987,11 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
   broadcastRoom: (roomId: number, prompt: string) =>
-    request<{ room_id: number; dispatched: Array<{ thread_id: string; task_id: number }> }>(
-      `/rooms/${roomId}/broadcast`,
-      { method: "POST", body: JSON.stringify({ prompt }) },
-    ),
+    request<{
+      room_id: number;
+      dispatched: Array<{ thread_id: string; task_id: number }>;
+      failed?: Array<{ thread_id: string; error: string }>;
+    }>(`/rooms/${roomId}/broadcast`, { method: "POST", body: JSON.stringify({ prompt }) }),
   queryContext: (opts: { project_id?: number; room_id?: number; query?: string } = {}) => {
     const qs = new URLSearchParams();
     if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
