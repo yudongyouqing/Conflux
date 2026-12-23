@@ -39,6 +39,16 @@ interface WorkspaceSidebarProps {
   activeCalls: Message[];
   activeThreadId: string | null;
   localHostname: string;
+  /**
+   * Cold start: the first `/workspace/tree` fetch (CLI probes included) is
+   * still in flight. Show a quiet skeleton instead of a false empty state —
+   * only true before the first load settles, never on background refetches.
+   */
+  isLoading?: boolean;
+  /** The initial tree fetch failed: show a retry row, never a false empty state. */
+  loadFailed?: boolean;
+  /** Retry the initial tree fetch (paired with `loadFailed`). */
+  onRetryLoad?: () => void;
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
   curatedProjectsOnly?: boolean;
@@ -253,6 +263,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   activeCalls,
   activeThreadId,
   localHostname,
+  isLoading = false,
+  loadFailed = false,
+  onRetryLoad,
   onSelectThread,
   onOpenNewWorkspace,
   curatedProjectsOnly = false,
@@ -1239,7 +1252,38 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </div>
           </AnchoredPopover>
 
-          {needle && !hostTree.length && !liveInboxThreads.length ? (
+          {isLoading ? (
+            <div
+              data-testid="sidebar-loading-skeleton"
+              role="status"
+              aria-busy="true"
+              aria-label="正在加载工作区"
+              className="space-y-2 px-2 py-2"
+            >
+              <span className="block h-8 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-11/12 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-4/6 animate-pulse rounded-xl bg-tile" />
+              <span className="mt-4 block h-8 w-5/6 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-3/6 animate-pulse rounded-xl bg-tile" />
+            </div>
+          ) : loadFailed ? (
+            <div
+              data-testid="sidebar-load-failed"
+              className="flex flex-col items-center gap-2 px-3 py-5 text-center"
+            >
+              <span className="text-xs font-medium text-ink-muted">工作区加载失败</span>
+              {onRetryLoad && (
+                <button
+                  type="button"
+                  data-testid="sidebar-retry-btn"
+                  onClick={onRetryLoad}
+                  className="h-7 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  重试
+                </button>
+              )}
+            </div>
+          ) : needle && !hostTree.length && !liveInboxThreads.length ? (
             <div className="py-5 text-center text-xs text-ink-faint">没有匹配的会话</div>
           ) : isViewingRemote && hostTree.length === 0 ? (
             <div
