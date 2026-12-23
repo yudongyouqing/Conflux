@@ -38,7 +38,7 @@ MCP 会话显示为 `connected` 或“在线”，才表示 MCP stdio / Streamab
 按顺序排查：
 
 1. **监听地址**：默认只绑 `127.0.0.1`，Tailnet 对端连不进来。需要跨机时以 `CONFLUX_HOST=0.0.0.0 conflux serve`（或 `conflux serve -H 0.0.0.0`）启动，端口默认 9527，并确认系统防火墙放行。
-2. **探测与密钥**：设置页「Tailscale 与多机联邦」的节点行点「测试」——`37ms · 版本` 即通；`密钥不符` 表示两端 `federation_secret` 不一致（密钥仅可打印 ASCII，两端留空表示不校验）；`失败` 表示网络不可达或目标不是本机/内网/Tailscale 地址（公网目标会被直接拒绝，防 SSRF）。
+2. **探测与密钥**：设置页「Tailscale 与多机联邦」的节点行点「测试」——`37ms · 版本` 即通；`密钥不符` 表示两端 `federation_secret` 不一致（密钥仅可打印 ASCII，两端留空时浏览免密、但远程终端执行必须双方配置相同密钥）；`失败` 表示网络不可达或目标不是本机/内网/Tailscale 地址（公网目标会被直接拒绝，防 SSRF）。
 3. **macOS App Store 版 Tailscale**：CLI 不在 PATH。检测按候选路径依次尝试 `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH；`tailscale serve` 同样走这套候选，无需手工指定路径。
 4. **浏览器跨机访问**：经 `<machine>.<tailnet>.ts.net` 访问 Web 时，多级 MagicDNS 域名已在 CORS 信任列表；仍被拒时确认访问的域名确实以 `.ts.net` 结尾且带正确的端口。
 5. **远程会话的「异常」表现多为预期**：对端断线期间其线程显示「远程节点连接中断/重连中，屏幕已保护性锁定」，恢复后自动同步；远程线程的右侧 Git/文件/终端/预览面板显示跨机说明卡片与 SSH 命令（并支持只读 SSH 浏览），不是本机故障。
@@ -165,7 +165,7 @@ An MCP session is live only while its MCP stdio or Streamable HTTP connection co
 Work through these in order:
 
 1. **Bind address**: the server binds `127.0.0.1` by default, so Tailnet peers cannot reach it. For cross-machine use start with `CONFLUX_HOST=0.0.0.0 conflux serve` (or `conflux serve -H 0.0.0.0`); the default port is 9527 and the local firewall must allow it.
-2. **Probe & secret**: in Settings → Federation, test the node row — latency + version means healthy; secret mismatch means the two ends disagree on `federation_secret` (printable ASCII only; blank on both ends disables checking); failure means unreachable or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
+2. **Probe & secret**: in Settings → Federation, test the node row — latency + version means healthy; secret mismatch means the two ends disagree on `federation_secret` (printable ASCII only; when blank on both ends browsing stays open, but remote terminal execution requires the same non-empty secret on both peers); failure means unreachable or the target is not a loopback/LAN/Tailnet address (public targets are rejected outright as an SSRF guard).
 3. **macOS App Store Tailscale**: the CLI is not on PATH. Detection tries `/Applications/Tailscale.app/Contents/MacOS/Tailscale` → Homebrew → `/usr/local/bin` → PATH in order; `tailscale serve` uses the same candidate chain.
 4. **Browser cross-machine access**: multi-level `<machine>.<tailnet>.ts.net` MagicDNS origins are on the CORS allow-list; if still blocked, confirm the hostname ends with `.ts.net` and carries the right port.
 5. **Remote views**: while a peer is offline its threads show a protective lock and resync on reconnect; right-hand panels for federated threads show a cross-machine card with SSH commands (and read-only SSH peek where available) — this is by design.

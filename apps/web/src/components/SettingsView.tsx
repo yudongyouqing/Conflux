@@ -2068,7 +2068,7 @@ export function SettingsView({
                             联邦共享密钥
                           </label>
                           <div className="mt-0.5 text-2xs text-ink-faint">
-                            可选，多人共用 Tailnet 时启用；留空保持已有密钥不变。
+                            共用网络时建议设置；远程节点的终端执行要求双方密钥一致。留空保持已有密钥不变。
                           </div>
                         </div>
                         {federationQuery.data?.settings?.has_secret && (
@@ -2104,7 +2104,7 @@ export function SettingsView({
                           placeholder={
                             federationQuery.data?.settings?.has_secret
                               ? "已配置密钥（输入新值更换，留空保持不变）"
-                              : "留空表示不校验（仅限本机 / 内网 / Tailnet 网段）"
+                              : "未设置（远程终端执行将被拒绝）"
                           }
                           className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
                         />
