@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { isAbsolute, relative, resolve } from "node:path";
 import { splitModelEffort, type AgentThread, type ThreadSideQuestionResponse } from "@conflux/shared";
 import type { DB } from "./db.js";
+import { isRelativeEscape } from "./path-confine.js";
 import { cleanSpawnEnv, resolveRuntimeExecutable } from "./runtime-env.js";
 import { listThreadEvents } from "./threads/store.js";
 import { readTranscript } from "./discovery/transcript-reader.js";
@@ -54,7 +55,9 @@ export function collectThreadAgentEditedFiles(db: DB, thread: AgentThread): stri
       rel = trimmed.replace(/^\.\//, "");
     }
     rel = rel.replace(/\\/g, "/");
-    if (!rel || rel.startsWith("..") || rel.startsWith("/")) return;
+    // Win32-style absolute paths (e.g. D:/secret.txt after separator
+    // normalization) must be dropped on every host, not only on Windows.
+    if (!rel || isRelativeEscape(rel)) return;
     found.add(rel);
   };
 

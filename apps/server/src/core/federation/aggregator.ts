@@ -9,6 +9,7 @@ import type { DB } from "../db.js";
 import { logger } from "../../log.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { syncMirroredRemoteMessage } from "../messages.js";
+import { isUnsafePathFragment } from "../path-confine.js";
 import {
   isAllowedRemoteThreadSubpath,
   rewriteRemoteThreadPayload,
@@ -873,6 +874,21 @@ export class FederationAggregator {
         status: 400,
         contentType: "application/json; charset=utf-8",
         body: { code: "BAD_REQUEST", message: verdict.reason ?? "远程操作不被允许" },
+        isJson: true,
+      };
+    }
+    // Defense-in-depth: never forward path-confinement-unsafe `path` query
+    // values to the peer — its own guard should be the last line of defense,
+    // not the only one (older peer builds may lack it entirely).
+    const rawQs = input.queryString ?? "";
+    const forwardedPathParams = new URLSearchParams(
+      rawQs.startsWith("?") ? rawQs.slice(1) : rawQs,
+    ).getAll("path");
+    if (forwardedPathParams.some((p) => isUnsafePathFragment(p))) {
+      return {
+        status: 400,
+        contentType: "application/json; charset=utf-8",
+        body: { code: "BAD_REQUEST", message: "非法的远程文件路径" },
         isJson: true,
       };
     }

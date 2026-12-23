@@ -1,13 +1,14 @@
 import { exec, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
   OpenSystemTerminalResponse,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceTerminalRunResult,
 } from "@conflux/shared";
+import { isRelativeEscape } from "./path-confine.js";
 
 const MAX_FILE_READ_BYTES = 256 * 1024;
 const MAX_TERM_OUTPUT_CHARS = 64_000;
@@ -25,15 +26,6 @@ const SKIP_TREE_DIRS = new Set([
   ".venv",
   "target",
 ]);
-
-function isRelativeEscape(rel: string): boolean {
-  return (
-    rel === ".." ||
-    rel.startsWith("..") ||
-    isAbsolute(rel) ||
-    rel.includes(`..${process.platform === "win32" ? "\\" : "/"}`)
-  );
-}
 
 function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   const absRoot = resolve(workdir);

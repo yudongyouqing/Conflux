@@ -28,6 +28,12 @@ import type {
   PrReviewComment,
 } from "@conflux/shared";
 import { logger } from "../log.js";
+import {
+  classifyRealpath,
+  isPathOutsideRoot,
+  isRelativeEscape,
+  isUnsafePathFragment,
+} from "./path-confine.js";
 
 const MAX_DIFF_CHARS = 120_000;
 const MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024;
@@ -302,9 +308,12 @@ export function checkoutPrWorktree(
 function assertSafeRelativeGitPath(workdir: string, relPath: string): string {
   const trimmed = relPath.trim();
   if (!trimmed) throw Object.assign(new Error("path is required"), { statusCode: 400 });
+  if (isUnsafePathFragment(trimmed)) {
+    throw Object.assign(new Error(`invalid path outside workspace: ${relPath}`), { statusCode: 400 });
+  }
   const resolved = resolve(workdir, trimmed);
   const rel = relative(resolve(workdir), resolved);
-  if (rel.startsWith("..") || rel === "") {
+  if (isRelativeEscape(rel) || rel === "") {
     throw Object.assign(new Error(`invalid path outside workspace: ${relPath}`), { statusCode: 400 });
   }
   return trimmed;
@@ -355,9 +364,12 @@ function assertSafeHunkPatch(workdir: string, rawPatch: string): string {
     const rawTarget = line.slice(4).split("\t")[0].trim().replace(/^"(.*)"$/, "$1");
     if (!rawTarget || rawTarget === "/dev/null") continue;
     const stripped = rawTarget.replace(/^[ab]\//, "");
+    if (isUnsafePathFragment(stripped)) {
+      throw Object.assign(new Error(`非法的补丁目标路径: ${rawTarget}`), { statusCode: 400 });
+    }
     const resolved = resolve(root, stripped);
     const rel = relative(root, resolved);
-    if (!rel || rel.startsWith("..") || rel.includes("\u0000")) {
+    if (!rel || isRelativeEscape(rel)) {
       throw Object.assign(new Error(`非法的补丁目标路径: ${rawTarget}`), { statusCode: 400 });
     }
   }
@@ -552,9 +564,13 @@ function parsePorcelainStatus(output: string): GitFileChange[] {
 }
 
 function countUntrackedLines(workdir: string, relPath: string): number | undefined {
-  const full = resolve(workdir, relPath);
-  const relCheck = relative(resolve(workdir), full);
-  if (relCheck.startsWith("..") || !existsSync(full)) return undefined;
+  const root = resolve(workdir);
+  const full = resolve(root, relPath);
+  if (isPathOutsideRoot(root, full) || !existsSync(full)) return undefined;
+  if (classifyRealpath(root, full) !== "inside") {
+    logger.debug({ workdir, relPath }, "untracked path failed realpath confinement; line count suppressed");
+    return undefined;
+  }
   try {
     const st = statSync(full);
     if (!st.isFile() || st.size > MAX_UNTRACKED_PREVIEW_BYTES) return undefined;
@@ -740,7 +756,9 @@ export function getGitStatus(
 
     if (scope === "agent") {
       const allowed = new Set(
-        (opts?.agentFiles ?? []).map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")),
+        (opts?.agentFiles ?? [])
+          .map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""))
+          .filter((p) => p && !isUnsafePathFragment(p)),
       );
       if (allowed.size === 0) {
         files = [];
@@ -753,7 +771,7 @@ export function getGitStatus(
             matched.push(existing);
           } else {
             const full = resolve(workdir, rel);
-            if (!relative(resolve(workdir), full).startsWith("..") && existsSync(full)) {
+            if (!isPathOutsideRoot(workdir, full) && existsSync(full)) {
               matched.push({ path: rel, status: "modified", staged: false });
             }
           }
@@ -783,9 +801,13 @@ export function getGitStatus(
 }
 
 function buildUntrackedDiff(workdir: string, relPath: string): string {
-  const full = resolve(workdir, relPath);
-  const relCheck = relative(resolve(workdir), full);
-  if (relCheck.startsWith("..") || !existsSync(full)) return "";
+  const root = resolve(workdir);
+  const full = resolve(root, relPath);
+  if (isPathOutsideRoot(root, full) || !existsSync(full)) return "";
+  if (classifyRealpath(root, full) !== "inside") {
+    logger.debug({ workdir, relPath }, "untracked path failed realpath confinement; preview suppressed");
+    return "";
+  }
   try {
     const st = statSync(full);
     if (!st.isFile()) return "";
@@ -821,9 +843,22 @@ export function getGitDiff(
   const diffRef = resolvedBase?.mergeBase ?? "HEAD";
 
   if (targetPath) {
-    const resolvedTarget = resolve(workdir, targetPath);
-    const rel = relative(resolve(workdir), resolvedTarget);
-    if (rel.startsWith("..")) {
+    const root = resolve(workdir);
+    const resolvedTarget = resolve(root, targetPath);
+    const rel = relative(root, resolvedTarget);
+    // Absolute-path rejection is load-bearing: on Windows, relative() across
+    // drives returns the absolute target (e.g. D:\secret.txt) which does not
+    // start with "..". Null bytes and Windows-style raw fragments are refused
+    // up front on every host; verified symlink escapes are rejected the same
+    // way; a missing path is allowed through so tracked-file deletions still
+    // diff. An unverifiable realpath (I/O hiccup, delete race) does NOT throw
+    // here — the tracked diff still serves, and the untracked preview
+    // fallback below refuses to read unverified filesystem state.
+    if (
+      isUnsafePathFragment(targetPath) ||
+      isRelativeEscape(rel) ||
+      (existsSync(resolvedTarget) && classifyRealpath(root, resolvedTarget) === "escape")
+    ) {
       throw Object.assign(new Error("invalid diff path outside workdir"), { statusCode: 400 });
     }
     const tracked = runGit(
@@ -847,7 +882,7 @@ export function getGitDiff(
   if (scope === "agent") {
     const paths = (opts?.agentFiles ?? [])
       .map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""))
-      .filter((p) => p && !relative(resolve(workdir), resolve(workdir, p)).startsWith(".."))
+      .filter((p) => p && !isUnsafePathFragment(p) && !isPathOutsideRoot(workdir, p))
       .slice(0, 64);
     if (paths.length === 0) {
       return { path: null, diff: "", truncated: false, scope };
@@ -1454,7 +1489,7 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
     if (!snapFiles.has(relPath)) {
       const full = resolve(workdir, relPath);
       const check = relative(resolve(workdir), full);
-      if (!check.startsWith("..") && !relPath.startsWith(".conflux-worktrees")) {
+      if (!isRelativeEscape(check) && !relPath.startsWith(".conflux-worktrees")) {
         rmSync(full, { recursive: true, force: true });
       }
     }
@@ -1479,7 +1514,7 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
     if (!snapFiles.has(relPath)) {
       const full = resolve(workdir, relPath);
       const check = relative(resolve(workdir), full);
-      if (!check.startsWith("..")) {
+      if (!isRelativeEscape(check)) {
         rmSync(full, { force: true });
       }
     }

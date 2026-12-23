@@ -247,6 +247,18 @@ test("dual-instance federation: remote workspace projects, remote session create
     const gitDiff = (await gitDiffRes.json()) as { diff: string };
     assert.match(gitDiff.diff, /Updated on remote/);
 
+    // An absolute cross-drive path must never be forwarded through the
+    // federation proxy: the forward-slash form slips past the proxy's
+    // backslash subpath check, so it is refused at the proxy's path-param
+    // guard before the request ever leaves this node (and the remote's own
+    // confinement guard would refuse it as the last line of defense).
+    const evilDiffRes = await fetch(
+      `${baseA}/threads/${encodedId}/git/diff?path=${encodeURIComponent("D:/secret.txt")}`,
+    );
+    assert.equal(evilDiffRes.status, 400);
+    const evilDiffBody = await evilDiffRes.text();
+    assert.ok(!evilDiffBody.includes("Updated on remote"), "remote content must not leak");
+
     const stageRes = await fetch(`${baseA}/threads/${encodedId}/git/stage`, {
       method: "POST",
       headers,

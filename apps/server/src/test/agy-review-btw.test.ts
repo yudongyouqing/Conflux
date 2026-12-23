@@ -152,7 +152,12 @@ test("collectThreadAgentEditedFiles extracts normalized relative paths from tool
       type: "tool",
       payload: {
         name: "apply_patch",
-        changes: [{ path: "src/gamma.ts" }, { path: "../outside.ts" }],
+        changes: [
+          { path: "src/gamma.ts" },
+          { path: "../outside.ts" },
+          { path: "D:\\secret.txt" },
+          { path: "D:/secret.txt" },
+        ],
       },
     });
     const edited = collectThreadAgentEditedFiles(db, thread).sort();
