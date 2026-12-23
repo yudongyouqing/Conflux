@@ -48,6 +48,11 @@ const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
   project: { label: "项目", tone: "border-info/35 bg-info-soft text-info" },
 };
 
+/** Same-id plugins live in several scopes: selection targets the exact slot. */
+function pluginSlotKey(p: PluginInventoryEntry): string {
+  return `${p.scope}:${p.project_id ?? "global"}:${p.id}`;
+}
+
 const CATEGORY_META: Record<PluginCategory, { label: string; tone: string }> = {
   theme: { label: "外观主题", tone: "border-accent/35 bg-accent-soft text-accent" },
   tool: { label: "工具与集成", tone: "border-line bg-elev text-ink-muted" },
@@ -297,6 +302,9 @@ function PluginSettingRow({
   onSecretClear: (key: string) => void;
 }) {
   const isSecret = item.type === "secret";
+  let secretStatusText = "未配置";
+  if (item.source === "blocked") secretStatusText = "环境变量回退已被安全策略阻止";
+  else if (item.configured) secretStatusText = `已配置（${item.source === "env" ? "环境变量" : "已加密存储"}）`;
   return (
     <label className="flex flex-col gap-1.5 py-3">
       <span className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -304,12 +312,11 @@ function PluginSettingRow({
         {isSecret && (
           <span
             data-testid={`plugin-setting-secret-status-${item.key}`}
+            title={item.source === "blocked" ? (item.blocked_reason ?? undefined) : undefined}
             className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 text-2xs ${settingBadgeTone(item.configured === true)}`}
           >
             <KeyRound className="h-2.5 w-2.5" />
-            {item.configured
-              ? `已配置（${item.source === "env" ? "环境变量" : "已加密存储"}）`
-              : "未配置"}
+            {secretStatusText}
           </span>
         )}
         {item.required && (
@@ -329,7 +336,9 @@ function PluginSettingRow({
             value={draft.secrets[item.key] ?? ""}
             onChange={(e) => onSecretChange(item.key, e.target.value)}
             placeholder={
-              item.env_fallback ? `留空保持不变；未配置时回退 ${item.env_fallback}` : "留空保持不变"
+              item.env_fallback && item.source !== "blocked"
+                ? `留空保持不变；未配置时回退 ${item.env_fallback}`
+                : "留空保持不变"
             }
             className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus-visible:ring-2 focus-visible:ring-ink/30"
           />
@@ -483,7 +492,7 @@ export function PluginsView({
   const [scopeFilter, setScopeFilter] = useState<PluginScope | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState<PluginCategory | "all">("all");
   const [search, setSearch] = useState("");
-  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [selectedPluginSlot, setSelectedPluginSlot] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -531,12 +540,12 @@ export function PluginsView({
 
   const selectedPlugin = useMemo<PluginInventoryEntry | null>(() => {
     if (filteredPlugins.length === 0) return null;
-    if (selectedPluginId) {
-      const found = filteredPlugins.find((p) => p.id === selectedPluginId);
+    if (selectedPluginSlot) {
+      const found = filteredPlugins.find((p) => pluginSlotKey(p) === selectedPluginSlot);
       if (found) return found;
     }
     return filteredPlugins[0];
-  }, [filteredPlugins, selectedPluginId]);
+  }, [filteredPlugins, selectedPluginSlot]);
 
   const pluginThemes = useMemo(
     () => (selectedPlugin ? themes.filter((t) => t.plugin_id === selectedPlugin.id) : []),
@@ -545,7 +554,15 @@ export function PluginsView({
 
   const editableTheme = useMemo<ResolvedPluginTheme | null>(
     () =>
-      selectedPlugin?.writable && selectedPlugin.valid && pluginThemes.length > 0
+      // Theme resolution is id-keyed: when several same-id deployments exist,
+      // the resolved values always come from the winning copy. Editing is
+      // only offered for that winning scope — saving into a non-winner slot
+      // would prefill the winner's values and silently overwrite the other
+      // deployment's distinct theme.
+      selectedPlugin?.writable &&
+      selectedPlugin.valid &&
+      pluginThemes.length > 0 &&
+      pluginThemes.some((t) => t.plugin_scope === selectedPlugin.scope)
         ? pluginThemes.find((t) => `${t.plugin_id}:${t.theme_id}` === editThemeKey) ?? pluginThemes[0]
         : null,
     [selectedPlugin, pluginThemes, editThemeKey],
@@ -587,7 +604,11 @@ export function PluginsView({
     setError(null);
     setNotice(null);
     try {
-      await api.togglePlugin(plugin.id, { enabled: !plugin.enabled });
+      await api.togglePlugin(plugin.id, {
+        enabled: !plugin.enabled,
+        scope: plugin.scope,
+        project_id: plugin.project_id,
+      });
       await refreshInventory();
       setNotice(`${plugin.name} 已${plugin.enabled ? "禁用" : "启用"}`);
       if (plugin.enabled && activePluginThemeId?.startsWith(`${plugin.id}:`)) {
@@ -605,7 +626,11 @@ export function PluginsView({
     setError(null);
     setNotice(null);
     try {
-      await api.trustPlugin(plugin.id, { trusted: true });
+      await api.trustPlugin(plugin.id, {
+        trusted: true,
+        scope: plugin.scope,
+        project_id: plugin.project_id,
+      });
       await refreshInventory();
       setNotice(`已信任并启用 ${plugin.name}（其工具已注册到工具网关）`);
     } catch (err) {
@@ -648,6 +673,9 @@ export function PluginsView({
         themeId: editableTheme.theme_id,
         colors: draftColors,
         css: draftCss,
+        ...(selectedPlugin
+          ? { scope: selectedPlugin.scope, project_id: selectedPlugin.project_id }
+          : {}),
       });
       await refreshInventory();
       setNotice(`已保存主题 ${res.theme.label}`);
@@ -667,9 +695,9 @@ export function PluginsView({
     setError(null);
     setNotice(null);
     try {
-      await api.deletePlugin(plugin.id);
+      await api.deletePlugin(plugin.id, { scope: plugin.scope, project_id: plugin.project_id });
       setConfirmDeleteId(null);
-      if (selectedPluginId === plugin.id) setSelectedPluginId(null);
+      if (selectedPluginSlot === pluginSlotKey(plugin)) setSelectedPluginSlot(null);
       if (activePluginThemeId?.startsWith(`${plugin.id}:`)) {
         onApplyPluginTheme(null);
       }
@@ -700,7 +728,7 @@ export function PluginsView({
       setCreateLabel("");
       setCreateAppearance("dark");
       setCreateColors(DEFAULT_DRAFT_COLORS);
-      setSelectedPluginId(res.plugin.id);
+      setSelectedPluginSlot(pluginSlotKey(res.plugin));
       await refreshInventory();
       setNotice(`已创建主题插件：${res.plugin.name}`);
     } catch (err) {
@@ -946,16 +974,16 @@ export function PluginsView({
             </div>
           ) : (
             filteredPlugins.map((plugin) => {
-              const active = selectedPlugin?.id === plugin.id;
+              const active = selectedPlugin !== null && pluginSlotKey(selectedPlugin) === pluginSlotKey(plugin);
               const meta = SCOPE_META[plugin.scope];
               const category = pluginCategoryOf(plugin);
               return (
                 <button
-                  key={`${plugin.scope}:${plugin.id}`}
+                  key={pluginSlotKey(plugin)}
                   type="button"
                   data-testid={`plugin-row-${plugin.id}`}
                   onClick={() => {
-                    setSelectedPluginId(plugin.id);
+                    setSelectedPluginSlot(pluginSlotKey(plugin));
                     setConfirmDeleteId(null);
                   }}
                   className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${

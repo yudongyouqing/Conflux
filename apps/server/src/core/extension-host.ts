@@ -7,6 +7,7 @@ import type {
   PluginDeclarativeViewModel,
   PluginHookEvent,
   PluginManifest,
+  PluginScope,
   PluginSettingDefinition,
   PluginToolContribution,
 } from "@conflux/shared";
@@ -234,6 +235,9 @@ interface ActivePluginState {
   manifest: PluginManifest;
   /** Allowlisted events the manifest declared via contributes.hooks.events. */
   hookEvents: Set<string>;
+  /** Discovery slot the plugin was activated from (state-row + envFallback gating). */
+  scope: PluginScope;
+  projectId: number | null;
 }
 
 interface WorkerSlot {
@@ -580,47 +584,82 @@ export class ExtensionHost {
       }
     }
     this.activePlugins.delete(slotKey);
-    this.setPluginError(slotKey, reason);
+    this.setPluginError(slotKey, reason, { scope: state.scope, projectId: state.projectId });
     publishLiveEvent({
       type: "plugin.updated",
       payload: { plugin_id: slotKey, action: "host_crashed", error: reason },
     });
   }
 
-  private setPluginError(pluginId: string, message: string): void {
-    const row = this.db
-      .prepare(`SELECT scope, project_id, enabled, trusted, last_error FROM plugin_states WHERE plugin_id = ?`)
-      .get(pluginId) as
-      | { scope: string; project_id: number | null; enabled: number; trusted: number; last_error: string | null }
-      | undefined;
+  /**
+   * Record an activation/crash error on the plugin's own composite state slot.
+   * Both callers hold the discovered entry (or the pre-delete active state),
+   * so the slot is always explicit — never guessed from plugin_id alone.
+   */
+  private setPluginError(
+    pluginId: string,
+    message: string,
+    loc: { scope: PluginScope; projectId: number | null },
+  ): void {
+    const { scope, projectId } = loc;
+    const selectRow = (whereScope: string, whereProjectId: number) =>
+      this.db
+        .prepare(
+          `SELECT enabled, trusted, last_error FROM plugin_states WHERE plugin_id = ? AND scope = ? AND project_id = ?`,
+        )
+        .get(pluginId, whereScope, whereProjectId) as
+        | { enabled: number; trusted: number; last_error: string | null }
+        | undefined;
+    // Seed a fresh exact-slot row from the legacy general row when that is the
+    // only state left, so recording an error never flips enabled/trusted that
+    // a pre-composite-PK database had already persisted.
+    const row = selectRow(scope, projectId ?? 0) ?? selectRow("", 0);
     if (row?.last_error === message) return;
     this.db
       .prepare(
         `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(plugin_id) DO UPDATE SET
+         ON CONFLICT(plugin_id, scope, project_id) DO UPDATE SET
            last_error = excluded.last_error,
            updated_at = excluded.updated_at`,
       )
-      .run(
-        pluginId,
-        row?.scope ?? "",
-        row?.project_id ?? null,
-        row?.enabled ?? 1,
-        row?.trusted ?? 0,
-        message,
-        nowIso(),
-      );
+      .run(pluginId, scope, projectId ?? 0, row?.enabled ?? 1, row?.trusted ?? 0, message, nowIso());
   }
 
   private clearPluginError(pluginId: string): void {
-    const row = this.db
-      .prepare(`SELECT last_error FROM plugin_states WHERE plugin_id = ?`)
-      .get(pluginId) as { last_error: string | null } | undefined;
-    if (!row || row.last_error === null) return;
-    this.db
-      .prepare(`UPDATE plugin_states SET last_error = NULL, updated_at = ? WHERE plugin_id = ?`)
-      .run(nowIso(), pluginId);
+    const active = this.activePlugins.get(pluginId);
+    const scope = active?.scope ?? "";
+    const projectId = active?.projectId ?? null;
+    const selectError = (whereScope: string, whereProjectId: number) =>
+      this.db
+        .prepare(
+          `SELECT last_error FROM plugin_states WHERE plugin_id = ? AND scope = ? AND project_id = ?`,
+        )
+        .get(pluginId, whereScope, whereProjectId) as { last_error: string | null } | undefined;
+    const exact = selectError(scope, projectId ?? 0);
+    // Upgraded databases may still carry a pre-composite-PK general row that
+    // inventory reads errors from — clear it too, or a healthy plugin would
+    // surface its ancient last_error forever.
+    const legacy = selectError("", 0);
+    if ((!exact || exact.last_error === null) && (!legacy || legacy.last_error === null)) return;
+    const clear = (whereScope: string, whereProjectId: number) =>
+      this.db
+        .prepare(
+          `UPDATE plugin_states SET last_error = NULL, updated_at = ? WHERE plugin_id = ? AND scope = ? AND project_id = ?`,
+        )
+        .run(nowIso(), pluginId, whereScope, whereProjectId);
+    if (exact && exact.last_error !== null) clear(scope, projectId ?? 0);
+    if (legacy && legacy.last_error !== null) clear("", 0);
+  }
+
+  /**
+   * Discovery slot of the currently active worker for this plugin id, if any.
+   * Lets callers avoid deactivating a worker that belongs to a same-id
+   * deployment in another scope they are not touching.
+   */
+  activePluginSlot(pluginId: string): { scope: PluginScope; projectId: number | null } | null {
+    const state = this.activePlugins.get(pluginId);
+    return state ? { scope: state.scope, projectId: state.projectId } : null;
   }
 
   // -- public host API -----------------------------------------------------------
@@ -704,7 +743,10 @@ export class ExtensionHost {
       )) as PluginActivateResult;
     } catch (err) {
       const message = `插件激活失败：${plugin.entry.id}：${err instanceof Error ? err.message : String(err)}`;
-      this.setPluginError(plugin.entry.id, message);
+      this.setPluginError(plugin.entry.id, message, {
+        scope: plugin.entry.scope,
+        projectId: plugin.entry.project_id,
+      });
       publishLiveEvent({
         type: "plugin.updated",
         payload: { plugin_id: plugin.entry.id, action: "activation_failed", error: message },
@@ -722,6 +764,8 @@ export class ExtensionHost {
       tools: registered,
       manifest,
       hookEvents: declaredHookEvents(manifest),
+      scope: plugin.entry.scope,
+      projectId: plugin.entry.project_id,
     });
     this.clearPluginError(plugin.entry.id);
     publishLiveEvent({
@@ -928,8 +972,43 @@ export class ExtensionHost {
       }
     }
     if (pluginActivationEligible(found)) {
+      // Workers/slots are keyed by plugin id, but which same-id deployment
+      // wins can change (scope-selected delete/toggle). When the active slot
+      // no longer matches the current winner, tear the stale worker down
+      // before activating the winner — otherwise a deleted deployment's
+      // code would keep serving under the survivor's identity.
+      const active = this.activePlugins.get(pluginId);
+      const slotMatchesWinner =
+        active !== undefined &&
+        active.scope === found.entry.scope &&
+        (active.projectId ?? null) === (found.entry.project_id ?? null);
+      if (active !== undefined && !slotMatchesWinner) {
+        await this.deactivatePlugin(pluginId);
+      }
       if (!this.activePlugins.has(pluginId)) {
-        await this.activatePlugin(found);
+        try {
+          await this.activatePlugin(found);
+        } catch (err) {
+          // The new winner is broken. The previously working deployment is
+          // still on disk — bring it back instead of leaving the id dead.
+          if (active !== undefined && !slotMatchesWinner) {
+            const previous = findDiscoveredPlugin(this.db, pluginId, this.pluginOpts, {
+              scope: active.scope,
+              ...(active.scope === "project" && active.projectId !== null
+                ? { project_id: active.projectId }
+                : {}),
+            });
+            if (previous && pluginActivationEligible(previous)) {
+              await this.activatePlugin(previous).catch((reactivateErr) => {
+                logger.warn(
+                  { err: reactivateErr, pluginId },
+                  "fallback reactivation of the previous slot failed",
+                );
+              });
+            }
+          }
+          throw err;
+        }
       }
       return;
     }
@@ -996,7 +1075,9 @@ export class ExtensionHost {
       throw makeErr("PLUGIN_PERMISSION_DENIED: 插件未声明 secrets:read 权限");
     }
     const def = this.settingDefs(manifest).find((d) => d.key === params.key && d.type === "secret");
-    const resolved = this.secrets.resolveSecret(this.db, params.pluginId, def);
+    const resolved = this.secrets.resolveSecret(this.db, params.pluginId, def, {
+      scope: this.activePlugins.get(params.pluginId)?.scope,
+    });
     return { value: resolved.value };
   }
 

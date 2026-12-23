@@ -164,6 +164,10 @@ export function ensureProjectForDir(db: DB, dir: string | null | undefined): Pro
 export function deleteProject(db: DB, id: number): boolean {
   const res = db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
   if (res.changes > 0) {
+    // The project's plugin enable/trust slots die with it; leaving orphaned
+    // rows would resurrect stale state for a future project reusing the id
+    // and block same-id plugins from ever cleaning their settings.
+    db.prepare(`DELETE FROM plugin_states WHERE scope = 'project' AND project_id = ?`).run(id);
     invalidateProjectCache(db);
     publishLiveEvent({
       type: "project.updated",

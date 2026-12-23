@@ -39,3 +39,11 @@ All runtime capabilities (`ctx.secrets`, `ctx.settings`, `ctx.workspace`,
 secret storage, and routes logs to the Conflux stderr logger. Plugin code must
 never read secrets from ambient environment variables directly — declare an
 `envFallback` in `conflux-plugin.json` instead.
+
+`envFallback` is policy-gated: host AI-provider, cloud/system, and Conflux
+control-plane variables (`ANTHROPIC_*`, `OPENAI_*`, `CONFLUX_*`, `*_API_KEY`,
+connection strings, …) are never reachable, and credential-shaped names
+(`*_TOKEN`, `*_KEY`, …) are reserved for Conflux-shipped builtin plugins. For
+a third-party plugin, use a non-credential variable or ask the user to store
+the secret in Conflux — a blocked fallback resolves to `null` instead of the
+environment value.

@@ -24,6 +24,7 @@ import type {
   PluginKind,
   PluginManifest,
   PluginScope,
+  PluginScopeSelection,
   PluginSettingDefinition,
   PluginThemeContribution,
   PluginThemePalette,
@@ -106,7 +107,8 @@ function makeHttpErr(statusCode: number, message: string): Error & { statusCode:
   return Object.assign(new Error(message), { statusCode });
 }
 
-function normKey(p: string): string {
+/** Win32-lowercasing path normalizer shared by the plugin and skill confinement math. */
+export function normKey(p: string): string {
   const resolved = resolve(p).replace(/[\\/]+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
@@ -913,10 +915,18 @@ function builtinPluginsRoot(): string {
 
 interface PluginStateRow {
   scope: string;
-  project_id: number | null;
+  projectId: number;
   enabled: boolean;
   trusted: boolean;
-  last_error: string | null;
+  lastError: string | null;
+}
+
+/**
+ * Composite state key mirroring the `plugin_states` PK: one row per
+ * (plugin, scope, project). `project_id` 0 is the scope-less sentinel.
+ */
+function pluginStateKey(pluginId: string, scope: string, projectId: number | null): string {
+  return `${pluginId}\u0000${scope}\u0000${projectId ?? 0}`;
 }
 
 function loadPluginStateRows(db: DB): Map<string, PluginStateRow> {
@@ -925,23 +935,41 @@ function loadPluginStateRows(db: DB): Map<string, PluginStateRow> {
     .all() as Array<{
     plugin_id: string;
     scope: string;
-    project_id: number | null;
+    project_id: number;
     enabled: number;
     trusted: number;
     last_error: string | null;
   }>;
   return new Map(
     rows.map((r) => [
-      r.plugin_id,
+      pluginStateKey(r.plugin_id, r.scope ?? "", r.project_id),
       {
         scope: r.scope ?? "",
-        project_id: r.project_id ?? null,
+        projectId: r.project_id,
         enabled: r.enabled === 1,
         trusted: r.trusted === 1,
-        last_error: r.last_error ?? null,
+        lastError: r.last_error ?? null,
       },
     ]),
   );
+}
+
+/**
+ * State lookup for one (plugin, scope, project) slot. `exact` is the row written
+ * for that exact slot; `legacy` is a pre-composite-PK general row (empty scope)
+ * that older databases may still carry. Enabled/last_error honor either, while
+ * trust only ever comes from the exact slot — a project plugin must never
+ * inherit a builtin/global row's `trusted = 1` by colliding on plugin_id.
+ */
+function lookupPluginState(
+  states: Map<string, PluginStateRow>,
+  pluginId: string,
+  scope: PluginScope,
+  projectId: number | null,
+): { exact: PluginStateRow | null; general: PluginStateRow | null } {
+  const exact = states.get(pluginStateKey(pluginId, scope, projectId)) ?? null;
+  const legacy = states.get(pluginStateKey(pluginId, "", 0)) ?? null;
+  return { exact, general: exact ?? legacy };
 }
 
 /**
@@ -959,7 +987,7 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
     for (const theme of def.manifest.contributes?.themes ?? []) {
       cssByTheme.set(theme.id, guard.css !== null ? { css: guard.css, issues: [] } : { css: null, issues: guard.issues });
     }
-    const state = states.get(def.manifest.id);
+    const { general } = lookupPluginState(states, def.manifest.id, "builtin", null);
     return {
       entry: {
         id: def.manifest.id,
@@ -975,7 +1003,7 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
         dir: "",
         manifest_path: "",
         main: def.manifest.main ?? null,
-        enabled: state?.enabled ?? true,
+        enabled: general?.enabled ?? true,
         valid: true,
         issues: [],
         theme_count: def.manifest.contributes?.themes?.length ?? 0,
@@ -984,9 +1012,9 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
         command_count: 0,
         view_count: 0,
         permissions: def.manifest.permissions ?? [],
-        trusted: state?.trusted ?? defaultTrusted("builtin"),
+        trusted: general?.trusted ?? defaultTrusted("builtin"),
         trust_required: false,
-        last_error: state?.last_error ?? null,
+        last_error: general?.lastError ?? null,
         writable: false,
       } satisfies PluginInventoryEntry,
       manifest: def.manifest,
@@ -1065,15 +1093,10 @@ function scanDirectory(
       }
       const kind = manifest?.kind ?? "declarative";
       const trustRequired = kind === "executable" && scope === "project";
-      const state = states.get(id);
-      // Scope-bound trust: a project plugin must never inherit a builtin/global
-      // plugin's trusted=1 row by colliding on plugin_id.
-      const stateMatchesScope =
-        state !== undefined &&
-        state.scope === scope &&
-        (state.project_id ?? null) === (projectId ?? null);
-      const stateMatchesGeneral =
-        state !== undefined && (stateMatchesScope || state.scope === "");
+      // Scope-bound state: only the row written for this exact (plugin, scope,
+      // project) slot applies — other scopes' rows for the same plugin_id are
+      // independent since the composite-PK migration.
+      const { exact, general } = lookupPluginState(states, id, scope, projectId);
       out.push({
         entry: {
           id,
@@ -1090,7 +1113,7 @@ function scanDirectory(
           dir: fullDir,
           manifest_path: manifestPath,
           main: manifest?.main ?? null,
-          enabled: stateMatchesGeneral ? state.enabled : true,
+          enabled: general ? general.enabled : true,
           valid: manifest !== null && issues.length === 0,
           issues,
           theme_count: manifest?.contributes?.themes?.length ?? 0,
@@ -1099,9 +1122,9 @@ function scanDirectory(
           command_count: manifest?.contributes?.commands?.length ?? 0,
           view_count: manifest?.contributes?.views?.length ?? 0,
           permissions: manifest?.permissions ?? [],
-          trusted: stateMatchesScope ? state.trusted : defaultTrusted(scope),
+          trusted: exact ? exact.trusted : defaultTrusted(scope),
           trust_required: trustRequired,
-          last_error: stateMatchesGeneral ? state.last_error : null,
+          last_error: general ? general.lastError : null,
           writable: manifest !== null && scope !== "builtin",
         },
         manifest,
@@ -1160,14 +1183,30 @@ export function listDiscoveredPlugins(db: DB, opts: PluginManagerOptions = {}): 
   return scanPlugins(db, opts).map(({ entry, manifest }) => ({ entry, manifest }));
 }
 
-function pickWinningPlugin<T extends { entry: PluginInventoryEntry }>(matches: T[]): T | null {
+function pickWinningPlugin<T extends { entry: PluginInventoryEntry; manifest: PluginManifest | null }>(
+  matches: T[],
+): T | null {
   if (matches.length === 0) return null;
   // Builtin plugins can never be shadowed by global/project plugins sharing their id.
   const builtin = matches.find((p) => p.entry.scope === "builtin" && p.entry.valid);
   if (builtin) return builtin;
-  return [...matches].sort(
+  const ordered = [...matches].sort(
     (a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope],
-  )[0];
+  );
+  // Prefer the highest-priority copy that could actually serve the id — valid,
+  // enabled, and (for executables) activation-eligible — so the winner matches
+  // what command/view aggregation activates when same-id deployments carry
+  // divergent per-scope state; an id with no serving copy still resolves to
+  // its top-priority entry for inventory display.
+  return (
+    ordered.find(
+      (p) =>
+        p.entry.valid &&
+        p.entry.enabled &&
+        (p.entry.kind !== "executable" ||
+          pluginActivationEligible({ entry: p.entry, manifest: p.manifest })),
+    ) ?? ordered[0]
+  );
 }
 
 /** Look up one discovered plugin by id (builtin wins over shadow; else most specific scope). */
@@ -1175,8 +1214,11 @@ export function findDiscoveredPlugin(
   db: DB,
   pluginId: string,
   opts: PluginManagerOptions = {},
+  sel: { scope?: PluginScope; project_id?: number | null } = {},
 ): DiscoveredPlugin | null {
-  const matches = listDiscoveredPlugins(db, opts).filter((p) => p.entry.id === pluginId);
+  const matches = listDiscoveredPlugins(db, opts).filter(
+    (p) => p.entry.id === pluginId && entryMatchesScopeSelection(p.entry, sel),
+  );
   return pickWinningPlugin(matches);
 }
 
@@ -1300,13 +1342,145 @@ export function listPluginViews(db: DB, opts: PluginManagerOptions = {}): Plugin
   return out;
 }
 
+/**
+ * Validate + normalize an optional scope discriminator. Accepts typed request
+ * bodies as well as loosely-shaped objects; every field is re-validated at
+ * runtime (callers converting query strings must hand over a real number for
+ * `project_id`).
+ */
+function parseScopeSelection(
+  raw: { scope?: unknown; project_id?: unknown } | PluginScopeSelection | undefined,
+): {
+  scope?: PluginScope;
+  project_id?: number | null;
+} {
+  if (!raw) return {};
+  const scope = raw.scope;
+  if (scope !== undefined && scope !== "builtin" && scope !== "global" && scope !== "project") {
+    throw makeHttpErr(400, `scope 必须是 builtin/global/project：${JSON.stringify(scope)}`);
+  }
+  const projectId = raw.project_id;
+  if (
+    projectId !== undefined &&
+    projectId !== null &&
+    (typeof projectId !== "number" || !Number.isInteger(projectId) || projectId < 1)
+  ) {
+    throw makeHttpErr(400, `project_id 必须是正整数：${JSON.stringify(projectId)}`);
+  }
+  // scope=project without a project_id would target "whichever project comes
+  // first" — an arbitrary slot. Refuse instead of guessing.
+  if (scope === "project" && (projectId === undefined || projectId === null)) {
+    throw makeHttpErr(400, "scope=project 时必须同时提供 project_id");
+  }
+  // A project_id paired with a non-project scope is contradictory: the caller
+  // believes they named a project slot while the server would act on another.
+  if (scope !== undefined && scope !== "project" && projectId !== undefined && projectId !== null) {
+    throw makeHttpErr(400, `project_id 仅在 scope=project 时有效：${JSON.stringify(scope)}`);
+  }
+  // A project_id with no scope at all is equally contradictory — silently
+  // ignoring it would act on a slot the caller did not name.
+  if (scope === undefined && projectId !== undefined && projectId !== null) {
+    throw makeHttpErr(400, "project_id 必须与 scope=project 一起提供");
+  }
+  return { scope, project_id: projectId };
+}
+
+function entryMatchesScopeSelection(
+  entry: PluginInventoryEntry,
+  sel: { scope?: PluginScope; project_id?: number | null },
+): boolean {
+  if (sel.scope === undefined) return true;
+  if (entry.scope !== sel.scope) return false;
+  if (sel.scope === "project" && typeof sel.project_id === "number") {
+    return (entry.project_id ?? null) === sel.project_id;
+  }
+  return true;
+}
+
+function loadedPluginMatches(
+  db: DB,
+  pluginId: string,
+  opts: PluginManagerOptions,
+  sel: { scope?: PluginScope; project_id?: number | null },
+): LoadedPlugin[] {
+  return scanPlugins(db, opts).filter(
+    (p) => p.entry.id === pluginId && entryMatchesScopeSelection(p.entry, sel),
+  );
+}
+
 function findLoadedPlugin(
   db: DB,
   pluginId: string,
   opts: PluginManagerOptions = {},
+  sel: { scope?: PluginScope; project_id?: number | null } = {},
 ): LoadedPlugin | null {
-  const matches = scanPlugins(db, opts).filter((p) => p.entry.id === pluginId);
-  return pickWinningPlugin(matches);
+  return pickWinningPlugin(loadedPluginMatches(db, pluginId, opts, sel));
+}
+
+/**
+ * Same-id deployments in several scopes make a scope-less write ambiguous:
+ * refuse instead of silently acting on an arbitrary slot. Invalid entries
+ * (e.g. a repo's vendored copy of a builtin id) do not count — the winner
+ * resolves cleanly without them.
+ */
+function requireUnambiguousSelection(
+  sel: { scope?: PluginScope },
+  matches: LoadedPlugin[],
+): void {
+  if (sel.scope !== undefined || matches.filter((m) => m.entry.valid).length <= 1) return;
+  throw makeHttpErr(400, "该插件 ID 存在于多个作用域，操作时必须提供 scope（scope=project 还需 project_id）");
+}
+
+/**
+ * Shared resolution for every mutating plugin action: parse the scope
+ * selection, refuse ambiguous id-only requests, resolve the target slot.
+ * The HTTP layer calls the exported pre-flight wrapper to reject requests
+ * before any side effect; the action functions call this internally so the
+ * two can never drift apart.
+ */
+function resolveForMutation(
+  db: DB,
+  pluginId: string,
+  opts: PluginManagerOptions,
+  rawSel: { scope?: unknown; project_id?: unknown } | PluginScopeSelection,
+): { sel: { scope?: PluginScope; project_id?: number | null }; found: LoadedPlugin } {
+  if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
+  const sel = parseScopeSelection(rawSel);
+  const matches = loadedPluginMatches(db, pluginId, opts, sel);
+  requireUnambiguousSelection(sel, matches);
+  const found = pickWinningPlugin(matches);
+  if (!found) throw makeHttpErr(404, `plugin not found: ${pluginId}`);
+  return { sel, found };
+}
+
+/** Scope guards every deletion path enforces (shared by core + pre-flight). */
+function assertDeletable(found: LoadedPlugin): void {
+  if (found.entry.scope === "builtin") {
+    throw makeHttpErr(403, "内置插件不可删除");
+  }
+  if (found.entry.scope === "project") {
+    throw makeHttpErr(400, "项目级插件请在仓库的 .conflux/plugins 目录中手动管理");
+  }
+}
+
+/**
+ * Side-effect-free pre-flight for mutating HTTP routes: everything
+ * {@link resolveForMutation} validates, plus (for delete) the same scope
+ * guards deletePlugin enforces — so a request that will be refused can never
+ * have killed a worker first. Returns the resolved target slot.
+ */
+export function resolvePluginForAction(
+  db: DB,
+  pluginId: string,
+  opts: PluginManagerOptions,
+  rawSel: { scope?: unknown; project_id?: unknown } | PluginScopeSelection = {},
+  action: "toggle" | "trust" | "delete" = "toggle",
+): { scope: PluginScope; projectId: number | null } {
+  const { found } = resolveForMutation(db, pluginId, opts, rawSel);
+  if (action === "delete") {
+    assertDeletable(found);
+  }
+  return { scope: found.entry.scope, projectId: found.entry.project_id };
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,21 +1494,20 @@ export function togglePluginEnabled(
   opts: PluginManagerOptions = {},
 ): { plugin: PluginInventoryEntry } {
   if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
-  const found = findLoadedPlugin(db, pluginId, opts);
-  if (!found) throw makeHttpErr(404, `plugin not found: ${pluginId}`);
+  const { sel, found } = resolveForMutation(db, pluginId, opts, req);
   const enabled = Boolean(req?.enabled);
+  // Composite-key upsert: only this (plugin, scope, project) slot is written,
+  // so toggling a plugin in one project or scope never resets another's state.
   db.prepare(
     `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(plugin_id) DO UPDATE SET
+     ON CONFLICT(plugin_id, scope, project_id) DO UPDATE SET
        enabled = excluded.enabled,
-       scope = excluded.scope,
-       project_id = excluded.project_id,
        updated_at = excluded.updated_at`,
   ).run(
     pluginId,
     found.entry.scope,
-    found.entry.project_id,
+    found.entry.project_id ?? 0,
     enabled ? 1 : 0,
     found.entry.trusted ? 1 : 0,
     nowIso(),
@@ -1343,7 +1516,7 @@ export function togglePluginEnabled(
     type: "plugin.updated",
     payload: { plugin_id: pluginId, action: "toggled", enabled },
   });
-  const refreshed = findLoadedPlugin(db, pluginId, opts);
+  const refreshed = findLoadedPlugin(db, pluginId, opts, sel);
   return { plugin: refreshed?.entry ?? { ...found.entry, enabled } };
 }
 
@@ -1359,23 +1532,23 @@ export function trustPlugin(
 ): { plugin: PluginInventoryEntry } {
   if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
   if (typeof req?.trusted !== "boolean") throw makeHttpErr(400, "trusted 必须是布尔值");
-  const found = findLoadedPlugin(db, pluginId, opts);
-  if (!found) throw makeHttpErr(404, `plugin not found: ${pluginId}`);
+  const { sel, found } = resolveForMutation(db, pluginId, opts, req);
   if (found.entry.kind !== "executable") {
     throw makeHttpErr(400, `仅可执行插件支持信任审批：${pluginId}`);
   }
+  // Composite-key upsert: trust is recorded against this plugin's own scope
+  // slot only, so trusting a project-local copy never trusts another
+  // project's (or a builtin/global) deployment of the same id.
   db.prepare(
     `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(plugin_id) DO UPDATE SET
-       scope = excluded.scope,
-       project_id = excluded.project_id,
+     ON CONFLICT(plugin_id, scope, project_id) DO UPDATE SET
        trusted = excluded.trusted,
        updated_at = excluded.updated_at`,
   ).run(
     pluginId,
     found.entry.scope,
-    found.entry.project_id,
+    found.entry.project_id ?? 0,
     found.entry.enabled ? 1 : 0,
     req.trusted ? 1 : 0,
     nowIso(),
@@ -1384,7 +1557,7 @@ export function trustPlugin(
     type: "plugin.updated",
     payload: { plugin_id: pluginId, action: "trusted", trusted: req.trusted },
   });
-  const refreshed = findLoadedPlugin(db, pluginId, opts);
+  const refreshed = findLoadedPlugin(db, pluginId, opts, sel);
   return { plugin: refreshed?.entry ?? { ...found.entry, trusted: req.trusted } };
 }
 
@@ -1467,8 +1640,10 @@ export function updatePluginTheme(
   const themeId = typeof body.themeId === "string" ? body.themeId.trim() : "";
   if (!themeId) throw makeHttpErr(400, "themeId is required");
 
-  const found = findLoadedPlugin(db, pluginId, opts);
-  if (!found) throw makeHttpErr(404, `plugin not found: ${pluginId}`);
+  // Same-id deployments in several scopes need an explicit target: a theme
+  // edit rewrites manifest/CSS files on disk, so guessing the slot would
+  // silently edit another deployment.
+  const { found } = resolveForMutation(db, pluginId, opts, body);
   if (found.entry.scope === "builtin") {
     throw makeHttpErr(403, "内置插件不可编辑");
   }
@@ -1548,7 +1723,7 @@ export function updatePluginTheme(
     payload: { plugin_id: pluginId, action: "theme_updated", theme_id: themeId },
   });
 
-  const refreshed = findLoadedPlugin(db, pluginId, opts);
+  const refreshed = findLoadedPlugin(db, pluginId, opts, body);
   const theme = refreshed ? resolveThemes([refreshed]).find((t) => t.theme_id === themeId) : null;
   if (!theme) throw makeHttpErr(500, "更新后未能重新解析主题");
   return { theme };
@@ -1558,16 +1733,11 @@ export function deletePlugin(
   db: DB,
   pluginId: string,
   opts: PluginManagerOptions = {},
+  rawSel: { scope?: unknown; project_id?: unknown } | PluginScopeSelection = {},
 ): { deleted: string } {
   if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
-  const found = findLoadedPlugin(db, pluginId, opts);
-  if (!found) throw makeHttpErr(404, `plugin not found: ${pluginId}`);
-  if (found.entry.scope === "builtin") {
-    throw makeHttpErr(403, "内置插件不可删除");
-  }
-  if (found.entry.scope === "project") {
-    throw makeHttpErr(400, "项目级插件请在仓库的 .conflux/plugins 目录中手动管理");
-  }
+  const { found } = resolveForMutation(db, pluginId, opts, rawSel);
+  assertDeletable(found);
 
   const root = globalPluginsRoot(opts);
   const rootReal = realPathOrNull(root);
@@ -1585,11 +1755,47 @@ export function deletePlugin(
   }
 
   rmSync(found.entry.dir, { recursive: true, force: true });
-  db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ?`).run(pluginId);
-  db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
-  for (const tool of found.manifest?.contributes?.tools ?? []) {
-    db.prepare(`DELETE FROM tool_policies WHERE tool_name = ?`).run(tool.name);
+  // Drop this scope slot's state row; same-id plugins in other scopes (e.g.
+  // project-local copies) keep their own enable/trust state.
+  db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ? AND scope = ? AND project_id = ?`).run(
+    pluginId,
+    found.entry.scope,
+    found.entry.project_id ?? 0,
+  );
+  // Settings/secrets and tool policies are keyed by plugin id (no scope
+  // column): wipe them only when this was the last deployment of the id —
+  // a surviving same-id copy in another scope still reads them. A leftover
+  // scoped state slot for an id whose project root is temporarily unscannable
+  // also counts as a survivor, so a remounted copy never finds its secrets
+  // gone; the legacy scope-less row alone does not (it is deleted here too).
+  const remaining = loadedPluginMatches(db, pluginId, opts, {});
+  const survivor = pickWinningPlugin(remaining);
+  const scopedStateSlots = db
+    .prepare(`SELECT COUNT(*) AS n FROM plugin_states WHERE plugin_id = ? AND scope != ''`)
+    .get(pluginId) as { n: number };
+  if (!survivor && scopedStateSlots.n === 0) {
+    db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
+    // Last deployment gone: remove every state row for the id (including the
+    // legacy scope-less row) so a reinstall starts from clean defaults.
+    db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ?`).run(pluginId);
+    for (const tool of found.manifest?.contributes?.tools ?? []) {
+      db.prepare(`DELETE FROM tool_policies WHERE tool_name = ?`).run(tool.name);
+    }
+  } else if (survivor) {
+    // Survivors keep id-wide settings, but policies for tools none of them
+    // still declares must not linger for a future reinstall.
+    const survivorTools = new Set(
+      remaining.flatMap((m) => m.manifest?.contributes?.tools?.map((t) => t.name) ?? []),
+    );
+    for (const tool of found.manifest?.contributes?.tools ?? []) {
+      if (!survivorTools.has(tool.name)) {
+        db.prepare(`DELETE FROM tool_policies WHERE tool_name = ?`).run(tool.name);
+      }
+    }
   }
+  // else: an invisible survivor (scoped state row whose project root is not
+  // scannable right now) — keep settings AND policies untouched rather than
+  // resetting customizations a remounted copy still relies on.
   publishLiveEvent({ type: "plugin.updated", payload: { plugin_id: pluginId, action: "deleted" } });
   return { deleted: found.entry.dir };
 }

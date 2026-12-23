@@ -2512,7 +2512,14 @@ export interface PluginInventoryResponse {
   scanned_at: string;
 }
 
-export interface TogglePluginRequest {
+/** Optional scope discriminator so same-id plugins across scopes never clobber each other. */
+export interface PluginScopeSelection {
+  scope?: PluginScope;
+  /** Narrows a `scope: "project"` selection when several projects ship the same plugin id. */
+  project_id?: number | null;
+}
+
+export interface TogglePluginRequest extends PluginScopeSelection {
   enabled: boolean;
 }
 
@@ -2520,7 +2527,7 @@ export interface TogglePluginResponse {
   plugin: PluginInventoryEntry;
 }
 
-export interface TrustPluginRequest {
+export interface TrustPluginRequest extends PluginScopeSelection {
   trusted: boolean;
 }
 
@@ -2552,7 +2559,9 @@ export interface PluginSettingView {
   value?: unknown;
   /** Present for secret settings only. */
   configured?: boolean;
-  source?: "stored" | "env" | "none";
+  source?: "stored" | "env" | "none" | "blocked";
+  /** Present when `source === "blocked"`: why the envFallback was refused by policy. */
+  blocked_reason?: string | null;
 }
 
 export interface PluginSettingsResponse {
@@ -2579,7 +2588,7 @@ export interface CreatePluginThemeResponse {
   theme: ResolvedPluginTheme;
 }
 
-export interface UpdatePluginThemeRequest {
+export interface UpdatePluginThemeRequest extends PluginScopeSelection {
   themeId: string;
   label?: string;
   appearance?: "dark" | "light";

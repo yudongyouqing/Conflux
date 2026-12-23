@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 37;
+export const SCHEMA_VERSION = 38;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -477,14 +477,18 @@ CREATE TABLE IF NOT EXISTS delegations (
 CREATE INDEX IF NOT EXISTS idx_delegations_thread_run ON delegations(thread_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_delegations_parent_created ON delegations(parent_thread_id, created_at DESC);
 
+-- Composite PK: state is per (plugin, scope, project). project_id uses the
+-- NOT NULL sentinel 0 for scope-less rows because SQLite treats NULLs as
+-- distinct in composite PKs, which would defeat ON CONFLICT deduplication.
 CREATE TABLE IF NOT EXISTS plugin_states (
-  plugin_id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL,
   scope     TEXT NOT NULL,
-  project_id INTEGER,
+  project_id INTEGER NOT NULL DEFAULT 0,
   enabled   INTEGER NOT NULL DEFAULT 1,
   trusted   INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plugin_id, scope, project_id)
 );
 
 CREATE TABLE IF NOT EXISTS plugin_settings (
@@ -689,6 +693,59 @@ export function openDb(config: Config): DB {
         )
         WHERE last_message_id IS NULL
       `);
+    }
+    // v37 -> v38: `plugin_states` had a single-column PK on plugin_id, so a
+    // toggle/trust in one project overwrote the only row and silently reset
+    // every other scope's state. Rebuild it with the composite PK; legacy
+    // NULL project_id rows map to the 0 sentinel (the old PK guaranteed one
+    // row per plugin_id, so the mapping can never collide). The rebuild runs
+    // as one transaction: DDL is transactional in SQLite, so a crash mid-
+    // upgrade rolls back to the intact v37 table instead of leaving a
+    // half-renamed schema or silently wiped state behind.
+    const pluginStateCols = db.pragma("table_info(plugin_states)") as Array<{
+      name: string;
+      pk: number;
+    }>;
+    // SCHEMA_SQL just ran `CREATE TABLE IF NOT EXISTS`, so the table exists;
+    // only its PK shape decides whether the v37 rebuild is still needed.
+    const hasCompositePk = (pluginStateCols.find((c) => c.name === "scope")?.pk ?? 0) > 0;
+    if (!hasCompositePk) {
+      try {
+        db.exec(`
+          BEGIN IMMEDIATE;
+          CREATE TABLE plugin_states_v38 (
+            plugin_id TEXT NOT NULL,
+            scope     TEXT NOT NULL,
+            project_id INTEGER NOT NULL DEFAULT 0,
+            enabled   INTEGER NOT NULL DEFAULT 1,
+            trusted   INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (plugin_id, scope, project_id)
+          );
+          INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
+            SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
+            FROM plugin_states
+            -- Orphaned project slots (their project was deleted before the
+            -- composite-PK era, which never cleaned plugin_states) are dropped:
+            -- keeping them would block same-id plugins from ever cleaning
+            -- their settings and resurrect stale state on project-id reuse.
+            WHERE NOT (
+              scope = 'project'
+              AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
+            );
+          DROP TABLE plugin_states;
+          ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
+          COMMIT;
+        `);
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK;`);
+        } catch {
+          // transaction already closed (e.g. the failure was the COMMIT itself)
+        }
+        throw err;
+      }
     }
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
     logger.info({ from: current, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");

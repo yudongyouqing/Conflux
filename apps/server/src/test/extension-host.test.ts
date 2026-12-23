@@ -262,10 +262,18 @@ test("crash recovery: killing the worker unregisters tools, records last_error, 
 
     await waitFor(() => (fx.registry.getDescriptor("test.counter.value") === null ? true : undefined), "tool unregistration after crash");
     assert.equal(fx.host.isPluginActive("test.counter"), false);
+    // The error must land on the plugin's own composite slot — never the
+    // scope-less legacy ("", 0) row.
     const row = fx.db
-      .prepare(`SELECT last_error FROM plugin_states WHERE plugin_id = ?`)
-      .get("test.counter") as { last_error: string | null };
+      .prepare(
+        `SELECT last_error FROM plugin_states WHERE plugin_id = ? AND scope = 'global' AND project_id = 0`,
+      )
+      .get("test.counter") as { last_error: string | null } | undefined;
     assert.ok(row?.last_error && row.last_error.includes("意外退出"));
+    const legacyRows = fx.db
+      .prepare(`SELECT COUNT(*) AS n FROM plugin_states WHERE plugin_id = ? AND scope = ''`)
+      .get("test.counter") as { n: number };
+    assert.equal(legacyRows.n, 0);
 
     // Immediate respawn attempt is gated by the backoff window.
     await assert.rejects(() => fx.host.syncPlugin("test.counter"), /BACKOFF/);
@@ -286,8 +294,11 @@ test("crash recovery: killing the worker unregisters tools, records last_error, 
     const recovered = (await fx.registry.invoke("test.counter.value", {}, { callerKind: "mcp" })) as ToolInvokeResponse;
     assert.equal(recovered.status, "succeeded");
     const cleared = fx.db
-      .prepare(`SELECT last_error FROM plugin_states WHERE plugin_id = ?`)
-      .get("test.counter") as { last_error: string | null };
+      .prepare(
+        `SELECT last_error FROM plugin_states WHERE plugin_id = ? AND scope = 'global' AND project_id = 0`,
+      )
+      .get("test.counter") as { last_error: string | null } | undefined;
+    assert.ok(cleared, "recovered plugin keeps its exact state slot");
     assert.equal(cleared.last_error, null);
   } finally {
     await fx.cleanupAll();
@@ -297,6 +308,55 @@ test("crash recovery: killing the worker unregisters tools, records last_error, 
 // ---------------------------------------------------------------------------
 // Workspace trust gate (project-local executables)
 // ---------------------------------------------------------------------------
+
+test("project plugin activation failure records last_error on its own project slot", async () => {
+  const fx = await makeHost({ crashBackoffMs: 0 });
+  const proj = tempDir("cfx-ext-host-err-");
+  try {
+    const now = new Date().toISOString();
+    const projectId = Number(
+      fx.db
+        .prepare(
+          `INSERT INTO projects (name, root_path, default_branch, is_git_repo, created_at, updated_at)
+           VALUES (?, ?, 'main', 1, ?, ?)`,
+        )
+        .run("err-repo", proj, now, now).lastInsertRowid,
+    );
+    writeExecutablePlugin(
+      join(proj, ".conflux", "plugins", "team.exploder"),
+      {
+        id: "team.exploder",
+        name: "Exploder",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        activationEvents: ["onStartup"],
+      },
+      `throw new Error("boom-import");`,
+    );
+    trustPlugin(fx.db, "team.exploder", { trusted: true, scope: "project", project_id: projectId }, {
+      homeDir: fx.home,
+    });
+
+    await assert.rejects(() => fx.host.syncPlugin("team.exploder"), /boom-import/);
+
+    const slot = fx.db
+      .prepare(
+        `SELECT last_error FROM plugin_states WHERE plugin_id = ? AND scope = 'project' AND project_id = ?`,
+      )
+      .get("team.exploder", projectId) as { last_error: string | null } | undefined;
+    assert.ok(slot?.last_error && slot.last_error.includes("boom-import"), "error lands on the project slot");
+    const otherSlots = fx.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM plugin_states WHERE plugin_id = ? AND NOT (scope = 'project' AND project_id = ?)`,
+      )
+      .get("team.exploder", projectId) as { n: number };
+    assert.equal(otherSlots.n, 0, "no stray rows on other slots");
+  } finally {
+    await fx.cleanupAll();
+    rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
 
 test("project-local executable plugins stay inactive until explicitly trusted", async () => {
   const fx = await makeHost();
@@ -414,17 +474,30 @@ test("secret store encrypts at rest, masks over any view, and resolves envFallba
     // Runtime resolution decrypts transparently.
     assert.equal(store.resolveSecret(db, "test.secrets", defs[0]).value, "plain-token-xyz");
 
-    // Cleared secret falls back to the environment variable.
+    // Cleared secret falls back to the environment variable — host tokens are
+    // gated to builtin plugins since the envFallback hardening, so the store
+    // test models the builtin contract explicitly.
     store.updateSettings(db, "test.secrets", defs, { token: null });
     const before = process.env.GITHUB_TOKEN;
     process.env.GITHUB_TOKEN = "env-token-abc";
     try {
-      const resolved = store.resolveSecret(db, "test.secrets", defs[0]);
+      const resolved = store.resolveSecret(db, "test.secrets", defs[0], { scope: "builtin" });
       assert.equal(resolved.source, "env");
       assert.equal(resolved.value, "env-token-abc");
-      const view = store.listSettingsView(db, "test.secrets", defs).settings.find((s) => s.key === "token")!;
+      const view = store
+        .listSettingsView(db, "test.secrets", defs, "builtin")
+        .settings.find((s) => s.key === "token")!;
       assert.equal(view.configured, true);
       assert.equal(view.source, "env");
+      // Without the builtin scope the same manifest-declared fallback is denied.
+      const thirdPartyResolved = store.resolveSecret(db, "test.secrets", defs[0]);
+      assert.equal(thirdPartyResolved.value, null);
+      assert.equal(thirdPartyResolved.source, "blocked");
+      const thirdPartyView = store
+        .listSettingsView(db, "test.secrets", defs, "global")
+        .settings.find((s) => s.key === "token")!;
+      assert.equal(thirdPartyView.configured, false);
+      assert.equal(thirdPartyView.source, "blocked");
     } finally {
       if (before === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = before;
@@ -641,7 +714,9 @@ test("github plugin e2e: read auto-allow, write 3-tier approval, MCP exposure, e
     const envRes = (await fx.registry.invoke("github.list_prs", {}, { callerKind: "mcp" })) as ToolInvokeResponse;
     assert.equal(envRes.status, "succeeded");
     assert.ok(mock.hits.some((h) => h.method === "GET" && h.auth === "Bearer env-token-99"));
-    const masked = fx.secrets.listSettingsView(fx.db, "conflux.github", defs).settings.find((s) => s.key === "token")!;
+    const masked = fx.secrets
+      .listSettingsView(fx.db, "conflux.github", defs, "builtin")
+      .settings.find((s) => s.key === "token")!;
     assert.equal(masked.configured, true);
     assert.equal(masked.source, "env");
     assert.equal("value" in masked, false);

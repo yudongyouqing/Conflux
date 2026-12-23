@@ -203,6 +203,20 @@ export function pruneObservedSubagentThreads(
       delFts.run(id);
       prunedThreads += delThread.run(id).changes;
     }
+    // The project's plugin enable/trust slots die with it; leaving orphaned
+    // rows would resurrect stale state for a future project reusing the id.
+    db.prepare(
+      `DELETE FROM plugin_states
+       WHERE scope = 'project'
+         AND project_id IN (
+           SELECT id FROM projects
+           WHERE is_git_repo = 0
+             AND NOT EXISTS (SELECT 1 FROM agent_threads t WHERE t.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = projects.id)
+         )`,
+    ).run();
     const delProjects = db
       .prepare(
         `DELETE FROM projects

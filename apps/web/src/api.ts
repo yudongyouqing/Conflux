@@ -58,6 +58,7 @@ import {
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
   type PluginInventoryResponse,
+  type PluginScopeSelection,
   type PluginCommandRunRequest,
   type PluginCommandRunResponse,
   type PluginCommandsResponse,
@@ -1084,8 +1085,15 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  deletePlugin: (id: string) =>
-    request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deletePlugin: (id: string, sel?: PluginScopeSelection) => {
+    const params = new URLSearchParams();
+    if (sel?.scope) params.set("scope", sel.scope);
+    if (sel?.project_id != null) params.set("project_id", String(sel.project_id));
+    const qs = params.toString();
+    return request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`, {
+      method: "DELETE",
+    });
+  },
   trustPlugin: (id: string, body: TrustPluginRequest) =>
     request<TrustPluginResponse>(`/plugins/${encodeURIComponent(id)}/trust`, {
       method: "POST",
