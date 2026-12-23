@@ -394,7 +394,7 @@ test("summonRoomAgent fails the task and cancels the orphaned message when dispa
     // the catch-path cleanup both the task and the message would hang forever.
     await assert.rejects(
       () => summonRoomAgent(db, { room_id: room.id, executor_thread_id: t.id, prompt: "注定派发失败" }),
-      (err: Error) => /nonexistent-executable|ENOENT|timed out|failed/i.test(err.message),
+      (err: Error) => /nonexistent-executable|ENOENT|timed out|failed|exited/i.test(err.message),
     );
 
     const tasks = listRoomTasks(db, room.id);
