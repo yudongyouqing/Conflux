@@ -126,6 +126,14 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     )) as { diff: string };
     assert.ok(gitDiff.diff.includes("+export const greeting = 'v2';"));
 
+    // Confinement at the HTTP boundary: cross-drive absolute paths, device
+    // prefixes, traversal, and git pathspec magic in the `path` query must
+    // surface as 400.
+    for (const evil of ["D:%5Csecret.txt", "D:%2Fsecret.txt", "..%2Fescape.txt", "%3A(exclude)src"]) {
+      const res = await fetch(`${baseUrl}/threads/${thread.id}/git/diff?path=${evil}`);
+      assert.equal(res.status, 400, `evil diff path must 400: ${evil}`);
+    }
+
     const treeRes = await fetch(`${baseUrl}/workspace/tree`);
     const treeEtag = treeRes.headers.get("etag");
     assert.ok(treeEtag, "GET /workspace/tree should emit an ETag");
