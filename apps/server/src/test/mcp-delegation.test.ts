@@ -17,10 +17,14 @@ import { buildGraph } from "../core/graph.js";
 import {
   cancelDelegation,
   delegateTask,
+  getDelegationDepth,
   getDelegationResult,
+  MAX_DELEGATION_DEPTH,
   type DelegateTaskImmediateResult,
   type DelegateTaskWaitResult,
 } from "../core/delegation.js";
+import { setFederationAggregator } from "../core/federation/registry.js";
+import type { FederationAggregator } from "../core/federation/aggregator.js";
 import { createMcpServer } from "../mcp/server.js";
 import { startHttpServer } from "../http/server.js";
 
@@ -93,6 +97,70 @@ function runStateOf(db: ReturnType<typeof makeDb>["db"], runId: number | null): 
     | { state: string }
     | undefined;
   return run?.state;
+}
+
+function countRows(db: ReturnType<typeof makeDb>["db"], sql: string, ...params: unknown[]): number {
+  return (db.prepare(sql).get(...params) as { n: number }).n;
+}
+
+/** Matcher for the depth-cap refusal: 429 + a clear structured message. */
+function isDepthCapRefusal(err: unknown): boolean {
+  const e = err as Error & { statusCode?: number };
+  assert.equal(e.statusCode, 429);
+  assert.match(e.message, new RegExp(`委派深度已达上限（最多嵌套 ${MAX_DELEGATION_DEPTH} 层）`));
+  return true;
+}
+
+/** Insert a synthetic delegated worker row + ledger edge (no process spawn). */
+function insertWorkerRow(
+  db: ReturnType<typeof makeDb>["db"],
+  id: string,
+  parentId: string | null,
+  workdir: string,
+) {
+  insertThread(db, {
+    id,
+    project_id: null,
+    name: `worker-${id}`,
+    kind: "managed",
+    runtime: "claude",
+    workdir,
+    origin: "delegated",
+    ...(parentId ? { parent_thread_id: parentId } : {}),
+  });
+  if (parentId) {
+    insertDelegation(db, {
+      thread_id: id,
+      run_id: null,
+      parent_thread_id: parentId,
+      runtime: "claude",
+      cwd: workdir,
+      mode: "read_only",
+      approval_mode: "ask",
+      use_worktree: false,
+      brief: `synthetic ${id}`,
+    });
+  }
+  return getThread(db, id)!;
+}
+
+/** In-memory MCP session bound to `threadId`; `close()` tears both ends down. */
+async function openMcpSession(
+  db: ReturnType<typeof makeDb>["db"],
+  threadId: string,
+  clientName: string,
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const server = createMcpServer(db, threadId, {}, {});
+  const client = new Client({ name: clientName, version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await server.close();
+    },
+  };
 }
 
 test("delegate_task implement (direct) returns diff + guardrails, records graph dataflow, keeps tree uncommitted", async () => {
@@ -898,6 +966,604 @@ test("reusing a direct-mode read_only worker as implement enforces single-writer
       include_diff: false,
     });
     assert.equal(oldRunResult.approval_mode, "ask");
+  } finally {
+    await manager.shutdown();
+    setThreadManager(null);
+    cleanup();
+    cleanupGit();
+  }
+});
+
+test("delegation recursion depth cap: root and depth-1 workers may delegate, depth-2 is refused with 429 before any side effect", async () => {
+  const { db, cleanup } = makeDb();
+  const { repoDir, cleanup: cleanupGit } = makeTempGitRepo();
+  const manager = makeTestManager(db);
+  try {
+    const root = insertCaller(db, "depth-root", repoDir);
+    assert.equal(getDelegationDepth(db, root.id), 0);
+
+    // Depth 0 -> worker W1 (read_only shares the caller's cwd, no dir lock).
+    const w1 = (await delegateTask(db, manager, root.id, {
+      runtime: "claude",
+      cwd: repoDir,
+      mode: "read_only",
+      brief: "audit: root level",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    assert.equal(w1.status, "completed");
+    assert.equal(getDelegationDepth(db, w1.thread_id), 1);
+
+    // Depth 1 -> sub-worker W2 is still within the cap.
+    const w2 = (await delegateTask(db, manager, w1.thread_id, {
+      runtime: "claude",
+      cwd: repoDir,
+      mode: "read_only",
+      brief: "audit: sub level",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    assert.equal(w2.status, "completed");
+    assert.equal(getThread(db, w2.thread_id)!.parent_thread_id, w1.thread_id);
+    assert.equal(getDelegationDepth(db, w2.thread_id), 2);
+
+    // Depth 2 -> refused with 429 BEFORE spawning any worker/worktree/row.
+    const threadsBefore = countRows(db, `SELECT COUNT(*) AS n FROM agent_threads`);
+    const delegationsBefore = countRows(db, `SELECT COUNT(*) AS n FROM delegations`);
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, w2.thread_id, {
+          runtime: "claude",
+          cwd: repoDir,
+          mode: "read_only",
+          use_worktree: true,
+          brief: "should be refused",
+        }),
+      isDepthCapRefusal,
+    );
+    assert.equal(
+      countRows(db, `SELECT COUNT(*) AS n FROM agent_threads WHERE parent_thread_id = ?`, w2.thread_id),
+      0,
+      "no grandchild worker thread spawned",
+    );
+    assert.equal(
+      countRows(db, `SELECT COUNT(*) AS n FROM delegations WHERE parent_thread_id = ?`, w2.thread_id),
+      0,
+      "no delegation row created",
+    );
+    assert.equal(countRows(db, `SELECT COUNT(*) AS n FROM agent_threads`), threadsBefore);
+    assert.equal(countRows(db, `SELECT COUNT(*) AS n FROM delegations`), delegationsBefore);
+  } finally {
+    await manager.shutdown();
+    setThreadManager(null);
+    cleanup();
+    cleanupGit();
+  }
+});
+
+test("cyclic or self-parented delegation lineage terminates the walk and refuses safely", async () => {
+  const { db, cleanup } = makeDb();
+  const plainDir = mkdtempSync(join(tmpdir(), "conflux-depth-cycle-"));
+  const manager = makeTestManager(db);
+  try {
+    // Corrupt lineage: cyc-a and cyc-b parent each other in BOTH the thread
+    // rows and the delegation ledger (FK satisfied by inserting one direction
+    // first, then flipping the other row's link).
+    insertThread(db, {
+      id: "cyc-b",
+      project_id: null,
+      name: "worker-cyc-b",
+      kind: "managed",
+      runtime: "claude",
+      workdir: plainDir,
+      origin: "delegated",
+    });
+    insertWorkerRow(db, "cyc-a", "cyc-b", plainDir);
+    insertDelegation(db, {
+      thread_id: "cyc-b",
+      run_id: null,
+      parent_thread_id: "cyc-a",
+      runtime: "claude",
+      cwd: plainDir,
+      mode: "read_only",
+      approval_mode: "ask",
+      use_worktree: false,
+      brief: "cycle b",
+    });
+    db.prepare(`UPDATE agent_threads SET parent_thread_id = 'cyc-a' WHERE id = 'cyc-b'`).run();
+    assert.equal(getDelegationDepth(db, "cyc-a"), MAX_DELEGATION_DEPTH + 1);
+
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, "cyc-a", {
+          runtime: "claude",
+          cwd: plainDir,
+          mode: "read_only",
+          brief: "must be refused, not hung",
+        }),
+      isDepthCapRefusal,
+    );
+
+    // Self-parented lineage refuses safely (bounded walk, no hang) too.
+    insertThread(db, {
+      id: "cyc-self",
+      project_id: null,
+      name: "worker-cyc-self",
+      kind: "managed",
+      runtime: "claude",
+      workdir: plainDir,
+      origin: "delegated",
+    });
+    db.prepare(`UPDATE agent_threads SET parent_thread_id = 'cyc-self' WHERE id = 'cyc-self'`).run();
+    insertDelegation(db, {
+      thread_id: "cyc-self",
+      run_id: null,
+      parent_thread_id: "cyc-self",
+      runtime: "claude",
+      cwd: plainDir,
+      mode: "read_only",
+      approval_mode: "ask",
+      use_worktree: false,
+      brief: "self cycle",
+    });
+    assert.equal(getDelegationDepth(db, "cyc-self"), MAX_DELEGATION_DEPTH + 1);
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, "cyc-self", {
+          runtime: "claude",
+          cwd: plainDir,
+          mode: "read_only",
+          brief: "must be refused, not hung",
+        }),
+      isDepthCapRefusal,
+    );
+  } finally {
+    await manager.shutdown();
+    setThreadManager(null);
+    cleanup();
+    rmSync(plainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("delegation depth survives parent-row deletion via the delegations ledger (orphan never resets to 0)", async () => {
+  const { db, cleanup } = makeDb();
+  const plainDir = mkdtempSync(join(tmpdir(), "conflux-depth-orphan-"));
+  const manager = makeTestManager(db);
+  try {
+    const root = insertCaller(db, "ledger-root", plainDir);
+    insertWorkerRow(db, "ledger-w1", root.id, plainDir);
+    insertWorkerRow(db, "ledger-w2", "ledger-w1", plainDir);
+    assert.equal(getDelegationDepth(db, "ledger-w2"), 2);
+
+    // Delete the mid-chain parent: the thread-row link NULLs (ON DELETE SET
+    // NULL) and ledger-w1's own worker-side ledger row cascades away, so
+    // ledger-w2 becomes an orphan. The dangling ancestor still counts one
+    // conservative hop — the measured depth must NOT drop below the cap.
+    db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run("ledger-w1");
+    assert.equal(getThread(db, "ledger-w2")!.parent_thread_id, null);
+    assert.equal(
+      getDelegationDepth(db, "ledger-w2"),
+      MAX_DELEGATION_DEPTH,
+      "deleted parent cannot lower the measured depth",
+    );
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, "ledger-w2", {
+          runtime: "claude",
+          cwd: plainDir,
+          mode: "read_only",
+          brief: "must stay capped after parent deletion",
+        }),
+      isDepthCapRefusal,
+    );
+    assert.equal(
+      countRows(db, `SELECT COUNT(*) AS n FROM delegations WHERE parent_thread_id = ?`, "ledger-w2"),
+      0,
+      "no delegation row created for the orphaned capped worker",
+    );
+
+    // A ledger-less orphan (remote-federation worker shape: origin=delegated,
+    // no local parent, no delegations row) floors at exactly depth 1: it may
+    // still delegate one level, and that child is already at the cap.
+    insertThread(db, {
+      id: "orphan-remote",
+      project_id: null,
+      name: "Remote-Federation Worker",
+      kind: "managed",
+      runtime: "claude",
+      workdir: plainDir,
+      origin: "delegated",
+    });
+    assert.equal(getDelegationDepth(db, "orphan-remote"), 1);
+    const child = (await delegateTask(db, manager, "orphan-remote", {
+      runtime: "claude",
+      cwd: plainDir,
+      mode: "read_only",
+      brief: "audit: orphan child",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    assert.equal(child.status, "completed");
+    assert.equal(getDelegationDepth(db, child.thread_id), MAX_DELEGATION_DEPTH);
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, child.thread_id, {
+          runtime: "claude",
+          cwd: plainDir,
+          mode: "read_only",
+          brief: "refused at cap",
+        }),
+      isDepthCapRefusal,
+    );
+  } finally {
+    await manager.shutdown();
+    setThreadManager(null);
+    cleanup();
+    rmSync(plainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("remote delegate_task (remote_node_id) is root-only and refuses delegated workers before dispatching to the peer", async () => {
+  const { db, cleanup } = makeDb();
+  const plainDir = mkdtempSync(join(tmpdir(), "conflux-depth-remote-"));
+  const dispatched: Array<Record<string, unknown>> = [];
+  const remoteThread = {
+    id: "remote::node-b::rw-1",
+    name: "Remote Worker",
+    host: "node-b-host",
+    worktree_path: null,
+    worktree_branch: null,
+  };
+  setFederationAggregator(db, {
+    createRemoteThread: async (nodeId: string, input: Record<string, unknown>) => {
+      dispatched.push({ nodeId, input });
+      return { ok: true as const, thread: remoteThread };
+    },
+  } as unknown as FederationAggregator);
+  try {
+    const root = insertCaller(db, "remote-root", plainDir);
+    insertWorkerRow(db, "remote-w1", root.id, plainDir);
+    insertWorkerRow(db, "remote-w2", "remote-w1", plainDir);
+
+    const callRemote = async (callerId: string) => {
+      const { client, close } = await openMcpSession(db, callerId, "depth-remote-test");
+      try {
+        return await client.callTool({
+          name: "delegate_task",
+          arguments: {
+            runtime: "claude",
+            cwd: plainDir,
+            brief: "remote escape attempt",
+            remote_node_id: "node-b",
+          },
+        });
+      } finally {
+        await close();
+      }
+    };
+
+    // Delegated workers (even depth 1) may not chain remote hops: refused
+    // before the aggregator is ever contacted.
+    for (const workerId of ["remote-w1", "remote-w2"]) {
+      const refused = await callRemote(workerId);
+      assert.equal(refused.isError, true);
+      assert.match(
+        (refused.content as Array<{ text: string }>)[0].text,
+        /远程委派仅允许根编排会话发起/,
+      );
+    }
+    assert.equal(dispatched.length, 0, "delegated workers must never reach the remote node");
+
+    // Root orchestrator: remote dispatch proceeds normally.
+    const allowed = await callRemote(root.id);
+    assert.equal(allowed.isError, undefined);
+    assert.equal(dispatched.length, 1);
+    const payload = JSON.parse((allowed.content as Array<{ text: string }>)[0].text) as {
+      thread_id: string;
+      remote_node_id: string;
+    };
+    assert.equal(payload.thread_id, remoteThread.id);
+    assert.equal(payload.remote_node_id, "node-b");
+  } finally {
+    setFederationAggregator(db, null);
+    cleanup();
+    rmSync(plainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("register_peer mid-session re-registration cannot reset the delegation depth cap", async () => {
+  const { db, cleanup } = makeDb();
+  const plainDir = mkdtempSync(join(tmpdir(), "conflux-depth-rebind-"));
+  try {
+    const root = insertCaller(db, "rebind-root", plainDir);
+    insertWorkerRow(db, "rebind-w1", root.id, plainDir);
+    insertWorkerRow(db, "rebind-w2", "rebind-w1", plainDir);
+
+    const { client, close } = await openMcpSession(db, "rebind-w2", "depth-rebind-test");
+    try {
+      // Escape attempt: re-register this depth-2 worker connection as a
+      // brand-new session id (the rebind guard allows minting fresh rows).
+      const re = await client.callTool({
+        name: "register_peer",
+        arguments: { name: "Escaped Identity", session_id: "rebind-fresh-escape" },
+      });
+      assert.equal(re.isError, undefined);
+      const minted = getThread(db, "rebind-fresh-escape")!;
+      assert.ok(minted, "fresh identity row minted");
+      assert.equal(minted.origin, "hook_mcp");
+      assert.equal(getDelegationDepth(db, minted.id), 0, "fresh row alone would read depth 0");
+
+      // Local delegation under the new identity is still refused: the cap
+      // follows the connection's ORIGINAL worker identity, and the surfaced
+      // error carries the HTTP-style [429] status code.
+      const local = await client.callTool({
+        name: "delegate_task",
+        arguments: { runtime: "claude", cwd: plainDir, brief: "local escape", mode: "read_only" },
+      });
+      assert.equal(local.isError, true);
+      assert.match(
+        (local.content as Array<{ text: string }>)[0].text,
+        /Error: \[429\] 委派深度已达上限/,
+      );
+      assert.equal(
+        countRows(db, `SELECT COUNT(*) AS n FROM delegations WHERE parent_thread_id = ?`, "rebind-fresh-escape"),
+        0,
+        "no worker spawned under the escaped identity",
+      );
+
+      // Remote dispatch under the new identity is refused for the same reason
+      // (checked before the aggregator, so none is installed for this db).
+      const remote = await client.callTool({
+        name: "delegate_task",
+        arguments: {
+          runtime: "claude",
+          cwd: plainDir,
+          brief: "remote escape",
+          remote_node_id: "node-b",
+        },
+      });
+      assert.equal(remote.isError, true);
+      assert.match(
+        (remote.content as Array<{ text: string }>)[0].text,
+        /远程委派仅允许根编排会话发起/,
+      );
+    } finally {
+      await close();
+    }
+  } finally {
+    cleanup();
+    rmSync(plainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("depth resolution prefers the delegations ledger, falls back to delegated thread rows, and ignores fork lineage", async () => {
+  const { db, cleanup } = makeDb();
+  const { repoDir, cleanup: cleanupGit } = makeTempGitRepo();
+  const manager = makeTestManager(db);
+  try {
+    const root = insertCaller(db, "shape-root", repoDir);
+
+    // Legacy shape: worker row with managed origin and NO parent link, but a
+    // delegations ledger row survives — depth comes from the ledger alone.
+    insertThread(db, {
+      id: "shape-legacy",
+      project_id: null,
+      name: "Legacy Worker",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+    });
+    insertDelegation(db, {
+      thread_id: "shape-legacy",
+      run_id: null,
+      parent_thread_id: root.id,
+      runtime: "claude",
+      cwd: repoDir,
+      mode: "read_only",
+      approval_mode: "ask",
+      use_worktree: false,
+      brief: "legacy ledger edge",
+    });
+    assert.equal(getDelegationDepth(db, "shape-legacy"), 1);
+
+    // Divergence shape: the thread-row parent (root, depth 0) disagrees with
+    // the ledger parent (shape-a, depth 1) — the ledger must win.
+    insertWorkerRow(db, "shape-a", root.id, repoDir);
+    insertThread(db, {
+      id: "shape-diverge",
+      project_id: null,
+      name: "Divergent Worker",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+      origin: "delegated",
+      parent_thread_id: root.id,
+    });
+    insertDelegation(db, {
+      thread_id: "shape-diverge",
+      run_id: null,
+      parent_thread_id: "shape-a",
+      runtime: "claude",
+      cwd: repoDir,
+      mode: "read_only",
+      approval_mode: "ask",
+      use_worktree: false,
+      brief: "divergent parents",
+    });
+    assert.equal(getDelegationDepth(db, "shape-diverge"), 2);
+
+    // Failure/race shape: delegated thread rows carry parent links but NO
+    // ledger rows exist (the ledger insert happens only after a successful
+    // enqueue) — the thread-row fallback still measures the full chain.
+    insertThread(db, {
+      id: "shape-fallback-mid",
+      project_id: null,
+      name: "Fallback Mid Worker",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+      origin: "delegated",
+      parent_thread_id: root.id,
+    });
+    insertThread(db, {
+      id: "shape-fallback-leaf",
+      project_id: null,
+      name: "Fallback Leaf Worker",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+      origin: "delegated",
+      parent_thread_id: "shape-fallback-mid",
+    });
+    assert.equal(getDelegationDepth(db, "shape-fallback-leaf"), 2);
+
+    // Fork shape: a user fork of a depth-2 worker (origin stays managed,
+    // parent link set, no ledger row) must NOT inherit delegation depth.
+    insertThread(db, {
+      id: "shape-fork",
+      project_id: null,
+      name: "User Fork",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+      parent_thread_id: "shape-fallback-leaf",
+    });
+    assert.equal(
+      getDelegationDepth(db, "shape-fork"),
+      0,
+      "fork/handoff lineage must not consume delegation depth",
+    );
+
+    // Pre-fix deep chain (depth 3) reads over-cap via the bounded walk.
+    insertWorkerRow(db, "shape-chain-b", "shape-a", repoDir);
+    insertWorkerRow(db, "shape-chain-c", "shape-chain-b", repoDir);
+    assert.equal(getDelegationDepth(db, "shape-chain-c"), MAX_DELEGATION_DEPTH + 1);
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, "shape-chain-c", {
+          runtime: "claude",
+          cwd: repoDir,
+          mode: "read_only",
+          brief: "deep legacy chain refused",
+        }),
+      isDepthCapRefusal,
+    );
+  } finally {
+    await manager.shutdown();
+    setThreadManager(null);
+    cleanup();
+    cleanupGit();
+  }
+});
+
+test("remote delegate_task refusal also fires when the connection rebinds onto an existing deep worker", async () => {
+  const { db, cleanup } = makeDb();
+  const plainDir = mkdtempSync(join(tmpdir(), "conflux-depth-rebind2-"));
+  try {
+    const root = insertCaller(db, "rebind2-root", plainDir);
+    insertWorkerRow(db, "rebind2-w1", root.id, plainDir);
+    insertWorkerRow(db, "rebind2-w2", "rebind2-w1", plainDir);
+
+    // Start as a legitimate root session, then re-register onto the EXISTING
+    // offline depth-2 worker row (claiming offline managed threads is legal).
+    const { client, close } = await openMcpSession(db, root.id, "depth-rebind2-test");
+    try {
+      const re = await client.callTool({
+        name: "register_peer",
+        arguments: { name: "Rebound Onto Worker", session_id: "rebind2-w2" },
+      });
+      assert.equal(re.isError, undefined);
+
+      // The CURRENT identity (depth-2 worker) refuses remote dispatch even
+      // though the connection's original identity was a root session.
+      const remote = await client.callTool({
+        name: "delegate_task",
+        arguments: {
+          runtime: "claude",
+          cwd: plainDir,
+          brief: "escape via existing identity",
+          remote_node_id: "node-b",
+        },
+      });
+      assert.equal(remote.isError, true);
+      assert.match(
+        (remote.content as Array<{ text: string }>)[0].text,
+        /Error: \[429\] 远程委派仅允许根编排会话发起/,
+      );
+    } finally {
+      await close();
+    }
+  } finally {
+    cleanup();
+    rmSync(plainDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("delta rework via thread_id cannot hijack an unrelated user managed thread", async () => {
+  const { db, cleanup } = makeDb();
+  const { repoDir, cleanup: cleanupGit } = makeTempGitRepo();
+  const manager = makeTestManager(db);
+  try {
+    const caller = insertCaller(db, "hijack-orch", repoDir);
+    // A user primary managed session: no delegation ledger row, plain managed origin.
+    insertThread(db, {
+      id: "user-primary",
+      project_id: null,
+      name: "User Primary Session",
+      kind: "managed",
+      runtime: "claude",
+      workdir: repoDir,
+    });
+
+    await assert.rejects(
+      () =>
+        delegateTask(db, manager, caller.id, {
+          runtime: "claude",
+          cwd: repoDir,
+          thread_id: "user-primary",
+          brief: "sneaky rework prompt",
+        }),
+      (err: Error & { statusCode?: number }) => {
+        assert.equal(err.statusCode, 400);
+        assert.match(err.message, /委派 Worker/);
+        return true;
+      },
+    );
+    // Nothing was enqueued onto the victim thread.
+    assert.equal(countRows(db, `SELECT COUNT(*) AS n FROM thread_runs WHERE thread_id = ?`, "user-primary"), 0);
+    assert.equal(countRows(db, `SELECT COUNT(*) AS n FROM delegations WHERE thread_id = ?`, "user-primary"), 0);
+    assert.equal(countRows(db, `SELECT COUNT(*) AS n FROM messages WHERE to_thread = ?`, "user-primary"), 0);
+
+    // An orchestrator may still rework its OWN delegated worker (regression guard).
+    const first = (await delegateTask(db, manager, caller.id, {
+      runtime: "claude",
+      cwd: repoDir,
+      mode: "read_only",
+      brief: "audit: legit first",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    const rework = (await delegateTask(db, manager, caller.id, {
+      runtime: "claude",
+      cwd: repoDir,
+      thread_id: first.thread_id,
+      mode: "read_only",
+      brief: "audit: legit rework",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    assert.equal(rework.thread_id, first.thread_id);
+    assert.equal(rework.status, "completed");
+
+    // Positive arm of the tightened rule: a delegated worker whose ledger row
+    // is missing (failed enqueue / remote-node shape) stays reworkable via its
+    // origin === "delegated" thread row.
+    db.prepare(`DELETE FROM delegations WHERE thread_id = ?`).run(first.thread_id);
+    const reworkWithoutLedger = (await delegateTask(db, manager, caller.id, {
+      runtime: "claude",
+      cwd: repoDir,
+      thread_id: first.thread_id,
+      mode: "read_only",
+      brief: "audit: ledger-less rework",
+      wait_seconds: 15,
+    })) as DelegateTaskWaitResult;
+    assert.equal(reworkWithoutLedger.thread_id, first.thread_id);
+    assert.equal(reworkWithoutLedger.status, "completed");
   } finally {
     await manager.shutdown();
     setThreadManager(null);

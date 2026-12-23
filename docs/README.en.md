@@ -169,7 +169,7 @@ startup_timeout_sec = 60
 | `reply_peer` | Reply to an incoming peer call and close the exchange |
 | `register_peer` | Explicitly register current session metadata (name, workdir, runtime, incoming-call mode) |
 | `read_mica_snapshot` | Pull a read-only plain-text snapshot from a peer's bound Mica terminal pane |
-| `delegate_task` | Delegate a bounded coding or read-only audit task to a managed worker (optional isolated Git worktree, delta rework, strict no-commit/no-push guardrails) |
+| `delegate_task` | Delegate a bounded coding or read-only audit task to a managed worker (optional isolated Git worktree, delta rework, strict no-commit/no-push guardrails, nesting capped at 2 levels; cross-node dispatch is root-only) |
 | `get_delegation_result` | Inspect a delegated run's status, final message, touched files, unified diff, and read-only violations |
 | `cancel_delegation` | Abort an active delegated run without reverting or deleting files |
 | `conflux_tool__*` | Dynamic mirror of enabled, MCP-exposed `ToolRegistry` tools (e.g., `conflux_tool__github__list_prs`) |
