@@ -176,7 +176,9 @@ export function registerProjectRoutes(
     const denied = rejectNonLoopback(req, reply, "设置修改仅允许本机操作");
     if (denied) return denied;
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
-    clearCliProbeCache();
+    // CLI paths may have been repointed: drop discovered models/modes too so
+    // the old binary's state is never served while the new one re-probes.
+    clearCliProbeCache({ clearModels: true });
     treeCache = null;
     discoveredProjectsCache = null;
     return reply.send({ settings });

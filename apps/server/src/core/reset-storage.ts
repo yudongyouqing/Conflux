@@ -165,7 +165,9 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
 
   // 4. Clear in-memory caches and key material, then resume clean loops.
   pluginSecrets?.clearCachedKey();
-  clearCliProbeCache();
+  // Custom CLI paths lived in the settings rows just wiped — discovered
+  // models/modes must go with them or stale entries linger past reset.
+  clearCliProbeCache({ clearModels: true });
   onClearCaches?.();
   threadManager.startQueuePolling();
 

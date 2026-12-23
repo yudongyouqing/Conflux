@@ -1,149 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 
 import { logger } from "../../log.js";
+import { resolveLaunchPlan } from "../cli-launch.js";
 import type { ManagedConnection } from "../managed/adapter.js";
 import { ManagedRpcConnection, RpcClosedError, type RpcHandlers, type RpcOptions, type RpcTransport } from "./rpc.js";
 
 /**
- * Process adapter for the managed Codex executor: turn a configured
- * executable (real exe, node script, or npm cmd shim) into a spawnable
- * command, run the app-server with stdio pipes, and wire its stdout into a
- * ManagedRpcConnection. Nothing here knows about threads/turns — lifecycle
- * and protocol only.
+ * Process adapter for the managed Codex executor: run the app-server with
+ * stdio pipes and wire its stdout into a ManagedRpcConnection. Nothing here
+ * knows about threads/turns — lifecycle and protocol only.
  */
 
-export interface LaunchPlan {
-  command: string;
-  args: string[];
-}
-
-/**
- * Resolve how to spawn the configured executable.
- *
- * Windows npm installs expose CLIs as `foo.cmd` shims that only work through
- * cmd.exe. With shell:false (required: the prompt must never touch a shell
- * command line) a cmd shim cannot be spawned directly, so it is parsed back
- * into `node <script.js>`; .js entries get node; real executables (and
- * anything already runnable, e.g. an absolute .exe or a POSIX binary) pass
- * through untouched.
- */
-export function resolveLaunchPlan(
-  executable: string,
-  args: string[] = [],
-  platform: NodeJS.Platform = process.platform,
-): LaunchPlan {
-  const trimmed = executable.trim();
-  if (!trimmed) throw new Error("executable is empty");
-  const lower = trimmed.toLowerCase();
-
-  if (platform === "win32") {
-    if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
-      return cmdShimPlan(trimmed, args);
-    }
-    if (lower.endsWith(".js") || lower.endsWith(".cjs") || lower.endsWith(".mjs")) {
-      return { command: process.execPath, args: [trimmed, ...args] };
-    }
-    if (lower.endsWith(".exe")) {
-      return { command: trimmed, args };
-    }
-    // Bare command: Node's spawn does NOT search PATHEXT, so a bare "codex"
-    // would try to execute a nonexistent extensionless file. Resolve it the
-    // way cmd would, then classify the hit (cmd shim vs real exe).
-    const resolved = resolveOnPathWindows(trimmed);
-    if (!resolved) {
-      throw new Error(`executable not found on PATH: ${trimmed} — set the codex path in settings`);
-    }
-    if (resolved.toLowerCase().endsWith(".cmd") || resolved.toLowerCase().endsWith(".bat")) {
-      return cmdShimPlan(resolved, args);
-    }
-    return { command: resolved, args };
-  }
-
-  // POSIX: JS entries go through node too — checked-out files carry no
-  // execute bit (CI's EACCES), and a shebang would still race umasks.
-  if (lower.endsWith(".js") || lower.endsWith(".cjs") || lower.endsWith(".mjs")) {
-    return { command: process.execPath, args: [trimmed, ...args] };
-  }
-  return { command: trimmed, args };
-}
-
-function cmdShimPlan(shimPath: string, args: string[]): LaunchPlan {
-  const target = targetBehindCmdShim(shimPath);
-  if (target) {
-    if (target.toLowerCase().endsWith(".exe")) {
-      return { command: target, args };
-    }
-    return { command: process.execPath, args: [target, ...args] };
-  }
-  throw new Error(
-    `cannot resolve npm cmd shim to an executable or node script: ${shimPath} — configure the CLI executable directly`,
-  );
-}
-
-function isRegularFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** PATHEXT-aware PATH lookup for a bare command name on Windows. cmd.exe
- *  never executes extensionless files (an adjacent sh script with the same
- *  name is for Git Bash, not for us), so only PATHEXT extensions count. */
-function resolveOnPathWindows(command: string): string | null {
-  const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
-  const candidates = exts.map((ext) => `${command}${ext}`);
-  if (/[\\/]/.test(command)) {
-    for (const candidate of candidates) {
-      const full = resolve(candidate);
-      if (isRegularFile(full)) return full;
-    }
-    return null;
-  }
-  const pathDirs = (process.env.PATH ?? "").split(";");
-  for (const dir of pathDirs) {
-    if (!dir) continue;
-    for (const candidate of candidates) {
-      const full = resolve(dir, candidate);
-      if (isRegularFile(full)) return full;
-    }
-  }
-  return null;
-}
-
-/**
- * Extract the node script or native .exe an npm cmd shim forwards to. Shims
- * reference the package target as `%~dp0\...\foo.js` / `%dp0%\...\foo.exe`
- * (relative to the shim directory) or via quoted absolute paths; the first
- * existing file wins.
- */
-function targetBehindCmdShim(shimPath: string): string | null {
-  let content: string;
-  try {
-    content = readFileSync(shimPath, "utf8");
-  } catch {
-    return null;
-  }
-  const dir = dirname(shimPath);
-  const candidates: string[] = [];
-  for (const match of content.matchAll(/(?:%~dp0|%dp0%)\\([^"'\r\n]+?\.(?:js|mjs|cjs|exe))/gi)) {
-    const candidate = resolve(dir, match[1].replace(/\\/g, "/"));
-    if (existsSync(candidate)) candidates.push(candidate);
-  }
-  for (const match of content.matchAll(/"([A-Za-z]:[^"'\r\n]+?\.(?:js|mjs|cjs|exe))"/gi)) {
-    if (existsSync(match[1])) candidates.push(resolve(match[1]));
-  }
-  // npm shims on Windows (e.g. nvm-windows) check `IF EXIST "%dp0%\node.exe"`
-  // before invoking the actual CLI script. Prefer JS entrypoints and ignore
-  // the Node runtime binary itself so we never spawn `node.exe <cli-args>`.
-  const scriptTarget = candidates.find((c) => /\.(?:js|mjs|cjs)$/i.test(c));
-  if (scriptTarget) return scriptTarget;
-  const nonNodeExe = candidates.find((c) => !/[\\/]node\.exe$/i.test(c));
-  return nonNodeExe ?? null;
-}
+// Launch planning (npm cmd shims → node, PATHEXT-aware PATH lookup, comspec
+// wrapping) lives in the shared cli-launch module; re-exported here so
+// existing importers of the codex process adapter keep working.
+export { resolveLaunchPlan } from "../cli-launch.js";
+export type { LaunchPlan } from "../cli-launch.js";
 
 export interface SpawnAppServerOptions {
   executable: string;
