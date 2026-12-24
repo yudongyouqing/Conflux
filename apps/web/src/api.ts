@@ -695,11 +695,16 @@ export const api = {
     request<ThreadTranscriptResponse>(
       `/threads/${threadId}/transcript?before=${before}&limit=${limit}`,
     ),
-  searchTranscripts: (q: string, opts: { thread_id?: string; limit?: number } = {}) => {
+  searchTranscripts: (
+    q: string,
+    opts: { thread_id?: string; limit?: number; signal?: AbortSignal } = {},
+  ) => {
     const qs = new URLSearchParams({ q });
     if (opts.thread_id) qs.set("thread_id", opts.thread_id);
     if (opts.limit) qs.set("limit", String(opts.limit));
-    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`);
+    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`, {
+      signal: opts.signal,
+    });
   },
   exportThreadMarkdown: (
     threadId: string,
