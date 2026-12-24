@@ -263,6 +263,15 @@ export interface ThreadSdkConfig {
   skills?: string[];
   /** Named Codex permission profile id (`permissions`, mutually exclusive with `sandbox`). */
   permission_profile?: string | null;
+  /**
+   * Persisted thinking token budget; applied on session start/resume so
+   * tuning done while the session is stopped takes effect automatically.
+   */
+  max_thinking_tokens?: number | null;
+  /** Persisted Fast Mode flag applied on session start/resume. */
+  fast_mode?: boolean | null;
+  /** Persisted output style id applied on session start/resume. */
+  output_style?: string | null;
 }
 
 export type ThreadSettingsSource = "localSettings" | "userSettings";
@@ -466,6 +475,18 @@ export interface ThreadCodexPluginsResponse {
 // ---- Local session discovery, transcript sync & unified execution lock ----
 
 export type TakeoverMode = "resume_wait" | "worktree_fork";
+
+export type TakeoverFallbackKind = "managed_handoff";
+
+export interface ThreadTakeoverResponse {
+  ok: true;
+  mode: TakeoverMode;
+  thread: AgentThread;
+  pid?: number | null;
+  /** Set when in-place resume is unsupported for this variant (e.g. antigravity-ide) and Conflux fell back cleanly. */
+  fallback?: TakeoverFallbackKind;
+  fallback_reason?: string;
+}
 
 export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote" | "delegated";
 
@@ -704,6 +725,8 @@ export interface CliModelOption {
   name?: string;
   efforts?: string[];
   default_effort?: string | null;
+  /** Context window the runtime itself advertised for this model; null/absent when it did not. */
+  context_window?: number | null;
 }
 
 /**
@@ -777,6 +800,10 @@ export interface ThreadRateLimitInfo {
   utilization: number | null;
   /** Epoch milliseconds when the window resets; null when unknown. */
   resets_at: number | null;
+  /** Window length in minutes when the runtime reports it (300 = 5h, 10080 = 7d). */
+  window_duration_mins?: number | null;
+  /** Server-supplied display name (per-model buckets, named Codex limit ids). */
+  label?: string | null;
 }
 
 /** Latest context-window occupancy, token counters and session cost for a thread. */
@@ -868,6 +895,30 @@ export interface ThreadAccountResponse {
   rate_limits: ThreadRateLimitInfo[];
   /** Codex token usage summary, when the runtime reports one. */
   usage?: Record<string, unknown> | null;
+  /** Credits balance (Claude credits / AGY quota credits), when reported. */
+  credits?: { has_credits: boolean; unlimited: boolean; balance: string | null } | null;
+  /** Claude extra usage (pay-as-you-go beyond the plan allowance). */
+  extra_usage?: {
+    is_enabled: boolean;
+    monthly_limit: number | null;
+    used_credits: number | null;
+    utilization: number | null;
+    currency?: string | null;
+  } | null;
+  /** Codex rate-limit reset credits available for one-click limit extension. */
+  reset_credits?: { available: number; redeemable?: boolean } | null;
+  /** Session line diff counters (Claude usage_EXPERIMENTAL session totals). */
+  session_diff?: { lines_added: number; lines_removed: number } | null;
+}
+
+/** Result of consuming one Codex rate-limit reset credit (`POST /threads/:id/account/reset-credit`). */
+export interface ThreadResetCreditResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  /** Runtime-supplied outcome token (e.g. `reset_applied`), when reported. */
+  outcome?: string | null;
+  message?: string | null;
 }
 
 /** Target of a native Codex code review. */
@@ -898,6 +949,149 @@ export interface ThreadCompactResponse {
   /** False when the runtime has no native compact command; `message` says why. */
   supported: boolean;
   message?: string;
+}
+
+/** Result of re-sending a live session's initialize request (`POST /threads/:id/reinitialize`). */
+export interface ThreadReinitializeResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
+}
+
+/** Lifecycle status of a Codex native thread goal (`ThreadGoal.status`). */
+export type CodexThreadGoalStatus =
+  | "active"
+  | "paused"
+  | "blocked"
+  | "usageLimited"
+  | "budgetLimited"
+  | "complete";
+
+/** Native Codex thread goal (`thread/goal/get|set|clear`) on the shared wire shape. */
+export interface ThreadGoalInfo {
+  objective: string;
+  status: CodexThreadGoalStatus;
+  token_budget: number | null;
+  tokens_used: number;
+  time_used_seconds: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Result of reading one thread's native goal (`GET /threads/:id/goal`). */
+export interface ThreadGoalResponse {
+  thread_id: string;
+  supported: boolean;
+  goal: ThreadGoalInfo | null;
+}
+
+/** Result of clearing one thread's native goal (`DELETE /threads/:id/goal`). */
+export interface ThreadGoalClearResponse {
+  thread_id: string;
+  supported: boolean;
+  cleared: boolean;
+}
+
+/** Result of injecting live context into a thread (`POST /threads/:id/inject`). */
+export interface ThreadInjectResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  message?: string | null;
+}
+
+// ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+/**
+ * Custom gateway auth declared by a Codex provider. `env_key` is the NAME of an
+ * environment variable the gateway reads its credential from — never a raw
+ * secret, which Conflux refuses to accept, persist, or echo anywhere.
+ */
+export type CodexGatewayAuth =
+  | { mode: "none" }
+  | { mode: "environmentVariable"; env_key: string }
+  | { mode: "externallyConfigured"; env_key?: string | null };
+
+/** snake_case mirror of Codex `ProviderSettings` (discriminated union on `type`). */
+export type CodexProviderSettings =
+  | { type: "openai" }
+  | { type: "customGateway"; auth?: CodexGatewayAuth }
+  | { type: "bedrock"; profile?: string | null; region?: string | null }
+  | {
+      type: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** One provider row of Codex `modelProvider/list`. */
+export interface CodexModelProviderSummary {
+  id: string;
+  name: string;
+  base_url: string | null;
+  can_edit: boolean;
+  settings: CodexProviderSettings;
+}
+
+/** Capabilities the active default provider reports (`modelProvider/capabilities/read`). */
+export interface CodexModelProviderCapabilities {
+  image_generation: boolean;
+  web_search: boolean;
+}
+
+/** Result of `GET /threads/:id/codex/model-providers`. */
+export interface CodexModelProvidersResponse {
+  thread_id: string;
+  supported: boolean;
+  default_provider_id: string | null;
+  can_change_default: boolean;
+  providers: CodexModelProviderSummary[];
+  capabilities: CodexModelProviderCapabilities | null;
+}
+
+/**
+ * snake_case mirror of Codex `ProviderSettingsPatch`. The official schema is
+ * `additionalProperties: false` with omitted-fields-preserve semantics: absent
+ * keys are never sent, and an explicit `null` clears a nullable field.
+ */
+export type CodexModelProviderPatch =
+  | {
+      type: "customGateway";
+      /** Omit or pass null to create a new custom provider. */
+      provider_id?: string | null;
+      name?: string;
+      base_url?: string | null;
+      /** Environment variable NAME only — never a raw secret. */
+      env_key?: string | null;
+    }
+  | {
+      type: "bedrock";
+      provider_id: "amazon-bedrock" | "amazon-bedrock-runtime";
+      profile?: string | null;
+      region?: string | null;
+    }
+  | {
+      type: "gcp";
+      provider_id: "gcp";
+      credential_file?: string | null;
+      location?: string | null;
+      project_id?: string | null;
+    };
+
+/** Result of `PUT /threads/:id/codex/model-providers/default`. */
+export interface CodexModelProviderDefaultResponse {
+  thread_id: string;
+  supported: boolean;
+  ok: boolean;
+  default_provider_id: string | null;
+}
+
+/** Result of `PUT /threads/:id/codex/model-providers`. */
+export interface CodexModelProviderWriteResponse {
+  thread_id: string;
+  supported: boolean;
+  provider: CodexModelProviderSummary | null;
 }
 
 /**
@@ -1213,6 +1407,8 @@ export interface ThreadAttachmentUploadResponse {
   attachments: PromptAttachment[];
 }
 
+export type GitReviewScope = "uncommitted" | "branch" | "agent";
+
 export interface GitFileChange {
   path: string;
   status: "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
@@ -1228,6 +1424,10 @@ export interface GitStatusResponse {
   worktree_path: string | null;
   dirty: boolean;
   files: GitFileChange[];
+  scope?: GitReviewScope;
+  compare_base?: string | null;
+  total_additions?: number;
+  total_deletions?: number;
   ahead?: number;
   behind?: number;
   gh_available?: boolean;
@@ -1237,6 +1437,21 @@ export interface GitDiffResponse {
   path: string | null;
   diff: string;
   truncated: boolean;
+  scope?: GitReviewScope;
+}
+
+export interface ThreadSideQuestionRequest {
+  question: string;
+}
+
+export interface ThreadSideQuestionResponse {
+  ok: boolean;
+  thread_id: string;
+  runtime: RuntimeId;
+  question: string;
+  answer: string;
+  duration_ms: number;
+  model?: string | null;
 }
 
 export interface GitMergeResult {
@@ -1266,6 +1481,21 @@ export interface GitPushResult {
   ok: boolean;
   branch: string | null;
   message: string;
+}
+
+export interface GitHunkActionRequest {
+  patch: string;
+  unstage?: boolean;
+}
+
+export interface GitRevertFileRequest {
+  path: string;
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  message: string;
+  status?: GitStatusResponse;
 }
 
 export interface PrCheckItem {
@@ -1338,6 +1568,13 @@ export interface WorkspaceTerminalRunResult {
   duration_ms: number;
 }
 
+export interface OpenSystemTerminalResponse {
+  ok: boolean;
+  terminal: string;
+  cwd: string;
+  message: string;
+}
+
 export interface WorkspaceFileEntry {
   name: string;
   path: string;
@@ -1402,6 +1639,14 @@ export interface FederationSettings {
   auto_discovery: boolean;
   /** True when a shared secret is configured; the secret itself never echoes. */
   has_secret: boolean;
+}
+
+export interface RemoteNodeWorkspaceResponse {
+  node_id: string;
+  hostname: string;
+  connected: boolean;
+  projects: Project[];
+  cli_probes: CliProbeEntry[];
 }
 
 export interface CliProbeEntry {
@@ -1474,6 +1719,8 @@ export interface Message {
   room_id: number | null;
   trace_id?: string | null;
   hop_count: number;
+  remote_node_id?: string | null;
+  remote_message_id?: number | null;
   created_at: string;
   replied_at: string | null;
 }
@@ -1904,6 +2151,8 @@ export interface SlashCommandItem {
   argument_hint?: string;
   source: SlashCommandSource;
   scope?: SkillScope | null;
+  /** Absolute SKILL.md path when backed by a local or runtime skill (used by Codex `$skill`). */
+  skill_path?: string | null;
   native_rpc?: boolean;
   /** Contributing plugin id (present when source is "plugin"). */
   plugin_id?: string | null;
@@ -2152,6 +2401,9 @@ export interface PluginViewRenderResponse {
   model: PluginDeclarativeViewModel | null;
 }
 
+/** Marketplace grouping for a plugin; omitted manifests get an inferred category. */
+export type PluginCategory = "theme" | "tool" | "view" | "automation" | "general";
+
 export interface PluginManifest {
   /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
   id: string;
@@ -2160,6 +2412,8 @@ export interface PluginManifest {
   description?: string;
   author?: string;
   kind: PluginKind;
+  /** Explicit marketplace category; inferred from contributions when omitted. */
+  category?: PluginCategory;
   /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
   main?: string;
   /**
@@ -2204,6 +2458,8 @@ export interface PluginInventoryEntry {
   description: string | null;
   author: string | null;
   kind: PluginKind;
+  /** Resolved marketplace category (explicit manifest value or inferred). */
+  category: PluginCategory;
   scope: PluginScope;
   project_id: number | null;
   project_name: string | null;
@@ -2256,7 +2512,14 @@ export interface PluginInventoryResponse {
   scanned_at: string;
 }
 
-export interface TogglePluginRequest {
+/** Optional scope discriminator so same-id plugins across scopes never clobber each other. */
+export interface PluginScopeSelection {
+  scope?: PluginScope;
+  /** Narrows a `scope: "project"` selection when several projects ship the same plugin id. */
+  project_id?: number | null;
+}
+
+export interface TogglePluginRequest extends PluginScopeSelection {
   enabled: boolean;
 }
 
@@ -2264,7 +2527,7 @@ export interface TogglePluginResponse {
   plugin: PluginInventoryEntry;
 }
 
-export interface TrustPluginRequest {
+export interface TrustPluginRequest extends PluginScopeSelection {
   trusted: boolean;
 }
 
@@ -2296,7 +2559,9 @@ export interface PluginSettingView {
   value?: unknown;
   /** Present for secret settings only. */
   configured?: boolean;
-  source?: "stored" | "env" | "none";
+  source?: "stored" | "env" | "none" | "blocked";
+  /** Present when `source === "blocked"`: why the envFallback was refused by policy. */
+  blocked_reason?: string | null;
 }
 
 export interface PluginSettingsResponse {
@@ -2323,7 +2588,7 @@ export interface CreatePluginThemeResponse {
   theme: ResolvedPluginTheme;
 }
 
-export interface UpdatePluginThemeRequest {
+export interface UpdatePluginThemeRequest extends PluginScopeSelection {
   themeId: string;
   label?: string;
   appearance?: "dark" | "light";
@@ -2473,4 +2738,54 @@ export interface ToolApprovalDecideResponse {
   decision: ToolApprovalDecision;
   /** Current persisted status right after the decision (denied, or running→…). */
   status: ToolInvocationStatus;
+}
+
+// ---- Workspace Appearance: surface skins & local image/video backdrops ----
+
+export type BackdropMediaKind = "image" | "video";
+
+export interface BackdropMediaEntry {
+  id: string;
+  name: string;
+  kind: BackdropMediaKind;
+  mime: string;
+  size_bytes: number;
+  url: string;
+  created_at: string;
+}
+
+export interface BackdropMediaListResponse {
+  items: BackdropMediaEntry[];
+}
+
+export interface UploadBackdropMediaResponse {
+  item: BackdropMediaEntry;
+}
+
+export interface DeleteBackdropMediaResponse {
+  deleted: string;
+}
+
+export type WorkspaceSkinStyle = "default" | "glass" | "bordered" | "soft";
+export type WorkspaceBubbleRadius = "sharp" | "default" | "round";
+export type BackdropFit = "cover" | "contain";
+
+export interface WorkspaceAppearanceConfig {
+  mediaId: string | null;
+  mediaKind: BackdropMediaKind | null;
+  mediaUrl: string | null;
+  mediaName: string | null;
+  /** 0..90: paper-tinted veil opacity over background media for text legibility. */
+  scrimOpacity: number;
+  /** 0..16 (px): optional blur on background media (0 = sharpest / lowest GPU cost). */
+  mediaBlur: number;
+  /** 50..100 (%): opacity of primary panels and bubbles when a backdrop is active. */
+  surfaceOpacity: number;
+  fit: BackdropFit;
+  skinStyle: WorkspaceSkinStyle;
+  bubbleRadius: WorkspaceBubbleRadius;
+  /** Pause background video whenever the tab/window is unfocused or hidden. */
+  pauseVideoOnBlur: boolean;
+  /** Keep video paused on frame 0 for minimal battery/GPU usage. */
+  lowPowerStatic: boolean;
 }

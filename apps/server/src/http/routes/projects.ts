@@ -25,12 +25,21 @@ import { listRooms } from "../../core/rooms.js";
 import { listWorkflows } from "../../core/workflows.js";
 import { listPendingThreadApprovals, listThreads } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
-import { computeThreadLive } from "../../core/threads/live.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { buildGraph } from "../../core/graph.js";
+import { RESET_ALL_CONFIRM_TOKEN, type ResetAllResult } from "../../core/reset-storage.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 import { resourceId, type ServerContext } from "../context.js";
 
-export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext): void {
+export interface ProjectRoutesOptions {
+  onResetAll?: () => Promise<ResetAllResult>;
+}
+
+export function registerProjectRoutes(
+  app: FastifyInstance,
+  ctx: ServerContext,
+  opts: ProjectRoutesOptions = {},
+): void {
   const { db, sendHttpError, write } = ctx;
 
   // Per-DB cached serialized payloads for heavy read endpoints (/workspace/tree, /graph).
@@ -77,8 +86,11 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   const DISCOVERED_CACHE_TTL_MS = 20_000;
   let discoveredProjectsCache: { at: number; projects: DiscoveredProjectCandidate[] } | null = null;
 
+  // `service` marks the listener as a Conflux server so the Tauri desktop
+  // shell can verify identity (not just TCP liveness) before reusing a port;
+  // shells older than the marker still accept via the `schema` signature.
   app.get("/healthz", async (_req, reply) =>
-    reply.send({ ok: true, version: APP_VERSION, schema: "v2" }),
+    reply.send({ ok: true, service: "conflux", version: APP_VERSION, schema: "v2" }),
   );
 
   app.get("/workspace/tree", async (req, reply) => {
@@ -89,7 +101,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const now = Date.now();
     const cacheKey = `${readDbVersionKey(remoteSig(remoteThreads), ttlMs)}:${probes.length}`;
     if (!treeCache || treeCache.key !== cacheKey || now >= treeCache.validUntilMs) {
-      const manager = getThreadManager();
+      const manager = ctx.threadManager ?? getThreadManager();
       const threads = manager ? manager.listDecoratedThreads() : listThreads(db);
       const tree: WorkspaceTreeResponse = {
         projects: listProjects(db),
@@ -113,43 +125,21 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     return reply.type("application/json; charset=utf-8").send(treeCache.json);
   });
 
-  app.get("/graph", async (req, reply) => {
+  app.get<{ Querystring: { include_stale_edges?: string } }>("/graph", async (req, reply) => {
     const aggregator = getFederationAggregator(db);
     const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
     const ttlMs = readPeerTtlMs();
     const now = Date.now();
-    const cacheKey = readDbVersionKey(remoteSig(remoteThreads), ttlMs);
+    const includeStaleEdges =
+      req.query.include_stale_edges === "1" || req.query.include_stale_edges === "true";
+    const cacheKey = `${readDbVersionKey(remoteSig(remoteThreads), ttlMs)}:${includeStaleEdges ? 1 : 0}`;
     if (!graphCache || graphCache.key !== cacheKey || now >= graphCache.validUntilMs) {
-      const graph = buildGraph(db);
-      if (remoteThreads.length > 0) {
-        // Remote federation nodes join the topology as first-class vertices,
-        // gated by liveness. The sender's verdict travels with the cached
-        // thread (skew-immune); only legacy senders without one fall back to
-        // the local TTL check. Offline/stopped/disconnected sessions are
-        // history, not topology.
-        for (const thread of remoteThreads) {
-          if (!(thread.live ?? computeThreadLive(thread))) continue;
-          graph.nodes.push({
-            id: thread.id,
-            name: thread.name,
-            kind: thread.kind,
-            runtime: thread.runtime,
-            state: thread.state,
-            host: thread.host,
-            incoming_call_mode: thread.incoming_call_mode,
-            external_session_id: thread.external_session_id ?? null,
-            project_id: null,
-            project_name: null,
-            workdir: thread.workdir,
-            worktree_branch: thread.worktree_branch,
-            pending_approvals: 0,
-            context_count: 0,
-            room_ids: [],
-            live: true,
-            remote_node_id: thread.remote_node_id ?? null,
-          });
-        }
-      }
+      const graph = buildGraph(db, {
+        remoteThreads,
+        includeStaleEdges,
+        nowMs: now,
+        threadManager: ctx.threadManager ?? getThreadManager(),
+      });
       const json = JSON.stringify(graph);
       const etag =
         graphCache && graphCache.json === json ? graphCache.etag : `W/"graph-${++cacheRevision}"`;
@@ -185,11 +175,38 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
 
   app.put<{ Body: Partial<RuntimeSettings> }>("/settings", async (req, reply) => {
+    // Settings rewrite CLI paths and autonomous-loop guardrails; loopback only.
+    const denied = rejectNonLoopback(req, reply, "设置修改仅允许本机操作");
+    if (denied) return denied;
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
-    clearCliProbeCache();
+    // CLI paths may have been repointed: drop discovered models/modes too so
+    // the old binary's state is never served while the new one re-probes.
+    clearCliProbeCache({ clearModels: true });
     treeCache = null;
     discoveredProjectsCache = null;
     return reply.send({ settings });
+  });
+
+  app.post<{ Body: { confirm?: string } }>("/settings/reset-all", async (req, reply) => {
+    // Wiping every table + dataDir artifact must never be reachable from
+    // LAN/Tailnet peers, even with the (public constant) confirm token.
+    const denied = rejectNonLoopback(req, reply, "清空存储仅允许本机操作");
+    if (denied) return denied;
+    if (req.body?.confirm !== RESET_ALL_CONFIRM_TOKEN) {
+      return sendHttpError(
+        reply,
+        400,
+        `缺少有效确认参数：请传 { confirm: "${RESET_ALL_CONFIRM_TOKEN}" }`,
+      );
+    }
+    if (!opts.onResetAll) {
+      return sendHttpError(reply, 503, "当前服务实例不支持清空存储");
+    }
+    const result = await opts.onResetAll();
+    treeCache = null;
+    graphCache = null;
+    discoveredProjectsCache = null;
+    return reply.send(result);
   });
 
   // ---- Projects ----
@@ -209,7 +226,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: ServerContext):
     const coordinator = getDiscoveryCoordinator(db);
     const sessions = coordinator ? coordinator.listKnownLocalSessions(300) : [];
     const projects = discoverProjectCandidates(db, sessions);
-    discoveredProjectsCache = { at: now, projects };
+    discoveredProjectsCache = { at: Date.now(), projects };
     return reply.send({ projects });
   });
 

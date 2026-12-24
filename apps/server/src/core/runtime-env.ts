@@ -12,6 +12,16 @@ import type { DB } from "./db.js";
 
 const SETTINGS_KEY = "runtime_settings";
 
+/**
+ * Guardrail numeric bounds — the server-side source of truth.
+ * `apps/web/src/components/SettingsView.tsx` mirrors these constants for its
+ * input min/max and clamping; a server test pins the two copies together.
+ */
+export const MIN_AUTONOMOUS_HOPS = 1;
+export const MAX_AUTONOMOUS_HOPS = 20;
+export const MIN_PAIR_COOLDOWN_MS = 0;
+export const MAX_PAIR_COOLDOWN_MS = 60_000;
+
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   claude_path: "claude",
   codex_path: "codex",
@@ -36,6 +46,48 @@ export function setSetting(db: DB, key: string, value: string): void {
   ).run(key, value);
 }
 
+/** Stored hops values must already be integers inside the guardrail bounds. */
+function isValidHops(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_AUTONOMOUS_HOPS &&
+    value <= MAX_AUTONOMOUS_HOPS
+  );
+}
+
+/** Stored cooldown values may be any finite number in range (floored on commit). */
+function isValidCooldown(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= MIN_PAIR_COOLDOWN_MS &&
+    value <= MAX_PAIR_COOLDOWN_MS
+  );
+}
+
+/**
+ * A present-but-invalid guardrail number in a save patch is a caller error,
+ * not a silent fallback to the previous value: without this check a client
+ * saving 30 hops would read back the old setting with zero explanation.
+ */
+function rejectInvalidGuardrailPatch(patch: Partial<RuntimeSettings>): void {
+  const hops = patch.max_autonomous_hops;
+  if (hops !== undefined && hops !== null && !isValidHops(hops)) {
+    throw Object.assign(
+      new Error(`最大互调跳数需为 ${MIN_AUTONOMOUS_HOPS}-${MAX_AUTONOMOUS_HOPS} 之间的整数`),
+      { statusCode: 400 },
+    );
+  }
+  const cooldown = patch.pair_cooldown_ms;
+  if (cooldown !== undefined && cooldown !== null && !isValidCooldown(cooldown)) {
+    throw Object.assign(
+      new Error(`互调冷却需为 ${MIN_PAIR_COOLDOWN_MS}-${MAX_PAIR_COOLDOWN_MS} 之间的毫秒数`),
+      { statusCode: 400 },
+    );
+  }
+}
+
 export function getRuntimeSettings(db: DB): RuntimeSettings {
   const raw = getSetting(db, SETTINGS_KEY);
   if (!raw) return { ...DEFAULT_RUNTIME_SETTINGS };
@@ -47,20 +99,12 @@ export function getRuntimeSettings(db: DB): RuntimeSettings {
       antigravity_path: parsed.antigravity_path?.trim() || DEFAULT_RUNTIME_SETTINGS.antigravity_path,
       acp_path: typeof parsed.acp_path === "string" ? parsed.acp_path.trim() : DEFAULT_RUNTIME_SETTINGS.acp_path,
       mica_path: parsed.mica_path?.trim() || DEFAULT_RUNTIME_SETTINGS.mica_path,
-      max_autonomous_hops:
-        typeof parsed.max_autonomous_hops === "number" &&
-        Number.isInteger(parsed.max_autonomous_hops) &&
-        parsed.max_autonomous_hops >= 1 &&
-        parsed.max_autonomous_hops <= 20
-          ? parsed.max_autonomous_hops
-          : DEFAULT_RUNTIME_SETTINGS.max_autonomous_hops,
-      pair_cooldown_ms:
-        typeof parsed.pair_cooldown_ms === "number" &&
-        Number.isFinite(parsed.pair_cooldown_ms) &&
-        parsed.pair_cooldown_ms >= 0 &&
-        parsed.pair_cooldown_ms <= 60_000
-          ? Math.floor(parsed.pair_cooldown_ms)
-          : DEFAULT_RUNTIME_SETTINGS.pair_cooldown_ms,
+      max_autonomous_hops: isValidHops(parsed.max_autonomous_hops)
+        ? parsed.max_autonomous_hops
+        : DEFAULT_RUNTIME_SETTINGS.max_autonomous_hops,
+      pair_cooldown_ms: isValidCooldown(parsed.pair_cooldown_ms)
+        ? Math.floor(parsed.pair_cooldown_ms)
+        : DEFAULT_RUNTIME_SETTINGS.pair_cooldown_ms,
     };
   } catch {
     return { ...DEFAULT_RUNTIME_SETTINGS };
@@ -71,6 +115,7 @@ export function saveRuntimeSettings(
   db: DB,
   patch: Partial<RuntimeSettings>,
 ): RuntimeSettings {
+  rejectInvalidGuardrailPatch(patch);
   const cur = getRuntimeSettings(db);
   const next: RuntimeSettings = {
     claude_path:
@@ -93,20 +138,12 @@ export function saveRuntimeSettings(
       typeof patch.mica_path === "string"
         ? patch.mica_path.trim() || DEFAULT_RUNTIME_SETTINGS.mica_path
         : cur.mica_path,
-    max_autonomous_hops:
-      typeof patch.max_autonomous_hops === "number" &&
-      Number.isInteger(patch.max_autonomous_hops) &&
-      patch.max_autonomous_hops >= 1 &&
-      patch.max_autonomous_hops <= 20
-        ? patch.max_autonomous_hops
-        : cur.max_autonomous_hops,
-    pair_cooldown_ms:
-      typeof patch.pair_cooldown_ms === "number" &&
-      Number.isFinite(patch.pair_cooldown_ms) &&
-      patch.pair_cooldown_ms >= 0 &&
-      patch.pair_cooldown_ms <= 60_000
-        ? Math.floor(patch.pair_cooldown_ms)
-        : cur.pair_cooldown_ms,
+    max_autonomous_hops: isValidHops(patch.max_autonomous_hops)
+      ? patch.max_autonomous_hops
+      : cur.max_autonomous_hops,
+    pair_cooldown_ms: isValidCooldown(patch.pair_cooldown_ms)
+      ? Math.floor(patch.pair_cooldown_ms)
+      : cur.pair_cooldown_ms,
   };
   setSetting(db, SETTINGS_KEY, JSON.stringify(next));
   return next;
@@ -202,8 +239,10 @@ export function buildThreadEnv(
 }
 
 function defaultServerEntry(): string {
-  const distEntry = resolve(__dirname, "../index.js");
-  if (existsSync(distEntry)) return distEntry;
+  const parentDistEntry = resolve(__dirname, "../index.js");
+  if (existsSync(parentDistEntry)) return parentDistEntry;
+  const bundledDistEntry = resolve(__dirname, "index.js");
+  if (existsSync(bundledDistEntry)) return bundledDistEntry;
   return resolve(__dirname, "../index.ts");
 }
 

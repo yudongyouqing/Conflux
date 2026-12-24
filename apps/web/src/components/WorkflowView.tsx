@@ -224,10 +224,7 @@ export function WorkflowView({
       <div className="mx-auto max-w-4xl space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-4">
           <div>
-            <h1 className="text-[15px] font-semibold text-ink">DAG 工作流</h1>
-            <p className="mt-0.5 text-xs text-ink-faint">
-              按依赖拓扑串联多 Agent 线程、人工门控（human_gate）与确定性工具步骤（tool，经工具网关三级审批）。
-            </p>
+            <h1 className="text-[15px] font-semibold text-ink">工作流</h1>
           </div>
           <button
             type="button"

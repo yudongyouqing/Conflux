@@ -1,8 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
-import swagger from "@fastify/swagger";
-import swaggerUi from "@fastify/swagger-ui";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -52,6 +50,7 @@ import { registerFederationRoutes } from "./routes/federation.js";
 import { registerSkillRoutes } from "./routes/skills.js";
 import { registerPluginRoutes } from "./routes/plugins.js";
 import { registerToolRoutes } from "./routes/tools.js";
+import { registerAppearanceRoutes } from "./routes/appearance.js";
 import {
   createToolRegistry,
   getToolRegistry,
@@ -59,12 +58,21 @@ import {
 } from "../core/tools.js";
 import { ExtensionHost } from "../core/extension-host.js";
 import { PluginSecretsStore } from "../core/plugin-secrets.js";
+import { resetAllLocalStorage } from "../core/reset-storage.js";
 
 export interface HttpServerOptions {
   host?: string;
   port?: number;
   scope?: Scope;
   overrideDataDir?: string;
+  /** Override static web dist root (defaults to CONFLUX_WEB_DIST or apps/web/dist). */
+  webDist?: string;
+  /**
+   * Register OpenAPI / Swagger UI (`/docs`). Defaults to disabled in desktop
+   * shell launches (`CONFLUX_DESKTOP=1`) unless `CONFLUX_ENABLE_DOCS=1`, saving
+   * cold-start latency and keeping Swagger UI static assets out of the desktop bundle.
+   */
+  enableDocs?: boolean;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
   /**
@@ -104,6 +112,8 @@ export interface HttpServerOptions {
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
   /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|(?:[a-z0-9-]+\.)+ts\.net)(?::\d+)?$/i;
 
+const UNHASHED_WEB_ENTRY_RE = /(?:^|[\\/])(?:index\.html|theme-preload\.js)$/i;
+
 export function isAllowedCorsOrigin(origin: string | undefined): boolean {
   if (!origin) return true;
   return TRUSTED_LOCAL_OR_LAN_CORS_RE.test(origin);
@@ -128,9 +138,13 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
 
   const host = resolveHttpHost(opts.host);
   const port = resolveHttpPort(opts.port);
-  const webDist = process.env.CONFLUX_WEB_DIST
-    ? resolve(process.env.CONFLUX_WEB_DIST)
-    : resolve(__dirname, "../../../web/dist");
+  const webDist = opts.webDist
+    ? resolve(opts.webDist)
+    : process.env.CONFLUX_WEB_DIST
+      ? resolve(process.env.CONFLUX_WEB_DIST)
+      : existsSync(resolve(__dirname, "../../../web/dist"))
+        ? resolve(__dirname, "../../../web/dist")
+        : resolve(__dirname, "../../web/dist");
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
@@ -241,16 +255,29 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await closeResources();
   });
 
-  await app.register(swagger, {
-    openapi: {
-      info: {
-        title: "Conflux v2",
-        version: APP_VERSION,
-        description: "Project-first multi-agent workbench & orchestration control plane.",
-      },
-    },
-  });
-  await app.register(swaggerUi, { routePrefix: "/docs" });
+  const enableDocs =
+    opts.enableDocs ??
+    (process.env.CONFLUX_ENABLE_DOCS === "1" || process.env.CONFLUX_DESKTOP !== "1");
+  if (enableDocs) {
+    try {
+      const [{ default: swagger }, { default: swaggerUi }] = await Promise.all([
+        import("@fastify/swagger"),
+        import("@fastify/swagger-ui"),
+      ]);
+      await app.register(swagger, {
+        openapi: {
+          info: {
+            title: "Conflux v2",
+            version: APP_VERSION,
+            description: "Project-first multi-agent workbench & orchestration control plane.",
+          },
+        },
+      });
+      await app.register(swaggerUi, { routePrefix: "/docs" });
+    } catch (err) {
+      logger.debug({ err }, "swagger docs skipped (optional package unavailable)");
+    }
+  }
 
   await app.register(cors, {
     origin: (origin, cb) => cb(null, isAllowedCorsOrigin(origin)),
@@ -261,6 +288,13 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       root: webDist,
       prefix: "/",
       decorateReply: false,
+      setHeaders(reply, filePath) {
+        // Prevent WebView2 and browsers from holding stale SPA entrypoints
+        // across rebuilds while leaving content-hashed /assets/* cacheable.
+        if (UNHASHED_WEB_ENTRY_RE.test(filePath)) {
+          reply.header("Cache-Control", "no-store, must-revalidate");
+        }
+      },
     });
   }
 
@@ -280,7 +314,21 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     return ctx.sendError(reply, err);
   });
 
-  registerProjectRoutes(app, ctx);
+  registerProjectRoutes(app, ctx, {
+    onResetAll: () =>
+      resetAllLocalStorage({
+        db,
+        dbPath: config.dbPath,
+        dataDir: config.dataDir,
+        threadManager,
+        discovery,
+        federation,
+        federationEnabled: Boolean(opts.federationOptions?.enabled),
+        extensionHost,
+        extensionHostAutoSync: Boolean(opts.extensionHostOptions?.autoSync),
+        pluginSecrets,
+      }),
+  });
   registerThreadRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
   registerRoomAndMemoryRoutes(app, ctx);
   registerWorkflowRoutes(app, ctx);
@@ -302,6 +350,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   // The registry travels explicitly: two servers in one process (tests) must
   // never route /tools through the other server's gateway.
   registerToolRoutes(app, ctx, { toolRegistry });
+  registerAppearanceRoutes(app, ctx);
 
   try {
     await app.listen({ host, port });

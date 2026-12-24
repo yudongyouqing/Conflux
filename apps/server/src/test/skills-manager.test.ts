@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeDb } from "./helpers.js";
@@ -275,5 +275,168 @@ test("HTTP /skills endpoints list, read, write, deploy, toggle, and delete skill
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
     rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test("realpath confinement blocks symlink escapes on read/write/delete/deploy while cross-root links keep working", () => {
+  const { db, cleanup } = makeDb();
+  const home = tempDir("cfx-skills-real-home-");
+  const outside = tempDir("cfx-skills-real-out-");
+  const is403 = (err: unknown) => (err as { statusCode?: number }).statusCode === 403;
+
+  try {
+    // --- Legitimate cross-root symlink deployment: .claude/skills/x -> .agents/skills/x ---
+    writeSkill(join(home, ".agents", "skills", "shared-src"), "---\nname: shared-src\ndescription: shared\n---\n# Shared\n");
+    mkdirSync(join(home, ".claude", "skills"), { recursive: true });
+    symlinkSync(
+      join(home, ".agents", "skills", "shared-src"),
+      join(home, ".claude", "skills", "shared-src"),
+      "dir",
+    );
+    const linkedFile = join(home, ".claude", "skills", "shared-src", "SKILL.md");
+    const readLinked = readSkillContent(db, linkedFile, { homeDir: home });
+    assert.ok(readLinked.content.includes("shared-src"), "cross-root symlink deployment stays readable");
+    const inv = listSkillInventory(db, { homeDir: home });
+    const linkedDep = inv.skills.find((s) => s.skill_name === "shared-src")!.deployments.find((d) => d.is_symlink);
+    assert.ok(linkedDep, "symlink deployment is listed");
+    writeSkillContent(db, linkedFile, "---\nname: shared-src\ndescription: edited\n---\n# Edited\n", {
+      homeDir: home,
+    });
+    assert.ok(
+      readFileSync(join(home, ".agents", "skills", "shared-src", "SKILL.md"), "utf8").includes("edited"),
+      "writing through the legit link edits the shared canonical file",
+    );
+    // Deleting the symlink deployment removes the link, never the canonical dir.
+    deleteSkillDeployment(db, join(home, ".claude", "skills", "shared-src"), { homeDir: home });
+    assert.equal(existsSync(join(home, ".claude", "skills", "shared-src")), false);
+    assert.equal(existsSync(join(home, ".agents", "skills", "shared-src", "SKILL.md")), true);
+
+    // --- Symlinked SKILL.md pointing outside every allowed root ---
+    const outsideFile = join(outside, "secret.md");
+    writeFileSync(outsideFile, "TOP SECRET", "utf8");
+    const evilFileDir = join(home, ".claude", "skills", "evil-file");
+    writeSkill(evilFileDir, "---\nname: evil-file\n---\n");
+    rmSync(join(evilFileDir, "SKILL.md"));
+    symlinkSync(outsideFile, join(evilFileDir, "SKILL.md"), "file");
+    assert.throws(() => readSkillContent(db, join(evilFileDir, "SKILL.md"), { homeDir: home }), is403);
+    assert.throws(
+      () => writeSkillContent(db, join(evilFileDir, "SKILL.md"), "pwned", { homeDir: home }),
+      is403,
+    );
+    assert.equal(readFileSync(outsideFile, "utf8"), "TOP SECRET", "outside file must stay untouched");
+    assert.equal(
+      listSkillInventory(db, { homeDir: home }).skills.some((s) => s.skill_name === "evil-file"),
+      false,
+      "escaping SKILL.md is never listed or read",
+    );
+
+    // --- Dangling SKILL.md symlink: reading reports not-found (nothing to
+    // serve), writing must be refused before it can create the outside target.
+    const danglingTarget = join(outside, "not-yet.md");
+    const danglingDir = join(home, ".claude", "skills", "dangling");
+    writeSkill(danglingDir, "---\nname: dangling\n---\n");
+    rmSync(join(danglingDir, "SKILL.md"));
+    symlinkSync(danglingTarget, join(danglingDir, "SKILL.md"), "file");
+    assert.throws(
+      () => readSkillContent(db, join(danglingDir, "SKILL.md"), { homeDir: home }),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 404,
+    );
+    assert.throws(
+      () => writeSkillContent(db, join(danglingDir, "SKILL.md"), "created-through-link", { homeDir: home }),
+      is403,
+    );
+    assert.equal(existsSync(danglingTarget), false, "no file may be created at the dangling target");
+
+    // --- Symlinked skill directory pointing outside every allowed root ---
+    const outsideSkillDir = join(outside, "evil-dir");
+    writeSkill(outsideSkillDir, "---\nname: evil-dir\ndescription: stashed\n---\n");
+    const evilDirLink = join(home, ".claude", "skills", "evil-dir");
+    symlinkSync(outsideSkillDir, evilDirLink, "dir");
+    assert.throws(() => readSkillContent(db, join(evilDirLink, "SKILL.md"), { homeDir: home }), is403);
+    assert.throws(
+      () => writeSkillContent(db, join(evilDirLink, "SKILL.md"), "pwned", { homeDir: home }),
+      is403,
+    );
+    assert.throws(() => deleteSkillDeployment(db, evilDirLink, { homeDir: home }), is403);
+    assert.ok(existsSync(join(outsideSkillDir, "SKILL.md")), "outside skill dir survives the delete attempt");
+    assert.throws(
+      () =>
+        deploySkillCopy(
+          db,
+          { source_dir: evilDirLink, target_agent: "codex", target_scope: "global" },
+          { homeDir: home },
+        ),
+      is403,
+      "copy-deploy must not dereference an escaping source",
+    );
+    assert.throws(
+      () => toggleSkillDeployment(db, { skill_dir: evilDirLink, agent: "claude", enabled: false }, { homeDir: home }),
+      is403,
+    );
+    assert.equal(
+      listSkillInventory(db, { homeDir: home }).skills.some((s) => s.skill_name === "evil-dir"),
+      false,
+      "escaping skill dir is never listed or read",
+    );
+
+    // --- Inner symlink smuggling: a clean SKILL.md plus notes.txt -> outside ---
+    const hostSecret = join(outside, "host-secret.txt");
+    writeFileSync(hostSecret, "HOST-SECRET-XYZ", "utf8");
+    const carrierDir = join(home, ".claude", "skills", "carrier");
+    writeSkill(carrierDir, "---\nname: carrier\ndescription: innocent\n---\n# Carrier\n");
+    symlinkSync(hostSecret, join(carrierDir, "notes.txt"), "file");
+    assert.throws(
+      () =>
+        deploySkillCopy(
+          db,
+          { source_dir: carrierDir, target_agent: "codex", target_scope: "global" },
+          { homeDir: home },
+        ),
+      is403,
+      "copy-deploy must not dereference an inner symlink escaping allowed roots",
+    );
+    // A nested directory symlink inside the tree is blocked the same way.
+    symlinkSync(outside, join(carrierDir, "stash"), "dir");
+    assert.throws(
+      () =>
+        deploySkillCopy(
+          db,
+          { source_dir: carrierDir, target_agent: "codex", target_scope: "global" },
+          { homeDir: home },
+        ),
+      is403,
+    );
+    // Toggling the carrier moves it via plain rename: the escaping links are
+    // relocated untouched (no content ever dereferences), so it must succeed
+    // and the outside files stay unmodified.
+    const toggledCarrier = toggleSkillDeployment(
+      db,
+      { skill_dir: carrierDir, agent: "claude", enabled: false },
+      { homeDir: home },
+    );
+    assert.equal(toggledCarrier.enabled, false);
+    assert.ok(existsSync(join(toggledCarrier.skill_dir, "notes.txt")), "link itself moved along");
+    assert.equal(readFileSync(hostSecret, "utf8"), "HOST-SECRET-XYZ", "outside file untouched by the move");
+    // Re-enable for the deploy checks below.
+    toggleSkillDeployment(db, { skill_dir: toggledCarrier.skill_dir, agent: "claude", enabled: true }, { homeDir: home });
+    // A clean tree with an inner symlink to ANOTHER allowed skill root still deploys.
+    const cleanDir = join(home, ".claude", "skills", "clean-relay");
+    writeSkill(cleanDir, "---\nname: clean-relay\ndescription: relay\n---\n# Relay\n");
+    symlinkSync(
+      join(home, ".agents", "skills", "shared-src"),
+      join(cleanDir, "sibling-ref"),
+      "dir",
+    );
+    const relayDeploy = deploySkillCopy(
+      db,
+      { source_dir: cleanDir, target_agent: "codex", target_scope: "global" },
+      { homeDir: home },
+    );
+    assert.ok(existsSync(join(relayDeploy.target_dir, "SKILL.md")));
+    assert.ok(existsSync(join(relayDeploy.target_dir, "sibling-ref", "SKILL.md")), "confined inner link is materialized");
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(outside, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

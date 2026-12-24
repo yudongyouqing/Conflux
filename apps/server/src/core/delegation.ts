@@ -11,6 +11,7 @@ import type {
   ThreadRun,
 } from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
+import { isRelativeEscape } from "./path-confine.js";
 import { getGitDiff, getGitStatus, isGitRepo } from "./git-worktree.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { logger } from "../log.js";
@@ -36,6 +37,16 @@ import {
 export const MAX_DELEGATION_WAIT_SECONDS = 300;
 /** Unified diff payload cap returned by `get_delegation_result`. */
 export const MAX_DELEGATION_DIFF_CHARS = 64 * 1024;
+/**
+ * Hard cap on delegation recursion depth (audit F7-03). A user/root thread
+ * sits at depth 0, its delegated workers at depth 1, and one nested level of
+ * sub-workers at depth 2 (lead worker -> specialist). Deeper attempts are
+ * refused with 429 BEFORE any worker process, worktree, or delegation row is
+ * created: `use_worktree` bypasses the single-writer directory lock, so an
+ * uncapped worker whose brief tells it to delegate could otherwise fan out
+ * unbounded processes and LLM token spend.
+ */
+export const MAX_DELEGATION_DEPTH = 2;
 /** Graph message question cap (the full guarded prompt lives in the run). */
 const BRIEF_MESSAGE_CAP = 4000;
 /** Baseline marker for a path that was already deleted before the audit. */
@@ -131,7 +142,7 @@ function captureBaseline(cwd: string): { snapshot: BaselineSnapshot; fingerprint
       if (st.isDirectory()) walk(full, depth + 1);
       else if (st.isFile()) {
         const rel = toPosixRel(cwd, full);
-        if (!rel || rel.startsWith("..")) continue;
+        if (!rel || isRelativeEscape(rel)) continue;
         files[rel] = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       }
     }
@@ -210,7 +221,7 @@ function computeReadOnlyViolations(
       if (st.isDirectory()) walk(full, depth + 1);
       else if (st.isFile()) {
         const rel = toPosixRel(cwd, full);
-        if (!rel || rel.startsWith("..")) continue;
+        if (!rel || isRelativeEscape(rel)) continue;
         current[rel] = `${Math.trunc(st.mtimeMs)}:${st.size}`;
       }
     }
@@ -420,6 +431,96 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
+ * Delegation depth of `threadId` (0 = user/root thread). Follows delegation
+ * edges only, and the `delegations` ledger is authoritative: its parent link
+ * carries no FK and survives parent-row deletion, while `agent_threads`
+ * parent links count only when `origin === "delegated"` — fork / handoff
+ * lineage (origin stays "managed") is user-driven and must not consume
+ * delegation depth. Unresolvable lineage never lowers depth: a delegated
+ * worker whose parent link is gone (parent row deleted with the ledger
+ * cascade, or a remote-federation worker that never had a local parent)
+ * still counts as at least depth 1, and a dangling ancestor mid-walk counts
+ * one conservative extra hop, so deleting rows can never reset a chain toward
+ * 0. The walk is bounded by the cap itself and a visited set; cyclic /
+ * malformed lineage reports over-cap.
+ */
+export function getDelegationDepth(db: DB, threadId: string): number {
+  const threadStmt = db.prepare(
+    `SELECT parent_thread_id, origin FROM agent_threads WHERE id = ?`,
+  );
+  const visited = new Set<string>();
+  let depth = 0;
+  let current: string | null = threadId;
+  while (current !== null && depth <= MAX_DELEGATION_DEPTH) {
+    if (visited.has(current)) {
+      // Cyclic lineage cannot prove a bounded depth: refuse conservatively.
+      return MAX_DELEGATION_DEPTH + 1;
+    }
+    visited.add(current);
+    const thread = threadStmt.get(current) as
+      | { parent_thread_id: string | null; origin: string | null }
+      | undefined;
+    const ledger = getLatestDelegationForThread(db, current);
+    const parent =
+      ledger?.parent_thread_id ??
+      (thread?.origin === "delegated" ? thread.parent_thread_id : null);
+    if (parent === null) {
+      if (thread?.origin === "delegated") {
+        // Delegated worker with no resolvable parent link — still one hop deep.
+        depth += 1;
+      } else if (thread === undefined && current !== threadId) {
+        // Dangling ancestor: its row is gone, so whether it was itself a
+        // delegated worker is unknowable — count that hop conservatively so a
+        // deleted parent can never silently lower the measured depth.
+        depth += 1;
+      }
+      break;
+    }
+    depth += 1;
+    current = parent;
+  }
+  return depth;
+}
+
+/**
+ * Refuse (429) delegation from a thread already at the depth cap. Used by the
+ * local `delegateTask` path and by the MCP layer (against the connection's
+ * original identity); remote-node dispatch additionally uses the stricter
+ * root-only `assertRemoteDelegationAllowed`.
+ */
+export function assertDelegationDepthAllowed(db: DB, threadId: string): void {
+  const depth = getDelegationDepth(db, threadId);
+  if (depth < MAX_DELEGATION_DEPTH) return;
+  const label = getThread(db, threadId)?.name ?? threadId.slice(0, 8);
+  throw Object.assign(
+    new Error(
+      `委派深度已达上限（最多嵌套 ${MAX_DELEGATION_DEPTH} 层）：会话「${label}」已是第 ${depth} 层委派 Worker，不能再继续向下委派`,
+    ),
+    { statusCode: 429 },
+  );
+}
+
+/**
+ * Cross-node dispatch is root-only (F7-03). Delegation depth cannot propagate
+ * across federation nodes — the peer holds no ledger for this machine's
+ * chain, so a remote-dispatched worker lands there as a fresh depth-1 orphan.
+ * Allowing already-delegated workers to dispatch remotely would therefore
+ * permit unbounded ping-pong fan-out across two peers; a remote worker may
+ * still nest locally up to MAX_DELEGATION_DEPTH on its own node.
+ */
+export function assertRemoteDelegationAllowed(db: DB, threadId: string): void {
+  const depth = getDelegationDepth(db, threadId);
+  if (depth === 0) return;
+  const label = getThread(db, threadId)?.name ?? threadId.slice(0, 8);
+  throw Object.assign(
+    new Error(
+      `远程委派仅允许根编排会话发起：会话「${label}」已是第 ${depth} 层委派 Worker，不能再跨节点继续委派`,
+    ),
+    { statusCode: 429 },
+  );
+}
+
+/**
  * Delegate a bounded task to a managed worker thread (optionally reusing an
  * existing delegated worker for delta rework). Creates the child thread, wraps
  * the brief in delegation guardrails, records the graph dataflow, and
@@ -442,6 +543,9 @@ export async function delegateTask(
   if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
     throw Object.assign(new Error(`工作目录不存在或不是目录：${cwd}`), { statusCode: 400 });
   }
+  // F7-03: refuse recursion before ANY side effect (worker spawn, worktree,
+  // delegation row, graph edge) once the caller already sits at the depth cap.
+  assertDelegationDepthAllowed(db, callerThreadId);
   const mode: DelegationMode = input.mode === "read_only" ? "read_only" : "implement";
   const useWorktree = input.use_worktree === true;
   const caller = getThread(db, callerThreadId);
@@ -471,8 +575,11 @@ export async function delegateTask(
         { statusCode: 403 },
       );
     }
-    if (!existingRow && thread.kind !== "managed") {
-      throw Object.assign(new Error("只能复用托管（managed）或委派线程执行增量返工"), {
+    if (!existingRow && thread.origin !== "delegated") {
+      // F7-N8: without a delegation ledger row the target must at least be a
+      // delegated worker — otherwise an orchestrator could hijack an
+      // unrelated user primary thread by injecting a guarded prompt into it.
+      throw Object.assign(new Error("增量返工只能复用 delegate_task 创建的委派 Worker 线程"), {
         statusCode: 400,
       });
     }

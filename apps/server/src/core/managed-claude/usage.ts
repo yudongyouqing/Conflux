@@ -137,17 +137,41 @@ export function mergeContextUsage(
  * `total_cost_usd` the running session total, so the latest result wins.
  * Startup-error results can carry all-zero counters; those never overwrite a
  * real snapshot taken earlier in the session.
+ *
+ * With `preserveRequestOccupancy` (a multi-call tool-loop turn) `usage` is the
+ * SUM of that turn's requests, not window occupancy: keep the streamed
+ * per-request occupancy, refresh only window/cost/model, and accumulate the
+ * turn's total into `cumulative_tokens` across turns.
  */
 export function contextUsageFromResult(
   rec: Rec,
   prev: ThreadContextUsage | null,
   model: string | null,
   now: string,
+  opts?: { preserveRequestOccupancy?: boolean },
 ): ThreadContextUsage | null {
   const counters = readCounters(rec.usage);
   const cost = count(rec.total_cost_usd);
   if (!counters && cost === undefined) return null;
   const window = claudeContextWindow(rec.modelUsage, model) ?? prev?.context_window ?? null;
+  if (opts?.preserveRequestOccupancy && prev) {
+    const turnTotal = counters ? sumCounters(counters) : undefined;
+    const merged = mergeContextUsage(
+      prev,
+      {
+        total_tokens: prev.total_tokens,
+        context_window: window,
+        ...(cost !== undefined && cost > 0 ? { total_cost_usd: cost } : {}),
+        model,
+      },
+      now,
+    );
+    // `usage` is this turn's total (streaming-input sessions), so the session
+    // cumulative accumulates turn over turn rather than maxing.
+    const cumulative =
+      turnTotal !== undefined ? (prev.cumulative_tokens ?? 0) + turnTotal : prev.cumulative_tokens;
+    return cumulative !== undefined ? { ...merged, cumulative_tokens: cumulative } : merged;
+  }
   if (counters && sumCounters(counters) === 0 && (prev?.total_tokens ?? 0) > 0) {
     // Zeroed usage frame: only the cost and window are trustworthy.
     return mergeContextUsage(
@@ -258,7 +282,14 @@ export function contextUsageFromSdkQuery(
   return merged;
 }
 
-/** Normalize one `rate_limit_info` payload; null when it carries no usable status. */
+/**
+ * Normalize one `rate_limit_info` payload; null when it carries no usable status.
+ *
+ * `utilization` has been observed both as a 0-100 figure and as a 0..1
+ * fraction depending on CLI build: a value strictly between 0 and 1 reads as a
+ * fraction and is scaled to percent (1 decimal), while 0 and values >= 1 stay
+ * untouched so integer percentages never shift.
+ */
 export function rateLimitFromClaudeEvent(info: unknown): ThreadRateLimitInfo | null {
   if (!isRec(info)) return null;
   const status =
@@ -274,13 +305,19 @@ export function rateLimitFromClaudeEvent(info: unknown): ThreadRateLimitInfo | n
         ? resetsAt * 1000
         : resetsAt
       : null;
+  const scaledUtilization =
+    utilization !== undefined
+      ? utilization > 0 && utilization < 1
+        ? Math.min(100, Math.round(utilization * 1000) / 10)
+        : Math.min(100, utilization)
+      : null;
   return {
     status,
     rate_limit_type:
       typeof info.rateLimitType === "string" && info.rateLimitType
         ? info.rateLimitType
         : "primary",
-    utilization: utilization !== undefined ? Math.min(100, utilization) : null,
+    utilization: scaledUtilization,
     resets_at: resetsAtMs,
   };
 }
@@ -292,4 +329,138 @@ export function upsertRateLimit(
 ): ThreadRateLimitInfo[] {
   const kept = (list ?? []).filter((r) => r.rate_limit_type !== next.rate_limit_type);
   return [...kept, next].slice(-8);
+}
+
+/** Plan rate-limit facts extracted from a `usage_EXPERIMENTAL...` response. */
+export interface ClaudeUsageSummary {
+  rate_limits: ThreadRateLimitInfo[];
+  extra_usage: {
+    is_enabled: boolean;
+    monthly_limit: number | null;
+    used_credits: number | null;
+    utilization: number | null;
+    currency?: string | null;
+  } | null;
+  session_diff: { lines_added: number; lines_removed: number } | null;
+  /** claude.ai subscription type (`pro`, `max`, ...); null for API-key sessions. */
+  subscription_type: string | null;
+}
+
+/** Window length of each named rate-limit bucket the usage response reports. */
+const USAGE_WINDOW_MINS: Record<string, number> = {
+  five_hour: 300,
+  seven_day: 10080,
+  seven_day_sonnet: 10080,
+  seven_day_opus: 10080,
+  seven_day_oauth_apps: 10080,
+};
+
+function usageWindowStatus(utilization: number | null): ThreadRateLimitInfo["status"] {
+  if (utilization !== null && utilization >= 100) return "rejected";
+  if (utilization !== null && utilization >= 80) return "allowed_warning";
+  return "allowed";
+}
+
+/** ISO or epoch resets timestamp → epoch milliseconds; null when unparseable. */
+function usageResetsAt(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function slugifyModelBucket(name: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug || "model";
+}
+
+/**
+ * Pure projection of one `SDKControlGetUsageResponse` (the CLI's experimental
+ * `/usage` data) onto the shared account shapes. Null when the response carries
+ * none of the plan-usage facts; every sub-extraction is independently optional.
+ */
+export function normalizeClaudeUsageResponse(raw: unknown): ClaudeUsageSummary | null {
+  if (!isRec(raw)) return null;
+  const limits = isRec(raw.rate_limits) ? raw.rate_limits : null;
+  const rateLimits: ThreadRateLimitInfo[] = [];
+  if (limits) {
+    for (const [bucket, windowMins] of Object.entries(USAGE_WINDOW_MINS)) {
+      const win = isRec(limits[bucket]) ? limits[bucket] : null;
+      if (!win) continue;
+      const utilization = count(win.utilization_precise ?? win.utilization) ?? null;
+      if (utilization === null && usageResetsAt(win.resets_at) === null) continue;
+      rateLimits.push({
+        status: usageWindowStatus(utilization),
+        rate_limit_type: bucket,
+        utilization,
+        resets_at: usageResetsAt(win.resets_at),
+        window_duration_mins: windowMins,
+      });
+    }
+    const scoped = Array.isArray(limits.model_scoped) ? limits.model_scoped : [];
+    for (const entry of scoped.slice(0, 16)) {
+      if (!isRec(entry)) continue;
+      const displayName =
+        typeof entry.display_name === "string" && entry.display_name.trim()
+          ? entry.display_name.trim().slice(0, 80)
+          : "";
+      if (!displayName) continue;
+      const utilization = count(entry.utilization_precise ?? entry.utilization) ?? null;
+      if (utilization === null && usageResetsAt(entry.resets_at) === null) continue;
+      rateLimits.push({
+        status: usageWindowStatus(utilization),
+        rate_limit_type: `model_scoped:${slugifyModelBucket(displayName)}`,
+        utilization,
+        resets_at: usageResetsAt(entry.resets_at),
+        window_duration_mins: 10080,
+        label: displayName,
+      });
+    }
+  }
+
+  let extraUsage: ClaudeUsageSummary["extra_usage"] = null;
+  const extra = limits && isRec(limits.extra_usage) ? limits.extra_usage : null;
+  if (extra) {
+    extraUsage = {
+      is_enabled: extra.is_enabled === true,
+      monthly_limit: count(extra.monthly_limit) ?? null,
+      used_credits: count(extra.used_credits) ?? null,
+      utilization: count(extra.utilization) ?? null,
+      ...(typeof extra.currency === "string" && extra.currency
+        ? { currency: extra.currency.slice(0, 8) }
+        : {}),
+    };
+  }
+
+  let sessionDiff: ClaudeUsageSummary["session_diff"] = null;
+  const session = isRec(raw.session) ? raw.session : null;
+  const added = session ? count(session.total_lines_added) : undefined;
+  const removed = session ? count(session.total_lines_removed) : undefined;
+  if (added !== undefined || removed !== undefined) {
+    sessionDiff = { lines_added: added ?? 0, lines_removed: removed ?? 0 };
+  }
+
+  const subscriptionType =
+    typeof raw.subscription_type === "string" && raw.subscription_type.trim()
+      ? raw.subscription_type.trim().slice(0, 32)
+      : null;
+
+  if (
+    rateLimits.length === 0 &&
+    !extraUsage &&
+    !sessionDiff &&
+    subscriptionType === null
+  ) {
+    return null;
+  }
+  return {
+    rate_limits: rateLimits,
+    extra_usage: extraUsage,
+    session_diff: sessionDiff,
+    subscription_type: subscriptionType,
+  };
 }

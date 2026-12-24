@@ -21,12 +21,14 @@ import {
   type ProjectFileMatch,
   type PromptAttachment,
   type RuntimeId,
+  type SlashCommandItem,
   type ThreadApproval,
   type ThreadCheckpoint,
   type ThreadEvent,
   type ThreadRewindFilesResponse,
   type ThreadTranscriptResponse,
   type TranscriptItem,
+  type WorkspaceTreeResponse,
 } from "@conflux/shared";
 import {
   AlertTriangle,
@@ -59,8 +61,14 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
+  buildCodexSkillOptions,
+  collectCodexTurnSkills,
+  extractDollarSkillTrigger,
+  filterCodexSkillOptions,
+  insertDollarSkillToken,
+} from "../codex-skills";
+import {
   activeStreams,
-  clearLiveOverlay,
   clearPromptSuggestion,
   useLiveOverlay,
   useLiveOverlaySelector,
@@ -73,6 +81,7 @@ import {
   useThreadTranscript,
 } from "../hooks";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { ModalShell } from "./ModalShell";
 import { ApprovalCard, type ResolveApprovalParams } from "./ApprovalCard";
 import { ElicitationCard } from "./ElicitationCard";
 import {
@@ -91,6 +100,7 @@ import { ComposerControlHub, type ComposerHubTab } from "./ComposerControlHub";
 import { ContextUsagePopover } from "./ContextUsagePopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { LiveActivityDock } from "./LiveActivityDock";
+import { PeerReplyDock } from "./PeerReplyDock";
 import { RuntimeMcpPopover } from "./RuntimeMcpPopover";
 import { SubagentsPopover } from "./SubagentsPopover";
 import { MarkdownText } from "./MarkdownText";
@@ -109,6 +119,10 @@ interface AgentWorkbenchProps {
   forkModalOpen: boolean;
   onSetForkModalOpen: (open: boolean) => void;
   onCheckpointRollback?: (checkpointId: number) => Promise<void>;
+  /** Intercepts `/btw <question>` to answer a read-only side question without interrupting the main turn. */
+  onAskSideQuestion?: (question: string) => void;
+  /** Optional floating slot rendered directly above the bottom composer (e.g., `/btw` card). */
+  composerTopSlot?: React.ReactNode;
   hidden?: boolean;
 }
 
@@ -1141,7 +1155,7 @@ const TranscriptView = memo(function TranscriptView({
   if (items.length === 0) {
     return (
       <div data-testid="transcript-empty" className="py-12 text-center text-xs text-ink-faint">
-        该会话暂无可展示的对话记录（transcript 为空或尚未写入），运行中的输出会实时追加到这里。
+        还没有对话记录
       </div>
     );
   }
@@ -1195,7 +1209,7 @@ const TranscriptView = memo(function TranscriptView({
       return (
         <CopyableTextRow text={item.text} onCopy={onCopyItem}>
           <div className="flex justify-end">
-            <div className="max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+            <div className="cfx-skin-msg-user max-w-[82%] rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
               <MarkdownText>{item.text}</MarkdownText>
             </div>
           </div>
@@ -1204,7 +1218,7 @@ const TranscriptView = memo(function TranscriptView({
     }
     return (
       <CopyableTextRow text={item.text} onCopy={onCopyItem}>
-        <div className="space-y-1.5">
+        <div className="cfx-skin-msg-assistant space-y-1.5">
           <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
             <RuntimeGlyph runtime={runtime} size={13} />
             <span className="font-medium text-ink-muted">{runtimeBaseLabel(runtime)}</span>
@@ -1291,9 +1305,10 @@ function PeerCallCard({
             <button
               type="button"
               data-testid={`peer-call-jump-${call.id}`}
+              aria-label={`跳转到 ${partnerName}`}
               title={`跳转到 ${partnerName}`}
               onClick={() => onSelectThread(partnerId)}
-              className="inline-flex h-6 items-center gap-0.5 rounded px-1.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
             >
               <ArrowUpRight className="h-3 w-3" />
             </button>
@@ -1302,7 +1317,7 @@ function PeerCallCard({
             <button
               type="button"
               onClick={onOpenGraph}
-              className="rounded px-1.5 py-0.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
+              className="inline-flex h-6 items-center rounded px-1.5 text-2xs text-ink-muted opacity-70 transition-opacity hover:bg-tile-hover hover:text-ink group-hover:opacity-100 focus:opacity-100"
             >
               图谱
             </button>
@@ -1395,9 +1410,10 @@ function LiveStreamTail({
   useEffect(() => {
     if (!autoScroll || newestLength === 0) return;
     const el = scrollEndRef.current;
-    // Follow the stream only while the reader is already at the bottom.
+    // Pin immediately on high-frequency streaming deltas: smooth scroll
+    // animations cancel each other at 50ms intervals and can trip onScroll.
     if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "end" });
+      el.scrollIntoView({ behavior: "auto", block: "end" });
     }
   }, [newestLength, streams.length, autoScroll, scrollEndRef]);
 
@@ -1532,7 +1548,7 @@ function RewindFilesControl({
       >
         <div className="text-[13.5px] font-semibold text-ink">回滚文件到快照 #{checkpointId} 之前</div>
         <p className="mt-1 text-2xs leading-relaxed text-ink-muted">
-          把这次消息之后改动的文件恢复到发送前的版本。对话内容保持不变。
+          恢复此次消息之后修改的文件，对话保留不变。
         </p>
 
         {phase === "preview" && (
@@ -1554,7 +1570,10 @@ function RewindFilesControl({
               )}
             </div>
             {files.length > 0 && (
-              <ul className="mt-2 max-h-28 space-y-0.5 overflow-y-auto" data-testid="rewind-preview-files">
+              <ul
+                className="mt-2 max-h-28 space-y-0.5 overflow-y-auto overscroll-contain"
+                data-testid="rewind-preview-files"
+              >
                 {files.slice(0, 8).map((file) => (
                   <li key={file} className="truncate font-mono text-2xs text-ink-muted" title={file}>
                     {file}
@@ -1603,6 +1622,9 @@ function RewindFilesControl({
   );
 }
 
+/** One-shot notices carried across a takeover jump to a freshly created thread (survives remounts). */
+const pendingThreadNotices = new Map<string, string>();
+
 const PRIMARY_FORK_RUNTIMES: RuntimeId[] = ["antigravity", "claude", "codex"];
 
 export function AgentWorkbench({
@@ -1615,6 +1637,8 @@ export function AgentWorkbench({
   onOpenGraph,
   forkModalOpen,
   onSetForkModalOpen,
+  onAskSideQuestion,
+  composerTopSlot,
   hidden = false,
 }: AgentWorkbenchProps) {
   const qc = useQueryClient();
@@ -1639,14 +1663,20 @@ export function AgentWorkbench({
     pendingAttachmentsRef.current = pendingAttachments;
   }, [pendingAttachments]);
 
-  // @ project file search autocomplete
+  // @ project file + online peer Agent autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atMatches, setAtMatches] = useState<ProjectFileMatch[]>([]);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
+  const [peerTargetId, setPeerTargetId] = useState<string | null>(null);
+  const [attachPeerDiff, setAttachPeerDiff] = useState(false);
 
   // / slash command & skills autocomplete (two-step Enter: first inserts, second executes)
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+
+  // $ Codex native skill autocomplete (anywhere in prompt, sends UserInput { type: "skill" })
+  const [dollarSkillQuery, setDollarSkillQuery] = useState<string | null>(null);
+  const [dollarSkillActiveIdx, setDollarSkillActiveIdx] = useState(0);
 
   // Fork & Handoff modal state
   const [forkRuntime, setForkRuntime] = useState<RuntimeId>("claude");
@@ -1677,9 +1707,19 @@ export function AgentWorkbench({
     setPastedTexts([]);
     setHubOpenReq(null);
     setActionError(null);
-    setActionNotice(null);
+    const pendingNotice = pendingThreadNotices.get(threadId);
+    if (pendingNotice) {
+      pendingThreadNotices.delete(threadId);
+      setActionNotice(pendingNotice);
+    } else {
+      setActionNotice(null);
+    }
     setSlashQuery(null);
+    setDollarSkillQuery(null);
+    setDollarSkillActiveIdx(0);
     setAtQuery(null);
+    setPeerTargetId(null);
+    setAttachPeerDiff(false);
   }, [threadId]);
 
   // Stable identity so the memoized TranscriptView skips re-rendering on
@@ -1697,6 +1737,7 @@ export function AgentWorkbench({
   const timelineRef = useRef<HTMLDivElement>(null);
   const modelSelectRef = useRef<HTMLButtonElement>(null);
   const slashPopoverRef = useRef<HTMLDivElement>(null);
+  const dollarSkillPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
   // Use the already-loaded thread entry from `allThreads` immediately on switch
@@ -1753,7 +1794,6 @@ export function AgentWorkbench({
     return () => {
       for (const item of pendingAttachmentsRef.current) revokePreviewUrl(item.previewUrl);
       pendingAttachmentsRef.current = [];
-      clearLiveOverlay(threadId);
     };
   }, [threadId]);
 
@@ -1762,6 +1802,12 @@ export function AgentWorkbench({
     const active = slashPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
     active?.scrollIntoView?.({ block: "nearest" });
   }, [slashQuery, slashActiveIdx]);
+
+  useEffect(() => {
+    if (dollarSkillQuery === null) return;
+    const active = dollarSkillPopoverRef.current?.querySelector<HTMLElement>('[data-active="true"]');
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [dollarSkillQuery, dollarSkillActiveIdx]);
 
   useEffect(() => {
     if (atQuery === null) return;
@@ -1792,6 +1838,11 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
+    // Anchor the page to the file generation it was requested from: if the
+    // transcript is rotated/re-tailed while this fetch is in flight, the cache
+    // cursor drops below this mark and prepending would splice unrelated
+    // history into the new file's items.
+    const cursorAtFetch = current.next_cursor;
     const el = timelineRef.current;
     const prevScrollHeight = el?.scrollHeight ?? 0;
     const prevScrollTop = el?.scrollTop ?? 0;
@@ -1801,6 +1852,7 @@ export function AgentWorkbench({
       const older = await api.getThreadTranscriptBefore(threadId, before, 200);
       qc.setQueryData<ThreadTranscriptResponse>(["thread-transcript", threadId], (prev) => {
         if (!prev) return older;
+        if (prev.next_cursor < cursorAtFetch) return prev;
         const seen = new Set(prev.items.map((i) => i.id));
         const prepended = older.items.filter((i) => !seen.has(i.id));
         return {
@@ -1925,7 +1977,20 @@ export function AgentWorkbench({
 
   const slashMatches = useMemo(() => {
     if (slashQuery === null) return [];
-    const list = commandsQuery.data?.commands ?? [];
+    const rawList = commandsQuery.data?.commands ?? [];
+    const hasBtw = rawList.some((c) => c.name.toLowerCase() === "btw");
+    const list =
+      onAskSideQuestion && !hasBtw
+        ? [
+            {
+              name: "btw",
+              description: "只读旁路提问（不打断当前回合，不写入主对话）",
+              argument_hint: "<问题>",
+              source: "host" as const,
+            },
+            ...rawList,
+          ]
+        : rawList;
     const needle = slashQuery.trim().toLowerCase();
     if (!needle) return list;
     const rank = (cmd: (typeof list)[number]) => {
@@ -1941,7 +2006,26 @@ export function AgentWorkbench({
       .filter((entry) => entry.score < 99)
       .sort((a, b) => a.score - b.score)
       .map((entry) => entry.cmd);
-  }, [commandsQuery.data?.commands, slashQuery]);
+  }, [commandsQuery.data?.commands, onAskSideQuestion, slashQuery]);
+
+  const codexSkillOptions = useMemo(
+    () =>
+      thread?.runtime === "codex"
+        ? buildCodexSkillOptions(commandsQuery.data?.commands ?? [])
+        : [],
+    [commandsQuery.data?.commands, thread?.runtime],
+  );
+
+  const dollarSkillMatches = useMemo(() => {
+    if (dollarSkillQuery === null || thread?.runtime !== "codex") return [];
+    return filterCodexSkillOptions(codexSkillOptions, dollarSkillQuery);
+  }, [codexSkillOptions, dollarSkillQuery, thread?.runtime]);
+
+  useEffect(() => {
+    if (dollarSkillActiveIdx >= dollarSkillMatches.length) {
+      setDollarSkillActiveIdx(0);
+    }
+  }, [dollarSkillActiveIdx, dollarSkillMatches.length]);
 
   const handlePromptChange = (val: string) => {
     setPrompt(val);
@@ -1949,10 +2033,21 @@ export function AgentWorkbench({
     if (slashMatch) {
       setSlashQuery(slashMatch[1]);
       setSlashActiveIdx(0);
+      setDollarSkillQuery(null);
       setAtQuery(null);
       return;
     }
     setSlashQuery(null);
+    if (thread?.runtime === "codex") {
+      const dollarMatch = extractDollarSkillTrigger(val);
+      if (dollarMatch !== null) {
+        setDollarSkillQuery(dollarMatch);
+        setDollarSkillActiveIdx(0);
+        setAtQuery(null);
+        return;
+      }
+    }
+    setDollarSkillQuery(null);
     const match = /(?:^|\s)@([^\s@]*)$/.exec(val);
     if (match) {
       setAtQuery(match[1]);
@@ -1961,12 +2056,76 @@ export function AgentWorkbench({
     }
   };
 
-  const insertSlashCommand = (cmdName: string) => {
-    // First Enter/Tab/click strictly inserts `/cmd ` and closes the popover;
-    // pressing Enter a second time executes to prevent accidental misfires.
-    setPrompt(`/${cmdName} `);
+  const insertSlashCommand = (cmd: Pick<SlashCommandItem, "name" | "source" | "skill_path">) => {
+    // First Enter/Tab/click strictly inserts `/cmd ` (or `$skill ` on Codex) and
+    // closes the popover; pressing Enter a second time executes to prevent accidental misfires.
+    const prefix =
+      thread?.runtime === "codex" && cmd.source === "skill" && cmd.skill_path ? "$" : "/";
+    setPrompt(`${prefix}${cmd.name} `);
     setSlashQuery(null);
     setSlashActiveIdx(0);
+    textareaRef.current?.focus();
+  };
+
+  const insertDollarSkill = (skillName: string) => {
+    setPrompt((prev) => insertDollarSkillToken(prev, skillName));
+    setDollarSkillQuery(null);
+    setDollarSkillActiveIdx(0);
+    textareaRef.current?.focus();
+  };
+
+  const onlinePeers = useMemo(
+    () =>
+      allThreads.filter(
+        (t) =>
+          t.id !== threadId &&
+          t.live === true &&
+          t.state !== "stopped" &&
+          t.lock?.reason !== "remote_disconnected",
+      ),
+    [allThreads, threadId],
+  );
+
+  const peerTarget = useMemo(
+    () => (peerTargetId ? (allThreads.find((t) => t.id === peerTargetId) ?? null) : null),
+    [allThreads, peerTargetId],
+  );
+
+  const atPeerMatches = useMemo(() => {
+    if (atQuery === null) return [];
+    const needle = atQuery.trim().toLowerCase();
+    const matched = needle
+      ? onlinePeers.filter(
+          (p) =>
+            p.name.toLowerCase().includes(needle) ||
+            (p.host ?? "").toLowerCase().includes(needle) ||
+            p.runtime.toLowerCase().includes(needle) ||
+            (p.worktree_branch ?? "").toLowerCase().includes(needle),
+        )
+      : onlinePeers;
+    return matched.slice(0, 6);
+  }, [atQuery, onlinePeers]);
+
+  const atItems = useMemo(
+    () => [
+      ...atPeerMatches.map((peer) => ({ kind: "peer" as const, peer })),
+      ...atMatches.map((file, fileIdx) => ({ kind: "file" as const, file, fileIdx })),
+    ],
+    [atPeerMatches, atMatches],
+  );
+
+  useEffect(() => {
+    if (atActiveIdx >= atItems.length) {
+      setAtActiveIdx(0);
+    }
+  }, [atActiveIdx, atItems.length]);
+
+  const selectAtPeer = (peer: AgentThread) => {
+    setPrompt((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, "$1"));
+    setPeerTargetId(peer.id);
+    setAtQuery(null);
+    setAtMatches([]);
+    setAtActiveIdx(0);
     textareaRef.current?.focus();
   };
 
@@ -1974,7 +2133,51 @@ export function AgentWorkbench({
     setPrompt((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, `$1@${filePath} `));
     setAtQuery(null);
     setAtMatches([]);
+    setAtActiveIdx(0);
     textareaRef.current?.focus();
+  };
+
+  const formatPeerReplyForPrompt = (call: Message, partnerName: string) =>
+    `[同伴 @${partnerName} 的回复]\n原问题：${call.question}\n\n${call.reply ?? ""}`;
+
+  const handleInjectPeerReplyDirect = async (call: Message, partnerName: string) => {
+    setActionError(null);
+    try {
+      const formatted = formatPeerReplyForPrompt(call, partnerName);
+      await api.sendPrompt(threadId, { prompt: formatted, delivery_mode: "queue" });
+      setActionNotice(`已将 @${partnerName} 的回复投入对话`);
+      invalidateThread();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleFillPeerReply = (call: Message, partnerName: string) => {
+    const formatted = formatPeerReplyForPrompt(call, partnerName);
+    setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${formatted}` : formatted));
+    textareaRef.current?.focus();
+  };
+
+  const handleApprovePeerCall = async (callId: number) => {
+    setActionError(null);
+    try {
+      await api.approveMeshCall(callId);
+      void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+      void qc.invalidateQueries({ queryKey: ["graph"] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleHangupPeerCall = async (callId: number) => {
+    setActionError(null);
+    try {
+      await api.hangupMeshCall(callId);
+      void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+      void qc.invalidateQueries({ queryKey: ["graph"] });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const addAttachmentFiles = (files: File[]) => {
@@ -2021,10 +2224,57 @@ export function AgentWorkbench({
     setSending(true);
     setActionError(null);
     try {
+      // Way 1 Direct @Peer Edge Dispatch: route directly to the chosen peer
+      // (local or remote Tailscale) via POST /mesh/calls without burning a
+      // turn on the current thread's LLM.
+      if (peerTarget) {
+        let contextPayload: string | null = null;
+        if (attachPeerDiff) {
+          try {
+            const diffRes = await api.getGitDiff(targetThreadId);
+            const rawDiff = (diffRes.diff ?? "").trim();
+            if (rawDiff) {
+              contextPayload = rawDiff.length > 16_000 ? `${rawDiff.slice(0, 16_000)}\n... [truncated]` : rawDiff;
+            }
+          } catch {
+            // Non-git or unavailable diff: proceed with the direct call text.
+          }
+        }
+        const callRes = await api.createMeshCall({
+          from_thread: targetThreadId,
+          to_thread: peerTarget.id,
+          question: trimmed,
+          context: contextPayload,
+        });
+        if (activeThreadIdRef.current === targetThreadId) {
+          setPastedTexts([]);
+          setPrompt("");
+          setDollarSkillQuery(null);
+          setAtQuery(null);
+          setPeerTargetId(null);
+          setAttachPeerDiff(false);
+        }
+        void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
+        void qc.invalidateQueries({ queryKey: ["graph"] });
+        void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+        setActionNotice(
+          callRes.message.status === "awaiting_approval"
+            ? `已直连呼叫 @${peerTarget.name}，等待放行`
+            : `已直连呼叫 @${peerTarget.name}，边数据流已建立`,
+        );
+        return;
+      }
+
       const slashExec = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
       if (slashExec) {
         const cmdName = slashExec[1].toLowerCase();
         const cmdArgs = (slashExec[2] ?? "").trim();
+        if (cmdName === "btw" && onAskSideQuestion) {
+          setPrompt("");
+          setSlashQuery(null);
+          onAskSideQuestion(cmdArgs);
+          return;
+        }
         if (cmdName === "export") {
           setPrompt("");
           setSlashQuery(null);
@@ -2106,27 +2356,15 @@ export function AgentWorkbench({
         }
       }
 
-      if (thread?.kind === "external") {
-        if (thread.origin === "observed") {
-          // Locally discovered sessions follow the saved takeover preference:
-          // in-place resume (default) or an isolated worktree fork.
-          const res = await api.takeoverThread(threadId, {
-            prompt: trimmed,
-            mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
-          });
-          setActionNotice(
-            res.mode === "worktree_fork"
-              ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
-              : "已在原目录恢复原会话执行，执行期间保持锁定",
-          );
-          if (res.mode === "worktree_fork") onSelectThread(res.thread.id);
-        } else {
-          await api.createMeshCall({ to_thread: threadId, question: trimmed });
-          setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
-        }
-      } else if (mode === "steer") {
-        await api.steerThread(threadId, trimmed);
-      } else {
+      // Shared queue delivery: uploads attachments, resolves native Codex
+      // $skill references, and posts the prompt as a queued turn. The steer
+      // fallback reuses it so a rejected steer degrades to the exact same
+      // submission a plain queued send would have produced.
+      const deliverQueuedTurn = async (queueMode: ManagedDeliveryMode) => {
+        const turnSkills =
+          thread?.runtime === "codex"
+            ? collectCodexTurnSkills(trimmed, codexSkillOptions)
+            : [];
         if (attachmentsToSend.length > 0) {
           // Upload each image first; the prompt then carries only the stored
           // references, so the image bytes are sent exactly once.
@@ -2143,8 +2381,9 @@ export function AgentWorkbench({
             }
             await api.sendPrompt(targetThreadId, {
               prompt: trimmed,
-              delivery_mode: mode,
+              delivery_mode: queueMode,
               attachments: uploaded,
+              ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
             });
           } catch (err) {
             // Nothing was sent, so the uploads are orphans on the server: release them.
@@ -2155,8 +2394,57 @@ export function AgentWorkbench({
             throw err;
           }
         } else {
-          await api.sendPrompt(targetThreadId, { prompt: trimmed, delivery_mode: mode });
+          await api.sendPrompt(targetThreadId, {
+            prompt: trimmed,
+            delivery_mode: queueMode,
+            ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
+          });
         }
+      };
+
+      if (thread?.kind === "external") {
+        if (thread.origin === "observed") {
+          // Locally discovered sessions follow the saved takeover preference:
+          // in-place resume (default) or an isolated worktree fork.
+          const res = await api.takeoverThread(threadId, {
+            prompt: trimmed,
+            mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
+          });
+          const switchedToNewThread = res.mode === "worktree_fork" || res.thread.id !== threadId;
+          const notice = res.fallback_reason
+            ? res.fallback_reason
+            : res.mode === "worktree_fork"
+              ? `已在独立 Worktree 创建新会话「${res.thread.name}」`
+              : switchedToNewThread
+                ? `已切换为托管会话「${res.thread.name}」继续执行`
+                : "已在原目录恢复原会话执行，执行期间保持锁定";
+          if (switchedToNewThread) {
+            pendingThreadNotices.set(res.thread.id, notice);
+            qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) => {
+              if (!prev) return prev;
+              if (prev.threads.some((t) => t.id === res.thread.id)) return prev;
+              return { ...prev, threads: [res.thread, ...prev.threads] };
+            });
+            void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+            onSelectThread(res.thread.id);
+          } else {
+            setActionNotice(notice);
+          }
+        } else {
+          await api.createMeshCall({ to_thread: threadId, question: trimmed });
+          setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
+        }
+      } else if (mode === "steer") {
+        // The active turn can end between render and this request; the server
+        // then answers { accepted: false } without consuming the text. Fall
+        // back to a queued turn so the submission is never dropped.
+        const steerRes = await api.steerThread(targetThreadId, trimmed);
+        if (!steerRes.accepted) {
+          await deliverQueuedTurn("queue");
+          setActionNotice("本轮已结束，消息已加入下一轮队列");
+        }
+      } else {
+        await deliverQueuedTurn(mode);
       }
       const sentIds = new Set(attachmentsToSend.map((item) => item.localId));
       for (const item of attachmentsToSend) revokePreviewUrl(item.previewUrl);
@@ -2164,6 +2452,7 @@ export function AgentWorkbench({
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
         setPastedTexts([]);
         setPrompt("");
+        setDollarSkillQuery(null);
         setAtQuery(null);
       }
       invalidateThread();
@@ -2374,7 +2663,7 @@ export function AgentWorkbench({
     <>
       <div
         data-testid="agent-workbench"
-        className={hidden ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
+        className={hidden ? "hidden" : "cfx-skin-workbench flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
       >
       {/* Transient feedback banner (only when needed) */}
       {(actionError || actionNotice) && (
@@ -2408,7 +2697,8 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Spacious 100%-wide execution stream */}
+      {/* Spacious 100%-wide execution stream + bottom-right peer collaboration dock */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={timelineRef}
         tabIndex={0}
@@ -2589,7 +2879,7 @@ export function AgentWorkbench({
                   )}
                   <div className="ml-auto flex max-w-[82%] flex-col items-end" data-testid="timeline-user-bubble">
                     {!isSteer && <UserAttachmentThumbs attachments={sentAttachments(item.payload)} />}
-                    <div className="rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
+                    <div className="cfx-skin-msg-user rounded-[20px] bg-elev px-4 py-2.5 text-[14px] leading-relaxed text-ink">
                       {isSteer && (
                         <div className="mb-1 text-2xs font-medium text-warning">Steer 实时纠偏</div>
                       )}
@@ -2610,7 +2900,7 @@ export function AgentWorkbench({
 
             if (item.kind === "text") {
               return (
-                <div key={item.key} className="space-y-1.5">
+                <div key={item.key} className="cfx-skin-msg-assistant space-y-1.5">
                   <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
                     <RuntimeGlyph runtime={thread.runtime} size={13} />
                     <span className="font-medium text-ink-muted">{thread.name}</span>
@@ -2728,37 +3018,57 @@ export function AgentWorkbench({
         )}
       </div>
 
+      <PeerReplyDock
+        threadId={threadId}
+        peerCalls={peerCalls}
+        allThreads={allThreads}
+        canInjectDirect={Boolean(thread && thread.kind === "managed" && !composerLocked)}
+        onInjectDirect={handleInjectPeerReplyDirect}
+        onFillComposer={handleFillPeerReply}
+        onSelectThread={onSelectThread}
+        onOpenGraph={onOpenGraph}
+        onApproveCall={handleApprovePeerCall}
+        onHangupCall={handleHangupPeerCall}
+      />
+      </div>
+
       {/* Unified execution lock: local or remote, input freezes while running */}
       {sessionLocked && thread && (
         <div
           data-testid="session-lock-banner"
-          className="cfx-glass flex shrink-0 items-center gap-2 border-t border-warning/40 px-5 py-2 lg:px-8"
+          className="shrink-0 border-t border-line/70 bg-paper/90 px-4 py-1.5 lg:px-8"
         >
-          <Lock className="h-3.5 w-3.5 shrink-0 animate-pulse text-warning" />
-          <span className="min-w-0 flex-1 truncate text-xs text-warning">
-            {thread.lock?.reason === "remote_disconnected"
-              ? "远程节点连接中断/重连中，屏幕已保护性锁定，恢复后自动同步"
-              : thread.lock?.reason === "waiting_user_input"
-                ? `该会话正在 ${thread.lock?.host || thread.host} 上等待你的选项/输入，屏幕已锁定，完成选择后自动解锁`
-                : `该会话正在 ${thread.lock?.host || thread.host} 上运行中，屏幕已锁定，待本轮结束后自动解锁`}
-            {thread.lock?.source && (
-              <span className="ml-1.5 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs">
-                {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
-              </span>
+          <div className="mx-auto flex max-w-[760px] items-center gap-2">
+            <Lock
+              className={`h-3 w-3 shrink-0 ${
+                thread.lock?.reason === "remote_disconnected" ? "text-warning" : "text-ink-faint"
+              }`}
+            />
+            <span className="min-w-0 flex-1 truncate text-2xs text-ink-muted">
+              {thread.lock?.reason === "remote_disconnected"
+                ? "远程节点已断线，当前为只读锁定"
+                : thread.lock?.reason === "waiting_user_input"
+                  ? `${thread.lock?.host || thread.host} 上等待你的选项/输入（已锁定）`
+                  : `${thread.lock?.host || thread.host} 上运行中（已锁定）`}
+              {thread.lock?.source && (
+                <span className="ml-1.5 rounded bg-tile px-1.5 py-0.5 font-mono text-2xs text-ink-faint">
+                  {LOCK_SOURCE_LABELS[thread.lock.source] ?? thread.lock.source}
+                </span>
+              )}
+            </span>
+            {thread.lock?.reason !== "remote_disconnected" && (
+              <button
+                type="button"
+                data-testid="lock-worktree-fork-btn"
+                disabled={sending}
+                onClick={() => void handleWorktreeFork()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line/70 bg-elev/80 px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+              >
+                <GitBranch className="h-3 w-3" />
+                Worktree 分叉
+              </button>
             )}
-          </span>
-          {thread.lock?.reason !== "remote_disconnected" && (
-            <button
-              type="button"
-              data-testid="lock-worktree-fork-btn"
-              disabled={sending}
-              onClick={() => void handleWorktreeFork()}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-warning/40 px-2 text-2xs font-medium text-warning transition-colors hover:bg-warning-soft disabled:opacity-50"
-            >
-              <GitBranch className="h-3 w-3" />
-              改用 Worktree 新开分支会话
-            </button>
-          )}
+          </div>
         </div>
       )}
 
@@ -2822,8 +3132,9 @@ export function AgentWorkbench({
       />
 
       {/* Floating ChatGPT / Antigravity Bottom Composer */}
-      <div className="shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
+      <div className="cfx-skin-composer-dock shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
+          {composerTopSlot}
           {/* Predicted next prompt: one click seeds the composer */}
           {promptSuggestion && !composerLocked && (
             <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">
@@ -2854,7 +3165,7 @@ export function AgentWorkbench({
                   type="button"
                   data-testid={`slash-cmd-option-${cmd.name}`}
                   data-active={idx === slashActiveIdx ? "true" : undefined}
-                  onClick={() => insertSlashCommand(cmd.name)}
+                  onClick={() => insertSlashCommand(cmd)}
                   className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
                     idx === slashActiveIdx
                       ? "bg-tile-active text-ink"
@@ -2863,7 +3174,11 @@ export function AgentWorkbench({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 font-mono">
-                      <span className="font-semibold text-ink">/{cmd.name}</span>
+                      <span className="font-semibold text-ink">
+                        {thread.runtime === "codex" && cmd.source === "skill" && cmd.skill_path
+                          ? `$${cmd.name}`
+                          : `/${cmd.name}`}
+                      </span>
                       {cmd.argument_hint && (
                         <span className="text-2xs text-ink-faint">{cmd.argument_hint}</span>
                       )}
@@ -2896,29 +3211,121 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {atQuery !== null && atMatches.length > 0 && (
+          {dollarSkillQuery !== null && dollarSkillMatches.length > 0 && (
+            <div
+              ref={dollarSkillPopoverRef}
+              data-testid="codex-skill-popover"
+              className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
+            >
+              {dollarSkillMatches.map((skill, idx) => (
+                <button
+                  key={`${skill.name}-${skill.path}`}
+                  type="button"
+                  data-testid={`codex-skill-option-${skill.name}`}
+                  data-active={idx === dollarSkillActiveIdx ? "true" : undefined}
+                  onClick={() => insertDollarSkill(skill.name)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    idx === dollarSkillActiveIdx
+                      ? "bg-tile-active text-ink"
+                      : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <span className="font-semibold text-ink">${skill.name}</span>
+                    </div>
+                    <div className="truncate text-2xs text-ink-faint">{skill.description}</div>
+                  </div>
+                  <span className="shrink-0 rounded bg-info-soft px-1.5 py-0.2 font-mono text-2xs text-info">
+                    {skill.scope === "project" ? "项目 Skill" : "Skill"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {atQuery !== null && atItems.length > 0 && (
             <div
               ref={atPopoverRef}
               data-testid="at-file-popover"
-              className="cfx-glass mb-1.5 max-h-48 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
+              className="cfx-glass mb-1.5 max-h-56 overflow-y-auto overscroll-contain rounded-lg border border-line-strong p-1"
             >
-              {atMatches.map((file, idx) => (
-                <button
-                  key={file.path}
-                  type="button"
-                  data-testid={`at-file-option-${idx}`}
-                  data-active={idx === atActiveIdx ? "true" : undefined}
-                  onClick={() => insertAtFile(file.path)}
-                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-xs transition-colors ${
-                    idx === atActiveIdx
-                      ? "bg-tile-active text-ink"
-                      : "text-ink-muted hover:bg-tile-hover"
-                  }`}
-                >
-                  <FileCode2 className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-                  <span className="truncate">{file.path}</span>
-                </button>
-              ))}
+              {atPeerMatches.length > 0 && (
+                <div>
+                  <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">
+                    在线 Agent（直连建边）
+                  </div>
+                  {atPeerMatches.map((peer, idx) => {
+                    const isRemote = Boolean(peer.remote_node_id || peer.id.startsWith("remote::"));
+                    const active = idx === atActiveIdx;
+                    return (
+                      <button
+                        key={peer.id}
+                        type="button"
+                        data-testid={`at-peer-option-${peer.id}`}
+                        data-active={active ? "true" : undefined}
+                        onClick={() => selectAtPeer(peer)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
+                          active ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <RuntimeGlyph runtime={peer.runtime} size={13} className="shrink-0" />
+                          <span className="truncate font-medium text-ink">@{peer.name}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {peer.incoming_call_mode === "dnd" && (
+                            <span className="rounded bg-danger-soft px-1.5 py-0.2 text-2xs text-danger">
+                              免打扰
+                            </span>
+                          )}
+                          {peer.incoming_call_mode === "ask" && (
+                            <span className="rounded bg-warning-soft px-1.5 py-0.2 text-2xs text-warning">
+                              需放行
+                            </span>
+                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.2 font-mono text-2xs ${
+                              isRemote ? "bg-info-soft text-info" : "bg-tile text-ink-faint"
+                            }`}
+                          >
+                            {isRemote ? `远程 · ${peer.host}` : "本机"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {atMatches.length > 0 && (
+                <div className={atPeerMatches.length > 0 ? "mt-1 border-t border-line pt-1" : ""}>
+                  {atPeerMatches.length > 0 && (
+                    <div className="px-2 py-1 text-2xs font-semibold text-ink-faint">项目文件</div>
+                  )}
+                  {atMatches.map((file, idx) => {
+                    const globalIdx = atPeerMatches.length + idx;
+                    const active = globalIdx === atActiveIdx;
+                    return (
+                      <button
+                        key={file.path}
+                        type="button"
+                        data-testid={`at-file-option-${idx}`}
+                        data-active={active ? "true" : undefined}
+                        onClick={() => insertAtFile(file.path)}
+                        className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-mono text-xs transition-colors ${
+                          active
+                            ? "bg-tile-active text-ink"
+                            : "text-ink-muted hover:bg-tile-hover"
+                        }`}
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                        <span className="truncate">{file.path}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -3018,7 +3425,7 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`rounded-[24px] border bg-elev/90 shadow-raised transition-all focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
+            className={`cfx-skin-composer rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
               dragActive ? "border-accent" : "border-line-strong/75"
             }`}
           >
@@ -3073,8 +3480,59 @@ export function AgentWorkbench({
                 ))}
               </div>
             )}
+            {peerTarget && (
+              <div
+                data-testid="composer-peer-target-chip"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3.5 py-2 text-2xs"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <RuntimeGlyph runtime={peerTarget.runtime} size={13} className="shrink-0 text-info" />
+                  <span className="truncate font-semibold text-ink">直连 @{peerTarget.name}</span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-faint"
+                    }`}
+                  >
+                    {peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                      ? `远程 · ${peerTarget.host}`
+                      : "本机"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="composer-peer-diff-toggle"
+                    aria-pressed={attachPeerDiff}
+                    onClick={() => setAttachPeerDiff((v) => !v)}
+                    className={`inline-flex h-5 items-center gap-1 rounded-full px-2 font-medium transition-colors ${
+                      attachPeerDiff
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <GitBranch className="h-2.5 w-2.5" />
+                    <span>{attachPeerDiff ? "已附带 Diff" : "附带 Diff"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="取消直连同伴"
+                    data-testid="composer-peer-target-clear"
+                    onClick={() => {
+                      setPeerTargetId(null);
+                      setAttachPeerDiff(false);
+                    }}
+                    className="rounded p-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
             <textarea
               ref={textareaRef}
+              aria-label="编码指令输入框"
               data-testid="workbench-composer-input"
               rows={2}
               value={prompt}
@@ -3124,7 +3582,7 @@ export function AgentWorkbench({
                   if (e.key === "Enter" || e.key === "Tab") {
                     e.preventDefault();
                     const picked = slashMatches[Math.min(slashActiveIdx, slashMatches.length - 1)];
-                    if (picked) insertSlashCommand(picked.name);
+                    if (picked) insertSlashCommand(picked);
                     return;
                   }
                   if (e.key === "Escape") {
@@ -3132,20 +3590,50 @@ export function AgentWorkbench({
                     return;
                   }
                 }
-                if (atQuery !== null && atMatches.length > 0) {
+                if (dollarSkillQuery !== null && dollarSkillMatches.length > 0) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
-                    setAtActiveIdx((i) => (i + 1) % atMatches.length);
+                    setDollarSkillActiveIdx((i) => (i + 1) % dollarSkillMatches.length);
                     return;
                   }
                   if (e.key === "ArrowUp") {
                     e.preventDefault();
-                    setAtActiveIdx((i) => (i - 1 + atMatches.length) % atMatches.length);
+                    setDollarSkillActiveIdx(
+                      (i) => (i - 1 + dollarSkillMatches.length) % dollarSkillMatches.length,
+                    );
                     return;
                   }
                   if (e.key === "Enter" || e.key === "Tab") {
                     e.preventDefault();
-                    insertAtFile(atMatches[atActiveIdx].path);
+                    const picked =
+                      dollarSkillMatches[Math.min(dollarSkillActiveIdx, dollarSkillMatches.length - 1)];
+                    if (picked) insertDollarSkill(picked.name);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    setDollarSkillQuery(null);
+                    return;
+                  }
+                }
+                if (atQuery !== null && atItems.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setAtActiveIdx((i) => (i + 1) % atItems.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setAtActiveIdx((i) => (i - 1 + atItems.length) % atItems.length);
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    const picked = atItems[Math.min(atActiveIdx, atItems.length - 1)];
+                    if (picked?.kind === "peer") {
+                      selectAtPeer(picked.peer);
+                    } else if (picked?.kind === "file") {
+                      insertAtFile(picked.file.path);
+                    }
                     return;
                   }
                   if (e.key === "Escape") {
@@ -3166,17 +3654,21 @@ export function AgentWorkbench({
               placeholder={
                 composerLocked
                   ? "会话运行中已锁定，等待本轮结束..."
-                  : thread.kind === "external" && thread.origin !== "observed"
-                    ? "发送消息到外部终端 MCP 收件箱..."
-                    : isBusy
-                      ? "输入 Steer 纠偏指令或排队消息..."
-                      : "输入编码指令... (@ 检索文件，Enter 发送)"
+                  : peerTarget
+                    ? `给 @${peerTarget.name} 发消息（直连建边，不消耗当前会话推理）...`
+                    : thread.kind === "external" && thread.origin !== "observed"
+                      ? "发送消息到外部终端 MCP 收件箱..."
+                      : isBusy
+                        ? "输入 Steer 纠偏指令或排队消息..."
+                        : thread.runtime === "codex"
+                          ? "输入编码指令... ($ 调用 Skill，@ 呼叫同伴或检索文件，Enter 发送)"
+                          : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
               }
               className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
             />
             <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
               {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
-              <div className="flex min-w-0 items-center gap-1">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {canAttach && (
                   <>
                     <input
@@ -3346,7 +3838,7 @@ export function AgentWorkbench({
                           data-testid="composer-interrupt-btn"
                           aria-label="中断"
                           onClick={() => void handleInterrupt()}
-                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-all hover:opacity-90"
+                          className="cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full bg-danger text-on-accent transition-[transform,opacity,background-color] duration-150 hover:opacity-90"
                         >
                           <Square className="h-3.5 w-3.5 fill-current" />
                         </button>
@@ -3372,11 +3864,13 @@ export function AgentWorkbench({
                         label={
                           composerLocked
                             ? "会话执行中已锁定"
-                            : isBusy && thread.supports_steer
-                              ? "Steer 插话引导"
-                              : isBusy
-                                ? "加入下一轮队列"
-                                : "发送消息"
+                            : peerTarget
+                              ? `直连发送给 @${peerTarget.name}`
+                              : isBusy && thread.supports_steer
+                                ? "Steer 插话引导"
+                                : isBusy
+                                  ? "加入下一轮队列"
+                                  : "发送消息"
                         }
                         detail={composerLocked ? undefined : "Enter 发送 · Shift+Enter 换行"}
                         align="right"
@@ -3386,12 +3880,22 @@ export function AgentWorkbench({
                           type="button"
                           disabled={composerLocked || sending || !hasDraft}
                           data-testid="composer-send-btn"
-                          aria-label={composerLocked ? "已锁定" : isBusy ? "排队" : "发送"}
+                          aria-label={
+                            composerLocked
+                              ? "已锁定"
+                              : peerTarget
+                                ? `发送给 ${peerTarget.name}`
+                                : isBusy
+                                  ? "排队"
+                                  : "发送"
+                          }
                           onClick={() => void handleSend(isBusy && thread.supports_steer ? "steer" : "queue")}
-                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-all disabled:opacity-30 ${
-                            isBusy && thread.supports_steer
-                              ? "bg-warning text-on-accent hover:opacity-90"
-                              : "bg-accent text-on-accent hover:bg-accent-deep"
+                          className={`cfx-tactile-primary inline-flex h-8 w-8 items-center justify-center rounded-full transition-[transform,opacity,background-color] duration-150 disabled:opacity-30 ${
+                            peerTarget
+                              ? "bg-info text-on-accent hover:opacity-90"
+                              : isBusy && thread.supports_steer
+                                ? "bg-warning text-on-accent hover:opacity-90"
+                                : "bg-accent text-on-accent hover:bg-accent-deep"
                           }`}
                         >
                           {composerLocked ? (
@@ -3412,22 +3916,15 @@ export function AgentWorkbench({
       </div>
 
       {/* Fork & Handoff Modal */}
-      {forkModalOpen && (
-        <div
-          data-testid="fork-handoff-modal"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) onSetForkModalOpen(false);
-          }}
-          className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="原地接力"
-            className="cfx-glass-overlay w-full max-w-md rounded-xl p-4"
-          >
+      <ModalShell
+        open={forkModalOpen}
+        onClose={() => onSetForkModalOpen(false)}
+        testId="fork-handoff-modal"
+        ariaLabel="切换引擎继续"
+        panelClassName="w-full max-w-md rounded-xl p-4"
+      >
             <div className="flex items-center justify-between">
-              <h3 className="text-[13.5px] font-semibold text-ink">原地接力 (Fork & Handoff)</h3>
+              <h3 className="text-[13.5px] font-semibold text-ink">切换引擎继续</h3>
               <button
                 type="button"
                 aria-label="关闭"
@@ -3438,7 +3935,7 @@ export function AgentWorkbench({
               </button>
             </div>
             <p className="mt-1.5 text-xs text-ink-muted">
-              停止 <span className="font-medium text-ink">{thread.name}</span>，打包摘要并在相同目录启动目标引擎。
+              停止 <span className="font-medium text-ink">{thread.name}</span>，带上下文在同目录启动目标引擎。
             </p>
             <form onSubmit={(e) => void handleForkSubmit(e)} className="mt-3.5 space-y-3">
               <div className={`grid gap-1.5 ${forkChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}>
@@ -3508,11 +4005,61 @@ export function AgentWorkbench({
                 className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
               />
 
-              <textarea
+              {peerTarget && (
+              <div
+                data-testid="composer-peer-target-chip"
+                className="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 px-3.5 py-2 text-2xs"
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <RuntimeGlyph runtime={peerTarget.runtime} size={13} className="shrink-0 text-info" />
+                  <span className="truncate font-semibold text-ink">直连 @{peerTarget.name}</span>
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-faint"
+                    }`}
+                  >
+                    {peerTarget.remote_node_id || peerTarget.id.startsWith("remote::")
+                      ? `远程 · ${peerTarget.host}`
+                      : "本机"}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="composer-peer-diff-toggle"
+                    aria-pressed={attachPeerDiff}
+                    onClick={() => setAttachPeerDiff((v) => !v)}
+                    className={`inline-flex h-5 items-center gap-1 rounded-full px-2 font-medium transition-colors ${
+                      attachPeerDiff
+                        ? "bg-info-soft text-info"
+                        : "bg-tile text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <GitBranch className="h-2.5 w-2.5" />
+                    <span>{attachPeerDiff ? "已附带 Diff" : "附带 Diff"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="取消直连同伴"
+                    data-testid="composer-peer-target-clear"
+                    onClick={() => {
+                      setPeerTargetId(null);
+                      setAttachPeerDiff(false);
+                    }}
+                    className="rounded p-0.5 text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <textarea
                 rows={2}
                 value={forkPrompt}
                 onChange={(e) => setForkPrompt(e.target.value)}
-                placeholder="给接棒 Agent 的下一步指令（可选）..."
+                placeholder="给下一位 Agent 的指令（可选）…"
                 className="w-full rounded-md border border-line bg-paper/60 px-2.5 py-1.5 text-xs text-ink"
               />
 
@@ -3531,13 +4078,11 @@ export function AgentWorkbench({
                   className="inline-flex items-center gap-1 rounded-md bg-accent px-3.5 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-deep disabled:opacity-50"
                 >
                   <ArrowRightLeft className="h-3.5 w-3.5" />
-                  {forkBusy ? "接力中..." : "确认接力"}
+                  {forkBusy ? "切换中…" : "确认切换"}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+      </ModalShell>
     </>
   );
 }

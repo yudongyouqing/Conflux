@@ -431,12 +431,12 @@ export function ModelEffortSelect({
             openMenu();
           }
         }}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors disabled:opacity-45 ${
+        className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors disabled:opacity-45 ${
           fullWidth ? "w-full justify-between" : "max-w-[250px]"
         } ${
           open
-            ? "bg-tile-active text-ink"
-            : "bg-surface/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+            ? "border-line-strong/80 bg-tile-active text-ink"
+            : "border-line/70 bg-elev/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
         }`}
       >
         <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -445,9 +445,15 @@ export function ModelEffortSelect({
           {displayedEffort && (
             <span
               data-testid={testId ? `${testId}-effort-badge` : undefined}
-              className="shrink-0 text-2xs font-normal text-ink-faint"
+              className="inline-flex shrink-0 items-center gap-1 text-2xs font-normal text-ink-faint"
             >
-              ({formatEffortLabel(displayedEffort)})
+              <span aria-hidden="true" className="h-2.5 w-px shrink-0 bg-line-strong/70" />
+              <EffortBarsGlyph
+                level={displayedEffort}
+                index={selectedEfforts.indexOf(displayedEffort)}
+                total={selectedEfforts.length}
+              />
+              {formatEffortLabel(displayedEffort)}
             </span>
           )}
         </span>
@@ -477,7 +483,7 @@ export function ModelEffortSelect({
                   if (rowEl) setSubAnchorTop(rowEl.getBoundingClientRect().top);
                 }
               }}
-              className="cfx-glass-overlay fixed z-[70] max-h-72 overflow-y-auto overscroll-contain rounded-2xl border border-line-strong/80 p-1.5 shadow-overlay"
+              className="cfx-glass-overlay fixed z-[70] max-h-72 overflow-y-auto overscroll-contain rounded-xl border border-line-strong/80 p-1.5 shadow-overlay"
             >
               {options.map((opt, idx) => {
                 const isSelectedModel = opt.value === modelValue;
@@ -521,7 +527,7 @@ export function ModelEffortSelect({
                         closeAll(true);
                       }
                     }}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors ${
                       isActive
                         ? "bg-tile-active text-ink"
                         : "text-ink-muted hover:bg-tile-hover hover:text-ink"
@@ -546,7 +552,12 @@ export function ModelEffortSelect({
                       {hasEfforts ? (
                         <>
                           {isSelectedModel && displayedEffort && (
-                            <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent">
+                              <EffortBarsGlyph
+                                level={displayedEffort}
+                                index={selectedEfforts.indexOf(displayedEffort)}
+                                total={selectedEfforts.length}
+                              />
                               {formatEffortLabel(displayedEffort)}
                             </span>
                           )}
@@ -575,7 +586,7 @@ export function ModelEffortSelect({
                 style={subLayout.style}
                 onMouseEnter={clearSubTimer}
                 onMouseLeave={scheduleSubmenuClose}
-                className="cfx-glass-overlay fixed z-[75] rounded-2xl border border-line-strong/80 p-1.5 shadow-overlay"
+                className="cfx-glass-overlay fixed z-[75] rounded-xl border border-line-strong/80 p-1.5 shadow-overlay"
               >
                 {/* Invisible hover bridge between Level 1 and Level 2 to prevent diagonal gap flicker */}
                 <div
@@ -584,8 +595,10 @@ export function ModelEffortSelect({
                     subLayout.side === "right" ? "-left-2.5" : "-right-2.5"
                   }`}
                 />
-                <div className="px-2.5 pb-1 pt-0.5 text-2xs font-medium tracking-wide text-ink-faint">
-                  思考强度
+                <div className="flex items-center gap-1.5 px-2.5 pb-1 pt-0.5 text-2xs font-medium text-ink-faint">
+                  <span className="truncate">{activeSubOption.label}</span>
+                  <span aria-hidden="true" className="h-2 w-px shrink-0 bg-line-strong/70" />
+                  <span className="shrink-0">思考强度</span>
                 </div>
                 {activeSubEfforts.map((lvl, idx) => {
                   const isCurrentSelection =
@@ -608,7 +621,7 @@ export function ModelEffortSelect({
                         onChange(activeSubOption.value, lvl);
                         closeAll(true);
                       }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                         isSubActive
                           ? "bg-tile-active text-ink"
                           : "text-ink-muted hover:bg-tile-hover hover:text-ink"
@@ -620,7 +633,11 @@ export function ModelEffortSelect({
                           {formatEffortLabel(lvl)}
                         </span>
                       </span>
-                      {isCurrentSelection && <Check className="h-3.5 w-3.5 shrink-0 text-ink" />}
+                      <Check
+                        className={`h-3.5 w-3.5 shrink-0 text-ink transition-opacity ${
+                          isCurrentSelection ? "opacity-100" : "opacity-0"
+                        }`}
+                      />
                     </button>
                   );
                 })}

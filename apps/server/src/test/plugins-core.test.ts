@@ -7,9 +7,11 @@ import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
 import {
   createThemePlugin,
   deletePlugin,
+  inferPluginCategory,
   listPluginInventory,
   sanitizePluginCss,
   togglePluginEnabled,
+  trustPlugin,
   updatePluginTheme,
   validatePluginManifest,
 } from "../core/plugins.js";
@@ -68,6 +70,18 @@ function writePlugin(dir: string, manifest: unknown, css?: string): void {
     "utf8",
   );
   if (css !== undefined) writeFileSync(join(dir, "styles.css"), css, "utf8");
+}
+
+function registerProject(db: DB, name: string, rootPath: string): number {
+  const now = new Date().toISOString();
+  return Number(
+    db
+      .prepare(
+        `INSERT INTO projects (name, root_path, default_branch, is_git_repo, created_at, updated_at)
+         VALUES (?, ?, 'main', 1, ?, ?)`,
+      )
+      .run(name, rootPath, now, now).lastInsertRowid,
+  );
 }
 
 function mintManifest(id: string, label: string, withCssFile = true) {
@@ -152,6 +166,129 @@ test("manifest validator accepts a full declarative theme manifest and rejects m
   assert.equal(exec.manifest?.main, "dist/index.mjs");
   assert.equal(exec.manifest?.kind, "executable");
   assert.deepEqual(exec.issues, []);
+});
+
+test("plugin categories: explicit declaration, invalid rejection, contribution-based inference", () => {
+  // Explicit category round-trips validation untouched.
+  const explicit = validatePluginManifest(
+    JSON.stringify({ ...mintManifest("user.explicit", "显式", false), category: "tool" }),
+  );
+  assert.equal(explicit.manifest?.category, "tool");
+  assert.deepEqual(explicit.issues, []);
+
+  // An unknown category string is a fatal manifest issue.
+  const badCategory = validatePluginManifest(
+    JSON.stringify({ ...mintManifest("user.badcat", "坏分类", false), category: "wizardry" }),
+  );
+  assert.equal(badCategory.manifest, null);
+  assert.ok(badCategory.issues.some((i) => i.message.includes("category")));
+
+  // Inference priority: tools/settings > hooks > views/commands > themes > general.
+  const manifestOf = (raw: object) => validatePluginManifest(JSON.stringify(raw)).manifest;
+  assert.equal(
+    inferPluginCategory(
+      manifestOf({
+        id: "x.hooks",
+        name: "H",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { hooks: { events: ["tool.executed"] } },
+      }),
+    ),
+    "automation",
+  );
+  assert.equal(
+    inferPluginCategory(
+      manifestOf({
+        id: "x.bare",
+        name: "B",
+        version: "1.0.0",
+        kind: "declarative",
+      }),
+    ),
+    "general",
+  );
+
+  // Inventory entries resolve the same way, and broken manifests default to general.
+  const { db, cleanup } = makeMemoryDb();
+  const home = tempDir("cfx-plugins-cat-home-");
+  const globalRoot = join(home, ".muiltchat", "plugins");
+  try {
+    writePlugin(
+      join(globalRoot, "user.explicit"),
+      { ...mintManifest("user.explicit", "显式", false), category: "tool" },
+    );
+    writePlugin(
+      join(globalRoot, "user.badcat"),
+      { ...mintManifest("user.badcat", "坏分类", false), category: "wizardry" },
+    );
+    writePlugin(
+      join(globalRoot, "team.dashboard"),
+      {
+        id: "team.dashboard",
+        name: "仪表盘",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: {
+          commands: [{ name: "dash", title: "打开仪表盘" }],
+          views: [
+            {
+              id: "dash.main",
+              title: "仪表盘",
+              location: "plugins-panel",
+              renderer: "declarative",
+            },
+          ],
+        },
+      },
+    );
+    writePlugin(
+      join(globalRoot, "team.notifier"),
+      {
+        id: "team.notifier",
+        name: "通知器",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { hooks: { events: ["tool.executed"] } },
+      },
+    );
+    writePlugin(
+      join(globalRoot, "team.config"),
+      {
+        id: "team.config",
+        name: "配置中心",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        contributes: { settings: [{ key: "endpoint", type: "string", label: "端点" }] },
+      },
+    );
+    writePlugin(join(globalRoot, "user.bare"), {
+      id: "user.bare",
+      name: "裸插件",
+      version: "0.1.0",
+      kind: "declarative",
+    });
+
+    const inv = listPluginInventory(db, { homeDir: home });
+    const byId = (id: string) => inv.plugins.find((p) => p.id === id)!;
+    assert.equal(byId("user.explicit").category, "tool", "explicit category wins");
+    assert.equal(byId("user.badcat").valid, false);
+    assert.equal(byId("user.badcat").category, "general", "unparseable manifest defaults to general");
+    assert.equal(byId("team.dashboard").category, "view");
+    assert.equal(byId("team.notifier").category, "automation");
+    assert.equal(byId("team.config").category, "tool");
+    assert.equal(byId("user.bare").category, "general");
+    // Builtin theme plugins are annotated as theme explicitly.
+    assert.equal(byId("conflux.theme-tokyo-night").category, "theme");
+    assert.equal(byId("conflux.theme-rose-pine-dawn").category, "theme");
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("plugin engine discovers builtin/global/project scopes, overrides by priority, reports malformed manifests", () => {
@@ -406,6 +543,7 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
     const github = body.plugins.find((p: { id: string }) => p.id === "conflux.github");
     assert.ok(github, "builtin github plugin discovered");
     assert.equal(github.kind, "executable");
+    assert.equal(github.category, "tool");
     assert.equal(github.tool_count, 2);
     assert.equal(body.themes.length, 2);
     assert.ok(typeof body.scanned_at === "string");
@@ -497,5 +635,229 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
     await app.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("plugin state isolation: toggling/trusting one scope or project never resets another (composite PK)", () => {
+  const { db, cleanup } = makeMemoryDb();
+  const home = tempDir("cfx-plugins-iso-home-");
+  const projA = tempDir("cfx-plugins-iso-a-");
+  const projB = tempDir("cfx-plugins-iso-b-");
+
+  try {
+    const idA = registerProject(db, "iso-alpha", projA);
+    const idB = registerProject(db, "iso-beta", projB);
+
+    const dupeManifest = (label: string) => ({
+      id: "team.dupe",
+      name: label,
+      version: "0.3.0",
+      kind: "executable" as const,
+      main: "index.mjs",
+      contributes: {
+        tools: [
+          {
+            name: "team.dupe.ping",
+            title: "Ping",
+            description: "Ping",
+            riskLevel: "read" as const,
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+        ],
+      },
+    });
+    writePlugin(join(home, ".muiltchat", "plugins", "team.dupe"), dupeManifest("全局"));
+    writePlugin(join(projA, ".conflux", "plugins", "team.dupe"), dupeManifest("项目 A"));
+    writePlugin(join(projB, ".conflux", "plugins", "team.dupe"), dupeManifest("项目 B"));
+
+    const bySlot = (scope: string, projectId: number | null) =>
+      listPluginInventory(db, { homeDir: home }).plugins.find(
+        (p) => p.id === "team.dupe" && p.scope === scope && (p.project_id ?? null) === projectId,
+      )!;
+
+    // 1. Scope-selected disable of Project A's copy leaves B and global alone.
+    const toggled = togglePluginEnabled(
+      db,
+      "team.dupe",
+      { enabled: false, scope: "project", project_id: idA },
+      { homeDir: home },
+    );
+    assert.equal(toggled.plugin.project_id, idA);
+    assert.equal(toggled.plugin.enabled, false);
+    assert.equal(bySlot("project", idA).enabled, false);
+    assert.equal(bySlot("project", idB).enabled, true, "Project B must stay enabled");
+    assert.equal(bySlot("global", null).enabled, true, "global copy must stay enabled");
+
+    // 2. Toggling the global copy must not reset Project A's disable — the old
+    //    single-column PK silently re-enabled the other scope's row.
+    togglePluginEnabled(db, "team.dupe", { enabled: false, scope: "global" }, { homeDir: home });
+    assert.equal(bySlot("global", null).enabled, false);
+    assert.equal(bySlot("project", idA).enabled, false, "project A disable must survive a global toggle");
+    assert.equal(bySlot("project", idB).enabled, true);
+    togglePluginEnabled(db, "team.dupe", { enabled: true, scope: "global" }, { homeDir: home });
+    assert.equal(bySlot("global", null).enabled, true);
+    assert.equal(bySlot("project", idA).enabled, false, "re-enabling global must not leak into project A");
+
+    // 3. Trusting Project B's copy must not trust Project A's.
+    const trusted = trustPlugin(
+      db,
+      "team.dupe",
+      { trusted: true, scope: "project", project_id: idB },
+      { homeDir: home },
+    );
+    assert.equal(trusted.plugin.project_id, idB);
+    assert.equal(trusted.plugin.trusted, true);
+    assert.equal(bySlot("project", idB).trusted, true);
+    assert.equal(bySlot("project", idA).trusted, false, "Project A must stay untrusted");
+
+    // 4. One row per (plugin, scope, project) slot coexists in plugin_states.
+    const rows = db
+      .prepare(
+        `SELECT scope, project_id, enabled, trusted FROM plugin_states WHERE plugin_id = 'team.dupe' ORDER BY project_id`,
+      )
+      .all() as Array<{ scope: string; project_id: number; enabled: number; trusted: number }>;
+    assert.deepEqual(rows, [
+      { scope: "global", project_id: 0, enabled: 1, trusted: 1 },
+      { scope: "project", project_id: idA, enabled: 0, trusted: 0 },
+      { scope: "project", project_id: idB, enabled: 1, trusted: 1 },
+    ]);
+
+    // 5. Selection guards: malformed scope is a 400; unknown project slot is a 404;
+    //    scope-less writes on a multi-scope id and contradictory pairings are 400s.
+    assert.throws(
+      () =>
+        togglePluginEnabled(
+          db,
+          "team.dupe",
+          { enabled: true, scope: "everywhere" } as never,
+          { homeDir: home },
+        ),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        togglePluginEnabled(db, "team.dupe", { enabled: true }, { homeDir: home }),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+    );
+    assert.throws(
+      () => trustPlugin(db, "team.dupe", { trusted: true }, { homeDir: home }),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        togglePluginEnabled(
+          db,
+          "team.dupe",
+          { enabled: true, scope: "global", project_id: idA },
+          { homeDir: home },
+        ),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+    );
+    assert.throws(
+      () =>
+        trustPlugin(
+          db,
+          "team.dupe",
+          { trusted: true, scope: "project", project_id: 424242 },
+          { homeDir: home },
+        ),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 404,
+    );
+
+    // 6. Deleting the global copy (scope-selected) removes only its own state
+    //    row — the project slots keep their enable/trust state, and because
+    //    same-id deployments remain, their shared settings/policies survive.
+    const seedTime = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO plugin_settings (plugin_id, key, value_json, is_secret, updated_at)
+       VALUES ('team.dupe', 'endpoint', '"https://api.example"', 0, ?)`,
+    ).run(seedTime);
+    db.prepare(
+      `INSERT INTO tool_policies (tool_name, enabled, expose_to_mcp, always_trusted, updated_at)
+       VALUES ('team.dupe.ping', 1, 1, 0, ?)`,
+    ).run(seedTime);
+    const deleted = deletePlugin(db, "team.dupe", { homeDir: home }, { scope: "global" });
+    assert.ok(deleted.deleted.includes(join(home, ".muiltchat", "plugins", "team.dupe")));
+    const remaining = db
+      .prepare(`SELECT scope, project_id, enabled, trusted FROM plugin_states WHERE plugin_id = 'team.dupe' ORDER BY project_id`)
+      .all() as Array<{ scope: string; project_id: number; enabled: number; trusted: number }>;
+    assert.deepEqual(remaining, [
+      { scope: "project", project_id: idA, enabled: 0, trusted: 0 },
+      { scope: "project", project_id: idB, enabled: 1, trusted: 1 },
+    ]);
+    assert.equal(bySlot("project", idA).enabled, false, "project A stays disabled after global delete");
+    assert.equal(bySlot("project", idB).trusted, true, "project B stays trusted after global delete");
+    const settingsLeft = db
+      .prepare(`SELECT COUNT(*) AS n FROM plugin_settings WHERE plugin_id = 'team.dupe'`)
+      .get() as { n: number };
+    assert.equal(settingsLeft.n, 1, "settings of the surviving same-id copies are kept");
+    const policiesLeft = db
+      .prepare(`SELECT COUNT(*) AS n FROM tool_policies WHERE tool_name = 'team.dupe.ping'`)
+      .get() as { n: number };
+    assert.equal(policiesLeft.n, 1, "tool policies of the surviving same-id copies are kept");
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(projA, { recursive: true, force: true });
+    rmSync(projB, { recursive: true, force: true });
+  }
+});
+
+test("legacy pre-scope plugin_states rows keep disabling their plugin but never grant trust", () => {
+  const { db, cleanup } = makeMemoryDb();
+  const home = tempDir("cfx-plugins-legacy-home-");
+  const proj = tempDir("cfx-plugins-legacy-proj-");
+
+  try {
+    registerProject(db, "legacy-repo", proj);
+
+    const manifest = (id: string, label: string) => ({
+      id,
+      name: label,
+      version: "0.4.0",
+      kind: "executable" as const,
+      main: "index.mjs",
+      contributes: {
+        tools: [
+          {
+            name: `${id}.ping`,
+            title: "Ping",
+            description: "Ping",
+            riskLevel: "read" as const,
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+        ],
+      },
+    });
+    writePlugin(join(home, ".muiltchat", "plugins", "user.legacy"), manifest("user.legacy", "老全局"));
+    writePlugin(
+      join(proj, ".conflux", "plugins", "user.legacy"),
+      manifest("user.legacy", "老项目"),
+    );
+
+    // Pre-composite-PK databases stored one general row per plugin id with an
+    // empty scope. After upgrade such a row must keep the plugin disabled and
+    // surface its error — but must never be read as project-scope trust.
+    db.prepare(
+      `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
+       VALUES ('user.legacy', '', 0, 0, 1, 'legacy boom', ?)`,
+    ).run(new Date().toISOString());
+
+    const inv = listPluginInventory(db, { homeDir: home });
+    const globalEntry = inv.plugins.find((p) => p.id === "user.legacy" && p.scope === "global")!;
+    const projectEntry = inv.plugins.find((p) => p.id === "user.legacy" && p.scope === "project")!;
+    assert.equal(globalEntry.enabled, false, "legacy general row keeps the global plugin disabled");
+    assert.equal(globalEntry.last_error, "legacy boom");
+    assert.equal(projectEntry.enabled, false, "legacy general row applies to the same-id project listing too");
+    assert.equal(
+      projectEntry.trusted,
+      false,
+      "a legacy general row must never mark a project executable trusted (scope-bound trust rule)",
+    );
+    assert.equal(globalEntry.trusted, true, "trusted=1 on the general row still describes the global plugin itself");
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(proj, { recursive: true, force: true });
   }
 });

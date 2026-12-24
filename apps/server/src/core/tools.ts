@@ -474,6 +474,11 @@ export class ToolRegistry {
     };
   }
 
+  /** Live change-listener count — leak diagnostics for the MCP tool bridge. */
+  get toolsChangedListenerCount(): number {
+    return this.changedListeners.size;
+  }
+
   private notifyToolsChanged(): void {
     for (const fn of this.changedListeners) {
       try {

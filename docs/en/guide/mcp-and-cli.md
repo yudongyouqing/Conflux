@@ -55,7 +55,7 @@ On Windows, if the host requires invoking `npx` through `cmd`, set `command = "c
 
 | Tool | Purpose |
 | --- | --- |
-| `delegate_task` | Delegate a bounded `implement` or `read_only` audit task to a managed worker (`claude` / `codex` / `antigravity` / `acp`), with optional isolated Git worktree (`use_worktree: true`), delta rework via `thread_id`, and strict no-commit/no-push guardrails |
+| `delegate_task` | Delegate a bounded `implement` or `read_only` audit task to a managed worker (`claude` / `codex` / `antigravity` / `acp`), with optional isolated Git worktree (`use_worktree: true`), delta rework via `thread_id`, and strict no-commit/no-push guardrails; delegation nests at most 2 levels deep and `remote_node_id` cross-node dispatch is root-session-only (deeper calls get a 429) |
 | `get_delegation_result` | Inspect a delegated run's live status, final message, touched files, diff stat, unified diff, and read-only violation checks |
 | `cancel_delegation` | Abort an active delegated run without deleting files or reverting the git working tree |
 

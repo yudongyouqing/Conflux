@@ -294,6 +294,17 @@ describe("Mica external terminal bridge UI", () => {
           { status: 200 },
         );
       }
+      if (url.endsWith(`/threads/${thread.id}/terminal/open-system`) && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            terminal: "Windows Terminal",
+            cwd: thread.workdir,
+            message: "已在系统终端 (Windows Terminal) 中打开",
+          }),
+          { status: 200 },
+        );
+      }
       if (url.endsWith(`/threads/${thread.id}/terminal/exec`) && init?.method === "POST") {
         return new Response(
           JSON.stringify({
@@ -322,9 +333,25 @@ describe("Mica external terminal bridge UI", () => {
       ),
     );
 
-    await waitFor(() => assert.match(view.getByTestId("workspace-terminal-pane").textContent ?? "", /未检测到 Mica/));
+    // When Mica is not installed/bound, the terminal pane must not mention Mica at all.
+    await waitFor(() => assert.ok(calls.some((c) => c.url.endsWith("/mica/status"))));
+    assert.doesNotMatch(view.getByTestId("workspace-terminal-pane").textContent ?? "", /mica/i);
     assert.ok(view.queryByTestId("mica-open-btn") === null);
     assert.ok(view.queryByTestId("mica-attach-select") === null);
+
+    // Default system terminal button works directly from the toolbar.
+    fireEvent.click(view.getByTestId("open-system-terminal-btn"));
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith(`/threads/${thread.id}/terminal/open-system`) && c.method === "POST",
+        ),
+      ),
+    );
+    await waitFor(() =>
+      assert.match(view.getByTestId("system-terminal-notice").textContent ?? "", /Windows Terminal/),
+    );
 
     // The embedded shell keeps working exactly as before.
     fireEvent.change(view.getByTestId("workspace-terminal-input"), {
@@ -592,6 +619,46 @@ describe("Mica split open and remote-session guard", () => {
     assert.ok(
       !calls.some((c) => c.url.includes("/mica/")),
       "remote threads must not query local Mica status or snapshots",
+    );
+  });
+
+  it("remote terminal exec refused for a missing federation secret surfaces the guidance message inline", async () => {
+    const thread = makeThread({ id: "remote::node-mac::thread-10" }) as AgentThread & {
+      remote_node_id?: string | null;
+    };
+    thread.remote_node_id = "node-mac";
+    const SECRET_REQUIRED_MSG =
+      "远程终端执行需要双方配置相同的联邦共享密钥（设置 → 多机联邦）";
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/threads/${thread.id}/terminal/exec`) && init?.method === "POST") {
+        return Response.json(
+          { code: "FEDERATION_SECRET_REQUIRED", message: SECRET_REQUIRED_MSG },
+          { status: 403 },
+        );
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(WorkspaceToolPane, {
+          thread,
+          tool: "term",
+          layout: "split",
+          onSendPromptToAgent: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("remote-federated-tool-pane")));
+    fireEvent.change(view.getByTestId("workspace-terminal-input"), {
+      target: { value: "git status" },
+    });
+    fireEvent.keyDown(view.getByTestId("workspace-terminal-input"), { key: "Enter" });
+    await waitFor(() =>
+      assert.match(view.getByTestId("workspace-terminal-pane").textContent ?? "", /联邦共享密钥/),
     );
   });
 

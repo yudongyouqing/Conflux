@@ -25,7 +25,14 @@ import {
   searchTranscripts,
   syncThreadTranscriptIndex,
 } from "../core/discovery/transcript-index.js";
-import { appendThreadEvent, insertThread } from "../core/threads/store.js";
+import {
+  appendThreadEvent,
+  deleteThreadRow,
+  dismissThread,
+  insertThread,
+  pruneStaleEmptyExternalShells,
+  updateThread,
+} from "../core/threads/store.js";
 import { makeDb } from "./helpers.js";
 
 const CLAUDE_SHIM = fileURLToPath(new URL("./managed-claude-shim.cjs", import.meta.url));
@@ -715,6 +722,219 @@ test("backward pagination, incremental SQLite FTS5 indexing, CJK search, and Mar
     assert.ok(exported.markdown.includes("# Managed Codex Session"));
     assert.ok(exported.markdown.includes("AUTH_TOKEN_ROTATION"));
     assert.ok(exported.markdown.includes("Verified token rotation"));
+  } finally {
+    cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("search hides dismissed/archived threads on every path, lazy warm skips them, and hard delete clears FTS mirrors", () => {
+  const { db, cleanup } = makeDb();
+  const dir = mkdtempSync(join(tmpdir(), "cfx-fts-tombstone-"));
+  try {
+    const writeTranscript = (name: string, text: string): string => {
+      const file = join(dir, name);
+      writeFileSync(
+        file,
+        `${JSON.stringify({
+          type: "user",
+          message: { content: text },
+          timestamp: "2026-12-08T00:00:00Z",
+        })}\n`,
+        "utf8",
+      );
+      return file;
+    };
+    const rowCount = (sql: string, id: string): number =>
+      (db.prepare(sql).get(id) as { n: number }).n;
+    const hitCount = (q: string, opts: { threadId?: string } = {}): number =>
+      searchTranscripts(db, q, { warmUnindexed: false, ...opts }).hits.length;
+
+    const dismissedExt = insertThread(db, {
+      name: "Dismissed External",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("dismissed.jsonl", "TOMBSTONE_HIT_EN 隐藏标记中文"),
+    });
+    const archivedExt = insertThread(db, {
+      name: "Archived External",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("archived.jsonl", "ARCHIVE_HIT_EN 归档标记中文"),
+    });
+    const dismissedManaged = insertThread(db, {
+      name: "Dismissed Managed",
+      kind: "managed",
+      runtime: "codex",
+      workdir: dir,
+    });
+    appendThreadEvent(db, {
+      threadId: dismissedManaged.id,
+      runId: null,
+      type: "user",
+      payload: { text: "MANAGED_HIDDEN_TOKEN" },
+    });
+    const visibleExt = insertThread(db, {
+      name: "Visible External",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("visible.jsonl", "VISIBLE_HIT_EN 可见标记中文"),
+    });
+    for (const t of [dismissedExt, archivedExt, visibleExt]) {
+      syncThreadTranscriptIndex(db, {
+        thread_id: t.id,
+        runtime: "claude",
+        transcript_path: t.transcript_path!,
+      });
+    }
+
+    // 1. Before hiding: FTS5 (ASCII), LIKE fallback (CJK), and managed event
+    //    paths all surface their threads.
+    assert.equal(hitCount("TOMBSTONE_HIT_EN"), 1);
+    assert.equal(hitCount("隐藏标记中文"), 1);
+    assert.equal(hitCount("ARCHIVE_HIT_EN"), 1);
+    assert.equal(hitCount("MANAGED_HIDDEN_TOKEN"), 1);
+
+    // 2. Hide: soft-dismiss tombstones + soft archive flag.
+    assert.equal(dismissThread(db, dismissedExt.id), true);
+    assert.equal(dismissThread(db, dismissedManaged.id), true);
+    assert.equal(updateThread(db, archivedExt.id, { archived: true })?.archived, true);
+
+    // Global cross-session search excludes hidden threads on every path.
+    assert.equal(hitCount("TOMBSTONE_HIT_EN"), 0);
+    assert.equal(hitCount("隐藏标记中文"), 0);
+    assert.equal(hitCount("ARCHIVE_HIT_EN"), 0);
+    assert.equal(hitCount("MANAGED_HIDDEN_TOKEN"), 0);
+    // Explicitly thread-scoped search must not resurrect a hidden thread either.
+    assert.equal(hitCount("TOMBSTONE_HIT_EN", { threadId: dismissedExt.id }), 0);
+    assert.equal(hitCount("MANAGED_HIDDEN_TOKEN", { threadId: dismissedManaged.id }), 0);
+    // Visible control thread keeps hitting on both ASCII (FTS) and CJK (LIKE).
+    assert.equal(hitCount("VISIBLE_HIT_EN"), 1);
+    assert.equal(hitCount("可见标记中文"), 1);
+
+    // 3. Re-import clears the tombstone and searchability comes back.
+    db.prepare(`UPDATE agent_threads SET dismissed_at = NULL, updated_at = ? WHERE id = ?`).run(
+      new Date().toISOString(),
+      dismissedExt.id,
+    );
+    assert.equal(hitCount("TOMBSTONE_HIT_EN"), 1);
+
+    // 4. Lazy warming skips hidden sessions so they never burn indexing I/O.
+    const warmDismissed = insertThread(db, {
+      name: "Warm Dismissed",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("warm-dismissed.jsonl", "WARM_DISMISSED_TOKEN"),
+      last_seen_at: "2026-12-08T12:00:00Z",
+    });
+    const warmArchived = insertThread(db, {
+      name: "Warm Archived",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("warm-archived.jsonl", "WARM_ARCHIVED_TOKEN"),
+      archived: true,
+      last_seen_at: "2026-12-08T12:00:01Z",
+    });
+    const warmVisible = insertThread(db, {
+      name: "Warm Visible",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("warm-visible.jsonl", "WARM_VISIBLE_TOKEN"),
+      last_seen_at: "2026-12-08T12:00:02Z",
+    });
+    assert.equal(dismissThread(db, warmDismissed.id), true);
+    searchTranscripts(db, "VISIBLE_HIT_EN");
+    const indexedIds = new Set(
+      (db.prepare(`SELECT thread_id FROM transcript_index_state`).all() as Array<{ thread_id: string }>).map(
+        (r) => r.thread_id,
+      ),
+    );
+    assert.equal(indexedIds.has(warmDismissed.id), false, "lazy warm must skip dismissed threads");
+    assert.equal(indexedIds.has(warmArchived.id), false, "lazy warm must skip archived threads");
+    assert.equal(indexedIds.has(warmVisible.id), true, "lazy warm must still index visible threads");
+    // The threadId-scoped warm branch must honor the same visibility filter.
+    searchTranscripts(db, "WARM_DISMISSED_TOKEN", { threadId: warmDismissed.id });
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_index_state WHERE thread_id = ?`, warmDismissed.id),
+      0,
+      "threadId-scoped warm must skip dismissed threads",
+    );
+    // Fresh visible thread that the global warm pass above never touched, so
+    // the scoped positive control proves the threadId branch really indexes.
+    const scopedVisible = insertThread(db, {
+      name: "Scoped Visible",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("scoped-visible.jsonl", "SCOPED_VISIBLE_TOKEN"),
+      last_seen_at: "2026-12-08T12:00:03Z",
+    });
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_index_state WHERE thread_id = ?`, scopedVisible.id),
+      0,
+      "precondition: scoped-visible thread is not indexed yet",
+    );
+    searchTranscripts(db, "SCOPED_VISIBLE_TOKEN", { threadId: scopedVisible.id });
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_index_state WHERE thread_id = ?`, scopedVisible.id),
+      1,
+      "threadId-scoped warm still indexes visible threads",
+    );
+
+    // 5. Hard delete drops the FTS mirror rows together with the cascaded tables.
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_entries_fts WHERE thread_id = ?`, dismissedExt.id) > 0,
+      true,
+      "precondition: dismissed thread still owns FTS mirror rows",
+    );
+    assert.equal(deleteThreadRow(db, dismissedExt.id), true);
+    assert.equal(rowCount(`SELECT COUNT(*) AS n FROM transcript_entries_fts WHERE thread_id = ?`, dismissedExt.id), 0);
+    assert.equal(rowCount(`SELECT COUNT(*) AS n FROM transcript_entries WHERE thread_id = ?`, dismissedExt.id), 0);
+    assert.equal(rowCount(`SELECT COUNT(*) AS n FROM transcript_index_state WHERE thread_id = ?`, dismissedExt.id), 0);
+    assert.equal(deleteThreadRow(db, dismissedExt.id), false, "second delete reports nothing left");
+
+    // 6. Pruning stale empty shells drops their FTS mirror rows too (edge: a
+    //    thread indexed before its transcript_path was cleared).
+    const prunable = insertThread(db, {
+      name: "Prunable Shell",
+      kind: "external",
+      runtime: "claude",
+      workdir: dir,
+      origin: "observed",
+      transcript_path: writeTranscript("prunable.jsonl", "PRUNABLE_FTS_TOKEN"),
+      last_seen_at: "2026-12-01T00:00:00Z",
+    });
+    syncThreadTranscriptIndex(db, {
+      thread_id: prunable.id,
+      runtime: "claude",
+      transcript_path: prunable.transcript_path!,
+    });
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_entries_fts WHERE thread_id = ?`, prunable.id) > 0,
+      true,
+      "precondition: prunable shell still owns FTS mirror rows",
+    );
+    db.prepare(`UPDATE agent_threads SET transcript_path = '' WHERE id = ?`).run(prunable.id);
+    const pruneRes = pruneStaleEmptyExternalShells(db);
+    assert.equal(pruneRes.prunedThreads, 1);
+    assert.equal(
+      rowCount(`SELECT COUNT(*) AS n FROM transcript_entries_fts WHERE thread_id = ?`, prunable.id),
+      0,
+      "prune must drop orphaned FTS mirror rows with the shell",
+    );
   } finally {
     cleanup();
     rmSync(dir, { recursive: true, force: true });

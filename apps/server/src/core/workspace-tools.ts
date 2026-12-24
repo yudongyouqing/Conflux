@@ -1,12 +1,14 @@
-import { exec } from "node:child_process";
+import { exec, spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
+  OpenSystemTerminalResponse,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceTerminalRunResult,
 } from "@conflux/shared";
+import { isRelativeEscape } from "./path-confine.js";
 
 const MAX_FILE_READ_BYTES = 256 * 1024;
 const MAX_TERM_OUTPUT_CHARS = 64_000;
@@ -24,15 +26,6 @@ const SKIP_TREE_DIRS = new Set([
   ".venv",
   "target",
 ]);
-
-function isRelativeEscape(rel: string): boolean {
-  return (
-    rel === ".." ||
-    rel.startsWith("..") ||
-    isAbsolute(rel) ||
-    rel.includes(`..${process.platform === "win32" ? "\\" : "/"}`)
-  );
-}
 
 function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   const absRoot = resolve(workdir);
@@ -139,6 +132,177 @@ export function execWorkspaceCommand(
       },
     );
   });
+}
+
+type SystemTerminalLauncher = (absCwd: string) => Promise<OpenSystemTerminalResponse>;
+let customSystemTerminalLauncher: SystemTerminalLauncher | null = null;
+
+/** Test hook to intercept OS terminal launches without spawning real GUI windows. */
+export function setSystemTerminalLauncherForTest(launcher: SystemTerminalLauncher | null): void {
+  customSystemTerminalLauncher = launcher;
+}
+
+function spawnDetachedTerminal(
+  command: string,
+  args: string[],
+  cwd: string,
+  opts: { env?: NodeJS.ProcessEnv; windowsHide?: boolean } = {},
+): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(ok);
+    };
+    try {
+      const child = spawn(command, args, {
+        cwd,
+        env: opts.env ?? process.env,
+        detached: true,
+        stdio: "ignore",
+        windowsHide: opts.windowsHide ?? false,
+      });
+      child.once("error", () => finish(false));
+      child.once("spawn", () => {
+        child.unref();
+        finish(true);
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function detectMacTerminalApp(): string {
+  const termProgram = (process.env.TERM_PROGRAM ?? "").trim();
+  const candidates: Array<{ match: string; app: string }> = [
+    { match: "iTerm.app", app: "iTerm" },
+    { match: "WarpTerminal", app: "Warp" },
+    { match: "ghostty", app: "Ghostty" },
+    { match: "WezTerm", app: "WezTerm" },
+  ];
+  for (const c of candidates) {
+    if (
+      termProgram === c.match &&
+      (existsSync(`/Applications/${c.app}.app`) ||
+        (process.env.HOME && existsSync(join(process.env.HOME, "Applications", `${c.app}.app`))))
+    ) {
+      return c.app;
+    }
+  }
+  return "Terminal";
+}
+
+/**
+ * Open the host OS's default system terminal directly in the thread's `workdir`.
+ * Uses argv arrays (no shell string interpolation) to avoid command injection.
+ */
+export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSystemTerminalResponse> {
+  const absCwd = resolve(workdir);
+  if (!existsSync(absCwd) || !statSync(absCwd).isDirectory()) {
+    throw Object.assign(new Error(`工作目录不存在：${absCwd}`), { statusCode: 400 });
+  }
+
+  if (customSystemTerminalLauncher) {
+    return customSystemTerminalLauncher(absCwd);
+  }
+
+  if (process.platform === "darwin") {
+    const app = detectMacTerminalApp();
+    if (await spawnDetachedTerminal("open", ["-a", app, absCwd], absCwd)) {
+      return {
+        ok: true,
+        terminal: app,
+        cwd: absCwd,
+        message: `已在系统终端 (${app}) 中打开`,
+      };
+    }
+    if (app !== "Terminal" && (await spawnDetachedTerminal("open", ["-a", "Terminal", absCwd], absCwd))) {
+      return {
+        ok: true,
+        terminal: "Terminal",
+        cwd: absCwd,
+        message: "已在系统终端 (Terminal) 中打开",
+      };
+    }
+    throw Object.assign(new Error("无法启动 macOS 终端应用"), { statusCode: 500 });
+  }
+
+  if (process.platform === "win32") {
+    const wtCandidates: string[] = [];
+    if (process.env.LOCALAPPDATA) {
+      const appPath = join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps", "wt.exe");
+      if (existsSync(appPath)) wtCandidates.push(appPath);
+    }
+    wtCandidates.push("wt.exe");
+
+    for (const wtBin of wtCandidates) {
+      if (await spawnDetachedTerminal(wtBin, ["-d", absCwd], absCwd)) {
+        return {
+          ok: true,
+          terminal: "Windows Terminal",
+          cwd: absCwd,
+          message: "已在系统终端 (Windows Terminal) 中打开",
+        };
+      }
+    }
+
+    // Fallback when Windows Terminal isn't installed: spawn a visible PowerShell
+    // window via Start-Process, passing the path via env to avoid any escaping issues.
+    const psOk = await spawnDetachedTerminal(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        "Start-Process -FilePath powershell.exe -WorkingDirectory $env:CONFLUX_TERM_CWD -ArgumentList '-NoExit'",
+      ],
+      absCwd,
+      {
+        env: { ...process.env, CONFLUX_TERM_CWD: absCwd },
+        windowsHide: true,
+      },
+    );
+    if (psOk) {
+      return {
+        ok: true,
+        terminal: "PowerShell",
+        cwd: absCwd,
+        message: "已在系统终端 (PowerShell) 中打开",
+      };
+    }
+    throw Object.assign(new Error("无法启动 Windows 系统终端"), { statusCode: 500 });
+  }
+
+  // Linux / BSD: honour $TERMINAL first, then probe common desktop terminals.
+  const linuxCandidates: Array<{ cmd: string; args: string[]; label: string }> = [];
+  const envTerminal = (process.env.TERMINAL ?? "").trim();
+  if (envTerminal) {
+    linuxCandidates.push({ cmd: envTerminal, args: [], label: basename(envTerminal) });
+  }
+  linuxCandidates.push(
+    { cmd: "x-terminal-emulator", args: [], label: "x-terminal-emulator" },
+    { cmd: "gnome-terminal", args: ["--working-directory", absCwd], label: "GNOME Terminal" },
+    { cmd: "konsole", args: ["--workdir", absCwd], label: "Konsole" },
+    { cmd: "xfce4-terminal", args: ["--working-directory", absCwd], label: "XFCE Terminal" },
+    { cmd: "alacritty", args: ["--working-directory", absCwd], label: "Alacritty" },
+    { cmd: "kitty", args: ["--directory", absCwd], label: "Kitty" },
+    { cmd: "wezterm", args: ["start", "--cwd", absCwd], label: "WezTerm" },
+    { cmd: "xterm", args: [], label: "xterm" },
+  );
+  for (const candidate of linuxCandidates) {
+    if (await spawnDetachedTerminal(candidate.cmd, candidate.args, absCwd)) {
+      return {
+        ok: true,
+        terminal: candidate.label,
+        cwd: absCwd,
+        message: `已在系统终端 (${candidate.label}) 中打开`,
+      };
+    }
+  }
+  throw Object.assign(new Error("未找到可用的系统终端应用"), { statusCode: 500 });
 }
 
 /** List immediate children inside a workspace directory for the File Explorer. */

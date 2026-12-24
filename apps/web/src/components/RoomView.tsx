@@ -73,8 +73,18 @@ export function RoomView({
     setSending(true);
     setError(null);
     try {
+      let keepPrompt = false;
       if (targetId === "__broadcast__") {
-        await api.broadcastRoom(roomId, trimmed);
+        const res = await api.broadcastRoom(roomId, trimmed);
+        const failed = res.failed ?? [];
+        if (res.dispatched.length === 0 && failed.length === 0) {
+          setError("没有可接收广播的成员");
+        } else if (res.dispatched.length === 0) {
+          setError(`广播全部失败（${failed.length}）：${failed[0]?.error ?? ""}`);
+          keepPrompt = true;
+        } else if (failed.length > 0) {
+          setError(`已派发 ${res.dispatched.length} 个成员，${failed.length} 个失败：${failed[0]?.error ?? ""}`);
+        }
       } else {
         await api.summonRoom(roomId, {
           executor_thread_id: targetId,
@@ -82,7 +92,7 @@ export function RoomView({
           delivery_mode: deliveryMode,
         });
       }
-      setPrompt("");
+      if (!keepPrompt) setPrompt("");
       invalidate();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -209,7 +219,7 @@ export function RoomView({
 
           {messages.length === 0 ? (
             <div className="py-16 text-center text-xs text-ink-faint">
-              选择 <span className="font-mono text-ink">@成员</span> 或全员广播发起协作；执行细节留在各自工作台，最终结果自动回贴。
+              输入 <span className="font-mono text-ink">@成员</span> 或全员消息开始协作。
             </div>
           ) : (
             <div className="divide-y divide-line">
@@ -280,7 +290,7 @@ export function RoomView({
               data-testid="room-target-select"
               value={targetId}
               onChange={(e) => setTargetId(e.target.value)}
-              className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus:outline-none"
+              className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
             >
               <option value="__broadcast__">全员广播 ({members.length})</option>
               {members.map((m) => (
@@ -293,7 +303,7 @@ export function RoomView({
               <select
                 value={deliveryMode}
                 onChange={(e) => setDeliveryMode(e.target.value as ManagedDeliveryMode)}
-                className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus:outline-none"
+                className="rounded bg-transparent px-1 py-0.5 text-2xs text-ink-muted focus:text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
               >
                 <option value="queue">Queue</option>
                 <option value="steer">Steer</option>

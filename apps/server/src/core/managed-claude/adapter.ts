@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   splitModelEffort,
+  type CliModelOption,
   type ElicitationAction,
   type RuntimeMcpResourceContent,
   type ThreadAccountResponse,
@@ -39,7 +40,7 @@ import {
   normalizeMcpStatus,
   spawnClaudeSdkProcess,
 } from "./sdk-connection.js";
-import { isThreadContextUsage, rateLimitFromClaudeEvent } from "./usage.js";
+import { isThreadContextUsage, normalizeClaudeUsageResponse, rateLimitFromClaudeEvent } from "./usage.js";
 import { claudeOfflineSession } from "./sessions.js";
 
 /**
@@ -173,6 +174,18 @@ function claudeLaunchPermissionMode(mode: string | null | undefined): string | n
   return null;
 }
 
+/**
+ * Launch options widened with the persisted runtime tuning carried from
+ * `ThreadSdkConfig` (set while the session was stopped): the thinking budget
+ * seeds the SDK's `maxThinkingTokens`, and fast mode / output style ride the
+ * initial flag-settings overlay so they are in force before the first prompt.
+ */
+export type TunableClaudeSdkOptions = NonNullable<ManagedLaunchConfig["sdkOptions"]> & {
+  maxThinkingTokens?: number | null;
+  fastMode?: boolean | null;
+  outputStyle?: string | null;
+};
+
 export function defaultClaudeLaunch(
   db: DB,
   spec: ThreadLaunchSpec,
@@ -188,6 +201,7 @@ export function defaultClaudeLaunch(
     "stream-json",
     "--output-format",
     "stream-json",
+    "--include-partial-messages",
     "--verbose",
     "--permission-prompts",
     "host",
@@ -224,45 +238,53 @@ export function defaultClaudeLaunch(
     }
   }
 
+  const sdkOptions: TunableClaudeSdkOptions = {
+    model: baseModel || null,
+    effort: effort || null,
+    appendSystemPrompt: spec.instructions?.trim() || null,
+    resumeSessionId: opts?.resumeThreadId ?? null,
+    agent: spec.agent?.trim() || null,
+    agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
+    mcpConfigPath,
+    maxBudgetUsd: spec.max_budget_usd ?? null,
+    maxTurns: spec.max_turns ?? null,
+    fallbackModel: spec.fallback_model ?? null,
+    // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
+    // config accepts 'summarized' | 'omitted', so it reads as summarized.
+    thinkingDisplay: spec.thinking_display
+      ? spec.thinking_display === "omitted"
+        ? "omitted"
+        : "summarized"
+      : null,
+    additionalDirectories:
+      spec.additional_directories && spec.additional_directories.length > 0
+        ? spec.additional_directories
+        : null,
+    sandboxEnabled: spec.sandbox_enabled === true,
+    outputSchema: spec.output_schema ?? null,
+    permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
+    betas: spec.sdk_config?.betas ?? null,
+    allowedTools: spec.sdk_config?.allowed_tools ?? null,
+    disallowedTools: spec.sdk_config?.disallowed_tools ?? null,
+    taskBudgetTokens: spec.sdk_config?.task_budget_tokens ?? null,
+    planModeInstructions: spec.sdk_config?.plan_mode_instructions ?? null,
+    title: spec.name?.trim() || null,
+    pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
+    skills: spec.sdk_config?.skills ?? null,
+    // Persisted tuning edited while the session was stopped.
+    maxThinkingTokens: spec.sdk_config?.max_thinking_tokens ?? null,
+    fastMode: spec.sdk_config?.fast_mode ?? null,
+    outputStyle: spec.sdk_config?.output_style ?? null,
+    // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
+    confluxThreadId: spec.id,
+  };
+
   return {
     executable,
     args,
     env,
     cwd: spec.workdir || process.cwd(),
-    sdkOptions: {
-      model: baseModel || null,
-      effort: effort || null,
-      appendSystemPrompt: spec.instructions?.trim() || null,
-      resumeSessionId: opts?.resumeThreadId ?? null,
-      agent: spec.agent?.trim() || null,
-      agents: spec.agents && Object.keys(spec.agents).length > 0 ? spec.agents : null,
-      mcpConfigPath,
-      maxBudgetUsd: spec.max_budget_usd ?? null,
-      maxTurns: spec.max_turns ?? null,
-      fallbackModel: spec.fallback_model ?? null,
-      // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
-      // config accepts 'summarized' | 'omitted', so it reads as summarized.
-      thinkingDisplay: spec.thinking_display
-        ? spec.thinking_display === "omitted"
-          ? "omitted"
-          : "summarized"
-        : null,
-      additionalDirectories:
-        spec.additional_directories && spec.additional_directories.length > 0
-          ? spec.additional_directories
-          : null,
-      sandboxEnabled: spec.sandbox_enabled === true,
-      outputSchema: spec.output_schema ?? null,
-      permissionMode: claudeLaunchPermissionMode(spec.approval_mode),
-      betas: spec.sdk_config?.betas ?? null,
-      allowedTools: spec.sdk_config?.allowed_tools ?? null,
-      disallowedTools: spec.sdk_config?.disallowed_tools ?? null,
-      taskBudgetTokens: spec.sdk_config?.task_budget_tokens ?? null,
-      planModeInstructions: spec.sdk_config?.plan_mode_instructions ?? null,
-      title: spec.name?.trim() || null,
-      pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
-      skills: spec.sdk_config?.skills ?? null,
-    },
+    sdkOptions,
   };
 }
 
@@ -403,19 +425,40 @@ export const claudeAdapter: RuntimeAdapter = {
     try {
       const res = (await conn.request("session/models")) as {
         models?: string[];
+        modelOptions?: CliModelOption[];
         activeModel?: string | null;
       };
       const models = Array.isArray(res?.models)
         ? res.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
         : [];
+      const modelOptions = Array.isArray(res?.modelOptions)
+        ? res.modelOptions.filter((o): o is CliModelOption => Boolean(o && typeof o.id === "string" && o.id.trim()))
+        : undefined;
       const activeModel =
         typeof res?.activeModel === "string" && res.activeModel.trim()
           ? res.activeModel.trim()
           : null;
       if (models.length === 0 && !activeModel) return null;
-      return { models, activeModel };
+      return {
+        models,
+        ...(modelOptions && modelOptions.length > 0 ? { modelOptions } : {}),
+        activeModel,
+      };
     } catch {
       return null;
+    }
+  },
+
+  async reinitialize(conn, _providerThreadId) {
+    try {
+      const res = (await conn.request("session/reinitialize")) as { ok?: boolean };
+      if (res?.ok !== true) return { ok: false, message: "Claude 会话重载未完成" };
+      return { ok: true, message: "已重载 Claude 会话配置（reinitialize）" };
+    } catch (err) {
+      if (isUnsupportedSdkMethod(err)) {
+        return { ok: false, message: "当前 Claude CLI 不支持会话重载（reinitialize），请升级 CLI 后重试" };
+      }
+      throw err;
     }
   },
 
@@ -637,7 +680,7 @@ export const claudeAdapter: RuntimeAdapter = {
         } | null;
       };
       const raw = res?.account ?? null;
-      const account: ThreadAccountSummary | null = raw
+      let account: ThreadAccountSummary | null = raw
         ? {
             ...(typeof raw.email === "string" && raw.email ? { email: raw.email } : {}),
             ...(typeof raw.organization === "string" && raw.organization
@@ -654,7 +697,27 @@ export const claudeAdapter: RuntimeAdapter = {
               : {}),
           }
         : null;
-      return { supported: true, account, rate_limits: [], usage: null };
+
+      // Best-effort `/usage` snapshot: 5h/7d/per-model windows, extra usage and
+      // the session diff ride here; older CLIs answer `{ usage: null }`.
+      let usage: ReturnType<typeof normalizeClaudeUsageResponse> = null;
+      try {
+        const usageRes = (await conn.request("session/usage")) as { usage?: unknown } | null;
+        usage = normalizeClaudeUsageResponse(usageRes?.usage);
+      } catch {
+        // Older stream-json CLIs reject the method outright.
+      }
+      if (account && !account.plan && usage?.subscription_type) {
+        account = { ...account, plan: usage.subscription_type };
+      }
+      return {
+        supported: true,
+        account,
+        rate_limits: usage?.rate_limits ?? [],
+        usage: null,
+        ...(usage?.extra_usage ? { extra_usage: usage.extra_usage } : {}),
+        ...(usage?.session_diff ? { session_diff: usage.session_diff } : {}),
+      };
     } catch (err) {
       if (isUnsupportedSdkMethod(err)) return null;
       throw err;

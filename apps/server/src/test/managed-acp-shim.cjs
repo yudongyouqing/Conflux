@@ -129,7 +129,7 @@ rl.on("line", (line) => {
       return;
     }
 
-    if (text.startsWith("approve:")) {
+    if (/(?:^|\n)approve:/.test(text)) {
       const reqId = ++nextServerReqId;
       sendUpdate(sessionId, {
         sessionUpdate: "tool_call",
@@ -167,7 +167,9 @@ rl.on("line", (line) => {
       return;
     }
 
-    if (text.startsWith("slow:")) {
+    // Line-aware so room summons ("[房间「…」任务 #N]\nslow:…") still hit the
+    // directive; a directive on the first line behaves exactly as before.
+    if (/(?:^|\n)slow:/.test(text)) {
       sendUpdate(sessionId, {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "working..." },

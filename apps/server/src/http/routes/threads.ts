@@ -1,9 +1,12 @@
 import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, openSync } from "node:fs";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   PROMPT_ATTACHMENT_MAX_BYTES,
   type ApprovalMode,
   type CodexConfigEdit,
+  type CodexModelProviderPatch,
+  type CodexThreadGoalStatus,
+  type GitReviewScope,
   type GitStatusResponse,
   type ManagedDeliveryMode,
   type PromptAttachment,
@@ -36,6 +39,7 @@ import { getSetting, setSetting } from "../../core/runtime-env.js";
 import { getProject, searchProjectFiles } from "../../core/projects.js";
 import {
   commitGitChanges,
+  countWorktreeDirtyFiles,
   createWorktreePr,
   getCurrentBranch,
   getGitDiff,
@@ -46,14 +50,23 @@ import {
   mergeWorktreeBack,
   normalizePathKey,
   pushGitBranch,
+  revertGitFile,
+  revertGitHunk,
   stageGitFiles,
+  stageGitHunk,
+  WorktreeDirtyError,
 } from "../../core/git-worktree.js";
 import {
   detectLocalPreviewUrls,
   execWorkspaceCommand,
   listWorkspaceDirectory,
+  openDefaultSystemTerminal,
   readWorkspaceFile,
 } from "../../core/workspace-tools.js";
+import {
+  askThreadSideQuestion,
+  collectThreadAgentEditedFiles,
+} from "../../core/side-question.js";
 import {
   dismissThread,
   getThread,
@@ -70,6 +83,7 @@ import {
   resolveAttachmentFile,
 } from "../../core/threads/attachments.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
 
 /**
  * Pending deferred FTS index syncs, keyed by thread id: transcript reads must
@@ -127,6 +141,49 @@ export function registerThreadRoutes(
   const gitStatusCacheKey = (workdir: string, baseBranch: string | null): string =>
     `${normalizePathKey(workdir)}\0${baseBranch ?? ""}`;
 
+  // Transparent allowlisted proxy for remote federated threads (`/threads/remote::<node>::<id>/*`).
+  // Dedicated `/transcript` and `/takeover` routes continue using their specialized handlers.
+  app.addHook("preHandler", async (req, reply) => {
+    const qIdx = req.url.indexOf("?");
+    const pathname = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
+    const match = /^\/threads\/([^/]+)(\/.*)?$/.exec(pathname);
+    if (!match) return;
+    let decodedId: string;
+    try {
+      decodedId = decodeURIComponent(match[1]);
+    } catch {
+      return;
+    }
+    if (!parseRemoteThreadId(decodedId)) return;
+    const subPath = (match[2] ?? "").replace(/\/+$/, "");
+    if (
+      subPath === "/transcript" ||
+      subPath === "/takeover" ||
+      subPath === "/mica" ||
+      subPath.startsWith("/mica/")
+    ) {
+      return;
+    }
+    const aggregator = getFederationAggregator(db);
+    if (!aggregator) {
+      return sendHttpError(reply, 404, "remote thread not found");
+    }
+    const qs = qIdx >= 0 ? req.url.slice(qIdx) : "";
+    const contentType =
+      typeof req.headers["content-type"] === "string" ? req.headers["content-type"] : undefined;
+    const proxied = await aggregator.proxyRemoteThreadRequest(decodedId, {
+      method: req.method,
+      subPath,
+      queryString: qs,
+      body: req.body,
+      contentType,
+    });
+    if (!proxied.isJson) {
+      reply.type(proxied.contentType);
+    }
+    return reply.code(proxied.status).send(proxied.body);
+  });
+
   app.get<{
     Querystring: { project_id?: string; kind?: "managed" | "external"; include_archived?: string };
   }>("/threads", async (req, reply) => {
@@ -169,8 +226,25 @@ export function registerThreadRoutes(
       sandbox_enabled?: boolean;
       output_schema?: Record<string, unknown> | null;
       sdk_config?: ThreadSdkConfig | null;
+      remote_node_id?: string | null;
     };
   }>("/threads", async (req, reply) => {
+    const remoteNodeId =
+      typeof req.body?.remote_node_id === "string" ? req.body.remote_node_id.trim() : "";
+    if (remoteNodeId) {
+      const aggregator = getFederationAggregator(db);
+      if (!aggregator) {
+        return sendHttpError(reply, 503, "联邦服务未启用，无法新建远程会话");
+      }
+      const created = await aggregator.createRemoteThread(
+        remoteNodeId,
+        req.body as unknown as Record<string, unknown>,
+      );
+      if (!created.ok) {
+        return sendHttpError(reply, created.status, created.message);
+      }
+      return reply.code(201).send({ thread: created.thread });
+    }
     const thread = await requireManager().createAndStartThread(req.body);
     return reply.code(201).send({ thread });
   });
@@ -384,6 +458,11 @@ export function registerThreadRoutes(
   // ---- Account info & plan rate limits (Claude accountInfo / Codex account/read) ----
   app.get<{ Params: { id: string } }>("/threads/:id/account", async (req, reply) =>
     reply.send(await requireManager().getThreadAccount(req.params.id)),
+  );
+
+  // ---- Codex rate-limit reset credit (account/rateLimitResetCredit/consume) ----
+  app.post<{ Params: { id: string } }>("/threads/:id/account/reset-credit", async (req, reply) =>
+    reply.send(await requireManager().consumeThreadResetCredit(req.params.id)),
   );
 
   // ---- Native Codex code review (review/start) ----
@@ -765,6 +844,39 @@ export function registerThreadRoutes(
     },
   );
 
+  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
+
+  app.get<{ Params: { id: string } }>("/threads/:id/codex/model-providers", async (req, reply) =>
+    reply.send(await requireManager().getCodexModelProviders(req.params.id)),
+  );
+
+  app.put<{
+    Params: { id: string };
+    Body: { provider_id?: string };
+  }>("/threads/:id/codex/model-providers/default", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可切换默认模型提供商");
+    }
+    const providerId = typeof req.body?.provider_id === "string" ? req.body.provider_id.trim() : "";
+    if (!providerId) return sendHttpError(reply, 400, "provider_id 不能为空");
+    return reply.send(await requireManager().setCodexDefaultModelProvider(req.params.id, providerId));
+  });
+
+  app.put<{
+    Params: { id: string };
+    Body: { settings?: CodexModelProviderPatch };
+  }>("/threads/:id/codex/model-providers", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改模型提供商配置");
+    }
+    if (!req.body?.settings || typeof req.body.settings !== "object" || Array.isArray(req.body.settings)) {
+      return sendHttpError(reply, 400, "settings 必须为对象");
+    }
+    return reply.send(
+      await requireManager().writeCodexModelProviderConfig(req.params.id, req.body.settings),
+    );
+  });
+
   app.put<{ Params: { id: string }; Body: { additional_dirs?: string[] } }>(
     "/threads/:id/additional-dirs",
     async (req, reply) => {
@@ -823,6 +935,11 @@ export function registerThreadRoutes(
 
   app.post<{ Params: { id: string } }>("/threads/:id/compact", async (req, reply) =>
     reply.send(await requireManager().compactThread(req.params.id)),
+  );
+
+  // ---- Claude session reinitialize (Query.reinitialize()) ----
+  app.post<{ Params: { id: string } }>("/threads/:id/reinitialize", async (req, reply) =>
+    reply.send(await requireManager().reinitializeThread(req.params.id)),
   );
 
   app.get<{ Params: { id: string } }>("/threads/:id/mcp-servers", async (req, reply) =>
@@ -958,6 +1075,75 @@ export function registerThreadRoutes(
       return reply.send({
         thread: await requireManager().setThreadArchived(req.params.id, req.body.archived),
       });
+    },
+  );
+
+  // ---- Codex native thread goal (thread/goal/get|set|clear) ----
+  const GOAL_STATUSES: CodexThreadGoalStatus[] = [
+    "active",
+    "paused",
+    "blocked",
+    "usageLimited",
+    "budgetLimited",
+    "complete",
+  ];
+
+  app.get<{ Params: { id: string } }>("/threads/:id/goal", async (req, reply) =>
+    reply.send(await requireManager().getThreadGoal(req.params.id)),
+  );
+
+  app.put<{
+    Params: { id: string };
+    Body: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null };
+  }>("/threads/:id/goal", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可修改会话目标");
+    }
+    const body = req.body ?? {};
+    if (
+      body.objective !== undefined &&
+      body.objective !== null &&
+      typeof body.objective !== "string"
+    ) {
+      return sendHttpError(reply, 400, "objective 必须为字符串或 null");
+    }
+    if (body.status !== undefined && body.status !== null && !GOAL_STATUSES.includes(body.status)) {
+      return sendHttpError(reply, 400, `status 必须为 ${GOAL_STATUSES.join(" | ")} 或 null`);
+    }
+    if (
+      body.token_budget !== undefined &&
+      body.token_budget !== null &&
+      (typeof body.token_budget !== "number" || !Number.isInteger(body.token_budget) || body.token_budget < 0)
+    ) {
+      return sendHttpError(reply, 400, "token_budget 必须为非负整数或 null");
+    }
+    return reply.send(
+      await requireManager().setThreadGoal(req.params.id, {
+        ...(body.objective !== undefined ? { objective: body.objective } : {}),
+        ...(body.status !== undefined ? { status: body.status } : {}),
+        ...(body.token_budget !== undefined ? { token_budget: body.token_budget } : {}),
+      }),
+    );
+  });
+
+  app.delete<{ Params: { id: string } }>("/threads/:id/goal", async (req, reply) => {
+    if (requireSession(req) !== WEB_CONSOLE_ID) {
+      return sendHttpError(reply, 403, "仅桌面/Web 控制台可清除会话目标");
+    }
+    return reply.send(await requireManager().clearThreadGoal(req.params.id));
+  });
+
+  // ---- Codex live context injection (thread/inject_items) ----
+  app.post<{ Params: { id: string }; Body: { text?: string } }>(
+    "/threads/:id/inject",
+    async (req, reply) => {
+      if (requireSession(req) !== WEB_CONSOLE_ID) {
+        return sendHttpError(reply, 403, "仅桌面/Web 控制台可注入上下文");
+      }
+      if (typeof req.body?.text !== "string" || !req.body.text.trim()) {
+        return sendHttpError(reply, 400, "text is required");
+      }
+      return reply.send(await requireManager().injectThreadContext(req.params.id, req.body.text));
     },
   );
 
@@ -1115,11 +1301,20 @@ export function registerThreadRoutes(
     },
   );
 
-  app.get<{ Params: { id: string }; Querystring: { refresh?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { refresh?: string; scope?: string } }>(
     "/threads/:id/git/status",
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const rawScope = req.query.scope;
+      const scope: GitReviewScope =
+        rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
+      if (scope !== "uncommitted") {
+        const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
+        return reply.send(
+          getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
+        );
+      }
       const force = req.query.refresh === "1" || req.query.refresh === "true";
       const cacheKey = gitStatusCacheKey(thread.workdir, thread.base_branch);
       const now = Date.now();
@@ -1136,17 +1331,50 @@ export function registerThreadRoutes(
         const oldestKey = gitStatusCache.keys().next().value;
         if (oldestKey !== undefined) gitStatusCache.delete(oldestKey);
       }
-      gitStatusCache.set(cacheKey, { at: now, payload });
+      gitStatusCache.set(cacheKey, { at: Date.now(), payload });
       return reply.send(payload);
     },
   );
 
-  app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { path?: string; scope?: string } }>(
     "/threads/:id/git/diff",
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      return reply.send(getGitDiff(thread.workdir, req.query.path ?? null));
+      const rawScope = req.query.scope;
+      const scope: GitReviewScope =
+        rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
+      const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
+      return reply.send(
+        getGitDiff(thread.workdir, req.query.path ?? null, {
+          scope,
+          baseBranch: thread.base_branch,
+          agentFiles,
+        }),
+      );
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { question?: string } }>(
+    "/threads/:id/side-question",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const question = typeof req.body?.question === "string" ? req.body.question : "";
+      try {
+        const res = await askThreadSideQuestion(db, thread, question);
+        return reply.send(res);
+      } catch (err) {
+        const status =
+          typeof (err as { statusCode?: unknown })?.statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        return sendHttpError(
+          reply,
+          status,
+          err instanceof Error ? err.message : "旁路提问执行失败",
+        );
+      }
     },
   );
 
@@ -1192,6 +1420,63 @@ export function registerThreadRoutes(
         payload: { reason: "staged_updated" },
       });
       return reply.send(status);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { patch?: string; unstage?: boolean } }>(
+    "/threads/:id/git/stage-hunk",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "hunk_staged" },
+        });
+      }
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { patch?: string } }>(
+    "/threads/:id/git/revert-hunk",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = revertGitHunk(thread.workdir, req.body?.patch ?? "");
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "hunk_reverted" },
+        });
+      }
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { path?: string } }>(
+    "/threads/:id/git/revert-file",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = revertGitFile(thread.workdir, req.body?.path ?? "");
+      invalidateGitStatusCache(thread.workdir);
+      if (result.ok) {
+        publishLiveEvent({
+          type: "git.dirty",
+          project_id: thread.project_id,
+          thread_id: thread.id,
+          payload: { reason: "file_reverted" },
+        });
+      }
+      return reply.send(result);
     },
   );
 
@@ -1308,20 +1593,65 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
+  // Direct structured 409 that bypasses sendError's generic CONFLICT mapping so
+  // clients receive the exact `WORKTREE_DIRTY` code and dirty file count (null
+  // when dirtiness could not be verified — same force escape hatch either way).
+  const sendWorktreeDirty = (reply: FastifyReply, dirtyCount: number | null): FastifyReply =>
+    reply.code(409).send({
+      code: "WORKTREE_DIRTY",
+      message:
+        dirtyCount !== null
+          ? `Worktree 有 ${dirtyCount} 个文件未提交，清理将丢弃这些改动`
+          : "无法确认 Worktree 是否有未提交改动，清理可能丢弃这些改动",
+      ...(dirtyCount !== null ? { dirty_count: dirtyCount } : {}),
+    });
+
   app.post<{
     Params: { id: string };
-    Body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean };
+    Body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean; force?: boolean };
   }>("/threads/:id/git/pr/merge", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const result = mergeGitPr(thread.workdir, {
+    const wantsCleanup = Boolean(req.body?.cleanup_worktree && thread.worktree_path);
+    // Guard before `gh pr merge` runs: a dirty refusal must leave the PR and
+    // the worktree completely untouched instead of half-merged. Unverifiable
+    // dirtiness refuses the same way so the UI can offer the force escape.
+    if (wantsCleanup && req.body?.force !== true) {
+      try {
+        const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path!);
+        if (dirtyCount > 0) return sendWorktreeDirty(reply, dirtyCount);
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    }
+    let result = mergeGitPr(thread.workdir, {
       method: req.body?.method ?? "squash",
       deleteBranch: Boolean(thread.worktree_path),
     });
     invalidateGitStatusCache(thread.workdir);
     if (result.ok) {
-      if (req.body?.cleanup_worktree && thread.worktree_path) {
-        await requireManager().cleanupThreadWorktree(thread.id);
+      if (wantsCleanup) {
+        // A forced request already carries the user's explicit consent to
+        // discard the dirty state the 409 reported, so clean up directly.
+        // Otherwise the tree was clean at T0: re-check right before the
+        // destructive removal because the gh call can take seconds and a live
+        // agent may have written files in that window — new (or unverifiable)
+        // dirtiness keeps the worktree instead of destroying it.
+        let retained: string | null = null;
+        if (req.body?.force !== true) {
+          try {
+            const newlyDirty = countWorktreeDirtyFiles(thread.worktree_path!);
+            if (newlyDirty > 0) retained = `Worktree 有 ${newlyDirty} 个文件未提交，已保留 Worktree`;
+          } catch {
+            retained = "Worktree 状态无法确认，已保留 Worktree";
+          }
+        }
+        if (retained) {
+          result = { ...result, message: `${result.message}；${retained}` };
+        } else {
+          await requireManager().cleanupThreadWorktree(thread.id, { force: true });
+        }
       }
       publishLiveEvent({
         type: "git.dirty",
@@ -1333,8 +1663,19 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
-  app.post<{ Params: { id: string } }>("/threads/:id/worktree/cleanup", async (req, reply) =>
-    reply.send({ thread: await requireManager().cleanupThreadWorktree(req.params.id) }),
+  app.post<{ Params: { id: string }; Body: { force?: boolean } }>(
+    "/threads/:id/worktree/cleanup",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().cleanupThreadWorktree(req.params.id, {
+          force: req.body?.force === true,
+        });
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
   );
 
   // ---- Workspace Tools: Embedded Terminal, File Explorer & Live Preview ----
@@ -1345,6 +1686,16 @@ export function registerThreadRoutes(
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const result = await execWorkspaceCommand(thread.workdir, req.body?.command ?? "");
+      return reply.send(result);
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/threads/:id/terminal/open-system",
+    async (req, reply) => {
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+      const result = await openDefaultSystemTerminal(thread.workdir);
       return reply.send(result);
     },
   );
@@ -1444,6 +1795,7 @@ export function registerThreadRoutes(
         limit: safeLimit,
       },
     );
+    coordinator?.markThreadActive(thread.id, res.next_cursor);
     // Keep SQLite FTS5 index warm incrementally for opened transcripts —
     // deferred off the response hot path (deduplicated per thread) so the
     // first byte tracks only the JSONL read, never indexing.
@@ -1566,6 +1918,9 @@ export function registerThreadRoutes(
   });
 
   app.put<{ Body: { takeover_mode?: TakeoverMode } }>("/settings/takeover", async (req, reply) => {
+    // Machine-local takeover policy: local console only (reads stay open).
+    const denied = rejectNonLoopback(req, reply, "接管模式修改仅允许本机操作");
+    if (denied) return denied;
     const mode = req.body?.takeover_mode;
     if (mode !== "resume_wait" && mode !== "worktree_fork") {
       return sendHttpError(reply, 400, "takeover_mode must be resume_wait | worktree_fork");
@@ -1626,11 +1981,20 @@ export function registerThreadRoutes(
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
     const manager = ctx.threadManager;
-    const liveRuntimeCommands = manager ? await manager.listLiveRuntimeCommands(thread.id) : [];
+    const [liveRuntimeCommands, liveRuntimeSkills] = await Promise.all([
+      manager ? manager.listLiveRuntimeCommands(thread.id) : Promise.resolve([]),
+      manager && thread.runtime === "codex"
+        ? manager
+            .listThreadRuntimeSkills(thread.id)
+            .then((res) => (res.supported ? res.skills : undefined))
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
     return reply.send(
       listThreadSlashCommands(db, thread, {
         homeDir: opts.homeDir,
         liveRuntimeCommands,
+        liveRuntimeSkills,
       }),
     );
   });

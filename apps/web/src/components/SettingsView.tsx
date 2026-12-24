@@ -1,20 +1,27 @@
 import { orderedAgents } from "../picker-utils";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BackdropMediaEntry,
+  BackdropMediaListResponse,
   CliProbeEntry,
   DiscoveredProjectCandidate,
   Project,
   ResolvedPluginTheme,
   RuntimeSettings,
+  WorkspaceAppearanceConfig,
+  WorkspaceBubbleRadius,
+  WorkspaceSkinStyle,
 } from "@conflux/shared";
 import {
   ArrowLeft,
   Check,
   Download,
+  Film,
   Folder,
   FolderOpen,
   GitBranch,
   Globe,
+  Image as ImageIcon,
   Palette,
   Plus,
   Puzzle,
@@ -23,10 +30,13 @@ import {
   Search,
   ShieldAlert,
   Terminal,
+  Trash2,
+  Upload,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, apiUrl } from "../api";
 import {
+  useBackdropMedia,
   useDiscoveredProjects,
   useFederationNodes,
   useMicaStatus,
@@ -34,7 +44,16 @@ import {
   useSettings,
   useTakeoverSettings,
 } from "../hooks";
-import { BUILTIN_THEMES, getActiveCustomThemeName } from "../theme";
+import {
+  APPEARANCE_CHANGED_EVENT,
+  BUILTIN_THEMES,
+  DEFAULT_WORKSPACE_APPEARANCE,
+  getActiveCustomThemeName,
+  loadWorkspaceAppearance,
+  saveWorkspaceAppearance,
+} from "../theme";
+import { SmoothDisclosure } from "./SmoothDisclosure";
+import { ModalShell } from "./ModalShell";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -48,8 +67,22 @@ import {
   type UpdaterSnapshot,
 } from "../updater";
 import { RuntimeBadge, RuntimeGlyph } from "./brand-icons";
+import {
+  OVERVIEW_SECTIONS_CHANGED_EVENT,
+  loadOverviewSectionPrefs,
+  saveOverviewSectionPrefs,
+  type OverviewSectionId,
+  type OverviewSectionPrefs,
+} from "./WorkspaceOverviewPane";
 
-export type SettingsTab = "appearance" | "projects" | "sessions" | "runtimes" | "network" | "update";
+export type SettingsTab =
+  | "appearance"
+  | "projects"
+  | "sessions"
+  | "runtimes"
+  | "network"
+  | "update"
+  | "storage";
 
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
@@ -66,9 +99,11 @@ interface SettingsViewProps {
   onOpenImportModal?: (dirPath?: string | null) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
   onDoneProjects?: () => void;
-  /** Jump straight to a tab (e.g. the update badge focusing 软件更新); consumed once. */
+  /** Jump straight to a section (e.g. the update badge focusing 软件更新); consumed once. */
   focusTab?: SettingsTab | null;
   onFocusTabConsumed?: () => void;
+  /** Optional post-reset callback (defaults to `window.location.reload()`). */
+  onAfterResetAll?: () => void;
 }
 
 const TAB_LABELS: Record<SettingsTab, string> = {
@@ -78,7 +113,40 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   runtimes: "引擎与终端",
   network: "多机联邦",
   update: "软件更新",
+  storage: "数据与重置",
 };
+
+/** Canonical order of the single settings page; the sidebar mirrors it as a TOC. */
+const SECTION_ORDER: SettingsTab[] = [
+  "appearance",
+  "projects",
+  "sessions",
+  "runtimes",
+  "network",
+  "update",
+  "storage",
+];
+
+/** Breathing room kept above a section when jumping to it from the nav. */
+const SECTION_SCROLL_OFFSET_PX = 24;
+/** Scroll-spy picks the last section whose top enters this band below the container top. */
+const SPY_THRESHOLD_PX = 80;
+/** Scroll-spy stays quiet this long after a programmatic nav jump. */
+const SCROLL_LOCK_MS = 500;
+/** A nav jump owns the spy until the glide lands within this distance… */
+const SCROLL_TARGET_EPSILON_PX = 4;
+/** …but never longer than this cap, so mid-glide layout shifts cannot wedge it. */
+const SCROLL_TARGET_MAX_MS = 1600;
+
+function prefersReducedMotion(): boolean {
+  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+}
+
+/** requestAnimationFrame with a jsdom-safe synchronous fallback. */
+function scheduleFrame(callback: () => void): void {
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(callback);
+  else callback();
+}
 
 const UPDATER_STATUS_LABELS: Record<string, string> = {
   idle: "未检查",
@@ -149,6 +217,21 @@ const RUNTIME_PLACEHOLDERS: Record<string, string> = {
   mica: "mica",
 };
 
+// Guardrail numeric bounds — mirror of the server constants in
+// apps/server/src/core/runtime-env.ts (packages/shared is intentionally not
+// used as the carrier); a server-side parity test pins both copies together.
+const MIN_AUTONOMOUS_HOPS = 1;
+const MAX_AUTONOMOUS_HOPS = 20;
+const MIN_PAIR_COOLDOWN_MS = 0;
+const MAX_PAIR_COOLDOWN_MS = 60_000;
+
+const OVERVIEW_SETTING_SECTIONS: Array<{ id: OverviewSectionId; label: string; hint?: string }> = [
+  { id: "pulls", label: "Pull Requests", hint: "默认展示前 4 个，其余可通过 See all 展开" },
+  { id: "files", label: "Changed Files" },
+  { id: "subagents", label: "Subagents" },
+  { id: "tasks", label: "Background Tasks" },
+];
+
 function normalizePath(p: string): string {
   return p.trim().replace(/[\\/]+$/, "").toLowerCase();
 }
@@ -185,8 +268,12 @@ export function SettingsView({
   onDoneProjects,
   focusTab,
   onFocusTabConsumed,
+  onAfterResetAll,
 }: SettingsViewProps) {
   const qc = useQueryClient();
+  const [resetAllOpen, setResetAllOpen] = useState(false);
+  const [resetAllBusy, setResetAllBusy] = useState(false);
+  const [resetAllError, setResetAllError] = useState<string | null>(null);
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
   const networkQuery = useNetworkInfo();
@@ -196,15 +283,148 @@ export function SettingsView({
   const hasProjectsTab = Boolean(
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
   );
+  // activeTab tracks the highlighted section for the nav TOC and header title;
+  // every section stays mounted on one continuous scrollable page.
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const sectionRefs = useRef<Partial<Record<SettingsTab, HTMLElement | null>>>({});
+  // Timestamp until which scroll-spy yields to a programmatic nav jump.
+  const scrollLockUntilRef = useRef(0);
+  // Nav jump the page is gliding toward; the spy stays quiet until it lands.
+  const scrollTargetRef = useRef<{ top: number; until: number; lastDistance?: number } | null>(null);
+  // Narrow-viewport pill strip, kept horizontally centered on the active pill.
+  const stripNavRef = useRef<HTMLElement | null>(null);
 
-  // External focus requests (update badge → 软件更新) consume once and never
-  // fight manual navigation afterwards.
+  const renderedSections = useMemo(
+    () => SECTION_ORDER.filter((id) => id !== "projects" || hasProjectsTab),
+    [hasProjectsTab],
+  );
+
+  const scrollToSection = (id: SettingsTab) => {
+    const container = scrollContainerRef.current;
+    const sectionEl = sectionRefs.current[id];
+    if (!container || !sectionEl) return;
+    const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+    const targetTop =
+      sectionEl.getBoundingClientRect().top -
+      container.getBoundingClientRect().top +
+      container.scrollTop -
+      SECTION_SCROLL_OFFSET_PX;
+    if (typeof container.scrollTo === "function") {
+      // The browser clamps the final position; mirror that in the glide target
+      // the spy waits on so the arrival check can actually converge.
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      scrollTargetRef.current = {
+        top: Math.min(Math.max(0, targetTop), maxTop),
+        until: Date.now() + SCROLL_TARGET_MAX_MS,
+      };
+      container.scrollTo({ top: Math.max(0, targetTop), behavior });
+    } else {
+      sectionEl.scrollIntoView?.({ behavior, block: "start" });
+    }
+  };
+
+  const handleNavClick = (id: SettingsTab) => {
+    setActiveTab(id);
+    scrollLockUntilRef.current = Date.now() + SCROLL_LOCK_MS;
+    scrollToSection(id);
+  };
+
+  // External focus requests (update badge → 软件更新) land once, highlight the
+  // target section, and never fight manual navigation afterwards. A request
+  // that cannot be honored yet (projects before its props arrive) stays
+  // pending instead of being silently consumed.
   useEffect(() => {
     if (!focusTab) return;
-    setActiveTab(focusTab);
+    if (focusTab === "projects" && !hasProjectsTab) return;
     onFocusTabConsumed?.();
-  }, [focusTab, onFocusTabConsumed]);
+    setActiveTab(focusTab);
+    scrollLockUntilRef.current = Date.now() + SCROLL_LOCK_MS;
+    scheduleFrame(() => scrollToSection(focusTab));
+  }, [focusTab, hasProjectsTab, onFocusTabConsumed]);
+
+  // Scroll-spy: rAF-throttled listener on the page's own scroll container. It
+  // only follows manual scrolling — after a nav jump it stays quiet until the
+  // glide lands (or the user scrolls away from the target), so the highlight
+  // never flickers through the sections the jump passes.
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    let frame: number | null = null;
+    const runSpy = () => {
+      frame = null;
+      const target = scrollTargetRef.current;
+      if (target) {
+        const distance = Math.abs(container.scrollTop - target.top);
+        if (
+          Date.now() > target.until ||
+          distance <= SCROLL_TARGET_EPSILON_PX ||
+          (target.lastDistance !== undefined && distance > target.lastDistance + 1)
+        ) {
+          scrollTargetRef.current = null;
+        } else {
+          target.lastDistance = distance;
+          return;
+        }
+      }
+      if (Date.now() < scrollLockUntilRef.current) return;
+      if (renderedSections.length === 0) return;
+      // Scrolled to the bottom: short trailing sections still highlight cleanly.
+      if (
+        container.scrollHeight - container.clientHeight > 4 &&
+        container.scrollTop + container.clientHeight >= container.scrollHeight - 4
+      ) {
+        const lastId = renderedSections[renderedSections.length - 1]!;
+        setActiveTab((prev) => (prev === lastId ? prev : lastId));
+        return;
+      }
+      const containerTop = container.getBoundingClientRect().top;
+      let current: SettingsTab = renderedSections[0]!;
+      for (const id of renderedSections) {
+        const el = sectionRefs.current[id];
+        if (el && el.getBoundingClientRect().top - containerTop <= SPY_THRESHOLD_PX) {
+          current = id;
+        }
+      }
+      setActiveTab((prev) => (prev === current ? prev : current));
+    };
+    const requestSpy = () => {
+      if (frame !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        frame = requestAnimationFrame(runSpy);
+      } else {
+        runSpy();
+      }
+    };
+    container.addEventListener("scroll", requestSpy, { passive: true });
+    // Re-check the highlight when layout shifts without a scroll (viewport
+    // resize, projects list loading, disclosures expanding).
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(requestSpy);
+      observer.observe(container);
+      const content = container.firstElementChild;
+      if (content) observer.observe(content);
+    }
+    return () => {
+      container.removeEventListener("scroll", requestSpy);
+      observer?.disconnect();
+      if (frame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(frame);
+      }
+    };
+  }, [renderedSections]);
+
+  // Narrow-viewport pill strip: keep the active pill revealed as the spy or a
+  // nav click moves the highlight, so "where am I" never slides off-screen.
+  useEffect(() => {
+    const pill = stripNavRef.current?.querySelector<HTMLElement>('[aria-current="location"]');
+    pill?.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
+  }, [activeTab]);
 
   // Desktop auto-updater: mirror the Rust state locally + follow progress events.
   const updaterSupported = isDesktopUpdaterAvailable();
@@ -259,9 +479,12 @@ export function SettingsView({
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
-  // Free-typing draft for the numeric hops field: committing only on blur keeps
-  // backspace from snapping the value back to the default mid-edit.
+  // Free-typing drafts for the numeric guardrail fields: committing only on
+  // blur keeps backspace from snapping the value back to the default mid-edit.
   const [hopsDraft, setHopsDraft] = useState<string | null>(null);
+  const [cooldownDraft, setCooldownDraft] = useState<string | null>(null);
+  // One-line validation feedback for those fields (clamped or rejected input).
+  const [guardrailHint, setGuardrailHint] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
   const [prewarming, setPrewarming] = useState(false);
@@ -274,6 +497,85 @@ export function SettingsView({
   const [activeThemeName, setActiveThemeName] = useState<string>(
     () => getActiveCustomThemeName() ?? BUILTIN_THEMES[0].name,
   );
+  const [appearance, setAppearance] = useState<WorkspaceAppearanceConfig>(() =>
+    loadWorkspaceAppearance(),
+  );
+  const [backdropBusy, setBackdropBusy] = useState(false);
+  const [backdropError, setBackdropError] = useState<string | null>(null);
+  const backdropInputRef = useRef<HTMLInputElement | null>(null);
+  const backdropMediaQuery = useBackdropMedia(true);
+  const backdropItems = backdropMediaQuery.data?.items ?? [];
+
+  useEffect(() => {
+    const syncAppearance = (ev: Event) => {
+      const detail = (ev as CustomEvent<WorkspaceAppearanceConfig>).detail;
+      setAppearance(detail ?? loadWorkspaceAppearance());
+    };
+    window.addEventListener(APPEARANCE_CHANGED_EVENT, syncAppearance);
+    return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, syncAppearance);
+  }, []);
+
+  const updateAppearance = (patch: Partial<WorkspaceAppearanceConfig>) => {
+    const next = saveWorkspaceAppearance({ ...loadWorkspaceAppearance(), ...patch });
+    setAppearance(next);
+  };
+
+  const applyBackdropEntry = (entry: BackdropMediaEntry) => {
+    setBackdropError(null);
+    updateAppearance({
+      mediaId: entry.id,
+      mediaKind: entry.kind,
+      mediaUrl: entry.url,
+      mediaName: entry.name,
+    });
+  };
+
+  const clearBackdropMedia = () => {
+    setBackdropError(null);
+    updateAppearance({
+      mediaId: null,
+      mediaKind: null,
+      mediaUrl: null,
+      mediaName: null,
+    });
+  };
+
+  const handleUploadBackdrop = async (file: File | undefined) => {
+    if (!file) return;
+    setBackdropBusy(true);
+    setBackdropError(null);
+    try {
+      const res = await api.uploadBackdropMedia(file, file.name);
+      await qc.cancelQueries({ queryKey: ["appearance-media"] });
+      qc.setQueryData<BackdropMediaListResponse>(["appearance-media"], (prev) => ({
+        items: [res.item, ...(prev?.items ?? []).filter((entry) => entry.id !== res.item.id)],
+      }));
+      applyBackdropEntry(res.item);
+      void qc.invalidateQueries({ queryKey: ["appearance-media"] });
+    } catch (err) {
+      setBackdropError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackdropBusy(false);
+      if (backdropInputRef.current) backdropInputRef.current.value = "";
+    }
+  };
+
+  const handleDeleteBackdrop = async (entry: BackdropMediaEntry) => {
+    setBackdropError(null);
+    try {
+      await api.deleteBackdropMedia(entry.id);
+      if (appearance.mediaId === entry.id) {
+        clearBackdropMedia();
+      }
+      await qc.cancelQueries({ queryKey: ["appearance-media"] });
+      qc.setQueryData<BackdropMediaListResponse>(["appearance-media"], (prev) => ({
+        items: (prev?.items ?? []).filter((item) => item.id !== entry.id),
+      }));
+      void qc.invalidateQueries({ queryKey: ["appearance-media"] });
+    } catch (err) {
+      setBackdropError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   useEffect(() => {
     if (settingsQuery.data?.settings) {
@@ -297,8 +599,8 @@ export function SettingsView({
     return () => window.clearTimeout(timer);
   }, [errorNotice]);
 
-  // Projects tab state (only fetch discovered candidates when Projects tab is active)
-  const discoveredQuery = useDiscoveredProjects(hasProjectsTab && activeTab === "projects");
+  // Projects section state (discovered candidates load whenever the section is enabled)
+  const discoveredQuery = useDiscoveredProjects(hasProjectsTab);
   const [projectSearch, setProjectSearch] = useState("");
   const [addPathOpen, setAddPathOpen] = useState(false);
   const [customDirPath, setCustomDirPath] = useState("");
@@ -428,6 +730,7 @@ export function SettingsView({
     setSaving(true);
     setNotice(null);
     setErrorNotice(null);
+    setGuardrailHint(null);
     try {
       const res = await api.saveSettings(form);
       setForm(res.settings);
@@ -445,6 +748,63 @@ export function SettingsView({
 
   const handleResetForm = () => {
     if (baseline) setForm(baseline);
+    setHopsDraft(null);
+    setCooldownDraft(null);
+    setGuardrailHint(null);
+  };
+
+  /** Commit the hops draft on blur: clamp into bounds and explain every change. */
+  const commitHopsDraft = () => {
+    if (hopsDraft === null) return;
+    const raw = hopsDraft.trim();
+    setHopsDraft(null);
+    if (!raw) {
+      // Covers a cleared field and browser badInput (letters sanitize to "").
+      setGuardrailHint("最大互调跳数不能为空，已保留原值");
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed)) {
+      setGuardrailHint(
+        `最大互调跳数需为 ${MIN_AUTONOMOUS_HOPS}-${MAX_AUTONOMOUS_HOPS} 的整数，已保留原值`,
+      );
+      return;
+    }
+    const clamped = Math.min(MAX_AUTONOMOUS_HOPS, Math.max(MIN_AUTONOMOUS_HOPS, parsed));
+    setGuardrailHint(
+      clamped !== parsed
+        ? `最大互调跳数已调整为 ${clamped}（允许 ${MIN_AUTONOMOUS_HOPS}-${MAX_AUTONOMOUS_HOPS}）`
+        : null,
+    );
+    setForm((prev) => (prev ? { ...prev, max_autonomous_hops: clamped } : prev));
+  };
+
+  /** Commit the cooldown draft on blur: clamp into bounds and explain every change. */
+  const commitCooldownDraft = () => {
+    if (cooldownDraft === null) return;
+    const raw = cooldownDraft.trim();
+    setCooldownDraft(null);
+    if (!raw) {
+      setGuardrailHint("互调冷却不能为空，已保留原值");
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setGuardrailHint(
+        `互调冷却需为 ${MIN_PAIR_COOLDOWN_MS}-${MAX_PAIR_COOLDOWN_MS} 的毫秒数，已保留原值`,
+      );
+      return;
+    }
+    const clamped = Math.min(
+      MAX_PAIR_COOLDOWN_MS,
+      Math.max(MIN_PAIR_COOLDOWN_MS, Math.floor(parsed)),
+    );
+    setGuardrailHint(
+      clamped !== parsed
+        ? `互调冷却已调整为 ${clamped} ms（允许 ${MIN_PAIR_COOLDOWN_MS}-${MAX_PAIR_COOLDOWN_MS}）`
+        : null,
+    );
+    setForm((prev) => (prev ? { ...prev, pair_cooldown_ms: clamped } : prev));
   };
 
   const handleSaveTakeoverMode = async (mode: "resume_wait" | "worktree_fork") => {
@@ -459,13 +819,38 @@ export function SettingsView({
     }
   };
 
+  // Workspace Overview default sections: instant switches backed by localStorage.
+  const [overviewPrefs, setOverviewPrefs] = useState<OverviewSectionPrefs>(() =>
+    loadOverviewSectionPrefs(),
+  );
+  // Stay in sync when the Overview customize menu writes prefs elsewhere in-tab.
+  useEffect(() => {
+    const onPrefsChanged = (e: Event) =>
+      setOverviewPrefs((e as CustomEvent<OverviewSectionPrefs>).detail);
+    window.addEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+    return () => window.removeEventListener(OVERVIEW_SECTIONS_CHANGED_EVENT, onPrefsChanged);
+  }, []);
+
+  const handleToggleOverviewSection = (id: OverviewSectionId) => {
+    const current = loadOverviewSectionPrefs();
+    const next = { ...current, [id]: !current[id] };
+    saveOverviewSectionPrefs(next);
+    setOverviewPrefs(next);
+    const label = OVERVIEW_SETTING_SECTIONS.find((s) => s.id === id)?.label ?? "";
+    setNotice(next[id] ? `概览已显示 ${label}` : `概览已隐藏 ${label}`);
+  };
+
   const handleReprobe = async () => {
     setProbing(true);
+    setNotice(null);
+    setErrorNotice(null);
     try {
       await api.probeRuntimes(true);
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
       setNotice("已完成本机 CLI 探测");
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setProbing(false);
     }
@@ -565,11 +950,47 @@ export function SettingsView({
     }
   };
 
+  const handleConfirmResetAll = async () => {
+    setResetAllBusy(true);
+    setResetAllError(null);
+    try {
+      await api.resetAllSettingsAndStorage();
+      try {
+        window.localStorage.clear();
+      } catch {
+        /* ignore private storage errors */
+      }
+      try {
+        window.sessionStorage.clear();
+      } catch {
+        /* ignore private storage errors */
+      }
+      qc.clear();
+      onResetThemeSafeMode?.();
+      try {
+        window.confluxDesktop?.setNativeTheme?.("dark", "#09090b");
+      } catch {
+        /* ignore non-desktop environment */
+      }
+      setResetAllOpen(false);
+      if (onAfterResetAll) {
+        onAfterResetAll();
+      } else {
+        window.location.reload();
+      }
+    } catch (err) {
+      setResetAllError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResetAllBusy(false);
+    }
+  };
+
+  // Sidebar groups mirror the on-page document order so the scroll-spy TOC
+  // walks the list monotonically while the user scrolls.
   const generalTabs: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
     { id: "appearance", label: "外观", icon: Palette },
     ...(hasProjectsTab ? [{ id: "projects" as const, label: "项目目录", icon: Folder }] : []),
     { id: "sessions", label: "会话与护栏", icon: GitBranch },
-    { id: "update", label: "软件更新", icon: Download },
   ];
 
   const integrationTabs: Array<{ id: SettingsTab; label: string; icon: typeof Terminal; dot?: boolean }> = [
@@ -582,14 +1003,28 @@ export function SettingsView({
     { id: "network", label: "多机联邦", icon: Globe },
   ];
 
-  const allTabs = [...generalTabs, ...integrationTabs];
+  const systemTabs: Array<{ id: SettingsTab; label: string; icon: typeof Download }> = [
+    { id: "update", label: "软件更新", icon: Download },
+    { id: "storage", label: "数据与重置", icon: Trash2 },
+  ];
+
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ id: SettingsTab; label: string; icon: typeof Palette; dot?: boolean }>;
+  }> = [
+    { label: "通用", items: generalTabs },
+    { label: "集成", items: integrationTabs },
+    { label: "系统", items: systemTabs },
+  ];
+
+  const allTabs = [...generalTabs, ...integrationTabs, ...systemTabs];
 
   return (
     <div
       data-testid="settings-view"
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface md:flex-row"
     >
-      {/* Contextual Left Sidebar (md+): directly replaces WorkspaceSidebar next to ActivityRail */}
+      {/* Contextual Left Sidebar (md+): anchor-jump TOC mirroring the page order */}
       <aside
         aria-label="设置分组导航"
         className="cfx-sidebar-swap hidden w-[272px] shrink-0 flex-col border-r border-line bg-paper md:flex"
@@ -609,51 +1044,39 @@ export function SettingsView({
           )}
         </div>
 
-        <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-3">
-          <div className="px-2.5 pb-1 text-2xs font-semibold text-ink-faint">通用</div>
-          {generalTabs.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`settings-nav-${item.id}`}
-                onClick={() => setActiveTab(item.id)}
-                className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                  active
-                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                    : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-
-          <div className="px-2.5 pb-1 pt-4 text-2xs font-semibold text-ink-faint">集成</div>
-          {integrationTabs.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`settings-nav-${item.id}`}
-                onClick={() => setActiveTab(item.id)}
-                className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                  active
-                    ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
-                    : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                <span className="truncate">{item.label}</span>
-                {item.dot && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-success" />}
-              </button>
-            );
-          })}
+        <nav
+          aria-label="设置导航"
+          className="flex flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2.5 py-3"
+        >
+          {navGroups.map((group, groupIdx) => (
+            <div key={group.label} className="contents">
+              <div className={`px-2.5 pb-1 text-2xs font-semibold text-ink-faint ${groupIdx > 0 ? "pt-4" : ""}`}>
+                {group.label}
+              </div>
+              {group.items.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`settings-nav-${item.id}`}
+                    aria-current={active ? "location" : undefined}
+                    onClick={() => handleNavClick(item.id)}
+                    className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                      active
+                        ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
+                        : "border-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                    <span className="truncate">{item.label}</span>
+                    {item.dot && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-success" />}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
       </aside>
 
@@ -664,7 +1087,12 @@ export function SettingsView({
           <div className="flex min-w-0 items-center gap-2 text-xs">
             <strong className="font-semibold text-ink md:hidden">系统设置</strong>
             <span className="text-ink-faint md:hidden">/</span>
-            <span className="truncate font-semibold text-ink">{TAB_LABELS[activeTab]}</span>
+            <h1
+              data-testid="settings-active-section-title"
+              className="m-0 truncate text-xs font-semibold text-ink"
+            >
+              {TAB_LABELS[activeTab]}
+            </h1>
           </div>
           {errorNotice && (
             <span
@@ -686,8 +1114,9 @@ export function SettingsView({
           )}
         </header>
 
-        {/* Narrow-viewport horizontal tab strip (< md) so 390px never overflows */}
+        {/* Narrow-viewport horizontal TOC strip (< md) so 390px never overflows */}
         <nav
+          ref={stripNavRef}
           aria-label="设置分类"
           className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-paper/70 px-3 py-1.5 md:hidden"
         >
@@ -698,7 +1127,8 @@ export function SettingsView({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                aria-current={active ? "location" : undefined}
+                onClick={() => handleNavClick(item.id)}
                 className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
                   active
                     ? "cfx-tactile border-line-strong bg-elev font-semibold text-ink"
@@ -712,34 +1142,130 @@ export function SettingsView({
           })}
         </nav>
 
-        {/* Right Focused Content Canvas */}
-        <div className="min-w-0 flex-1 overflow-y-auto px-5 py-6 pb-20 sm:px-9">
-          <div key={activeTab} className="cfx-panel-enter mx-auto max-w-2xl space-y-6">
-            {/* TAB 1: Appearance */}
-            {activeTab === "appearance" && (
-              <section data-testid="settings-appearance-section" className="space-y-5">
-                <div className="border-b border-line pb-4">
-                  <h1 className="text-[15px] font-semibold text-ink">外观</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    选择全局色彩主题；原生桌面标题栏与系统控件会自动跟随明暗。
-                  </p>
+        {/* Single continuous scrollable page: the nav TOC jumps between anchors */}
+        <div
+          ref={scrollContainerRef}
+          data-testid="settings-scroll-container"
+          className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 pb-24 sm:px-9"
+        >
+          <div className="mx-auto max-w-2xl space-y-8">
+            {/* SECTION 1: Appearance */}
+            <section
+              id="settings-section-appearance"
+              aria-labelledby="settings-heading-appearance"
+              data-testid="settings-appearance-section"
+              ref={(el) => {
+                sectionRefs.current.appearance = el;
+              }}
+              className="scroll-mt-6 space-y-6"
+            >
+              <h2 id="settings-heading-appearance" className="m-0 text-[15px] font-semibold text-ink">
+                {TAB_LABELS.appearance}
+              </h2>
+              <div className="space-y-2.5">
+                <div className="text-xs font-semibold text-ink">内置主题</div>
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {BUILTIN_THEMES.map((t) => {
+                    const selected = activeThemeName === t.name;
+                    const c = t.colors;
+                    return (
+                      <button
+                        key={t.name}
+                        type="button"
+                        data-testid={`theme-preset-${t.name}`}
+                        onClick={() => {
+                          setActiveThemeName(t.name);
+                          onSelectTheme(t.name === BUILTIN_THEMES[0].name ? null : t.name);
+                        }}
+                        className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                          selected
+                            ? "cfx-tactile border-accent bg-elev"
+                            : "border-line bg-paper hover:border-line-strong"
+                        }`}
+                      >
+                        <div
+                          aria-hidden="true"
+                          className="flex h-14 overflow-hidden rounded-md border border-line"
+                          style={{ background: c.surface }}
+                        >
+                          <div
+                            className="flex w-3 flex-col items-center gap-1 pt-1.5"
+                            style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-sm"
+                              style={{ background: c.accent }}
+                            />
+                            <span
+                              className="h-1 w-1 rounded-full opacity-30"
+                              style={{ background: c.ink }}
+                            />
+                          </div>
+                          <div
+                            className="flex w-1/3 flex-col gap-1 p-1.5"
+                            style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                          >
+                            <span
+                              className="h-1 w-3/4 rounded-full opacity-45"
+                              style={{ background: c.ink }}
+                            />
+                            <span
+                              className="h-1 w-full rounded-full opacity-25"
+                              style={{ background: c.ink }}
+                            />
+                            <span
+                              className="h-1 w-2/3 rounded-full opacity-25"
+                              style={{ background: c.ink }}
+                            />
+                          </div>
+                          <div className="flex flex-1 flex-col justify-between p-1.5">
+                            <div className="space-y-1">
+                              <span
+                                className="block h-1 w-1/2 rounded-full opacity-50"
+                                style={{ background: c.ink }}
+                              />
+                              <span
+                                className="block h-1 w-5/6 rounded-full opacity-25"
+                                style={{ background: c.ink }}
+                              />
+                            </div>
+                            <span
+                              className="h-1.5 w-6 self-end rounded-sm"
+                              style={{ background: c.accent }}
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between px-0.5">
+                          <span className="truncate text-xs font-medium text-ink">{t.name}</span>
+                          {selected && (
+                            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                              <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
 
-                <div className="space-y-2.5">
-                  <div className="text-xs font-semibold text-ink">内置主题</div>
+              {/* Plugin themes contributed by enabled plugins */}
+              {pluginThemes && pluginThemes.length > 0 && (
+                <div data-testid="settings-plugin-themes" className="space-y-2.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                    <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
+                    插件主题
+                  </div>
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {BUILTIN_THEMES.map((t) => {
-                      const selected = activeThemeName === t.name;
-                      const c = t.colors;
+                    {pluginThemes.map((theme) => {
+                      const selected = activePluginThemeId === theme.id;
+                      const c = theme.colors;
                       return (
                         <button
-                          key={t.name}
+                          key={theme.id}
                           type="button"
-                          data-testid={`theme-preset-${t.name}`}
-                          onClick={() => {
-                            setActiveThemeName(t.name);
-                            onSelectTheme(t.name === BUILTIN_THEMES[0].name ? null : t.name);
-                          }}
+                          data-testid={`plugin-theme-preset-${theme.theme_id}`}
+                          onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
                           className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
                             selected
                               ? "cfx-tactile border-accent bg-elev"
@@ -798,8 +1324,10 @@ export function SettingsView({
                               />
                             </div>
                           </div>
-                          <div className="flex items-center justify-between px-0.5">
-                            <span className="truncate text-xs font-medium text-ink">{t.name}</span>
+                          <div className="flex items-center justify-between gap-1 px-0.5">
+                            <span className="truncate text-xs font-medium text-ink">
+                              {theme.label}
+                            </span>
                             {selected && (
                               <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
                                 <Check className="h-2.5 w-2.5" strokeWidth={3} />
@@ -811,137 +1339,328 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
+              )}
 
-                {/* Plugin themes contributed by enabled plugins */}
-                {pluginThemes && pluginThemes.length > 0 && (
-                  <div data-testid="settings-plugin-themes" className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                        <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
-                        插件主题
-                      </div>
-                      <span className="text-2xs text-ink-faint">来自已启用插件的 themes 贡献</span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                      {pluginThemes.map((theme) => {
-                        const selected = activePluginThemeId === theme.id;
-                        const c = theme.colors;
-                        return (
-                          <button
-                            key={theme.id}
-                            type="button"
-                            data-testid={`plugin-theme-preset-${theme.theme_id}`}
-                            onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
-                            className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
-                              selected
-                                ? "cfx-tactile border-accent bg-elev"
-                                : "border-line bg-paper hover:border-line-strong"
-                            }`}
-                          >
-                            <div
-                              aria-hidden="true"
-                              className="flex h-14 overflow-hidden rounded-md border border-line"
-                              style={{ background: c.surface }}
-                            >
-                              <div
-                                className="flex w-3 flex-col items-center gap-1 pt-1.5"
-                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
-                              >
-                                <span
-                                  className="h-1.5 w-1.5 rounded-sm"
-                                  style={{ background: c.accent }}
-                                />
-                                <span
-                                  className="h-1 w-1 rounded-full opacity-30"
-                                  style={{ background: c.ink }}
-                                />
-                              </div>
-                              <div
-                                className="flex w-1/3 flex-col gap-1 p-1.5"
-                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
-                              >
-                                <span
-                                  className="h-1 w-3/4 rounded-full opacity-45"
-                                  style={{ background: c.ink }}
-                                />
-                                <span
-                                  className="h-1 w-full rounded-full opacity-25"
-                                  style={{ background: c.ink }}
-                                />
-                                <span
-                                  className="h-1 w-2/3 rounded-full opacity-25"
-                                  style={{ background: c.ink }}
-                                />
-                              </div>
-                              <div className="flex flex-1 flex-col justify-between p-1.5">
-                                <div className="space-y-1">
-                                  <span
-                                    className="block h-1 w-1/2 rounded-full opacity-50"
-                                    style={{ background: c.ink }}
-                                  />
-                                  <span
-                                    className="block h-1 w-5/6 rounded-full opacity-25"
-                                    style={{ background: c.ink }}
-                                  />
-                                </div>
-                                <span
-                                  className="h-1.5 w-6 self-end rounded-sm"
-                                  style={{ background: c.accent }}
-                                />
-                              </div>
-                            </div>
-                            <div className="flex items-center justify-between gap-1 px-0.5">
-                              <span className="truncate text-xs font-medium text-ink">
-                                {theme.label}
-                              </span>
-                              {selected && (
-                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
-                                  <Check className="h-2.5 w-2.5" strokeWidth={3} />
-                                </span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
+              {/* Surface skin & bubble radius controls (hairline-separated open section) */}
+              <div data-testid="settings-skin-section" className="space-y-3 border-t border-line pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-ink">会话皮肤</span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        ["default", "默认"],
+                        ["glass", "磨砂玻璃"],
+                        ["bordered", "细线卡片"],
+                        ["soft", "柔和圆润"],
+                      ] as Array<[WorkspaceSkinStyle, string]>
+                    ).map(([value, label]) => {
+                      const active = appearance.skinStyle === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          data-testid={`skin-style-${value}`}
+                          aria-pressed={active}
+                          onClick={() => updateAppearance({ skinStyle: value })}
+                          className={`h-7 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+                            active
+                              ? "border-accent bg-elev text-ink"
+                              : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
-                )}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5">
+                  <span className="text-xs text-ink-muted">消息与输入框圆角</span>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        ["sharp", "方正"],
+                        ["default", "标准"],
+                        ["round", "圆润"],
+                      ] as Array<[WorkspaceBubbleRadius, string]>
+                    ).map(([value, label]) => {
+                      const active = appearance.bubbleRadius === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          data-testid={`skin-radius-${value}`}
+                          aria-pressed={active}
+                          onClick={() => updateAppearance({ bubbleRadius: value })}
+                          className={`h-6 rounded-md border px-2 text-2xs font-medium transition-colors ${
+                            active
+                              ? "border-accent bg-elev text-ink"
+                              : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
 
-                {/* One-click Safe Mode Reset for plugin theme recovery */}
-                {onResetThemeSafeMode && (
-                  <div
-                    data-testid="settings-theme-safe-mode"
-                    className="flex items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-ink">安全模式重置</div>
-                      <div className="mt-0.5 text-2xs text-ink-faint">
-                        插件自定义 CSS 破坏布局时，一键卸载并恢复内置默认主题。
-                      </div>
-                    </div>
+              {/* Custom image / video workspace backdrop (hairline-separated open section) */}
+              <div data-testid="settings-backdrop-section" className="space-y-3 border-t border-line pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
+                    <span className="text-xs font-semibold text-ink">工作区背景</span>
+                    {appearance.mediaName && (
+                      <span className="max-w-[180px] truncate font-mono text-2xs text-ink-faint">
+                        {appearance.mediaName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={backdropInputRef}
+                      type="file"
+                      data-testid="backdrop-upload-input"
+                      accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
+                      onChange={(e) => void handleUploadBackdrop(e.target.files?.[0])}
+                      className="hidden"
+                    />
                     <button
                       type="button"
-                      data-testid="settings-theme-safe-mode-btn"
-                      onClick={onResetThemeSafeMode}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 text-2xs font-medium text-warning hover:bg-warning-soft/80"
+                      data-testid="backdrop-upload-btn"
+                      disabled={backdropBusy}
+                      onClick={() => backdropInputRef.current?.click()}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
                     >
-                      <ShieldAlert className="h-3 w-3" />
-                      <span>重置默认主题</span>
+                      <Upload className="h-3 w-3" />
+                      <span>{backdropBusy ? "上传中…" : "选择图片或视频"}</span>
                     </button>
+                    {appearance.mediaUrl && (
+                      <button
+                        type="button"
+                        data-testid="backdrop-clear-btn"
+                        onClick={clearBackdropMedia}
+                        className="inline-flex h-7 items-center rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                      >
+                        清除背景
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {backdropError && (
+                  <div
+                    data-testid="backdrop-error"
+                    className="rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-2 text-2xs text-danger"
+                  >
+                    {backdropError}
                   </div>
                 )}
-              </section>
-            )}
 
-            {/* TAB 2: Projects (Flat, Direct, Instant Toggle Switches, Zero Counts) */}
-            {activeTab === "projects" && hasProjectsTab && (
-              <section data-testid="settings-projects-section" className="space-y-5">
-                <div className="border-b border-line pb-4">
-                  <h1 className="text-[15px] font-semibold text-ink">项目目录</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    管理固定在左侧工作区的本机目录；开启或关闭后立即生效。
-                  </p>
+                {backdropItems.length > 0 && (
+                  <div data-testid="backdrop-media-grid" className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                    {backdropItems.map((item) => {
+                      const selected = appearance.mediaId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`group relative overflow-hidden rounded-lg border transition-colors ${
+                            selected ? "border-accent ring-1 ring-accent/40" : "border-line hover:border-line-strong"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`backdrop-media-item-${item.id}`}
+                            onClick={() => applyBackdropEntry(item)}
+                            className="block w-full text-left"
+                            title={item.name}
+                          >
+                            {item.kind === "image" ? (
+                              <img
+                                src={apiUrl(item.url)}
+                                alt={item.name}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-14 w-full object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-14 w-full flex-col items-center justify-center gap-1 bg-tile text-ink-muted">
+                                <Film className="h-4 w-4" />
+                                <span className="font-mono text-2xs uppercase">
+                                  {item.mime.split("/")[1] || "video"}
+                                </span>
+                              </div>
+                            )}
+                            <div className="truncate bg-paper/90 px-1.5 py-1 text-2xs text-ink-muted">
+                              {item.name}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`backdrop-media-delete-${item.id}`}
+                            aria-label={`删除 ${item.name}`}
+                            onClick={() => void handleDeleteBackdrop(item)}
+                            className="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-paper/85 text-ink-muted opacity-0 transition-opacity hover:text-danger group-hover:opacity-100 focus:opacity-100"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {appearance.mediaUrl && (
+                  <div data-testid="backdrop-tuning-controls" className="space-y-2.5 border-t border-line/60 pt-2.5">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                      <label className="space-y-1 text-2xs text-ink-muted">
+                        <div className="flex items-center justify-between">
+                          <span>遮罩压暗</span>
+                          <span className="font-mono tabular-nums">{appearance.scrimOpacity}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          data-testid="backdrop-scrim-slider"
+                          min={0}
+                          max={90}
+                          step={2}
+                          value={appearance.scrimOpacity}
+                          onChange={(e) => updateAppearance({ scrimOpacity: Number(e.target.value) })}
+                          className="w-full accent-accent"
+                        />
+                      </label>
+                      <label className="space-y-1 text-2xs text-ink-muted">
+                        <div className="flex items-center justify-between">
+                          <span>背景模糊</span>
+                          <span className="font-mono tabular-nums">{appearance.mediaBlur}px</span>
+                        </div>
+                        <input
+                          type="range"
+                          data-testid="backdrop-blur-slider"
+                          min={0}
+                          max={16}
+                          step={1}
+                          value={appearance.mediaBlur}
+                          onChange={(e) => updateAppearance({ mediaBlur: Number(e.target.value) })}
+                          className="w-full accent-accent"
+                        />
+                      </label>
+                      <label className="space-y-1 text-2xs text-ink-muted">
+                        <div className="flex items-center justify-between">
+                          <span>面板不透明度</span>
+                          <span className="font-mono tabular-nums">{appearance.surfaceOpacity}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          data-testid="backdrop-surface-slider"
+                          min={50}
+                          max={100}
+                          step={2}
+                          value={appearance.surfaceOpacity}
+                          onChange={(e) => updateAppearance({ surfaceOpacity: Number(e.target.value) })}
+                          className="w-full accent-accent"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <div className="flex items-center gap-1">
+                        <span className="mr-1 text-2xs text-ink-muted">画面填充</span>
+                        {(
+                          [
+                            ["cover", "铺满"],
+                            ["contain", "完整"],
+                          ] as const
+                        ).map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            data-testid={`backdrop-fit-${value}`}
+                            aria-pressed={appearance.fit === value}
+                            onClick={() => updateAppearance({ fit: value })}
+                            className={`h-6 rounded-md border px-2 text-2xs font-medium transition-colors ${
+                              appearance.fit === value
+                                ? "border-accent bg-elev text-ink"
+                                : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {appearance.mediaKind === "video" && (
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-2xs text-ink-muted">
+                            <input
+                              type="checkbox"
+                              data-testid="backdrop-pause-blur-toggle"
+                              checked={appearance.pauseVideoOnBlur}
+                              onChange={(e) => updateAppearance({ pauseVideoOnBlur: e.target.checked })}
+                            />
+                            <span>失焦自动暂停</span>
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-2xs text-ink-muted">
+                            <input
+                              type="checkbox"
+                              data-testid="backdrop-low-power-toggle"
+                              checked={appearance.lowPowerStatic}
+                              onChange={(e) => updateAppearance({ lowPowerStatic: e.target.checked })}
+                            />
+                            <span>静态省电</span>
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* One-click Safe Mode Reset for plugin theme recovery */}
+              {onResetThemeSafeMode && (
+                <div
+                  data-testid="settings-theme-safe-mode"
+                  className="flex items-center justify-between gap-3 border-t border-line pt-5"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-ink">安全模式重置</div>
+                    <div className="mt-0.5 text-2xs text-ink-faint">
+                      自定义样式或背景影响观感时，一键清除并恢复内置默认主题。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="settings-theme-safe-mode-btn"
+                    onClick={() => {
+                      setAppearance({ ...DEFAULT_WORKSPACE_APPEARANCE });
+                      setActiveThemeName(BUILTIN_THEMES[0].name);
+                      onResetThemeSafeMode();
+                    }}
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2.5 text-2xs font-medium text-warning hover:bg-warning-soft/80"
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>重置默认主题</span>
+                  </button>
                 </div>
+              )}
+            </section>
+
+            {/* SECTION 2: Projects (Flat, Direct, Instant Toggle Switches, Zero Counts) */}
+            {hasProjectsTab && (
+              <section
+                id="settings-section-projects"
+                aria-labelledby="settings-heading-projects"
+                data-testid="settings-projects-section"
+                ref={(el) => {
+                  sectionRefs.current.projects = el;
+                }}
+                className="scroll-mt-6 space-y-5 border-t border-line pt-8"
+              >
+                <h2 id="settings-heading-projects" className="m-0 text-[15px] font-semibold text-ink">
+                  {TAB_LABELS.projects}
+                </h2>
 
                 {projectError && (
                   <div className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
@@ -1078,642 +1797,726 @@ export function SettingsView({
               </section>
             )}
 
-            {/* TAB 3: Sessions & Guardrails */}
-            {activeTab === "sessions" && (
-              <section data-testid="settings-sessions-section" className="space-y-6">
-                <div className="border-b border-line pb-4">
-                  <h1 className="text-[15px] font-semibold text-ink">会话与护栏</h1>
-                  <p className="mt-1 text-xs text-ink-faint">
-                    控制多 Agent 自主互调的安全边界与防循环限制。
-                  </p>
+            {/* SECTION 3: Sessions & Guardrails */}
+            <section
+              id="settings-section-sessions"
+              aria-labelledby="settings-heading-sessions"
+              data-testid="settings-sessions-section"
+              ref={(el) => {
+                sectionRefs.current.sessions = el;
+              }}
+              className="scroll-mt-6 space-y-6 border-t border-line pt-8"
+            >
+              <h2 id="settings-heading-sessions" className="m-0 text-[15px] font-semibold text-ink">
+                {TAB_LABELS.sessions}
+              </h2>
+
+              {!form && settingsQuery.isError && (
+                <div
+                  role="alert"
+                  data-testid="settings-load-error"
+                  className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+                >
+                  设置加载失败，请刷新页面重试。
                 </div>
+              )}
 
-                {form && (
-                  <div className="space-y-2.5">
-                    <div className="text-xs font-semibold text-ink">自主互调防循环护栏</div>
-                    <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                      <div className="flex items-center justify-between gap-4 px-3.5 py-3">
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-ink">最大互调跳数</div>
-                          <div className="mt-0.5 text-2xs text-ink-faint">
-                            单次调用链（trace_id）允许的最大连续转发次数。
-                          </div>
+              {form && (
+                <div className="space-y-2.5">
+                  <div className="text-xs font-semibold text-ink">自主互调防循环护栏</div>
+                  <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink">最大互调跳数</div>
+                        <div className="mt-0.5 text-2xs text-ink-faint">
+                          单次调用链（trace_id）允许的最大连续转发次数。
                         </div>
-                        <input
-                          type="number"
-                          min={1}
-                          max={50}
-                          aria-label="最大互调跳数"
-                          data-testid="settings-max-hops-input"
-                          value={hopsDraft ?? String(form.max_autonomous_hops)}
-                          onChange={(e) => setHopsDraft(e.target.value)}
-                          onBlur={() => {
-                            const raw = hopsDraft?.trim() ?? "";
-                            const parsed = Number(raw);
-                            if (raw && Number.isInteger(parsed) && parsed >= 1) {
-                              setForm({ ...form, max_autonomous_hops: Math.min(50, parsed) });
-                            }
-                            setHopsDraft(null);
-                          }}
-                          className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
-                        />
                       </div>
+                      <input
+                        type="number"
+                        min={MIN_AUTONOMOUS_HOPS}
+                        max={MAX_AUTONOMOUS_HOPS}
+                        aria-label="最大互调跳数"
+                        aria-describedby={guardrailHint ? "settings-guardrail-hint" : undefined}
+                        data-testid="settings-max-hops-input"
+                        value={hopsDraft ?? String(form.max_autonomous_hops)}
+                        onChange={(e) => {
+                          setHopsDraft(e.target.value);
+                          setGuardrailHint(null);
+                        }}
+                        onBlur={commitHopsDraft}
+                        className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
+                      />
+                    </div>
 
-                      <div className="flex items-center justify-between gap-4 px-3.5 py-3">
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-ink">
-                            同对 Agent 互调冷却（ms）
-                          </div>
-                          <div className="mt-0.5 text-2xs text-ink-faint">
-                            相同两个会话连续互相呼叫之间的最小间隔时间。
-                          </div>
+                    <div className="flex items-center justify-between gap-4 px-3.5 py-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink">
+                          同对 Agent 互调冷却（ms）
                         </div>
-                        <input
-                          type="number"
-                          min={0}
-                          step={500}
-                          aria-label="同对 Agent 互调冷却"
-                          value={form.pair_cooldown_ms}
-                          onChange={(e) =>
-                            setForm({
-                              ...form,
-                              pair_cooldown_ms: Number(e.target.value) || 0,
-                            })
-                          }
-                          className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
-                        />
+                        <div className="mt-0.5 text-2xs text-ink-faint">
+                          相同两个会话连续互相呼叫之间的最小间隔时间。
+                        </div>
                       </div>
+                      <input
+                        type="number"
+                        min={MIN_PAIR_COOLDOWN_MS}
+                        max={MAX_PAIR_COOLDOWN_MS}
+                        step={500}
+                        aria-label="同对 Agent 互调冷却"
+                        aria-describedby={guardrailHint ? "settings-guardrail-hint" : undefined}
+                        data-testid="settings-pair-cooldown-input"
+                        value={cooldownDraft ?? String(form.pair_cooldown_ms)}
+                        onChange={(e) => {
+                          setCooldownDraft(e.target.value);
+                          setGuardrailHint(null);
+                        }}
+                        onBlur={commitCooldownDraft}
+                        className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
+                      />
                     </div>
                   </div>
-                )}
+                  {guardrailHint && (
+                    <p
+                      id="settings-guardrail-hint"
+                      role="alert"
+                      data-testid="settings-guardrail-hint"
+                      className="m-0 text-2xs text-warning"
+                    >
+                      {guardrailHint}
+                    </p>
+                  )}
+                </div>
+              )}
 
-                {/* Takeover mode: how sending into a locally observed session takes it over */}
-                <div className="space-y-2.5" data-testid="settings-takeover-section">
-                  <div className="text-xs font-semibold text-ink">接管方式（本地发现的会话）</div>
-                  <div className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-rail p-1">
-                    {(
-                      [
-                        { id: "resume_wait", label: "原地恢复", hint: "在原目录恢复原会话，执行期间锁定" },
-                        { id: "worktree_fork", label: "Worktree 分叉", hint: "独立 Worktree 新开会话，原会话不受干扰" },
-                      ] as const
-                    ).map((opt) => {
-                      const active = (takeoverQuery.data?.takeover_mode ?? "resume_wait") === opt.id;
-                      return (
+              {/* Takeover mode: how sending into a locally observed session takes it over */}
+              <div className="space-y-2.5" data-testid="settings-takeover-section">
+                <div className="text-xs font-semibold text-ink">接管方式（本地发现的会话）</div>
+                <div className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-rail p-1">
+                  {(
+                    [
+                      { id: "resume_wait", label: "原地恢复", hint: "在原目录恢复原会话，执行期间锁定" },
+                      { id: "worktree_fork", label: "Worktree 分叉", hint: "独立 Worktree 新开会话，原会话不受干扰" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (takeoverQuery.data?.takeover_mode ?? "resume_wait") === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`settings-takeover-${opt.id}`}
+                        aria-pressed={active}
+                        title={opt.hint}
+                        onClick={() => void handleSaveTakeoverMode(opt.id)}
+                        className={`h-7 rounded-md text-xs transition-colors ${
+                          active
+                            ? "bg-elev font-semibold text-ink shadow-card"
+                            : "text-ink-faint hover:text-ink"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-2xs text-ink-faint">
+                  在外部终端发现的历史会话中发送第一条消息时按此方式接管；发送按钮旁的「改用 Worktree」仍可临时覆盖。
+                </p>
+              </div>
+
+              {/* Workspace Overview default sections */}
+              <div className="space-y-2.5" data-testid="settings-overview-section">
+                <div className="text-xs font-semibold text-ink">工作区概览默认显示</div>
+                <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                  {OVERVIEW_SETTING_SECTIONS.map((sec) => {
+                    const on = overviewPrefs[sec.id];
+                    return (
+                      <div key={sec.id} className="flex items-center justify-between gap-4 px-3.5 py-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-ink">{sec.label}</div>
+                          {sec.hint && (
+                            <div className="mt-0.5 text-2xs text-ink-faint">{sec.hint}</div>
+                          )}
+                        </div>
                         <button
-                          key={opt.id}
                           type="button"
-                          data-testid={`settings-takeover-${opt.id}`}
-                          aria-pressed={active}
-                          title={opt.hint}
-                          onClick={() => void handleSaveTakeoverMode(opt.id)}
-                          className={`h-7 rounded-md text-xs transition-colors ${
-                            active
-                              ? "bg-elev font-semibold text-ink shadow-card"
-                              : "text-ink-faint hover:text-ink"
+                          role="switch"
+                          aria-checked={on}
+                          aria-label={`概览显示 ${sec.label}`}
+                          data-testid={`settings-overview-toggle-${sec.id}`}
+                          onClick={() => handleToggleOverviewSection(sec.id)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                            on ? "bg-accent" : "bg-line-strong"
                           }`}
                         >
-                          {opt.label}
+                          <span
+                            className={`block h-4 w-4 rounded-full transition-transform ${
+                              on ? "translate-x-4 bg-on-accent" : "translate-x-0 bg-surface"
+                            }`}
+                          />
                         </button>
-                      );
-                    })}
-                  </div>
-                  <p className="text-2xs text-ink-faint">
-                    在外部终端发现的历史会话中发送第一条消息时按此方式接管；发送按钮旁的「改用 Worktree」仍可临时覆盖。
-                  </p>
-                </div>
-              </section>
-            )}
-
-            {/* TAB 4: Runtimes & Mica (Merged Probe + Inline Path Editor) */}
-            {activeTab === "runtimes" && (
-              <section data-testid="settings-runtimes-section" className="space-y-5">
-                <div className="flex items-start justify-between gap-4 border-b border-line pb-4">
-                  <div>
-                    <h1 className="text-[15px] font-semibold text-ink">引擎与终端</h1>
-                    <p className="mt-1 text-xs text-ink-faint">
-                      查看本机探测到的 AI CLI 与 Mica 终端；仅在需要覆盖默认命令时展开修改路径。
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={probing}
-                    onClick={() => void handleReprobe()}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} />
-                    <span>重新探测</span>
-                  </button>
-                </div>
-
-                <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                  {orderedAgents(cliProbes).map((p) => {
-                    const pathKey = RUNTIME_PATH_KEYS[p.runtime];
-                    const isOpen = Boolean(expandedRuntime[p.runtime]);
-                    return (
-                      <div key={p.runtime}>
-                        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <RuntimeGlyph
-                              runtime={p.runtime}
-                              size={15}
-                              className="shrink-0 text-ink-muted"
-                            />
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-ink">{p.label}</div>
-                              <div className="truncate font-mono text-2xs text-ink-faint">
-                                {p.resolved_path ?? (p.executable || "未配置（可选第三方 ACP CLI）")}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
-                                p.available
-                                  ? "bg-success-soft text-success"
-                                  : "bg-tile text-ink-faint"
-                              }`}
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  p.available ? "bg-success" : "bg-neutral"
-                                }`}
-                              />
-                              <span>{p.available ? (p.version ?? "可用") : "未配置"}</span>
-                            </span>
-                            {p.runtime === "claude" && p.available && (
-                              <button
-                                type="button"
-                                data-testid="runtime-prewarm-claude-btn"
-                                disabled={prewarming}
-                                onClick={() => {
-                                  setPrewarming(true);
-                                  setPrewarmStatus(null);
-                                  void api
-                                    .prewarmRuntime()
-                                    .then((res) =>
-                                      setPrewarmStatus(
-                                        res.prewarmed ? "已预热" : res.reason || "已跳过",
-                                      ),
-                                    )
-                                    .catch((err) =>
-                                      setPrewarmStatus(err instanceof Error ? err.message : String(err)),
-                                    )
-                                    .finally(() => setPrewarming(false));
-                                }}
-                                className="h-6 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
-                              >
-                                {prewarming ? "预热中…" : prewarmStatus ? `预热·${prewarmStatus}` : "预热"}
-                              </button>
-                            )}
-                            {form && pathKey && (
-                              <button
-                                type="button"
-                                data-testid={`runtime-path-toggle-${p.runtime}`}
-                                onClick={() =>
-                                  setExpandedRuntime((prev) => ({
-                                    ...prev,
-                                    [p.runtime]: !prev[p.runtime],
-                                  }))
-                                }
-                                className="h-6 rounded-md px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
-                              >
-                                {isOpen ? "收起" : "路径"}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        {form && pathKey && isOpen && (
-                          <div className="px-3.5 pb-3 pl-10">
-                            <input
-                              type="text"
-                              aria-label={`${p.label} 路径`}
-                              data-testid={`runtime-path-input-${p.runtime}`}
-                              value={String(form[pathKey] ?? "")}
-                              placeholder={RUNTIME_PLACEHOLDERS[p.runtime] ?? ""}
-                              onChange={(e) =>
-                                setForm({ ...form, [pathKey]: e.target.value } as RuntimeSettings)
-                              }
-                              className="h-7 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
-                            />
-                          </div>
-                        )}
                       </div>
                     );
                   })}
+                </div>
+              </div>
+            </section>
 
-                  {/* Mica terminal row */}
-                  <div data-testid="settings-mica-probe">
-                    <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-tile font-mono text-2xs font-semibold text-ink-muted">
-                          M
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-ink">Mica 终端</div>
-                          <div className="truncate font-mono text-2xs text-ink-faint">
-                            {micaStatus.data?.executable || form?.mica_path || "mica"}
+            {/* SECTION 4: Runtimes & Mica (Merged Probe + Inline Path Editor) */}
+            <section
+              id="settings-section-runtimes"
+              aria-labelledby="settings-heading-runtimes"
+              data-testid="settings-runtimes-section"
+              ref={(el) => {
+                sectionRefs.current.runtimes = el;
+              }}
+              className="scroll-mt-6 space-y-5 border-t border-line pt-8"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <h2 id="settings-heading-runtimes" className="m-0 text-[15px] font-semibold text-ink">
+                  {TAB_LABELS.runtimes}
+                </h2>
+                <button
+                  type="button"
+                  disabled={probing}
+                  onClick={() => void handleReprobe()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} />
+                  <span>重新探测</span>
+                </button>
+              </div>
+
+              <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                {orderedAgents(cliProbes).map((p) => {
+                  const pathKey = RUNTIME_PATH_KEYS[p.runtime];
+                  const isOpen = Boolean(expandedRuntime[p.runtime]);
+                  return (
+                    <div key={p.runtime}>
+                      <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <RuntimeGlyph
+                            runtime={p.runtime}
+                            size={15}
+                            className="shrink-0 text-ink-muted"
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-ink">{p.label}</div>
+                            <div className="truncate font-mono text-2xs text-ink-faint">
+                              {p.resolved_path ?? (p.executable || "未配置（可选第三方 ACP CLI）")}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span
-                          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
-                            micaStatus.data?.available
-                              ? "bg-success-soft text-success"
-                              : "bg-tile text-ink-faint"
-                          }`}
-                        >
+                        <div className="flex shrink-0 items-center gap-2">
                           <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              micaStatus.data?.available ? "bg-success" : "bg-neutral"
-                            }`}
-                          />
-                          <span>{micaStatus.data?.available ? "已安装" : "未安装"}</span>
-                        </span>
-                        {form && (
-                          <button
-                            type="button"
-                            data-testid="runtime-path-toggle-mica"
-                            onClick={() =>
-                              setExpandedRuntime((prev) => ({ ...prev, mica: !prev.mica }))
-                            }
-                            className="h-6 rounded-md px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
-                          >
-                            {expandedRuntime.mica ? "收起" : "路径"}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {form && expandedRuntime.mica && (
-                      <div className="px-3.5 pb-3 pl-10">
-                        <input
-                          type="text"
-                          aria-label="Mica 终端路径"
-                          data-testid="runtime-path-input-mica"
-                          value={form.mica_path}
-                          placeholder="mica"
-                          onChange={(e) => setForm({ ...form, mica_path: e.target.value })}
-                          className="h-7 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
-                        />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {/* TAB 5: Network & Multi-node Federation (Zero meaningless counts) */}
-            {activeTab === "network" && (
-              <section data-testid="settings-network-section" className="space-y-6">
-                <div className="flex items-start justify-between gap-4 border-b border-line pb-4">
-                  <div>
-                    <h1 className="text-[15px] font-semibold text-ink">多机联邦</h1>
-                    <p className="mt-1 text-xs text-ink-faint">
-                      通过 Tailscale 或手动地址聚合多台设备上的 Conflux 工作区。
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="federation-rescan-btn"
-                    onClick={() => void handleFederationRescan()}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>扫描节点</span>
-                  </button>
-                </div>
-
-                {/* Tailscale card */}
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-ink">Tailscale 组网</div>
-                  <div
-                    data-testid="tailscale-status-panel"
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <Globe className="h-4 w-4 shrink-0 text-ink-muted" />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs font-medium text-ink">
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              tailscale?.running
-                                ? "bg-success"
-                                : tailscale?.installed
-                                  ? "bg-warning"
-                                  : "bg-neutral"
-                            }`}
-                          />
-                          <span>
-                            {tailscale?.running
-                              ? `已连接（${tailscale.backend_state ?? "Running"}）`
-                              : tailscale?.installed
-                                ? `已安装未就绪（${tailscale.backend_state ?? "未登录"}）`
-                                : networkQuery.isLoading
-                                  ? "检测中..."
-                                  : "未安装"}
-                          </span>
-                        </div>
-                        {(tailscale?.self_ip || tailscale?.magic_dns) && (
-                          <div className="mt-0.5 truncate font-mono text-2xs text-ink-faint">
-                            {[tailscale?.self_ip, tailscale?.magic_dns].filter(Boolean).join(" · ")}
-                            {tailscale?.https_url ? ` · ${tailscale.https_url}` : ""}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    {tailscale?.installed && (
-                      <button
-                        type="button"
-                        disabled={serveBusy}
-                        data-testid="tailscale-serve-toggle"
-                        onClick={() => void handleTailscaleServeToggle(!tailscale?.https_url)}
-                        className={`inline-flex h-7 shrink-0 items-center rounded-md border px-2.5 text-2xs font-medium transition-colors disabled:opacity-50 ${
-                          tailscale?.https_url
-                            ? "border-line-strong bg-elev text-ink-muted hover:bg-tile-hover hover:text-ink"
-                            : "border-accent/50 bg-accent-soft text-accent hover:bg-accent/15"
-                        }`}
-                      >
-                        {tailscale?.https_url ? "关闭 HTTPS" : "开启 HTTPS（tailscale serve）"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Discovered / connected remote nodes */}
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-ink">远程节点</div>
-                  <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                    {(federationQuery.data?.nodes ?? []).map((node) => {
-                      const testState = nodeTestState[node.node_id];
-                      return (
-                        <div
-                          key={node.node_id}
-                          data-testid="federation-node-row"
-                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-2xs"
-                        >
-                          <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink">
-                            {node.base_url}
-                          </span>
-                          <span
-                            className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
-                              node.connected
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
+                              p.available
                                 ? "bg-success-soft text-success"
-                                : "bg-danger-soft text-danger"
+                                : "bg-tile text-ink-faint"
                             }`}
                           >
                             <span
                               className={`h-1.5 w-1.5 rounded-full ${
-                                node.connected ? "bg-success" : "bg-danger"
+                                p.available ? "bg-success" : "bg-neutral"
                               }`}
                             />
-                            {node.connected ? "在线" : "断开"}
+                            <span>{p.available ? (p.version ?? "可用") : "未配置"}</span>
                           </span>
-                          <button
-                            type="button"
-                            data-testid="federation-test-btn"
-                            disabled={testState === "testing"}
-                            onClick={() => void handleTestNode(node.node_id, node.base_url)}
-                            className="h-6 shrink-0 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-50"
-                          >
-                            {testState === "testing" ? "测试中…" : "测试"}
-                          </button>
-                          {testState && testState !== "testing" && (
-                            <span
-                              data-testid="federation-test-result"
-                              className={`shrink-0 font-mono ${
-                                testState.ok
-                                  ? "text-success"
-                                  : testState.secret_valid === false
-                                    ? "text-warning"
-                                    : "text-danger"
-                              }`}
-                              title={
-                                testState.error ??
-                                (testState.ok && testState.version
-                                  ? `版本 ${testState.version}`
-                                  : undefined)
-                              }
+                          {p.runtime === "claude" && p.available && (
+                            <button
+                              type="button"
+                              data-testid="runtime-prewarm-claude-btn"
+                              disabled={prewarming}
+                              onClick={() => {
+                                setPrewarming(true);
+                                setPrewarmStatus(null);
+                                void api
+                                  .prewarmRuntime()
+                                  .then((res) =>
+                                    setPrewarmStatus(
+                                      res.prewarmed ? "已预热" : res.reason || "已跳过",
+                                    ),
+                                  )
+                                  .catch((err) =>
+                                    setPrewarmStatus(err instanceof Error ? err.message : String(err)),
+                                  )
+                                  .finally(() => setPrewarming(false));
+                              }}
+                              className="h-6 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
                             >
-                              {testState.ok
-                                ? `${testState.rtt_ms}ms${testState.version ? ` · v${testState.version.replace(/^v/, "")}` : ""}`
-                                : testState.secret_valid === false
-                                  ? "密钥不符"
-                                  : "失败"}
-                            </span>
+                              {prewarming ? "预热中…" : prewarmStatus ? `预热·${prewarmStatus}` : "预热"}
+                            </button>
+                          )}
+                          {form && pathKey && (
+                            <button
+                              type="button"
+                              data-testid={`runtime-path-toggle-${p.runtime}`}
+                              onClick={() =>
+                                setExpandedRuntime((prev) => ({
+                                  ...prev,
+                                  [p.runtime]: !prev[p.runtime],
+                                }))
+                              }
+                              className="h-6 rounded-md px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
+                            >
+                              {isOpen ? "收起" : "路径"}
+                            </button>
                           )}
                         </div>
-                      );
-                    })}
-                    {(federationQuery.data?.nodes ?? []).length === 0 && (
-                      <div className="px-3.5 py-3 text-2xs text-ink-faint">
-                        暂未发现远程 Conflux 节点；在另一台设备启动 Conflux 后会自动聚合。
                       </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Manual peers & shared secret */}
-                <div className="space-y-2">
-                  <div className="text-xs font-semibold text-ink">手动接入与密钥</div>
-                  <div className="divide-y divide-line rounded-xl border border-line bg-paper">
-                    <div className="space-y-2 px-3.5 py-3">
-                      <div>
-                        <label
-                          htmlFor="federation-peer-input"
-                          className="block text-xs font-medium text-ink"
-                        >
-                          手动添加节点地址
-                        </label>
-                        <div className="mt-0.5 text-2xs text-ink-faint">
-                          局域网或 Tailnet 中另一台 Conflux 的 HTTP 地址（http://host:port）。
-                        </div>
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          id="federation-peer-input"
-                          type="text"
-                          data-testid="federation-peer-input"
-                          value={peerDraft}
-                          onChange={(e) => setPeerDraft(e.target.value)}
-                          placeholder="http://100.101.102.103:9527"
-                          className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          data-testid="federation-peer-add-btn"
-                          disabled={!peerDraft.trim()}
-                          onClick={() => {
-                            const next = [
-                              ...new Set([
-                                ...(federationQuery.data?.settings?.manual_peers ?? []),
-                                peerDraft.trim(),
-                              ]),
-                            ];
-                            setPeerDraft("");
-                            void handleSaveFederation({ manual_peers: next });
-                          }}
-                          className="cfx-tactile-primary h-7 shrink-0 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
-                        >
-                          添加
-                        </button>
-                      </div>
-                      {(federationQuery.data?.settings?.manual_peers ?? []).length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {federationQuery.data?.settings?.manual_peers.map((peer) => (
-                            <button
-                              key={peer}
-                              type="button"
-                              title="点击移除"
-                              onClick={() => {
-                                const next = (
-                                  federationQuery.data?.settings?.manual_peers ?? []
-                                ).filter((p) => p !== peer);
-                                void handleSaveFederation({ manual_peers: next });
-                              }}
-                              className="rounded-md border border-line bg-elev px-2 py-0.5 font-mono text-2xs text-ink-muted hover:border-danger/40 hover:text-danger"
-                            >
-                              {peer} ×
-                            </button>
-                          ))}
+                      {form && pathKey && isOpen && (
+                        <div className="px-3.5 pb-3 pl-10">
+                          <input
+                            type="text"
+                            aria-label={`${p.label} 路径`}
+                            data-testid={`runtime-path-input-${p.runtime}`}
+                            value={String(form[pathKey] ?? "")}
+                            placeholder={RUNTIME_PLACEHOLDERS[p.runtime] ?? ""}
+                            onChange={(e) =>
+                              setForm({ ...form, [pathKey]: e.target.value } as RuntimeSettings)
+                            }
+                            className="h-7 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                          />
                         </div>
                       )}
                     </div>
+                  );
+                })}
 
-                    <div className="space-y-2 px-3.5 py-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <label
-                            htmlFor="federation-secret-input"
-                            className="block text-xs font-medium text-ink"
-                          >
-                            联邦共享密钥
-                          </label>
-                          <div className="mt-0.5 text-2xs text-ink-faint">
-                            可选，多人共用 Tailnet 时启用；留空保持已有密钥不变。
-                          </div>
+                {/* Mica terminal row */}
+                <div data-testid="settings-mica-probe">
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-tile font-mono text-2xs font-semibold text-ink-muted">
+                        M
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink">Mica 终端</div>
+                        <div className="truncate font-mono text-2xs text-ink-faint">
+                          {micaStatus.data?.executable || form?.mica_path || "mica"}
                         </div>
-                        {federationQuery.data?.settings?.has_secret && (
-                          <button
-                            type="button"
-                            data-testid="federation-secret-clear-btn"
-                            onClick={() => void handleSaveFederation({ federation_secret: "" })}
-                            className="h-6 shrink-0 rounded-md px-2 text-2xs text-ink-muted hover:bg-danger-soft hover:text-danger"
-                          >
-                            清除密钥
-                          </button>
-                        )}
                       </div>
-                      <div className="flex gap-2">
-                        <input
-                          id="federation-secret-input"
-                          type="password"
-                          data-testid="federation-secret-input"
-                          value={federationSecret ?? ""}
-                          onChange={(e) => setFederationSecret(e.target.value)}
-                          onKeyDown={(e) => {
-                            // Enter submits exactly like the 更新 button; blur
-                            // never auto-saves so clicking 保存/清除密钥 cannot
-                            // race a duplicate save.
-                            if (e.key === "Enter" && federationSecret?.trim()) {
-                              e.preventDefault();
-                              void handleSaveFederation({
-                                federation_secret: federationSecret.trim(),
-                              });
-                              setFederationSecret("");
-                            }
-                          }}
-                          placeholder={
-                            federationQuery.data?.settings?.has_secret
-                              ? "已配置密钥（输入新值更换，留空保持不变）"
-                              : "留空表示不校验（仅限本机 / 内网 / Tailnet 网段）"
-                          }
-                          className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
+                          micaStatus.data?.available
+                            ? "bg-success-soft text-success"
+                            : "bg-tile text-ink-faint"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            micaStatus.data?.available ? "bg-success" : "bg-neutral"
+                          }`}
                         />
+                        <span>{micaStatus.data?.available ? "已安装" : "未安装"}</span>
+                      </span>
+                      {form && (
                         <button
                           type="button"
-                          disabled={!federationSecret || !federationSecret.trim()}
-                          onClick={() => {
-                            if (federationSecret && federationSecret.trim()) {
-                              void handleSaveFederation({
-                                federation_secret: federationSecret.trim(),
-                              });
-                              setFederationSecret("");
-                            }
-                          }}
-                          className="h-7 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-40"
+                          data-testid="runtime-path-toggle-mica"
+                          onClick={() =>
+                            setExpandedRuntime((prev) => ({ ...prev, mica: !prev.mica }))
+                          }
+                          className="h-6 rounded-md px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
                         >
-                          更新
+                          {expandedRuntime.mica ? "收起" : "路径"}
                         </button>
-                      </div>
+                      )}
                     </div>
                   </div>
+                  {form && expandedRuntime.mica && (
+                    <div className="px-3.5 pb-3 pl-10">
+                      <input
+                        type="text"
+                        aria-label="Mica 终端路径"
+                        data-testid="runtime-path-input-mica"
+                        value={form.mica_path}
+                        placeholder="mica"
+                        onChange={(e) => setForm({ ...form, mica_path: e.target.value })}
+                        className="h-7 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
-              </section>
-            )}
-            {/* TAB 6: Desktop auto-updater */}
-            {activeTab === "update" && (
-              <section data-testid="settings-updater-section" className="space-y-5">
-                <div className="border-b border-line pb-4">
-                  <h1 className="text-[15px] font-semibold text-ink">软件更新</h1>
-                </div>
+              </div>
+            </section>
 
-                {!updaterSupported ? (
-                  <div
-                    data-testid="updater-browser-note"
-                    className="flex items-start justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
-                  >
+            {/* SECTION 5: Network & Multi-node Federation (Zero meaningless counts) */}
+            <section
+              id="settings-section-network"
+              aria-labelledby="settings-heading-network"
+              data-testid="settings-network-section"
+              ref={(el) => {
+                sectionRefs.current.network = el;
+              }}
+              className="scroll-mt-6 space-y-6 border-t border-line pt-8"
+            >
+              <div className="flex items-start justify-between gap-4">
+                <h2 id="settings-heading-network" className="m-0 text-[15px] font-semibold text-ink">
+                  {TAB_LABELS.network}
+                </h2>
+                <button
+                  type="button"
+                  data-testid="federation-rescan-btn"
+                  onClick={() => void handleFederationRescan()}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>扫描节点</span>
+                </button>
+              </div>
+
+              {/* Tailscale card */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink">Tailscale 组网</div>
+                <div
+                  data-testid="tailscale-status-panel"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Globe className="h-4 w-4 shrink-0 text-ink-muted" />
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-ink">浏览器模式不支持自动更新</div>
-                      <div className="mt-0.5 text-2xs text-ink-faint">
-                        自动更新仅在 Conflux 桌面应用中可用；可前往 GitHub Releases 手动下载最新版本。
-                      </div>
-                    </div>
-                    <a
-                      data-testid="updater-releases-link"
-                      href="https://github.com/yudongyouqing/Conflux/releases"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span>GitHub Releases</span>
-                    </a>
-                  </div>
-                ) : (
-                  <>
-                    {/* Version + status card */}
-                    <div
-                      data-testid="updater-status-card"
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="flex items-center gap-2 text-xs font-medium text-ink">
                         <span
-                          data-testid="updater-version-badge"
-                          className="rounded-md bg-tile px-2 py-0.5 font-mono text-2xs font-semibold text-ink"
-                        >
-                          v{updaterState?.currentVersion ?? "…"}
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            tailscale?.running
+                              ? "bg-success"
+                              : tailscale?.installed
+                                ? "bg-warning"
+                                : "bg-neutral"
+                          }`}
+                        />
+                        <span>
+                          {tailscale?.running
+                            ? `已连接（${tailscale.backend_state ?? "Running"}）`
+                            : tailscale?.installed
+                              ? `已安装未就绪（${tailscale.backend_state ?? "未登录"}）`
+                              : networkQuery.isLoading
+                                ? "检测中..."
+                                : "未安装"}
+                        </span>
+                      </div>
+                      {(tailscale?.self_ip || tailscale?.magic_dns) && (
+                        <div className="mt-0.5 truncate font-mono text-2xs text-ink-faint">
+                          {[tailscale?.self_ip, tailscale?.magic_dns].filter(Boolean).join(" · ")}
+                          {tailscale?.https_url ? ` · ${tailscale.https_url}` : ""}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  {tailscale?.installed && (
+                    <button
+                      type="button"
+                      disabled={serveBusy}
+                      data-testid="tailscale-serve-toggle"
+                      onClick={() => void handleTailscaleServeToggle(!tailscale?.https_url)}
+                      className={`inline-flex h-7 shrink-0 items-center rounded-md border px-2.5 text-2xs font-medium transition-colors disabled:opacity-50 ${
+                        tailscale?.https_url
+                          ? "border-line-strong bg-elev text-ink-muted hover:bg-tile-hover hover:text-ink"
+                          : "border-accent/50 bg-accent-soft text-accent hover:bg-accent/15"
+                      }`}
+                    >
+                      {tailscale?.https_url ? "关闭 HTTPS" : "开启 HTTPS（tailscale serve）"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Discovered / connected remote nodes */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink">远程节点</div>
+                <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                  {(federationQuery.data?.nodes ?? []).map((node) => {
+                    const testState = nodeTestState[node.node_id];
+                    return (
+                      <div
+                        key={node.node_id}
+                        data-testid="federation-node-row"
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-2xs"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink">
+                          {node.base_url}
                         </span>
                         <span
-                          data-testid="updater-status-pill"
-                          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
-                            updaterState?.status === "available"
-                              ? "bg-accent-soft text-accent"
-                              : updaterState?.status === "error"
-                                ? "bg-danger-soft text-danger"
-                                : "bg-tile text-ink-muted"
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
+                            node.connected
+                              ? "bg-success-soft text-success"
+                              : "bg-danger-soft text-danger"
                           }`}
                         >
                           <span
                             className={`h-1.5 w-1.5 rounded-full ${
-                              updaterState?.status === "available"
-                                ? "bg-accent"
-                                : updaterState?.status === "error"
-                                  ? "bg-danger"
-                                  : "bg-neutral"
+                              node.connected ? "bg-success" : "bg-danger"
                             }`}
                           />
-                          {UPDATER_STATUS_LABELS[updaterState?.status ?? "idle"]}
+                          {node.connected ? "在线" : "断开"}
                         </span>
+                        <button
+                          type="button"
+                          data-testid="federation-test-btn"
+                          disabled={testState === "testing"}
+                          onClick={() => void handleTestNode(node.node_id, node.base_url)}
+                          className="h-6 shrink-0 rounded-md border border-line-strong bg-elev px-2 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                        >
+                          {testState === "testing" ? "测试中…" : "测试"}
+                        </button>
+                        {testState && testState !== "testing" && (
+                          <span
+                            data-testid="federation-test-result"
+                            className={`shrink-0 font-mono ${
+                              testState.ok
+                                ? "text-success"
+                                : testState.secret_valid === false
+                                  ? "text-warning"
+                                  : "text-danger"
+                            }`}
+                            title={
+                              testState.error ??
+                              (testState.ok && testState.version
+                                ? `版本 ${testState.version}`
+                                : undefined)
+                            }
+                          >
+                            {testState.ok
+                              ? `${testState.rtt_ms}ms${testState.version ? ` · v${testState.version.replace(/^v/, "")}` : ""}`
+                              : testState.secret_valid === false
+                                ? "密钥不符"
+                                : "失败"}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {(federationQuery.data?.nodes ?? []).length === 0 && (
+                    <div className="px-3.5 py-3 text-2xs text-ink-faint">
+                      暂未发现远程 Conflux 节点；在另一台设备启动 Conflux 后会自动聚合。
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Manual peers & shared secret */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink">手动接入与密钥</div>
+                <div className="divide-y divide-line rounded-xl border border-line bg-paper">
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div>
+                      <label
+                        htmlFor="federation-peer-input"
+                        className="block text-xs font-medium text-ink"
+                      >
+                        手动添加节点地址
+                      </label>
+                      <div className="mt-0.5 text-2xs text-ink-faint">
+                        局域网或 Tailnet 中另一台 Conflux 的 HTTP 地址（http://host:port）。
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        id="federation-peer-input"
+                        type="text"
+                        data-testid="federation-peer-input"
+                        value={peerDraft}
+                        onChange={(e) => setPeerDraft(e.target.value)}
+                        placeholder="http://100.101.102.103:9527"
+                        className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        data-testid="federation-peer-add-btn"
+                        disabled={!peerDraft.trim()}
+                        onClick={() => {
+                          const next = [
+                            ...new Set([
+                              ...(federationQuery.data?.settings?.manual_peers ?? []),
+                              peerDraft.trim(),
+                            ]),
+                          ];
+                          setPeerDraft("");
+                          void handleSaveFederation({ manual_peers: next });
+                        }}
+                        className="cfx-tactile-primary h-7 shrink-0 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
+                      >
+                        添加
+                      </button>
+                    </div>
+                    {(federationQuery.data?.settings?.manual_peers ?? []).length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {federationQuery.data?.settings?.manual_peers.map((peer) => (
+                          <button
+                            key={peer}
+                            type="button"
+                            title="点击移除"
+                            onClick={() => {
+                              const next = (
+                                federationQuery.data?.settings?.manual_peers ?? []
+                              ).filter((p) => p !== peer);
+                              void handleSaveFederation({ manual_peers: next });
+                            }}
+                            className="rounded-md border border-line bg-elev px-2 py-0.5 font-mono text-2xs text-ink-muted hover:border-danger/40 hover:text-danger"
+                          >
+                            {peer} ×
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <label
+                          htmlFor="federation-secret-input"
+                          className="block text-xs font-medium text-ink"
+                        >
+                          联邦共享密钥
+                        </label>
+                        <div className="mt-0.5 text-2xs text-ink-faint">
+                          共用网络时建议设置；远程节点的终端执行要求双方密钥一致。留空保持已有密钥不变。
+                        </div>
+                      </div>
+                      {federationQuery.data?.settings?.has_secret && (
+                        <button
+                          type="button"
+                          data-testid="federation-secret-clear-btn"
+                          onClick={() => void handleSaveFederation({ federation_secret: "" })}
+                          className="h-6 shrink-0 rounded-md px-2 text-2xs text-ink-muted hover:bg-danger-soft hover:text-danger"
+                        >
+                          清除密钥
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        id="federation-secret-input"
+                        type="password"
+                        data-testid="federation-secret-input"
+                        value={federationSecret ?? ""}
+                        onChange={(e) => setFederationSecret(e.target.value)}
+                        onKeyDown={(e) => {
+                          // Enter submits exactly like the 更新 button; blur
+                          // never auto-saves so clicking 保存/清除密钥 cannot
+                          // race a duplicate save.
+                          if (e.key === "Enter" && federationSecret?.trim()) {
+                            e.preventDefault();
+                            void handleSaveFederation({
+                              federation_secret: federationSecret.trim(),
+                            });
+                            setFederationSecret("");
+                          }
+                        }}
+                        placeholder={
+                          federationQuery.data?.settings?.has_secret
+                            ? "已配置密钥（输入新值更换，留空保持不变）"
+                            : "未设置（远程终端执行将被拒绝）"
+                        }
+                        className="h-7 min-w-0 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!federationSecret || !federationSecret.trim()}
+                        onClick={() => {
+                          if (federationSecret && federationSecret.trim()) {
+                            void handleSaveFederation({
+                              federation_secret: federationSecret.trim(),
+                            });
+                            setFederationSecret("");
+                          }
+                        }}
+                        className="h-7 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-40"
+                      >
+                        更新
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* SECTION 6: Desktop auto-updater */}
+            <section
+              id="settings-section-update"
+              aria-labelledby="settings-heading-update"
+              data-testid="settings-updater-section"
+              ref={(el) => {
+                sectionRefs.current.update = el;
+              }}
+              className="scroll-mt-6 space-y-4 border-t border-line pt-8"
+            >
+              <h2 id="settings-heading-update" className="m-0 text-[15px] font-semibold text-ink">
+                {TAB_LABELS.update}
+              </h2>
+
+              {!updaterSupported ? (
+                <div
+                  data-testid="updater-browser-note"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-2.5"
+                >
+                  <span className="text-xs text-ink-muted">仅 Conflux 桌面应用支持自动更新</span>
+                  <a
+                    data-testid="updater-releases-link"
+                    href="https://github.com/yudongyouqing/Conflux/releases"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>GitHub Releases</span>
+                  </a>
+                </div>
+              ) : (
+                <div
+                  data-testid="updater-status-card"
+                  className="rounded-xl border border-line bg-paper px-3.5 py-2.5"
+                >
+                  {/* Single-row primary updater bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span
+                        data-testid="updater-version-badge"
+                        className="rounded-md bg-tile px-2 py-0.5 font-mono text-2xs font-semibold text-ink"
+                      >
+                        v{updaterState?.currentVersion ?? "…"}
+                      </span>
+                      <span
+                        data-testid="updater-status-pill"
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-mono text-2xs ${
+                          updaterState?.status === "available"
+                            ? "bg-accent-soft text-accent"
+                            : updaterState?.status === "error"
+                              ? "bg-danger-soft text-danger"
+                              : "bg-tile text-ink-muted"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            updaterState?.status === "available"
+                              ? "bg-accent"
+                              : updaterState?.status === "error"
+                                ? "bg-danger"
+                                : "bg-neutral"
+                          }`}
+                        />
+                        {UPDATER_STATUS_LABELS[updaterState?.status ?? "idle"]}
+                      </span>
+                      {updaterState?.status === "up_to_date" && (
+                        <span
+                          data-testid="updater-uptodate-note"
+                          className="text-2xs text-ink-faint"
+                        >
+                          {getSkippedVersion()
+                            ? `已跳过 v${getSkippedVersion()}`
+                            : "已是最新"}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-3">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-2xs text-ink-muted">自动检查</span>
+                        <AutoCheckToggle />
                       </div>
                       <button
                         type="button"
@@ -1726,180 +2529,249 @@ export function SettingsView({
                         <span>立即检查更新</span>
                       </button>
                     </div>
+                  </div>
 
-                    {/* Auto-check on launch toggle */}
-                    <div className="flex items-center justify-between gap-4 rounded-xl border border-line bg-paper px-3.5 py-3">
-                      <div className="text-xs font-medium text-ink">启动时自动检查更新</div>
-                      <AutoCheckToggle />
-                    </div>
-
-                    {/* Available update card */}
-                    {updaterState?.status === "available" && updaterState.availableVersion && (
-                      <div
-                        data-testid="updater-available-card"
-                        className="space-y-3 rounded-xl border border-accent/40 bg-accent-soft/40 px-3.5 py-3"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-xs font-semibold text-ink">
-                            新版本 v{updaterState.availableVersion} 可用
-                            {updaterState.currentVersion && (
-                              <span className="font-normal text-ink-faint">
-                                {" "}
-                                （当前 v{updaterState.currentVersion}）
-                              </span>
-                            )}
-                          </div>
+                  {/* Available update expansion */}
+                  {updaterState?.status === "available" && updaterState.availableVersion && (
+                    <div
+                      data-testid="updater-available-card"
+                      className="mt-2.5 space-y-2 border-t border-line/60 pt-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
+                          <span>新版本 v{updaterState.availableVersion} 可用</span>
                           {updaterState.pubDate && (
-                            <span className="font-mono text-2xs text-ink-faint">
+                            <span className="font-mono text-2xs font-normal text-ink-faint">
                               {formatPubDate(updaterState.pubDate)}
                             </span>
                           )}
                         </div>
-
-                        {updaterState.releaseNotes && (
-                          <details data-testid="updater-release-notes" className="group">
-                            <summary className="cursor-pointer select-none text-2xs font-medium text-ink-muted hover:text-ink">
-                              更新日志
-                            </summary>
-                            <div className="mt-2 max-h-44 overflow-y-auto whitespace-pre-wrap rounded-md border border-line bg-paper px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
-                              {updaterState.releaseNotes}
-                            </div>
-                          </details>
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
                             data-testid="updater-download-btn"
                             onClick={() => void handleUpdaterDownload()}
-                            className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                            className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep"
                           >
                             <Download className="h-3 w-3" />
-                            <span>下载并安装更新</span>
+                            <span>下载并安装</span>
                           </button>
                           {getSkippedVersion() !== updaterState.availableVersion && (
                             <button
                               type="button"
                               data-testid="updater-skip-btn"
                               onClick={handleUpdaterSkip}
-                              className="inline-flex h-7 items-center rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                              className="inline-flex h-7 items-center rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
                             >
                               跳过此版本
                             </button>
                           )}
                         </div>
                       </div>
-                    )}
 
-                    {/* Download progress card */}
-                    {(updaterState?.status === "downloading" ||
-                      updaterState?.status === "ready" ||
-                      updaterState?.status === "installing") && (
+                      {updaterState.releaseNotes && (
+                        <SmoothDisclosure
+                          testId="updater-release-notes"
+                          summary="更新日志"
+                          summaryClassName="text-2xs font-medium text-ink-muted hover:text-ink"
+                          bodyClassName="mt-1.5"
+                        >
+                          <div className="max-h-40 overflow-y-auto overscroll-contain whitespace-pre-wrap rounded-md bg-elev/60 px-2.5 py-2 text-2xs leading-relaxed text-ink-muted">
+                            {updaterState.releaseNotes}
+                          </div>
+                        </SmoothDisclosure>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Download progress expansion */}
+                  {(updaterState?.status === "downloading" ||
+                    updaterState?.status === "ready" ||
+                    updaterState?.status === "installing") && (
+                    <div
+                      data-testid="updater-progress-card"
+                      className="mt-2.5 space-y-1.5 border-t border-line/60 pt-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-2xs">
+                        <span className="font-medium text-ink">
+                          {updaterState.status === "installing"
+                            ? "正在安装，应用将自动重启…"
+                            : updaterState.status === "ready"
+                              ? "下载完成，准备安装…"
+                              : "正在下载更新…"}
+                        </span>
+                        <span className="font-mono text-ink-faint">
+                          {updaterState.totalBytes
+                            ? `${formatBytes(updaterState.downloadedBytes)} / ${formatBytes(updaterState.totalBytes)}`
+                            : formatBytes(updaterState.downloadedBytes)}
+                        </span>
+                      </div>
                       <div
-                        data-testid="updater-progress-card"
-                        className="space-y-2 rounded-xl border border-line bg-paper px-3.5 py-3"
+                        data-testid="updater-progress"
+                        data-percent={
+                          updaterState.totalBytes
+                            ? String(
+                                Math.min(
+                                  100,
+                                  Math.round(
+                                    (updaterState.downloadedBytes / updaterState.totalBytes) * 100,
+                                  ),
+                                ),
+                              )
+                            : ""
+                        }
+                        className="h-1.5 overflow-hidden rounded-full bg-tile"
                       >
-                        <div className="flex items-center justify-between gap-2 text-2xs">
-                          <span className="font-medium text-ink">
-                            {updaterState.status === "installing"
-                              ? "正在安装，应用将自动重启…"
-                              : updaterState.status === "ready"
-                                ? "下载完成，准备安装…"
-                                : "正在下载更新…"}
-                          </span>
-                          <span className="font-mono text-ink-faint">
-                            {updaterState.totalBytes
-                              ? `${formatBytes(updaterState.downloadedBytes)} / ${formatBytes(updaterState.totalBytes)}`
-                              : formatBytes(updaterState.downloadedBytes)}
-                          </span>
-                        </div>
                         <div
-                          data-testid="updater-progress"
-                          data-percent={
+                          className={`h-full rounded-full bg-accent transition-[width] ${
+                            updaterState.totalBytes ? "" : "w-1/3 animate-pulse"
+                          }`}
+                          style={
                             updaterState.totalBytes
-                              ? String(
-                                  Math.min(
+                              ? {
+                                  width: `${Math.min(
                                     100,
                                     Math.round(
                                       (updaterState.downloadedBytes / updaterState.totalBytes) * 100,
                                     ),
-                                  ),
-                                )
-                              : ""
+                                  )}%`,
+                                }
+                              : undefined
                           }
-                          className="h-1.5 overflow-hidden rounded-full bg-tile"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Error expansion */}
+                  {updaterState?.status === "error" && (
+                    <div
+                      data-testid="updater-error-card"
+                      className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5"
+                    >
+                      <span className="min-w-0 break-words text-2xs text-danger">
+                        更新失败：{updaterState.error || "未知错误"}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="updater-retry-btn"
+                          onClick={() => void handleUpdaterCheck()}
+                          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-danger/40 bg-elev px-2.5 text-2xs font-medium text-danger hover:bg-tile-hover"
                         >
-                          <div
-                            className={`h-full rounded-full bg-accent transition-[width] ${
-                              updaterState.totalBytes ? "" : "w-1/3 animate-pulse"
-                            }`}
-                            style={
-                              updaterState.totalBytes
-                                ? {
-                                    width: `${Math.min(
-                                      100,
-                                      Math.round(
-                                        (updaterState.downloadedBytes / updaterState.totalBytes) * 100,
-                                      ),
-                                    )}%`,
-                                  }
-                                : undefined
-                            }
-                          />
-                        </div>
+                          <RefreshCw className="h-3 w-3" />
+                          <span>重试</span>
+                        </button>
+                        <a
+                          data-testid="updater-error-releases-link"
+                          href="https://github.com/yudongyouqing/Conflux/releases"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>手动下载</span>
+                        </a>
                       </div>
-                    )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
 
-                    {/* Error card with retry + manual fallback */}
-                    {updaterState?.status === "error" && (
-                      <div
-                        data-testid="updater-error-card"
-                        className="space-y-2.5 rounded-xl border border-danger/30 bg-danger-soft px-3.5 py-3"
-                      >
-                        <div className="text-xs font-medium text-danger">更新失败</div>
-                        <div className="whitespace-pre-wrap break-words text-2xs leading-relaxed text-danger/90">
-                          {updaterState.error || "未知错误"}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid="updater-retry-btn"
-                            onClick={() => void handleUpdaterCheck()}
-                            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-danger/40 bg-elev px-2.5 text-2xs font-medium text-danger hover:bg-tile-hover"
-                          >
-                            <RefreshCw className="h-3 w-3" />
-                            <span>重试</span>
-                          </button>
-                          <a
-                            data-testid="updater-error-releases-link"
-                            href="https://github.com/yudongyouqing/Conflux/releases"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
-                          >
-                            <Download className="h-3 w-3" />
-                            <span>前往 GitHub Releases 手动下载</span>
-                          </a>
-                        </div>
-                      </div>
-                    )}
+            {/* SECTION 7: Data & Factory Reset */}
+            <section
+              id="settings-section-storage"
+              aria-labelledby="settings-heading-storage"
+              data-testid="settings-storage-section"
+              ref={(el) => {
+                sectionRefs.current.storage = el;
+              }}
+              className="scroll-mt-6 space-y-4 border-t border-line pt-8"
+            >
+              <h2 id="settings-heading-storage" className="m-0 text-[15px] font-semibold text-ink">
+                {TAB_LABELS.storage}
+              </h2>
 
-                    {updaterState?.status === "up_to_date" && (
-                      <div
-                        data-testid="updater-uptodate-note"
-                        className="rounded-xl border border-line bg-paper px-3.5 py-3 text-2xs text-ink-faint"
-                      >
-                        {getSkippedVersion()
-                          ? `已跳过 v${getSkippedVersion()}；发布更新的版本后会再次提醒。`
-                          : "当前已是最新版本。"}
-                      </div>
-                    )}
-                  </>
-                )}
-              </section>
-            )}
+              <div
+                data-testid="settings-reset-all-card"
+                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-danger/30 bg-paper px-4 py-3.5"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-xs font-semibold text-ink">清空全部设置与本地存储</div>
+                  <p className="m-0 text-2xs leading-relaxed text-ink-muted">
+                    清除本地项目列表、会话索引、插件配置与密钥、自定义背景及界面缓存，恢复全新初始状态。
+                  </p>
+                  <p className="m-0 text-2xs text-ink-faint">
+                    不会修改项目代码，也不影响 Claude、Codex、Antigravity 原始记录。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="settings-reset-all-btn"
+                  onClick={() => {
+                    setResetAllError(null);
+                    setResetAllOpen(true);
+                  }}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-danger/40 bg-danger-soft px-3 text-xs font-medium text-danger transition-colors hover:bg-danger/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>清空全部数据</span>
+                </button>
+              </div>
+            </section>
           </div>
         </div>
+
+        <ModalShell
+          open={resetAllOpen}
+          onClose={() => {
+            if (!resetAllBusy) setResetAllOpen(false);
+          }}
+          testId="settings-reset-all-dialog"
+          ariaLabel="确认清空全部设置与本地存储"
+          dismissible={!resetAllBusy}
+          panelClassName="w-full max-w-md rounded-2xl border border-line-strong p-5 space-y-4"
+        >
+          <div className="space-y-1.5">
+            <h2 className="m-0 text-sm font-semibold text-ink">确认清空全部设置与本地存储？</h2>
+            <p className="m-0 text-xs leading-relaxed text-ink-muted">
+              将停止正在运行的托管会话，并永久清空 Conflux 本地数据库、附件、自定义背景、插件密钥与界面偏好设置。项目源码和外部 CLI 原始记录不会被改动。
+            </p>
+          </div>
+
+          {resetAllError && (
+            <div
+              role="alert"
+              data-testid="settings-reset-all-error"
+              className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              清空失败：{resetAllError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              data-testid="settings-reset-all-cancel-btn"
+              disabled={resetAllBusy}
+              onClick={() => setResetAllOpen(false)}
+              className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="settings-reset-all-confirm-btn"
+              disabled={resetAllBusy}
+              onClick={() => void handleConfirmResetAll()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-danger/50 bg-danger-soft px-3 text-xs font-semibold text-danger transition-colors hover:bg-danger/20 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>{resetAllBusy ? "清空中…" : "确认清空并重载"}</span>
+            </button>
+          </div>
+        </ModalShell>
 
         {/* Unified Floating Frosted Unsaved-Changes Bar */}
         {isDirty && form && (

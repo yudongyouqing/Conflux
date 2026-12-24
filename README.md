@@ -92,7 +92,7 @@ npm run dev:desktop
 > 不要同时运行 `npm run dev:desktop` 和 `npm run dev:web-stack`，两者共用端口与本机 SQLite 数据目录。纯浏览器开发请使用 `npm run dev:web-stack`；本地生产模式运行 `npm start`。
 
 > [!TIP]
-> 服务端默认仅绑定 `127.0.0.1`。跨机接入 Streamable HTTP MCP 或 LAN / Tailscale 联邦时，请显式传入 `-H 0.0.0.0`（如 `npx tsx apps/server/src/index.ts serve -H 0.0.0.0`）。
+> 服务端与桌面端默认仅绑定 `127.0.0.1`。跨机接入 Streamable HTTP MCP 或 LAN / Tailscale 联邦时，请显式传入 `-H 0.0.0.0`（如 `npx tsx apps/server/src/index.ts serve -H 0.0.0.0`），桌面端则设置环境变量 `CONFLUX_HOST=0.0.0.0` 后启动。
 
 ## 架构
 
@@ -169,7 +169,7 @@ startup_timeout_sec = 60
 | `reply_peer` | 回复指定同伴提问并结束通话 |
 | `register_peer` | 显式登记当前会话元数据（名称、工作目录、运行时、接听策略） |
 | `read_mica_snapshot` | 只读拉取指定会话绑定 Mica 终端窗格的纯文本快照 |
-| `delegate_task` | 向受管工作线程委派编码或只读审计任务（支持隔离 Git Worktree、增量返工与防 commit/push 护栏） |
+| `delegate_task` | 向受管工作线程委派编码或只读审计任务（支持隔离 Git Worktree、增量返工与防 commit/push 护栏，最多 2 层嵌套，跨节点委派仅根会话可发起） |
 | `get_delegation_result` | 查询委派任务的状态、最终消息、修改文件清单、Unified Diff 与只读违规检查 |
 | `cancel_delegation` | 中止运行中的委派任务（不删除文件或回滚工作树，保留审阅所有权） |
 | `conflux_tool__*` | 动态镜像 `ToolRegistry` 中已启用且允许暴露给 MCP 的内置/插件工具（如 `conflux_tool__github__list_prs`） |

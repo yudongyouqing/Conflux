@@ -12,12 +12,14 @@ import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
+  GitActionResult,
   GitCommitResult,
   GitCreatePrResult,
   GitDiffResponse,
   GitFileChange,
   GitMergeResult,
   GitPushResult,
+  GitReviewScope,
   GitStatusResponse,
   PrCheckItem,
   PrSummary,
@@ -26,6 +28,12 @@ import type {
   PrReviewComment,
 } from "@conflux/shared";
 import { logger } from "../log.js";
+import {
+  classifyRealpath,
+  isPathOutsideRoot,
+  isRelativeEscape,
+  isUnsafePathFragment,
+} from "./path-confine.js";
 
 const MAX_DIFF_CHARS = 120_000;
 const MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024;
@@ -37,12 +45,19 @@ let cachedGhBin: string | null | undefined = undefined;
 
 export function resolveGhBinary(override?: string | null): string | null {
   const explicit = override?.trim() || process.env.GH_PATH?.trim();
-  if (explicit) return existsSync(explicit) ? explicit : explicit;
-  if (cachedGhBin !== undefined) return cachedGhBin;
-  const candidates =
+  // An explicit path that exists on disk wins without a subprocess probe.
+  // When it does not exist, fall through to candidate discovery instead of
+  // returning the dead path — a bare command name (e.g. "gh" on PATH) is
+  // probed like any other candidate so PATH lookups keep working. Discovery
+  // with an explicit value never reads the shared cache (writes still go
+  // through), so a stale negative result can never starve the probe.
+  if (explicit && existsSync(explicit)) return explicit;
+  if (!explicit && cachedGhBin !== undefined) return cachedGhBin;
+  const defaults =
     process.platform === "win32"
       ? ["gh", WINDOWS_GH_FALLBACK, "C:\\Program Files (x86)\\GitHub CLI\\gh.exe"]
       : ["gh"];
+  const candidates = explicit ? [explicit, ...defaults.filter((c) => c !== explicit)] : defaults;
   for (const bin of candidates) {
     try {
       execFileSync(bin, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
@@ -84,7 +99,7 @@ export function resolveGitBinary(): string {
 function runGit(
   cwd: string,
   args: string[],
-  opts: { env?: NodeJS.ProcessEnv; allowFailure?: boolean; timeoutMs?: number } = {},
+  opts: { env?: NodeJS.ProcessEnv; allowFailure?: boolean; timeoutMs?: number; input?: string } = {},
 ): { ok: boolean; stdout: string; stderr: string } {
   const git = resolveGitBinary();
   try {
@@ -95,7 +110,9 @@ function runGit(
       windowsHide: true,
       timeout: opts.timeoutMs ?? 15_000,
       maxBuffer: 16 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
+      ...(opts.input !== undefined
+        ? { input: opts.input, stdio: ["pipe", "pipe", "pipe"] as const }
+        : { stdio: ["ignore", "pipe", "pipe"] as const }),
     });
     return { ok: true, stdout, stderr: "" };
   } catch (err: unknown) {
@@ -181,6 +198,58 @@ export interface CreatedWorktree {
   baseBranch: string;
 }
 
+const MAX_CUSTOM_BRANCH_NAME_LENGTH = 120;
+
+/**
+ * Trim and collapse whitespace to hyphens — the exact normalization applied to
+ * user-supplied worktree branch names before they reach `git worktree add -b`.
+ * `apps/web/src/git-branch.ts` mirrors this function and the validator below;
+ * keep both copies rule-for-rule identical.
+ */
+export function normalizeGitBranchName(raw: string): string {
+  return raw.trim().replace(/\s+/g, "-");
+}
+
+/**
+ * Validate a custom worktree branch name in pure JS against Git's
+ * `check-ref-format --branch` rules (probed against real git): rejects
+ * option-like leading `-`, invalid ref syntax (`..`, `//`, `@{`, `~`, `^`,
+ * `:`, `?`, `*`, `[`, `\`, control chars), dot/`.lock` edge cases, reserved
+ * names (`HEAD`, bare `@`), and the confusing `refs/` prefix — before any git
+ * subprocess is spawned, so users get a clean Chinese 400 instead of raw git
+ * stderr. Per-segment trailing dots are also rejected: `git check-ref-format`
+ * accepts them, but Windows cannot create the ref directory (`refs/heads/a./b`)
+ * and `git worktree add` would fail with raw English stderr. Returns null when
+ * valid; otherwise a short user-facing reason.
+ */
+export function validateGitBranchName(raw: string): string | null {
+  const name = normalizeGitBranchName(raw);
+  if (!name) return "分支名不能为空";
+  if (name.length > MAX_CUSTOM_BRANCH_NAME_LENGTH)
+    return `分支名最长 ${MAX_CUSTOM_BRANCH_NAME_LENGTH} 个字符`;
+  if (name.startsWith("-")) return "分支名不能以 - 开头";
+  if (name === "@") return "@ 不能单独用作分支名";
+  if (name === "HEAD") return "HEAD 是 Git 保留名，不能用作分支名";
+  if (name.startsWith("refs/")) return "分支名无需 refs/ 前缀，直接输入名称即可";
+  if (name.startsWith("/") || name.endsWith("/") || name.includes("//"))
+    return "分支名不能以 / 开头或结尾，也不能包含 //";
+  if (name.includes("..")) return "分支名不能包含连续的 ..";
+  if (name.endsWith(".")) return "分支名不能以 . 结尾";
+  if (name.includes("@{")) return "分支名不能包含 @{";
+  for (const ch of name) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f || "~^:?*[\\".includes(ch)) {
+      return "分支名不能包含 ~ ^ : ? * [ \\ 或控制字符";
+    }
+  }
+  for (const segment of name.split("/")) {
+    if (segment.startsWith(".")) return "分支名的每一段都不能以 . 开头";
+    if (segment.endsWith(".")) return "分支名的每一段都不能以 . 结尾";
+    if (segment.endsWith(".lock")) return "分支名的每一段都不能以 .lock 结尾";
+  }
+  return null;
+}
+
 /**
  * Create an isolated git worktree under `<projectRoot>/.conflux-worktrees/<slug>`
  * on branch `conflux/<slug>` from HEAD, excluding `.conflux-worktrees/` via
@@ -191,6 +260,16 @@ export function createWorktree(
   nameHint: string,
   customBranchName?: string | null,
 ): CreatedWorktree {
+  const customName = customBranchName?.trim();
+  // Validate before spawning any git subprocess: a leading-dash or malformed
+  // name would otherwise be parsed as a `git worktree add` option or surface
+  // as raw English git stderr in the UI, and could poison `worktree_branch`.
+  if (customName) {
+    const issue = validateGitBranchName(customName);
+    if (issue) {
+      throw Object.assign(new Error(`无效的分支名：${issue}`), { statusCode: 400 });
+    }
+  }
   if (!isGitRepo(projectRoot)) {
     throw Object.assign(new Error("当前项目目录不是 Git 仓库，无法创建独立 Worktree"), {
       statusCode: 400,
@@ -204,10 +283,8 @@ export function createWorktree(
   }
   ensureWorktreeExcluded(projectRoot);
   const baseBranch = getCurrentBranch(projectRoot) ?? "HEAD";
-  const slug = slugifyWorktreeName(customBranchName?.trim() || nameHint);
-  const branch = customBranchName?.trim()
-    ? customBranchName.trim().replace(/\s+/g, "-")
-    : `conflux/${slug}`;
+  const slug = slugifyWorktreeName(customName || nameHint);
+  const branch = customName ? normalizeGitBranchName(customName) : `conflux/${slug}`;
   const containerDir = join(projectRoot, ".conflux-worktrees");
   mkdirSync(containerDir, { recursive: true });
   const worktreePath = join(containerDir, slug);
@@ -263,7 +340,20 @@ export function checkoutPrWorktree(
         };
         if (parsed.baseRefName) baseBranch = parsed.baseRefName;
         if (parsed.url) prUrl = parsed.url;
-        if (parsed.headRefName) localBranch = parsed.headRefName;
+        if (parsed.headRefName) {
+          // The PR author (forge side) controls this name, and it is stored as
+          // `worktree_branch` for later bare-argv use by push / gh. Keep
+          // option-like or malformed refnames out of the column; the worktree
+          // itself always sits on the locally generated fetchBranch anyway.
+          if (validateGitBranchName(parsed.headRefName) === null) {
+            localBranch = parsed.headRefName;
+          } else {
+            logger.warn(
+              { prNum, headRefName: parsed.headRefName },
+              "PR head branch name rejected by branch validation; using fallback label",
+            );
+          }
+        }
       } catch {
         // fallback to pr-<num>
       }
@@ -298,9 +388,12 @@ export function checkoutPrWorktree(
 function assertSafeRelativeGitPath(workdir: string, relPath: string): string {
   const trimmed = relPath.trim();
   if (!trimmed) throw Object.assign(new Error("path is required"), { statusCode: 400 });
+  if (isUnsafePathFragment(trimmed)) {
+    throw Object.assign(new Error(`invalid path outside workspace: ${relPath}`), { statusCode: 400 });
+  }
   const resolved = resolve(workdir, trimmed);
   const rel = relative(resolve(workdir), resolved);
-  if (rel.startsWith("..") || rel === "") {
+  if (isRelativeEscape(rel) || rel === "") {
     throw Object.assign(new Error(`invalid path outside workspace: ${relPath}`), { statusCode: 400 });
   }
   return trimmed;
@@ -333,6 +426,127 @@ export function stageGitFiles(
     }
   }
   return getGitStatus(workdir);
+}
+
+const MAX_HUNK_PATCH_BYTES = 256 * 1024;
+
+function assertSafeHunkPatch(workdir: string, rawPatch: string): string {
+  const body = rawPatch.endsWith("\n") ? rawPatch : `${rawPatch}\n`;
+  if (!body.trim() || !body.includes("@@ ")) {
+    throw Object.assign(new Error("无效的 Hunk 补丁内容"), { statusCode: 400 });
+  }
+  if (Buffer.byteLength(body, "utf8") > MAX_HUNK_PATCH_BYTES) {
+    throw Object.assign(new Error("Hunk 补丁过大（上限 256 KB）"), { statusCode: 400 });
+  }
+  const root = resolve(workdir);
+  for (const line of body.split(/\r?\n/)) {
+    if (!line.startsWith("--- ") && !line.startsWith("+++ ")) continue;
+    const rawTarget = line.slice(4).split("\t")[0].trim().replace(/^"(.*)"$/, "$1");
+    if (!rawTarget || rawTarget === "/dev/null") continue;
+    const stripped = rawTarget.replace(/^[ab]\//, "");
+    if (isUnsafePathFragment(stripped)) {
+      throw Object.assign(new Error(`非法的补丁目标路径: ${rawTarget}`), { statusCode: 400 });
+    }
+    const resolved = resolve(root, stripped);
+    const rel = relative(root, resolved);
+    if (!rel || isRelativeEscape(rel)) {
+      throw Object.assign(new Error(`非法的补丁目标路径: ${rawTarget}`), { statusCode: 400 });
+    }
+  }
+  return body;
+}
+
+/** Stage or unstage a single unified diff hunk patch against the Git index. */
+export function stageGitHunk(
+  workdir: string,
+  patch: string,
+  unstage = false,
+): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const body = assertSafeHunkPatch(workdir, patch);
+  const args = ["apply", "--cached", "--unidiff-zero", ...(unstage ? ["--reverse"] : []), "-"];
+  const res = runGit(workdir, args, { allowFailure: true, input: body });
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: (res.stderr || res.stdout).trim() || (unstage ? "取消暂存代码块失败" : "暂存代码块失败"),
+    };
+  }
+  return {
+    ok: true,
+    message: unstage ? "已取消暂存该代码块" : "已暂存该代码块",
+    status: getGitStatus(workdir),
+  };
+}
+
+/** Revert a single unified diff hunk from the working tree. */
+export function revertGitHunk(workdir: string, patch: string): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const body = assertSafeHunkPatch(workdir, patch);
+  // Try reversing both index & working tree first (handles staged hunks cleanly),
+  // then fall back to working-tree-only reverse for unstaged hunks.
+  let res = runGit(workdir, ["apply", "--reverse", "--index", "--unidiff-zero", "-"], {
+    allowFailure: true,
+    input: body,
+  });
+  if (!res.ok) {
+    res = runGit(workdir, ["apply", "--reverse", "--unidiff-zero", "-"], {
+      allowFailure: true,
+      input: body,
+    });
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: (res.stderr || res.stdout).trim() || "还原该代码块失败",
+    };
+  }
+  return {
+    ok: true,
+    message: "已还原该代码块",
+    status: getGitStatus(workdir),
+  };
+}
+
+/** Discard working-tree & staged modifications for a single file (or remove untracked file). */
+export function revertGitFile(workdir: string, relPath: string): GitActionResult {
+  if (!isGitRepo(workdir)) {
+    throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
+  }
+  const safePath = assertSafeRelativeGitPath(workdir, relPath);
+  const full = resolve(workdir, safePath);
+  const status = getGitStatus(workdir);
+  const entry = status.files.find((f) => f.path === safePath);
+  if (entry?.status === "untracked") {
+    if (existsSync(full)) {
+      rmSync(full, { recursive: true, force: true });
+    }
+    return {
+      ok: true,
+      message: `已删除未跟踪文件 ${safePath}`,
+      status: getGitStatus(workdir),
+    };
+  }
+  runGit(workdir, ["reset", "HEAD", "--", safePath], { allowFailure: true });
+  const checkoutRes = runGit(workdir, ["checkout", "HEAD", "--", safePath], { allowFailure: true });
+  if (!checkoutRes.ok) {
+    const rmRes = runGit(workdir, ["rm", "-f", "--", safePath], { allowFailure: true });
+    if (!rmRes.ok) {
+      return {
+        ok: false,
+        message: (checkoutRes.stderr || rmRes.stderr).trim() || `还原文件 ${safePath} 失败`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    message: `已还原 ${safePath}`,
+    status: getGitStatus(workdir),
+  };
 }
 
 export function commitGitChanges(workdir: string, message: string): GitCommitResult {
@@ -429,7 +643,102 @@ function parsePorcelainStatus(output: string): GitFileChange[] {
   return files;
 }
 
-export function getGitStatus(workdir: string, baseBranch: string | null = null): GitStatusResponse {
+function countUntrackedLines(workdir: string, relPath: string): number | undefined {
+  const root = resolve(workdir);
+  const full = resolve(root, relPath);
+  if (isPathOutsideRoot(root, full) || !existsSync(full)) return undefined;
+  if (classifyRealpath(root, full) !== "inside") {
+    logger.debug({ workdir, relPath }, "untracked path failed realpath confinement; line count suppressed");
+    return undefined;
+  }
+  try {
+    const st = statSync(full);
+    if (!st.isFile() || st.size > MAX_UNTRACKED_PREVIEW_BYTES) return undefined;
+    const content = readFileSync(full, "utf8");
+    if (content.includes("\u0000")) return undefined;
+    if (content.length === 0) return 0;
+    return content.replace(/\r?\n$/, "").split(/\r?\n/).length;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseNumstatOutput(stdout: string): Map<string, { additions: number; deletions: number }> {
+  const statMap = new Map<string, { additions: number; deletions: number }>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const add = Number.parseInt(parts[0], 10);
+    const del = Number.parseInt(parts[1], 10);
+    const rawPath = parts[parts.length - 1];
+    if (Number.isFinite(add) && Number.isFinite(del) && rawPath) {
+      statMap.set(rawPath, { additions: add, deletions: del });
+    }
+  }
+  return statMap;
+}
+
+function resolveCompareBaseRef(
+  workdir: string,
+  currentBranch: string | null,
+  baseBranch: string | null,
+): { ref: string; mergeBase: string } | null {
+  const candidates: string[] = [];
+  if (baseBranch) {
+    candidates.push(baseBranch, `origin/${baseBranch}`);
+  }
+  candidates.push("origin/dev", "dev", "origin/main", "main", "origin/master", "master");
+  const seen = new Set<string>();
+  for (const ref of candidates) {
+    const trimmed = ref.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    if (currentBranch && trimmed === currentBranch) continue;
+    const verify = runGit(workdir, ["rev-parse", "--verify", "--quiet", trimmed], { allowFailure: true });
+    if (!verify.ok || !verify.stdout.trim()) continue;
+    const mb = runGit(workdir, ["merge-base", trimmed, "HEAD"], { allowFailure: true });
+    if (mb.ok && mb.stdout.trim()) {
+      return { ref: trimmed, mergeBase: mb.stdout.trim() };
+    }
+  }
+  return null;
+}
+
+function parseNameStatusOutput(stdout: string): GitFileChange[] {
+  const files: GitFileChange[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2) continue;
+    const code = parts[0][0] ?? "M";
+    const filePath = parts.length >= 3 ? parts[2] : parts[1];
+    if (!filePath) continue;
+    let status: GitFileChange["status"] = "modified";
+    if (code === "A") status = "added";
+    else if (code === "D") status = "deleted";
+    else if (code === "R" || code === "C") status = "renamed";
+    else if (code === "U") status = "conflicted";
+    files.push({ path: filePath, status, staged: false });
+  }
+  return files;
+}
+
+function sumDiffTotals(files: GitFileChange[]): { total_additions: number; total_deletions: number } {
+  let total_additions = 0;
+  let total_deletions = 0;
+  for (const f of files) {
+    if (typeof f.additions === "number" && Number.isFinite(f.additions)) total_additions += f.additions;
+    if (typeof f.deletions === "number" && Number.isFinite(f.deletions)) total_deletions += f.deletions;
+  }
+  return { total_additions, total_deletions };
+}
+
+export function getGitStatus(
+  workdir: string,
+  baseBranch: string | null = null,
+  opts?: { scope?: GitReviewScope; agentFiles?: string[] },
+): GitStatusResponse {
+  const scope: GitReviewScope = opts?.scope ?? "uncommitted";
   if (!isGitRepo(workdir)) {
     return {
       is_git_repo: false,
@@ -438,30 +747,37 @@ export function getGitStatus(workdir: string, baseBranch: string | null = null):
       worktree_path: null,
       dirty: false,
       files: [],
+      scope,
+      total_additions: 0,
+      total_deletions: 0,
     };
   }
   const branch = getCurrentBranch(workdir);
-  const statusRes = runGit(workdir, ["status", "--porcelain=v1", "-uall"], { allowFailure: true });
-  const files = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
+  const statusRes = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+    allowFailure: true,
+  });
+  const uncommittedFiles = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
 
-  // Enrich with numstat additions/deletions for tracked changes.
-  const numstatRes = runGit(workdir, ["diff", "HEAD", "--numstat"], { allowFailure: true });
+  // Enrich with numstat additions/deletions for tracked changes + untracked line counts.
+  const numstatRes = runGit(workdir, ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"], {
+    allowFailure: true,
+  });
   if (numstatRes.ok && numstatRes.stdout) {
-    const statMap = new Map<string, { additions: number; deletions: number }>();
-    for (const line of numstatRes.stdout.split(/\r?\n/)) {
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const add = Number.parseInt(parts[0], 10);
-      const del = Number.parseInt(parts[1], 10);
-      if (Number.isFinite(add) && Number.isFinite(del)) {
-        statMap.set(parts[2], { additions: add, deletions: del });
-      }
-    }
-    for (const f of files) {
+    const statMap = parseNumstatOutput(numstatRes.stdout);
+    for (const f of uncommittedFiles) {
       const st = statMap.get(f.path);
       if (st) {
         f.additions = st.additions;
         f.deletions = st.deletions;
+      }
+    }
+  }
+  for (const f of uncommittedFiles) {
+    if (f.status === "untracked" && f.additions === undefined) {
+      const count = countUntrackedLines(workdir, f.path);
+      if (count !== undefined) {
+        f.additions = count;
+        f.deletions = 0;
       }
     }
   }
@@ -481,13 +797,83 @@ export function getGitStatus(workdir: string, baseBranch: string | null = null):
     }
   }
 
+  let files = uncommittedFiles;
+  let compareBase: string | null = null;
+
+  if (scope === "branch" || scope === "agent") {
+    const resolvedBase = resolveCompareBaseRef(workdir, branch, baseBranch);
+    if (resolvedBase) {
+      compareBase = resolvedBase.ref;
+      const ns = runGit(
+        workdir,
+        ["-c", "core.quotepath=false", "diff", "--name-status", resolvedBase.mergeBase],
+        { allowFailure: true },
+      );
+      const branchFiles = ns.ok ? parseNameStatusOutput(ns.stdout) : [];
+      const bNum = runGit(
+        workdir,
+        ["-c", "core.quotepath=false", "diff", "--numstat", resolvedBase.mergeBase],
+        { allowFailure: true },
+      );
+      if (bNum.ok && bNum.stdout) {
+        const statMap = parseNumstatOutput(bNum.stdout);
+        for (const f of branchFiles) {
+          const st = statMap.get(f.path);
+          if (st) {
+            f.additions = st.additions;
+            f.deletions = st.deletions;
+          }
+        }
+      }
+      const seenPaths = new Set(branchFiles.map((f) => f.path));
+      for (const uf of uncommittedFiles) {
+        if (uf.status === "untracked" && !seenPaths.has(uf.path)) {
+          branchFiles.push({ ...uf });
+        }
+      }
+      files = branchFiles;
+    }
+
+    if (scope === "agent") {
+      const allowed = new Set(
+        (opts?.agentFiles ?? [])
+          .map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""))
+          .filter((p) => p && !isUnsafePathFragment(p)),
+      );
+      if (allowed.size === 0) {
+        files = [];
+      } else {
+        const byPath = new Map(files.map((f) => [f.path.replace(/\\/g, "/"), f]));
+        const matched: GitFileChange[] = [];
+        for (const rel of allowed) {
+          const existing = byPath.get(rel);
+          if (existing) {
+            matched.push(existing);
+          } else {
+            const full = resolve(workdir, rel);
+            if (!isPathOutsideRoot(workdir, full) && existsSync(full)) {
+              matched.push({ path: rel, status: "modified", staged: false });
+            }
+          }
+        }
+        files = matched;
+      }
+    }
+  }
+
+  const { total_additions, total_deletions } = sumDiffTotals(files);
+
   return {
     is_git_repo: true,
     branch,
     base_branch: baseBranch,
     worktree_path: workdir,
-    dirty: files.length > 0,
+    dirty: uncommittedFiles.length > 0,
     files,
+    scope,
+    ...(compareBase ? { compare_base: compareBase } : {}),
+    total_additions,
+    total_deletions,
     ...(ahead !== undefined ? { ahead } : {}),
     ...(behind !== undefined ? { behind } : {}),
     gh_available: resolveGhBinary() !== null,
@@ -495,9 +881,13 @@ export function getGitStatus(workdir: string, baseBranch: string | null = null):
 }
 
 function buildUntrackedDiff(workdir: string, relPath: string): string {
-  const full = resolve(workdir, relPath);
-  const relCheck = relative(resolve(workdir), full);
-  if (relCheck.startsWith("..") || !existsSync(full)) return "";
+  const root = resolve(workdir);
+  const full = resolve(root, relPath);
+  if (isPathOutsideRoot(root, full) || !existsSync(full)) return "";
+  if (classifyRealpath(root, full) !== "inside") {
+    logger.debug({ workdir, relPath }, "untracked path failed realpath confinement; preview suppressed");
+    return "";
+  }
   try {
     const st = statSync(full);
     if (!st.isFile()) return "";
@@ -516,17 +906,46 @@ function buildUntrackedDiff(workdir: string, relPath: string): string {
   }
 }
 
-export function getGitDiff(workdir: string, targetPath?: string | null): GitDiffResponse {
+export function getGitDiff(
+  workdir: string,
+  targetPath?: string | null,
+  opts?: { scope?: GitReviewScope; baseBranch?: string | null; agentFiles?: string[] },
+): GitDiffResponse {
+  const scope: GitReviewScope = opts?.scope ?? "uncommitted";
   if (!isGitRepo(workdir)) {
-    return { path: targetPath ?? null, diff: "", truncated: false };
+    return { path: targetPath ?? null, diff: "", truncated: false, scope };
   }
+  const branch = getCurrentBranch(workdir);
+  const resolvedBase =
+    scope === "branch" || scope === "agent"
+      ? resolveCompareBaseRef(workdir, branch, opts?.baseBranch ?? null)
+      : null;
+  const diffRef = resolvedBase?.mergeBase ?? "HEAD";
+
   if (targetPath) {
-    const resolvedTarget = resolve(workdir, targetPath);
-    const rel = relative(resolve(workdir), resolvedTarget);
-    if (rel.startsWith("..")) {
+    const root = resolve(workdir);
+    const resolvedTarget = resolve(root, targetPath);
+    const rel = relative(root, resolvedTarget);
+    // Absolute-path rejection is load-bearing: on Windows, relative() across
+    // drives returns the absolute target (e.g. D:\secret.txt) which does not
+    // start with "..". Null bytes and Windows-style raw fragments are refused
+    // up front on every host; verified symlink escapes are rejected the same
+    // way; a missing path is allowed through so tracked-file deletions still
+    // diff. An unverifiable realpath (I/O hiccup, delete race) does NOT throw
+    // here — the tracked diff still serves, and the untracked preview
+    // fallback below refuses to read unverified filesystem state.
+    if (
+      isUnsafePathFragment(targetPath) ||
+      isRelativeEscape(rel) ||
+      (existsSync(resolvedTarget) && classifyRealpath(root, resolvedTarget) === "escape")
+    ) {
       throw Object.assign(new Error("invalid diff path outside workdir"), { statusCode: 400 });
     }
-    const tracked = runGit(workdir, ["diff", "HEAD", "--", targetPath], { allowFailure: true });
+    const tracked = runGit(
+      workdir,
+      ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", targetPath],
+      { allowFailure: true },
+    );
     let diff = tracked.ok ? tracked.stdout : "";
     if (!diff.trim()) {
       diff = buildUntrackedDiff(workdir, targetPath);
@@ -536,13 +955,47 @@ export function getGitDiff(workdir: string, targetPath?: string | null): GitDiff
       path: targetPath,
       diff: truncated ? diff.slice(0, MAX_DIFF_CHARS) : diff,
       truncated,
+      scope,
     };
   }
 
-  const headCheck = runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
+  if (scope === "agent") {
+    const paths = (opts?.agentFiles ?? [])
+      .map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""))
+      .filter((p) => p && !isUnsafePathFragment(p) && !isPathOutsideRoot(workdir, p))
+      .slice(0, 64);
+    if (paths.length === 0) {
+      return { path: null, diff: "", truncated: false, scope };
+    }
+    const tracked = runGit(
+      workdir,
+      ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", ...paths],
+      { allowFailure: true },
+    );
+    let combined = tracked.ok ? tracked.stdout : "";
+    const status = getGitStatus(workdir);
+    const untrackedSet = new Set(status.files.filter((f) => f.status === "untracked").map((f) => f.path));
+    for (const p of paths) {
+      if (untrackedSet.has(p) && combined.length < MAX_DIFF_CHARS) {
+        combined += (combined && !combined.endsWith("\n") ? "\n" : "") + buildUntrackedDiff(workdir, p);
+      }
+    }
+    const truncated = combined.length > MAX_DIFF_CHARS;
+    return {
+      path: null,
+      diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) : combined,
+      truncated,
+      scope,
+    };
+  }
+
+  const headCheck =
+    scope === "branch" && resolvedBase
+      ? { ok: true }
+      : runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   const tracked = headCheck.ok
-    ? runGit(workdir, ["diff", "HEAD"], { allowFailure: true })
-    : runGit(workdir, ["diff"], { allowFailure: true });
+    ? runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef], { allowFailure: true })
+    : runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], { allowFailure: true });
   let combined = tracked.ok ? tracked.stdout : "";
 
   const status = getGitStatus(workdir);
@@ -556,6 +1009,7 @@ export function getGitDiff(workdir: string, targetPath?: string | null): GitDiff
     path: null,
     diff: truncated ? combined.slice(0, MAX_DIFF_CHARS) : combined,
     truncated,
+    scope,
   };
 }
 
@@ -1006,6 +1460,10 @@ export function cleanupWorktree(
     const args = ["worktree", "remove", ...(force ? ["--force"] : []), worktreePath];
     const res = runGit(projectRoot, args, { allowFailure: true });
     if (!res.ok) {
+      logger.warn(
+        { worktreePath, stderr: res.stderr.trim().slice(0, 200) },
+        "git worktree remove failed; falling back to directory delete",
+      );
       rmSync(worktreePath, { recursive: true, force: true });
       runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
     }
@@ -1013,11 +1471,70 @@ export function cleanupWorktree(
     rmSync(worktreePath, { recursive: true, force: true });
   }
   if (isGitRepo(projectRoot)) {
-    runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+    const prune = runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+    if (!prune.ok) {
+      logger.warn(
+        { projectRoot, stderr: prune.stderr.trim().slice(0, 200) },
+        "git worktree prune failed after cleanup",
+      );
+    }
     if (branchName && branchName.startsWith("conflux/")) {
-      runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
+      const del = runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
+      if (!del.ok) {
+        logger.warn(
+          { projectRoot, branchName, stderr: del.stderr.trim().slice(0, 200) },
+          "branch deletion failed after worktree cleanup; branch may linger",
+        );
+      }
     }
   }
+}
+
+/**
+ * Refusal thrown when a destructive worktree operation targets a dirty tree
+ * without an explicit `force`. Carries the machine-readable `WORKTREE_DIRTY`
+ * code plus the dirty file count (null when dirtiness could not be verified)
+ * so HTTP routes can answer with a structured 409 instead of the generic
+ * conflict body — both shapes expose the same force escape hatch in the UI.
+ */
+export class WorktreeDirtyError extends Error {
+  readonly statusCode = 409;
+  readonly code = "WORKTREE_DIRTY";
+  readonly dirtyCount: number | null;
+
+  constructor(dirtyCount: number | null, detail?: string) {
+    super(
+      dirtyCount !== null
+        ? `Worktree 有 ${dirtyCount} 个文件未提交，已阻止清理以保护未提交改动`
+        : `无法确认 Worktree 是否有未提交改动，已拒绝清理${detail ? `（${detail}）` : ""}`,
+    );
+    this.name = "WorktreeDirtyError";
+    this.dirtyCount = dirtyCount;
+  }
+}
+
+/**
+ * Count uncommitted files (staged, unstaged, untracked; `.conflux-worktrees/`
+ * excluded) in a working directory. Fails CLOSED: when the directory exists
+ * but `git status` cannot run (stale index.lock, corrupted index, dubious
+ * ownership, non-repo), it throws `WorktreeDirtyError` with a null count
+ * instead of reporting 0 — crashed-git states correlate with exactly the dirty
+ * trees this guard exists to protect, so an unverifiable worktree must never
+ * be treated as clean. A missing directory has nothing left to protect and
+ * reports 0.
+ */
+export function countWorktreeDirtyFiles(workdir: string): number {
+  if (!existsSync(workdir)) return 0;
+  const res = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+    allowFailure: true,
+  });
+  if (!res.ok) {
+    throw new WorktreeDirtyError(
+      null,
+      `git status 失败：${(res.stderr || res.stdout).trim().slice(0, 200) || "无输出"}`,
+    );
+  }
+  return parsePorcelainStatus(res.stdout).length;
 }
 
 export interface CheckpointSnapshot {
@@ -1115,7 +1632,7 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
     if (!snapFiles.has(relPath)) {
       const full = resolve(workdir, relPath);
       const check = relative(resolve(workdir), full);
-      if (!check.startsWith("..") && !relPath.startsWith(".conflux-worktrees")) {
+      if (!isRelativeEscape(check) && !relPath.startsWith(".conflux-worktrees")) {
         rmSync(full, { recursive: true, force: true });
       }
     }
@@ -1140,7 +1657,7 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
     if (!snapFiles.has(relPath)) {
       const full = resolve(workdir, relPath);
       const check = relative(resolve(workdir), full);
-      if (!check.startsWith("..")) {
+      if (!isRelativeEscape(check)) {
         rmSync(full, { force: true });
       }
     }
@@ -1155,11 +1672,23 @@ export function deleteThreadCheckpoints(workdir: string, threadId: string): numb
   const listed = runGit(workdir, ["for-each-ref", "--format=%(refname)", prefix], {
     allowFailure: true,
   });
-  if (!listed.ok) return 0;
+  if (!listed.ok) {
+    logger.warn(
+      { workdir, threadId, stderr: listed.stderr.trim().slice(0, 200) },
+      "checkpoint ref listing failed; refs may linger",
+    );
+    return 0;
+  }
   let removed = 0;
   for (const ref of listed.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
     const res = runGit(workdir, ["update-ref", "-d", ref], { allowFailure: true });
     if (res.ok) removed++;
+    else {
+      logger.warn(
+        { ref, stderr: res.stderr.trim().slice(0, 200) },
+        "checkpoint ref deletion failed; ref may linger",
+      );
+    }
   }
   return removed;
 }

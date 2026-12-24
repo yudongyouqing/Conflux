@@ -199,8 +199,7 @@ describe("Unified execution lock & transcript workbench UI", () => {
     await waitFor(() => {
       assert.ok(view.getByTestId("session-lock-banner"));
     });
-    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /yuqi-desktop/);
-    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /已锁定/);
+    assert.match(view.getByTestId("session-lock-banner").textContent ?? "", /yuqi-desktop 上运行中（已锁定）/);
     assert.equal((view.getByTestId("workbench-composer-input") as HTMLTextAreaElement).disabled, true);
     assert.equal(view.getByTestId("composer-send-btn").getAttribute("disabled"), "");
 
@@ -1168,6 +1167,125 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     assert.equal(closed, true);
   });
 
+  function makePaletteProps() {
+    return {
+      threads: [] as AgentThread[],
+      activeThreadId: null,
+      localHostname: "yuqi-desktop",
+      isSplit: false,
+      sidebarCollapsed: false,
+      onSelectThread: () => {},
+      onSelectTool: () => {},
+      onSelectScreen: () => {},
+      onOpenNewWorkspace: () => {},
+      onOpenConnect: () => {},
+      onToggleSplit: () => {},
+      onToggleSidebar: () => {},
+      onToggleTheme: () => {},
+      onResetThemeSafeMode: () => {},
+      onClose: () => {},
+    };
+  }
+
+  it("CommandPalette aborts superseded in-flight transcript searches without surfacing AbortError", async () => {
+    const calls: Array<{ url: string; signal?: AbortSignal }> = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/transcripts/search")) {
+        const signal = init?.signal;
+        calls.push({ url, signal });
+        const isStale = url.includes("q=webso&");
+        // Mimic the browser: a pending request rejects with AbortError the
+        // moment its signal fires; otherwise resolve after a short delay.
+        return new Promise<Response>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException("signal is aborted without reason", "AbortError"));
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+          setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(
+              jsonRes({
+                query: "",
+                hits: [
+                  {
+                    thread_id: isStale ? "stale-1" : "fresh-1",
+                    thread_name: isStale ? "过期命中" : "新鲜命中",
+                    runtime: "claude",
+                    workdir: "C:\\Projects\\my-app",
+                    role: "assistant",
+                    snippet: isStale ? "STALE_SNIPPET_MARK" : "FRESH_SNIPPET_MARK",
+                    timestamp: "2026-12-01T00:00:00Z",
+                    raw_offset: 512,
+                  },
+                ],
+              }),
+            );
+          }, 60);
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const paletteProps = makePaletteProps();
+    const view = render(React.createElement(CommandPalette, { open: true, ...paletteProps }));
+
+    // First keystroke fires the debounced search carrying a live AbortSignal.
+    fireEvent.change(view.getByTestId("command-palette-input"), { target: { value: "webso" } });
+    await waitFor(() => {
+      assert.equal(calls.length, 1);
+    });
+    assert.ok(calls[0]?.signal instanceof AbortSignal, "search request must carry an AbortSignal");
+    assert.equal(calls[0]?.signal?.aborted, false);
+
+    // Superseding keystroke aborts the in-flight request...
+    fireEvent.change(view.getByTestId("command-palette-input"), { target: { value: "websocket" } });
+    assert.equal(calls[0]?.signal?.aborted, true, "query change must abort the superseded request");
+
+    // ...while the fresh request resolves and renders with no error surface.
+    await waitFor(() => {
+      assert.ok(view.getByText("FRESH_SNIPPET_MARK"));
+    });
+    assert.equal(view.queryByText("STALE_SNIPPET_MARK"), null, "aborted request must not render its result");
+    assert.equal(view.queryByTestId("palette-plugin-command-notice"), null, "AbortError must not surface as a notice");
+
+    // Closing the palette aborts the latest in-flight search too.
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]?.signal?.aborted, false);
+    view.rerender(React.createElement(CommandPalette, { open: false, ...paletteProps }));
+    assert.equal(calls[1]?.signal?.aborted, true, "palette close must abort the in-flight search");
+  });
+
+  it("CommandPalette surfaces a transient notice when transcript search fails", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/transcripts/search")) {
+        return new Promise<Response>((_, reject) => {
+          setTimeout(() => reject(new TypeError("failed to fetch")), 30);
+        });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      React.createElement(CommandPalette, { open: true, ...makePaletteProps() }),
+    );
+
+    fireEvent.change(view.getByTestId("command-palette-input"), { target: { value: "anything" } });
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("palette-plugin-command-notice"));
+    });
+    assert.match(
+      view.getByTestId("palette-plugin-command-notice").textContent ?? "",
+      /搜索失败：failed to fetch/,
+    );
+    assert.ok(view.getByText("没有匹配「anything」的工作区或命令"), "failed search renders the empty state, not stale hits");
+  });
+
   it("renders CLI/App provenance badges, waiting_user_input lock state, and structured external choice cards", async () => {
     const waitingAppThread = makeThread({
       id: "obs-codex-choice",
@@ -1302,7 +1420,9 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
     );
 
     await waitFor(() => {
-      assert.ok(wbView.getByTestId("session-lock-banner").textContent?.includes("等待你的选项/输入"));
+      assert.ok(
+        wbView.getByTestId("session-lock-banner").textContent?.includes("yuqi-desktop 上等待你的选项/输入（已锁定）"),
+      );
       const card = wbView.getByTestId("transcript-choice-card");
       assert.ok(card.textContent?.includes("要采用哪个 SDK？"));
       assert.ok(card.textContent?.includes("官方原生 SDK"));

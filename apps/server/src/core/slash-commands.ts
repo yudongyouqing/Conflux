@@ -2,7 +2,9 @@ import { resolve } from "node:path";
 import type {
   AgentThread,
   RuntimeId,
+  RuntimeSkillInfo,
   SkillAgent,
+  SkillScope,
   SlashCommandItem,
   ThreadCommandsResponse,
 } from "@conflux/shared";
@@ -18,6 +20,13 @@ export interface RuntimeReportedCommand {
 
 export interface ListThreadCommandsOptions extends SkillManagerOptions {
   liveRuntimeCommands?: RuntimeReportedCommand[];
+  liveRuntimeSkills?: RuntimeSkillInfo[];
+}
+
+function mapRuntimeSkillScope(scope: string | undefined): SkillScope {
+  const normalized = (scope ?? "").trim().toLowerCase();
+  if (normalized === "repo" || normalized === "project") return "project";
+  return "global";
 }
 
 function normPath(p: string | null | undefined): string {
@@ -154,11 +163,57 @@ export function listThreadSlashCommands(
     addCommand(builtin);
   }
 
-  // 3. Enabled local skills scoped to this thread's runtime + project (plus shared/global)
+  // 3. Enabled local skills scoped to this thread's runtime + project (plus shared/global),
+  // supplemented with live runtime-reported skills (e.g. Codex `skills/list`).
+  const attachSkill = (item: {
+    name: string;
+    description: string;
+    scope: SkillScope;
+    skill_path: string;
+  }) => {
+    const cleanName = item.name.replace(/^\/+/, "").trim();
+    const cleanPath = item.skill_path.trim();
+    if (!cleanName || !cleanPath) return;
+    const key = cleanName.toLowerCase();
+    const existing = byName.get(key);
+    if (!existing) {
+      byName.set(key, {
+        name: cleanName,
+        description: item.description || "本机已启用 Skill",
+        argument_hint: "[参数或说明]",
+        source: "skill",
+        scope: item.scope,
+        skill_path: cleanPath,
+      });
+      return;
+    }
+    if (!existing.skill_path) {
+      byName.set(key, { ...existing, skill_path: cleanPath });
+    }
+  };
+
+  const disabledLiveSkills = new Set<string>();
+  for (const liveSkill of opts.liveRuntimeSkills ?? []) {
+    const name = liveSkill.name?.trim();
+    if (!name) continue;
+    if (liveSkill.enabled === false) {
+      disabledLiveSkills.add(name.toLowerCase());
+      continue;
+    }
+    if (!liveSkill.path?.trim()) continue;
+    attachSkill({
+      name,
+      description: liveSkill.description?.trim() || "运行时已启用 Skill",
+      scope: mapRuntimeSkillScope(liveSkill.scope),
+      skill_path: liveSkill.path,
+    });
+  }
+
   const targetAgent = runtimeToSkillAgent(thread.runtime);
   const threadWorkdirKey = normPath(thread.workdir);
   const inventory = listSkillInventory(db, { homeDir: opts.homeDir });
   for (const entry of inventory.skills) {
+    if (disabledLiveSkills.has(entry.skill_name.trim().toLowerCase())) continue;
     const matchingDeployments = entry.deployments.filter((d) => {
       if (!d.enabled) return false;
       const agentOk = d.agent === "shared" || (targetAgent !== null && d.agent === targetAgent);
@@ -173,12 +228,11 @@ export function listThreadSlashCommands(
     if (matchingDeployments.length === 0) continue;
     const preferred =
       matchingDeployments.find((d) => d.scope === "project") ?? matchingDeployments[0];
-    addCommand({
+    attachSkill({
       name: entry.skill_name,
       description: entry.description || "本机已启用 Skill",
-      argument_hint: "[参数或说明]",
-      source: "skill",
       scope: preferred.scope,
+      skill_path: preferred.skill_file,
     });
   }
 

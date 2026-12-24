@@ -240,8 +240,8 @@ export function HomeProjectPicker({
       </header>
 
       {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-6 py-7 sm:px-8">
-        <div className="mx-auto flex max-w-[800px] flex-col gap-5">
+      <div className="flex-1 overflow-y-auto overscroll-contain px-6 py-7 sm:px-8">
+        <div className="cfx-onboard-stagger mx-auto flex max-w-[800px] flex-col gap-5">
           <h1 className="text-lg font-semibold tracking-tight text-ink">选择项目目录</h1>
 
           {error && (
@@ -270,7 +270,7 @@ export function HomeProjectPicker({
                     data-testid="home-dir-search-input"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="筛选目录..."
+                    placeholder="筛选目录…"
                     className="w-40 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
                   />
                 </div>
@@ -310,7 +310,7 @@ export function HomeProjectPicker({
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-xs text-ink hover:bg-tile-hover"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  <span>浏览...</span>
+                  <span>浏览…</span>
                 </button>
               )}
               <button
@@ -328,7 +328,7 @@ export function HomeProjectPicker({
             {/* Candidate List */}
             <div className="divide-y divide-line">
               {discoveredQuery.isLoading && candidates.length === 0 ? (
-                <div className="px-4 py-6 text-center text-xs text-ink-faint">扫描中...</div>
+                <div className="px-4 py-6 text-center text-xs text-ink-faint">扫描中…</div>
               ) : filteredCandidates.length === 0 ? (
                 <div className="px-4 py-6 text-center text-xs text-ink-faint">无匹配目录</div>
               ) : (
@@ -498,7 +498,7 @@ export function HomeProjectPicker({
               onClick={() => void handleConfirm()}
               className="cfx-tactile-primary inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3.5 text-xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
             >
-              <span>{submitting ? "保存中..." : "进入工作区"}</span>
+              <span>{submitting ? "保存中…" : "进入工作区"}</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>

@@ -1,8 +1,21 @@
-import type { AgentThread, TakeoverMode } from "@conflux/shared";
+import type {
+  AgentThread,
+  ArchivedSessionSummary,
+  RemoteNodeWorkspaceResponse,
+  RuntimeId,
+  TakeoverFallbackKind,
+  TakeoverMode,
+  ThreadTranscriptResponse,
+} from "@conflux/shared";
 import type { DB } from "../db.js";
 import { logger } from "../../log.js";
 import { publishLiveEvent } from "../event-bus.js";
-import type { ThreadTranscriptResponse } from "@conflux/shared";
+import { syncMirroredRemoteMessage } from "../messages.js";
+import { isUnsafePathFragment } from "../path-confine.js";
+import {
+  isAllowedRemoteThreadSubpath,
+  rewriteRemoteThreadPayload,
+} from "./proxy-policy.js";
 import {
   getFederationSettings,
   getOrCreateFederationNodeId,
@@ -125,6 +138,13 @@ export class FederationAggregator {
       this.teardownSession(session);
     }
     this.sessions.clear();
+  }
+
+  /** Restart peer probing cleanly after settings and DB state are wiped. */
+  restart(): void {
+    this.stop();
+    this.stopped = false;
+    this.start();
   }
 
   refreshDiscovery(): void {
@@ -474,13 +494,20 @@ export class FederationAggregator {
     const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
     switch (envelope.type) {
       case "thread.updated": {
-        // Removal actions (explicit close, deletion, TTL sweep) carry only the
-        // thread id; dropping an already-absent entry is a harmless no-op, so
-        // duplicates and late deliveries stay idempotent. The same seq anchor
-        // as upserts applies: a removal older than the installed snapshot
-        // must not delete an entry the snapshot still exports.
+        // Removal actions (explicit close, deletion, dismiss, archive, TTL
+        // sweep) carry only the thread id or a dead payload; dropping an
+        // already-absent entry is a harmless no-op, so duplicates and late
+        // deliveries stay idempotent. The same seq anchor as upserts applies:
+        // a removal older than the installed snapshot must not delete an
+        // entry the snapshot still exports.
         const action = envelope.payload?.action;
-        if (action === "deleted" || action === "presence_offline" || action === "offline") {
+        if (
+          action === "deleted" ||
+          action === "presence_offline" ||
+          action === "offline" ||
+          action === "dismissed" ||
+          action === "archived"
+        ) {
           if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
           if (
             typeof envelope?.id === "number" &&
@@ -491,6 +518,24 @@ export class FederationAggregator {
           }
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
+          if ((action === "offline" || action === "presence_offline") && removed.imported_at) {
+            // Explicitly imported sessions are curated content: an offline
+            // transition flips their liveness instead of evicting them (same
+            // exemption as the upsert path below and the sender's presence
+            // sweep). Dismiss / archive / delete still remove them — those
+            // actions drop the thread from the peer's export set for good.
+            const updated = { ...removed, live: false };
+            session.threads.set(rawThreadId, updated);
+            if (typeof envelope?.id === "number" && envelope.id > session.appliedSeq) {
+              session.appliedSeq = envelope.id;
+            }
+            publishLiveEvent({
+              type: "thread.updated",
+              thread_id: updated.id,
+              payload: { action: "remote_updated", thread: updated },
+            });
+            return;
+          }
           session.threads.delete(rawThreadId);
           publishLiveEvent({
             type: "thread.updated",
@@ -515,6 +560,33 @@ export class FederationAggregator {
           // re-enter via an event newer than that snapshot's seq; anything
           // older is a delayed delivery that would resurrect an entry the
           // peer already removed.
+          return;
+        }
+        // Archived or offline payloads describe a thread that left the peer's
+        // export set — cache the departure as a removal instead of retaining
+        // a ghost. Explicitly imported sessions are exempt from the offline
+        // rule: the peer keeps exporting them (curated content), and an
+        // import is usually offline yet must stay browsable remotely.
+        if (
+          action !== "remote_disconnected" &&
+          action !== "imported" &&
+          action !== "archive_imported" &&
+          (thread.archived === true || (thread.live === false && !thread.imported_at))
+        ) {
+          if (
+            typeof envelope?.id === "number" &&
+            session.appliedSeq > 0 &&
+            envelope.id <= session.appliedSeq
+          ) {
+            return;
+          }
+          if (!prev) return;
+          session.threads.delete(thread.id);
+          publishLiveEvent({
+            type: "thread.updated",
+            thread_id: prev.id,
+            payload: { action: "remote_removed", thread_id: prev.id, node_id: session.nodeId },
+          });
           return;
         }
         const next = this.toRemoteThread(session, thread);
@@ -557,6 +629,35 @@ export class FederationAggregator {
           thread_id: remote.id,
           payload: envelope.payload ?? {},
         });
+        return;
+      }
+      case "thread.event":
+      case "approval.updated":
+      case "thread.elicitation.requested":
+      case "thread.elicitation.resolved":
+      case "git.dirty": {
+        if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+        const namespacedId = remoteThreadId(session.nodeId, rawThreadId);
+        const rewrittenPayload = rewriteRemoteThreadPayload(
+          envelope.payload ?? {},
+          session.nodeId,
+          rawThreadId,
+          session.hostname,
+        ) as Record<string, unknown>;
+        publishLiveEvent({
+          type: envelope.type,
+          thread_id: namespacedId,
+          payload: rewrittenPayload,
+        });
+        return;
+      }
+      case "peer.message": {
+        const remoteMsg = envelope.payload?.message as
+          | { id?: number; status?: string; reply?: string | null; replied_at?: string | null }
+          | undefined;
+        if (remoteMsg && typeof remoteMsg.id === "number") {
+          syncMirroredRemoteMessage(this.db, session.nodeId, remoteMsg);
+        }
         return;
       }
       default:
@@ -611,7 +712,14 @@ export class FederationAggregator {
     id: string,
     input: { prompt: string; mode?: TakeoverMode },
   ): Promise<
-    | { ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }
+    | {
+        ok: true;
+        mode: TakeoverMode;
+        thread: AgentThread;
+        pid?: number | null;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
+      }
     | { ok: false; status: number; reason: string; lock?: AgentThread["lock"] }
   > {
     const resolved = this.resolveRemoteThread(id);
@@ -633,6 +741,8 @@ export class FederationAggregator {
         mode?: TakeoverMode;
         thread?: AgentThread;
         pid?: number | null;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
         reason?: string;
         lock?: AgentThread["lock"];
       };
@@ -660,6 +770,8 @@ export class FederationAggregator {
         mode: body.mode ?? input.mode ?? "resume_wait",
         thread: remoteThread,
         ...(body.pid !== undefined ? { pid: body.pid } : {}),
+        ...(body.fallback ? { fallback: body.fallback } : {}),
+        ...(body.fallback_reason ? { fallback_reason: body.fallback_reason } : {}),
       };
     } catch (err) {
       return {
@@ -670,24 +782,542 @@ export class FederationAggregator {
     }
   }
 
+  async fetchRemoteWorkspace(nodeId: string): Promise<RemoteNodeWorkspaceResponse | null> {
+    const session = this.sessions.get(nodeId);
+    if (!session) return null;
+    if (!session.connected) {
+      return {
+        node_id: session.nodeId,
+        hostname: session.hostname,
+        connected: false,
+        projects: [],
+        cli_probes: [],
+      };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/workspace`, {
+        signal: AbortSignal.timeout(8000),
+        headers: { ...this.authHeaders(), Accept: "application/json" },
+      });
+      if (!res.ok) {
+        return {
+          node_id: session.nodeId,
+          hostname: session.hostname,
+          connected: session.connected,
+          projects: [],
+          cli_probes: [],
+        };
+      }
+      const body = (await res.json()) as Partial<RemoteNodeWorkspaceResponse>;
+      return {
+        node_id: session.nodeId,
+        hostname: typeof body.hostname === "string" && body.hostname ? body.hostname : session.hostname,
+        connected: true,
+        projects: Array.isArray(body.projects) ? body.projects : [],
+        cli_probes: Array.isArray(body.cli_probes) ? body.cli_probes : [],
+      };
+    } catch {
+      return {
+        node_id: session.nodeId,
+        hostname: session.hostname,
+        connected: false,
+        projects: [],
+        cli_probes: [],
+      };
+    }
+  }
+
+  async createRemoteThread(
+    nodeId: string,
+    input: Record<string, unknown>,
+  ): Promise<
+    | { ok: true; thread: AgentThread }
+    | { ok: false; status: number; message: string }
+  > {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: "未找到指定的远程节点" };
+    }
+    if (!session.connected) {
+      return {
+        ok: false,
+        status: 503,
+        message: `${session.hostname} 已断线，无法新建远程会话`,
+      };
+    }
+    const forwardBody: Record<string, unknown> = { ...input };
+    delete forwardBody.remote_node_id;
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          ...this.authHeaders(),
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(forwardBody),
+      });
+      const text = await res.text();
+      let body: Record<string, unknown> = {};
+      if (text) {
+        try {
+          body = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          body = { message: text };
+        }
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message:
+            (typeof body.message === "string" && body.message) ||
+            (typeof body.error === "string" && body.error) ||
+            `远程新建会话失败 (${res.status})`,
+        };
+      }
+      const rawThread = body.thread as AgentThread | undefined;
+      if (!rawThread?.id) {
+        return { ok: false, status: 502, message: "远程节点未返回有效会话对象" };
+      }
+      const remoteThread = this.toRemoteThread(session, rawThread);
+      session.threads.set(rawThread.id, remoteThread);
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: remoteThread.id,
+        payload: { action: "remote_updated", thread: remoteThread },
+      });
+      return { ok: true, thread: remoteThread };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /** Browse the peer's archived CLI sessions (loopback console proxy). */
+  async fetchRemoteArchive(
+    nodeId: string,
+    queryString: string,
+  ): Promise<
+    { ok: true; sessions: ArchivedSessionSummary[] } | { ok: false; status: number; message: string }
+  > {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: "未找到指定的远程节点" };
+    }
+    if (!session.connected) {
+      return { ok: false, status: 503, message: `${session.hostname} 已断线，无法读取会话归档` };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/archive${queryString}`, {
+        signal: AbortSignal.timeout(15_000),
+        headers: { ...this.authHeaders(), Accept: "application/json" },
+      });
+      if (!res.ok) {
+        return { ok: false, status: res.status, message: `远程归档读取失败 (${res.status})` };
+      }
+      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[] };
+      return { ok: true, sessions: Array.isArray(body.sessions) ? body.sessions : [] };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /**
+   * Import an archived session ON the peer, then cache the returned thread
+   * locally under the remote:: namespace (imported_at preserved) so it shows
+   * up in this console's remote workspace immediately.
+   */
+  async importRemoteArchivedSession(
+    nodeId: string,
+    input: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean },
+  ): Promise<
+    { ok: true; thread: AgentThread } | { ok: false; status: number; message: string }
+  > {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: "未找到指定的远程节点" };
+    }
+    if (!session.connected) {
+      return { ok: false, status: 503, message: `${session.hostname} 已断线，无法导入会话` };
+    }
+    try {
+      const res = await this.fetchImpl(`${session.baseUrl}/api/federation/archive/import`, {
+        method: "POST",
+        signal: AbortSignal.timeout(30_000),
+        headers: {
+          ...this.authHeaders(),
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify(input),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        thread?: AgentThread;
+        message?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: body.message || `远程导入会话失败 (${res.status})`,
+        };
+      }
+      const rawThread = body.thread;
+      if (
+        typeof rawThread?.id !== "string" ||
+        rawThread.id.length === 0 ||
+        rawThread.id.startsWith("remote::")
+      ) {
+        // A misbehaving peer returning an already-namespaced (or malformed) id
+        // must never poison the local cache with a double-namespaced key.
+        return { ok: false, status: 502, message: "Invalid remote thread payload from peer" };
+      }
+      const remoteThread = this.toRemoteThread(session, rawThread);
+      session.threads.set(rawThread.id, remoteThread);
+      publishLiveEvent({
+        type: "thread.updated",
+        thread_id: remoteThread.id,
+        payload: { action: "remote_updated", thread: remoteThread },
+      });
+      return { ok: true, thread: remoteThread };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async proxyRemoteThreadRequest(
+    id: string,
+    input: {
+      method: string;
+      subPath: string;
+      queryString?: string;
+      body?: unknown;
+      contentType?: string;
+    },
+  ): Promise<{
+    status: number;
+    contentType: string;
+    body: Buffer | Record<string, unknown> | unknown[] | string;
+    isJson: boolean;
+  }> {
+    const parsed = parseRemoteThreadId(id);
+    if (!parsed) {
+      return {
+        status: 404,
+        contentType: "application/json; charset=utf-8",
+        body: { code: "NOT_FOUND", message: "remote thread not found" },
+        isJson: true,
+      };
+    }
+    const verdict = isAllowedRemoteThreadSubpath(input.method, input.subPath);
+    if (!verdict.allowed) {
+      return {
+        status: 400,
+        contentType: "application/json; charset=utf-8",
+        body: { code: "BAD_REQUEST", message: verdict.reason ?? "远程操作不被允许" },
+        isJson: true,
+      };
+    }
+    // Defense-in-depth: never forward path-confinement-unsafe `path` query
+    // values to the peer — its own guard should be the last line of defense,
+    // not the only one (older peer builds may lack it entirely).
+    const rawQs = input.queryString ?? "";
+    const forwardedPathParams = new URLSearchParams(
+      rawQs.startsWith("?") ? rawQs.slice(1) : rawQs,
+    ).getAll("path");
+    if (forwardedPathParams.some((p) => isUnsafePathFragment(p))) {
+      return {
+        status: 400,
+        contentType: "application/json; charset=utf-8",
+        body: { code: "BAD_REQUEST", message: "非法的远程文件路径" },
+        isJson: true,
+      };
+    }
+    const session = this.sessions.get(parsed.node_id);
+    if (!session) {
+      return {
+        status: 404,
+        contentType: "application/json; charset=utf-8",
+        body: { code: "NOT_FOUND", message: "远程节点不存在或已断开" },
+        isJson: true,
+      };
+    }
+    const upperMethod = input.method.toUpperCase();
+    const cleanSubPath = input.subPath.replace(/\/+$/, "");
+    if (!session.connected) {
+      // Disconnected remote threads stay viewable in read-only mode via cached metadata.
+      if (upperMethod === "GET" && cleanSubPath === "") {
+        const cached = session.threads.get(parsed.thread_id);
+        if (cached) {
+          return {
+            status: 200,
+            contentType: "application/json; charset=utf-8",
+            body: {
+              thread: cached,
+              runs: [],
+              pending_approvals: [],
+              checkpoints: [],
+              queued_run_ids: [],
+            },
+            isJson: true,
+          };
+        }
+      }
+      return {
+        status: 503,
+        contentType: "application/json; charset=utf-8",
+        body: {
+          code: "REMOTE_DISCONNECTED",
+          message: `${session.hostname} 已断线，只读锁定`,
+        },
+        isJson: true,
+      };
+    }
+
+    const qs = input.queryString ?? "";
+    const targetUrl = `${session.baseUrl}/api/federation/proxy/threads/${encodeURIComponent(
+      parsed.thread_id,
+    )}${cleanSubPath}${qs}`;
+    const timeoutMs =
+      upperMethod === "GET" && !cleanSubPath.startsWith("/git/") ? 12_000 : 30_000;
+    const headers: Record<string, string> = {
+      ...this.authHeaders(),
+      Accept: "application/json, */*",
+    };
+    let forwardPayload: string | undefined;
+    if (upperMethod !== "GET" && upperMethod !== "HEAD" && input.body !== undefined) {
+      headers["Content-Type"] = input.contentType || "application/json";
+      forwardPayload =
+        typeof input.body === "string" ? input.body : JSON.stringify(input.body);
+    }
+
+    try {
+      const res = await this.fetchImpl(targetUrl, {
+        method: upperMethod,
+        signal: AbortSignal.timeout(timeoutMs),
+        headers,
+        ...(forwardPayload !== undefined ? { body: forwardPayload } : {}),
+      });
+      const resContentType = res.headers.get("content-type") || "application/json; charset=utf-8";
+      if (resContentType.includes("application/json")) {
+        const text = await res.text();
+        let parsedJson: unknown = {};
+        if (text) {
+          try {
+            parsedJson = JSON.parse(text);
+          } catch {
+            return { status: res.status, contentType: "text/plain; charset=utf-8", body: text, isJson: false };
+          }
+        }
+        const rewritten = rewriteRemoteThreadPayload(
+          parsedJson,
+          session.nodeId,
+          parsed.thread_id,
+          session.hostname,
+        );
+        // Keep local thread cache fresh after remote mutations or deletions.
+        if (res.ok && upperMethod === "DELETE" && cleanSubPath === "") {
+          session.threads.delete(parsed.thread_id);
+          publishLiveEvent({
+            type: "thread.updated",
+            thread_id: id,
+            payload: { action: "deleted", thread_id: id, node_id: session.nodeId },
+          });
+        } else if (
+          res.ok &&
+          rewritten &&
+          typeof rewritten === "object" &&
+          !Array.isArray(rewritten) &&
+          "thread" in rewritten
+        ) {
+          const maybeThread = (rewritten as { thread?: AgentThread }).thread;
+          if (maybeThread?.id === id) {
+            session.threads.set(parsed.thread_id, maybeThread);
+          }
+        }
+        return {
+          status: res.status,
+          contentType: "application/json; charset=utf-8",
+          body: rewritten as Record<string, unknown> | unknown[],
+          isJson: true,
+        };
+      }
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      return {
+        status: res.status,
+        contentType: resContentType,
+        body: rawBuf,
+        isJson: false,
+      };
+    } catch (err) {
+      return {
+        status: 502,
+        contentType: "application/json; charset=utf-8",
+        body: {
+          code: "REMOTE_UNREACHABLE",
+          message: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+        },
+        isJson: true,
+      };
+    }
+  }
+
   async forwardMeshCall(
     id: string,
-    input: { from_thread: string; question: string; context?: string | null },
-  ): Promise<{ ok: boolean; status: number; message: unknown; reason?: string }> {
+    input: {
+      from_thread: string;
+      from_name?: string | null;
+      from_host?: string | null;
+      question: string;
+      context?: string | null;
+      trace_id?: string | null;
+      hop_count?: number;
+    },
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    message: {
+      id?: number;
+      status?: string;
+      reply?: string | null;
+      replied_at?: string | null;
+      trace_id?: string | null;
+      hop_count?: number;
+    } | null;
+    delivered?: boolean;
+    delivery_method?: string;
+    reason?: string;
+  }> {
     const parsed = parseRemoteThreadId(id);
     const session = parsed ? this.sessions.get(parsed.node_id) : null;
     if (!session || !parsed) {
       return { ok: false, status: 404, message: null, reason: "remote node not found" };
     }
+    if (!session.connected) {
+      return {
+        ok: false,
+        status: 503,
+        message: null,
+        reason: `远程节点「${session.hostname}」已断线`,
+      };
+    }
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/mesh/calls`, {
         method: "POST",
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(10_000),
         headers: { ...this.authHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify({ ...input, to_thread: parsed.thread_id }),
       });
-      const body = (await res.json()) as Record<string, unknown>;
-      return { ok: res.ok, status: res.status, message: body };
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: {
+          id?: number;
+          status?: string;
+          reply?: string | null;
+          replied_at?: string | null;
+          trace_id?: string | null;
+          hop_count?: number;
+        } | string;
+        delivered?: boolean;
+        delivery_method?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: null,
+          reason: typeof body.message === "string" ? body.message : `远程呼叫被拒绝 (${res.status})`,
+        };
+      }
+      const msgObj =
+        body.message && typeof body.message === "object" ? body.message : null;
+      return {
+        ok: true,
+        status: res.status,
+        message: msgObj,
+        delivered: body.delivered,
+        delivery_method: body.delivery_method,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        message: null,
+        reason: `远程节点不可达：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async forwardMeshCallAction(
+    nodeId: string,
+    remoteMessageId: number,
+    action: "approve" | "hangup",
+    reason?: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    message: { id?: number; status?: string; reply?: string | null } | null;
+    delivered?: boolean;
+    delivery_method?: string;
+    reason?: string;
+  }> {
+    const session = this.sessions.get(nodeId);
+    if (!session) {
+      return { ok: false, status: 404, message: null, reason: "remote node not found" };
+    }
+    if (!session.connected) {
+      return {
+        ok: false,
+        status: 503,
+        message: null,
+        reason: `远程节点「${session.hostname}」已断线`,
+      };
+    }
+    try {
+      const res = await this.fetchImpl(
+        `${session.baseUrl}/api/federation/mesh/calls/${remoteMessageId}/${action}`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(10_000),
+          headers: { ...this.authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify(reason ? { reason } : {}),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: { id?: number; status?: string; reply?: string | null } | string;
+        delivered?: boolean;
+        delivery_method?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          message: null,
+          reason:
+            typeof body.message === "string"
+              ? body.message
+              : `远程通话操作失败 (${res.status})`,
+        };
+      }
+      return {
+        ok: true,
+        status: res.status,
+        message: body.message && typeof body.message === "object" ? body.message : null,
+        delivered: body.delivered,
+        delivery_method: body.delivery_method,
+      };
     } catch (err) {
       return {
         ok: false,

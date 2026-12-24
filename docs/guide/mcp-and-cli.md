@@ -57,7 +57,7 @@ startup_timeout_sec = 60
 
 | 工具 | 作用 |
 | --- | --- |
-| `delegate_task` | 向受管工作线程（`claude` / `codex` / `antigravity` / `acp`）委派编码或 `read_only` 审计任务，可选开启隔离 Git Worktree（`use_worktree: true`）或复用 `thread_id` 增量返工，内置禁止 commit/push 护栏 |
+| `delegate_task` | 向受管工作线程（`claude` / `codex` / `antigravity` / `acp`）委派编码或 `read_only` 审计任务，可选开启隔离 Git Worktree（`use_worktree: true`）或复用 `thread_id` 增量返工，内置禁止 commit/push 护栏；委派最多嵌套 2 层（`remote_node_id` 跨节点委派仅根会话可发起），超限返回 429 |
 | `get_delegation_result` | 查询委派任务的实时状态、最终回复、修改文件清单、Diff 统计、Unified Diff 及只读违规报告 |
 | `cancel_delegation` | 中止正在执行的委派任务（绝不删除文件或回滚工作树，保留审阅所有权） |
 

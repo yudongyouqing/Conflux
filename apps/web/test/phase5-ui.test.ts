@@ -137,14 +137,23 @@ describe("Phase 5: remote tool pane degradation", () => {
   });
 
 
-  it("shows the cross-machine card instead of firing local 404 queries", async () => {
+  it("shows the cross-machine disconnect card instead of firing queries when the remote node is offline", async () => {
     const fetchedUrls: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       fetchedUrls.push(String(input));
       return jsonRes({});
     }) as typeof fetch;
 
-    const thread = makeThread();
+    const thread = makeThread({
+      live: false,
+      lock: {
+        locked: true,
+        reason: "remote_disconnected",
+        source: "remote_federation",
+        host: "mac-node",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    });
     const view = render(
       withQueryClient(
         React.createElement(WorkspaceToolPane, {
@@ -159,13 +168,13 @@ describe("Phase 5: remote tool pane degradation", () => {
       assert.ok(view.getByTestId("remote-federated-tool-pane"));
     });
     assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /mac-node/);
-    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /Git \/ 文件 \/ 终端 \/ 预览/);
+    assert.match(view.getByTestId("remote-federated-tool-pane").textContent ?? "", /已断线/);
     const copyBtn = view.getByTestId("remote-ssh-copy-btn");
     assert.match(copyBtn.textContent ?? "", /复制 SSH 命令/);
     assert.equal(
       fetchedUrls.filter((u) => u.includes("remote::")).length,
       0,
-      "remote ids must never reach the local backend",
+      "disconnected remote ids must not fire workspace queries",
     );
   });
 });
@@ -377,39 +386,42 @@ describe("Phase 5: sidebar locked filter, node pills & disconnected host label",
     );
   }
 
-  it("offers a locked filter, node pills and marks the disconnected host", async () => {
+  it("switches cleanly between local and remote machines without mixing them, and marks the disconnected host", async () => {
     const view = renderSidebar();
     await waitFor(() => {
-      assert.ok(view.getByTestId("node-filter-pills"));
+      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /local-pc · 本机/);
     });
-
-    // Locked filter keeps only the running session.
-    fireEvent.click(view.getByTestId("sidebar-filter-locked"));
+    // Legacy horizontal pill strip is gone; defaults strictly to this machine.
+    assert.equal(view.queryByTestId("node-filter-pills"), null);
+    assert.equal(view.queryByTestId("sidebar-filter-locked"), null);
     assert.equal(
       view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
       1,
-      "locked filter keeps only running/locked sessions",
-    );
-    assert.ok(view.getByTestId("sidebar-thread-remote::node-b::thr-r1"));
-
-    // Back to all: node pills scope to the local machine only.
-    fireEvent.click(view.getByTestId("sidebar-filter-all"));
-    fireEvent.click(view.getByTestId("node-filter-local"));
-    assert.equal(
-      view.container.querySelectorAll('[data-testid^="sidebar-thread-"]').length,
-      1,
-      "local pill hides remote threads",
+      "default local scope shows only this machine's sessions",
     );
     assert.ok(view.getByTestId("sidebar-thread-thr-side-local"));
+    assert.ok(view.queryByTestId("inbox-thread-remote::node-b::thr-r1") === null);
 
-    // Disconnected remote host is flagged on its group header.
-    fireEvent.click(view.getByTestId("node-filter-all"));
+    // Switching to mac-node hides local threads, surfaces its running thread in inbox, and flags disconnect.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    assert.ok(view.queryByTestId("machine-option-all") === null);
+    fireEvent.click(view.getByTestId("machine-option-node-node-b"));
     await waitFor(() => {
+      assert.ok(view.getByTestId("inbox-thread-remote::node-b::thr-r1"));
       assert.match(
         view.getByTestId("sidebar-host-mac-node").textContent ?? "",
         /已断线 · 只读锁定/,
       );
     });
+    assert.ok(view.queryByTestId("sidebar-thread-thr-side-local") === null);
+
+    // Switching back to local restores local sessions cleanly.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
+    fireEvent.click(view.getByTestId("machine-option-local"));
+    assert.ok(view.getByTestId("sidebar-thread-thr-side-local"));
+    assert.ok(view.queryByTestId("sidebar-thread-remote::node-b::thr-r1") === null);
   });
 });
 
@@ -482,7 +494,7 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
   it("surfaces only server-verified online sessions in Live Inbox and folds legacy localhost rows into this machine", async () => {
     const view = renderSidebar([offlineManaged, onlineExternal]);
     await waitFor(() => {
-      assert.equal(view.getByTestId("sidebar-filter-all").textContent?.trim(), "全部");
+      assert.equal(view.queryByTestId("sidebar-archived-toggle"), null);
       assert.ok(view.getByTestId("inbox-thread-thr-ext-on"));
     });
     assert.equal(
@@ -501,17 +513,31 @@ describe("Presence: server-verdict counts and node-identity grouping", () => {
     );
   });
 
-  it("keeps same-name federation nodes as distinct device groups", async () => {
+  it("keeps same-name federation nodes as distinct switchable machines", async () => {
     const view = renderSidebar([remoteNodeX, remoteNodeY]);
     await waitFor(() => {
-      assert.ok(view.getByTestId("sidebar-thread-remote::node-x::r1"));
-      assert.ok(view.getByTestId("sidebar-thread-remote::node-y::r2"));
+      assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /local-pc · 本机/);
     });
-    assert.equal(
-      view.container.querySelectorAll('[data-testid="sidebar-host-same-name"]').length,
-      2,
-      "two nodes sharing a hostname stay separate devices",
-    );
+    // Open switcher: both same-name nodes stay distinct by node_id and IP.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("machine-option-node-node-x"));
+      assert.ok(view.getByTestId("machine-option-node-node-y"));
+    });
+    assert.match(view.getByTestId("machine-option-node-node-x").textContent ?? "", /10\.0\.0\.1/);
+    assert.match(view.getByTestId("machine-option-node-node-y").textContent ?? "", /10\.0\.0\.2/);
+
+    // Switch to node-x: only r1 appears.
+    fireEvent.click(view.getByTestId("machine-option-node-node-x"));
+    assert.ok(view.getByTestId("sidebar-thread-remote::node-x::r1"));
+    assert.ok(view.queryByTestId("sidebar-thread-remote::node-y::r2") === null);
+
+    // Switch to node-y: only r2 appears.
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("machine-option-node-node-y")));
+    fireEvent.click(view.getByTestId("machine-option-node-node-y"));
+    assert.ok(view.getByTestId("sidebar-thread-remote::node-y::r2"));
+    assert.ok(view.queryByTestId("sidebar-thread-remote::node-x::r1") === null);
   });
 });
 

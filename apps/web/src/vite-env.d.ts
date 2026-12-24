@@ -18,7 +18,7 @@ interface ConfluxDesktopApi {
   /** Alias for project directory picker in Conflux v2. */
   readonly pickProjectDirectory?: () => Promise<string | null>;
   /** Sync native window theme ("dark" | "light") with the active palette. */
-  readonly setNativeTheme?: (mode: string) => void;
+  readonly setNativeTheme?: (mode: string, bg?: string | null) => void;
   /** Desktop auto-updater (absent in plain browser mode). */
   readonly updater?: ConfluxDesktopUpdaterApi;
 }

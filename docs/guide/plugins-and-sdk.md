@@ -21,7 +21,7 @@ Conflux 自动扫描三个作用域的 `conflux-plugin.json` 清单文件：
 
 ### 插件贡献点（Contributions）
 
-- **UI 主题插件（声明式 / CSS）**：通过语义色板变量与受检 CSS 定制明暗主题（加载前剥离注释、解码转义并拦截 `@import` 与远程 `url()` / `image-set()`）。
+- **UI 主题插件与工作区皮肤（声明式 / CSS）**：通过语义色板变量、受检 CSS（加载前剥离注释、解码转义并拦截 `@import` 与远程 `url()` / `image-set()`）及稳定的 `.cfx-skin-*` 表面钩子（`.cfx-skin-msg-user`、`.cfx-skin-msg-assistant`、`.cfx-skin-composer`、`.cfx-skin-sidebar`、`.cfx-skin-header` 等）重绘界面而不改动布局格局；「设置 → 外观」支持内置皮肤预设与本地图片/视频背景（HTTP Range 流式托管、失焦自动暂停与静态省电）。
 - **可执行插件工具（`contributes.tools`）**：由独立 Node.js Extension Host 子进程（`child_process.fork`、`shell: false`、双向 JSON-RPC 2.0）承载，自动注册进 `ToolRegistry` 并可动态镜像到 MCP Server（`conflux_tool__*`）。
 - **插件斜杠命令（`contributes.commands`）**：集成到输入框原生 `/` 自动补全与命令面板（如内置 GitHub 插件提供的 `/github-pr`）。
 - **轻量视图（`contributes.views`）**：支持零 JS 声明式视图模型与 Shadow DOM Web Component 视图，可挂载在 `plugins-panel` 或 `right-inspector`。

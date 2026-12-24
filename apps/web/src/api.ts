@@ -5,18 +5,27 @@ import {
   type ApprovalDecision,
   type ApprovalMode,
   type ArchivedSessionSummary,
+  type BackdropMediaListResponse,
+  type DeleteBackdropMediaResponse,
+  type UploadBackdropMediaResponse,
   type CliProbeEntry,
+  type CodexModelProviderDefaultResponse,
+  type CodexModelProviderPatch,
+  type CodexModelProviderWriteResponse,
+  type CodexModelProvidersResponse,
   type ContextEntry,
   type ContextKind,
   type DeploySkillRequest,
   type DiscoveredProjectCandidate,
   type FederationSettings,
   type ForkHandoffResult,
+  type GitActionResult,
   type GitCommitResult,
   type GitCreatePrResult,
   type GitDiffResponse,
   type GitMergeResult,
   type GitPushResult,
+  type GitReviewScope,
   type GitStatusResponse,
   type Graph,
   type HandoffResult,
@@ -37,16 +46,19 @@ import {
   type MicaReadResult,
   type MicaSplitDirection,
   type MicaStatusResponse,
+  type OpenSystemTerminalResponse,
   type PrDetailResponse,
   type PrListResponse,
   type PrSummary,
   type PrMergeResult,
   type Project,
   type ProjectFileMatch,
+  type RemoteNodeWorkspaceResponse,
   type CreatePluginThemeRequest,
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
   type PluginInventoryResponse,
+  type PluginScopeSelection,
   type PluginCommandRunRequest,
   type PluginCommandRunResponse,
   type PluginCommandsResponse,
@@ -69,6 +81,7 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type ThreadTakeoverResponse,
   type ToolApprovalDecision,
   type ToolApprovalDecideResponse,
   type ToolInvokeRequest,
@@ -92,17 +105,22 @@ import {
   type ThreadEvent,
   type ThreadExportResponse,
   type ThreadForkResponse,
+  type ThreadGoalClearResponse,
+  type ThreadGoalResponse,
+  type ThreadInjectResponse,
   type ThreadMcpOauthLoginResponse,
   type ThreadMcpPermissionModeResponse,
   type ThreadMcpResourceResponse,
   type ThreadMcpServerActionResponse,
   type ThreadMcpSetServersResponse,
   type ThreadRevertResponse,
+  type ThreadReinitializeResponse,
   type ThreadReviewResponse,
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
   type ThreadAuthInfoResponse,
+  type TurnSkillReference,
   type ThreadAuthLoginResponse,
   type ThreadCodexConfigResponse,
   type ThreadCodexPluginsResponse,
@@ -111,7 +129,9 @@ import {
   type ThreadMcpToolCallResponse,
   type ThreadProviderItemsResponse,
   type ThreadProviderTurnsResponse,
+  type ThreadResetCreditResponse,
   type ThreadRuntimeSkillsResponse,
+  type CodexThreadGoalStatus,
   type ThreadWindowsSandboxResponse,
   type CodexConfigEdit,
   type ProviderSessionInfoResponse,
@@ -122,6 +142,7 @@ import {
   type ThreadRewindFilesRequest,
   type ThreadRewindFilesResponse,
   type ThreadRun,
+  type ThreadSideQuestionResponse,
   type ThreadStopTaskResponse,
   type ThreadTranscriptResponse,
   type SubagentMessagesResponse,
@@ -139,6 +160,37 @@ import {
 
 const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_API_BASE || "";
 
+const CONSOLE_FEDERATION_SECRET_KEY = "conflux.console-federation-secret";
+
+/**
+ * Remote-console bootstrap: when the server is bound to the LAN / Tailnet,
+ * console-only mutations require the federation shared secret. Opening the
+ * workspace once with `?conflux_secret=<secret>` stashes it for this browser
+ * (and scrubs it from the address bar) so every API call carries it.
+ */
+function readConsoleFederationSecret(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get("conflux_secret");
+    if (fromUrl) {
+      // Server-side secrets are printable ASCII only; anything else is a
+      // crafted or mangled link and must never reach request headers (an
+      // invalid header value would break every subsequent API call).
+      if (/^[\x20-\x7e]+$/.test(fromUrl)) {
+        window.localStorage.setItem(CONSOLE_FEDERATION_SECRET_KEY, fromUrl);
+      }
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("conflux_secret");
+      window.history.replaceState(null, "", cleaned);
+    }
+    return window.localStorage.getItem(CONSOLE_FEDERATION_SECRET_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+const consoleFederationSecret = readConsoleFederationSecret();
+
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
 }
@@ -146,6 +198,7 @@ export function apiUrl(path: string): string {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "X-Session-Id": WEB_CONSOLE_ID,
+    ...(consoleFederationSecret ? { "X-Conflux-Federation-Secret": consoleFederationSecret } : {}),
     ...(init.headers as Record<string, string> | undefined),
   };
   if (init.body !== undefined && !headers["Content-Type"]) {
@@ -178,6 +231,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T;
 }
 
+/**
+ * Parsed 409 WORKTREE_DIRTY refusal (thrown by `request` when the server
+ * blocks worktree cleanup). `count` is null when the server could not verify
+ * dirtiness (crashed git state) — both shapes offer the same force escape.
+ */
+export interface WorktreeDirtyRefusal {
+  count: number | null;
+}
+
+export function readWorktreeDirtyRefusal(err: unknown): WorktreeDirtyRefusal | null {
+  if (!(err instanceof Error)) return null;
+  const { status, payload } = err as Error & { status?: unknown; payload?: unknown };
+  if (status !== 409 || !payload || typeof payload !== "object") return null;
+  const body = payload as { code?: unknown; dirty_count?: unknown };
+  if (body.code !== "WORKTREE_DIRTY") return null;
+  return {
+    count:
+      typeof body.dirty_count === "number" && Number.isFinite(body.dirty_count)
+        ? body.dirty_count
+        : null,
+  };
+}
+
 export const api = {
   // Workspace tree, network & system
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
@@ -199,6 +275,10 @@ export const api = {
       }>;
       settings: FederationSettings;
     }>("/federation/nodes"),
+  getRemoteNodeWorkspace: (nodeId: string) =>
+    request<RemoteNodeWorkspaceResponse>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/workspace`,
+    ),
   saveFederationSettings: (
     patch: Partial<Omit<FederationSettings, "has_secret">> & {
       /** Only sent when the user typed/cleared a value; empty string clears. */
@@ -232,6 +312,11 @@ export const api = {
     request<{ settings: RuntimeSettings }>("/settings", {
       method: "PUT",
       body: JSON.stringify(patch),
+    }),
+  resetAllSettingsAndStorage: () =>
+    request<{ ok: true; cleared_tables: number; cleared_paths: number }>("/settings/reset-all", {
+      method: "POST",
+      body: JSON.stringify({ confirm: "RESET_ALL" }),
     }),
 
   // MCP Mesh Calls & Per-node Incoming Policy
@@ -302,10 +387,13 @@ export const api = {
     sandbox_enabled?: boolean;
     output_schema?: Record<string, unknown> | null;
     sdk_config?: ThreadSdkConfig | null;
+    remote_node_id?: string | null;
   }) =>
     request<{ thread: AgentThread }>("/threads", { method: "POST", body: JSON.stringify(body) }),
   getThreadDetail: (id: string) => request<ThreadDetailResponse>(`/threads/${id}`),
   getThreadAccount: (id: string) => request<ThreadAccountResponse>(`/threads/${id}/account`),
+  consumeCodexResetCredit: (id: string) =>
+    request<ThreadResetCreditResponse>(`/threads/${id}/account/reset-credit`, { method: "POST" }),
   startThreadReview: (
     id: string,
     target:
@@ -317,6 +405,22 @@ export const api = {
     request<ThreadReviewResponse>(`/threads/${id}/review`, {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+  getThreadGoal: (id: string) => request<ThreadGoalResponse>(`/threads/${id}/goal`),
+  setThreadGoal: (
+    id: string,
+    body: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
+  ) =>
+    request<ThreadGoalResponse>(`/threads/${id}/goal`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearThreadGoal: (id: string) =>
+    request<ThreadGoalClearResponse>(`/threads/${id}/goal`, { method: "DELETE" }),
+  injectThreadContext: (id: string, text: string) =>
+    request<ThreadInjectResponse>(`/threads/${id}/inject`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
     }),
   setThreadThinking: (
     id: string,
@@ -455,6 +559,18 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ plugin_id: pluginId }),
     }),
+  getCodexModelProviders: (id: string) =>
+    request<CodexModelProvidersResponse>(`/threads/${id}/codex/model-providers`),
+  setCodexDefaultModelProvider: (id: string, providerId: string) =>
+    request<CodexModelProviderDefaultResponse>(`/threads/${id}/codex/model-providers/default`, {
+      method: "PUT",
+      body: JSON.stringify({ provider_id: providerId }),
+    }),
+  writeCodexModelProviderConfig: (id: string, settings: CodexModelProviderPatch) =>
+    request<CodexModelProviderWriteResponse>(`/threads/${id}/codex/model-providers`, {
+      method: "PUT",
+      body: JSON.stringify({ settings }),
+    }),
   setThreadAdditionalDirs: (id: string, additionalDirs: string[]) =>
     request<{ ok: boolean; applied_live: boolean; thread: AgentThread }>(
       `/threads/${id}/additional-dirs`,
@@ -500,6 +616,8 @@ export const api = {
       room_id?: number | null;
       /** References to images already uploaded through `uploadThreadAttachment`. */
       attachments?: PromptAttachment[];
+      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex `$skill`). */
+      skills?: TurnSkillReference[];
     },
   ) =>
     request<{ run: ThreadRun | null; steered?: boolean }>(`/threads/${id}/prompt`, {
@@ -578,11 +696,16 @@ export const api = {
     request<ThreadTranscriptResponse>(
       `/threads/${threadId}/transcript?before=${before}&limit=${limit}`,
     ),
-  searchTranscripts: (q: string, opts: { thread_id?: string; limit?: number } = {}) => {
+  searchTranscripts: (
+    q: string,
+    opts: { thread_id?: string; limit?: number; signal?: AbortSignal } = {},
+  ) => {
     const qs = new URLSearchParams({ q });
     if (opts.thread_id) qs.set("thread_id", opts.thread_id);
     if (opts.limit) qs.set("limit", String(opts.limit));
-    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`);
+    return request<TranscriptSearchResponse>(`/transcripts/search?${qs.toString()}`, {
+      signal: opts.signal,
+    });
   },
   exportThreadMarkdown: (
     threadId: string,
@@ -619,6 +742,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listRemoteArchivedSessions: (
+    nodeId: string,
+    opts?: { q?: string; dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean },
+    limit = 50,
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.dir) qs.set("dir", opts.dir);
+    if (opts?.catalog) qs.set("catalog", "1");
+    if (opts?.includeRecent) qs.set("include_recent", "1");
+    if (opts?.days) qs.set("days", String(opts.days));
+    qs.set("limit", String(limit));
+    return request<{ sessions: ArchivedSessionSummary[] }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
+    );
+  },
+  importRemoteArchivedSession: (
+    nodeId: string,
+    body: {
+      runtime: RuntimeId;
+      external_session_id: string;
+      ensure_project?: boolean;
+    },
+  ) =>
+    request<{ thread: AgentThread }>(
+      `/federation/nodes/${encodeURIComponent(nodeId)}/archive/import`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   getTakeoverSettings: () => request<{ takeover_mode: TakeoverMode }>("/settings/takeover"),
   saveTakeoverSettings: (takeover_mode: TakeoverMode) =>
     request<{ takeover_mode: TakeoverMode }>("/settings/takeover", {
@@ -626,17 +777,28 @@ export const api = {
       body: JSON.stringify({ takeover_mode }),
     }),
   takeoverThread: (threadId: string, body: { prompt: string; mode?: TakeoverMode }) =>
-    request<{ ok: true; mode: TakeoverMode; thread: AgentThread; pid?: number | null }>(
+    request<ThreadTakeoverResponse>(
       `/threads/${threadId}/takeover`,
       { method: "POST", body: JSON.stringify(body) },
     ),
 
   // Workspace Git & PR
-  getGitStatus: (threadId: string) => request<GitStatusResponse>(`/threads/${threadId}/git/status`),
-  getGitDiff: (threadId: string, path?: string | null) =>
-    request<GitDiffResponse>(
-      `/threads/${threadId}/git/diff${path ? `?path=${encodeURIComponent(path)}` : ""}`,
+  getGitStatus: (threadId: string, scope: GitReviewScope = "uncommitted") =>
+    request<GitStatusResponse>(
+      `/threads/${threadId}/git/status${scope !== "uncommitted" ? `?scope=${encodeURIComponent(scope)}` : ""}`,
     ),
+  getGitDiff: (threadId: string, path?: string | null, scope: GitReviewScope = "uncommitted") => {
+    const qs = new URLSearchParams();
+    if (path) qs.set("path", path);
+    if (scope !== "uncommitted") qs.set("scope", scope);
+    const suffix = qs.toString();
+    return request<GitDiffResponse>(`/threads/${threadId}/git/diff${suffix ? `?${suffix}` : ""}`);
+  },
+  askSideQuestion: (threadId: string, question: string) =>
+    request<ThreadSideQuestionResponse>(`/threads/${threadId}/side-question`, {
+      method: "POST",
+      body: JSON.stringify({ question }),
+    }),
   stageGitFiles: (threadId: string, body: { paths?: string[]; staged: boolean }) =>
     request<GitStatusResponse>(`/threads/${threadId}/git/stage`, {
       method: "POST",
@@ -649,6 +811,21 @@ export const api = {
     }),
   pushGitBranch: (threadId: string) =>
     request<GitPushResult>(`/threads/${threadId}/git/push`, { method: "POST" }),
+  stageGitHunk: (threadId: string, patch: string, unstage = false) =>
+    request<GitActionResult>(`/threads/${threadId}/git/stage-hunk`, {
+      method: "POST",
+      body: JSON.stringify({ patch, unstage }),
+    }),
+  revertGitHunk: (threadId: string, patch: string) =>
+    request<GitActionResult>(`/threads/${threadId}/git/revert-hunk`, {
+      method: "POST",
+      body: JSON.stringify({ patch }),
+    }),
+  revertGitFile: (threadId: string, path: string) =>
+    request<GitActionResult>(`/threads/${threadId}/git/revert-file`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
   listPulls: (threadId: string, limit: number) =>
     request<PrListResponse>("/threads/" + threadId + "/git/pulls?limit=" + limit),
   projectPull: (projectId: number, number: number) =>
@@ -665,7 +842,11 @@ export const api = {
     }),
   mergeGitPr: (
     threadId: string,
-    body: { method?: "squash" | "merge" | "rebase"; cleanup_worktree?: boolean } = {},
+    body: {
+      method?: "squash" | "merge" | "rebase";
+      cleanup_worktree?: boolean;
+      force?: boolean;
+    } = {},
   ) =>
     request<PrMergeResult>(`/threads/${threadId}/git/pr/merge`, {
       method: "POST",
@@ -673,14 +854,21 @@ export const api = {
     }),
   mergeWorktree: (threadId: string) =>
     request<GitMergeResult>(`/threads/${threadId}/git/merge`, { method: "POST" }),
-  cleanupWorktree: (threadId: string) =>
-    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, { method: "POST" }),
+  cleanupWorktree: (threadId: string, opts: { force?: boolean } = {}) =>
+    request<{ thread: AgentThread }>(`/threads/${threadId}/worktree/cleanup`, {
+      method: "POST",
+      ...(opts.force ? { body: JSON.stringify({ force: true }) } : {}),
+    }),
 
   // Workspace Tools: Embedded Terminal, File Explorer, Live Preview
   execTerminalCommand: (threadId: string, command: string) =>
     request<WorkspaceTerminalRunResult>(`/threads/${threadId}/terminal/exec`, {
       method: "POST",
       body: JSON.stringify({ command }),
+    }),
+  openSystemTerminal: (threadId: string) =>
+    request<OpenSystemTerminalResponse>(`/threads/${threadId}/terminal/open-system`, {
+      method: "POST",
     }),
   listWorkspaceFiles: (threadId: string, path = "") =>
     request<{ entries: WorkspaceFileEntry[] }>(
@@ -805,10 +993,11 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
   broadcastRoom: (roomId: number, prompt: string) =>
-    request<{ room_id: number; dispatched: Array<{ thread_id: string; task_id: number }> }>(
-      `/rooms/${roomId}/broadcast`,
-      { method: "POST", body: JSON.stringify({ prompt }) },
-    ),
+    request<{
+      room_id: number;
+      dispatched: Array<{ thread_id: string; task_id: number }>;
+      failed?: Array<{ thread_id: string; error: string }>;
+    }>(`/rooms/${roomId}/broadcast`, { method: "POST", body: JSON.stringify({ prompt }) }),
   queryContext: (opts: { project_id?: number; room_id?: number; query?: string } = {}) => {
     const qs = new URLSearchParams();
     if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
@@ -902,8 +1091,15 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  deletePlugin: (id: string) =>
-    request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deletePlugin: (id: string, sel?: PluginScopeSelection) => {
+    const params = new URLSearchParams();
+    if (sel?.scope) params.set("scope", sel.scope);
+    if (sel?.project_id != null) params.set("project_id", String(sel.project_id));
+    const qs = params.toString();
+    return request<DeletePluginResponse>(`/plugins/${encodeURIComponent(id)}${qs ? `?${qs}` : ""}`, {
+      method: "DELETE",
+    });
+  },
   trustPlugin: (id: string, body: TrustPluginRequest) =>
     request<TrustPluginResponse>(`/plugins/${encodeURIComponent(id)}/trust`, {
       method: "POST",
@@ -981,6 +1177,8 @@ export const api = {
     request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
   compactThread: (id: string) =>
     request<ThreadCompactResponse>(`/threads/${id}/compact`, { method: "POST" }),
+  reinitializeThread: (id: string) =>
+    request<ThreadReinitializeResponse>(`/threads/${id}/reinitialize`, { method: "POST" }),
   getThreadMcpServers: (id: string) =>
     request<ThreadMcpServersResponse>(`/threads/${id}/mcp-servers`),
   reconnectThreadMcpServer: (id: string, name: string) =>
@@ -1064,8 +1262,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listArchivedWorkspaceThreads: () =>
-    request<{ threads: AgentThread[] }>("/threads?include_archived=1"),
   prewarmRuntime: (body: { cwd?: string; model?: string } = {}) =>
     request<RuntimePrewarmResponse>("/runtime/prewarm", {
       method: "POST",
@@ -1092,4 +1288,35 @@ export const api = {
       `/threads/${id}/attachments/${encodeURIComponent(file)}`,
       { method: "DELETE" },
     ),
+
+  // Workspace backdrop media (local image/video library)
+  listBackdropMedia: () => request<BackdropMediaListResponse>("/appearance/media"),
+  uploadBackdropMedia: async (file: File | Blob, filename?: string): Promise<UploadBackdropMediaResponse> => {
+    const resolvedName = filename ?? ("name" in file && typeof file.name === "string" ? file.name : "backdrop");
+    const res = await fetch(apiUrl("/appearance/media"), {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+        "X-Conflux-Filename": encodeURIComponent(resolvedName),
+        "X-Session-Id": WEB_CONSOLE_ID,
+      },
+      body: file,
+    });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string; message?: string };
+        if (body.error) msg = body.error;
+        else if (body.message) msg = body.message;
+      } catch {
+        /* ignore non-JSON error body */
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as UploadBackdropMediaResponse;
+  },
+  deleteBackdropMedia: (id: string) =>
+    request<DeleteBackdropMediaResponse>(`/appearance/media/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

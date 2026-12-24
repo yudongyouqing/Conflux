@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentThread, PluginCommandInfo, TranscriptSearchHit } from "@conflux/shared";
 import { api } from "../api";
+import { ModalShell } from "./ModalShell";
 import {
-  Columns2,
   Contrast,
   Folder,
   GitBranch,
   Globe,
   Link2,
+  MessageSquarePlus,
   Network,
   PanelLeft,
+  PanelRight,
   Plus,
   Puzzle,
   Search,
@@ -33,6 +35,7 @@ export interface CommandPaletteProps {
   sidebarCollapsed: boolean;
   onSelectThread: (threadId: string) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
+  onOpenSideQuestion?: () => void;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenNewWorkspace: () => void;
   onOpenConnect: () => void;
@@ -77,6 +80,7 @@ export function CommandPalette({
   sidebarCollapsed,
   onSelectThread,
   onSelectTool,
+  onOpenSideQuestion,
   onSelectScreen,
   onOpenNewWorkspace,
   onOpenConnect,
@@ -128,7 +132,9 @@ export function CommandPalette({
     return () => window.clearTimeout(id);
   }, [open]);
 
-  // Cross-session SQLite FTS5 content search when query >= 2 chars.
+  // Cross-session SQLite FTS5 content search when query >= 2 chars. Each run
+  // owns an AbortController so a superseded keystroke (or closing the palette)
+  // tears down its in-flight HTTP request instead of only ignoring the result.
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 2) {
@@ -136,18 +142,25 @@ export function CommandPalette({
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void api
-        .searchTranscripts(trimmed, { limit: 8 })
+        .searchTranscripts(trimmed, { limit: 8, signal: controller.signal })
         .then((res) => {
           if (!cancelled) setFtsHits(res.hits ?? []);
         })
-        .catch(() => {
-          if (!cancelled) setFtsHits([]);
+        .catch((err: unknown) => {
+          // Aborts are expected on supersede/close; real failures get a hint.
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          if (!cancelled) {
+            setFtsHits([]);
+            setCommandNotice(`搜索失败：${err instanceof Error ? err.message : String(err)}`);
+          }
         });
     }, 180);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [open, query]);
@@ -191,6 +204,21 @@ export function CommandPalette({
           icon: tool.icon,
           onRun: () => {
             onSelectTool(tool.id);
+            onClose();
+          },
+        });
+      }
+      if (onOpenSideQuestion) {
+        items.push({
+          id: "tool-btw",
+          group: "当前工作区工具",
+          title: "打开 Side Question (/btw)",
+          subtitle: "不打断当前对话的只读旁路提问",
+          keywords: "btw side question 旁路 提问 只读",
+          shortcut: `${modKey}E`,
+          icon: MessageSquarePlus,
+          onRun: () => {
+            onOpenSideQuestion();
             onClose();
           },
         });
@@ -264,10 +292,11 @@ export function CommandPalette({
       {
         id: "action-split",
         group: "快捷操作",
-        title: isSplit ? "关闭分屏" : "开启双栏分屏",
-        subtitle: "切换对话与工具的并排视图",
-        keywords: "split 分屏",
-        icon: Columns2,
+        title: isSplit ? "收起右侧面板" : "打开右侧面板",
+        subtitle: "切换右侧概览与工具面板",
+        keywords: "split side overview panel 概览 分屏 面板",
+        shortcut: `${modKey}⇧B`,
+        icon: PanelRight,
         onRun: () => {
           onToggleSplit();
           onClose();
@@ -359,6 +388,7 @@ export function CommandPalette({
     pluginCommands,
     onSelectThread,
     onSelectTool,
+    onOpenSideQuestion,
     onSelectScreen,
     onOpenNewWorkspace,
     onOpenConnect,
@@ -400,11 +430,6 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelectedIndex((idx) => (filtered.length === 0 ? 0 : (idx + 1) % filtered.length));
@@ -435,8 +460,6 @@ export function CommandPalette({
     activeEl?.scrollIntoView({ block: "nearest" });
   }, [open, selectedIndex]);
 
-  if (!open) return null;
-
   // Group filtered items preserving order
   const groups: Array<{ name: PaletteItem["group"]; items: Array<{ item: PaletteItem; flatIdx: number }> }> = [];
   filtered.forEach((item, flatIdx) => {
@@ -449,19 +472,14 @@ export function CommandPalette({
   });
 
   return (
-    <div
-      data-testid="command-palette"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      align="top"
+      testId="command-palette"
+      ariaLabel="命令面板"
+      panelClassName="flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="命令面板"
-        className="cfx-glass-overlay flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
-      >
         {/* Search Input */}
         <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
           <Search className="h-4 w-4 shrink-0 text-ink-faint" />
@@ -564,7 +582,6 @@ export function CommandPalette({
           </div>
           <span className="font-mono">{modKey}K</span>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -238,7 +238,11 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
     );
 
     assert.ok(view.getByTestId("sidebar-host-yuqi"));
+    assert.ok(view.queryByTestId("sidebar-host-mac-mini") === null);
+    fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
+    fireEvent.click(view.getByTestId("machine-option-host-mac-mini"));
     assert.ok(view.getByTestId("sidebar-host-mac-mini"));
+    assert.ok(view.queryByTestId("sidebar-host-yuqi") === null);
     fireEvent.click(view.getByTestId("sidebar-thread-codex-mac"));
     assert.equal(entered, "codex-mac");
   });
@@ -356,6 +360,8 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
       ),
     );
 
+    await waitFor(() => assert.ok(gitView.getByTestId("git-pr-trigger")));
+    fireEvent.click(gitView.getByTestId("git-pr-trigger"));
     await waitFor(() => assert.ok(gitView.getByTestId("send-review-fix-c1")));
     fireEvent.click(gitView.getByTestId("send-review-fix-c1"));
     assert.equal(sentPrompts.length, 1);

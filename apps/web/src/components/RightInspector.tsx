@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AgentThread,
   ContextEntry,
@@ -25,8 +25,9 @@ import {
   Trash2,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, readWorktreeDirtyRefusal } from "../api";
 import { useContextEntries, useThreadGitDiff, useThreadGitStatus } from "../hooks";
+import { InlineConfirmActions } from "./InlineConfirmActions";
 
 export type InspectorTab = "git" | "memory" | "handoff";
 
@@ -123,6 +124,15 @@ export function RightInspector({
   const [prResult, setPrResult] = useState<GitCreatePrResult | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
+  // Two-step confirm for the destructive cleanup; dirty guard set on 409
+  // (count null = dirtiness could not be verified).
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
+  const [dirtyGuard, setDirtyGuard] = useState<{ count: number | null } | null>(null);
+  // Never carry an armed confirm across a thread switch.
+  useEffect(() => {
+    setConfirmCleanup(false);
+    setDirtyGuard(null);
+  }, [thread.id]);
 
   // Memory composer
   const [memTitle, setMemTitle] = useState("");
@@ -198,20 +208,55 @@ export function RightInspector({
     }
   };
 
-  const handleCleanupWorktree = async () => {
+  const handleCleanupWorktree = async (force = false) => {
+    // Disarm the two-step confirm as soon as the action starts; a 409 refusal
+    // re-arms through the dirty-worktree warning instead.
+    setConfirmCleanup(false);
     setGitBusy(true);
     setGitError(null);
+    setDirtyGuard(null);
     try {
-      await api.cleanupWorktree(thread.id);
+      await api.cleanupWorktree(thread.id, { force });
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       void qc.invalidateQueries({ queryKey: ["thread-detail", thread.id] });
       refreshGit();
     } catch (err) {
-      setGitError(err instanceof Error ? err.message : String(err));
+      const refusal = readWorktreeDirtyRefusal(err);
+      if (refusal) {
+        setDirtyGuard({ count: refusal.count });
+      } else {
+        setGitError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setGitBusy(false);
     }
   };
+
+  // Destructive worktree cleanup needs a second explicit click (Escape cancels).
+  const renderCleanupButton = (idleCls: string, cancelCls: string, confirmCls: string) =>
+    confirmCleanup ? (
+      <InlineConfirmActions
+        prefix="cleanup-worktree"
+        busy={gitBusy}
+        icon={<Trash2 className="h-3.5 w-3.5" />}
+        confirmLabel="确认清理"
+        onConfirm={() => void handleCleanupWorktree()}
+        onCancel={() => setConfirmCleanup(false)}
+        cancelCls={cancelCls}
+        confirmCls={confirmCls}
+      />
+    ) : (
+      <button
+        type="button"
+        disabled={gitBusy}
+        data-testid="cleanup-worktree-btn"
+        onClick={() => setConfirmCleanup(true)}
+        className={idleCls}
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+        <span>清理</span>
+      </button>
+    );
 
   const handlePublishMemory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -358,6 +403,39 @@ export function RightInspector({
         </div>
       )}
 
+      {dirtyGuard !== null && (
+        <div
+          data-testid="dirty-worktree-warn"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger"
+        >
+          <span className="min-w-0">
+            {dirtyGuard.count !== null
+              ? `Worktree 有 ${dirtyGuard.count} 个文件未提交，清理将丢弃这些改动`
+              : "Worktree 状态无法确认，清理可能丢弃未提交改动"}
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="dirty-worktree-cancel"
+              onClick={() => setDirtyGuard(null)}
+              className="h-7 rounded-lg px-2.5 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={gitBusy}
+              data-testid="dirty-worktree-force"
+              onClick={() => void handleCleanupWorktree(true)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-danger px-2.5 text-2xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+            >
+              <AlertTriangle className="h-3 w-3" />
+              <span>强制清理（丢弃未提交改动）</span>
+            </button>
+          </span>
+        </div>
+      )}
+
       {gitError && (
         <div className="rounded-lg bg-danger-soft px-3 py-2 text-xs text-danger">{gitError}</div>
       )}
@@ -385,7 +463,7 @@ export function RightInspector({
               无未提交改动
             </div>
           ) : (
-            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto"}>
+            <div className={isStage ? "space-y-1" : "max-h-36 space-y-0.5 overflow-y-auto overscroll-contain"}>
               {gitStatus.files.map((f) => {
                 const badge = statusBadge(f.status);
                 const active = selectedFile === f.path;
@@ -533,7 +611,7 @@ export function RightInspector({
           entries.map((entry) => (
             <div
               key={entry.id}
-              className="rounded-xl border border-line bg-paper/50 p-4 transition-colors hover:border-line-strong"
+              className="rounded-xl bg-tile p-4 transition-colors hover:bg-tile-hover"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
@@ -577,10 +655,10 @@ export function RightInspector({
           : "space-y-4"
       }
     >
-      <div className="rounded-xl border border-line bg-paper/50 p-4">
-        <div className="text-[13px] font-semibold text-ink">原地换引擎接力 (Fork & Handoff)</div>
+      <div className="rounded-xl bg-tile p-4">
+        <div className="text-[13px] font-semibold text-ink">切换引擎继续</div>
         <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
-          停止当前线程并打包上下文摘要与置顶记忆，在相同工作目录 / Worktree 上启动另一引擎继续执行。
+          带当前上下文与置顶记忆，在同一 Worktree 切到另一引擎。
         </p>
         <button
           type="button"
@@ -589,13 +667,13 @@ export function RightInspector({
           className="mt-4 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-on-accent hover:bg-accent-deep"
         >
           <ArrowRightLeft className="h-3.5 w-3.5" />
-          发起原地接力
+          切换引擎
         </button>
       </div>
 
       <form
         onSubmit={(e) => void handleCrossHandoff(e)}
-        className="space-y-2.5 rounded-xl border border-line bg-paper/50 p-4"
+        className="space-y-2.5 rounded-xl bg-tile p-4"
       >
         <div className="text-[13px] font-semibold text-ink">交接给已有线程</div>
         {otherThreads.length === 0 ? (
@@ -727,16 +805,11 @@ export function RightInspector({
                         <GitMerge className="h-3.5 w-3.5" />
                         <span>合并回主分支</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={gitBusy}
-                        data-testid="cleanup-worktree-btn"
-                        onClick={() => void handleCleanupWorktree()}
-                        className="inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs text-danger hover:bg-danger-soft disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>清理</span>
-                      </button>
+                      {renderCleanupButton(
+                        "inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs text-danger hover:bg-danger-soft disabled:opacity-50",
+                        "inline-flex h-8 items-center rounded-lg border border-line bg-surface px-2.5 text-xs text-ink-muted hover:bg-tile-hover",
+                        "inline-flex h-8 items-center gap-1 rounded-lg bg-danger px-2.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50",
+                      )}
                     </>
                   )}
                 </div>
@@ -747,7 +820,7 @@ export function RightInspector({
 
             {/* Wide 2-Column Diff Review Body */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
-              <div className="shrink-0 overflow-y-auto border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
+              <div className="shrink-0 overflow-y-auto overscroll-contain border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
                 {fileAndCheckpointSidebar}
               </div>
               <div className="min-w-0 flex-1 overflow-auto p-4">
@@ -757,8 +830,8 @@ export function RightInspector({
           </div>
         )}
 
-        {tab === "memory" && <div className="flex-1 overflow-y-auto">{memoryContent}</div>}
-        {tab === "handoff" && <div className="flex-1 overflow-y-auto">{handoffContent}</div>}
+        {tab === "memory" && <div className="flex-1 overflow-y-auto overscroll-contain">{memoryContent}</div>}
+        {tab === "handoff" && <div className="flex-1 overflow-y-auto overscroll-contain">{handoffContent}</div>}
       </div>
     );
   }
@@ -794,7 +867,7 @@ export function RightInspector({
         ))}
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+      <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain p-3.5">
         {tab === "git" && (
           <>
             <div className="flex items-center justify-between gap-2">
@@ -843,16 +916,11 @@ export function RightInspector({
                   <GitPullRequest className="h-3.5 w-3.5" />
                   {thread.pr_url || prResult?.pr_url ? "更新 PR" : "建 PR"}
                 </button>
-                <button
-                  type="button"
-                  disabled={gitBusy}
-                  data-testid="cleanup-worktree-btn"
-                  onClick={() => void handleCleanupWorktree()}
-                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-danger hover:bg-danger-soft disabled:opacity-50"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  清理
-                </button>
+                {renderCleanupButton(
+                  "inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-danger hover:bg-danger-soft disabled:opacity-50",
+                  "inline-flex h-7 items-center rounded-md border border-line bg-surface px-2 text-xs text-ink-muted hover:bg-tile-hover",
+                  "inline-flex h-7 items-center gap-1 rounded-md bg-danger px-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50",
+                )}
               </div>
             )}
 

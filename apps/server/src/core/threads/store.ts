@@ -963,7 +963,14 @@ export function listMicaBoundThreads(db: DB): AgentThread[] {
 }
 
 export function deleteThreadRow(db: DB, id: string): boolean {
-  return db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run(id).changes > 0;
+  // Regular transcript tables cascade via FK, but the FTS5 virtual table
+  // cannot carry foreign keys — its mirror rows must die in the same
+  // transaction or hard deletes leave orphaned searchable text behind.
+  const tx = db.transaction(() => {
+    db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`).run(id);
+    return db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run(id).changes > 0;
+  });
+  return tx();
 }
 
 /**
@@ -1532,23 +1539,50 @@ export function pruneStaleEmptyExternalShells(
 ): { prunedThreads: number; prunedProjects: number } {
   const cutoffIso = new Date(Date.now() - Math.max(0, olderThanMs)).toISOString();
   const tx = db.transaction(() => {
-    const delThreads = db
-      .prepare(
-        `DELETE FROM agent_threads
-         WHERE kind = 'external'
-           AND (transcript_path IS NULL OR transcript_path = '')
-           AND (heartbeat_at IS NULL OR heartbeat_at < ?)
-           AND last_seen_at < ?
-           AND state NOT IN ('running', 'waiting_approval')
-           AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id = agent_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM thread_runs r WHERE r.thread_id = agent_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM thread_approvals a WHERE a.thread_id = agent_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_thread = agent_threads.id OR m.to_thread = agent_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.thread_id = agent_threads.id)
-           AND NOT EXISTS (SELECT 1 FROM room_members rm WHERE rm.thread_id = agent_threads.id)`,
-      )
-      .run(cutoffIso, cutoffIso);
+    // Resolve doomed ids inside the transaction first so the FTS mirror rows
+    // can be dropped with the thread (the FTS5 table cannot FK-cascade, and a
+    // thread indexed before its transcript_path was cleared still owns rows).
+    const shellIds = (
+      db
+        .prepare(
+          `SELECT id FROM agent_threads
+           WHERE kind = 'external'
+             AND (transcript_path IS NULL OR transcript_path = '')
+             AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+             AND last_seen_at < ?
+             AND state NOT IN ('running', 'waiting_approval')
+             AND NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.thread_id = agent_threads.id)
+             AND NOT EXISTS (SELECT 1 FROM thread_runs r WHERE r.thread_id = agent_threads.id)
+             AND NOT EXISTS (SELECT 1 FROM thread_approvals a WHERE a.thread_id = agent_threads.id)
+             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.from_thread = agent_threads.id OR m.to_thread = agent_threads.id)
+             AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.thread_id = agent_threads.id)
+             AND NOT EXISTS (SELECT 1 FROM room_members rm WHERE rm.thread_id = agent_threads.id)`,
+        )
+        .all(cutoffIso, cutoffIso) as Array<{ id: string }>
+    ).map((r) => r.id);
 
+    let prunedThreads = 0;
+    const delFts = db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`);
+    const delThread = db.prepare(`DELETE FROM agent_threads WHERE id = ?`);
+    for (const id of shellIds) {
+      delFts.run(id);
+      prunedThreads += delThread.run(id).changes;
+    }
+
+    // The project's plugin enable/trust slots die with it; leaving orphaned
+    // rows would resurrect stale state for a future project reusing the id.
+    db.prepare(
+      `DELETE FROM plugin_states
+       WHERE scope = 'project'
+         AND project_id IN (
+           SELECT id FROM projects
+           WHERE is_git_repo = 0
+             AND NOT EXISTS (SELECT 1 FROM agent_threads t WHERE t.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM context_entries c WHERE c.project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM workflows w WHERE w.project_id = projects.id)
+         )`,
+    ).run();
     const delProjects = db
       .prepare(
         `DELETE FROM projects
@@ -1561,7 +1595,7 @@ export function pruneStaleEmptyExternalShells(
       .run();
 
     return {
-      prunedThreads: delThreads.changes,
+      prunedThreads,
       prunedProjects: delProjects.changes,
     };
   });

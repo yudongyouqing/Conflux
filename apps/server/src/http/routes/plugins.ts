@@ -17,6 +17,7 @@ import {
   listPluginInventory,
   listPluginViews,
   resolveConfinedViewAsset,
+  resolvePluginForAction,
   togglePluginEnabled,
   trustPlugin,
   updatePluginTheme,
@@ -27,6 +28,7 @@ import { getThread } from "../../core/threads/store.js";
 import type { ExtensionHost } from "../../core/extension-host.js";
 import type { PluginSecretsStore } from "../../core/plugin-secrets.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
+import { logger } from "../../log.js";
 import type { ServerContext } from "../context.js";
 
 export interface PluginRoutesOptions extends PluginManagerOptions {
@@ -44,6 +46,20 @@ export function registerPluginRoutes(
   opts: PluginRoutesOptions = {},
 ): void {
   const { db } = ctx;
+
+  /**
+   * Post-action host sync for already-committed mutations: the DB/disk change
+   * stands, so a sync failure (crash backoff, broken winner, dead worker) is
+   * logged instead of surfacing as a 500 that claims the action failed.
+   */
+  const syncPluginQuietly = async (pluginId: string, phase: string): Promise<void> => {
+    if (!opts.extensionHost) return;
+    try {
+      await opts.extensionHost.syncPlugin(pluginId);
+    } catch (err) {
+      logger.warn({ err, pluginId }, `post-${phase} plugin host sync failed (action already committed)`);
+    }
+  };
 
   app.get("/plugins", async () => {
     return listPluginInventory(db, opts);
@@ -244,10 +260,10 @@ export function registerPluginRoutes(
         return ctx.sendHttpError(reply, 400, "enabled 必须是布尔值");
       }
       const result = togglePluginEnabled(db, req.params.id ?? "", body, opts);
-      // Bring the Extension Host in line: activate on enable, deactivate on disable.
-      if (opts.extensionHost) {
-        await opts.extensionHost.syncPlugin(result.plugin.id);
-      }
+      // Bring the Extension Host in line with the recalculated winner: the
+      // toggled slot's worker stops when it is now ineligible, and an
+      // eligible same-id copy in another scope may take over the id.
+      await syncPluginQuietly(result.plugin.id, "toggle");
       return result;
     },
   );
@@ -263,9 +279,7 @@ export function registerPluginRoutes(
       const result = trustPlugin(db, req.params.id ?? "", body, opts);
       // Sync on BOTH trust grant and trust revocation so revoking trust
       // immediately deactivates the running plugin and unregisters its tools.
-      if (opts.extensionHost) {
-        await opts.extensionHost.syncPlugin(result.plugin.id);
-      }
+      await syncPluginQuietly(result.plugin.id, "trust");
       return result;
     },
   );
@@ -293,7 +307,12 @@ export function registerPluginRoutes(
     const found = findDiscoveredPlugin(db, req.params.id ?? "", opts);
     if (!found) return ctx.sendHttpError(reply, 404, `plugin not found: ${req.params.id}`);
     if (!opts.secrets) return ctx.sendHttpError(reply, 503, "插件设置存储未初始化");
-    return opts.secrets.listSettingsView(db, found.entry.id, found.manifest?.contributes?.settings ?? []);
+    return opts.secrets.listSettingsView(
+      db,
+      found.entry.id,
+      found.manifest?.contributes?.settings ?? [],
+      found.entry.scope,
+    );
   });
 
   app.put<{ Params: { id: string }; Body: UpdatePluginSettingsRequest }>(
@@ -305,7 +324,7 @@ export function registerPluginRoutes(
       if (!opts.secrets) return ctx.sendHttpError(reply, 503, "插件设置存储未初始化");
       const defs = found.manifest?.contributes?.settings ?? [];
       const body = req.body ?? ({} as UpdatePluginSettingsRequest);
-      const result = opts.secrets.updateSettings(db, pluginId, defs, body.values ?? {});
+      const result = opts.secrets.updateSettings(db, pluginId, defs, body.values ?? {}, found.entry.scope);
       publishLiveEvent({
         type: "plugin.updated",
         payload: { plugin_id: pluginId, action: "settings_updated" },
@@ -325,11 +344,53 @@ export function registerPluginRoutes(
     },
   );
 
-  app.delete<{ Params: { id: string } }>("/plugins/:id", async (req) => {
-    const pluginId = req.params.id ?? "";
-    if (opts.extensionHost) {
-      await opts.extensionHost.deactivatePlugin(pluginId);
-    }
-    return deletePlugin(db, pluginId, opts);
-  });
+  app.delete<{ Params: { id: string }; Querystring: { scope?: string; project_id?: string } }>(
+    "/plugins/:id",
+    async (req) => {
+      const pluginId = req.params.id ?? "";
+      // Query params arrive as strings; parseScopeSelection re-validates.
+      // Decimal digits only — `Number("0x10")` would otherwise smuggle a
+      // non-decimal spelling the JSON body path rejects.
+      const selection: { scope?: string; project_id?: number } = {};
+      if (req.query?.scope) selection.scope = req.query.scope;
+      if (req.query?.project_id !== undefined && req.query.project_id !== "") {
+        selection.project_id = /^\d+$/.test(req.query.project_id)
+          ? Number(req.query.project_id)
+          : Number.NaN;
+      }
+
+      // Validate before any side effect — including delete's own scope
+      // guards — so a request that will be refused can never have killed a
+      // worker first. The resolved slot also tells us whose worker would be
+      // disturbed.
+      const target = resolvePluginForAction(db, pluginId, opts, selection, "delete");
+
+      // Kill the worker first only when it belongs to the deployment being
+      // deleted, so no code runs from a half-removed directory; a surviving
+      // same-id copy in another scope keeps its worker untouched.
+      const active = opts.extensionHost ? opts.extensionHost.activePluginSlot(pluginId) : null;
+      const activeIsTarget =
+        active !== null &&
+        active.scope === target.scope &&
+        (active.projectId ?? null) === (target.projectId ?? null);
+      if (opts.extensionHost && activeIsTarget) {
+        await opts.extensionHost.deactivatePlugin(pluginId);
+      }
+
+      let result: { deleted: string };
+      try {
+        result = deletePlugin(db, pluginId, opts, selection);
+      } catch (err) {
+        // The delete was refused after all: force-restore the host state the
+        // early deactivation disturbed, then surface the original error.
+        await syncPluginQuietly(pluginId, "failure");
+        throw err;
+      }
+
+      // Bring the host in line with whatever remains — an eligible survivor
+      // takes over the id's runtime.
+      await syncPluginQuietly(pluginId, "delete");
+      return result;
+    },
+  );
 }

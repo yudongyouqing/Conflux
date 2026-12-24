@@ -39,6 +39,7 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { LiveActivityDock, deriveLiveActivity } = await import("../src/components/LiveActivityDock.tsx");
+const { ComposerControlHub } = await import("../src/components/ComposerControlHub.tsx");
 const {
   contextUsageTone,
   formatResetCountdown,
@@ -540,9 +541,10 @@ describe("context usage gauge", () => {
     assert.equal(contextUsageTone(75.1), "warning");
     assert.equal(contextUsageTone(90), "warning", "danger starts above 90%");
     assert.equal(contextUsageTone(90.5), "danger");
-    assert.equal(formatTokenCount(68_200), "68K");
-    assert.equal(formatTokenCount(4_300), "4.3K");
-    assert.equal(formatTokenCount(1_500_000), "1.5M");
+    assert.equal(formatTokenCount(68_200), "68k");
+    assert.equal(formatTokenCount(4_300), "4.3k");
+    assert.equal(formatTokenCount(1_000_000), "1m");
+    assert.equal(formatTokenCount(1_500_000), "1.5m");
     assert.equal(formatTokenCount(Number.NaN), "—");
     assert.equal(formatSessionCost(0.0412), "$0.04");
     assert.equal(formatSessionCost(0.001), "<$0.01");
@@ -582,8 +584,8 @@ describe("context usage gauge", () => {
     const popover = screen.getByTestId("context-usage-popover");
     const text = popover.textContent ?? "";
     assert.match(text, /上下文已用 34%/);
-    assert.match(text, /68K tokens \/ 200K 窗口/);
-    for (const label of ["输入", "1.2K", "输出", "430", "缓存读取", "60K", "缓存写入", "2.6K", "本次会话花费", "$0.04", "系统提示", "MCP 工具", "剩余空间", "自动压缩预留"]) {
+    assert.match(text, /68k \/ 200k/);
+    for (const label of ["输入", "1.2k", "输出", "430", "缓存读取", "60k", "缓存写入", "2.6k", "本次会话花费", "$0.04", "系统提示", "MCP 工具", "剩余空间", "自动压缩预留"]) {
       assert.ok(text.includes(label), `popover should show ${label}`);
     }
     assert.equal(screen.getAllByTestId("context-rate-limit-alert").length, 1, "only the window near its limit is an alert");
@@ -592,6 +594,134 @@ describe("context usage gauge", () => {
     fireEvent.click(screen.getByTestId("context-compact-btn"));
     await waitFor(() => assert.equal(compactCalls, 1));
     await waitFor(() => assert.match(screen.getByTestId("context-usage-popover").textContent ?? "", /已触发 Claude 原生上下文压缩/));
+    view.unmount();
+  });
+
+  it("shows the Claude reinitialize control on live sessions and surfaces its result notice", async () => {
+    let reinitCalls = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: makeThread(), runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: true, usage });
+      if (call.url.endsWith("/reinitialize") && call.method === "POST") {
+        reinitCalls += 1;
+        return json({ thread_id: TID, supported: true, ok: true, message: "已重载 Claude 会话配置（reinitialize）" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const btn = screen.getByTestId("claude-reinitialize-btn") as HTMLButtonElement;
+    assert.equal(btn.disabled, false);
+    fireEvent.click(btn);
+    await waitFor(() => assert.equal(reinitCalls, 1));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("claude-reinitialize-notice").textContent ?? "", /已重载 Claude 会话配置/),
+    );
+    view.unmount();
+  });
+
+  it("enables AGY conversation compaction for stopped antigravity threads next to the connect action", async () => {
+    const stopped = makeThread({ runtime: "antigravity", live: false, state: "stopped", model: "gemini-4-carbon" });
+    let compactCalls = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: stopped, runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: false, usage: null });
+      if (call.url.endsWith("/compact") && call.method === "POST") {
+        compactCalls += 1;
+        return json({ supported: true, message: "已触发 Antigravity 原生上下文压缩 (conversations compact)" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [stopped] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.ok(view.getByTestId("context-usage-pill")));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const popover = screen.getByTestId("context-usage-popover");
+
+    // Both actions stay discoverable: wake the session OR compact it in place.
+    assert.ok(screen.getByTestId("context-activate-btn"));
+    const compactBtn = screen.getByTestId("context-compact-btn") as HTMLButtonElement;
+    assert.equal(compactBtn.disabled, false, "an AGY conversation compacts without a live session or usage data");
+    assert.equal(Boolean(screen.queryByTestId("claude-reinitialize-btn")), false, "reinitialize stays Claude-only");
+
+    fireEvent.click(compactBtn);
+    await waitFor(() => assert.equal(compactCalls, 1));
+    await waitFor(() => assert.match(popover.textContent ?? "", /已触发 Antigravity 原生上下文压缩/));
+    view.unmount();
+  });
+
+  it("renders plan-limit meters with countdowns, credits surfaces, and consumes a reset credit", async () => {
+    const resets5h = Date.now() + 2.5 * 3_600_000;
+    const resets7d = Date.now() + 76 * 3_600_000;
+    let resetCalls = 0;
+    let accountReads = 0;
+    mockFetch((call) => {
+      if (call.url.endsWith(`/threads/${TID}`)) return json({ thread: makeThread(), runs: [], pending_approvals: [], checkpoints: [] });
+      if (call.url.includes(`/threads/${TID}/events`)) return json({ events: [] });
+      if (call.url.endsWith("/context-usage")) return json({ thread_id: TID, supported: true, usage });
+      if (call.url.endsWith("/account") && call.method === "GET") {
+        accountReads += 1;
+        return json({
+          thread_id: TID,
+          supported: true,
+          account: { email: "dev@example.com", plan: "max", auth_mode: "chatgpt" },
+          rate_limits: [
+            { status: "allowed", rate_limit_type: "five_hour", utilization: 42, resets_at: resets5h, window_duration_mins: 300 },
+            { status: "allowed_warning", rate_limit_type: "seven_day", utilization: 85, resets_at: resets7d, window_duration_mins: 10080 },
+          ],
+          usage: { summary: { total_requests: 12 } },
+          credits: { has_credits: true, unlimited: false, balance: "$12.50" },
+          extra_usage: { is_enabled: true, monthly_limit: 50, used_credits: 12.5, utilization: 25, currency: "USD" },
+          session_diff: { lines_added: 120, lines_removed: 35 },
+          reset_credits: { available: 2, redeemable: true },
+        });
+      }
+      if (call.url.endsWith("/account/reset-credit") && call.method === "POST") {
+        resetCalls += 1;
+        return json({ thread_id: TID, supported: true, ok: true, outcome: "reset", message: "已消耗重置额度并重置当前限额" });
+      }
+      return undefined;
+    });
+    const view = wrap(
+      React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
+      makeQc(),
+    );
+    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    fireEvent.click(view.getByTestId("context-usage-pill"));
+    const block = await waitFor(() => screen.getByTestId("context-account-block"));
+    const text = block.textContent ?? "";
+
+    // 5h / 7d meters: label, percentage and reset countdown for healthy AND warning windows.
+    assert.ok(text.includes("5 小时限额"));
+    assert.ok(text.includes("42%"));
+    assert.ok(text.includes("2 小时后重置"));
+    assert.ok(text.includes("7 天限额"));
+    assert.ok(text.includes("85%"));
+    assert.ok(text.includes("3 天后重置"));
+    assert.equal(screen.getAllByTestId("context-rate-limit-bar").length, 2, "one compact bar per window");
+
+    // Credits / extra usage / session diff / Codex numeric usage summary.
+    assert.match(screen.getByTestId("context-account-credits").textContent ?? "", /Credits \$12\.50/);
+    assert.match(screen.getByTestId("context-account-extra-usage").textContent ?? "", /额外用量 12\.5 \/ 50 USD（25%）/);
+    assert.match(screen.getByTestId("context-account-session-diff").textContent ?? "", /会话改动 \+120 \/ -35 行/);
+    assert.match(screen.getByTestId("context-account-usage-summary").textContent ?? "", /total requests 12/);
+
+    // One-click reset credit: POST → notice → account refetch.
+    assert.match(text, /可用重置额度 × 2/);
+    fireEvent.click(screen.getByTestId("context-reset-credit-btn"));
+    await waitFor(() => assert.equal(resetCalls, 1));
+    await waitFor(() =>
+      assert.match(screen.getByTestId("context-reset-credit-notice").textContent ?? "", /已消耗重置额度并重置当前限额/),
+    );
+    await waitFor(() => assert.equal(accountReads >= 2, true), "the account snapshot refetches after consuming");
     view.unmount();
   });
 
@@ -1125,5 +1255,375 @@ describe("image attachments in the composer", () => {
     assert.equal(Boolean(view2.queryByTestId("composer-attach-btn")), false);
     assert.equal(Boolean(view2.queryByTestId("composer-attach-input")), false);
     view2.unmount();
+  });
+});
+
+describe("Codex native thread goal & context injection (ComposerControlHub session tab)", () => {
+  const goalPayload = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    objective: "完成发布",
+    status: "active",
+    token_budget: 50000,
+    tokens_used: 1200,
+    time_used_seconds: 30,
+    created_at: 1700000000,
+    updated_at: 1700000123,
+    ...overrides,
+  });
+
+  it("renders the goal section only for live Codex threads and round-trips set/clear/inject", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, goal: goalPayload() });
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, goal: goalPayload(call.body as Record<string, unknown>) });
+      }
+      if (call.method === "DELETE" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: true, cleared: true });
+      }
+      if (call.method === "POST" && call.url.endsWith(`/threads/${TID}/inject`)) {
+        return json({ thread_id: TID, supported: true, ok: true });
+      }
+      return undefined;
+    });
+
+    // Claude threads never see the Codex goal controls.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    assert.equal(screen.queryByTestId("codex-goal-section"), null, "claude threads have no goal section");
+    assert.equal(screen.queryByTestId("codex-inject-input"), null, "claude threads have no inject input");
+    cleanup();
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    await screen.findByTestId("codex-goal-section");
+
+    // The loaded goal hydrates the editor: objective text + status badge.
+    await waitFor(() =>
+      assert.equal(
+        (screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value,
+        "完成发布",
+      ),
+    );
+    assert.ok(screen.getByTestId("codex-goal-status-badge").textContent?.includes("进行中"));
+
+    // Editing + save PUTs objective, status and token budget together.
+    fireEvent.change(screen.getByTestId("codex-goal-objective-input"), { target: { value: "冲刺发布" } });
+    fireEvent.change(screen.getByTestId("codex-goal-status-select"), { target: { value: "paused" } });
+    fireEvent.change(screen.getByTestId("codex-goal-budget-input"), { target: { value: "80000" } });
+    fireEvent.click(screen.getByTestId("codex-goal-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/goal`)).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/goal`))?.body,
+      { objective: "冲刺发布", status: "paused", token_budget: 80000 },
+    );
+
+    // Clear removes the goal server-side and resets the editor.
+    fireEvent.click(screen.getByTestId("codex-goal-clear-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "DELETE" && c.url.endsWith(`/threads/${TID}/goal`)).length,
+        1,
+      ),
+    );
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value, ""),
+    );
+
+    // Context injection posts the typed text once and clears the input on success.
+    fireEvent.change(screen.getByTestId("codex-inject-input"), { target: { value: "记住：npm test" } });
+    fireEvent.click(screen.getByTestId("codex-inject-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "POST" && c.url.endsWith(`/threads/${TID}/inject`)).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.method === "POST" && c.url.endsWith(`/threads/${TID}/inject`))?.body,
+      { text: "记住：npm test" },
+    );
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-inject-input") as HTMLInputElement).value, ""),
+    );
+  });
+
+  it("keeps the goal section in its empty state when the runtime cannot answer", async () => {
+    mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/goal`)) {
+        return json({ thread_id: TID, supported: false, goal: null });
+      }
+      return undefined;
+    });
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    fireEvent.click(screen.getByTestId("hub-tab-session"));
+    await screen.findByTestId("codex-goal-section");
+    await waitFor(() =>
+      assert.equal((screen.getByTestId("codex-goal-objective-input") as HTMLInputElement).value, ""),
+    );
+    // Nothing to clear yet, so the clear control stays disabled.
+    assert.equal((screen.getByTestId("codex-goal-clear-btn") as HTMLButtonElement).disabled, true);
+  });
+});
+
+describe("Codex model providers (ComposerControlHub tuning tab)", () => {
+  const providersPayload = (overrides: Partial<Record<string, unknown>> = {}) => ({
+    thread_id: TID,
+    supported: true,
+    default_provider_id: "openai",
+    can_change_default: true,
+    providers: [
+      { id: "openai", name: "OpenAI", base_url: null, can_edit: false, settings: { type: "openai" } },
+      {
+        id: "gw-1",
+        name: "Internal Gateway",
+        base_url: "https://gw.internal/v1",
+        can_edit: true,
+        settings: {
+          type: "customGateway",
+          auth: { mode: "environmentVariable", env_key: "GW_API_KEY" },
+        },
+      },
+      {
+        id: "amazon-bedrock",
+        name: "Amazon Bedrock",
+        base_url: null,
+        can_edit: false,
+        settings: { type: "bedrock", profile: null, region: "us-east-1" },
+      },
+    ],
+    capabilities: { image_generation: false, web_search: true },
+    ...overrides,
+  });
+
+  it("loads providers on the tuning tab, renders badges + rows, and switches the default", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json(providersPayload());
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/codex/model-providers/default`)) {
+        return json(
+          providersPayload({
+            default_provider_id: (call.body as { provider_id?: string }).provider_id ?? null,
+          }),
+        );
+      }
+      return undefined;
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    // tuning is the default tab; the section loads lazily once opened.
+    await screen.findByTestId("codex-model-providers-section");
+
+    // Capability badge: only the reported one renders.
+    assert.ok(screen.getByTestId("codex-provider-cap-web-search"));
+    assert.equal(screen.queryByTestId("codex-provider-cap-image-generation"), null);
+
+    // Provider rows: name, id, base_url and env var name are shown; the
+    // current default is badged and its switch button disabled.
+    assert.ok(screen.getByTestId("codex-provider-row-openai").textContent?.includes("OpenAI"));
+    assert.ok(screen.getByTestId("codex-provider-row-gw-1").textContent?.includes("https://gw.internal/v1"));
+    assert.ok(screen.getByTestId("codex-provider-row-gw-1").textContent?.includes("GW_API_KEY"));
+    assert.equal(
+      (screen.getByTestId("codex-provider-default-btn-openai") as HTMLButtonElement).disabled,
+      true,
+      "already-default provider cannot be re-set",
+    );
+
+    fireEvent.click(screen.getByTestId("codex-provider-default-btn-gw-1"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter(
+          (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers/default`),
+        ).length,
+        1,
+      ),
+    );
+    assert.deepEqual(
+      calls.find(
+        (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers/default`),
+      )?.body,
+      { provider_id: "gw-1" },
+    );
+  });
+
+  it("edits an existing customGateway and creates a new one without ever sending raw secrets", async () => {
+    const calls = mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json(providersPayload());
+      }
+      if (call.method === "PUT" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json({
+          thread_id: TID,
+          supported: true,
+          provider: {
+            id: "gw-2",
+            name: "Gateway Two",
+            base_url: "https://gw2.internal/v1",
+            can_edit: true,
+            settings: { type: "customGateway", auth: { mode: "none" } },
+          },
+        });
+      }
+      return undefined;
+    });
+
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("codex-model-providers-section");
+
+    // Edit an existing gateway: the editor hydrates from the provider row.
+    fireEvent.click(screen.getByTestId("codex-provider-edit-btn-gw-1"));
+    await waitFor(() =>
+      assert.equal(
+        (screen.getByTestId("codex-provider-name-input") as HTMLInputElement).value,
+        "Internal Gateway",
+      ),
+    );
+    assert.equal(
+      (screen.getByTestId("codex-provider-baseurl-input") as HTMLInputElement).value,
+      "https://gw.internal/v1",
+    );
+    assert.equal(
+      (screen.getByTestId("codex-provider-envkey-input") as HTMLInputElement).value,
+      "GW_API_KEY",
+    );
+
+    fireEvent.change(screen.getByTestId("codex-provider-name-input"), { target: { value: "Renamed GW" } });
+    fireEvent.change(screen.getByTestId("codex-provider-envkey-input"), { target: { value: "GW2_API_KEY" } });
+    fireEvent.click(screen.getByTestId("codex-provider-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+          .length,
+        1,
+      ),
+    );
+    const editBody = calls.find(
+      (c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`),
+    )?.body as Record<string, unknown>;
+    assert.deepEqual(editBody, {
+      settings: {
+        type: "customGateway",
+        provider_id: "gw-1",
+        name: "Renamed GW",
+        base_url: "https://gw.internal/v1",
+        env_key: "GW2_API_KEY",
+      },
+    });
+    assert.ok(!JSON.stringify(editBody).includes("sk-"), "raw secrets never travel the wire");
+
+    // Create a brand-new gateway: no provider_id means "create new".
+    fireEvent.change(screen.getByTestId("codex-provider-name-input"), { target: { value: "Gateway Two" } });
+    fireEvent.change(screen.getByTestId("codex-provider-baseurl-input"), {
+      target: { value: "https://gw2.internal/v1" },
+    });
+    fireEvent.change(screen.getByTestId("codex-provider-envkey-input"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("codex-provider-save-btn"));
+    await waitFor(() =>
+      assert.equal(
+        calls.filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+          .length,
+        2,
+      ),
+    );
+    const createBody = calls
+      .filter((c) => c.method === "PUT" && c.url.endsWith(`/threads/${TID}/codex/model-providers`))
+      .map((c) => c.body as Record<string, unknown>)[1];
+    assert.deepEqual(createBody, {
+      settings: {
+        type: "customGateway",
+        name: "Gateway Two",
+        base_url: "https://gw2.internal/v1",
+        env_key: null,
+      },
+    });
+  });
+
+  it("stays hidden on Claude threads and when the runtime reports unsupported", async () => {
+    mockFetch((call) => {
+      if (call.method === "GET" && call.url.endsWith(`/threads/${TID}/codex/model-providers`)) {
+        return json({
+          thread_id: TID,
+          supported: false,
+          default_provider_id: null,
+          can_change_default: false,
+          providers: [],
+          capabilities: null,
+        });
+      }
+      return undefined;
+    });
+
+    // Claude threads never fetch or render the provider section.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "claude" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(screen.queryByTestId("codex-model-providers-section"), null);
+    cleanup();
+
+    // Codex threads hide the section when supported: false.
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({ runtime: "codex" }),
+        live: true,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(screen.queryByTestId("codex-model-providers-section"), null);
   });
 });

@@ -1,21 +1,38 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   Check,
-  Columns2,
+  Compass,
   Copy,
   Download,
   Folder,
   GitBranch,
   GitPullRequest,
   Globe,
-  MessageSquare,
+  Maximize2,
+  Minimize2,
+  PanelRight,
+  Plus,
+  Send,
   Terminal,
   Wrench,
   X,
 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
-import type { AgentThread, IncomingCallMode, ResolvedPluginTheme, RuntimeId } from "@conflux/shared";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type {
+  AgentThread,
+  IncomingCallMode,
+  Project,
+  RemoteNodeWorkspaceResponse,
+  ResolvedPluginTheme,
+  RuntimeId,
+} from "@conflux/shared";
 import { api } from "./api";
+import {
+  isVisibleInMachineWorkspace,
+  machineIdForRemoteThreadId,
+  machineIdForThread,
+  pickThreadForMachine,
+} from "./machine-scope";
 import {
   prefetchThreadData,
   useFederationNodes,
@@ -24,6 +41,8 @@ import {
   useMicaDomains,
   useNetworkInfo,
   usePluginInventory,
+  useRemoteNodeWorkspace,
+  useThreadDetail,
   useThreadGitStatus,
   useThreadPrDetail,
   useToolApprovals,
@@ -38,20 +57,39 @@ import {
   subscribeUpdaterStatus,
 } from "./updater";
 import {
+  APPEARANCE_CHANGED_EVENT,
+  applyWorkspaceAppearance,
   BUILTIN_THEMES,
   getActivePluginThemeId,
+  loadWorkspaceAppearance,
   reconcilePersistedPluginTheme,
   resetThemeSafeMode,
   setActiveCustomTheme,
   setActivePluginTheme,
 } from "./theme";
 import { ActivityRail, type MainScreen } from "./components/ActivityRail";
-import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { ScreenStatusBar } from "./components/ScreenStatusBar";
+import { WorkspaceBackdrop } from "./components/WorkspaceBackdrop";
+import {
+  loadSavedMachineFilter,
+  saveMachineFilter,
+  WorkspaceSidebar,
+} from "./components/WorkspaceSidebar";
 import { AgentWorkbench } from "./components/AgentWorkbench";
+import { ComposerBtwCard, type SideQuestionEntry } from "./components/ComposerBtwCard";
+import {
+  loadOverviewSectionPrefs,
+  saveOverviewSectionPrefs,
+  WorkspaceOverviewPane,
+  WorkspaceOverviewPopover,
+  type OverviewSectionId,
+  type OverviewSectionPrefs,
+  type OverviewSubagentItem,
+} from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
 import { sessionPr } from "./components/SessionRow";
-import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./components/brand-icons";
+import { sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 import type { SettingsTab } from "./components/SettingsView";
 
@@ -91,17 +129,194 @@ const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
-type ToolDockMode = "top" | "side";
-type LeftTab = "chat" | WorkspaceToolTab;
+/** Stable empty array so `remoteProjects ?? EMPTY_PROJECTS` keeps one identity. */
+const EMPTY_PROJECTS: Project[] = [];
 
-function loadInitialToolDockMode(): ToolDockMode {
+type SidePanelTab = "overview" | WorkspaceToolTab;
+
+interface OpenPanelTab {
+  id: string;
+  kind: SidePanelTab;
+}
+
+interface PanelState {
+  open: boolean;
+  expanded: boolean;
+  tabs: OpenPanelTab[];
+  activeTabId: string | null;
+  nextSeq: number;
+}
+
+type PanelAction =
+  | { type: "set_open"; open: boolean }
+  | { type: "toggle_open" }
+  | { type: "set_expanded"; expanded: boolean }
+  | { type: "toggle_expanded" }
+  | { type: "select_tab"; id: string }
+  | { type: "open_new_overview" }
+  | { type: "open_kind"; kind: SidePanelTab; replaceActiveOverview?: boolean }
+  | { type: "close_tab"; id: string };
+
+interface ThreadPanelStore {
+  byThread: Record<string, PanelState>;
+  hydratedInitial: boolean;
+}
+
+type ThreadPanelAction =
+  | (PanelAction & { threadId: string })
+  | { type: "hydrate_initial"; threadId: string; open: boolean }
+  | { type: "prune_thread"; threadId: string };
+
+function createThreadPanelState(open = false): PanelState {
+  return {
+    open,
+    expanded: false,
+    tabs: [{ id: "tab-overview-1", kind: "overview" }],
+    activeTabId: "tab-overview-1",
+    nextSeq: 2,
+  };
+}
+
+const DEFAULT_CLOSED_PANEL_STATE: PanelState = createThreadPanelState(false);
+
+function createInitialThreadPanelStore(): ThreadPanelStore {
+  return {
+    byThread: {},
+    hydratedInitial: false,
+  };
+}
+
+function threadPanelStoreReducer(
+  store: ThreadPanelStore,
+  action: ThreadPanelAction,
+): ThreadPanelStore {
+  if (action.type === "hydrate_initial") {
+    if (store.hydratedInitial) return store;
+    if (!action.open || store.byThread[action.threadId]) {
+      return { ...store, hydratedInitial: true };
+    }
+    return {
+      hydratedInitial: true,
+      byThread: {
+        ...store.byThread,
+        [action.threadId]: createThreadPanelState(true),
+      },
+    };
+  }
+  if (action.type === "prune_thread") {
+    if (!(action.threadId in store.byThread)) return store;
+    const nextByThread = { ...store.byThread };
+    delete nextByThread[action.threadId];
+    return { ...store, byThread: nextByThread };
+  }
+  const current = store.byThread[action.threadId] ?? DEFAULT_CLOSED_PANEL_STATE;
+  const next = panelReducer(current, action);
+  if (next === current && action.threadId in store.byThread) return store;
+  return {
+    ...store,
+    byThread: {
+      ...store.byThread,
+      [action.threadId]: next,
+    },
+  };
+}
+
+function ensureOverviewWhenOpening(state: PanelState): PanelState {
+  if (state.tabs.length > 0) {
+    return {
+      ...state,
+      open: true,
+      activeTabId: state.activeTabId ?? state.tabs[0].id,
+    };
+  }
+  const id = `tab-${state.nextSeq}`;
+  return {
+    ...state,
+    open: true,
+    tabs: [{ id, kind: "overview" }],
+    activeTabId: id,
+    nextSeq: state.nextSeq + 1,
+  };
+}
+
+function panelReducer(state: PanelState, action: PanelAction): PanelState {
+  switch (action.type) {
+    case "set_open":
+      return action.open ? ensureOverviewWhenOpening(state) : { ...state, open: false, expanded: false };
+    case "toggle_open":
+      return state.open ? { ...state, open: false, expanded: false } : ensureOverviewWhenOpening(state);
+    case "set_expanded":
+      return state.open ? { ...state, expanded: action.expanded } : { ...state, expanded: false };
+    case "toggle_expanded":
+      return state.open ? { ...state, expanded: !state.expanded } : state;
+    case "select_tab":
+      return state.tabs.some((t) => t.id === action.id) ? { ...state, activeTabId: action.id } : state;
+    case "open_new_overview": {
+      const id = `tab-${state.nextSeq}`;
+      return {
+        ...state,
+        open: true,
+        tabs: [...state.tabs, { id, kind: "overview" }],
+        activeTabId: id,
+        nextSeq: state.nextSeq + 1,
+      };
+    }
+    case "open_kind": {
+      const { kind, replaceActiveOverview } = action;
+      const curIdx = state.tabs.findIndex((t) => t.id === state.activeTabId);
+      if (replaceActiveOverview && curIdx >= 0 && state.tabs[curIdx].kind === "overview" && kind !== "overview") {
+        const existingGit = kind === "git" ? state.tabs.find((t) => t.kind === "git") : undefined;
+        if (existingGit) {
+          return {
+            ...state,
+            open: true,
+            tabs: state.tabs.filter((t) => t.id !== state.tabs[curIdx].id),
+            activeTabId: existingGit.id,
+          };
+        }
+        const nextTabs = [...state.tabs];
+        nextTabs[curIdx] = { ...nextTabs[curIdx], kind };
+        return { ...state, open: true, tabs: nextTabs, activeTabId: nextTabs[curIdx].id };
+      }
+      const existing = state.tabs.find((t) => t.kind === kind);
+      if (existing) {
+        return { ...state, open: true, activeTabId: existing.id };
+      }
+      if (curIdx >= 0 && state.tabs[curIdx].kind === "overview" && kind !== "overview") {
+        const nextTabs = [...state.tabs];
+        nextTabs[curIdx] = { ...nextTabs[curIdx], kind };
+        return { ...state, open: true, tabs: nextTabs, activeTabId: nextTabs[curIdx].id };
+      }
+      const id = `tab-${state.nextSeq}`;
+      return {
+        ...state,
+        open: true,
+        tabs: [...state.tabs, { id, kind }],
+        activeTabId: id,
+        nextSeq: state.nextSeq + 1,
+      };
+    }
+    case "close_tab": {
+      const idx = state.tabs.findIndex((t) => t.id === action.id);
+      if (idx < 0) return state;
+      const nextTabs = state.tabs.filter((t) => t.id !== action.id);
+      if (nextTabs.length === 0) {
+        return { ...state, open: false, expanded: false, tabs: [], activeTabId: null };
+      }
+      const nextActive =
+        state.activeTabId === action.id ? nextTabs[Math.max(0, idx - 1)].id : state.activeTabId;
+      return { ...state, tabs: nextTabs, activeTabId: nextActive };
+    }
+  }
+}
+
+function loadInitialPanelOpen(): boolean {
   try {
-    const raw = window.localStorage.getItem(TOOL_DOCK_MODE_STORAGE_KEY);
-    if (raw === "side" || raw === "top") return raw;
+    return window.localStorage.getItem(TOOL_DOCK_MODE_STORAGE_KEY) === "side";
   } catch {
     // ignore storage errors
   }
-  return "top";
+  return false;
 }
 
 function clampSplitPct(value: number): number {
@@ -136,6 +351,8 @@ export default function App() {
   const qc = useQueryClient();
 
   const [screen, setScreenState] = useState<MainScreen>("workspace");
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
   const hasSwitchedScreenRef = useRef(false);
   const setScreen = useCallback((next: MainScreen) => {
     setScreenState((prev) => {
@@ -148,14 +365,83 @@ export default function App() {
       setSidebarCollapsed(false);
     }
   }, []);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [toolDockMode, setToolDockModeState] = useState<ToolDockMode>(() =>
-    loadInitialToolDockMode(),
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
   );
-  const isSplit = toolDockMode === "side";
-  const [leftTab, setLeftTab] = useState<LeftTab>("chat");
-  const [rightTool, setRightTool] = useState<WorkspaceToolTab>("git");
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+  activeThreadIdRef.current = activeThreadId;
+  const [panelStore, dispatchPanelStore] = useReducer(
+    threadPanelStoreReducer,
+    undefined,
+    createInitialThreadPanelStore,
+  );
+  const panelState = activeThreadId
+    ? (panelStore.byThread[activeThreadId] ?? DEFAULT_CLOSED_PANEL_STATE)
+    : DEFAULT_CLOSED_PANEL_STATE;
+  const dispatchPanel = useCallback((action: PanelAction, targetThreadId?: string | null) => {
+    const tid = targetThreadId ?? activeThreadIdRef.current;
+    if (!tid) return;
+    dispatchPanelStore({ ...action, threadId: tid });
+  }, []);
+  const panelOpen = panelState.open;
+  const panelExpanded = panelState.expanded;
+  const openTabs = panelState.tabs;
+  const activeTab = useMemo(
+    () => openTabs.find((t) => t.id === panelState.activeTabId) ?? openTabs[0] ?? null,
+    [openTabs, panelState.activeTabId],
+  );
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+  // Automatically exit side-by-side split pane when viewport narrows below 768px
+  // (also covers 200% browser zoom where effective CSS width drops to ~720px).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let wasNarrow = window.innerWidth < 768;
+    const onResize = () => {
+      const narrow = window.innerWidth < 768;
+      if (narrow && !wasNarrow && panelOpenRef.current) {
+        dispatchPanel({ type: "set_open", open: false });
+      }
+      wasNarrow = narrow;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [dispatchPanel]);
+  const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
+  const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
+    loadOverviewSectionPrefs(),
+  );
+  const [btwOpenByThread, setBtwOpenByThread] = useState<Record<string, boolean>>({});
+  const btwOpen = activeThreadId ? Boolean(btwOpenByThread[activeThreadId]) : false;
+  const setBtwOpenForThread = useCallback((nextOpen: boolean, targetThreadId?: string | null) => {
+    const tid = targetThreadId ?? activeThreadIdRef.current;
+    if (!tid) return;
+    setBtwOpenByThread((prev) =>
+      Boolean(prev[tid]) === nextOpen ? prev : { ...prev, [tid]: nextOpen },
+    );
+  }, []);
+  const btwOpenRef = useRef(btwOpen);
+  btwOpenRef.current = btwOpen;
+  const [sideQuestionsByThread, setSideQuestionsByThread] = useState<
+    Record<string, SideQuestionEntry[]>
+  >({});
+  const [pendingBtwTrigger, setPendingBtwTrigger] = useState<{ id: number; question: string } | null>(
+    null,
+  );
+  const [maximizedPromptDraftByThread, setMaximizedPromptDraftByThread] = useState<
+    Record<string, string>
+  >({});
+  const maximizedPromptDraft = activeThreadId ? (maximizedPromptDraftByThread[activeThreadId] ?? "") : "";
+  const setMaximizedPromptDraft = useCallback((nextDraft: string) => {
+    const tid = activeThreadIdRef.current;
+    if (!tid) return;
+    setMaximizedPromptDraftByThread((prev) =>
+      (prev[tid] ?? "") === nextDraft ? prev : { ...prev, [tid]: nextDraft },
+    );
+  }, []);
+  const [maximizedPromptBusy, setMaximizedPromptBusy] = useState(false);
+  const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -186,6 +472,12 @@ export default function App() {
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
+  // Cold start: the first `/workspace/tree` fetch runs CLI probes and can take
+  // seconds — hold a quiet skeleton instead of flashing the empty-workspace
+  // CTA. `isPending` is only true before the FIRST load settles, so background
+  // refetches of an already-loaded tree never flash the skeleton either.
+  const treeInitialLoad = treeQuery.isPending;
+  const treeLoadFailed = treeQuery.isError && !treeQuery.data;
   const federationNodes = federationNodesQuery.data?.nodes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
@@ -202,28 +494,154 @@ export default function App() {
   const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
     typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
+  const [appearanceConfig, setAppearanceConfig] = useState(() =>
+    typeof window === "undefined"
+      ? loadWorkspaceAppearance({
+          getItem: () => null,
+          setItem: () => {},
+          removeItem: () => {},
+          clear: () => {},
+          key: () => null,
+          length: 0,
+        })
+      : loadWorkspaceAppearance(),
+  );
 
-  // Auto-select first live session, falling back to managed or readable history
   useEffect(() => {
-    if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
-    if (threads.length > 0) {
-      const preferred =
-        threads.find((t) => t.live === true) ??
-        threads.find((t) => t.kind === "managed") ??
-        threads.find((t) => t.transcript_available === true) ??
-        threads[0];
-      setActiveThreadId(preferred.id);
-    }
-  }, [activeThreadId, threads]);
+    applyWorkspaceAppearance(appearanceConfig);
+  }, [appearanceConfig]);
 
-  // Global ⌘B / Ctrl+B (sidebar) and ⌘K / Ctrl+K (command palette) shortcuts
+  useEffect(() => {
+    const onAppearanceChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      setAppearanceConfig(detail ? detail : loadWorkspaceAppearance());
+    };
+    window.addEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
+    return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
+  }, []);
+
+  // Remember the last-opened thread per machine so switching computers returns
+  // to that machine's previous conversation instead of pinning a foreign one.
+  const lastThreadByMachineRef = useRef<Record<string, string>>({});
+  // Thread id explicitly requested via handleEnterWorkspace (e.g. fresh import or
+  // remote create) before workspace-tree refetch includes it — must not be wiped
+  // by the auto-pick effect while the refetch is in flight. `setAtDataUpdatedAt`
+  // anchors the wait to the tree snapshot seen at request time, so a settled
+  // refetch that still lacks the thread can self-heal the stale request.
+  const pendingEnterThreadIdRef = useRef<{ threadId: string; setAtDataUpdatedAt: number } | null>(
+    null,
+  );
+  // Whether the active thread was chosen by the user ("explicit": sidebar row,
+  // graph, palette, import) or automatically ("auto": machine switch, empty
+  // machine pick). Only auto selections get reconciled when a remote machine's
+  // curated project registry finishes loading.
+  const selectionSourceRef = useRef<"auto" | "explicit">("auto");
+  useEffect(() => {
+    if (!activeThreadId) return;
+    const active = threads.find((t) => t.id === activeThreadId);
+    if (!active) return;
+    if (pendingEnterThreadIdRef.current?.threadId === activeThreadId) {
+      pendingEnterThreadIdRef.current = null;
+    }
+    lastThreadByMachineRef.current[machineIdForThread(active, localHostname)] = activeThreadId;
+  }, [activeThreadId, threads, localHostname]);
+
+  // Self-heal a stale explicit navigation: once a settled workspace-tree fetch
+  // newer than the request still does not contain the thread (dismissed FTS
+  // hit, vanished remote session), drop the pending marker so the auto-pick
+  // below can recover that machine's session instead of stranding an empty pane.
+  useEffect(() => {
+    const pending = pendingEnterThreadIdRef.current;
+    if (!pending) return;
+    if (treeQuery.isFetching) return;
+    if (treeQuery.dataUpdatedAt <= pending.setAtDataUpdatedAt) return;
+    if (threads.some((t) => t.id === pending.threadId)) return;
+    pendingEnterThreadIdRef.current = null;
+  }, [treeQuery.isFetching, treeQuery.dataUpdatedAt, threads]);
+
+  // Hydrate initial dock preference once for the first active thread only;
+  // every other thread starts isolated with its own closed panel until opened.
+  useEffect(() => {
+    if (!activeThreadId) return;
+    dispatchPanelStore({
+      type: "hydrate_initial",
+      threadId: activeThreadId,
+      open: loadInitialPanelOpen(),
+    });
+  }, [activeThreadId]);
+
+  // Dismiss transient popovers / modals / pending triggers when switching threads
+  // (skip initial null -> thread selection so passive effects cannot overwrite an immediate click).
+  const prevDismissThreadIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevDismissThreadIdRef.current;
+    prevDismissThreadIdRef.current = activeThreadId;
+    if (!prev || prev === activeThreadId) return;
+    setOverviewPopoverOpen(false);
+    setPendingBtwTrigger(null);
+    setForkModalOpen(false);
+  }, [activeThreadId]);
+
+  // Persist panel dock state only when the user toggles open/close on the same
+  // thread (never merely from switching between threads with different layouts).
+  const prevPanelStateRef = useRef<{ threadId: string | null; open: boolean } | null>(null);
+  useEffect(() => {
+    if (panelOpen) setOverviewPopoverOpen(false);
+    const prev = prevPanelStateRef.current;
+    prevPanelStateRef.current = { threadId: activeThreadId, open: panelOpen };
+    if (!prev || prev.threadId !== activeThreadId || prev.open === panelOpen) {
+      return;
+    }
+    try {
+      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, panelOpen ? "side" : "top");
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [activeThreadId, panelOpen]);
+
+  // Global AGY-aligned shortcuts:
+  // - ⌘B / Ctrl+B: toggle left sidebar
+  // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel (workspace only)
+  // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab) (workspace only)
+  // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel (workspace only)
+  // - ⌘E / Ctrl+E: toggle composer Side Question (/btw)
+  // - ⌘K / Ctrl+K: command palette
+  // Side-panel shortcuts never fire outside the workspace screen, so a hidden
+  // workspace panel cannot be mutated from graph/skills/plugins/settings.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
-      if (key === "b") {
+      const onWorkspace = screenRef.current === "workspace";
+      if (key === "b" && e.shiftKey) {
+        if (!onWorkspace) return;
+        e.preventDefault();
+        dispatchPanel({ type: "toggle_open" });
+      } else if (key === "b" && !e.altKey) {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
+      } else if (key === "\\") {
+        if (!onWorkspace) return;
+        e.preventDefault();
+        dispatchPanel({ type: "toggle_open" });
+      } else if (key === "o" && e.altKey) {
+        if (!onWorkspace) return;
+        e.preventDefault();
+        if (panelOpenRef.current) {
+          dispatchPanel({ type: "open_kind", kind: "overview" });
+        } else {
+          setOverviewPopoverOpen((v) => !v);
+        }
+      } else if (key === "m" && e.shiftKey) {
+        if (!onWorkspace) return;
+        e.preventDefault();
+        dispatchPanel({ type: "toggle_expanded" });
+      } else if (key === "e" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setScreen("workspace");
+        const nextOpen = !btwOpenRef.current;
+        setBtwOpenForThread(nextOpen);
+        if (nextOpen) setPendingBtwTrigger({ id: Date.now(), question: "" });
       } else if (key === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -231,6 +649,14 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dispatchPanel, setBtwOpenForThread, setScreen]);
+
+  // Keep the Overview section toggles in sync when Settings (or any other
+  // surface) persists new prefs and announces them on window.
+  useEffect(() => {
+    const syncSections = () => setOverviewSectionPrefs(loadOverviewSectionPrefs());
+    window.addEventListener("conflux:overview-sections-changed", syncSections);
+    return () => window.removeEventListener("conflux:overview-sections-changed", syncSections);
   }, []);
 
   const handleStartSplitResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -279,6 +705,138 @@ export default function App() {
     }
   }, []);
 
+  const [activeMachine, setActiveMachine] = useState<string>(() => loadSavedMachineFilter());
+  const activeFederationNode = useMemo(() => {
+    if (activeMachine === "local" || activeMachine.startsWith("host:")) return null;
+    return (federationNodesQuery.data?.nodes ?? []).find((n) => n.node_id === activeMachine) ?? null;
+  }, [activeMachine, federationNodesQuery.data?.nodes]);
+  const remoteWorkspaceQuery = useRemoteNodeWorkspace(
+    activeFederationNode?.node_id ?? null,
+    screen === "workspace" && Boolean(activeFederationNode?.connected),
+  );
+  const activeRemoteTarget = useMemo(
+    () =>
+      activeFederationNode
+        ? {
+            nodeId: activeFederationNode.node_id,
+            hostname: activeFederationNode.hostname || activeFederationNode.base_url,
+            connected: activeFederationNode.connected,
+          }
+        : null,
+    [activeFederationNode],
+  );
+  const remoteProjects = remoteWorkspaceQuery.data?.projects ?? EMPTY_PROJECTS;
+  const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
+
+  // Project registry for any machine: the active federated node reads the
+  // live query data; other federated nodes fall back to their cached remote
+  // workspace, so a machine switch curates against the last known registry
+  // instead of an always-empty guess.
+  const projectsForMachine = useCallback(
+    (machineId: string): Project[] => {
+      if (machineId === "local" || machineId.startsWith("host:")) return EMPTY_PROJECTS;
+      if (machineId === activeFederationNode?.node_id) return remoteProjects;
+      return (
+        qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
+          ?.projects ?? EMPTY_PROJECTS
+      );
+    },
+    [activeFederationNode?.node_id, remoteProjects, qc],
+  );
+  const pickForMachine = useCallback(
+    (machineId: string, preferredThreadId: string | null): string | null =>
+      pickThreadForMachine({
+        machineId,
+        threads,
+        localHostname,
+        preferredThreadId,
+        localProjects: projects,
+        remoteProjects: projectsForMachine(machineId),
+        curatedProjectsOnly: true,
+      }),
+    [threads, localHostname, projects, projectsForMachine],
+  );
+
+  // Auto-select the selected machine's session: remembered thread when still
+  // visible, otherwise its top live/managed/readable session, otherwise none.
+  // A machine with an empty workspace keeps the clean empty state instead of
+  // silently reopening another computer's conversation.
+  useEffect(() => {
+    if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
+    if (activeThreadId && pendingEnterThreadIdRef.current?.threadId === activeThreadId) return;
+    const picked = pickForMachine(
+      activeMachine,
+      activeThreadId ?? lastThreadByMachineRef.current[activeMachine],
+    );
+    if (picked !== activeThreadId) {
+      selectionSourceRef.current = "auto";
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    }
+    // `treeQuery.dataUpdatedAt` matters: a settled refetch with structurally
+    // shared (identical) data keeps the old `threads` identity, and the
+    // self-healed pending navigation above still needs this re-pick.
+  }, [activeThreadId, threads, activeMachine, pickForMachine, treeQuery.dataUpdatedAt]);
+
+  // Reconcile after startup with a persisted machine filter, or when the
+  // sidebar recovers from a vanished remote node back to "local": the open
+  // session must follow the selected computer. Explicit jumps (handleEnterWorkspace
+  // from graph / palette / reply dock / imports) set both ids atomically, so
+  // they never fight this reconciliation.
+  useEffect(() => {
+    if (!activeThreadId) return;
+    const current = threads.find((t) => t.id === activeThreadId);
+    if (!current) return;
+    if (machineIdForThread(current, localHostname) === activeMachine) return;
+    const picked = pickForMachine(activeMachine, lastThreadByMachineRef.current[activeMachine]);
+    selectionSourceRef.current = "auto";
+    activeThreadIdRef.current = picked;
+    setActiveThreadId(picked);
+  }, [activeThreadId, threads, activeMachine, localHostname, pickForMachine]);
+
+  // A cold machine switch picks the remote machine's session before its
+  // curated project registry loads (empty registry keeps everything visible).
+  // Once the registry arrives, an auto-picked session that is not visible in
+  // that machine's curated workspace is swapped for the curated pick — or a
+  // clean empty state. Explicitly opened sessions are exempt: the user asked
+  // for that exact thread.
+  useEffect(() => {
+    if (selectionSourceRef.current !== "auto") return;
+    if (!activeThreadId || pendingEnterThreadIdRef.current) return;
+    if (!activeFederationNode?.node_id || activeMachine !== activeFederationNode.node_id) return;
+    if (!remoteWorkspaceQuery.isSuccess) return;
+    const current = threads.find((t) => t.id === activeThreadId);
+    if (!current) return;
+    if (machineIdForThread(current, localHostname) !== activeMachine) return;
+    if (
+      isVisibleInMachineWorkspace(current, {
+        localHostname,
+        localProjects: projects,
+        remoteProjects,
+        activeThreadId: null,
+        curatedProjectsOnly: true,
+      })
+    ) {
+      return;
+    }
+    const picked = pickForMachine(activeMachine, lastThreadByMachineRef.current[activeMachine]);
+    if (picked !== activeThreadId) {
+      selectionSourceRef.current = "auto";
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    }
+  }, [
+    activeThreadId,
+    threads,
+    activeMachine,
+    localHostname,
+    projects,
+    remoteProjects,
+    activeFederationNode?.node_id,
+    remoteWorkspaceQuery.isSuccess,
+    pickForMachine,
+  ]);
+
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? null,
     [threads, activeThreadId],
@@ -289,8 +847,9 @@ export default function App() {
   const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
   // Debounce secondary Git/PR subprocess queries when rapidly switching chats
-  // with the Git panel closed so they never contend with first-frame paint.
-  const gitPaneVisible = isSplit ? rightTool === "git" : leftTab === "git";
+  // with the Overview / Git panel closed so they never contend with first-frame paint.
+  const overviewVisible = overviewPopoverOpen || (panelOpen && activeTab?.kind === "overview");
+  const gitPaneVisible = overviewVisible || (panelOpen && activeTab?.kind === "git");
   const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
     activeThread?.id ?? null,
   );
@@ -304,8 +863,20 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, gitPaneVisible, deferredMetaThreadId]);
 
-  const gitStatus = useThreadGitStatus(deferredMetaThreadId);
-  const prDetail = useThreadPrDetail(deferredMetaThreadId);
+  // Workspace-only metadata: git/PR subprocess polling goes quiet on other
+  // screens so graph/skills/plugins/settings never query workspace git state.
+  const workspaceMetaThreadId = screen === "workspace" ? deferredMetaThreadId : null;
+  const gitStatus = useThreadGitStatus(workspaceMetaThreadId);
+  const prDetail = useThreadPrDetail(workspaceMetaThreadId);
+  const activeThreadDetail = useThreadDetail(screen === "workspace" ? (activeThread?.id ?? null) : null);
+  const pullsThreadId = screen === "workspace" ? (activeThread?.id ?? null) : null;
+  const pullsQuery = useQuery({
+    queryKey: ["thread-pulls", pullsThreadId],
+    queryFn: () => api.listPulls(pullsThreadId!, 8),
+    enabled: Boolean(pullsThreadId && overviewVisible),
+    staleTime: 30_000,
+    retry: false,
+  });
 
   // Background-warm the top 3 live/recent threads once workspace-tree lands so
   // the user's first clicks open from memory with 0ms wait.
@@ -464,44 +1035,110 @@ export default function App() {
     setScreen("settings");
   }, [updateBadgeVersion, setScreen]);
 
-  const setToolDockMode = useCallback(
-    (nextMode: ToolDockMode) => {
-      setToolDockModeState(nextMode);
-      try {
-        window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, nextMode);
-      } catch {
-        // ignore storage quota failures
-      }
-      if (nextMode === "side") {
-        if (leftTab !== "chat") {
-          setRightTool(leftTab);
-        }
-        setLeftTab("chat");
-      }
+  const handleOpenNetworkSettings = useCallback(() => {
+    setSettingsFocusTab("network");
+    setScreen("settings");
+  }, [setScreen]);
+
+  const setPanelOpen = useCallback(
+    (nextOpen: boolean) => {
+      dispatchPanel({ type: "set_open", open: nextOpen });
     },
-    [leftTab],
+    [dispatchPanel],
+  );
+
+  const openNewOverviewTab = useCallback(() => {
+    setScreen("workspace");
+    dispatchPanel({ type: "open_new_overview" });
+  }, [dispatchPanel, setScreen]);
+
+  const openPanelToTab = useCallback(
+    (kind: SidePanelTab, opts?: { replaceActiveOverview?: boolean }) => {
+      setScreen("workspace");
+      dispatchPanel({ type: "open_kind", kind, replaceActiveOverview: opts?.replaceActiveOverview });
+    },
+    [dispatchPanel, setScreen],
+  );
+
+  const closePanelTab = useCallback(
+    (tabId: string) => {
+      dispatchPanel({ type: "close_tab", id: tabId });
+    },
+    [dispatchPanel],
   );
 
   const handleEnterWorkspace = useCallback(
     (threadId: string) => {
+      activeThreadIdRef.current = threadId;
+      selectionSourceRef.current = "explicit";
+      const target = threads.find((t) => t.id === threadId);
+      pendingEnterThreadIdRef.current = target
+        ? null
+        : { threadId, setAtDataUpdatedAt: treeQuery.dataUpdatedAt };
       setActiveThreadId(threadId);
+      const nextMachine = target
+        ? machineIdForThread(target, localHostname)
+        : (machineIdForRemoteThreadId(threadId) ?? "local");
+      lastThreadByMachineRef.current[nextMachine] = threadId;
+      setActiveMachine(nextMachine);
+      saveMachineFilter(nextMachine);
       setScreen("workspace");
-      if (isSplit) setLeftTab("chat");
     },
-    [isSplit],
+    [setScreen, threads, localHostname, treeQuery.dataUpdatedAt],
+  );
+
+  // Machine switcher: follow the selected computer with its own remembered or
+  // top-ranked session; machines with an empty workspace fall back to a clean
+  // null selection instead of keeping another machine's chat open. Federated
+  // machines curate against their cached project registry so the pick is
+  // curated even before the workspace query refetches.
+  const handleSelectMachine = useCallback(
+    (nextMachine: string) => {
+      pendingEnterThreadIdRef.current = null;
+      saveMachineFilter(nextMachine);
+      setActiveMachine(nextMachine);
+      const currentId = activeThreadIdRef.current;
+      const current = currentId ? threads.find((t) => t.id === currentId) : null;
+      // Re-clicking the machine that already owns the open session keeps it:
+      // an explicitly opened thread must not become reconcilable from this.
+      if (current && machineIdForThread(current, localHostname) === nextMachine) return;
+      selectionSourceRef.current = "auto";
+      const picked = pickForMachine(nextMachine, lastThreadByMachineRef.current[nextMachine]);
+      activeThreadIdRef.current = picked;
+      setActiveThreadId(picked);
+    },
+    [threads, localHostname, pickForMachine],
   );
 
   const handleCheckoutPr = (dir: string, number: number) => {
     setNewWsModal({ open: true, prefillDir: dir, prNumber: number });
   };
 
-  const handleRefreshWorkspace = useCallback(async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
-      qc.invalidateQueries({ queryKey: ["discovered-projects"] }),
-      qc.invalidateQueries({ queryKey: ["thread-pulls"] }),
-    ]);
-  }, [qc]);
+  // One shared invalidation for every flow that creates or imports sessions:
+  // the workspace tree plus — for remote targets — the machine's node list and
+  // curated project registry, so a freshly used remote directory shows up in
+  // Zone 2 right away instead of waiting out the 15s staleTime.
+  const invalidateWorkspaceQueries = useCallback(
+    async (remoteNodeId?: string | null) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["discovered-projects"] }),
+        qc.invalidateQueries({ queryKey: ["thread-pulls"] }),
+        ...(remoteNodeId
+          ? [
+              qc.invalidateQueries({ queryKey: ["federation-nodes"] }),
+              qc.invalidateQueries({ queryKey: ["remote-node-workspace", remoteNodeId] }),
+            ]
+          : []),
+      ]);
+    },
+    [qc],
+  );
+
+  const handleRefreshWorkspace = useCallback(
+    () => invalidateWorkspaceQueries(),
+    [invalidateWorkspaceQueries],
+  );
 
   const handleRemoveProject = useCallback(
     async (projectId: number) => {
@@ -514,7 +1151,32 @@ export default function App() {
   const handleDismissThread = useCallback(
     async (threadId: string) => {
       await api.dismissThread(threadId);
+      // Forget the dismissed thread as any machine's remembered session so the
+      // SSE removal cannot transiently resurrect it via lastThreadByMachine.
+      for (const [machine, rememberedId] of Object.entries(lastThreadByMachineRef.current)) {
+        if (rememberedId === threadId) delete lastThreadByMachineRef.current[machine];
+      }
+      selectionSourceRef.current = "auto";
       setActiveThreadId((prev) => (prev === threadId ? null : prev));
+      dispatchPanelStore({ type: "prune_thread", threadId });
+      setBtwOpenByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setMaximizedPromptDraftByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      setSideQuestionsByThread((prev) => {
+        if (!(threadId in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
         qc.invalidateQueries({ queryKey: ["archive-sessions"] }),
@@ -541,11 +1203,12 @@ export default function App() {
         workdir,
         approval_mode: "ask",
         use_worktree: false,
+        ...(activeRemoteTarget ? { remote_node_id: activeRemoteTarget.nodeId } : {}),
       });
-      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      await invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
       handleEnterWorkspace(res.thread.id);
     },
-    [handleEnterWorkspace, qc],
+    [activeRemoteTarget, handleEnterWorkspace, invalidateWorkspaceQueries],
   );
 
   const handleOpenAddProject = useCallback(() => setAddProjectOpen(true), []);
@@ -568,20 +1231,9 @@ export default function App() {
     [],
   );
 
-  const handleToggleSplit = (force?: boolean) => {
-    const next = typeof force === "boolean" ? force : !isSplit;
-    setToolDockMode(next ? "side" : "top");
-  };
-
-  const handlePopToolToSide = (tool: WorkspaceToolTab) => {
-    setRightTool(tool);
-    setLeftTab("chat");
-    setToolDockModeState("side");
-    try {
-      window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, "side");
-    } catch {
-      // ignore storage quota failures
-    }
+  const handleTogglePanel = (force?: boolean) => {
+    const next = typeof force === "boolean" ? force : !panelOpen;
+    setPanelOpen(next);
   };
 
   const handleCycleActiveCallMode = async () => {
@@ -592,43 +1244,130 @@ export default function App() {
     void qc.invalidateQueries({ queryKey: ["graph"] });
   };
 
-  const handleSendPromptToActiveAgent = async (promptText: string) => {
+  const handleToggleOverviewSection = useCallback((id: OverviewSectionId) => {
+    setOverviewSectionPrefs((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      saveOverviewSectionPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenSideQuestion = useCallback(
+    (question = "") => {
+      setScreen("workspace");
+      setBtwOpenForThread(true);
+      setPendingBtwTrigger({ id: Date.now(), question });
+    },
+    [setBtwOpenForThread, setScreen],
+  );
+
+  const handleStopOverviewTask = useCallback(
+    async (taskId: string) => {
+      if (!activeThread) return;
+      await api.stopThreadTask(activeThread.id, taskId);
+      void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
+    },
+    [activeThread, qc],
+  );
+
+  const handlePromoteSideQuestion = useCallback(
+    async (question: string, answer: string) => {
+      if (!activeThread) return;
+      const created = await api.createThread({
+        runtime: activeThread.runtime,
+        workdir: activeThread.workdir,
+        name: question.slice(0, 48),
+        approval_mode: activeThread.approval_mode ?? "ask",
+        use_worktree: false,
+      });
+      await api.sendPrompt(created.thread.id, {
+        prompt: `继续讨论刚才的旁路问题：\n\n问题：${question}\n\n已有结论：\n${answer}`,
+        delivery_mode: "queue",
+      });
+      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      handleEnterWorkspace(created.thread.id);
+    },
+    [activeThread, handleEnterWorkspace, qc],
+  );
+
+  const handleSendPromptToActiveAgent = async (
+    promptText: string,
+    opts?: { keepExpanded?: boolean },
+  ) => {
     if (!activeThread || !promptText.trim()) return;
     if (activeThread.kind === "external") {
       await api.createMeshCall({ to_thread: activeThread.id, question: promptText.trim() });
     } else {
       await api.sendPrompt(activeThread.id, { prompt: promptText.trim(), delivery_mode: "queue" });
     }
-    if (!isSplit) setLeftTab("chat");
+    if (panelExpanded && !opts?.keepExpanded) dispatchPanel({ type: "set_expanded", expanded: false });
     void qc.invalidateQueries({ queryKey: ["thread-detail", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["thread-events", activeThread.id] });
     void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
   };
 
   const handleSelectToolFromPalette = (tool: WorkspaceToolTab) => {
-    setScreen("workspace");
-    if (isSplit) {
-      setRightTool(tool);
-    } else {
-      setLeftTab(tool);
-      setRightTool(tool);
-    }
+    openPanelToTab(tool);
   };
 
-  const toolTabDefs: Array<{
-    id: WorkspaceToolTab;
-    label: string;
-    icon: typeof GitBranch;
-  }> = [
-    {
-      id: "git",
-      label: changedCount > 0 ? `Git & PR (${changedCount})` : "Git & PR",
-      icon: GitBranch,
-    },
-    { id: "term", label: "终端", icon: Terminal },
-    { id: "files", label: "文件", icon: Folder },
-    { id: "preview", label: `预览${previewPortLabel}`, icon: Globe },
-  ];
+  const overviewSubagents = useMemo<OverviewSubagentItem[]>(() => {
+    if (!activeThread) return [];
+    const items: OverviewSubagentItem[] = [];
+    const seen = new Set<string>();
+    const byId = new Map(threads.map((t) => [t.id, t]));
+    for (const t of threads) {
+      if (t.origin !== "delegated" || t.id === activeThread.id) continue;
+      seen.add(t.id);
+      items.push({
+        id: `delegated:${t.id}`,
+        name: t.name,
+        status:
+          t.state === "running"
+            ? "running"
+            : t.state === "waiting_approval"
+              ? "waiting"
+              : "completed",
+        subtitle: "委派",
+        threadId: t.id,
+      });
+    }
+    for (const c of allCalls) {
+      if (c.from_session !== activeThread.id && c.to_session !== activeThread.id) continue;
+      const isOutgoing = c.from_session === activeThread.id;
+      const partnerId = isOutgoing ? c.to_session : c.from_session;
+      if (seen.has(partnerId)) continue;
+      seen.add(partnerId);
+      const partnerThread = byId.get(partnerId);
+      const partnerName =
+        (isOutgoing ? c.to_name : c.from_name) || partnerThread?.name || partnerId.slice(0, 8);
+      const isActiveCall =
+        c.status === "pending" || c.status === "seen" || c.status === "awaiting_approval";
+      items.push({
+        id: `call:${c.id}`,
+        name: partnerName,
+        status: isActiveCall ? "running" : "completed",
+        subtitle: isActiveCall ? `hop ${c.hop_count}` : undefined,
+        threadId: partnerId,
+      });
+    }
+    return items;
+  }, [activeThread, allCalls, threads]);
+  const overviewBackgroundTasks = activeThreadDetail.data?.background_tasks ?? [];
+
+  const renderTabMeta = (kind: SidePanelTab) => {
+    switch (kind) {
+      case "overview":
+        return { label: "Overview", icon: Compass };
+      case "git":
+        return { label: "Review", icon: GitBranch };
+      case "term":
+        return { label: "Terminal", icon: Terminal };
+      case "files":
+        return { label: "Files", icon: Folder };
+      case "preview":
+        return { label: previewPortLabel ? `Preview${previewPortLabel}` : "Preview", icon: Globe };
+    }
+  };
 
   const prChecksSummary = useMemo(() => {
     const pr = prDetail.data?.pr;
@@ -640,7 +1379,10 @@ export default function App() {
   const headerBranch = gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch;
   const headerProject = activeThread && (activeThread.project_name ||
     projects.find(p => p.id === activeThread.project_id)?.name || shortDirName(activeThread.workdir));
-  const headerSource = activeThread?.kind === "external" ? sourceVariantTag(activeThread.source_variant) : null;
+  const headerSource = activeThread
+    ? sourceVariantTag(activeThread.source_variant) ??
+      (activeThread.kind === "managed" || activeThread.source_variant === "conflux" ? "SDK" : null)
+    : null;
   const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
   const [headerRenaming, setHeaderRenaming] = useState(false);
@@ -693,6 +1435,59 @@ export default function App() {
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
+  // What the main canvas shows with no open thread: a quiet cold-start
+  // skeleton while the first tree fetch runs, a crisp retry state when that
+  // fetch failed, and only then the real empty-workspace CTA.
+  const workspaceEmptyCanvas =
+    treeInitialLoad ? (
+      <div
+        data-testid="workspace-cold-start-skeleton"
+        role="status"
+        aria-busy="true"
+        aria-label="正在加载工作区"
+        className="flex flex-1 flex-col items-center justify-center p-8"
+      >
+        <div className="w-full max-w-xs space-y-2.5">
+          <span className="block h-3.5 w-2/5 animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-full animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-4/5 animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-3/5 animate-pulse rounded bg-tile" />
+        </div>
+      </div>
+    ) : treeLoadFailed ? (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="text-sm font-semibold text-ink">工作区加载失败</div>
+        <button
+          type="button"
+          data-testid="workspace-retry-btn"
+          onClick={() => void treeQuery.refetch()}
+          className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep"
+        >
+          重试
+        </button>
+      </div>
+    ) : (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setNewWsModal({ open: true })}
+            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+          >
+            + 新建工作区
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOpenImportSessions(null)}
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
+          >
+            导入会话
+          </button>
+        </div>
+      </div>
+    );
+
   const workspaceHeaderInner = (
     <>
       <div
@@ -719,13 +1514,13 @@ export default function App() {
                 cancelHeaderRename();
               }
             }}
-            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus:outline-none"
+            className="cfx-titlebar-no-drag min-w-[140px] max-w-[320px] rounded-lg border border-accent bg-elev px-2 py-0.5 text-sm font-semibold text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
           />
         ) : (
-          <strong
+          <h1
             data-testid="header-thread-title"
             onDoubleClick={activeThread && !activeIsRemote ? startHeaderRename : undefined}
-            className={`min-w-0 truncate text-sm font-semibold text-ink ${
+            className={`m-0 min-w-0 truncate text-sm font-semibold text-ink ${
               activeThread && !activeIsRemote ? "cfx-titlebar-no-drag cursor-text" : ""
             }`}
             title={
@@ -737,16 +1532,15 @@ export default function App() {
             }
           >
             {activeThread ? activeThread.name : "未选择工作区"}
-          </strong>
+          </h1>
         )}
-        {activeThread && (
-          <div className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-elev/80 px-2.5 py-0.5 text-2xs font-medium text-ink-muted">
-            <RuntimeGlyph runtime={activeThread.runtime} size={14} />
-            <span>{runtimeBaseLabel(activeThread.runtime)}</span>
-            {headerSource && (
-              <span className="text-ink-faint">· {headerSource}</span>
-            )}
-          </div>
+        {headerSource && (
+          <span
+            data-testid="header-source-tag"
+            className="inline-flex h-5 shrink-0 items-center rounded-md border border-line/70 bg-elev/80 px-1.5 font-mono text-2xs font-medium text-ink-muted"
+          >
+            {headerSource}
+          </span>
         )}
         {activeThread && (
           <button
@@ -769,10 +1563,7 @@ export default function App() {
             data-testid="header-open-pr"
             title="打开 Git & PR 面板"
             className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-            onClick={() => {
-              if (window.innerWidth < 768) handleSelectToolFromPalette("git");
-              else handlePopToolToSide("git");
-            }}
+            onClick={() => openPanelToTab("git")}
           >
             <GitPullRequest size={14} />PR #{headerPr}
           </button>
@@ -787,7 +1578,7 @@ export default function App() {
             data-testid="topbar-tool-approvals-btn"
             onClick={() => setScreen("plugins")}
             title="工具系统待审批（跳转到插件管理台的工具系统页签）"
-            className="inline-flex h-6 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
+            className="inline-flex h-7 shrink-0 animate-pulse items-center gap-1.5 rounded-full border border-warning/40 bg-warning-soft px-2.5 text-2xs font-semibold text-warning hover:bg-warning-soft/80"
           >
             <Wrench className="h-3.5 w-3.5" />
             <span>工具审批</span>
@@ -807,7 +1598,7 @@ export default function App() {
                 data-testid="topbar-call-mode-btn"
                 title="切换来电策略"
                 onClick={() => void handleCycleActiveCallMode()}
-                className={`h-6 rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
+                className={`inline-flex h-7 items-center rounded-full border px-2.5 text-2xs font-medium transition-colors ${incomingModeClass(
                   activeThread.incoming_call_mode ?? "auto",
                 )}`}
               >
@@ -815,19 +1606,45 @@ export default function App() {
               </button>
             )}
 
+            {!panelOpen && (
+              <button
+                ref={overviewBtnRef}
+                type="button"
+                data-testid="overview-popover-btn"
+                aria-expanded={overviewPopoverOpen}
+                title={`切换 Overview 浮层 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
+                onClick={() => setOverviewPopoverOpen((v) => !v)}
+                className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+                  overviewPopoverOpen
+                    ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
+                    : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                }`}
+              >
+                <Compass className="h-3.5 w-3.5" />
+                <span>概览</span>
+                {changedCount > 0 && (
+                  <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               data-testid="split-toggle-btn"
-              aria-pressed={isSplit}
-              title={isSplit ? "收起右侧分屏（回到顶部工具栏）" : "打开右侧分屏"}
-              onClick={() => setToolDockMode(isSplit ? "top" : "side")}
+              aria-pressed={panelOpen}
+              title={
+                panelOpen
+                  ? `收起右侧面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
+                  : `展开右侧分屏面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
+              }
+              onClick={() => handleTogglePanel()}
               className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
-                isSplit
+                panelOpen
                   ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
                   : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
               }`}
             >
-              <Columns2 className="h-3.5 w-3.5" />
+              <PanelRight className="h-3.5 w-3.5" />
               <span>分屏</span>
             </button>
           </div>
@@ -839,14 +1656,17 @@ export default function App() {
   return (
     <div
       data-mac-titlebar={isMacDesktop ? "true" : undefined}
-      className="relative flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
+      className="cfx-skin-shell relative flex h-screen w-screen flex-col overflow-hidden bg-rail text-ink"
     >
+      <WorkspaceBackdrop config={appearanceConfig} />
       {isMacDesktop && (
-        <MacOsTitlebar activeTitle={activeThread?.name}>
-          {screen === "workspace" ? workspaceHeaderInner : undefined}
-        </MacOsTitlebar>
+        <div className="relative z-10">
+          <MacOsTitlebar activeTitle={activeThread?.name}>
+            {screen === "workspace" ? workspaceHeaderInner : undefined}
+          </MacOsTitlebar>
+        </div>
       )}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
         {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail
           screen={screen}
@@ -868,8 +1688,15 @@ export default function App() {
           activeCalls={activeCalls}
           activeThreadId={activeThreadId}
           localHostname={localHostname}
+          isLoading={treeInitialLoad}
+          loadFailed={treeLoadFailed}
+          onRetryLoad={() => void treeQuery.refetch()}
           curatedProjectsOnly
           cliProbes={cliProbes}
+          activeMachine={activeMachine}
+          onSelectMachine={handleSelectMachine}
+          remoteProjects={remoteProjects}
+          remoteCliProbes={remoteCliProbes}
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
           onOpenAddProject={handleOpenAddProject}
@@ -879,118 +1706,48 @@ export default function App() {
           onRenameThread={handleRenameThread}
           onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
+          onOpenNetworkSettings={handleOpenNetworkSettings}
         />
 
+        {/* Mobile slide-over backdrop scrim so narrow viewports never leave the sidebar stuck over chat */}
+        {!workspaceSidebarCollapsed && (
+          <button
+            type="button"
+            aria-label="关闭工作区侧边栏"
+            data-testid="mobile-sidebar-scrim"
+            onClick={() => setSidebarCollapsed(true)}
+            className="fixed inset-0 left-12 z-40 bg-scrim/45 backdrop-blur-[1px] md:hidden"
+          />
+        )}
+
         {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+        <main className="cfx-skin-main flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
           <div
             key={screen}
             className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
               hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
             }`}
           >
-          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER <-> SIDE SPLIT DOCKING) */}
+          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER + AGY-STYLE TOGGLE OVERVIEW PANEL) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {!isMacDesktop && (
-                <header className="flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
+                <header className="cfx-skin-header flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-line/60 bg-surface/95 px-4 py-1.5 backdrop-blur-md">
                   {workspaceHeaderInner}
                 </header>
               )}
 
-              {/* Row 2 (36px): Dedicated Tool Strip — smoothly collapses when docked to right split */}
-              {activeThread && (
-                <div
-                  data-testid="workspace-tool-row"
-                  data-docked={isSplit ? "side" : "top"}
-                  className="cfx-tool-row-wrap shrink-0"
-                >
-                  <div className="cfx-tool-row-inner">
-                    <div className="flex h-10 items-center gap-1 overflow-x-auto px-3.5">
-                      <button
-                        type="button"
-                        data-testid="top-tab-chat"
-                        onClick={() => setLeftTab("chat")}
-                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs transition-colors ${
-                          leftTab === "chat"
-                            ? "bg-elev font-medium text-ink shadow-card"
-                            : "text-ink-faint hover:bg-tile-hover hover:text-ink"
-                        }`}
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                        <span>对话</span>
-                      </button>
-
-                      <span className="mx-1 h-3.5 w-px shrink-0 bg-line" />
-
-                      {toolTabDefs.map((tab) => {
-                        const Icon = tab.icon;
-                        const active = leftTab === tab.id;
-                        return (
-                          <div
-                            key={tab.id}
-                            className={`group inline-flex shrink-0 items-center rounded-full transition-colors ${
-                              active
-                                ? "bg-elev shadow-card"
-                                : "hover:bg-tile-hover"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              data-testid={`top-tab-${tab.id}`}
-                              onClick={() => {
-                                setLeftTab(tab.id);
-                                setRightTool(tab.id);
-                              }}
-                              className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap px-2.5 text-xs transition-colors ${
-                                active ? "font-medium text-ink" : "text-ink-faint group-hover:text-ink"
-                              }`}
-                            >
-                              <Icon className="h-3.5 w-3.5" />
-                              <span>{tab.label}</span>
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`top-tab-pop-${tab.id}`}
-                              title={`在右侧分屏打开「${tab.label}」`}
-                              onClick={() => handlePopToolToSide(tab.id)}
-                              className="mr-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-ink-faint opacity-0 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
-                            >
-                              <Columns2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-              )}
-
               {/* Workspace Split Container */}
               {!activeThread ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                  <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setNewWsModal({ open: true })}
-                      className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
-                    >
-                      + 新建工作区
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenImportSessions(null)}
-                      className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
-                    >
-                      导入会话
-                    </button>
-                  </div>
-                </div>
+                workspaceEmptyCanvas
               ) : (
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
-                  {/* LEFT PANE */}
-                  <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
+                  {/* LEFT PANE: Primary Chat Canvas */}
+                  <div
+                    className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface ${
+                      panelOpen && panelExpanded ? "hidden" : ""
+                    }`}
+                  >
                     <AgentWorkbench
                       threadId={activeThread.id}
                       cliProbes={cliProbes}
@@ -1008,32 +1765,38 @@ export default function App() {
                       }
                       onSelectThread={handleEnterWorkspace}
                       onOpenGraph={() => setScreen("graph")}
+                      onAskSideQuestion={handleOpenSideQuestion}
+                      composerTopSlot={
+                        <ComposerBtwCard
+                          key={activeThread.id}
+                          open={btwOpen}
+                          thread={activeThread}
+                          entries={sideQuestionsByThread[activeThread.id] ?? []}
+                          onEntriesChange={(updater) =>
+                            setSideQuestionsByThread((prev) => ({
+                              ...prev,
+                              [activeThread.id]: updater(prev[activeThread.id] ?? []),
+                            }))
+                          }
+                          pendingTrigger={pendingBtwTrigger}
+                          onConsumeTrigger={() => setPendingBtwTrigger(null)}
+                          onPromoteToThread={handlePromoteSideQuestion}
+                          onClose={() => setBtwOpenForThread(false)}
+                        />
+                      }
                       forkModalOpen={forkModalOpen}
                       onSetForkModalOpen={setForkModalOpen}
-                      hidden={!isSplit && leftTab !== "chat"}
+                      hidden={panelOpen && panelExpanded}
                     />
-
-                    {!isSplit && leftTab !== "chat" && (
-                      <WorkspaceToolPane
-                        key={activeThread.id}
-                        thread={activeThread}
-                        onCheckoutPr={handleCheckoutPr}
-                        onOpenThread={handleEnterWorkspace}
-                        tool={leftTab}
-                        layout="full"
-                        micaDomains={micaDomainsQuery.data?.domains}
-                        onSendPromptToAgent={handleSendPromptToActiveAgent}
-                      />
-                    )}
                   </div>
 
                   {/* DRAGGABLE RESIZE HANDLE */}
-                  {isSplit && (
+                  {panelOpen && !panelExpanded && (
                     <div
                       role="separator"
                       aria-orientation="vertical"
-                      aria-label="拖拽调整分屏比例，双击恢复 50/50"
-                      title="拖拽调整分屏比例（双击恢复 50/50）"
+                      aria-label="拖拽调整面板比例，双击恢复 50/50"
+                      title="拖拽调整面板比例（双击恢复 50/50）"
                       data-testid="split-resize-handle"
                       onPointerDown={handleStartSplitResize}
                       onDoubleClick={handleResetSplitRatio}
@@ -1051,61 +1814,219 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* RIGHT RESIZABLE SPLIT PANE (Owns Git & PR | Terminal | Files | Preview) */}
+                  {/* RIGHT TOGGLE OVERVIEW & TOOLS PANEL */}
                   <div
                     ref={splitRightRef}
                     data-testid="workspace-split-right"
-                    data-open={isSplit ? "true" : "false"}
+                    data-open={panelOpen ? "true" : "false"}
+                    data-expanded={panelOpen && panelExpanded ? "true" : "false"}
                     style={{ ["--split-w" as string]: `${splitPct}%` }}
                     className={`cfx-split-right flex shrink-0 flex-col bg-paper ${
                       isResizingSplit ? "is-resizing" : ""
                     }`}
                   >
-                    <div className="cfx-split-right-inner flex min-h-0 flex-1 flex-col">
-                    <div className="flex h-9 shrink-0 items-center justify-between border-b border-line bg-rail px-2">
-                      <div className="flex items-center gap-1 overflow-x-auto">
-                        {toolTabDefs.map((tab) => {
-                          const Icon = tab.icon;
-                          const active = rightTool === tab.id;
+                    <div className="cfx-split-right-inner relative flex min-h-0 flex-1 flex-col">
+                    {/* Browser-style dynamic tab bar: only open tabs + `+` to open a new Overview tab */}
+                    <div
+                      data-testid="panel-dynamic-tabbar"
+                      className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-line bg-rail px-2"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                        {openTabs.map((tab, idx) => {
+                          const meta = renderTabMeta(tab.kind);
+                          const Icon = meta.icon;
+                          const isActive = activeTab?.id === tab.id;
+                          const isFirstOfKind = openTabs.findIndex((t) => t.kind === tab.kind) === idx;
+                          const addCount = gitStatus.data?.total_additions ?? 0;
+                          const delCount = gitStatus.data?.total_deletions ?? 0;
                           return (
-                            <button
+                            <div
                               key={tab.id}
-                              type="button"
-                              data-testid={`split-tab-${tab.id}`}
-                              onClick={() => setRightTool(tab.id)}
-                              className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-2xs transition-colors ${
-                                active
-                                  ? "bg-elev font-semibold text-ink"
+                              data-testid={isFirstOfKind ? `split-tab-${tab.kind}` : `split-tab-${tab.id}`}
+                              data-active={isActive ? "true" : "false"}
+                              role="tab"
+                              aria-selected={isActive}
+                              onClick={() => dispatchPanel({ type: "select_tab", id: tab.id })}
+                              className={`group inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-2xs transition-colors ${
+                                isActive
+                                  ? "bg-elev font-medium text-ink shadow-card"
                                   : "text-ink-faint hover:bg-tile-hover hover:text-ink"
                               }`}
                             >
-                              <Icon className="h-3.5 w-3.5" />
-                              <span>{tab.label}</span>
-                            </button>
+                              <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                              <span>{meta.label}</span>
+                              {tab.kind === "git" && (addCount > 0 || delCount > 0) && (
+                                <span className="inline-flex items-center gap-1 font-mono text-2xs">
+                                  {addCount > 0 && <span className="text-success">+{addCount}</span>}
+                                  {delCount > 0 && <span className="text-danger">-{delCount}</span>}
+                                </span>
+                              )}
+                                <button
+                                  type="button"
+                                  data-testid={`panel-tab-close-${tab.id}`}
+                                  aria-label={`关闭 ${meta.label}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    closePanelTab(tab.id);
+                                  }}
+                                  className="ml-0.5 inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint opacity-60 transition-opacity hover:bg-tile-active hover:text-ink group-hover:opacity-100"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                            </div>
                           );
                         })}
+                        <button
+                          type="button"
+                          data-testid="panel-new-tab-btn"
+                          title="新建概览标签页"
+                          aria-label="新建概览标签页"
+                          onClick={openNewOverviewTab}
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        title="关闭分屏"
-                        onClick={() => handleToggleSplit(false)}
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5 border-l border-line/60 pl-1">
+                        <button
+                          type="button"
+                          data-testid="panel-expand-btn"
+                          aria-label={panelExpanded ? "恢复并排分屏" : "全屏展开面板"}
+                          aria-pressed={panelExpanded}
+                          title={
+                            panelExpanded
+                              ? `恢复并排分屏 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
+                              : `全屏展开面板 (${isMacDesktop ? "⌘⇧M" : "Ctrl+Shift+M"})`
+                          }
+                          onClick={() => dispatchPanel({ type: "toggle_expanded" })}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          {panelExpanded ? (
+                            <Minimize2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="panel-close-btn"
+                          aria-label="收起面板"
+                          title={`收起面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`}
+                          onClick={() => handleTogglePanel(false)}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
 
-                    {isSplit && (
-                      <WorkspaceToolPane
+                    {panelOpen && activeTab?.kind === "overview" && (
+                      <WorkspaceOverviewPane
                         key={activeThread.id}
+                        thread={activeThread}
+                        branch={headerBranch}
+                        ahead={gitStatus.data?.ahead}
+                        behind={gitStatus.data?.behind}
+                        isGitRepo={gitStatus.data?.is_git_repo}
+                        gitFiles={gitStatus.data?.files ?? []}
+                        totalAdditions={gitStatus.data?.total_additions}
+                        totalDeletions={gitStatus.data?.total_deletions}
+                        pr={prDetail.data?.pr}
+                        pulls={pullsQuery.data?.pulls}
+                        subagents={overviewSubagents}
+                        backgroundTasks={overviewBackgroundTasks}
+                        previewPortLabel={previewPortLabel}
+                        sectionPrefs={overviewSectionPrefs}
+                        onToggleSection={handleToggleOverviewSection}
+                        onSelectTool={(tool) => openPanelToTab(tool, { replaceActiveOverview: true })}
+                        onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+                        onSelectThread={handleEnterWorkspace}
+                        onOpenGraph={() => setScreen("graph")}
+                      />
+                    )}
+
+                    {panelOpen && activeTab && activeTab.kind !== "overview" && (
+                      <WorkspaceToolPane
+                        key={`${activeThread.id}-${activeTab.id}`}
                         thread={activeThread}
                         onCheckoutPr={handleCheckoutPr}
                         onOpenThread={handleEnterWorkspace}
-                        tool={rightTool}
-                        layout="split"
+                        tool={activeTab.kind}
+                        layout={panelExpanded ? "full" : "split"}
                         micaDomains={micaDomainsQuery.data?.domains}
                         onSendPromptToAgent={handleSendPromptToActiveAgent}
                       />
+                    )}
+
+                    {/* AGY-style floating composer & status pill when the side panel is maximized */}
+                    {panelOpen && panelExpanded && (
+                      <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
+                        <form
+                          data-testid="maximized-composer-pill"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const text = maximizedPromptDraft.trim();
+                            if (!text || maximizedPromptBusy) return;
+                            setMaximizedPromptDraft("");
+                            setMaximizedPromptBusy(true);
+                            void handleSendPromptToActiveAgent(text, { keepExpanded: true }).finally(
+                              () => setMaximizedPromptBusy(false),
+                            );
+                          }}
+                          className="cfx-glass-overlay pointer-events-auto flex w-full max-w-[540px] items-center gap-2 rounded-full border border-line-strong/80 px-3 py-1.5 shadow-raised"
+                        >
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              (activeThread.pending_approvals ?? 0) > 0 ||
+                              activeThread.state === "waiting_approval"
+                                ? "bg-warning"
+                                : activeThread.state === "running"
+                                  ? "bg-success animate-pulse"
+                                  : activeThread.live
+                                    ? "bg-success"
+                                    : "bg-ink-faint/60"
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="shrink-0 text-2xs font-medium text-ink-muted">
+                            {(activeThread.pending_approvals ?? 0) > 0 ||
+                            activeThread.state === "waiting_approval"
+                              ? "待审批"
+                              : activeThread.state === "running"
+                                ? "运行中"
+                                : "就绪"}
+                          </span>
+                          <input
+                            type="text"
+                            data-testid="maximized-composer-input"
+                            aria-label="在全屏面板中继续发送消息"
+                            placeholder={`给 ${activeThread.name} 发消息…`}
+                            value={maximizedPromptDraft}
+                            disabled={maximizedPromptBusy}
+                            onChange={(e) => setMaximizedPromptDraft(e.target.value)}
+                            className="h-7 min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            data-testid="maximized-composer-send-btn"
+                            disabled={maximizedPromptBusy || !maximizedPromptDraft.trim()}
+                            aria-label="发送消息"
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-40"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="maximized-restore-chat-btn"
+                            title="恢复并排对话视图"
+                            onClick={() => dispatchPanel({ type: "set_expanded", expanded: false })}
+                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-elev/80 px-2.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                          >
+                            <Minimize2 className="h-3 w-3" />
+                            <span>对话</span>
+                          </button>
+                        </form>
+                      </div>
                     )}
                     </div>
                   </div>
@@ -1201,38 +2122,34 @@ export default function App() {
         </div>
       )}
 
-      {/* 4. Bottom 24px Status Bar */}
-      <footer
-        data-testid="workspace-statusbar"
-        className="flex h-6 shrink-0 select-none items-center justify-between gap-4 border-t border-line/40 bg-surface px-3 font-mono text-2xs text-ink-faint/80"
-      >
-        <div className="flex items-center gap-3 overflow-hidden">
-          <span className="truncate">
-            ⎇ {gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch || "—"}
-          </span>
-          {(diffTotals.add > 0 || diffTotals.del > 0) && (
-            <span>
-              <span className="text-success">+{diffTotals.add}</span>{" "}
-              <span className="text-danger">-{diffTotals.del}</span>
-            </span>
-          )}
-          {prChecksSummary && prChecksSummary.total > 0 && (
-            <span className={prChecksSummary.passed < prChecksSummary.total ? "text-warning" : "text-success"}>
-              PR #{prChecksSummary.number} · {prChecksSummary.passed}/{prChecksSummary.total} checks
-            </span>
-          )}
-
-        </div>
-
-        <div className="hidden items-center gap-3 sm:flex">
-          <span
-            className="text-success"
-            title={network ? `${network.preferred_ip}:${network.port}` : "localhost:9527"}
-          >
-            ● MCP 已就绪
-          </span>
-        </div>
-      </footer>
+      {/* 4. Bottom 24px Status Bar — isolated per screen: workspace git/context/
+          quota facts never leak into graph, skills, plugins or settings. */}
+      <ScreenStatusBar
+        screen={screen}
+        activeThread={activeThread}
+        branch={
+          gitStatus.data?.branch || activeThread?.worktree_branch || activeThread?.base_branch || null
+        }
+        diffAdded={diffTotals.add}
+        diffDeleted={diffTotals.del}
+        prChecks={prChecksSummary}
+        graph={
+          graphQuery.data?.nodes && graphQuery.data?.edges
+            ? { nodes: graphQuery.data.nodes.length, edges: graphQuery.data.edges.length }
+            : null
+        }
+        activeCallCount={activeCalls.length}
+        network={network ?? null}
+        cliProbes={cliProbes}
+        pluginCounts={
+          pluginsQuery.data?.plugins
+            ? {
+                enabled: pluginsQuery.data.plugins.filter((p) => p.enabled).length,
+                total: pluginsQuery.data.plugins.length,
+              }
+            : null
+        }
+      />
 
       {/* Modals (lazy-loaded on first open so they never bloat initial startup) */}
       <Suspense fallback={null}>
@@ -1240,13 +2157,14 @@ export default function App() {
           <NewWorkspaceModal
             open={newWsModal.open}
             onClose={() => setNewWsModal({ open: false })}
-            projects={projects}
+            projects={activeRemoteTarget ? remoteProjects : projects}
             defaultDir={newWsModal.prefillDir}
             defaultPrNumber={newWsModal.prNumber}
             threads={threads}
-            cliProbes={cliProbes}
+            cliProbes={activeRemoteTarget ? (remoteCliProbes ?? []) : cliProbes}
+            remoteTarget={activeRemoteTarget}
             onCreated={(thread) => {
-              void handleRefreshWorkspace();
+              void invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
               handleEnterWorkspace(thread.id);
             }}
           />
@@ -1266,11 +2184,12 @@ export default function App() {
           <ImportSessionsModal
             open={importModal.open}
             initialDir={importModal.initialDir}
-            projects={projects}
-            cliProbes={cliProbes}
+            projects={activeRemoteTarget ? remoteProjects : projects}
+            cliProbes={activeRemoteTarget ? (remoteCliProbes ?? []) : cliProbes}
+            remoteTarget={activeRemoteTarget}
             onClose={() => setImportModal({ ...importModal, open: false })}
             onImported={(threadId) => {
-              void handleRefreshWorkspace();
+              void invalidateWorkspaceQueries(activeRemoteTarget?.nodeId);
               handleEnterWorkspace(threadId);
             }}
           />
@@ -1291,20 +2210,52 @@ export default function App() {
             threads={threads}
             activeThreadId={activeThreadId}
             localHostname={localHostname}
-            isSplit={isSplit}
+            isSplit={panelOpen}
             sidebarCollapsed={sidebarCollapsed}
             onSelectThread={handleEnterWorkspace}
             onSelectTool={handleSelectToolFromPalette}
+            onOpenSideQuestion={() => handleOpenSideQuestion()}
             onSelectScreen={setScreen}
             onOpenNewWorkspace={() => setNewWsModal({ open: true })}
             onOpenConnect={() => setConnectOpen(true)}
-            onToggleSplit={() => handleToggleSplit()}
+            onToggleSplit={() => handleTogglePanel()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
             onToggleTheme={handleToggleTheme}
             onResetThemeSafeMode={handleResetThemeSafeMode}
           />
         )}
       </Suspense>
+
+      {activeThread && screen === "workspace" && !panelOpen && (
+        <WorkspaceOverviewPopover
+          open={overviewPopoverOpen}
+          onClose={() => setOverviewPopoverOpen(false)}
+          anchorRef={overviewBtnRef}
+          onOpenFullPanel={() => openPanelToTab("overview")}
+          thread={activeThread}
+          branch={headerBranch}
+          ahead={gitStatus.data?.ahead}
+          behind={gitStatus.data?.behind}
+          isGitRepo={gitStatus.data?.is_git_repo}
+          gitFiles={gitStatus.data?.files ?? []}
+          totalAdditions={gitStatus.data?.total_additions}
+          totalDeletions={gitStatus.data?.total_deletions}
+          pr={prDetail.data?.pr}
+          pulls={pullsQuery.data?.pulls}
+          subagents={overviewSubagents}
+          backgroundTasks={overviewBackgroundTasks}
+          previewPortLabel={previewPortLabel}
+          sectionPrefs={overviewSectionPrefs}
+          onToggleSection={handleToggleOverviewSection}
+          onSelectTool={(tool) => openPanelToTab(tool)}
+          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+          onSelectThread={handleEnterWorkspace}
+          onOpenGraph={() => {
+            setOverviewPopoverOpen(false);
+            setScreen("graph");
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -7,7 +7,7 @@ import {
   approvePendingCall,
   askThread,
   checkInbox,
-  hangupCall,
+  hangupCallAsync,
   listMessages,
   replyMessage,
 } from "../../core/messages.js";
@@ -19,15 +19,19 @@ import {
 } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
-import { getFederationAggregator } from "../../core/federation/registry.js";
-import { isLoopbackAddress } from "../../core/federation/types.js";
 import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
 import {
   disableTailscaleServe,
   enableTailscaleServe,
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
-import { resourceId, type ServerContext } from "../context.js";
+import { rejectNonLoopback } from "../loopback-guard.js";
+import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
+import {
+  consoleMutationAdmission,
+  explicitSessionId,
+  isConsoleImpersonation,
+} from "../console-guard.js";
 
 export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write, port } = ctx;
@@ -59,9 +63,8 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Body: { enabled?: boolean } }>("/system/tailscale/serve", async (req, reply) => {
     // Mutating the machine's Tailscale serve config is a local-console-only
     // action; remote LAN/Tailnet callers get refused.
-    if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
-      return sendHttpError(reply, 403, "tailscale serve 开关仅允许本机操作");
-    }
+    const denied = rejectNonLoopback(req, reply, "tailscale serve 开关仅允许本机操作");
+    if (denied) return denied;
     if (typeof req.body?.enabled !== "boolean") {
       return sendHttpError(reply, 400, "enabled (boolean) is required");
     }
@@ -96,42 +99,48 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
       context?: string | null;
     };
   }>("/mesh/calls", async (req, reply) => {
-    const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
-    const toThread = req.body?.to_thread ?? "";
-    // Remote-federation targets are forwarded to the owning node instead of
-    // being resolved against the local thread registry.
-    if (toThread.startsWith("remote::")) {
-      const aggregator = getFederationAggregator(db);
-      if (!aggregator) return sendHttpError(reply, 503, "federation unavailable");
-      const forwarded = await aggregator.forwardMeshCall(toThread, {
-        from_thread: from,
-        question: req.body?.question ?? "",
-        context: req.body?.context ?? null,
-      });
-      if (!forwarded.ok) {
-        return sendHttpError(reply, forwarded.status, forwarded.reason ?? "远程呼叫转发失败");
-      }
-      return reply.code(201).send(forwarded.message);
+    // An explicitly identified agent session may not claim the web-console
+    // identity — that would bypass DND, approval, hop and cooldown guardrails.
+    const headerSession = explicitSessionId(req);
+    if (isConsoleImpersonation(headerSession, req.body?.from_thread)) {
+      return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 发起呼叫");
     }
+    const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
+    // Calls placed AS the console are a human action: machine-local only, or a
+    // remote caller holding the federation shared secret.
+    if (from === WEB_CONSOLE_ID) {
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
+    }
+    const toThread = req.body?.to_thread ?? "";
     const result = await askThread(db, {
       from_thread: from,
       to_thread: toThread,
       question: req.body?.question ?? "",
       context: req.body?.context ?? null,
+      threadManager: ctx.threadManager,
     });
     return reply.code(201).send(result);
   });
 
   app.post<{ Params: { id: string } }>("/mesh/calls/:id/approve", async (req, reply) => {
-    const result = await approvePendingCall(db, resourceId(req.params.id));
+    const denied = consoleMutationAdmission(db, req);
+    if (denied) return sendHttpError(reply, 403, denied);
+    const result = await approvePendingCall(db, resourceId(req.params.id), {
+      threadManager: ctx.threadManager,
+    });
     return reply.send(result);
   });
 
   app.post<{ Params: { id: string }; Body: { reason?: string } }>(
     "/mesh/calls/:id/hangup",
     async (req, reply) => {
-      const message = await write(() =>
-        hangupCall(db, resourceId(req.params.id), req.body?.reason?.trim() || "已由用户手动挂断"),
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
+      const message = await hangupCallAsync(
+        db,
+        resourceId(req.params.id),
+        req.body?.reason?.trim() || "已由用户手动挂断",
       );
       return reply.send({ message });
     },
@@ -141,7 +150,17 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
     "/mesh/calls/:id/reply",
     async (req, reply) => {
       if (!req.body?.reply?.trim()) return sendHttpError(reply, 400, "reply is required");
+      if (isConsoleImpersonation(explicitSessionId(req), req.body?.from_thread)) {
+        return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 回复呼叫");
+      }
       const replier = req.body.from_thread?.trim() || ctx.requireSession(req);
+      // Replying AS the console (explicitly or by missing-header default)
+      // settles any pending call on the human's behalf: machine-local only, or
+      // a remote caller holding the federation shared secret.
+      if (replier === WEB_CONSOLE_ID) {
+        const denied = consoleMutationAdmission(db, req);
+        if (denied) return sendHttpError(reply, 403, denied);
+      }
       const message = await write(() =>
         replyMessage(db, resourceId(req.params.id), replier, req.body.reply.trim()),
       );
@@ -207,6 +226,10 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Params: { id: string }; Body: { incoming_call_mode: IncomingCallMode } }>(
     "/threads/:id/call-mode",
     async (req, reply) => {
+      // Changing a thread's incoming-call policy is a human console decision:
+      // loopback only, or a remote caller holding the federation shared secret.
+      const denied = consoleMutationAdmission(db, req);
+      if (denied) return sendHttpError(reply, 403, denied);
       const mode = req.body?.incoming_call_mode;
       if (!isValidIncomingCallMode(mode)) {
         return sendHttpError(reply, 400, "incoming_call_mode must be auto | ask | dnd");
@@ -217,7 +240,7 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
         updateThread(db, req.params.id, { incoming_call_mode: mode }),
       );
       if (!updated) return sendHttpError(reply, 404, "thread not found");
-      const manager = getThreadManager();
+      const manager = ctx.threadManager ?? getThreadManager();
       const decorated = manager ? manager.decorateThread(updated) : updated;
       publishLiveEvent({
         type: "thread.updated",

@@ -83,6 +83,7 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     const health = await fetch(`${baseUrl}/healthz`).then((r) => r.json());
     assert.equal(health.ok, true);
     assert.equal(health.schema, "v2");
+    assert.equal(health.service, "conflux");
 
     const projRes = await fetch(`${baseUrl}/projects`, {
       method: "POST",
@@ -126,6 +127,14 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     )) as { diff: string };
     assert.ok(gitDiff.diff.includes("+export const greeting = 'v2';"));
 
+    // Confinement at the HTTP boundary: cross-drive absolute paths, device
+    // prefixes, traversal, and git pathspec magic in the `path` query must
+    // surface as 400.
+    for (const evil of ["D:%5Csecret.txt", "D:%2Fsecret.txt", "..%2Fescape.txt", "%3A(exclude)src"]) {
+      const res = await fetch(`${baseUrl}/threads/${thread.id}/git/diff?path=${evil}`);
+      assert.equal(res.status, 400, `evil diff path must 400: ${evil}`);
+    }
+
     const treeRes = await fetch(`${baseUrl}/workspace/tree`);
     const treeEtag = treeRes.headers.get("etag");
     assert.ok(treeEtag, "GET /workspace/tree should emit an ETag");
@@ -153,8 +162,18 @@ test("v2 HTTP + SSE live server handles workspace tree, threads, approvals, git 
     });
     assert.equal(treeAfterStop.status, 200);
     assert.notEqual(treeAfterStop.headers.get("etag"), treeEtag);
+    // Uncommitted changes (hello.ts above) must be refused without force.
+    const dirtyCleanRes = await fetch(`${baseUrl}/threads/${thread.id}/worktree/cleanup`, {
+      method: "POST",
+    });
+    assert.equal(dirtyCleanRes.status, 409);
+    const dirtyBody = (await dirtyCleanRes.json()) as { code: string; dirty_count: number };
+    assert.equal(dirtyBody.code, "WORKTREE_DIRTY");
+    assert.ok(dirtyBody.dirty_count >= 1);
     const cleanRes = await fetch(`${baseUrl}/threads/${thread.id}/worktree/cleanup`, {
       method: "POST",
+      headers: { "Content-Type": "application/json", "X-Session-Id": WEB_CONSOLE_ID },
+      body: JSON.stringify({ force: true }),
     });
     assert.equal(cleanRes.status, 200);
 

@@ -21,7 +21,7 @@ Conflux scans three scopes for `conflux-plugin.json` manifests:
 
 ### Contribution Points
 
-- **UI Theme Plugins (declarative / CSS)**: Customize light/dark palettes via semantic tokens and sanitized CSS (comments stripped, CSS escapes decoded, `@import` and remote `url()` / `image-set()` blocked).
+- **UI Theme Plugins & Workspace Skins (declarative / CSS)**: Customize light/dark palettes via semantic tokens, sanitized CSS (comments stripped, CSS escapes decoded, `@import` and remote `url()` / `image-set()` blocked), and stable `.cfx-skin-*` surface hooks (`.cfx-skin-msg-user`, `.cfx-skin-msg-assistant`, `.cfx-skin-composer`, `.cfx-skin-sidebar`, `.cfx-skin-header`, etc.) that repaint surfaces without altering layout geometry. **Settings → Appearance** also includes built-in skin presets and local image/video backdrops (HTTP Range streaming, automatic pause on blur/hidden, and low-power static mode).
 - **Executable Tools (`contributes.tools`)**: Hosted inside an isolated Node.js Extension Host child process (`child_process.fork`, `shell: false`, bidirectional JSON-RPC 2.0), bridged directly into `ToolRegistry` and optionally mirrored onto MCP (`conflux_tool__*`).
 - **Plugin Slash Commands (`contributes.commands`)**: Surfaced in the composer's native `/` autocomplete and command palette (such as `/github-pr` from the built-in GitHub plugin).
 - **Lightweight Views (`contributes.views`)**: Supports zero-JS declarative view models and Shadow DOM Web Components mounted in `plugins-panel` or `right-inspector`.

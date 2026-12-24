@@ -1,5 +1,6 @@
-import { clipTail, type ThreadRateLimitInfo } from "@conflux/shared";
+import { clipTail, type ThreadGoalInfo, type ThreadRateLimitInfo } from "@conflux/shared";
 import type { ManagedEventType } from "../managed/adapter.js";
+import { normalizeCodexRateLimitSnapshot } from "./rate-limits.js";
 
 /** Upper bound for one streamed command-output chunk carried in a live frame. */
 const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
@@ -34,11 +35,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const GOAL_STATUSES = new Set([
+  "active",
+  "paused",
+  "blocked",
+  "usageLimited",
+  "budgetLimited",
+  "complete",
+]);
+
+/**
+ * Project the app-server's `ThreadGoal` onto the shared wire shape. An
+ * unreadable or goal-less payload yields null (callers render "no goal set").
+ */
+export function normalizeCodexThreadGoal(raw: unknown): ThreadGoalInfo | null {
+  if (!isRecord(raw)) return null;
+  const objective = typeof raw.objective === "string" ? raw.objective.trim().slice(0, 2000) : "";
+  if (!objective) return null;
+  const rawStatus = typeof raw.status === "string" ? raw.status : "";
+  const status: ThreadGoalInfo["status"] = GOAL_STATUSES.has(rawStatus)
+    ? (rawStatus as ThreadGoalInfo["status"])
+    : "active";
+  const tokenBudget = finiteCount(raw.tokenBudget);
+  return {
+    objective,
+    status,
+    token_budget: tokenBudget !== undefined ? Math.floor(tokenBudget) : null,
+    tokens_used: finiteCount(raw.tokensUsed) ?? 0,
+    time_used_seconds: finiteCount(raw.timeUsedSeconds) ?? 0,
+    created_at: finiteCount(raw.createdAt) ?? 0,
+    updated_at: finiteCount(raw.updatedAt) ?? 0,
+  };
+}
+
 /**
  * Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
  * two windows (primary/secondary) become separate entries keyed by the limit
- * id so the UI can label them; a snapshot reporting `rateLimitReachedType`
- * reads as rejected, a high utilization as allowed_warning.
+ * id (or, when the window length is known, the semantic 5h/7d bucket name) so
+ * the UI can label them; a snapshot reporting `rateLimitReachedType` reads as
+ * rejected, a high utilization as allowed_warning.
  */
 function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   const p = (params ?? {}) as {
@@ -46,33 +81,7 @@ function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   };
   const snap = isRecord(p.rateLimits) ? p.rateLimits : isRecord(params) ? (params as Record<string, unknown>) : null;
   if (!snap) return null;
-  const limitId = typeof snap.limitId === "string" && snap.limitId ? snap.limitId : "codex";
-  const reachedType =
-    typeof snap.rateLimitReachedType === "string" && snap.rateLimitReachedType.length > 0
-      ? snap.rateLimitReachedType
-      : null;
-  const out: ThreadRateLimitInfo[] = [];
-  for (const slot of ["primary", "secondary"] as const) {
-    const win = isRecord(snap[slot]) ? snap[slot] : null;
-    if (!win || typeof win.usedPercent !== "number" || !Number.isFinite(win.usedPercent)) continue;
-    const utilization = Math.max(0, Math.min(100, win.usedPercent));
-    const rawReset =
-      typeof win.resetsAt === "number" && Number.isFinite(win.resetsAt) && win.resetsAt > 0
-        ? win.resetsAt
-        : null;
-    const resetsAtMs = rawReset !== null ? (rawReset < 1e12 ? rawReset * 1000 : rawReset) : null;
-    out.push({
-      status:
-        reachedType !== null && (reachedType === slot || utilization >= 100)
-          ? "rejected"
-          : utilization >= 80
-            ? "allowed_warning"
-            : "allowed",
-      rate_limit_type: `${limitId}_${slot}`,
-      utilization,
-      resets_at: resetsAtMs,
-    });
-  }
+  const out = normalizeCodexRateLimitSnapshot(snap);
   return out.length > 0 ? out : null;
 }
 
@@ -101,9 +110,13 @@ function hookEvent(params: unknown, phase: "started" | "completed"): EventBody |
 }
 
 /**
- * `thread/tokenUsage/updated` → token usage snapshot. `lastTokenUsage` is the
- * context of the most recent request (what the window gauge measures) while the
- * top-level total is the running sum across the session.
+ * `thread/tokenUsage/updated` → token usage snapshot. App-Server v2 nests the
+ * per-request breakdown in `usage.last` and the running session total in
+ * `usage.total.totalTokens`; older builds use flat `lastTokenUsage` /
+ * `totalTokens`. `last` is the context of the most recent request (what the
+ * window gauge measures). OpenAI semantics: `inputTokens` already contains
+ * `cachedInputTokens`, so a missing per-request total falls back to
+ * input+output and never adds the cached share on top.
  */
 function tokenUsageEvent(params: unknown): EventBody | null {
   const p = (params ?? {}) as { tokenUsage?: unknown; token_usage?: unknown };
@@ -115,25 +128,31 @@ function tokenUsageEvent(params: unknown): EventBody | null {
         ? (params as Record<string, unknown>)
         : null;
   if (!usage) return null;
-  const last = isRecord(usage.lastTokenUsage)
-    ? usage.lastTokenUsage
-    : isRecord(usage.last_token_usage)
-      ? usage.last_token_usage
-      : null;
+  const last = isRecord(usage.last)
+    ? usage.last
+    : isRecord(usage.lastTokenUsage)
+      ? usage.lastTokenUsage
+      : isRecord(usage.last_token_usage)
+        ? usage.last_token_usage
+        : null;
   const inputTokens =
     finiteCount(last?.inputTokens) ?? finiteCount(last?.input_tokens);
   const outputTokens =
     finiteCount(last?.outputTokens) ?? finiteCount(last?.output_tokens);
   const cachedInputTokens =
     finiteCount(last?.cachedInputTokens) ?? finiteCount(last?.cached_input_tokens);
-  const breakdown = [inputTokens, outputTokens, cachedInputTokens];
   const totalTokens =
     finiteCount(last?.totalTokens) ??
     finiteCount(last?.total_tokens) ??
-    (breakdown.every((v) => v !== undefined)
-      ? (inputTokens ?? 0) + (outputTokens ?? 0) + (cachedInputTokens ?? 0)
+    (inputTokens !== undefined || cachedInputTokens !== undefined || outputTokens !== undefined
+      ? (inputTokens ?? cachedInputTokens ?? 0) + (outputTokens ?? 0)
       : undefined);
-  const cumulativeTokens = finiteCount(usage.totalTokens) ?? finiteCount(usage.total_tokens);
+  const totalUsage = isRecord(usage.total) ? usage.total : null;
+  const cumulativeTokens =
+    finiteCount(totalUsage?.totalTokens) ??
+    finiteCount(totalUsage?.total_tokens) ??
+    finiteCount(usage.totalTokens) ??
+    finiteCount(usage.total_tokens);
   const contextWindow =
     finiteCount(usage.modelContextWindow) ??
     finiteCount(usage.model_context_window) ??
@@ -618,6 +637,27 @@ export function normalizeNotification(method: string, params: unknown): EventBod
           text: "Codex 会话已被删除",
         },
         ephemeral: true,
+      };
+    case "thread/goal/updated": {
+      const p = (params ?? {}) as { goal?: unknown };
+      const goal = normalizeCodexThreadGoal(p.goal);
+      if (!goal) return null;
+      return {
+        type: "status",
+        payload: {
+          phase: "goal_updated",
+          goal,
+          text: `会话目标已更新：${goal.objective.slice(0, 120)}`,
+        },
+      };
+    }
+    case "thread/goal/cleared":
+      return {
+        type: "status",
+        payload: {
+          phase: "goal_cleared",
+          text: "会话目标已清除",
+        },
       };
     case "app/list/updated":
       return {

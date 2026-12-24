@@ -3,6 +3,7 @@ import type { Project } from "@conflux/shared";
 import { FolderOpen, Plus, X } from "lucide-react";
 import { api } from "../api";
 import { useDiscoveredProjects } from "../hooks";
+import { ModalShell } from "./ModalShell";
 
 interface AddProjectModalProps {
   open: boolean;
@@ -24,15 +25,7 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
   useEffect(() => {
     if (!open) return;
     setError(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   const projectByKey = useMemo(() => {
     const map = new Map<string, Project>();
@@ -58,8 +51,6 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
       }));
     return [...list, ...extra];
   }, [discoveredQuery.data?.projects, projects]);
-
-  if (!open) return null;
 
   const hasNativePicker = Boolean(
     typeof window !== "undefined" &&
@@ -112,19 +103,13 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
   };
 
   return (
-    <div
-      data-testid="add-project-modal"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      className="cfx-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      testId="add-project-modal"
+      ariaLabel="添加项目目录"
+      panelClassName="flex max-h-[82vh] w-full max-w-[580px] flex-col overflow-hidden rounded-xl"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="添加项目目录"
-        className="cfx-glass-overlay flex max-h-[82vh] w-full max-w-[580px] flex-col overflow-hidden rounded-xl"
-      >
         <div className="flex items-center justify-between border-b border-line bg-paper/70 px-4 py-3">
           <h2 className="text-sm font-semibold text-ink">添加项目目录</h2>
           <button
@@ -240,7 +225,6 @@ export function AddProjectModal({ open, projects, onClose, onChanged }: AddProje
             完成
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

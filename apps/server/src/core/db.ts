@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 36;
+export const SCHEMA_VERSION = 38;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -199,7 +199,6 @@ CREATE TABLE IF NOT EXISTS agent_threads (
 CREATE INDEX IF NOT EXISTS idx_threads_project ON agent_threads(project_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_threads_workdir ON agent_threads(workdir, state);
 CREATE INDEX IF NOT EXISTS idx_threads_kind_state ON agent_threads(kind, state);
-CREATE INDEX IF NOT EXISTS idx_threads_runtime_ext ON agent_threads(runtime, external_session_id);
 
 CREATE TABLE IF NOT EXISTS agent_templates (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,19 +256,25 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_last_interact ON edges(last_interact_at DESC);
 
 CREATE TABLE IF NOT EXISTS messages (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  edge_id      INTEGER,
-  from_thread  TEXT NOT NULL,
-  to_thread    TEXT NOT NULL,
-  question     TEXT NOT NULL,
-  context      TEXT,
-  reply        TEXT,
-  status       TEXT NOT NULL DEFAULT 'pending',
-  room_id      INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
-  trace_id     TEXT,
-  hop_count    INTEGER NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL,
-  replied_at   TEXT
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  edge_id           INTEGER,
+  from_thread       TEXT NOT NULL,
+  to_thread         TEXT NOT NULL,
+  question          TEXT NOT NULL,
+  context           TEXT,
+  reply             TEXT,
+  status            TEXT NOT NULL DEFAULT 'pending',
+  room_id           INTEGER REFERENCES rooms(id) ON DELETE SET NULL,
+  trace_id          TEXT,
+  hop_count         INTEGER NOT NULL DEFAULT 0,
+  remote_node_id    TEXT,
+  remote_message_id INTEGER,
+  remote_from_name  TEXT,
+  remote_from_host  TEXT,
+  remote_to_name    TEXT,
+  remote_to_host    TEXT,
+  created_at        TEXT NOT NULL,
+  replied_at        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_to ON messages(to_thread, status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_from ON messages(from_thread, id DESC);
@@ -472,14 +477,18 @@ CREATE TABLE IF NOT EXISTS delegations (
 CREATE INDEX IF NOT EXISTS idx_delegations_thread_run ON delegations(thread_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_delegations_parent_created ON delegations(parent_thread_id, created_at DESC);
 
+-- Composite PK: state is per (plugin, scope, project). project_id uses the
+-- NOT NULL sentinel 0 for scope-less rows because SQLite treats NULLs as
+-- distinct in composite PKs, which would defeat ON CONFLICT deduplication.
 CREATE TABLE IF NOT EXISTS plugin_states (
-  plugin_id TEXT PRIMARY KEY,
+  plugin_id TEXT NOT NULL,
   scope     TEXT NOT NULL,
-  project_id INTEGER,
+  project_id INTEGER NOT NULL DEFAULT 0,
   enabled   INTEGER NOT NULL DEFAULT 1,
   trusted   INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (plugin_id, scope, project_id)
 );
 
 CREATE TABLE IF NOT EXISTS plugin_settings (
@@ -547,6 +556,9 @@ export function openDb(config: Config): DB {
     if (!threadCols.has("external_session_id")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN external_session_id TEXT`);
     }
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_threads_runtime_ext ON agent_threads(runtime, external_session_id)`,
+    );
     if (!threadCols.has("mica_pane_id")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN mica_pane_id INTEGER`);
     }
@@ -633,6 +645,27 @@ export function openDb(config: Config): DB {
     if (!msgCols.has("trace_id")) {
       db.exec(`ALTER TABLE messages ADD COLUMN trace_id TEXT`);
     }
+    if (!msgCols.has("remote_node_id")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_node_id TEXT`);
+    }
+    if (!msgCols.has("remote_message_id")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_message_id INTEGER`);
+    }
+    if (!msgCols.has("remote_from_name")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_from_name TEXT`);
+    }
+    if (!msgCols.has("remote_from_host")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_from_host TEXT`);
+    }
+    if (!msgCols.has("remote_to_name")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_to_name TEXT`);
+    }
+    if (!msgCols.has("remote_to_host")) {
+      db.exec(`ALTER TABLE messages ADD COLUMN remote_to_host TEXT`);
+    }
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_messages_remote_ref ON messages(remote_node_id, remote_message_id)`,
+    );
     const workflowStepCols = new Set(
       (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
     );
@@ -660,6 +693,59 @@ export function openDb(config: Config): DB {
         )
         WHERE last_message_id IS NULL
       `);
+    }
+    // v37 -> v38: `plugin_states` had a single-column PK on plugin_id, so a
+    // toggle/trust in one project overwrote the only row and silently reset
+    // every other scope's state. Rebuild it with the composite PK; legacy
+    // NULL project_id rows map to the 0 sentinel (the old PK guaranteed one
+    // row per plugin_id, so the mapping can never collide). The rebuild runs
+    // as one transaction: DDL is transactional in SQLite, so a crash mid-
+    // upgrade rolls back to the intact v37 table instead of leaving a
+    // half-renamed schema or silently wiped state behind.
+    const pluginStateCols = db.pragma("table_info(plugin_states)") as Array<{
+      name: string;
+      pk: number;
+    }>;
+    // SCHEMA_SQL just ran `CREATE TABLE IF NOT EXISTS`, so the table exists;
+    // only its PK shape decides whether the v37 rebuild is still needed.
+    const hasCompositePk = (pluginStateCols.find((c) => c.name === "scope")?.pk ?? 0) > 0;
+    if (!hasCompositePk) {
+      try {
+        db.exec(`
+          BEGIN IMMEDIATE;
+          CREATE TABLE plugin_states_v38 (
+            plugin_id TEXT NOT NULL,
+            scope     TEXT NOT NULL,
+            project_id INTEGER NOT NULL DEFAULT 0,
+            enabled   INTEGER NOT NULL DEFAULT 1,
+            trusted   INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (plugin_id, scope, project_id)
+          );
+          INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
+            SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
+            FROM plugin_states
+            -- Orphaned project slots (their project was deleted before the
+            -- composite-PK era, which never cleaned plugin_states) are dropped:
+            -- keeping them would block same-id plugins from ever cleaning
+            -- their settings and resurrect stale state on project-id reuse.
+            WHERE NOT (
+              scope = 'project'
+              AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
+            );
+          DROP TABLE plugin_states;
+          ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
+          COMMIT;
+        `);
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK;`);
+        } catch {
+          // transaction already closed (e.g. the failure was the COMMIT itself)
+        }
+        throw err;
+      }
     }
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
     logger.info({ from: current, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");

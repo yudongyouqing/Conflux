@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentThread } from "@conflux/shared";
-import { Lock, ShieldAlert, X } from "lucide-react";
+import { X } from "lucide-react";
 import { RuntimeGlyph, runtimeBaseLabel, sourceVariantTag } from "./brand-icons";
 
 interface SessionRowProps {
@@ -132,7 +132,9 @@ export function SessionRow({
         : online || locked
           ? "bg-success"
           : "";
-  const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop + "/5";
+  // Hop depth only — the configured cap lives in the mesh drawer header,
+  // so this tooltip never disagrees with max_autonomous_hops.
+  const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop;
   return (
     <div className="group/row relative min-w-0">
       {editing ? (
@@ -173,7 +175,7 @@ export function SessionRow({
                 cancelRename();
               }
             }}
-            className="min-w-0 flex-1 rounded-lg border border-accent bg-elev px-2 py-0.5 text-[13px] font-medium text-ink focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-accent bg-elev px-2 py-0.5 text-[13px] font-medium text-ink focus-visible:ring-2 focus-visible:ring-ink/30"
           />
         </div>
       ) : (
@@ -215,7 +217,13 @@ export function SessionRow({
         }}
         className={`flex min-h-[36px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors
           ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
-          ${active ? "bg-tile-active font-medium text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"}`}
+          ${
+            active
+              ? inbox
+                ? "bg-tile font-medium text-ink ring-1 ring-inset ring-line-strong/60"
+                : "bg-tile-active font-medium text-ink"
+              : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+          }`}
       >
         <span
           className="relative inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center"
@@ -248,7 +256,7 @@ export function SessionRow({
               className="inline-flex items-center gap-1 text-warning"
               data-testid={region + "-approval-badge-" + thread.id}
             >
-              <ShieldAlert size={12} />
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning" />
               待批 {pending || 1}
             </span>
           ) : locked ? (
@@ -256,11 +264,17 @@ export function SessionRow({
               className={`inline-flex items-center gap-1 ${waiting ? "text-warning" : "text-success"}`}
               data-testid={region + "-lock-badge-" + thread.id}
             >
-              <Lock size={11} />
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${waiting ? "bg-warning" : "bg-success"}`}
+              />
               {waiting ? "等待选择" : "运行中"}
             </span>
           ) : call ? (
-            <span className="text-info">互调</span>
+            <span className="inline-flex items-center gap-1 text-info">
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-info" />
+              互调
+            </span>
           ) : pr ? (
             <span>PR #{pr}</span>
           ) : remote ? (
@@ -276,7 +290,7 @@ export function SessionRow({
           aria-label="从列表移除会话"
           title="从侧边栏移除（不删除本机记录文件，可随时重新导入）"
           onClick={() => onDismiss(thread.id)}
-          className="pointer-events-none absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-ink-faint opacity-0 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+          className="pointer-events-none absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-ink-faint opacity-0 hover:bg-tile-active hover:text-ink group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
         >
           <X size={12} />
         </button>

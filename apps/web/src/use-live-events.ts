@@ -12,11 +12,23 @@ import type {
   TranscriptItem,
   WorkspaceTreeResponse,
 } from "@conflux/shared";
-import { apiUrl } from "./api";
+import { api, apiUrl } from "./api";
 import { clearAllLiveOverlays, clearLiveOverlay, dispatchLiveFrame } from "./live-overlay";
 import { clearThreadEphemeralState } from "./thread-ephemeral-store";
 
 const COALESCE_INVALIDATE_MS = 150;
+/** Page size for post-reconnect transcript catch-up (server clamps to 1000). */
+const RECONCILE_TRANSCRIPT_LIMIT = 1000;
+/** Bound catch-up work per cached transcript per reconnect (8 × 1000 items). */
+const RECONCILE_TRANSCRIPT_MAX_PAGES = 8;
+/**
+ * One delayed retry when a reconcile fetch fails or the response is an
+ * ambiguous empty read. Without it, a rotated transcript + a single transient
+ * read error would wedge the cached cursor above the new file's offsets:
+ * every later delta reports a smaller cursor and is dropped, freezing the
+ * view until the next SSE flap.
+ */
+const RECONCILE_TRANSCRIPT_RETRY_MS = 2500;
 
 let liveConnected = false;
 const connectionListeners = new Set<() => void>();
@@ -84,6 +96,190 @@ function removeThreadFromGraph(graph: Graph | undefined, threadId: string): Grap
     nodes: graph.nodes.filter((n) => n.id !== threadId),
     edges: graph.edges.filter((e) => e.from !== threadId && e.to !== threadId),
   };
+}
+
+/**
+ * Monotonic incremental merge for transcript pages: appends only items the
+ * cache does not already hold and never regresses `next_cursor`. Shared by
+ * the `transcript.delta` handler and the reconnect reconcile so replays are
+ * idempotent and concurrent writers can never clobber each other's cursor.
+ * Older pages prepended by "load older" (`has_more_before` / `oldest_offset`)
+ * pass through untouched — a forward merge only ever appends at the tail.
+ */
+export function mergeTranscriptPage(
+  current: ThreadTranscriptResponse,
+  items: TranscriptItem[],
+  nextCursor: number,
+): ThreadTranscriptResponse {
+  if (nextCursor <= current.next_cursor) return current;
+  const seen = new Set(current.items.map((i) => i.id));
+  const merged = current.items.slice();
+  for (const it of items) {
+    // Tolerate a malformed element (proxy garbage) instead of throwing from
+    // inside the setQueryData updater, which would reject the whole reconcile.
+    if (!it || typeof it.id !== "string") continue;
+    if (seen.has(it.id)) continue;
+    seen.add(it.id);
+    merged.push(it);
+  }
+  return { ...current, items: merged, next_cursor: nextCursor };
+}
+
+export interface TranscriptReconcileOptions {
+  /** Items requested per incremental fetch (server clamps to 1000). */
+  limit?: number;
+  /** Maximum incremental pages consumed per cached transcript per reconnect. */
+  maxPages?: number;
+  /** Delay before the single failure retry (tests shrink it). */
+  retryDelayMs?: number;
+}
+
+/** Resolved per-pass settings shared by every reconcile entry point. */
+interface TranscriptPassConfig {
+  limit: number;
+  maxPages: number;
+  retryDelayMs: number;
+}
+
+/**
+ * Incremental transcript catch-up after an SSE outage.
+ *
+ * A plain `invalidateQueries` would re-run the tail-first queryFn
+ * (`cursor=0`) and REPLACE the cache with the newest window, throwing away
+ * pages the reader prepended via "load older". Instead page forward from each
+ * cached entry's own `next_cursor`, appending only unseen items. A response
+ * cursor BELOW the cached one means the transcript file was rotated or
+ * truncated (the server re-tails from the new file): replace the entry with
+ * that fresh window, since old byte offsets no longer map to the new file.
+ */
+export async function reconcileThreadTranscripts(
+  qc: QueryClient,
+  opts: TranscriptReconcileOptions = {},
+): Promise<void> {
+  const cfg: TranscriptPassConfig = {
+    limit: Math.max(1, Math.min(opts.limit ?? RECONCILE_TRANSCRIPT_LIMIT, 1000)),
+    maxPages: Math.max(1, opts.maxPages ?? RECONCILE_TRANSCRIPT_MAX_PAGES),
+    retryDelayMs: Math.max(0, opts.retryDelayMs ?? RECONCILE_TRANSCRIPT_RETRY_MS),
+  };
+  const entries = qc.getQueriesData<ThreadTranscriptResponse>({ queryKey: ["thread-transcript"] });
+  await Promise.all(
+    entries.map(async ([queryKey, cached]) => {
+      const threadId = typeof queryKey[1] === "string" ? queryKey[1] : "";
+      if (!threadId) return;
+      if (!cached) {
+        // Nothing to preserve: let the query fetch the tail once.
+        void qc.invalidateQueries({ queryKey });
+        return;
+      }
+      await reconcileTranscriptEntry(qc, queryKey, threadId, cfg, 0);
+    }),
+  );
+}
+
+async function reconcileTranscriptEntry(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  threadId: string,
+  cfg: TranscriptPassConfig,
+  attempt: number,
+): Promise<void> {
+  const retryOnce = () => {
+    if (attempt > 0) return;
+    scheduleTranscriptPass(qc, queryKey, threadId, cfg, attempt + 1);
+  };
+  for (let page = 0; page < cfg.maxPages; page++) {
+    const current = qc.getQueryData<ThreadTranscriptResponse>(queryKey);
+    if (!current) {
+      // Cache was cleared underneath us; fall back to a tail load.
+      void qc.invalidateQueries({ queryKey });
+      return;
+    }
+    let resp: ThreadTranscriptResponse;
+    try {
+      resp = await api.getThreadTranscript(threadId, current.next_cursor, cfg.limit);
+    } catch {
+      // Keep the cached view; one delayed retry covers transient failures so
+      // a rotated transcript cannot wedge the cursor without a heal path.
+      retryOnce();
+      return;
+    }
+    // A null body or wrong shape gets the same single retry as a failed
+    // fetch; after that, keep the cached view rather than crash the pass.
+    if (!resp || !Array.isArray(resp.items) || typeof resp.next_cursor !== "number") {
+      retryOnce();
+      return;
+    }
+    if (resp.next_cursor > current.next_cursor) {
+      qc.setQueryData<ThreadTranscriptResponse>(queryKey, (prev) =>
+        prev ? mergeTranscriptPage(prev, resp.items, resp.next_cursor) : prev,
+      );
+      const after = qc.getQueryData<ThreadTranscriptResponse>(queryKey);
+      if (!after || after.next_cursor <= current.next_cursor) return;
+      // A full page means more may have accumulated during the outage.
+      if (resp.items.length < cfg.limit) return;
+      continue;
+    }
+    if (resp.next_cursor < current.next_cursor) {
+      if (resp.next_cursor === 0 && resp.items.length === 0) {
+        // Indistinguishable from a transient read error — keep the cached
+        // view rather than wiping visible history, but retry once: if the
+        // file really rotated, the retry brings the fresh re-tailed window.
+        retryOnce();
+        return;
+      }
+      // Rotated/truncated file: adopt the fresh re-tailed window.
+      qc.setQueryData<ThreadTranscriptResponse>(queryKey, resp);
+    }
+    return; // equal cursor: nothing new
+  }
+  // Falling out of the loop means `maxPages` consecutive FULL pages: the
+  // outage accumulated more than one pass can consume. Keep paging in the
+  // background (each pass re-anchors at the live cursor) instead of leaving
+  // a silent gap in the middle of the transcript.
+  scheduleTranscriptPass(qc, queryKey, threadId, cfg, 0);
+}
+
+function scheduleTranscriptPass(
+  qc: QueryClient,
+  queryKey: readonly unknown[],
+  threadId: string,
+  cfg: TranscriptPassConfig,
+  attempt: number,
+): void {
+  const timer = setTimeout(() => {
+    void reconcileTranscriptEntry(qc, queryKey, threadId, cfg, attempt);
+  }, cfg.retryDelayMs) as unknown as { unref?: () => void };
+  // Never hold a Node process (test runner) open just for the retry
+  // (browsers get a plain number handle and simply ignore this).
+  timer.unref?.();
+}
+
+/** Threads with a rotation-heal reconcile already in flight. */
+const inflightTranscriptHeals = new Set<string>();
+
+/**
+ * Rotation self-heal kicked from a live `transcript.delta`: a delta whose
+ * cursor is BELOW the cached one proves the file was rotated underneath the
+ * client (new byte offsets restart near zero). Without this, every future
+ * delta of the new generation would be silently dropped by the monotonic
+ * merge guard, freezing the view with no recovery path while SSE stays up.
+ */
+function kickTranscriptRotationHeal(qc: QueryClient, threadId: string): void {
+  if (inflightTranscriptHeals.has(threadId)) return;
+  inflightTranscriptHeals.add(threadId);
+  void reconcileTranscriptEntry(
+    qc,
+    ["thread-transcript", threadId],
+    threadId,
+    {
+      limit: RECONCILE_TRANSCRIPT_LIMIT,
+      maxPages: RECONCILE_TRANSCRIPT_MAX_PAGES,
+      retryDelayMs: RECONCILE_TRANSCRIPT_RETRY_MS,
+    },
+    0,
+  ).finally(() => {
+    inflightTranscriptHeals.delete(threadId);
+  });
 }
 
 /**
@@ -379,13 +575,18 @@ export function applyLiveEventToCache(
       const deltaItems = Array.isArray(parsed.payload.items)
         ? (parsed.payload.items as TranscriptItem[])
         : [];
-      if (current && nextCursor !== null && nextCursor > current.next_cursor) {
-        // Merge the incremental batch straight into the cache.
-        qc.setQueryData(key, {
-          ...current,
-          items: [...current.items, ...deltaItems],
-          next_cursor: nextCursor,
-        });
+      if (current && nextCursor !== null) {
+        if (nextCursor < current.next_cursor) {
+          // Cursor regression on a LIVE delta means the transcript file was
+          // rotated underneath us; re-base via reconcile instead of silently
+          // dropping every delta of the new file generation.
+          kickTranscriptRotationHeal(qc, parsed.thread_id);
+          break;
+        }
+        // Merge the incremental batch straight into the cache (id-deduped,
+        // cursor-monotonic, so replays and racing reconnects are no-ops).
+        const merged = mergeTranscriptPage(current, deltaItems, nextCursor);
+        if (merged !== current) qc.setQueryData(key, merged);
       } else if (!current) {
         // No initial load yet: let the query fetch the tail once.
         void qc.invalidateQueries({ queryKey: key });
@@ -397,6 +598,9 @@ export function applyLiveEventToCache(
       scheduleInvalidate(["workspace-tree"]);
       scheduleInvalidate(["graph"]);
       scheduleInvalidate(["federation-nodes"]);
+      // Node churn can also change the remote workspace registry (projects
+      // registered on that machine), so the cached remote tree follows.
+      scheduleInvalidate(["remote-node-workspace"]);
       break;
 
     case "plugin.updated":
@@ -468,6 +672,15 @@ export function useLiveEvents(enabled = true): void {
           scheduleInvalidate(["workspace-tree"]);
           scheduleInvalidate(["graph"]);
           scheduleInvalidate(["mesh-calls"]);
+          scheduleInvalidate(["thread-events"]);
+          // Missed elicitation / background-task / runtime-MCP state rides on
+          // the thread detail; recover it now instead of waiting for the
+          // 45s safety-net poll.
+          scheduleInvalidate(["thread-detail"]);
+          // Transcripts catch up incrementally from each cached cursor so
+          // older pages prepended by "load older" survive the outage (a
+          // cursor=0 invalidation would replace them with the tail window).
+          void reconcileThreadTranscripts(qc);
         }
       };
       source.onerror = () => {

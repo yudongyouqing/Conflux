@@ -92,7 +92,7 @@ npm run dev:desktop
 > Do not run `npm run dev:desktop` and `npm run dev:web-stack` at the same time — both share ports and the local SQLite data directory. Use `npm run dev:web-stack` for browser-only development, or `npm start` for a local production build.
 
 > [!TIP]
-> The server binds to `127.0.0.1` by default. For cross-machine Streamable HTTP MCP or LAN / Tailscale federation, pass `-H 0.0.0.0` explicitly (`npx tsx apps/server/src/index.ts serve -H 0.0.0.0`).
+> The server and desktop app bind to `127.0.0.1` by default. For cross-machine Streamable HTTP MCP or LAN / Tailscale federation, pass `-H 0.0.0.0` explicitly (`npx tsx apps/server/src/index.ts serve -H 0.0.0.0`), or launch the desktop app with `CONFLUX_HOST=0.0.0.0` set.
 
 ## Architecture
 
@@ -169,7 +169,7 @@ startup_timeout_sec = 60
 | `reply_peer` | Reply to an incoming peer call and close the exchange |
 | `register_peer` | Explicitly register current session metadata (name, workdir, runtime, incoming-call mode) |
 | `read_mica_snapshot` | Pull a read-only plain-text snapshot from a peer's bound Mica terminal pane |
-| `delegate_task` | Delegate a bounded coding or read-only audit task to a managed worker (optional isolated Git worktree, delta rework, strict no-commit/no-push guardrails) |
+| `delegate_task` | Delegate a bounded coding or read-only audit task to a managed worker (optional isolated Git worktree, delta rework, strict no-commit/no-push guardrails, nesting capped at 2 levels; cross-node dispatch is root-only) |
 | `get_delegation_result` | Inspect a delegated run's status, final message, touched files, unified diff, and read-only violations |
 | `cancel_delegation` | Abort an active delegated run without reverting or deleting files |
 | `conflux_tool__*` | Dynamic mirror of enabled, MCP-exposed `ToolRegistry` tools (e.g., `conflux_tool__github__list_prs`) |

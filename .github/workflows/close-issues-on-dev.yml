@@ -1,0 +1,53 @@
+name: Close Linked Issues on Dev
+
+# GitHub's native `Closes #123` only auto-closes issues on the default branch (`main`).
+# Because daily PRs merge into `dev`, close linked issues here when a `dev` PR merges.
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [dev]
+
+permissions:
+  issues: write
+
+jobs:
+  close-linked-issues:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const body = pr.body || "";
+            const { owner, repo } = context.repo;
+            const re = new RegExp(
+              `\\b(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\\s*:?\\s*(?:${owner}\\/${repo})?#(\\d+)\\b`,
+              "gi",
+            );
+            const numbers = new Set();
+            for (const m of body.matchAll(re)) {
+              const num = Number(m[1]);
+              if (Number.isInteger(num) && num > 0) numbers.add(num);
+            }
+            for (const issue_number of numbers) {
+              try {
+                const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+                if (issue.pull_request || issue.state !== "open") continue;
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number,
+                  body: `Closed automatically: merged into \`dev\` via PR #${pr.number}.`,
+                });
+                await github.rest.issues.update({
+                  owner,
+                  repo,
+                  issue_number,
+                  state: "closed",
+                  state_reason: "completed",
+                });
+              } catch (err) {
+                core.warning(`Failed to close issue #${issue_number}: ${err.message}`);
+              }
+            }

@@ -681,6 +681,75 @@ describe("Conflux v2 Web UI components", () => {
     await waitFor(() => assert.equal(approvedStepId, 501));
   });
 
+  it("RoomView surfaces broadcast member failures and keeps the prompt on total failure", async () => {
+    const thread = makeThread();
+    const other = makeThread({ id: "thr-codex-2", name: "Codex 审查", runtime: "codex" });
+    const roomDetail = {
+      room: {
+        id: 5,
+        project_id: 1,
+        name: "架构室",
+        description: null,
+        members: [thread.id, other.id],
+        created_at: "2026-11-24T00:00:00Z",
+        updated_at: "2026-11-24T00:00:00Z",
+      },
+      tasks: [],
+      messages: [],
+      pending_approvals: [],
+    };
+    const broadcastResults = [
+      { room_id: 5, dispatched: [{ thread_id: thread.id, task_id: 11 }], failed: [{ thread_id: other.id, error: "节点「Codex 审查」当前处于免打扰（DND）状态，已拒绝来电" }] },
+      { room_id: 5, dispatched: [], failed: [{ thread_id: thread.id, error: "免打扰" }, { thread_id: other.id, error: "免打扰" }] },
+      { room_id: 5, dispatched: [], failed: [] },
+    ];
+    let broadcastCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/rooms/5") && init?.method !== "POST") {
+        return new Response(JSON.stringify(roomDetail), { status: 200 });
+      }
+      if (url.endsWith("/rooms/5/broadcast") && init?.method === "POST") {
+        const res = broadcastResults[Math.min(broadcastCalls, broadcastResults.length - 1)];
+        broadcastCalls += 1;
+        return new Response(JSON.stringify(res), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(RoomView, {
+          roomId: 5,
+          allThreads: [thread, other],
+          onSelectThread: () => {},
+          onResolveApproval: () => {},
+        }),
+      ),
+    );
+    const input = () =>
+      view.container.querySelector('[data-testid="room-composer-input"]') as HTMLInputElement;
+
+    await waitFor(() => assert.ok(input()));
+
+    // 1. Partial failure: one member dispatched, one DND — prompt clears.
+    fireEvent.change(input(), { target: { value: "全员检查依赖" } });
+    fireEvent.click(view.getByTestId("room-send-btn"));
+    await waitFor(() => assert.match(view.container.textContent ?? "", /已派发 1 个成员，1 个失败：.*免打扰/));
+    assert.equal(input().value, "", "partial-failure broadcast still clears the composer");
+
+    // 2. Total failure: everyone refused — the prompt is kept for retry.
+    fireEvent.change(input(), { target: { value: "再来一次" } });
+    fireEvent.click(view.getByTestId("room-send-btn"));
+    await waitFor(() => assert.match(view.container.textContent ?? "", /广播全部失败（2）/));
+    assert.equal(input().value, "再来一次", "total-failure broadcast keeps the prompt");
+
+    // 3. No eligible member at all: explicit feedback instead of silent success.
+    fireEvent.click(view.getByTestId("room-send-btn"));
+    await waitFor(() => assert.match(view.container.textContent ?? "", /没有可接收广播的成员/));
+    view.unmount();
+  });
+
   it("Theme switcher syncs data-theme and Electron setNativeTheme bridge", () => {
     const nativeCalls: string[] = [];
     (globalThis as { confluxDesktop?: { setNativeTheme: (m: string) => void } }).confluxDesktop = {
@@ -713,6 +782,7 @@ describe("Conflux v2 Web UI components", () => {
     const bar = view.getByTestId("macos-titlebar");
     assert.equal(bar.hasAttribute("data-tauri-drag-region"), true);
     assert.ok(bar.className.includes("cfx-titlebar-drag"));
+    assert.ok(bar.className.includes("h-10"));
     assert.ok(bar.className.includes("pl-20"));
     assert.match(bar.textContent ?? "", /Conflux — Mica Agent/);
   });

@@ -1,0 +1,32 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: Features
+      labels:
+        - feat
+        - area/plugins
+    - title: Bug Fixes & Reliability
+      labels:
+        - fix
+        - security
+    - title: UI & Refactors
+      labels:
+        - refactor
+        - area/web
+    - title: Desktop & Packaging
+      labels:
+        - area/desktop
+    - title: Documentation
+      labels:
+        - docs
+        - area/docs
+    - title: Maintenance & CI
+      labels:
+        - chore
+        - area/ci
+        - dependencies
+    - title: Other Changes
+      labels:
+        - "*"

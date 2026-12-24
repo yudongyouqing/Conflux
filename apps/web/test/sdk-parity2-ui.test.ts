@@ -462,6 +462,83 @@ describe("Item 9/10: ComposerControlHub review popover and thinking switch (migr
       ),
     );
   });
+
+  it("saves Claude tuning while the session is stopped instead of locking the controls (offline)", async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === `/threads/${TID}/flag-settings`) {
+        return json({ ok: true, supported: true, deferred: true });
+      }
+      if (call.url === `/threads/${TID}/thinking`) {
+        return json({ ok: true, supported: true, thread: makeThread() });
+      }
+      return undefined;
+    });
+    wrap(
+      React.createElement(ComposerControlHub, {
+        thread: makeThread({
+          runtime: "claude",
+          live: false,
+          sdk_config: { max_thinking_tokens: 4096, fast_mode: false, output_style: null },
+        }),
+        live: false,
+        onSelectThread: () => {},
+      }),
+      makeQc(),
+    );
+
+    fireEvent.click(screen.getByTestId("composer-control-hub-btn"));
+    await screen.findByTestId("composer-control-hub-popover");
+
+    // Offline controls are enabled and the persisted budget hydrates from sdk_config.
+    const fast = screen.getByTestId("hub-fast-mode-btn") as HTMLButtonElement;
+    assert.equal(fast.disabled, false, "fast mode is clickable while stopped");
+    assert.equal((screen.getByTestId("hub-budget-8192") as HTMLButtonElement).disabled, false);
+    assert.match(
+      screen.getByTestId("hub-budget-4096").className,
+      /accent/,
+      "persisted budget reads as selected",
+    );
+
+    // Fast Mode saves through flag-settings and reports the deferred status.
+    fireEvent.click(fast);
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith(`/threads/${TID}/flag-settings`))),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.url.endsWith(`/threads/${TID}/flag-settings`))?.body,
+      { settings: { fastMode: true } },
+    );
+    await waitFor(() =>
+      assert.match(
+        screen.getByTestId("composer-control-hub-popover").textContent ?? "",
+        /已保存（下次启动时生效）/,
+      ),
+    );
+
+    // Budget presets persist through /thinking while stopped.
+    fireEvent.click(screen.getByTestId("hub-budget-8192"));
+    await waitFor(() =>
+      assert.ok(calls.some((c) => c.url.endsWith(`/threads/${TID}/thinking`))),
+    );
+    assert.deepEqual(
+      calls.find((c) => c.url.endsWith(`/threads/${TID}/thinking`))?.body,
+      { thinking_display: "summarized", max_thinking_tokens: 8192 },
+    );
+
+    // Offline output-style presets are offered without a live runtime.
+    const concise = screen.getByTestId("hub-style-concise") as HTMLButtonElement;
+    assert.equal(concise.disabled, false);
+    fireEvent.click(concise);
+    await waitFor(() =>
+      assert.ok(
+        calls.some(
+          (c) =>
+            c.url.endsWith(`/threads/${TID}/flag-settings`) &&
+            (c.body as { settings?: { outputStyle?: string } })?.settings?.outputStyle === "concise",
+        ),
+      ),
+    );
+  });
 });
 
 describe("Item 8: ContextUsagePopover account panel", () => {
@@ -968,7 +1045,7 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
 
     const trigger = screen.getByTestId("workbench-model-select");
     assert.match(trigger.textContent ?? "", /Claude Opus 4\.7/);
-    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "(High)");
+    assert.equal(screen.getByTestId("workbench-model-select-effort-badge").textContent, "High");
 
     // Open Level 1 menu
     fireEvent.click(trigger);

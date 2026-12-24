@@ -3,14 +3,13 @@ import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
 import { resolveConfig, type Scope } from "../config.js";
 import { APP_VERSION } from "../version.js";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
 import { createToolRegistry, getToolRegistry, type ToolRegistry } from "../core/tools.js";
-import { ensureProjectForDir } from "../core/projects.js";
+import { ensureProjectForDir, findExistingProjectForDir } from "../core/projects.js";
 import {
   getThread,
   heartbeatThread,
@@ -29,16 +28,22 @@ import { isThreadCurrentlyLive } from "../core/graph.js";
 import {
   askThread,
   checkInbox,
+  recordRemoteDelegationEdge,
   replyMessage,
   waitForMessageOutcome,
 } from "../core/messages.js";
 import { onWorkflowStepMessageCompleted } from "../core/workflows.js";
 import { publishLiveEvent } from "../core/event-bus.js";
 import {
+  assertDelegationDepthAllowed,
+  assertRemoteDelegationAllowed,
+  buildDelegatedPrompt,
   cancelDelegation,
   delegateTask,
   getDelegationResult,
 } from "../core/delegation.js";
+import { getFederationAggregator } from "../core/federation/registry.js";
+import { computeThreadLive } from "../core/threads/live.js";
 import { resolveMicaExecutable } from "../core/runtime-env.js";
 import {
   createDefaultMicaRunner,
@@ -51,13 +56,26 @@ import { logger } from "../log.js";
 
 const LOCAL_HOST = hostname() || "localhost";
 
+/** True when `host` names THIS machine (local-origin thread, F8-01 boundary). */
+export function isLocalHostName(host: string | null | undefined): boolean {
+  const normalized = host?.trim().toLowerCase();
+  // `localhost` is the schema default / legacy backfill for "this machine",
+  // so it must judge as local too — otherwise remote callers could bind or
+  // spoof those rows.
+  return normalized === LOCAL_HOST.toLowerCase() || normalized === "localhost";
+}
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
 
 function fail(err: unknown) {
   const msg = err instanceof Error ? err.message : String(err);
-  return { content: [{ type: "text" as const, text: `Error: ${msg}` }], isError: true };
+  // Surface structured refusals' HTTP-style status (e.g. [429] depth cap) so
+  // MCP tool callers see the same code HTTP callers would.
+  const status = (err as { statusCode?: number } | null)?.statusCode;
+  const text = typeof status === "number" ? `Error: [${status}] ${msg}` : `Error: ${msg}`;
+  return { content: [{ type: "text" as const, text }], isError: true };
 }
 
 function detectExternalRuntime(): RuntimeId {
@@ -91,6 +109,12 @@ export function ensureMcpThread(
     mica_pane_id?: number | null;
     /** Registration generation token; its connection alone may stop the session. */
     presence_owner?: string;
+    /**
+     * Non-loopback HTTP registration: apply remote semantics (no local project
+     * auto-registration, no pane binding, unresolved workdir) even when the
+     * claimed host string collides with this machine's hostname (F8-01).
+     */
+    force_remote?: boolean;
   } = {},
 ): string {
   const externalSessionId =
@@ -107,7 +131,8 @@ export function ensureMcpThread(
 
   const existing = getThread(db, id);
   const host = opts.host?.trim() || existing?.host || process.env.CONFLUX_HOST_NAME?.trim() || LOCAL_HOST;
-  const isRemoteHost = host.toLowerCase() !== LOCAL_HOST.toLowerCase();
+  const isRemoteHost =
+    opts.force_remote === true || host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const rawDir = opts.project_dir?.trim() || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workdir = isRemoteHost ? rawDir : resolve(rawDir);
   const project = isRemoteHost ? null : ensureProjectForDir(db, workdir);
@@ -135,6 +160,9 @@ export function ensureMcpThread(
       const patch: Parameters<typeof updateThread>[2] = {
         ...(fresh.state === "stopped" ? { state: "idle" } : {}),
         ...(paneId !== null && paneId !== fresh.mica_pane_id ? { mica_pane_id: paneId } : {}),
+        // force_remote promises "no pane binding": a stale binding on the row
+        // must not survive the remote rebind either.
+        ...(opts.force_remote === true && fresh.mica_pane_id != null ? { mica_pane_id: null } : {}),
         ...(host && host !== fresh.host ? { host } : {}),
         ...(opts.project_dir?.trim() && workdir !== fresh.workdir ? { workdir } : {}),
         ...(project?.id && fresh.project_id !== project.id ? { project_id: project.id } : {}),
@@ -207,14 +235,28 @@ function resolvePeerTarget(db: DB, rawTarget: string): string {
   const direct = getThread(db, key);
   if (direct) return direct.id;
 
-  const all = listThreads(db);
-  const byExtId = all.find((t) => t.external_session_id === key);
+  const aggregator = getFederationAggregator(db);
+  const remoteThreads = aggregator ? aggregator.getRemoteThreads() : [];
+  const directRemote = remoteThreads.find((t) => t.id === key);
+  if (directRemote) return directRemote.id;
+
+  const allLocal = listThreads(db);
+  const byExtId = allLocal.find((t) => t.external_session_id === key);
   if (byExtId) return byExtId.id;
+  const byRemoteRaw = remoteThreads.filter(
+    (t) => t.remote_thread_id === key || t.external_session_id === key,
+  );
+  if (byRemoteRaw.length === 1) return byRemoteRaw[0].id;
 
   const lower = key.toLowerCase();
-  const byName = all.filter((t) => t.name.toLowerCase() === lower && isThreadCurrentlyLive(t));
-  if (byName.length === 1) return byName[0].id;
-  const anyByName = all.filter((t) => t.name.toLowerCase() === lower);
+  const combinedLive = [
+    ...allLocal.filter((t) => isThreadCurrentlyLive(t)),
+    ...remoteThreads.filter((t) => t.live ?? computeThreadLive(t)),
+  ];
+  const byLiveName = combinedLive.filter((t) => t.name.toLowerCase() === lower);
+  if (byLiveName.length === 1) return byLiveName[0].id;
+
+  const anyByName = [...allLocal, ...remoteThreads].filter((t) => t.name.toLowerCase() === lower);
   if (anyByName.length === 1) return anyByName[0].id;
 
   return key;
@@ -223,161 +265,15 @@ function resolvePeerTarget(db: DB, rawTarget: string): string {
 // ---------------------------------------------------------------------------
 // Dynamic Tool Registry -> MCP bridge
 // ---------------------------------------------------------------------------
+// The schema/sync/policy mirroring lives in core (`core/mcp-tool-bridge.ts`)
+// so the Claude SDK in-process bridge reuses the exact same implementation;
+// both names stay re-exported here for existing importers.
 
-/** Per-server teardown callbacks (subscription + registered tool handles). */
-const mcpToolBridges = new WeakMap<McpServer, () => void>();
-
-/** Detach one server's dynamic tool exposure (idempotent). */
-export function disposeMcpToolBridge(server: McpServer): void {
-  const dispose = mcpToolBridges.get(server);
-  if (!dispose) return;
-  mcpToolBridges.delete(server);
-  try {
-    dispose();
-  } catch (err) {
-    logger.warn({ err }, "mcp tool bridge dispose failed");
-  }
-}
-
-/** Translate one JSON Schema property into an equivalent zod type for MCP. */
-function jsonSchemaPropToZod(prop: Record<string, unknown>): z.ZodType {
-  if (
-    Array.isArray(prop.enum) &&
-    prop.enum.length > 0 &&
-    prop.enum.every((v) => typeof v === "string")
-  ) {
-    return z.enum(prop.enum as [string, ...string[]]);
-  }
-  switch (prop.type) {
-    case "string": {
-      let schema = z.string();
-      if (typeof prop.minLength === "number") schema = schema.min(prop.minLength);
-      if (typeof prop.maxLength === "number") schema = schema.max(prop.maxLength);
-      return schema;
-    }
-    case "integer":
-    case "number": {
-      let schema = prop.type === "integer" ? z.number().int() : z.number();
-      if (typeof prop.minimum === "number") schema = schema.min(prop.minimum);
-      if (typeof prop.maximum === "number") schema = schema.max(prop.maximum);
-      return schema;
-    }
-    case "boolean":
-      return z.boolean();
-    case "array":
-      return z.array(z.unknown());
-    case "object":
-      return z.record(z.string(), z.unknown());
-    default:
-      // Unknown/untyped properties stay permissive: the gateway's own JSON
-      // Schema validator rejects bad input before the handler ever runs.
-      return z.unknown();
-  }
-}
-
-/** Build the MCP parameters shape from a tool descriptor's JSON Schema. */
-function jsonSchemaToZodShape(schema: Record<string, unknown>): Record<string, z.ZodType> {
-  const rawProps = schema.properties;
-  if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return {};
-  const props = rawProps as Record<string, unknown>;
-  const required = new Set(
-    Array.isArray(schema.required)
-      ? schema.required.filter((k): k is string => typeof k === "string")
-      : [],
-  );
-  const shape: Record<string, z.ZodType> = {};
-  for (const [key, rawProp] of Object.entries(props)) {
-    if (!rawProp || typeof rawProp !== "object" || Array.isArray(rawProp)) continue;
-    const base = jsonSchemaPropToZod(rawProp as Record<string, unknown>);
-    shape[key] = required.has(key) ? base : base.optional();
-  }
-  return shape;
-}
-
-/**
- * Mirror every `enabled && expose_to_mcp` registry tool onto this MCP server
- * under the `conflux_tool__` namespace and keep the mirror in sync (register /
- * update / remove + `sendToolListChanged`) whenever tools or policies change.
- * MCP invocations execute through `ToolRegistry.invoke()` with
- * `callerKind: "mcp"` and the calling peer's thread id.
- */
-function attachToolRegistryToMcpServer(
-  server: McpServer,
-  registry: ToolRegistry,
-  currentThreadId: () => string,
-): void {
-  const handles = new Map<string, RegisteredTool>();
-
-  const sync = () => {
-    const exposed = registry.listTools().filter((t) => t.enabled && t.expose_to_mcp);
-    const exposedNames = new Set(exposed.map((t) => t.name));
-
-    for (const [name, handle] of handles) {
-      if (exposedNames.has(name)) continue;
-      handles.delete(name);
-      try {
-        handle.remove();
-      } catch (err) {
-        logger.warn({ err, tool: name }, "failed to remove mcp tool handle");
-      }
-    }
-
-    for (const descriptor of exposed) {
-      const existing = handles.get(descriptor.name);
-      if (existing) {
-        try {
-          existing.update({
-            title: descriptor.title,
-            description: descriptor.description,
-            paramsSchema: jsonSchemaToZodShape(descriptor.input_schema),
-          });
-        } catch (err) {
-          logger.warn({ err, tool: descriptor.name }, "failed to update mcp tool handle");
-        }
-        continue;
-      }
-      try {
-        const handle = server.registerTool(
-          descriptor.mcp_name,
-          {
-            title: descriptor.title,
-            description: descriptor.description,
-            inputSchema: jsonSchemaToZodShape(descriptor.input_schema),
-          },
-          async (args) => {
-            try {
-              const result = await registry.invoke(
-                descriptor.name,
-                (args ?? {}) as Record<string, unknown>,
-                { callerKind: "mcp", threadId: currentThreadId() },
-              );
-              return ok(result);
-            } catch (err) {
-              return fail(err);
-            }
-          },
-        );
-        handles.set(descriptor.name, handle);
-      } catch (err) {
-        logger.warn({ err, tool: descriptor.name }, "failed to expose tool over mcp");
-      }
-    }
-  };
-
-  const unsubscribe = registry.onToolsChanged(sync);
-  sync();
-  mcpToolBridges.set(server, () => {
-    unsubscribe();
-    for (const handle of handles.values()) {
-      try {
-        handle.remove();
-      } catch {
-        // server already closed
-      }
-    }
-    handles.clear();
-  });
-}
+export {
+  attachToolRegistryToMcpServer,
+  disposeMcpToolBridge,
+} from "../core/mcp-tool-bridge.js";
+import { attachToolRegistryToMcpServer, disposeMcpToolBridge } from "../core/mcp-tool-bridge.js";
 
 export function createMcpServer(
   db: DB,
@@ -389,8 +285,18 @@ export function createMcpServer(
     name?: string;
     allowMicaEnv?: boolean;
   } = {},
-  opts: { threadManager?: ThreadManager | null; toolRegistry?: ToolRegistry | null } = {},
+  opts: {
+    threadManager?: ThreadManager | null;
+    toolRegistry?: ToolRegistry | null;
+    /**
+     * Source address of a non-loopback Streamable HTTP caller (F8-01). Absent
+     * (stdio, in-process bridges, loopback HTTP) = fully trusted local session;
+     * present = remote posture for identity binding, pane reads and delegation.
+     */
+    remoteAddress?: string;
+  } = {},
 ): McpServer {
+  const isRemoteCaller = Boolean(opts.remoteAddress);
   let currentThreadId =
     defaultThreadId ||
     ensureMcpThread(db, {
@@ -400,6 +306,14 @@ export function createMcpServer(
       name: peerMeta.name,
       mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
     });
+  // F7-03: the delegation depth cap binds to the identity this connection
+  // STARTED as, not just the current one — re-registering as a fresh
+  // session_id mid-connection must not reset a worker's recursion budget.
+  // Residual, accepted: the cap is an anti-runaway guard over self-declared
+  // identity chains, not a sandbox — loopback is fully trusted (F8-01), so a
+  // deliberately adversarial local process could still mint a fresh root
+  // session per connection (or spawn a CLI directly), just as it could before.
+  const sessionOriginThreadId = currentThreadId;
 
   const server = new McpServer({
     name: "conflux",
@@ -425,6 +339,37 @@ export function createMcpServer(
     return manager;
   };
 
+  /**
+   * F8-01 identity guard for mid-session rebinding (`register_peer`): a
+   * connection may declare a fresh/offline thread as itself, but never steal a
+   * thread that another live connection or managed process currently owns.
+   * Remote callers additionally may not claim managed or local-origin threads.
+   */
+  const assertPeerRebindAllowed = (targetId: string): void => {
+    if (targetId === currentThreadId) return;
+    const target = getThread(db, targetId);
+    if (!target) return;
+    if (isRemoteCaller && (target.kind === "managed" || isLocalHostName(target.host))) {
+      throw Object.assign(
+        new Error(
+          `远程会话不能绑定本机线程 ${target.id}（managed 或本机主机名）`,
+        ),
+        { statusCode: 403 },
+      );
+    }
+    if (
+      isThreadCurrentlyLive(target) &&
+      (target.kind === "managed" || target.presence_owner)
+    ) {
+      throw Object.assign(
+        new Error(
+          `线程 ${target.id} 正被另一个活跃会话持有，拒绝身份抢占；请使用新的 session_id`,
+        ),
+        { statusCode: 409 },
+      );
+    }
+  };
+
   // ---- 4 Golden Inter-Agent Mesh Tools ----
 
   server.tool(
@@ -438,7 +383,7 @@ export function createMcpServer(
       try {
         touchHeartbeat();
         const nowMs = Date.now();
-        let peers = listThreads(db).map((t) => ({
+        const localPeers = listThreads(db).map((t) => ({
           id: t.id,
           name: t.name,
           host: t.host,
@@ -449,9 +394,27 @@ export function createMcpServer(
           incoming_call_mode: t.incoming_call_mode,
           external_session_id: t.external_session_id ?? null,
           mica_pane_id: t.mica_pane_id ?? null,
+          remote_node_id: null as string | null,
           live: isThreadCurrentlyLive(t, nowMs),
           is_self: t.id === currentThreadId,
         }));
+        const aggregator = getFederationAggregator(db);
+        const remotePeers = (aggregator ? aggregator.getRemoteThreads() : []).map((t) => ({
+          id: t.id,
+          name: t.name,
+          host: t.host,
+          workdir: t.workdir,
+          runtime: t.runtime,
+          kind: t.kind,
+          state: t.state,
+          incoming_call_mode: t.incoming_call_mode,
+          external_session_id: t.external_session_id ?? null,
+          mica_pane_id: null,
+          remote_node_id: t.remote_node_id ?? null,
+          live: t.live ?? computeThreadLive(t, { nowMs }),
+          is_self: false,
+        }));
+        let peers = [...localPeers, ...remotePeers];
         if (!args.include_offline) {
           peers = peers.filter((p) => p.live);
         }
@@ -555,15 +518,22 @@ export function createMcpServer(
     },
     async (args) => {
       try {
+        const targetId = args.session_id?.trim() || currentThreadId;
+        assertPeerRebindAllowed(targetId);
+        // A remote caller may never claim this machine's hostname: fall back
+        // to its observed source address so the row stays remote-origin.
+        let host = args.host?.trim() || getThread(db, currentThreadId)?.host;
+        if (isRemoteCaller && (!host || isLocalHostName(host))) host = opts.remoteAddress;
         currentThreadId = ensureMcpThread(db, {
-          id: args.session_id?.trim() || currentThreadId,
+          id: targetId,
           name: args.name,
           project_dir: args.cwd,
-          host: args.host ?? getThread(db, currentThreadId)?.host,
+          host,
           runtime: args.runtime,
           external_session_id: args.session_id,
           incoming_call_mode: args.incoming_call_mode,
           mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
+          ...(isRemoteCaller ? { force_remote: true } : {}),
         });
         return ok({ peer: getThread(db, currentThreadId) });
       } catch (err) {
@@ -607,6 +577,18 @@ export function createMcpServer(
         let paneId: number;
         let resolvedThreadId: string | null = null;
         if (args.pane_id != null) {
+          // F8-01: a raw pane_id bypasses thread attribution, so it must
+          // address a pane THIS session owns — read other peers' terminals
+          // through their thread_id instead.
+          const caller = getThread(db, currentThreadId);
+          if (caller?.mica_pane_id !== args.pane_id) {
+            throw Object.assign(
+              new Error(
+                `pane_id ${args.pane_id} 未绑定到当前会话；请通过 thread_id 读取对应会话的终端`,
+              ),
+              { statusCode: 403 },
+            );
+          }
           paneId = args.pane_id;
         } else {
           const targetId = args.thread_id ? resolvePeerTarget(db, args.thread_id) : currentThreadId;
@@ -616,6 +598,14 @@ export function createMcpServer(
           }
           if (thread.mica_pane_id == null) {
             throw new Error(`thread "${thread.name}" is not bound to a Mica pane`);
+          }
+          // Panes are local-machine resources: a non-loopback session may
+          // never read another thread's local terminal through this server.
+          if (isRemoteCaller && thread.id !== currentThreadId) {
+            throw Object.assign(
+              new Error("远程会话只能读取自身会话的终端，不允许跨线程读取本机 pane"),
+              { statusCode: 403 },
+            );
           }
           paneId = thread.mica_pane_id;
           resolvedThreadId = thread.id;
@@ -651,7 +641,7 @@ export function createMcpServer(
 
   server.tool(
     "delegate_task",
-    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework.",
+    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework. Delegation nests at most 2 levels deep; remote_node_id dispatch is root-session-only.",
     {
       runtime: z.enum(["claude", "codex", "antigravity", "acp"]).describe("Worker engine runtime"),
       cwd: z.string().min(1).describe("Absolute working directory for the worker"),
@@ -674,6 +664,11 @@ export function createMcpServer(
         .describe("Existing delegated worker thread id to send a delta rework prompt to"),
       name: z.string().max(120).optional().describe("Optional display name for the worker thread"),
       model: z.string().max(200).optional().describe("Optional model override for the worker"),
+      remote_node_id: z
+        .string()
+        .max(120)
+        .optional()
+        .describe("Optional connected Tailscale/LAN federation node_id to spawn the delegated worker on a remote host"),
       wait_seconds: z
         .number()
         .int()
@@ -685,6 +680,84 @@ export function createMcpServer(
     async (args) => {
       try {
         touchHeartbeat();
+        // F8-01: a non-loopback session may only run auto-approval workers —
+        // explicitly requested OR inherited from its thread's mode — inside
+        // directories already registered as projects on this machine;
+        // everywhere else the ask-mode approval flow stays mandatory.
+        const effectiveApproval =
+          args.approval_mode ?? getThread(db, currentThreadId)?.approval_mode ?? "ask";
+        if (
+          isRemoteCaller &&
+          effectiveApproval === "auto" &&
+          !findExistingProjectForDir(db, args.cwd)
+        ) {
+          throw Object.assign(
+            new Error("远程会话仅在已注册的项目目录内允许 auto 审批委派"),
+            { statusCode: 403 },
+          );
+        }
+        const remoteNodeId = args.remote_node_id?.trim();
+        if (remoteNodeId) {
+          // F7-03: cross-node dispatch is root-only AND bound to this
+          // connection's original identity — depth cannot propagate across
+          // federation nodes, so a delegated worker (or a session re-registered
+          // as a fresh id) must not chain unbounded remote hops. Checked
+          // BEFORE any remote dispatch.
+          assertRemoteDelegationAllowed(db, currentThreadId);
+          assertRemoteDelegationAllowed(db, sessionOriginThreadId);
+          const aggregator = getFederationAggregator(db);
+          if (!aggregator) {
+            throw Object.assign(new Error("联邦服务未启用，无法委派到远程节点"), { statusCode: 503 });
+          }
+          const caller = getThread(db, currentThreadId);
+          const mode = args.mode ?? "implement";
+          const approvalMode = args.approval_mode ?? caller?.approval_mode ?? "ask";
+          const guardedPrompt = buildDelegatedPrompt(
+            args.brief,
+            mode,
+            caller?.name || currentThreadId,
+          );
+          const created = await aggregator.createRemoteThread(remoteNodeId, {
+            runtime: args.runtime,
+            workdir: args.cwd,
+            name: args.name,
+            model: args.model,
+            use_worktree: args.use_worktree ?? false,
+            approval_mode: approvalMode,
+            initial_prompt: guardedPrompt,
+            origin: "delegated",
+            read_only: mode === "read_only",
+          });
+          if (!created.ok) {
+            throw Object.assign(
+              new Error(created.message || "在远程节点创建委派 Worker 失败"),
+              { statusCode: created.status || 502 },
+            );
+          }
+          const edgeMsg = recordRemoteDelegationEdge(db, {
+            from_thread: currentThreadId,
+            to_thread: created.thread.id,
+            remote_node_id: remoteNodeId,
+            remote_to_name: created.thread.name,
+            remote_to_host: created.thread.host,
+            brief: args.brief,
+          });
+          return ok({
+            thread_id: created.thread.id,
+            run_id: null,
+            status: "running",
+            worktree_path: created.thread.worktree_path,
+            worktree_branch: created.thread.worktree_branch,
+            mode,
+            approval_mode: approvalMode,
+            message_id: edgeMsg.id,
+            remote_node_id: remoteNodeId,
+          });
+        }
+        // Local path: delegateTask asserts the depth cap on the CURRENT
+        // identity; the connection's original identity is asserted here so a
+        // mid-session register_peer swap cannot reset it.
+        assertDelegationDepthAllowed(db, sessionOriginThreadId);
         const manager = resolveThreadManager();
         const res = await delegateTask(db, manager, currentThreadId, {
           runtime: args.runtime,

@@ -1,17 +1,36 @@
-import { memo, useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import type { AgentThread, CliProbeEntry, Message, Project, RuntimeId } from "@conflux/shared";
-import { Download, MoreVertical, Plus, Search, X } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  AgentThread,
+  CliProbeEntry,
+  Message,
+  Project,
+  RemoteNodeWorkspaceResponse,
+  RuntimeId,
+  TailscalePeerInfo,
+} from "@conflux/shared";
+import { Check, ChevronDown, Download, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import { useFederationNodes } from "../hooks";
+import {
+  compareThreadRecency,
+  isLocalHostLabelFor,
+  isMeaningfulSidebarThread,
+  isThreadLocked,
+  isThreadOnline,
+  isVisibleInMachineWorkspace,
+  machineIdForThread,
+  normalizeDirKey,
+  threadTier,
+  workdirScope,
+} from "../machine-scope";
+import { useFederationNodes, useNetworkInfo } from "../hooks";
+import { AnchoredPopover } from "./AnchoredPopover";
 import {
   ConfluxLogo,
   RuntimeGlyph,
   runtimeBaseLabel,
 } from "./brand-icons";
 import { SessionRow, sessionPr } from "./SessionRow";
-
-type SidebarFilter = "all" | "calling" | "approval" | "locked" | "archived";
 
 interface WorkspaceSidebarProps {
   collapsed: boolean;
@@ -20,6 +39,16 @@ interface WorkspaceSidebarProps {
   activeCalls: Message[];
   activeThreadId: string | null;
   localHostname: string;
+  /**
+   * Cold start: the first `/workspace/tree` fetch (CLI probes included) is
+   * still in flight. Show a quiet skeleton instead of a false empty state —
+   * only true before the first load settles, never on background refetches.
+   */
+  isLoading?: boolean;
+  /** The initial tree fetch failed: show a retry row, never a false empty state. */
+  loadFailed?: boolean;
+  /** Retry the initial tree fetch (paired with `loadFailed`). */
+  onRetryLoad?: () => void;
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
   curatedProjectsOnly?: boolean;
@@ -36,6 +65,68 @@ interface WorkspaceSidebarProps {
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
   cliProbes?: CliProbeEntry[];
+  /** Optional controlled active machine scope lifted into App.tsx. */
+  activeMachine?: string;
+  onSelectMachine?: (machineId: string) => void;
+  /** Projects registered on the currently selected remote federation node. */
+  remoteProjects?: Project[];
+  /** CLI probes reported by the currently selected remote federation node. */
+  remoteCliProbes?: CliProbeEntry[];
+  /** Jump straight to Settings -> 多机联邦 from the machine switcher popover. */
+  onOpenNetworkSettings?: () => void;
+}
+
+export const SIDEBAR_MACHINE_FILTER_KEY = "conflux.sidebar_machine_filter.v1";
+
+export function loadSavedMachineFilter(): string {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_MACHINE_FILTER_KEY)?.trim();
+    if (!raw || raw === "all") return "local";
+    return raw;
+  } catch {
+    return "local";
+  }
+}
+
+export function saveMachineFilter(value: string): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_MACHINE_FILTER_KEY, value);
+  } catch {
+    /* ignore storage errors in private mode */
+  }
+}
+
+function formatPeerHost(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    return parsed.hostname || baseUrl.replace(/^https?:\/\//, "");
+  } catch {
+    return baseUrl.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+  }
+}
+
+function peerAlreadyLinked(
+  peer: TailscalePeerInfo,
+  nodes: Array<{ base_url: string; hostname: string }>,
+  manualPeers: string[],
+): boolean {
+  const peerIp = peer.tailscale_ip?.trim().toLowerCase() ?? "";
+  const peerDns = peer.dns_name?.trim().replace(/\.$/, "").toLowerCase() ?? "";
+  const peerHost = peer.hostname.trim().toLowerCase();
+  for (const node of nodes) {
+    const host = formatPeerHost(node.base_url).toLowerCase();
+    const nodeName = node.hostname.trim().toLowerCase();
+    if (peerIp && host === peerIp) return true;
+    if (peerDns && (host === peerDns || nodeName === peerDns)) return true;
+    if (peerHost && (host === peerHost || nodeName === peerHost)) return true;
+  }
+  for (const raw of manualPeers) {
+    const host = formatPeerHost(raw).toLowerCase();
+    if (peerIp && host === peerIp) return true;
+    if (peerDns && host === peerDns) return true;
+    if (peerHost && host === peerHost) return true;
+  }
+  return false;
 }
 
 const PROJECT_BADGE_TONES = [
@@ -77,9 +168,7 @@ function ProjectDirBadge({ name }: { name: string }) {
   );
 }
 
-function normalizePathKey(dirPath: string): string {
-  return dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-}
+const normalizePathKey = normalizeDirKey;
 
 function dirDisplayName(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
@@ -92,12 +181,7 @@ function baseWorkdirKey(thread: AgentThread, projectsById: Map<number, Project>)
     const proj = projectsById.get(thread.project_id);
     if (proj?.root_path) return proj.root_path;
   }
-  // Collapse .conflux-worktrees/<slug> back under its parent repository directory
-  const wtIdx = thread.workdir.indexOf(".conflux-worktrees");
-  if (wtIdx > 0) {
-    return thread.workdir.slice(0, wtIdx).replace(/[\\/]+$/, "");
-  }
-  return thread.workdir;
+  return workdirScope(thread);
 }
 
 const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string }> = [
@@ -106,17 +190,10 @@ const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string 
   { id: "antigravity", slug: "agy", label: "Antigravity" },
 ];
 
-function isServerOnline(thread: AgentThread): boolean {
-  return thread.live === true || (thread.live !== false && Boolean(thread.remote_node_id));
-}
+const isServerOnline = isThreadOnline;
 
-function isThreadLocked(thread: AgentThread): boolean {
-  return (
-    thread.lock?.locked === true ||
-    thread.state === "running" ||
-    thread.state === "waiting_approval"
-  );
-}
+/** Stable empty array so cached-registry fallbacks keep one identity. */
+const EMPTY_PROJECTS: Project[] = [];
 
 /**
  * Identify non-project noise directories (home dir, tool dotfiles like .codex /
@@ -175,20 +252,8 @@ function parentDisambiguatedDirName(dirPath: string): string {
 }
 
 /** Running / locked threads pin to the top, followed by live online, then recency. */
-function threadTier(thread: AgentThread): number {
-  if (isThreadLocked(thread)) return 0;
-  if (isServerOnline(thread)) return 1;
-  if (thread.kind === "managed") return 2;
-  return 3;
-}
-
 function sortThreadRows(threads: AgentThread[]): AgentThread[] {
-  return [...threads].sort(
-    (a, b) =>
-      threadTier(a) - threadTier(b) ||
-      (Date.parse(b.last_seen_at ?? b.updated_at ?? "") || 0) -
-        (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0),
-  );
+  return [...threads].sort((a, b) => threadTier(a) - threadTier(b) || compareThreadRecency(a, b));
 }
 
 export const WorkspaceSidebar = memo(function WorkspaceSidebar({
@@ -198,6 +263,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   activeCalls,
   activeThreadId,
   localHostname,
+  isLoading = false,
+  loadFailed = false,
+  onRetryLoad,
   onSelectThread,
   onOpenNewWorkspace,
   curatedProjectsOnly = false,
@@ -209,8 +277,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
+  activeMachine,
+  onSelectMachine,
+  remoteProjects = [],
+  remoteCliProbes,
+  onOpenNetworkSettings,
 }: WorkspaceSidebarProps) {
-  const [filter, setFilter] = useState<SidebarFilter>("all");
+  const qc = useQueryClient();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const [searchClosed, setSearchClosed] = useState<Record<string, boolean>>({});
@@ -221,16 +294,170 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
   const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
-  // Node scoping: all machines, this machine only, or one federation node.
-  const [nodeFilter, setNodeFilter] = useState<string>("all");
+  // Active machine scope: strictly one computer at a time (controlled by App.tsx when provided).
+  const [internalNodeFilter, setInternalNodeFilter] = useState<string>(() => loadSavedMachineFilter());
+  const nodeFilter = activeMachine ?? internalNodeFilter;
+  const setNodeFilterValue = useCallback(
+    (next: string) => {
+      if (onSelectMachine) {
+        // Controlled mode: App.tsx's handler persists the filter itself.
+        onSelectMachine(next);
+        return;
+      }
+      setInternalNodeFilter(next);
+      saveMachineFilter(next);
+    },
+    [onSelectMachine],
+  );
+  const [machineMenuOpen, setMachineMenuOpen] = useState(false);
+  const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
+  const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
+  const machineTriggerRef = useRef<HTMLButtonElement | null>(null);
   const federationQuery = useFederationNodes();
-  const federationNodes = federationQuery.data?.nodes ?? [];
+  const networkQuery = useNetworkInfo();
+  const federationNodes = useMemo(
+    () => federationQuery.data?.nodes ?? [],
+    [federationQuery.data?.nodes],
+  );
+  const manualPeers = useMemo(
+    () => federationQuery.data?.settings?.manual_peers ?? [],
+    [federationQuery.data?.settings?.manual_peers],
+  );
+  const tailscale = networkQuery.data?.tailscale ?? null;
+  const localPort = networkQuery.data?.port ?? 9527;
+
+  const localLabel = localHostname || "localhost";
+  const isLocalHostLabel = useCallback(
+    (h: string | null | undefined) => isLocalHostLabelFor(h, localLabel),
+    [localLabel],
+  );
+
+  const selectMachine = useCallback(
+    (next: string) => {
+      setNodeFilterValue(next);
+      setMachineMenuOpen(false);
+      setMachineConnectError(null);
+    },
+    [setNodeFilterValue],
+  );
+
+  // Direct remote hosts seen in threads without a federation node id (e.g. direct LAN MCP clients).
+  const directRemoteHosts = useMemo(() => {
+    const map = new Map<string, { key: string; host: string; count: number }>();
+    for (const t of threads) {
+      if (t.remote_node_id || t.id.startsWith("remote::") || isLocalHostLabel(t.host)) continue;
+      const host = t.host.trim();
+      const key = `host:${host.toLowerCase()}`;
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, { key, host, count: 1 });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
+  }, [threads, isLocalHostLabel]);
+
+  // Recover to "local" whenever the selected remote machine no longer exists —
+  // both on first load (after federationNodes arrives, so a saved remote filter
+  // is never wiped prematurely) and mid-session when a node vanishes while the
+  // console stays open.
+  useEffect(() => {
+    if (!federationQuery.isSuccess) return;
+    if (nodeFilter === "local") return;
+    if (nodeFilter.startsWith("host:")) {
+      if (!directRemoteHosts.some((h) => h.key === nodeFilter)) {
+        setNodeFilterValue("local");
+      }
+      return;
+    }
+    const existsInNodes = federationNodes.some((n) => n.node_id === nodeFilter);
+    const existsInThreads = threads.some((t) => t.remote_node_id === nodeFilter);
+    if (!existsInNodes && !existsInThreads) {
+      setNodeFilterValue("local");
+    }
+  }, [nodeFilter, federationQuery.isSuccess, federationNodes, directRemoteHosts, threads, setNodeFilterValue]);
+
+  const unlinkedTailscalePeers = useMemo(() => {
+    if (!tailscale?.running || !Array.isArray(tailscale.peers)) return [];
+    return tailscale.peers
+      .filter(
+        (peer) =>
+          Boolean(peer.tailscale_ip || peer.conflux_url) &&
+          !peerAlreadyLinked(peer, federationNodes, manualPeers),
+      )
+      .sort(
+        (a, b) =>
+          Number(b.conflux_detected) - Number(a.conflux_detected) ||
+          Number(b.online) - Number(a.online) ||
+          a.hostname.localeCompare(b.hostname),
+      );
+  }, [tailscale, federationNodes, manualPeers]);
+
+  const handleConnectTailscalePeer = async (peer: TailscalePeerInfo) => {
+    const peerUrl = peer.conflux_url || (peer.tailscale_ip ? `http://${peer.tailscale_ip}:${localPort}` : "");
+    if (!peerUrl) return;
+    const peerKey = peer.tailscale_ip || peer.id || peer.hostname;
+    setConnectingPeerKey(peerKey);
+    setMachineConnectError(null);
+    try {
+      const probe = await api.testFederationNode(peerUrl);
+      if (!probe.ok) {
+        setMachineConnectError(
+          `无法连接 ${peer.hostname}（${probe.error || `HTTP ${probe.status ?? "超时"}`}），请确认对方已启动 Conflux`,
+        );
+        return;
+      }
+      const nextPeers = Array.from(new Set([...manualPeers, peerUrl]));
+      await api.saveFederationSettings({ manual_peers: nextPeers });
+      await api.refreshFederationDiscovery();
+      if (probe.node_id) {
+        await qc.cancelQueries({ queryKey: ["federation-nodes"] });
+        qc.setQueryData<Awaited<ReturnType<typeof api.getFederationNodes>>>(
+          ["federation-nodes"],
+          (prev) => {
+            const existingNodes = prev?.nodes ?? [];
+            const optimisticNode = {
+              node_id: probe.node_id!,
+              base_url: peerUrl,
+              hostname: probe.hostname || peer.hostname,
+              connected: true,
+              thread_count: probe.active_threads ?? 0,
+            };
+            const merged = existingNodes.some((n) => n.node_id === probe.node_id)
+              ? existingNodes.map((n) => (n.node_id === probe.node_id ? optimisticNode : n))
+              : [...existingNodes, optimisticNode];
+            return {
+              nodes: merged,
+              settings: {
+                manual_peers: nextPeers,
+                has_secret: prev?.settings?.has_secret ?? false,
+                auto_discovery: prev?.settings?.auto_discovery ?? true,
+              },
+            };
+          },
+        );
+      }
+      selectMachine(probe.node_id || "local");
+      void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
+      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+    } catch (err) {
+      setMachineConnectError(
+        `无法连接 ${peer.hostname}：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setConnectingPeerKey(null);
+    }
+  };
+
+  const effectiveCliProbes =
+    nodeFilter !== "local" && remoteCliProbes !== undefined ? remoteCliProbes : cliProbes;
 
   const probeByRuntime = useMemo(() => {
     const map = new Map<RuntimeId, CliProbeEntry>();
-    for (const p of cliProbes) map.set(p.runtime, p);
+    for (const p of effectiveCliProbes) map.set(p.runtime, p);
     return map;
-  }, [cliProbes]);
+  }, [effectiveCliProbes]);
 
   // Generic ACP joins the quick launcher only when its CLI is actually probed.
   const quickLaunchRuntimes = useMemo(
@@ -278,6 +505,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return m;
   }, [projects]);
 
+  // Remote federation nodes curate against their OWN project registry, never
+  // this machine's: same-named local paths must not absorb remote sessions and
+  // remote threads must group under their real remote project directories.
+  const remoteProjectsByPath = useMemo(() => {
+    const m = new Map<string, Project>();
+    for (const p of remoteProjects) {
+      m.set(p.root_path, p);
+      m.set(normalizePathKey(p.root_path), p);
+    }
+    return m;
+  }, [remoteProjects]);
+
   const callPartnerByThread = useMemo(() => {
     const map = new Map<string, { partnerName: string; status: Message["status"]; hop: number }>();
     for (const c of activeCalls) {
@@ -307,22 +546,24 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return set;
   }, [activeCalls]);
 
+  // Threads demanding human attention: pending approvals, active or
+  // awaiting mesh-call partners. Shared by the row filter and machine counts.
+  const attentionThreadIds = useMemo(
+    () => new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]),
+    [pendingCallThreadIds, callPartnerByThread],
+  );
+
   // Apply node scoping first, then filter mode. Keep:
   // - all managed workspaces (backed by thread_events),
   // - all online / locked / active-call / pending-approval / selected sessions,
   // - offline external sessions ONLY when they have a readable transcript on disk
   //   (filters out disconnected empty MCP/hook ghost shells with zero content).
+  // Unimported passive remote observed sessions never auto-flood the machine's
+  // workspace: they surface only when opened or demanding human attention, and
+  // are otherwise reachable via the on-demand archive import flow.
   const scopedThreads = useMemo(() => {
-    const meaningful = threads.filter(
-      (t) =>
-        t.kind === "managed" ||
-        t.id === activeThreadId ||
-        isServerOnline(t) ||
-        isThreadLocked(t) ||
-        t.transcript_available === true ||
-        (t.pending_approvals ?? 0) > 0 ||
-        callPartnerByThread.has(t.id) ||
-        pendingCallThreadIds.has(t.id),
+    const meaningful = threads.filter((t) =>
+      isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds }),
     );
     const matching = needle ? meaningful.filter(t => {
       const pr = sessionPr(t);
@@ -330,60 +571,28 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         runtimeBaseLabel(t.runtime), t.runtime, t.source_variant, t.tag, pr && "PR #" + pr]
         .some(value => value?.toLowerCase().includes(needle));
     }) : meaningful;
-    if (nodeFilter === "all") return matching;
     if (nodeFilter === "local") {
-      return matching.filter((t) => !t.id.startsWith("remote::") && !t.remote_node_id);
+      return matching.filter(
+        (t) => !t.id.startsWith("remote::") && !t.remote_node_id && isLocalHostLabel(t.host),
+      );
+    }
+    if (nodeFilter.startsWith("host:")) {
+      return matching.filter(
+        (t) =>
+          !t.id.startsWith("remote::") &&
+          !t.remote_node_id &&
+          !isLocalHostLabel(t.host) &&
+          `host:${t.host.trim().toLowerCase()}` === nodeFilter,
+      );
     }
     return matching.filter((t) => t.remote_node_id === nodeFilter);
-  }, [threads, activeThreadId, nodeFilter, needle, callPartnerByThread, pendingCallThreadIds]);
-
-  // Archived sessions hide from the workspace tree; the filter fetches them
-  // on demand so idle clients never pay for the extra query.
-  const archivedQuery = useQuery({
-    queryKey: ["archived-threads"],
-    queryFn: api.listArchivedWorkspaceThreads,
-    enabled: filter === "archived",
-    staleTime: 10_000,
-    retry: false,
-  });
-
-  const visibleThreads = useMemo(() => {
-    if (filter === "archived") {
-      const needleMatch = (t: AgentThread) =>
-        !needle ||
-        t.name.toLowerCase().includes(needle) ||
-        (t.workdir ?? "").toLowerCase().includes(needle);
-      return (archivedQuery.data?.threads ?? []).filter(
-        (t) =>
-          t.archived === true &&
-          needleMatch(t) &&
-          (nodeFilter === "all"
-            ? true
-            : nodeFilter === "local"
-              ? !t.remote_node_id
-              : t.remote_node_id === nodeFilter),
-      );
-    }
-    if (filter === "locked") {
-      return scopedThreads.filter((t) => isThreadLocked(t));
-    }
-    if (filter === "calling") {
-      return scopedThreads.filter((t) => callPartnerByThread.has(t.id));
-    }
-    if (filter === "approval") {
-      return scopedThreads.filter(
-        (t) => (t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id),
-      );
-    }
-    return scopedThreads;
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds, archivedQuery.data, needle, nodeFilter]);
+  }, [threads, activeThreadId, nodeFilter, needle, attentionThreadIds, isLocalHostLabel]);
 
   // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
   // that need attention or are currently open/live right at the top. Delegated
   // workers stay quiet here unless they genuinely need a human (pending
   // approval / awaiting call) — monitoring lives in the Live Mesh Graph.
   const liveInboxThreads = useMemo(() => {
-    if (filter !== "all") return [];
     const items = scopedThreads.filter(
       (t) =>
         (t.origin === "delegated"
@@ -418,31 +627,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         (Date.parse(a.last_seen_at ?? a.updated_at ?? "") || 0)
       );
     });
-  }, [scopedThreads, filter, callPartnerByThread, pendingCallThreadIds]);
-
-  // Server-driven verdict only: the filter bar keeps its clean labels and only
-  // needs to know whether locked / pending-approval states exist at all. The
-  // badges reflect the ACTIVE node scope, not the unfiltered thread list.
-  const { totalLockedCount, totalApprovalCount } = useMemo(() => {
-    let locked = 0;
-    let approval = 0;
-    for (const t of scopedThreads) {
-      if (t.lock?.locked === true || t.state === "running" || t.state === "waiting_approval") {
-        locked++;
-      }
-      if ((t.pending_approvals ?? 0) > 0 || pendingCallThreadIds.has(t.id)) approval++;
-    }
-    return { totalLockedCount: locked, totalApprovalCount: approval };
-  }, [scopedThreads, pendingCallThreadIds]);
+  }, [scopedThreads, callPartnerByThread, pendingCallThreadIds]);
 
   // Strict Host -> Directory -> Session hierarchy. Device identity is the
   // federation node id for remote-aggregated threads (same-name hosts on
   // different nodes never merge), while locally-labeled hosts — including the
   // legacy `localhost` rows — all group under this machine.
   const hostTree = useMemo(() => {
-    const localLabel = localHostname || "localhost";
-    const isLocalHostLabel = (h: string | null | undefined) =>
-      !h?.trim() || h.trim().toLowerCase() === "localhost" || h.trim().toLowerCase() === localLabel.toLowerCase();
     const hosts = new Map<
       string,
       {
@@ -491,7 +682,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     };
 
     // Ensure registered local projects show up even before their first workspace is created
-    if (!needle && filter === "all" && (nodeFilter === "all" || nodeFilter === "local")) {
+    if (!needle && nodeFilter === "local") {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
         if (!hostEntry) {
@@ -517,7 +708,37 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
-    for (const thread of visibleThreads) {
+    // Populate registered projects of the active remote federation computer so users can
+    // launch remote sessions directly even when that machine currently has 0 active threads.
+    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjects.length > 0) {
+      const nodeMeta = federationNodes.find((n) => n.node_id === nodeFilter);
+      const nodeKey = `node:${nodeFilter}`;
+      let hostEntry = hosts.get(nodeKey);
+      if (!hostEntry) {
+        hostEntry = {
+          key: nodeKey,
+          nodeId: nodeFilter,
+          host: nodeMeta?.hostname || "remote node",
+          isRemote: true,
+          dirs: new Map(),
+        };
+        hosts.set(nodeKey, hostEntry);
+      }
+      for (const proj of remoteProjects) {
+        if (!hostEntry.dirs.has(proj.root_path)) {
+          hostEntry.dirs.set(proj.root_path, {
+            dirPath: proj.root_path,
+            dirName: proj.name || dirDisplayName(proj.root_path),
+            projectId: proj.id,
+            isNoise: false,
+            isGitRepo: true,
+            threads: [],
+          });
+        }
+      }
+    }
+
+    for (const thread of scopedThreads) {
       // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
       // project folders — they are monitored in the Live Mesh Graph and only
       // become reachable here when the user explicitly opens one.
@@ -525,16 +746,22 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         continue;
       }
       const hostEntry = entryFor(thread);
+      const isFederationHost = hostEntry.nodeId !== null;
+      const hostProjectsByPath = isFederationHost ? remoteProjectsByPath : projectsByPath;
       const rawDirPath = baseWorkdirKey(thread, projectsById);
       const matchedProj =
-        (thread.project_id ? projectsById.get(thread.project_id) : null) ??
-        projectsByPath.get(rawDirPath) ??
-        projectsByPath.get(normalizePathKey(rawDirPath)) ??
+        (thread.project_id && !isFederationHost ? projectsById.get(thread.project_id) : null) ??
+        hostProjectsByPath.get(rawDirPath) ??
+        hostProjectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
-      // In curated mode, local Zone 2 only lists explicitly selected project directories,
-      // and newly added directories start clean (passive offline observed CLI history
-      // stays in the archive modal until explicitly imported, created, or actively running).
-      if (curatedProjectsOnly && !hostEntry.isRemote) {
+      // Curated mode keeps both machines clean: local Zone 2 only lists
+      // explicitly selected project directories, and federation remotes only
+      // list the projects registered on that node (passively scanned CLI
+      // sessions and uncurated noise directories stop leaking in). Direct
+      // `host:` machines carry no project registry on this console.
+      const hostHasCuratedRegistry =
+        hostEntry.key === "local" || (isFederationHost && remoteProjects.length > 0);
+      if (curatedProjectsOnly && hostHasCuratedRegistry) {
         if (!matchedProj) continue;
         const isPassiveOfflineObserved =
           thread.kind === "external" &&
@@ -582,7 +809,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           (dir) =>
             dir.threads.length > 0 ||
             dir.isGitRepo ||
-            (curatedProjectsOnly && dir.projectId !== null),
+            ((curatedProjectsOnly || host.isRemote) && dir.projectId !== null),
         )
         .map((dir) => ({
           ...dir,
@@ -611,20 +838,99 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
     return ordered;
   }, [
-    visibleThreads,
+    scopedThreads,
     needle,
     projects,
     projectsById,
     projectsByPath,
-    localHostname,
-    filter,
+    remoteProjectsByPath,
+    localLabel,
+    isLocalHostLabel,
     nodeFilter,
     federationNodes,
+    remoteProjects,
     activeThreadId,
     curatedProjectsOnly,
   ]);
 
-  const singleLocalHost = hostTree.length === 1 && !hostTree[0].isRemote;
+  // Popover counts reflect what each machine's workspace actually shows after
+  // curation (passive noise hidden), never the raw aggregator cache size. The
+  // active node reads the live registry prop; other federated nodes fall back
+  // to their cached remote workspace so badge counts stay stable across
+  // switches instead of flipping between strict and lenient. Direct `host:`
+  // machines display their own thread counts and never consult this map.
+  const visibleThreadCountByMachine = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of threads) {
+      if (!isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds })) {
+        continue;
+      }
+      const machine = machineIdForThread(t, localLabel);
+      if (machine.startsWith("host:")) continue;
+      const machineProjects =
+        machine === nodeFilter
+          ? remoteProjects
+          : qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machine])
+              ?.projects ?? EMPTY_PROJECTS;
+      if (
+        !isVisibleInMachineWorkspace(t, {
+          localHostname: localLabel,
+          localProjects: projects,
+          remoteProjects: machineProjects,
+          curatedProjectsOnly,
+          activeThreadId,
+          attentionThreadIds,
+        })
+      ) {
+        continue;
+      }
+      counts.set(machine, (counts.get(machine) ?? 0) + 1);
+    }
+    return counts;
+  }, [
+    threads,
+    activeThreadId,
+    attentionThreadIds,
+    localLabel,
+    projects,
+    remoteProjects,
+    curatedProjectsOnly,
+    nodeFilter,
+    qc,
+  ]);
+  const localThreadCount = visibleThreadCountByMachine.get("local") ?? 0;
+  const onlineUnlinkedTailscaleCount = useMemo(
+    () => unlinkedTailscalePeers.filter((p) => p.online).length,
+    [unlinkedTailscalePeers],
+  );
+  const selectedFederationNode = useMemo(
+    () => federationNodes.find((n) => n.node_id === nodeFilter) ?? null,
+    [federationNodes, nodeFilter],
+  );
+  const selectedDirectHost = useMemo(
+    () => directRemoteHosts.find((h) => h.key === nodeFilter) ?? null,
+    [directRemoteHosts, nodeFilter],
+  );
+  const isViewingRemote = nodeFilter !== "local";
+  const remoteCreateBlocked = Boolean(
+    isViewingRemote && (!selectedFederationNode || !selectedFederationNode.connected),
+  );
+
+  const switcherLabel = useMemo(() => {
+    if (selectedFederationNode) {
+      return `${selectedFederationNode.hostname || formatPeerHost(selectedFederationNode.base_url)} · 远程`;
+    }
+    if (selectedDirectHost) return `${selectedDirectHost.host} · 远程`;
+    return `${localLabel} · 本机`;
+  }, [localLabel, selectedFederationNode, selectedDirectHost]);
+
+  const switcherDotTone = useMemo(() => {
+    if (selectedFederationNode) {
+      return selectedFederationNode.connected ? "bg-success" : "bg-danger";
+    }
+    if (selectedDirectHost) return "bg-info";
+    return "bg-success";
+  }, [selectedFederationNode, selectedDirectHost]);
 
   function sessionRow(thread: AgentThread, inbox: boolean, project: string) {
     const isRemote = thread.remote_node_id || thread.id.startsWith("remote::");
@@ -655,7 +961,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   return (
     <aside
       data-testid="workspace-sidebar"
-      className={`cfx-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
+      className={`cfx-sidebar cfx-skin-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
         {/* Top Header */}
@@ -664,8 +970,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           <button
             type="button"
             data-testid="sidebar-new-workspace-btn"
+            disabled={remoteCreateBlocked}
+            title={
+              remoteCreateBlocked
+                ? selectedFederationNode
+                  ? `${selectedFederationNode.hostname} 已断线，无法新建远程会话`
+                  : "直连远程主机暂不支持新建会话"
+                : selectedFederationNode
+                  ? `在 ${selectedFederationNode.hostname} 上新建远程会话`
+                  : "新建会话"
+            }
             onClick={() => onOpenNewWorkspace()}
-            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep transition-colors"
+            className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-full bg-accent px-2.5 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-45 transition-colors"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>新建</span>
@@ -678,84 +994,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             onChange={event => { setQuery(event.target.value); setSearchClosed({}); }}
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
-
-        {/* 5-Way Compact Filter (全部 / 已锁 / 通话 / 待批 / 归档) */}
-        <div className="grid grid-cols-5 gap-1 px-3 pb-2">
-          {(
-            [
-              { id: "all", label: "全部", accent: false, dot: false },
-              { id: "locked", label: "已锁", accent: totalLockedCount > 0, dot: false },
-              { id: "calling", label: "通话", accent: false, dot: false },
-              { id: "approval", label: "待批", accent: totalApprovalCount > 0, dot: totalApprovalCount > 0 },
-              { id: "archived", label: "归档", accent: false, dot: false },
-            ] as const
-          ).map((item) => {
-            const active = filter === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`sidebar-filter-${item.id}`}
-                onClick={() => setFilter(item.id)}
-                className={`inline-flex h-6 items-center justify-center gap-1 rounded-lg text-2xs transition-colors ${
-                  active
-                    ? "bg-elev font-semibold text-ink shadow-card"
-                    : item.accent
-                      ? "text-warning hover:bg-tile-hover"
-                      : "text-ink-faint hover:bg-tile-hover hover:text-ink"
-                }`}
-              >
-                <span>{item.label}</span>
-                {item.dot && <span className="h-1.5 w-1.5 rounded-full bg-warning" />}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Node scoping pills: only once federation peers exist */}
-        {federationNodes.length > 0 && (
-          <div
-            data-testid="node-filter-pills"
-            className="flex items-center gap-1 overflow-x-auto overscroll-contain border-b border-line px-2 py-1.5"
-          >
-            {(
-              [
-                { id: "all", label: "全部节点" },
-                { id: "local", label: "本机" },
-                ...federationNodes.map((node) => ({
-                  id: node.node_id,
-                  label: node.hostname || node.base_url.replace(/^https?:\/\//, ""),
-                  connected: node.connected,
-                })),
-              ] as const
-            ).map((pill) => {
-              const active = nodeFilter === pill.id;
-              return (
-                <button
-                  key={pill.id}
-                  type="button"
-                  data-testid={`node-filter-${pill.id === "all" || pill.id === "local" ? pill.id : "node"}`}
-                  onClick={() => setNodeFilter(pill.id)}
-                  title={pill.id === "local" || pill.id === "all" ? undefined : pill.label}
-                  className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-2xs transition-colors ${
-                    active
-                      ? "border-line-strong bg-elev font-semibold text-ink"
-                      : "border-transparent text-ink-faint hover:bg-tile-hover hover:text-ink"
-                  }`}
-                >
-                  {"connected" in pill && (
-                    <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        pill.connected ? "bg-success animate-pulse" : "bg-danger"
-                      }`}
-                    />
-                  )}
-                  <span className="max-w-[130px] truncate font-mono">{pill.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
 
         {/* Dual-Zone Sidebar Body: Flat Live Inbox + Denoised Project Tree */}
         <div className="flex-1 space-y-2 overflow-y-auto overscroll-contain px-1.5 py-2">
@@ -780,25 +1018,306 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </section>
           )}
 
-          {/* ZONE 2: Project Workspaces Tree */}
-          {needle && !hostTree.length && !liveInboxThreads.length ? (
-            <div className="py-5 text-center text-xs text-ink-faint">没有匹配的会话</div>
-          ) : curatedProjectsOnly && projects.length === 0 && filter === "all" && (nodeFilter === "all" || nodeFilter === "local") ? (
-            <section className="space-y-1.5" aria-label="项目工作区">
-              <div className="flex items-center justify-between px-1.5 py-0.5 text-2xs font-semibold text-ink-faint">
-                <span>项目工作区</span>
-                {onOpenAddProject && (
+          {/* ZONE 2: Machine Switcher Pill (Option B) + Project Workspaces Tree */}
+          <div className="flex items-center justify-between gap-1.5 px-1">
+            <button
+              ref={machineTriggerRef}
+              type="button"
+              data-testid="sidebar-machine-switcher-btn"
+              aria-haspopup="menu"
+              aria-expanded={machineMenuOpen}
+              onClick={() => {
+                setMachineConnectError(null);
+                setMachineMenuOpen((prev) => !prev);
+              }}
+              title="切换电脑或连接 Tailscale 节点"
+              className={`inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 text-left text-2xs font-medium transition-colors ${
+                machineMenuOpen
+                  ? "border-line-strong bg-elev text-ink"
+                  : isViewingRemote
+                    ? "border-info/40 bg-info-soft/45 text-info hover:border-info/60"
+                    : "border-line bg-surface text-ink hover:border-line-strong hover:bg-tile-hover"
+              }`}
+            >
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${switcherDotTone}`} />
+              <Monitor aria-hidden="true" className="h-3 w-3 shrink-0 opacity-75" />
+              <span className="truncate">{switcherLabel}</span>
+              {!isViewingRemote && onlineUnlinkedTailscaleCount > 0 && (
+                <span
+                  data-testid="sidebar-tailscale-online-badge"
+                  title={`${onlineUnlinkedTailscaleCount} 台在线 Tailscale 设备可连接`}
+                  className="shrink-0 rounded-full bg-tile px-1.5 py-0.2 font-mono text-2xs tabular-nums text-ink-muted"
+                >
+                  +{onlineUnlinkedTailscaleCount}
+                </span>
+              )}
+              <ChevronDown
+                aria-hidden="true"
+                className={`ml-auto h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                  machineMenuOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            {!isViewingRemote && onOpenAddProject && (
+              <button
+                type="button"
+                data-testid="sidebar-add-project-btn"
+                aria-label="添加项目目录"
+                title="添加项目目录"
+                onClick={onOpenAddProject}
+                className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+                <span>项目</span>
+              </button>
+            )}
+          </div>
+
+          <AnchoredPopover
+            open={machineMenuOpen}
+            onClose={() => setMachineMenuOpen(false)}
+            anchorRef={machineTriggerRef}
+            ariaLabel="切换工作区电脑"
+            testId="sidebar-machine-switcher-popover"
+            placement="bottom"
+            align="left"
+            width={264}
+          >
+            <div className="max-h-[360px] overflow-y-auto overscroll-contain p-1.5 text-xs">
+              <div className="px-2 pb-1 pt-0.5 text-2xs font-semibold text-ink-faint">
+                切换电脑
+              </div>
+
+              <button
+                type="button"
+                data-testid="machine-option-local"
+                onClick={() => selectMachine("local")}
+                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                  nodeFilter === "local"
+                    ? "bg-elev font-medium text-ink"
+                    : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                }`}
+              >
+                <span className="h-2 w-2 shrink-0 rounded-full bg-success" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-xs">{localLabel}</span>
+                    <span className="shrink-0 rounded bg-tile px-1 py-0.2 text-2xs text-ink-faint">
+                      本机
+                    </span>
+                  </div>
+                  <div className="truncate font-mono text-2xs text-ink-faint">
+                    {tailscale?.self_ip ? `${tailscale.self_ip} · ` : ""}
+                    {localThreadCount} 个会话
+                  </div>
+                </div>
+                {nodeFilter === "local" && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+              </button>
+
+              {federationNodes.map((node) => {
+                const active = nodeFilter === node.node_id;
+                const hostAddr = formatPeerHost(node.base_url);
+                const label = node.hostname || hostAddr;
+                const visibleCount = visibleThreadCountByMachine.get(node.node_id) ?? 0;
+                return (
+                  <button
+                    key={node.node_id}
+                    type="button"
+                    data-testid={`machine-option-node-${node.node_id}`}
+                    onClick={() => selectMachine(node.node_id)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                      active
+                        ? "bg-elev font-medium text-ink"
+                        : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        node.connected ? "bg-success" : "bg-danger"
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-xs">{label}</span>
+                        {!node.connected && (
+                          <span className="shrink-0 rounded bg-danger-soft px-1 py-0.2 text-2xs text-danger">
+                            已断线
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate font-mono text-2xs text-ink-faint">
+                        {hostAddr} · {visibleCount} 个会话
+                      </div>
+                    </div>
+                    {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                  </button>
+                );
+              })}
+
+              {directRemoteHosts.map((remote) => {
+                const active = nodeFilter === remote.key;
+                return (
+                  <button
+                    key={remote.key}
+                    type="button"
+                    data-testid={`machine-option-host-${remote.host}`}
+                    onClick={() => selectMachine(remote.key)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                      active
+                        ? "bg-elev font-medium text-ink"
+                        : "text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <span className="h-2 w-2 shrink-0 rounded-full bg-info" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs">{remote.host}</div>
+                      <div className="truncate text-2xs text-ink-faint">
+                        远程直连 · {remote.count} 个会话
+                      </div>
+                    </div>
+                    {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
+                  </button>
+                );
+              })}
+
+              {unlinkedTailscalePeers.length > 0 && (
+                <div className="mt-1.5 border-t border-line pt-1.5">
+                  <div className="flex items-center gap-1.5 px-2 pb-1 text-2xs font-semibold text-ink-faint">
+                    <Wifi className="h-3 w-3" />
+                    <span>Tailscale 设备</span>
+                  </div>
+                  {machineConnectError && (
+                    <div
+                      data-testid="machine-connect-error"
+                      className="mx-1 mb-1.5 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-2xs text-danger"
+                    >
+                      {machineConnectError}
+                    </div>
+                  )}
+                  <div className="space-y-0.5">
+                    {unlinkedTailscalePeers.map((peer) => {
+                      const peerKey = peer.tailscale_ip || peer.id || peer.hostname;
+                      const busy = connectingPeerKey === peerKey;
+                      return (
+                        <div
+                          key={peerKey}
+                          data-testid={`machine-tailscale-peer-${peerKey}`}
+                          className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-tile-hover"
+                        >
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              peer.online ? "bg-success" : "bg-neutral"
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs text-ink">{peer.hostname}</div>
+                            <div className="truncate font-mono text-2xs text-ink-faint">
+                              {peer.tailscale_ip}
+                              {peer.conflux_detected ? " · Conflux 就绪" : peer.os ? ` · ${peer.os}` : ""}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`machine-tailscale-connect-${peerKey}`}
+                            disabled={busy || !(peer.tailscale_ip || peer.conflux_url) || !peer.online}
+                            onClick={() => void handleConnectTailscalePeer(peer)}
+                            className="h-6 shrink-0 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-active disabled:opacity-40"
+                          >
+                            {busy ? "连接中…" : peer.online ? "连接" : "离线"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {onOpenNetworkSettings && (
+                <div className="mt-1.5 border-t border-line pt-1">
                   <button
                     type="button"
-                    data-testid="sidebar-add-project-btn"
-                    onClick={onOpenAddProject}
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    data-testid="machine-switcher-manage-btn"
+                    onClick={() => {
+                      setMachineMenuOpen(false);
+                      onOpenNetworkSettings();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
                   >
-                    <Plus className="h-3 w-3" />
-                    <span>添加项目</span>
+                    <Settings2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>管理多机联邦与 Tailscale</span>
                   </button>
-                )}
-              </div>
+                </div>
+              )}
+            </div>
+          </AnchoredPopover>
+
+          {isLoading ? (
+            <div
+              data-testid="sidebar-loading-skeleton"
+              role="status"
+              aria-busy="true"
+              aria-label="正在加载工作区"
+              className="space-y-2 px-2 py-2"
+            >
+              <span className="block h-8 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-11/12 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-4/6 animate-pulse rounded-xl bg-tile" />
+              <span className="mt-4 block h-8 w-5/6 animate-pulse rounded-xl bg-tile" />
+              <span className="block h-8 w-3/6 animate-pulse rounded-xl bg-tile" />
+            </div>
+          ) : loadFailed ? (
+            <div
+              data-testid="sidebar-load-failed"
+              className="flex flex-col items-center gap-2 px-3 py-5 text-center"
+            >
+              <span className="text-xs font-medium text-ink-muted">工作区加载失败</span>
+              {onRetryLoad && (
+                <button
+                  type="button"
+                  data-testid="sidebar-retry-btn"
+                  onClick={onRetryLoad}
+                  className="h-7 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  重试
+                </button>
+              )}
+            </div>
+          ) : needle && !hostTree.length && !liveInboxThreads.length ? (
+            <div className="py-5 text-center text-xs text-ink-faint">没有匹配的会话</div>
+          ) : isViewingRemote && hostTree.length === 0 ? (
+            <div
+              data-testid="sidebar-remote-empty"
+              className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-5 text-center"
+            >
+              <span className="text-xs font-medium text-ink-muted">该电脑暂无活跃会话</span>
+              {selectedFederationNode && !selectedFederationNode.connected && (
+                <span className="rounded bg-danger-soft px-1.5 py-0.5 text-2xs font-medium text-danger">
+                  已断线 · 只读锁定
+                </span>
+              )}
+              {selectedFederationNode?.connected && onOpenImportSessions && (
+                <button
+                  type="button"
+                  data-testid="sidebar-remote-import-btn"
+                  onClick={() => onOpenImportSessions(null)}
+                  className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>导入会话</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="sidebar-switch-local-btn"
+                onClick={() => selectMachine("local")}
+                className="mt-1 h-7 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+              >
+                切回本机
+              </button>
+            </div>
+          ) : curatedProjectsOnly && projects.length === 0 && nodeFilter === "local" ? (
+            <section className="space-y-1.5" aria-label="项目工作区">
               <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
                 <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
                 <span className="text-2xs text-ink-faint">点击右上角「添加项目」选择要展示的目录。</span>
@@ -812,21 +1331,36 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
           {hostTree.map((hostGroup) => {
             const hostKey = hostGroup.key;
-            const hostOpen = !closedGroups[hostKey];
             const allDirs = Array.from(hostGroup.dirs.values());
             const primaryDirs = allDirs.filter((d) => !d.isNoise);
             const noiseDirs = allDirs.filter((d) => d.isNoise);
             const otherOpen =
-              Boolean(needle) || filter !== "all" || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
+              Boolean(needle) || Boolean(showOtherDirs[hostKey]) || primaryDirs.length === 0;
+            const hostDisconnected =
+              hostGroup.isRemote &&
+              federationNodes.some(
+                (n) =>
+                  !n.connected &&
+                  (hostGroup.nodeId ? n.node_id === hostGroup.nodeId : n.hostname === hostGroup.host),
+              );
 
             const renderDirGroup = (dirGroup: (typeof allDirs)[number]) => {
               const dirKey = `dir:${hostGroup.host}:${dirGroup.dirPath}`;
               const hasThreads = dirGroup.threads.length > 0;
               const dirOpen = hasThreads && !closedGroups[dirKey];
 
-              const canImport = Boolean(!hostGroup.isRemote && onOpenImportSessions);
+              const canImport = Boolean(
+                onOpenImportSessions &&
+                  (!hostGroup.isRemote ||
+                    (selectedFederationNode?.connected &&
+                      hostGroup.nodeId === selectedFederationNode.node_id)),
+              );
               const canRemove = Boolean(
                 !hostGroup.isRemote && curatedProjectsOnly && dirGroup.projectId !== null && onRemoveProject,
+              );
+              const canQuickCreate = Boolean(
+                !hostGroup.isRemote ||
+                  (selectedFederationNode?.connected && hostGroup.nodeId === selectedFederationNode.node_id),
               );
               const hasOverflowMenu = canImport || canRemove;
               const menuOpen = openMenuDirKey === dirKey;
@@ -838,9 +1372,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   key={dirKey}
                   data-testid={`sidebar-dir-${dirGroup.dirName}`}
                   data-open={dirOpen ? "true" : "false"}
-                  className={`cfx-acc-group ${
-                    singleLocalHost ? "" : "ml-2 border-l border-line pl-2"
-                  }`}
+                  className="cfx-acc-group"
                 >
                   <div
                     data-dir-menu-root={anyPopoverOpen ? "true" : undefined}
@@ -853,15 +1385,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       onClick={() => {
                         if (hasThreads) {
                           toggleGroup(dirKey);
-                        } else if (onQuickCreateSession) {
+                        } else if (canQuickCreate && onQuickCreateSession) {
                           setOpenMenuDirKey(null);
                           setOpenQuickLaunchDirKey((prev) => (prev === dirKey ? null : dirKey));
-                        } else {
+                        } else if (canQuickCreate) {
                           onOpenNewWorkspace(dirGroup.dirPath);
                         }
                       }}
                       className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[13px] font-semibold text-ink transition-colors ${
-                        !hostGroup.isRemote
+                        canQuickCreate
                           ? anyPopoverOpen
                             ? "pr-14"
                             : "group-hover/dir:pr-14 group-focus-within/dir:pr-14"
@@ -871,7 +1403,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                       <ProjectDirBadge name={dirGroup.dirName} />
                       <span className="truncate">{dirGroup.dirName}</span>
                     </button>
-                    {!hostGroup.isRemote && (
+                    {canQuickCreate && (
                       <div
                         className={`absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity duration-150 ${
                           anyPopoverOpen
@@ -882,6 +1414,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                         <button
                           type="button"
                           data-testid={`sidebar-dir-new-${dirGroup.dirName}`}
+                          aria-label={`在 ${dirGroup.dirName} 快速新建会话`}
                           title={`在 ${dirGroup.dirName} 快速新建会话`}
                           aria-haspopup={onQuickCreateSession ? "menu" : undefined}
                           aria-expanded={onQuickCreateSession ? quickLaunchOpen : undefined}
@@ -906,6 +1439,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                           <button
                             type="button"
                             data-testid={`sidebar-dir-menu-${dirGroup.dirName}`}
+                            aria-label={`${dirGroup.dirName} 更多操作`}
                             title="更多操作"
                             aria-haspopup="menu"
                             aria-expanded={menuOpen}
@@ -1024,103 +1558,55 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               <div
                 key={hostKey}
                 data-testid={`sidebar-host-${hostGroup.host}`}
-                data-open={hostOpen ? "true" : "false"}
                 data-menu-open={
                   openMenuDirKey?.startsWith(`dir:${hostGroup.host}:`) ||
                   openQuickLaunchDirKey?.startsWith(`dir:${hostGroup.host}:`)
                     ? "true"
                     : undefined
                 }
-                className="cfx-acc-group"
+                className="space-y-1"
               >
-                <div className="cfx-acc-head flex items-center gap-1">
-                  <button
-                    type="button"
-                    aria-expanded={hostOpen}
-                    onClick={() => toggleGroup(hostKey)}
-                    className={`flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-[5px] px-2 py-1 text-left transition-colors hover:bg-tile-hover ${
-                      singleLocalHost ? "text-2xs text-ink-faint" : "text-xs"
-                    }`}
-                  >
-                    <span
-                      className={`inline-flex min-w-0 items-center gap-1.5 font-semibold ${
-                        hostGroup.isRemote
-                          ? "text-info"
-                          : singleLocalHost
-                            ? "text-ink-faint"
-                            : "text-ink"
-                      }`}
-                    >
-                      {!singleLocalHost && (
-                        <span
-                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            hostGroup.isRemote ? "bg-info" : "bg-success"
-                          }`}
-                        />
-                      )}
-                      <span className="truncate">
-                        {singleLocalHost
-                          ? "项目工作区"
-                          : `${hostGroup.host} · ${hostGroup.isRemote ? "远程" : "本机"}`}
-                      </span>
-                      {hostGroup.isRemote &&
-                        federationNodes.some(
-                          (n) =>
-                            !n.connected &&
-                            (hostGroup.nodeId ? n.node_id === hostGroup.nodeId : n.hostname === hostGroup.host),
-                        ) && (
-                          <span className="shrink-0 rounded bg-danger-soft px-1 py-0.5 text-2xs font-medium text-danger">
-                            已断线 · 只读锁定
-                          </span>
-                        )}
-                    </span>
-                  </button>
-                  {!hostGroup.isRemote && onOpenAddProject && (
+                {hostDisconnected && (
+                  <div className="flex items-center justify-between gap-2 rounded-md bg-danger-soft px-2 py-1 text-2xs font-medium text-danger">
+                    <span>已断线 · 只读锁定</span>
                     <button
                       type="button"
-                      data-testid="sidebar-add-project-btn"
-                      title="添加项目目录"
-                      onClick={onOpenAddProject}
-                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
+                      onClick={() => selectMachine("local")}
+                      className="underline hover:opacity-80"
                     >
-                      <Plus className="h-3 w-3" />
-                      <span>添加项目</span>
+                      切回本机
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
 
-                <div className="cfx-acc-body">
-                  <div className="cfx-acc-inner">
-                    <div className="space-y-1 pt-0.5">
-                      {primaryDirs.map(renderDirGroup)}
+                <div className="space-y-1">
+                  {primaryDirs.map(renderDirGroup)}
 
-                      {noiseDirs.length > 0 && (
-                        <div className="pt-1">
-                          {primaryDirs.length > 0 && (
-                            <button
-                              type="button"
-                              data-testid="sidebar-other-dirs-toggle"
-                              aria-expanded={otherOpen}
-                              onClick={() =>
-                                setShowOtherDirs((prev) => ({
-                                  ...prev,
-                                  [hostKey]: !prev[hostKey],
-                                }))
-                              }
-                              className="flex w-full items-center gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
-                            >
-                              <span>其他目录</span>
-                            </button>
-                          )}
-                          {otherOpen && (
-                            <div className="space-y-1 pt-0.5">
-                              {noiseDirs.map(renderDirGroup)}
-                            </div>
-                          )}
+                  {noiseDirs.length > 0 && (
+                    <div className="pt-1">
+                      {primaryDirs.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="sidebar-other-dirs-toggle"
+                          aria-expanded={otherOpen}
+                          onClick={() =>
+                            setShowOtherDirs((prev) => ({
+                              ...prev,
+                              [hostKey]: !prev[hostKey],
+                            }))
+                          }
+                          className="flex w-full items-center gap-1 rounded-[5px] px-2 py-1 text-left text-2xs text-ink-faint hover:bg-tile-hover hover:text-ink transition-colors"
+                        >
+                          <span>其他目录</span>
+                        </button>
+                      )}
+                      {otherOpen && (
+                        <div className="space-y-1 pt-0.5">
+                          {noiseDirs.map(renderDirGroup)}
                         </div>
                       )}
                     </div>
-                  </div>
+                  )}
                 </div>
               </div>
             );

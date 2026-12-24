@@ -3,8 +3,12 @@ import type {
   CodexAppSummary,
   CodexConfigEdit,
   CodexExperimentalFeature,
+  CodexModelProviderCapabilities,
+  CodexModelProviderPatch,
+  CodexModelProviderSummary,
   CodexPermissionProfile,
   CodexPluginSummary,
+  CodexThreadGoalStatus,
   ElicitationAction,
   PromptAttachmentMimeType,
   ProviderTurnItemEntry,
@@ -22,6 +26,7 @@ import type {
   ThreadAuthMethodInfo,
   ThreadContextUsage,
   ThreadElicitation,
+  ThreadGoalInfo,
   ThreadReviewTarget,
   ThreadRewindFilesResponse,
   ThreadSettingsSource,
@@ -100,6 +105,10 @@ export interface ManagedLaunchConfig {
     pluginDirs?: string[] | null;
     /** Preloaded skill names (`options.skills`). */
     skills?: string[] | null;
+    /** Owning Conflux thread id; anchors the in-process SDK MCP tool bridge. */
+    confluxThreadId?: string | null;
+    /** Opt out of the in-process SDK MCP tool bridge (`conflux_sdk_tools`). */
+    disableInProcessTools?: boolean;
   };
 }
 
@@ -162,6 +171,21 @@ export type ServerRequestClassification =
       kind: "elicitation";
       /** Normalized elicitation the host renders as an input form / URL notice. */
       elicitation: ThreadElicitation;
+    }
+  | {
+      kind: "tool_call";
+      /**
+       * Inbound dynamic tool call (Codex `item/tool/call`): the runtime asks the
+       * host to execute a Conflux ToolRegistry tool inside the active turn.
+       */
+      toolCall: {
+        callId: string;
+        tool: string;
+        namespace: string | null;
+        arguments: Record<string, unknown>;
+        turnId: string | null;
+        supportedResultFormat: "structuredContent" | null;
+      };
     }
   | { kind: "refuse"; reason: string };
 
@@ -413,6 +437,12 @@ export interface RuntimeAdapter {
     providerThreadId: string,
   ): Promise<Omit<ThreadAccountResponse, "thread_id"> | null>;
 
+  /** Consume one rate-limit reset credit (Codex `account/rateLimitResetCredit/consume`). */
+  consumeResetCredit?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ ok: boolean; outcome?: string | null; message?: string | null }>;
+
   /** Start a native code review on the live session (Codex `review/start`). */
   startReview?(
     conn: AdapterConnection,
@@ -462,6 +492,17 @@ export interface RuntimeAdapter {
 
   /** Reload output styles from disk (Claude `reloadOutputStyles()`). */
   reloadOutputStyles?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /**
+   * Re-send the session's initialize request on the live connection (Claude
+   * `Query.reinitialize()`): re-reads CLI config/hooks and refreshes init
+   * metadata. `ok: false` means the runtime advertised the call but refused it
+   * (e.g. an older CLI without the control method).
+   */
+  reinitialize?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+  ): Promise<{ ok: boolean; message?: string }>;
 
   /** Runtime auth methods & logout capability (ACP D1 / Codex C1). */
   getAuthInfo?(
@@ -601,6 +642,32 @@ export interface RuntimeAdapter {
   /** Uninstall a Codex native plugin (`plugin/uninstall`, C8). */
   uninstallCodexPlugin?(conn: AdapterConnection, pluginId: string): Promise<boolean>;
 
+  /**
+   * List Codex model providers plus the best-effort capabilities of the active
+   * provider (`modelProvider/list` + `modelProvider/capabilities/read`).
+   */
+  listModelProviders?(
+    conn: AdapterConnection,
+  ): Promise<{
+    defaultProviderId: string;
+    canChangeDefault: boolean;
+    providers: CodexModelProviderSummary[];
+    capabilities: CodexModelProviderCapabilities | null;
+  }>;
+
+  /** Set the default model provider (`modelProvider/default/set`). */
+  setDefaultModelProvider?(conn: AdapterConnection, providerId: string): Promise<void>;
+
+  /**
+   * Write a model-provider config patch (`modelProvider/config/write`). The
+   * adapter converts the snake_case patch to the exact camelCase
+   * `ProviderSettingsPatch` wire shape (unknown keys strictly omitted).
+   */
+  writeModelProviderConfig?(
+    conn: AdapterConnection,
+    patch: CodexModelProviderPatch,
+  ): Promise<CodexModelProviderSummary>;
+
   /** List live provider sessions (ACP `session/list`, D4). */
   listProviderSessions?(
     conn: AdapterConnection,
@@ -620,6 +687,27 @@ export interface RuntimeAdapter {
   /** Archive or unarchive the provider-side thread through the live connection. */
   setSessionArchived?(conn: AdapterConnection, providerThreadId: string, archived: boolean): Promise<void>;
 
+  /**
+   * Archive the provider-side thread natively (Codex `thread/archive`). True on
+   * success; false when the app-server build predates the RPC so the caller can
+   * degrade without treating it as a hard failure.
+   */
+  archiveProviderSession?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Unarchive the provider-side thread natively (Codex `thread/unarchive`); see `archiveProviderSession`. */
+  unarchiveProviderSession?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /**
+   * Authoritative session metadata for one provider thread through the live
+   * connection (Codex `thread/read` + best-effort `thread/list`). Null when the
+   * runtime cannot answer (unsupported RPC vintage).
+   */
+  getProviderSessionInfo?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    opts?: { cwd?: string },
+  ): Promise<{ info: ProviderSessionSummary | null; sessions?: ProviderSessionSummary[] } | null>;
+
   /** Delete the provider-side session/thread through the live connection. */
   deleteSession?(conn: AdapterConnection, providerThreadId: string): Promise<void>;
 
@@ -628,6 +716,34 @@ export interface RuntimeAdapter {
    * (Codex `thread/revert`). Does not revert local file changes.
    */
   revertThread?(conn: AdapterConnection, providerThreadId: string, beforeTurnId: string): Promise<void>;
+
+  /** Read the thread's native goal (Codex `thread/goal/get`); null when none is set. */
+  getGoal?(conn: AdapterConnection, providerThreadId: string): Promise<ThreadGoalInfo | null>;
+
+  /**
+   * Set or update the thread's native goal (Codex `thread/goal/set`). The
+   * adapter is responsible for stamping the mandatory `origin: "user"`
+   * provenance on the wire request.
+   */
+  setGoal?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    input: {
+      objective?: string | null;
+      status?: CodexThreadGoalStatus | null;
+      tokenBudget?: number | null;
+    },
+  ): Promise<ThreadGoalInfo>;
+
+  /** Clear the thread's native goal (Codex `thread/goal/clear`, `origin: "user"`). */
+  clearGoal?(conn: AdapterConnection, providerThreadId: string): Promise<boolean>;
+
+  /** Inject context items into the live thread's next request (Codex `thread/inject_items`). */
+  injectItems?(
+    conn: AdapterConnection,
+    providerThreadId: string,
+    items: Array<Record<string, unknown>>,
+  ): Promise<void>;
 
   /** Turn ids of the provider thread, newest first; used to anchor reverts. */
   listTurns?(conn: AdapterConnection, providerThreadId: string): Promise<string[] | null>;

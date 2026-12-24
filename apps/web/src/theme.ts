@@ -1,3 +1,11 @@
+import type {
+  BackdropFit,
+  BackdropMediaKind,
+  WorkspaceAppearanceConfig,
+  WorkspaceBubbleRadius,
+  WorkspaceSkinStyle,
+} from "@conflux/shared";
+
 /** 可注入的主题根：真实 HTMLElement 或测试用的结构化替身 */
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
 /** 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
@@ -20,8 +28,12 @@ function persistBootTheme(storage: Storage, mode: "dark" | "light", bg: string):
   }
 }
 
-/** 启动即按激活色板落令牌（幂等）。 */
-export function installTheme(win: Window = window): () => void { refreshTokenApplication(win.localStorage, win.document.documentElement); return () => {}; }
+/** 启动即按激活色板与外观配置落令牌（幂等）。 */
+export function installTheme(win: Window = window): () => void {
+  refreshTokenApplication(win.localStorage, win.document.documentElement);
+  applyWorkspaceAppearance(loadWorkspaceAppearance(win.localStorage), win.document.documentElement);
+  return () => {};
+}
 
 // ---- 自定义主题：令牌色板可导入/可切换 -------------------------------------
 
@@ -206,10 +218,29 @@ export function getActiveCustomThemeName(storage: Storage = window.localStorage)
   }
 }
 
+/** Temporarily suppress CSS transitions during a theme swap so colors change cleanly in 1 frame. */
+function suppressThemeTransitions(root: StyleTarget): void {
+  const el = root as unknown as { classList?: DOMTokenList };
+  if (!el.classList || typeof window === "undefined") return;
+  el.classList.add("cfx-theme-switching");
+  // Force a style flush before restoring transitions on the next animation frame.
+  void (typeof document !== "undefined" && document.documentElement?.offsetHeight);
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        el.classList?.remove("cfx-theme-switching");
+      });
+    });
+  } else {
+    el.classList.remove("cfx-theme-switching");
+  }
+}
+
 /** 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
  *  深色色板会联动 data-theme（原生控件 color-scheme 跟随）。
  *  显式选择内置/自定义主题会同时退出插件主题（卸载插件 CSS）。 */
 export function setActiveCustomTheme(name: string | null, storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
+  suppressThemeTransitions(root);
   clearActivePluginTheme(storage);
   if (name !== null) {
     const theme = listCustomThemes(storage).find((t) => t.name === name) ?? BUILTIN_THEMES.find((t) => t.name === name);
@@ -320,6 +351,7 @@ export function applyPluginTheme(
   root: StyleTarget = document.documentElement,
   doc: PluginDoc = pluginDoc(),
 ): void {
+  suppressThemeTransitions(root);
   try {
     storage.setItem(ACTIVE_PLUGIN_THEME_KEY, theme.id);
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
@@ -377,10 +409,13 @@ export function resetThemeSafeMode(
   try {
     storage.removeItem(ACTIVE_PLUGIN_THEME_KEY);
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+    storage.removeItem(WORKSPACE_APPEARANCE_KEY);
   } catch {
     /* ignore */
   }
   refreshTokenApplication(storage, root);
+  applyWorkspaceAppearance(DEFAULT_WORKSPACE_APPEARANCE, root);
+  emitWorkspaceAppearanceChanged(DEFAULT_WORKSPACE_APPEARANCE);
 }
 
 /**
@@ -402,4 +437,127 @@ export function reconcilePersistedPluginTheme(
   }
   applyPluginTheme(found, storage, root, doc);
   return found;
+}
+
+// ---- 工作区表层皮肤与媒体背景配置（仅存轻量偏好，二进制媒体由服务端托管） ----
+
+export const WORKSPACE_APPEARANCE_KEY = "conflux.workspace-appearance";
+export const APPEARANCE_CHANGED_EVENT = "conflux:appearance-changed";
+
+const VALID_SKIN_STYLES = new Set<WorkspaceSkinStyle>(["default", "glass", "bordered", "soft"]);
+const VALID_BUBBLE_RADII = new Set<WorkspaceBubbleRadius>(["sharp", "default", "round"]);
+const VALID_FITS = new Set<BackdropFit>(["cover", "contain"]);
+const VALID_MEDIA_KINDS = new Set<BackdropMediaKind>(["image", "video"]);
+
+export const DEFAULT_WORKSPACE_APPEARANCE: WorkspaceAppearanceConfig = {
+  mediaId: null,
+  mediaKind: null,
+  mediaUrl: null,
+  mediaName: null,
+  scrimOpacity: 58,
+  mediaBlur: 0,
+  surfaceOpacity: 82,
+  fit: "cover",
+  skinStyle: "default",
+  bubbleRadius: "default",
+  pauseVideoOnBlur: true,
+  lowPowerStatic: false,
+};
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function isSafeMediaUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  return trimmed.startsWith("/appearance/media/") || trimmed.startsWith("blob:");
+}
+
+export function normalizeWorkspaceAppearance(raw: unknown): WorkspaceAppearanceConfig {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_WORKSPACE_APPEARANCE };
+  const src = raw as Partial<WorkspaceAppearanceConfig>;
+  const hasMedia =
+    isSafeMediaUrl(src.mediaUrl) &&
+    typeof src.mediaKind === "string" &&
+    VALID_MEDIA_KINDS.has(src.mediaKind);
+  return {
+    mediaId: hasMedia && typeof src.mediaId === "string" ? src.mediaId : null,
+    mediaKind: hasMedia ? (src.mediaKind as BackdropMediaKind) : null,
+    mediaUrl: hasMedia ? src.mediaUrl!.trim() : null,
+    mediaName: hasMedia && typeof src.mediaName === "string" ? src.mediaName : null,
+    scrimOpacity: clampNumber(src.scrimOpacity, 0, 90, DEFAULT_WORKSPACE_APPEARANCE.scrimOpacity),
+    mediaBlur: clampNumber(src.mediaBlur, 0, 16, DEFAULT_WORKSPACE_APPEARANCE.mediaBlur),
+    surfaceOpacity: clampNumber(src.surfaceOpacity, 50, 100, DEFAULT_WORKSPACE_APPEARANCE.surfaceOpacity),
+    fit: typeof src.fit === "string" && VALID_FITS.has(src.fit) ? src.fit : DEFAULT_WORKSPACE_APPEARANCE.fit,
+    skinStyle:
+      typeof src.skinStyle === "string" && VALID_SKIN_STYLES.has(src.skinStyle)
+        ? src.skinStyle
+        : DEFAULT_WORKSPACE_APPEARANCE.skinStyle,
+    bubbleRadius:
+      typeof src.bubbleRadius === "string" && VALID_BUBBLE_RADII.has(src.bubbleRadius)
+        ? src.bubbleRadius
+        : DEFAULT_WORKSPACE_APPEARANCE.bubbleRadius,
+    pauseVideoOnBlur:
+      typeof src.pauseVideoOnBlur === "boolean"
+        ? src.pauseVideoOnBlur
+        : DEFAULT_WORKSPACE_APPEARANCE.pauseVideoOnBlur,
+    lowPowerStatic:
+      typeof src.lowPowerStatic === "boolean"
+        ? src.lowPowerStatic
+        : DEFAULT_WORKSPACE_APPEARANCE.lowPowerStatic,
+  };
+}
+
+export function loadWorkspaceAppearance(storage: Storage = window.localStorage): WorkspaceAppearanceConfig {
+  try {
+    const raw = storage.getItem(WORKSPACE_APPEARANCE_KEY);
+    if (!raw) return { ...DEFAULT_WORKSPACE_APPEARANCE };
+    return normalizeWorkspaceAppearance(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_WORKSPACE_APPEARANCE };
+  }
+}
+
+export function emitWorkspaceAppearanceChanged(config: WorkspaceAppearanceConfig): void {
+  if (typeof window === "undefined" || typeof CustomEvent === "undefined") return;
+  window.dispatchEvent(new CustomEvent(APPEARANCE_CHANGED_EVENT, { detail: config }));
+}
+
+export function applyWorkspaceAppearance(
+  config: WorkspaceAppearanceConfig,
+  root: StyleTarget = document.documentElement,
+): void {
+  const normalized = normalizeWorkspaceAppearance(config);
+  const hasBackdrop = Boolean(normalized.mediaUrl && normalized.mediaKind);
+
+  if (hasBackdrop) root.dataset.cfxBackdrop = "active";
+  else delete root.dataset.cfxBackdrop;
+
+  if (normalized.skinStyle !== "default") root.dataset.cfxSkin = normalized.skinStyle;
+  else delete root.dataset.cfxSkin;
+
+  if (normalized.bubbleRadius !== "default") root.dataset.cfxRadius = normalized.bubbleRadius;
+  else delete root.dataset.cfxRadius;
+
+  root.style.setProperty("--cfx-surface-alpha", (normalized.surfaceOpacity / 100).toFixed(2));
+  root.style.setProperty("--cfx-scrim-alpha", (normalized.scrimOpacity / 100).toFixed(2));
+  root.style.setProperty("--cfx-media-blur", `${normalized.mediaBlur}px`);
+}
+
+export function saveWorkspaceAppearance(
+  config: WorkspaceAppearanceConfig,
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+): WorkspaceAppearanceConfig {
+  const normalized = normalizeWorkspaceAppearance(config);
+  try {
+    storage.setItem(WORKSPACE_APPEARANCE_KEY, JSON.stringify(normalized));
+  } catch {
+    /* storage unavailable */
+  }
+  applyWorkspaceAppearance(normalized, root);
+  emitWorkspaceAppearanceChanged(normalized);
+  return normalized;
 }
