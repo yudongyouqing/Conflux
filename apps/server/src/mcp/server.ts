@@ -35,6 +35,8 @@ import {
 import { onWorkflowStepMessageCompleted } from "../core/workflows.js";
 import { publishLiveEvent } from "../core/event-bus.js";
 import {
+  assertDelegationDepthAllowed,
+  assertRemoteDelegationAllowed,
   buildDelegatedPrompt,
   cancelDelegation,
   delegateTask,
@@ -69,7 +71,11 @@ function ok(data: unknown) {
 
 function fail(err: unknown) {
   const msg = err instanceof Error ? err.message : String(err);
-  return { content: [{ type: "text" as const, text: `Error: ${msg}` }], isError: true };
+  // Surface structured refusals' HTTP-style status (e.g. [429] depth cap) so
+  // MCP tool callers see the same code HTTP callers would.
+  const status = (err as { statusCode?: number } | null)?.statusCode;
+  const text = typeof status === "number" ? `Error: [${status}] ${msg}` : `Error: ${msg}`;
+  return { content: [{ type: "text" as const, text }], isError: true };
 }
 
 function detectExternalRuntime(): RuntimeId {
@@ -300,6 +306,14 @@ export function createMcpServer(
       name: peerMeta.name,
       mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
     });
+  // F7-03: the delegation depth cap binds to the identity this connection
+  // STARTED as, not just the current one — re-registering as a fresh
+  // session_id mid-connection must not reset a worker's recursion budget.
+  // Residual, accepted: the cap is an anti-runaway guard over self-declared
+  // identity chains, not a sandbox — loopback is fully trusted (F8-01), so a
+  // deliberately adversarial local process could still mint a fresh root
+  // session per connection (or spawn a CLI directly), just as it could before.
+  const sessionOriginThreadId = currentThreadId;
 
   const server = new McpServer({
     name: "conflux",
@@ -627,7 +641,7 @@ export function createMcpServer(
 
   server.tool(
     "delegate_task",
-    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework.",
+    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework. Delegation nests at most 2 levels deep; remote_node_id dispatch is root-session-only.",
     {
       runtime: z.enum(["claude", "codex", "antigravity", "acp"]).describe("Worker engine runtime"),
       cwd: z.string().min(1).describe("Absolute working directory for the worker"),
@@ -684,6 +698,13 @@ export function createMcpServer(
         }
         const remoteNodeId = args.remote_node_id?.trim();
         if (remoteNodeId) {
+          // F7-03: cross-node dispatch is root-only AND bound to this
+          // connection's original identity — depth cannot propagate across
+          // federation nodes, so a delegated worker (or a session re-registered
+          // as a fresh id) must not chain unbounded remote hops. Checked
+          // BEFORE any remote dispatch.
+          assertRemoteDelegationAllowed(db, currentThreadId);
+          assertRemoteDelegationAllowed(db, sessionOriginThreadId);
           const aggregator = getFederationAggregator(db);
           if (!aggregator) {
             throw Object.assign(new Error("联邦服务未启用，无法委派到远程节点"), { statusCode: 503 });
@@ -733,6 +754,10 @@ export function createMcpServer(
             remote_node_id: remoteNodeId,
           });
         }
+        // Local path: delegateTask asserts the depth cap on the CURRENT
+        // identity; the connection's original identity is asserted here so a
+        // mid-session register_peer swap cannot reset it.
+        assertDelegationDepthAllowed(db, sessionOriginThreadId);
         const manager = resolveThreadManager();
         const res = await delegateTask(db, manager, currentThreadId, {
           runtime: args.runtime,
