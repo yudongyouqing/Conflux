@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import { useSettings } from "../hooks";
 import { incomingModeClass, incomingModeLabel } from "./call-mode";
 import { RuntimeBadge, RuntimeGlyph, runtimeDisplayLabel } from "./brand-icons";
 
@@ -93,6 +94,12 @@ export function LiveMeshGraph({
   const [selectedCallId, setSelectedCallId] = useState<number | null>(null);
   const [expandedContextIds, setExpandedContextIds] = useState<Record<number, boolean>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
+  // Call actions (approve / hangup / mode switch) report failures here instead
+  // of dying as unhandled rejections — e.g. 409 races handled in another tab.
+  const [actionError, setActionError] = useState<string | null>(null);
+  // Configured guardrail cap for the hop counter in the drawer header.
+  const settingsQuery = useSettings();
+  const maxAutonomousHops = settingsQuery.data?.settings?.max_autonomous_hops ?? null;
 
   // Drawer direct follow-up composer state
   const [drawerReversed, setDrawerReversed] = useState(false);
@@ -295,15 +302,23 @@ export function LiveMeshGraph({
 
   const handleCycleCallMode = async (node: GraphNode) => {
     const next = nextIncomingMode(node.incoming_call_mode ?? "auto");
-    await api.setIncomingCallMode(node.id, next);
-    invalidateMesh();
+    setActionError(null);
+    try {
+      await api.setIncomingCallMode(node.id, next);
+      invalidateMesh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleApproveCall = async (callId: number) => {
     setBusyId(callId);
+    setActionError(null);
     try {
       await api.approveMeshCall(callId);
       invalidateMesh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -311,9 +326,12 @@ export function LiveMeshGraph({
 
   const handleHangupCall = async (callId: number) => {
     setBusyId(callId);
+    setActionError(null);
     try {
       await api.hangupMeshCall(callId);
       invalidateMesh();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -465,6 +483,25 @@ export function LiveMeshGraph({
           </button>
         </div>
       </header>
+
+      {/* Transient call-action failure feedback (approve / hangup / mode switch) */}
+      {actionError && (
+        <div
+          role="alert"
+          data-testid="mesh-action-error"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-danger-soft px-4 py-1.5 text-2xs text-danger"
+        >
+          <span className="min-w-0 break-words">{actionError}</span>
+          <button
+            type="button"
+            aria-label="关闭错误提示"
+            onClick={() => setActionError(null)}
+            className="shrink-0 rounded p-0.5 hover:bg-danger/10"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Main Area: Graph Canvas OR Chronological Swarm Board */}
@@ -1112,8 +1149,11 @@ export function LiveMeshGraph({
                     {displayName(selectedCall.to_session, selectedCall.to_name)}
                   </div>
                   <div
+                    data-testid="mesh-drawer-meta"
                     className="mt-0.5 text-2xs tabular-nums text-ink-faint"
-                    title={`${selectedCall.trace_id || `call_${selectedCall.id}`} · hop ${selectedCall.hop_count}/5`}
+                    title={`${selectedCall.trace_id || `call_${selectedCall.id}`} · hop ${
+                      selectedCall.hop_count
+                    }${maxAutonomousHops !== null ? `/${maxAutonomousHops}` : ""}`}
                   >
                     共 {selectedEdgeStream.length} 条协作记录
                   </div>

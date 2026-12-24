@@ -217,6 +217,14 @@ const RUNTIME_PLACEHOLDERS: Record<string, string> = {
   mica: "mica",
 };
 
+// Guardrail numeric bounds — mirror of the server constants in
+// apps/server/src/core/runtime-env.ts (packages/shared is intentionally not
+// used as the carrier); a server-side parity test pins both copies together.
+const MIN_AUTONOMOUS_HOPS = 1;
+const MAX_AUTONOMOUS_HOPS = 20;
+const MIN_PAIR_COOLDOWN_MS = 0;
+const MAX_PAIR_COOLDOWN_MS = 60_000;
+
 const OVERVIEW_SETTING_SECTIONS: Array<{ id: OverviewSectionId; label: string; hint?: string }> = [
   { id: "pulls", label: "Pull Requests", hint: "默认展示前 4 个，其余可通过 See all 展开" },
   { id: "files", label: "Changed Files" },
@@ -471,9 +479,12 @@ export function SettingsView({
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
-  // Free-typing draft for the numeric hops field: committing only on blur keeps
-  // backspace from snapping the value back to the default mid-edit.
+  // Free-typing drafts for the numeric guardrail fields: committing only on
+  // blur keeps backspace from snapping the value back to the default mid-edit.
   const [hopsDraft, setHopsDraft] = useState<string | null>(null);
+  const [cooldownDraft, setCooldownDraft] = useState<string | null>(null);
+  // One-line validation feedback for those fields (clamped or rejected input).
+  const [guardrailHint, setGuardrailHint] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
   const [prewarming, setPrewarming] = useState(false);
@@ -719,6 +730,7 @@ export function SettingsView({
     setSaving(true);
     setNotice(null);
     setErrorNotice(null);
+    setGuardrailHint(null);
     try {
       const res = await api.saveSettings(form);
       setForm(res.settings);
@@ -736,6 +748,63 @@ export function SettingsView({
 
   const handleResetForm = () => {
     if (baseline) setForm(baseline);
+    setHopsDraft(null);
+    setCooldownDraft(null);
+    setGuardrailHint(null);
+  };
+
+  /** Commit the hops draft on blur: clamp into bounds and explain every change. */
+  const commitHopsDraft = () => {
+    if (hopsDraft === null) return;
+    const raw = hopsDraft.trim();
+    setHopsDraft(null);
+    if (!raw) {
+      // Covers a cleared field and browser badInput (letters sanitize to "").
+      setGuardrailHint("最大互调跳数不能为空，已保留原值");
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed)) {
+      setGuardrailHint(
+        `最大互调跳数需为 ${MIN_AUTONOMOUS_HOPS}-${MAX_AUTONOMOUS_HOPS} 的整数，已保留原值`,
+      );
+      return;
+    }
+    const clamped = Math.min(MAX_AUTONOMOUS_HOPS, Math.max(MIN_AUTONOMOUS_HOPS, parsed));
+    setGuardrailHint(
+      clamped !== parsed
+        ? `最大互调跳数已调整为 ${clamped}（允许 ${MIN_AUTONOMOUS_HOPS}-${MAX_AUTONOMOUS_HOPS}）`
+        : null,
+    );
+    setForm((prev) => (prev ? { ...prev, max_autonomous_hops: clamped } : prev));
+  };
+
+  /** Commit the cooldown draft on blur: clamp into bounds and explain every change. */
+  const commitCooldownDraft = () => {
+    if (cooldownDraft === null) return;
+    const raw = cooldownDraft.trim();
+    setCooldownDraft(null);
+    if (!raw) {
+      setGuardrailHint("互调冷却不能为空，已保留原值");
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setGuardrailHint(
+        `互调冷却需为 ${MIN_PAIR_COOLDOWN_MS}-${MAX_PAIR_COOLDOWN_MS} 的毫秒数，已保留原值`,
+      );
+      return;
+    }
+    const clamped = Math.min(
+      MAX_PAIR_COOLDOWN_MS,
+      Math.max(MIN_PAIR_COOLDOWN_MS, Math.floor(parsed)),
+    );
+    setGuardrailHint(
+      clamped !== parsed
+        ? `互调冷却已调整为 ${clamped} ms（允许 ${MIN_PAIR_COOLDOWN_MS}-${MAX_PAIR_COOLDOWN_MS}）`
+        : null,
+    );
+    setForm((prev) => (prev ? { ...prev, pair_cooldown_ms: clamped } : prev));
   };
 
   const handleSaveTakeoverMode = async (mode: "resume_wait" | "worktree_fork") => {
@@ -773,11 +842,15 @@ export function SettingsView({
 
   const handleReprobe = async () => {
     setProbing(true);
+    setNotice(null);
+    setErrorNotice(null);
     try {
       await api.probeRuntimes(true);
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
       setNotice("已完成本机 CLI 探测");
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setProbing(false);
     }
@@ -1738,6 +1811,16 @@ export function SettingsView({
                 {TAB_LABELS.sessions}
               </h2>
 
+              {!form && settingsQuery.isError && (
+                <div
+                  role="alert"
+                  data-testid="settings-load-error"
+                  className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+                >
+                  设置加载失败，请刷新页面重试。
+                </div>
+              )}
+
               {form && (
                 <div className="space-y-2.5">
                   <div className="text-xs font-semibold text-ink">自主互调防循环护栏</div>
@@ -1751,20 +1834,17 @@ export function SettingsView({
                       </div>
                       <input
                         type="number"
-                        min={1}
-                        max={50}
+                        min={MIN_AUTONOMOUS_HOPS}
+                        max={MAX_AUTONOMOUS_HOPS}
                         aria-label="最大互调跳数"
+                        aria-describedby={guardrailHint ? "settings-guardrail-hint" : undefined}
                         data-testid="settings-max-hops-input"
                         value={hopsDraft ?? String(form.max_autonomous_hops)}
-                        onChange={(e) => setHopsDraft(e.target.value)}
-                        onBlur={() => {
-                          const raw = hopsDraft?.trim() ?? "";
-                          const parsed = Number(raw);
-                          if (raw && Number.isInteger(parsed) && parsed >= 1) {
-                            setForm({ ...form, max_autonomous_hops: Math.min(50, parsed) });
-                          }
-                          setHopsDraft(null);
+                        onChange={(e) => {
+                          setHopsDraft(e.target.value);
+                          setGuardrailHint(null);
                         }}
+                        onBlur={commitHopsDraft}
                         className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
                       />
                     </div>
@@ -1780,20 +1860,32 @@ export function SettingsView({
                       </div>
                       <input
                         type="number"
-                        min={0}
+                        min={MIN_PAIR_COOLDOWN_MS}
+                        max={MAX_PAIR_COOLDOWN_MS}
                         step={500}
                         aria-label="同对 Agent 互调冷却"
-                        value={form.pair_cooldown_ms}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            pair_cooldown_ms: Number(e.target.value) || 0,
-                          })
-                        }
+                        aria-describedby={guardrailHint ? "settings-guardrail-hint" : undefined}
+                        data-testid="settings-pair-cooldown-input"
+                        value={cooldownDraft ?? String(form.pair_cooldown_ms)}
+                        onChange={(e) => {
+                          setCooldownDraft(e.target.value);
+                          setGuardrailHint(null);
+                        }}
+                        onBlur={commitCooldownDraft}
                         className="h-7 w-24 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-right font-mono text-xs text-ink focus:border-ink-muted focus:outline-none"
                       />
                     </div>
                   </div>
+                  {guardrailHint && (
+                    <p
+                      id="settings-guardrail-hint"
+                      role="alert"
+                      data-testid="settings-guardrail-hint"
+                      className="m-0 text-2xs text-warning"
+                    >
+                      {guardrailHint}
+                    </p>
+                  )}
                 </div>
               )}
 

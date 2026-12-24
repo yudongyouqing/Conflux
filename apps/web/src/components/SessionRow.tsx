@@ -132,7 +132,9 @@ export function SessionRow({
         : online || locked
           ? "bg-success"
           : "";
-  const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop + "/5";
+  // Hop depth only — the configured cap lives in the mesh drawer header,
+  // so this tooltip never disagrees with max_autonomous_hops.
+  const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop;
   return (
     <div className="group/row relative min-w-0">
       {editing ? (
