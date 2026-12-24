@@ -373,7 +373,8 @@ describe("Plugins Manager UI", () => {
           (c) =>
             c.method === "POST" &&
             c.url.endsWith("/plugins/user.accent-mint/toggle") &&
-            (c.body as { enabled?: boolean }).enabled === false,
+            (c.body as { enabled?: boolean; scope?: string }).enabled === false &&
+            (c.body as { scope?: string }).scope === "global",
         ),
       );
     });
@@ -382,12 +383,18 @@ describe("Plugins Manager UI", () => {
     fireEvent.click(view.getByTestId("plugin-safe-mode-btn"));
     assert.equal(safeModeResets, 1);
 
-    // Two-step delete confirmation for the user plugin.
+    // Two-step delete confirmation for the user plugin (scope-selected so
+    // same-id plugins in other scopes are never the target).
     fireEvent.click(view.getByTestId("plugin-delete-btn-user.accent-mint"));
     fireEvent.click(view.getByTestId("plugin-confirm-delete-btn-user.accent-mint"));
     await waitFor(() => {
       assert.ok(
-        calls.some((c) => c.method === "DELETE" && c.url.endsWith("/plugins/user.accent-mint")),
+        calls.some(
+          (c) =>
+            c.method === "DELETE" &&
+            c.url.split("?")[0].endsWith("/plugins/user.accent-mint") &&
+            c.url.includes("scope=global"),
+        ),
       );
     });
   });
