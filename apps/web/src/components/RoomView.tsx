@@ -73,8 +73,18 @@ export function RoomView({
     setSending(true);
     setError(null);
     try {
+      let keepPrompt = false;
       if (targetId === "__broadcast__") {
-        await api.broadcastRoom(roomId, trimmed);
+        const res = await api.broadcastRoom(roomId, trimmed);
+        const failed = res.failed ?? [];
+        if (res.dispatched.length === 0 && failed.length === 0) {
+          setError("没有可接收广播的成员");
+        } else if (res.dispatched.length === 0) {
+          setError(`广播全部失败（${failed.length}）：${failed[0]?.error ?? ""}`);
+          keepPrompt = true;
+        } else if (failed.length > 0) {
+          setError(`已派发 ${res.dispatched.length} 个成员，${failed.length} 个失败：${failed[0]?.error ?? ""}`);
+        }
       } else {
         await api.summonRoom(roomId, {
           executor_thread_id: targetId,
@@ -82,7 +92,7 @@ export function RoomView({
           delivery_mode: deliveryMode,
         });
       }
-      setPrompt("");
+      if (!keepPrompt) setPrompt("");
       invalidate();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

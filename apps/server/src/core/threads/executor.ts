@@ -1155,12 +1155,7 @@ export class ThreadManager {
       this.live.delete(threadId);
       const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
       if (inFlightId !== null) {
-        // Whatever streamed before the stop is the only record of the reply.
-        this.flushPartialStream(live, inFlightId);
-        updateThreadRun(this.db, inFlightId, {
-          state: "interrupted",
-          error_code: "stopped by user",
-        });
+        this.settleRunAbnormally(live, inFlightId, "interrupted", "stopped by user");
       }
       expireThreadApprovals(this.db, threadId);
       live.tasks.clear();
@@ -1176,7 +1171,27 @@ export class ThreadManager {
         }
       }
       live.proc.kill();
+      // Flip the row to stopped synchronously right after the kill, before
+      // awaiting reaping: an `enqueuePrompt` auto-resume landing during that
+      // wait installs a fresh live entry and rewrites the row itself, so a
+      // late update here could clobber a live thread back to stopped.
+      if (!this.live.has(threadId)) {
+        const stoppedRow = updateThread(this.db, threadId, {
+          state: "stopped",
+          active_turn_id: null,
+          pid: null,
+        });
+        if (stoppedRow) {
+          publishLiveEvent({
+            type: "thread.updated",
+            project_id: stoppedRow.project_id,
+            thread_id: stoppedRow.id,
+            payload: { action: "stopped", thread: this.decorateThread(stoppedRow) },
+          });
+        }
+      }
       await live.proc.exited;
+      return this.decorateThread(getThread(this.db, threadId)!);
     }
     const updated = this.decorateThread(
       updateThread(this.db, threadId, {
@@ -4470,7 +4485,9 @@ export class ThreadManager {
     for (const live of active) {
       if (this.db.open) {
         const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
-        if (inFlightId !== null) this.flushPartialStream(live, inFlightId);
+        if (inFlightId !== null) {
+          this.settleRunAbnormally(live, inFlightId, "interrupted", "server shutdown");
+        }
         expireThreadApprovals(this.db, live.threadId);
         updateThread(this.db, live.threadId, { state: "stopped", active_turn_id: null, pid: null });
       }
@@ -4778,15 +4795,19 @@ export class ThreadManager {
       live.submittingRunId = null;
       live.deferred = [];
       const message = err instanceof Error ? err.message : String(err);
-      updateThreadRun(this.db, claimed.id, { state: "failed", error_code: message.slice(0, 500) });
-      updateThread(this.db, threadId, { state: "idle", active_turn_id: null });
+      this.settleRunAbnormally(live, claimed.id, "failed", message);
+      // A stop/child-death that raced this submission already tore the live
+      // process down and settled the thread row: only a still-owned thread
+      // goes back to idle here.
+      if (this.live.get(threadId) === live) {
+        updateThread(this.db, threadId, { state: "idle", active_turn_id: null });
+      }
       appendThreadEvent(this.db, {
         threadId,
         runId: claimed.id,
         type: "error",
         payload: { phase: "submit_failed", error: message.slice(0, 500) },
       });
-      this.notifyFinalized(claimed, "failed", null, message.slice(0, 500));
       await this.pump(threadId);
     }
   }
@@ -5943,16 +5964,49 @@ export class ThreadManager {
     }
   }
 
+  /**
+   * Settle an in-flight run that ended without a provider turn result — user
+   * stop, child process death, or turn submission failure: record the partial
+   * stream, terminalize the `thread_runs` row, reply the linked cross-thread /
+   * room message, and notify finalized listeners. Idempotent: a run already in
+   * a terminal state is left untouched (returns null), so a stop followed by
+   * the child's exit can never double-settle the same run or message.
+   */
+  private settleRunAbnormally(
+    live: LiveThreadProcess,
+    runId: number,
+    state: "interrupted" | "failed" | "unknown",
+    errorCode: string,
+  ): ThreadRun | null {
+    // Whatever streamed before the abnormal exit is the only record of the reply.
+    this.flushPartialStream(live, runId);
+    const code = errorCode.slice(0, 500);
+    const updated = updateThreadRun(
+      this.db,
+      runId,
+      { state, error_code: code },
+      ["queued", "submitting", "running", "waiting_approval"],
+    );
+    if (!updated) return null;
+    // A child that died mid-turn surfaces to finalized listeners as a failure.
+    const listenerState = state === "unknown" ? "failed" : state;
+    if (updated.message_id !== null) {
+      completeLinkedMessageReply(
+        this.db,
+        updated.message_id,
+        replyTextFor(listenerState, null, code),
+      );
+    }
+    this.notifyFinalized(updated, listenerState, null, code);
+    return updated;
+  }
+
   private handleChildDeath(live: LiveThreadProcess): void {
     this.live.delete(live.threadId);
     if (!this.db.open) return;
     const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
     if (inFlightId !== null) {
-      this.flushPartialStream(live, inFlightId);
-      updateThreadRun(this.db, inFlightId, {
-        state: "unknown",
-        error_code: "provider process exited unexpectedly",
-      });
+      this.settleRunAbnormally(live, inFlightId, "unknown", "provider process exited unexpectedly");
     }
     expireThreadApprovals(this.db, live.threadId);
     live.activeTurn = null;
