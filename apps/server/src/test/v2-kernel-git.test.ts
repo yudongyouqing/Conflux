@@ -15,6 +15,7 @@ import {
   searchProjectFiles,
 } from "../core/projects.js";
 import {
+  checkoutPrWorktree,
   cleanupWorktree,
   createInvisibleCheckpoint,
   createWorktree,
@@ -23,8 +24,10 @@ import {
   getGitDiff,
   getGitStatus,
   mergeWorktreeBack,
+  resolveGhBinary,
   resolveGitBinary,
   rollbackToCheckpoint,
+  validateGitBranchName,
 } from "../core/git-worktree.js";
 import { createTemplate, deleteTemplate, listTemplates } from "../core/templates.js";
 import { probeLocalClis } from "../core/cli-probe.js";
@@ -178,6 +181,231 @@ test("invisible Git checkpoints snapshot & rollback tracked + untracked changes 
     assert.equal(deletedRefs, 1);
   } finally {
     cleanup();
+  }
+});
+
+test("createWorktree accepts valid custom branch names and normalizes whitespace to hyphens", () => {
+  const { repoDir, cleanup } = makeTempGitRepo();
+  try {
+    const cases: Array<[string, string]> = [
+      ["feat/my-fix", "feat/my-fix"],
+      ["release/v1.2.3", "release/v1.2.3"],
+      ["fix_123", "fix_123"],
+      ["hotfix]guard", "hotfix]guard"],
+      ["  feat   login page  ", "feat-login-page"],
+      ["a".repeat(120), "a".repeat(120)],
+    ];
+    for (const [raw, expected] of cases) {
+      const wt = createWorktree(repoDir, "hint", raw);
+      assert.equal(wt.branch, expected, `branch for ${JSON.stringify(raw)}`);
+      // The worktree really sits on the requested branch and refs/heads/<branch> exists.
+      assert.equal(git(wt.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), expected);
+      assert.ok(git(repoDir, ["rev-parse", "--verify", `refs/heads/${expected}`]).length > 0);
+      cleanupWorktree(repoDir, wt.worktreePath, wt.branch, true);
+    }
+    // Whitespace-only input routes to the auto-generated conflux/<slug> branch.
+    const auto = createWorktree(repoDir, "auto-name", "   ");
+    assert.match(auto.branch, /^conflux\/auto-name-/);
+    cleanupWorktree(repoDir, auto.worktreePath, auto.branch, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("createWorktree rejects invalid custom branch names with a clean 400 before spawning git", () => {
+  const { repoDir, cleanup: cleanupRepo } = makeTempGitRepo();
+  const nonRepo = mkdtempSync(join(tmpdir(), "conflux-v2-nonrepo-"));
+  try {
+    const invalid = [
+      "--force",
+      "-x",
+      "a..b",
+      "foo~1",
+      "foo^",
+      "foo:bar",
+      "foo@{1}",
+      "@",
+      "HEAD",
+      "foo.lock",
+      "a//b",
+      "/leading",
+      "trailing/",
+      ".hidden",
+      "a/.b",
+      "a./b",
+      "feat./login",
+      "a/b.lock",
+      "refs/heads/main",
+      "a.",
+      "x@{",
+      "a?b",
+      "a*b",
+      "a[b",
+      "a\\b",
+      "a\x01b",
+      "a\x7fb",
+      "a".repeat(121),
+    ];
+    for (const bad of invalid) {
+      // Validation runs before the git-repo probe: even a non-repo directory
+      // surfaces the branch-name error, proving no git subprocess was spawned
+      // and raw git stderr can never leak into the response.
+      assert.throws(
+        () => createWorktree(nonRepo, "hint", bad),
+        (err: unknown) => {
+          const e = err as Error & { statusCode?: number };
+          assert.equal(e.statusCode, 400, `status for ${JSON.stringify(bad)}`);
+          assert.ok(
+            e.message.startsWith("无效的分支名"),
+            `message for ${JSON.stringify(bad)}: ${e.message}`,
+          );
+          return true;
+        },
+        `expected ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+    // A real repo rejects too and leaves no worktree directory or branch behind.
+    assert.throws(() => createWorktree(repoDir, "guard", "--force"));
+    assert.equal(existsSync(join(repoDir, ".conflux-worktrees")), false);
+    assert.equal(git(repoDir, ["branch", "--list", "*force*"]), "");
+  } finally {
+    cleanupRepo();
+    rmSync(nonRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("resolveGhBinary returns an existing explicit path and falls back to discovery for dead paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "conflux-v2-ghbin-"));
+  try {
+    const fakeGh = join(dir, "gh-fake.exe");
+    writeFileSync(fakeGh, "", "utf8");
+    assert.equal(resolveGhBinary(fakeGh), fakeGh);
+
+    // A dead explicit path must not short-circuit candidate discovery; the
+    // result is whatever discovery finds (null or one of the gh candidates).
+    const dead = join(dir, "no-such-gh.exe");
+    const resolved = resolveGhBinary(dead);
+    assert.notEqual(resolved, dead);
+    assert.ok(resolved === null || resolved === "gh" || resolved.endsWith("gh.exe"));
+    // Repeated override calls keep probing instead of regressing to the dead
+    // explicit path (explicit-override calls never read the shared cache).
+    assert.notEqual(resolveGhBinary(dead), dead);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("checkoutPrWorktree validates PR head branch names (hostile fallback + valid passthrough)", () => {
+  const { repoDir, cleanup } = makeTempGitRepo();
+  const bareOrigin = mkdtempSync(join(tmpdir(), "conflux-v2-origin-"));
+  const ghShimDir = mkdtempSync(join(tmpdir(), "conflux-v2-gh-"));
+  try {
+    git(bareOrigin, ["init", "--bare"]);
+    git(repoDir, ["remote", "add", "origin", bareOrigin]);
+    git(repoDir, ["push", "-u", "origin", "main"]);
+    // Serve the PR heads through GitHub's pull/<n>/head pseudo-refs.
+    const mainSha = git(bareOrigin, ["rev-parse", "refs/heads/main"]);
+    git(bareOrigin, ["update-ref", "refs/pull/7/head", mainSha]);
+    git(bareOrigin, ["update-ref", "refs/pull/8/head", mainSha]);
+
+    const writeShim = (file: string, headRefName: string, prNum: number) => {
+      const shim = join(ghShimDir, file);
+      writeFileSync(
+        shim,
+        `const args = process.argv.slice(2);
+if (args[0] === "pr" && args[1] === "view") {
+  process.stdout.write(JSON.stringify({
+    headRefName: ${JSON.stringify(headRefName)},
+    baseRefName: "main",
+    url: "https://github.com/demo/repo/pull/${prNum}",
+  }) + "\\n");
+  process.exit(0);
+}
+process.exit(1);
+`,
+        "utf8",
+      );
+      return shim;
+    };
+
+    // Hostile head name: replaced by the neutral fallback label; the worktree
+    // itself always sits on the locally generated fetch branch.
+    const wt7 = checkoutPrWorktree(repoDir, 7, writeShim("gh-hostile.cjs", "--force", 7));
+    assert.notEqual(wt7.branch, "--force");
+    assert.equal(wt7.branch, "pr-7");
+    assert.equal(wt7.baseBranch, "main");
+    assert.equal(wt7.prUrl, "https://github.com/demo/repo/pull/7");
+    assert.match(git(wt7.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), /^pr-7-[0-9a-f]{4}$/);
+    cleanupWorktree(repoDir, wt7.worktreePath, wt7.branch, true);
+
+    // Well-formed head name: kept verbatim as the branch label.
+    const wt8 = checkoutPrWorktree(repoDir, 8, writeShim("gh-valid.cjs", "feat/auth", 8));
+    assert.equal(wt8.branch, "feat/auth");
+    assert.equal(wt8.prUrl, "https://github.com/demo/repo/pull/8");
+    assert.match(git(wt8.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), /^pr-8-[0-9a-f]{4}$/);
+    cleanupWorktree(repoDir, wt8.worktreePath, wt8.branch, true);
+  } finally {
+    cleanup();
+    rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(ghShimDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("web mirror of branch name validation stays rule-for-rule identical to the server validator", async () => {
+  const webMirror = await import("../../../web/src/git-branch.ts");
+  const corpus = [
+    "",
+    " ",
+    "feat/my-fix",
+    "release/v1.2.3",
+    "fix_123",
+    "hotfix]guard",
+    "中文分支",
+    "a./b",
+    "feat login page",
+    "  spaced   out  ",
+    "--force",
+    "-x",
+    "a..b",
+    "foo~1",
+    "foo^",
+    "foo:bar",
+    "foo@{1}",
+    "@",
+    "@{-1}",
+    "a@b",
+    "HEAD",
+    "head",
+    "foo.lock",
+    "a//b",
+    "/leading",
+    "trailing/",
+    ".hidden",
+    "a/.b",
+    "a/b.lock",
+    "refs/heads/main",
+    "refs",
+    "a.",
+    "x@{",
+    "a?b",
+    "a*b",
+    "a[b",
+    "a\\b",
+    "a\x01b",
+    "a\x7fb",
+    "a".repeat(120),
+    "a".repeat(121),
+    "v1.0..x",
+    "slash//deep",
+    ".git",
+    "x/.git",
+  ];
+  for (const name of corpus) {
+    assert.equal(
+      webMirror.validateGitBranchName(name),
+      validateGitBranchName(name),
+      `parity divergence at ${JSON.stringify(name)}`,
+    );
   }
 });
 

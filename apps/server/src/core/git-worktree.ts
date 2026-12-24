@@ -45,12 +45,19 @@ let cachedGhBin: string | null | undefined = undefined;
 
 export function resolveGhBinary(override?: string | null): string | null {
   const explicit = override?.trim() || process.env.GH_PATH?.trim();
-  if (explicit) return existsSync(explicit) ? explicit : explicit;
-  if (cachedGhBin !== undefined) return cachedGhBin;
-  const candidates =
+  // An explicit path that exists on disk wins without a subprocess probe.
+  // When it does not exist, fall through to candidate discovery instead of
+  // returning the dead path — a bare command name (e.g. "gh" on PATH) is
+  // probed like any other candidate so PATH lookups keep working. Discovery
+  // with an explicit value never reads the shared cache (writes still go
+  // through), so a stale negative result can never starve the probe.
+  if (explicit && existsSync(explicit)) return explicit;
+  if (!explicit && cachedGhBin !== undefined) return cachedGhBin;
+  const defaults =
     process.platform === "win32"
       ? ["gh", WINDOWS_GH_FALLBACK, "C:\\Program Files (x86)\\GitHub CLI\\gh.exe"]
       : ["gh"];
+  const candidates = explicit ? [explicit, ...defaults.filter((c) => c !== explicit)] : defaults;
   for (const bin of candidates) {
     try {
       execFileSync(bin, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
@@ -191,6 +198,58 @@ export interface CreatedWorktree {
   baseBranch: string;
 }
 
+const MAX_CUSTOM_BRANCH_NAME_LENGTH = 120;
+
+/**
+ * Trim and collapse whitespace to hyphens — the exact normalization applied to
+ * user-supplied worktree branch names before they reach `git worktree add -b`.
+ * `apps/web/src/git-branch.ts` mirrors this function and the validator below;
+ * keep both copies rule-for-rule identical.
+ */
+export function normalizeGitBranchName(raw: string): string {
+  return raw.trim().replace(/\s+/g, "-");
+}
+
+/**
+ * Validate a custom worktree branch name in pure JS against Git's
+ * `check-ref-format --branch` rules (probed against real git): rejects
+ * option-like leading `-`, invalid ref syntax (`..`, `//`, `@{`, `~`, `^`,
+ * `:`, `?`, `*`, `[`, `\`, control chars), dot/`.lock` edge cases, reserved
+ * names (`HEAD`, bare `@`), and the confusing `refs/` prefix — before any git
+ * subprocess is spawned, so users get a clean Chinese 400 instead of raw git
+ * stderr. Per-segment trailing dots are also rejected: `git check-ref-format`
+ * accepts them, but Windows cannot create the ref directory (`refs/heads/a./b`)
+ * and `git worktree add` would fail with raw English stderr. Returns null when
+ * valid; otherwise a short user-facing reason.
+ */
+export function validateGitBranchName(raw: string): string | null {
+  const name = normalizeGitBranchName(raw);
+  if (!name) return "分支名不能为空";
+  if (name.length > MAX_CUSTOM_BRANCH_NAME_LENGTH)
+    return `分支名最长 ${MAX_CUSTOM_BRANCH_NAME_LENGTH} 个字符`;
+  if (name.startsWith("-")) return "分支名不能以 - 开头";
+  if (name === "@") return "@ 不能单独用作分支名";
+  if (name === "HEAD") return "HEAD 是 Git 保留名，不能用作分支名";
+  if (name.startsWith("refs/")) return "分支名无需 refs/ 前缀，直接输入名称即可";
+  if (name.startsWith("/") || name.endsWith("/") || name.includes("//"))
+    return "分支名不能以 / 开头或结尾，也不能包含 //";
+  if (name.includes("..")) return "分支名不能包含连续的 ..";
+  if (name.endsWith(".")) return "分支名不能以 . 结尾";
+  if (name.includes("@{")) return "分支名不能包含 @{";
+  for (const ch of name) {
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f || code === 0x7f || "~^:?*[\\".includes(ch)) {
+      return "分支名不能包含 ~ ^ : ? * [ \\ 或控制字符";
+    }
+  }
+  for (const segment of name.split("/")) {
+    if (segment.startsWith(".")) return "分支名的每一段都不能以 . 开头";
+    if (segment.endsWith(".")) return "分支名的每一段都不能以 . 结尾";
+    if (segment.endsWith(".lock")) return "分支名的每一段都不能以 .lock 结尾";
+  }
+  return null;
+}
+
 /**
  * Create an isolated git worktree under `<projectRoot>/.conflux-worktrees/<slug>`
  * on branch `conflux/<slug>` from HEAD, excluding `.conflux-worktrees/` via
@@ -201,6 +260,16 @@ export function createWorktree(
   nameHint: string,
   customBranchName?: string | null,
 ): CreatedWorktree {
+  const customName = customBranchName?.trim();
+  // Validate before spawning any git subprocess: a leading-dash or malformed
+  // name would otherwise be parsed as a `git worktree add` option or surface
+  // as raw English git stderr in the UI, and could poison `worktree_branch`.
+  if (customName) {
+    const issue = validateGitBranchName(customName);
+    if (issue) {
+      throw Object.assign(new Error(`无效的分支名：${issue}`), { statusCode: 400 });
+    }
+  }
   if (!isGitRepo(projectRoot)) {
     throw Object.assign(new Error("当前项目目录不是 Git 仓库，无法创建独立 Worktree"), {
       statusCode: 400,
@@ -214,10 +283,8 @@ export function createWorktree(
   }
   ensureWorktreeExcluded(projectRoot);
   const baseBranch = getCurrentBranch(projectRoot) ?? "HEAD";
-  const slug = slugifyWorktreeName(customBranchName?.trim() || nameHint);
-  const branch = customBranchName?.trim()
-    ? customBranchName.trim().replace(/\s+/g, "-")
-    : `conflux/${slug}`;
+  const slug = slugifyWorktreeName(customName || nameHint);
+  const branch = customName ? normalizeGitBranchName(customName) : `conflux/${slug}`;
   const containerDir = join(projectRoot, ".conflux-worktrees");
   mkdirSync(containerDir, { recursive: true });
   const worktreePath = join(containerDir, slug);
@@ -273,7 +340,20 @@ export function checkoutPrWorktree(
         };
         if (parsed.baseRefName) baseBranch = parsed.baseRefName;
         if (parsed.url) prUrl = parsed.url;
-        if (parsed.headRefName) localBranch = parsed.headRefName;
+        if (parsed.headRefName) {
+          // The PR author (forge side) controls this name, and it is stored as
+          // `worktree_branch` for later bare-argv use by push / gh. Keep
+          // option-like or malformed refnames out of the column; the worktree
+          // itself always sits on the locally generated fetchBranch anyway.
+          if (validateGitBranchName(parsed.headRefName) === null) {
+            localBranch = parsed.headRefName;
+          } else {
+            logger.warn(
+              { prNum, headRefName: parsed.headRefName },
+              "PR head branch name rejected by branch validation; using fallback label",
+            );
+          }
+        }
       } catch {
         // fallback to pr-<num>
       }
