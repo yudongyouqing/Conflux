@@ -1,4 +1,5 @@
 use std::env;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -31,6 +32,14 @@ const MIN_NODE_MAJOR_VERSION: u32 = 22;
 /// first-time Windows Defender scans of freshly staged `node_modules` enough
 /// headroom to finish cleanly instead of tripping a false 15s timeout.
 pub const COLD_START_TIMEOUT_SECS: u64 = 45;
+/// Total wall-clock budget (connect + request + response) for one `/healthz`
+/// identity probe against a candidate port, so a foreign or hung listener can
+/// never stall startup behind the port-selection scan.
+const HEALTHZ_PROBE_BUDGET_MS: u64 = 750;
+/// Hard cap on bytes buffered from one candidate `/healthz` response, so a
+/// noisy or malicious foreign server can neither balloon the probe nor keep
+/// it reading forever.
+const HEALTHZ_MAX_RESPONSE_BYTES: usize = 8 * 1024;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
 
@@ -94,6 +103,9 @@ pub fn build_app_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
+/// Raw TCP liveness probe used to poll the readiness of a server we spawned
+/// ourselves. Identity verification (is the listener actually Conflux?) lives
+/// in [`probe_port_for_conflux`].
 pub fn check_port_listening(port: u16, timeout_ms: u64) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
@@ -110,20 +122,305 @@ pub fn pick_ephemeral_port(bind_host: &str) -> Option<u16> {
         .map(|addr| addr.port())
 }
 
+/// What a candidate port probe found behind its TCP listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortProbe {
+    /// A Conflux server answered `GET /healthz` with the exact health contract.
+    HealthyConflux,
+    /// Something accepts TCP connections but is not a healthy Conflux server
+    /// (foreign app, wrong status/body, or a hung listener that timed out).
+    ForeignListener,
+    /// Nothing is listening on the port.
+    Closed,
+}
+
+/// Probe one candidate port over loopback and classify its listener by
+/// Conflux identity, not just TCP liveness: send `GET /healthz` with
+/// `Connection: close` and verify the response against the Conflux health
+/// contract. Strictly bounded by `budget_ms` wall-clock time (connect gets a
+/// third, the response read gets the rest via deadline-adjusted socket
+/// timeouts) and by [`HEALTHZ_MAX_RESPONSE_BYTES`], so a noisy or frozen
+/// foreign server can neither stall nor balloon the probe. IPv4 loopback
+/// only, matching `build_app_url` and the WebView origin — servers bound
+/// solely to `::1` are invisible to the desktop shell (pre-existing scope).
+pub fn probe_port_for_conflux(port: u16, budget_ms: u64) -> PortProbe {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + Duration::from_millis(budget_ms);
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let connect_timeout = Duration::from_millis((budget_ms / 3).max(50));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
+        return PortProbe::Closed;
+    };
+
+    let request = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: conflux-tauri/healthz\r\n\r\n"
+    );
+    // Every rejection is logged so a skipped or errored port selection stays
+    // reconstructable from the shell's stderr after the fact.
+    let note_foreign = |reason: &str| {
+        eprintln!("[conflux-tauri] /healthz probe on 127.0.0.1:{port}: rejected ({reason})");
+        PortProbe::ForeignListener
+    };
+    let write_budget = remaining();
+    if write_budget.is_zero() || stream.set_write_timeout(Some(write_budget)).is_err() {
+        return note_foreign("budget exhausted before request write");
+    }
+    if stream.write_all(request.as_bytes()).is_err() {
+        return note_foreign("request write failed");
+    }
+
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        match parse_http_response(&raw, false) {
+            ParsedResponse::Complete { status, body } => {
+                return classify_healthz_response(port, status, &body);
+            }
+            ParsedResponse::Invalid => return note_foreign("malformed response framing"),
+            ParsedResponse::Incomplete => {}
+        }
+        let read_budget = remaining();
+        // A zero-duration socket timeout is an error on some platforms, and a
+        // WouldBlock/TimedOut read here means the overall budget is exhausted
+        // (the read timeout is always the remaining budget) — a hung listener.
+        if read_budget.is_zero() || stream.set_read_timeout(Some(read_budget)).is_err() {
+            return note_foreign(&format!("no complete response within {budget_ms}ms"));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                // Connection closed: close-delimited bodies (no framing
+                // header) end here, everything else had to complete above.
+                return match parse_http_response(&raw, true) {
+                    ParsedResponse::Complete { status, body } => {
+                        classify_healthz_response(port, status, &body)
+                    }
+                    _ => note_foreign("connection closed before a complete response"),
+                };
+            }
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > HEALTHZ_MAX_RESPONSE_BYTES {
+                    return note_foreign(&format!(
+                        "response exceeded {HEALTHZ_MAX_RESPONSE_BYTES} bytes"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return note_foreign(&format!("read failed: {:?}", e.kind())),
+        }
+    }
+}
+
+fn classify_healthz_response(port: u16, status: u16, body: &str) -> PortProbe {
+    if status == 200 && is_conflux_health_payload(body) {
+        return PortProbe::HealthyConflux;
+    }
+    eprintln!(
+        "[conflux-tauri] /healthz probe on 127.0.0.1:{port}: rejected (status {status}, non-Conflux health payload)"
+    );
+    PortProbe::ForeignListener
+}
+
+/// Minimal bounded HTTP/1.x response parser for the `/healthz` identity
+/// probe: case-insensitive status/header tokens, CRLF or LF header line
+/// endings, and content-length, chunked (strict CRLF framing), or
+/// connection-close body framing. Anything malformed maps to `Invalid`; a
+/// response still missing bytes maps to `Incomplete` so the caller keeps
+/// reading.
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedResponse {
+    Incomplete,
+    Complete { status: u16, body: String },
+    Invalid,
+}
+
+fn parse_http_response(raw: &[u8], at_eof: bool) -> ParsedResponse {
+    let header_end = if let Some(i) = find_subslice(raw, b"\r\n\r\n") {
+        i + 4
+    } else if let Some(i) = find_subslice(raw, b"\n\n") {
+        i + 2
+    } else if raw.len() > HEALTHZ_MAX_RESPONSE_BYTES {
+        return ParsedResponse::Invalid;
+    } else {
+        return ParsedResponse::Incomplete;
+    };
+
+    let header_text = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = header_text.split('\n').map(|line| line.trim_end_matches('\r'));
+    let mut status_parts = lines.next().unwrap_or_default().split_ascii_whitespace();
+    let version = status_parts.next().unwrap_or_default();
+    if !version.eq_ignore_ascii_case("HTTP/1.0") && !version.eq_ignore_ascii_case("HTTP/1.1") {
+        return ParsedResponse::Invalid;
+    }
+    let Some(status) = status_parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+    else {
+        return ParsedResponse::Invalid;
+    };
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return ParsedResponse::Invalid;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => match value.trim().parse::<usize>() {
+                Ok(len) => content_length = Some(len),
+                Err(_) => return ParsedResponse::Invalid,
+            },
+            "transfer-encoding" => {
+                if value.to_ascii_lowercase().contains("chunked") {
+                    chunked = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let body_bytes = &raw[header_end..];
+    if chunked {
+        return decode_chunked(body_bytes, status);
+    }
+    if let Some(len) = content_length {
+        if len > HEALTHZ_MAX_RESPONSE_BYTES {
+            return ParsedResponse::Invalid;
+        }
+        if body_bytes.len() < len {
+            return if at_eof {
+                ParsedResponse::Invalid
+            } else {
+                ParsedResponse::Incomplete
+            };
+        }
+        return ParsedResponse::Complete {
+            status,
+            body: String::from_utf8_lossy(&body_bytes[..len]).into_owned(),
+        };
+    }
+    // No framing header: the body is delimited by the connection close.
+    if at_eof {
+        ParsedResponse::Complete {
+            status,
+            body: String::from_utf8_lossy(body_bytes).into_owned(),
+        }
+    } else {
+        ParsedResponse::Incomplete
+    }
+}
+
+/// Decode a chunked transfer body (strict CRLF framing) into the caller's
+/// parse result: malformed framing is `Invalid`, and a response still missing
+/// its terminating zero chunk is `Incomplete`.
+fn decode_chunked(mut raw: &[u8], status: u16) -> ParsedResponse {
+    let mut body = Vec::new();
+    loop {
+        // The next chunk-size line (or trailer terminator) has not fully
+        // arrived yet — keep reading instead of rejecting.
+        let Some(sep) = find_subslice(raw, b"\r\n") else {
+            return ParsedResponse::Incomplete;
+        };
+        let size_line = String::from_utf8_lossy(&raw[..sep]);
+        let Some(size) = size_line
+            .trim()
+            .split(';')
+            .next()
+            .and_then(|token| usize::from_str_radix(token.trim(), 16).ok())
+        else {
+            return ParsedResponse::Invalid;
+        };
+        raw = &raw[sep + 2..];
+        if size == 0 {
+            // Consume optional trailer lines up to the terminating empty line.
+            loop {
+                let Some(end) = find_subslice(raw, b"\r\n") else {
+                    return ParsedResponse::Incomplete;
+                };
+                if end == 0 {
+                    return ParsedResponse::Complete {
+                        status,
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                    };
+                }
+                raw = &raw[end + 2..];
+            }
+        }
+        // A hostile near-`usize::MAX` chunk size must never overflow the
+        // running-body arithmetic (debug builds would panic here).
+        let Some(total) = size.checked_add(body.len()) else {
+            return ParsedResponse::Invalid;
+        };
+        if total > HEALTHZ_MAX_RESPONSE_BYTES {
+            return ParsedResponse::Invalid;
+        }
+        if raw.len() < size + 2 {
+            return ParsedResponse::Incomplete;
+        }
+        if &raw[size..size + 2] != b"\r\n" {
+            return ParsedResponse::Invalid;
+        }
+        body.extend_from_slice(&raw[..size]);
+        raw = &raw[size + 2..];
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Verify a `/healthz` body against the Conflux health contract:
+/// `{"ok":true,"schema":"v2",...}` where an optional `service` marker must
+/// read `"conflux"` when present. Conflux servers predating the marker still
+/// verify through the `schema` signature; foreign `{"ok":true}` endpoints do
+/// not. The `schema` value is matched exactly, so a future contract bump
+/// must update this probe in lockstep with the server.
+fn is_conflux_health_payload(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    if fields.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        return false;
+    }
+    if fields.get("schema").and_then(serde_json::Value::as_str) != Some("v2") {
+        return false;
+    }
+    match fields.get("service").and_then(serde_json::Value::as_str) {
+        None | Some("conflux") => true,
+        Some(_) => false,
+    }
+}
+
 /// Choose the port for launching or reusing the local Conflux server and
-/// report whether a healthy server is already listening on it.
+/// report whether a `/healthz`-verified Conflux server is already listening
+/// on it.
 ///
-/// Honors explicit `CONFLUX_PORT` verbatim; otherwise prefers `DEFAULT_PORT`
-/// and automatically falls back when `DEFAULT_PORT` is neither listening nor
-/// bindable (for example when Windows Hyper-V/WinNAT excludes port 9527).
-pub fn select_launch_port_status_with<L, B, E>(
+/// Honors explicit `CONFLUX_PORT` verbatim: a verified Conflux listener is
+/// reused, a free port is cold-bound, and a foreign or hung listener is a
+/// hard error (never silently attached to the WebView). Without an explicit
+/// port, prefers `DEFAULT_PORT` and then `FALLBACK_PORTS`, skipping ports
+/// held by listeners that fail the identity probe (busy: not reusable, not
+/// bindable), and finally falls back to an OS ephemeral port when no fixed
+/// port is usable (for example when Windows Hyper-V/WinNAT excludes port 9527).
+pub fn select_launch_port_status_with<P, B, E>(
     explicit_raw: Option<&str>,
-    is_listening: L,
+    probe: P,
     is_bindable: B,
     ephemeral: E,
-) -> (u16, bool)
+) -> Result<(u16, bool), String>
 where
-    L: Fn(u16) -> bool,
+    P: Fn(u16) -> PortProbe,
     B: Fn(u16) -> bool,
     E: Fn() -> Option<u16>,
 {
@@ -131,51 +428,74 @@ where
         .and_then(|s| s.trim().parse::<u16>().ok())
         .filter(|&p| p > 0);
     if let Some(p) = explicit {
-        return (p, is_listening(p));
+        return match probe(p) {
+            PortProbe::HealthyConflux => Ok((p, true)),
+            PortProbe::Closed => Ok((p, false)),
+            PortProbe::ForeignListener => Err(format!(
+                "CONFLUX_PORT={p} 指定的端口已有监听，但未在限定时间内通过 /healthz 校验（可能是其他程序，也可能是暂时无响应的进程）。\n\n请确认占用该端口的程序后将其关闭，或修改 CONFLUX_PORT 后重新启动。"
+            )),
+        };
     }
 
-    if is_listening(DEFAULT_PORT) {
-        return (DEFAULT_PORT, true);
-    }
-    if is_bindable(DEFAULT_PORT) {
-        return (DEFAULT_PORT, false);
-    }
-
-    for &candidate in FALLBACK_PORTS {
-        if is_listening(candidate) {
-            return (candidate, true);
+    match probe(DEFAULT_PORT) {
+        PortProbe::HealthyConflux => return Ok((DEFAULT_PORT, true)),
+        // A foreign/hung listener keeps the port busy: not reusable, not
+        // bindable — advance to the fallback ports instead of attaching to it.
+        PortProbe::ForeignListener => {}
+        PortProbe::Closed => {
+            if is_bindable(DEFAULT_PORT) {
+                return Ok((DEFAULT_PORT, false));
+            }
         }
     }
-    for &candidate in FALLBACK_PORTS {
+
+    let fallback_probes: Vec<(u16, PortProbe)> = FALLBACK_PORTS
+        .iter()
+        .map(|&candidate| (candidate, probe(candidate)))
+        .collect();
+    if let Some(&(candidate, _)) = fallback_probes
+        .iter()
+        .find(|(_, status)| *status == PortProbe::HealthyConflux)
+    {
+        return Ok((candidate, true));
+    }
+    for (candidate, status) in fallback_probes {
+        if status == PortProbe::ForeignListener {
+            continue;
+        }
         if is_bindable(candidate) {
-            return (candidate, false);
+            return Ok((candidate, false));
         }
     }
 
-    (ephemeral().unwrap_or(DEFAULT_PORT), false)
+    Ok((ephemeral().unwrap_or(DEFAULT_PORT), false))
 }
 
 /// Choose the port for launching or reusing the local Conflux server.
-pub fn select_launch_port_with<L, B, E>(
+pub fn select_launch_port_with<P, B, E>(
     explicit_raw: Option<&str>,
-    is_listening: L,
+    probe: P,
     is_bindable: B,
     ephemeral: E,
-) -> u16
+) -> Result<u16, String>
 where
-    L: Fn(u16) -> bool,
+    P: Fn(u16) -> PortProbe,
     B: Fn(u16) -> bool,
     E: Fn() -> Option<u16>,
 {
-    select_launch_port_status_with(explicit_raw, is_listening, is_bindable, ephemeral).0
+    Ok(select_launch_port_status_with(explicit_raw, probe, is_bindable, ephemeral)?.0)
 }
 
-/// Resolve the launch port plus whether a server already listens on it, so
-/// `setup()` can reuse the probe result instead of checking the port twice.
-fn select_launch_port_status(explicit_raw: Option<&str>, bind_host: &str) -> (u16, bool) {
+/// Resolve the launch port plus whether a `/healthz`-verified Conflux server
+/// already listens on it, so `setup()` can reuse the probe result instead of
+/// checking the port twice.
+fn select_launch_port_status(
+    explicit_raw: Option<&str>,
+    bind_host: &str,
+) -> Result<(u16, bool), String> {
     select_launch_port_status_with(
         explicit_raw,
-        |p| check_port_listening(p, 25),
+        |p| probe_port_for_conflux(p, HEALTHZ_PROBE_BUDGET_MS),
         |p| can_bind_port(bind_host, p),
         || pick_ephemeral_port(bind_host),
     )
@@ -1007,7 +1327,17 @@ fn set_native_theme(app: AppHandle, mode: String, bg: Option<String>) {
 pub fn run() {
     let bind_host = resolve_bind_host(env::var("CONFLUX_HOST").ok().as_deref());
     let explicit_port = env::var("CONFLUX_PORT").ok();
-    let (port, already_listening) = select_launch_port_status(explicit_port.as_deref(), &bind_host);
+    let (port, already_listening) =
+        match select_launch_port_status(explicit_port.as_deref(), &bind_host) {
+            Ok(selection) => selection,
+            Err(message) => {
+                // Explicit CONFLUX_PORT held by a foreign/hung listener: fail
+                // loudly (nonzero exit, like every other startup failure)
+                // instead of silently attaching the WebView to it.
+                show_startup_error_dialog(&message);
+                std::process::exit(1);
+            }
+        };
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1219,14 +1549,21 @@ pub fn run() {
             });
 
             // Cold launch: poll server readiness off the UI thread and swap the
-            // boot page for the real app the moment the port answers.
+            // boot page for the real app the moment the port answers /healthz
+            // as Conflux — the identity check keeps a foreign process that
+            // grabbed the selected port from being mistaken for our booting
+            // child (the child then fails on EADDRINUSE and surfaces its own
+            // startup error instead).
             if let Some((node_bin, entry, log_path)) = cold_start {
                 let app_handle = handle.clone();
                 let target_url = build_app_url(port);
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(COLD_START_TIMEOUT_SECS);
                     let failure = loop {
-                        if check_port_listening(port, 25) {
+                        if check_port_listening(port, 25)
+                            && probe_port_for_conflux(port, HEALTHZ_PROBE_BUDGET_MS)
+                                == PortProbe::HealthyConflux
+                        {
                             if let Some(win) = app_handle.get_webview_window("main") {
                                 if let Ok(url) = target_url.parse::<Url>() {
                                     let _ = win.navigate(url);
@@ -1251,7 +1588,7 @@ pub fn run() {
                         }
                         if Instant::now() >= deadline {
                             break format!(
-                                "等待后端监听 127.0.0.1:{port} 超时（{COLD_START_TIMEOUT_SECS} 秒）"
+                                "等待后端就绪（127.0.0.1:{port} 通过 /healthz 校验）超时（{COLD_START_TIMEOUT_SECS} 秒）"
                             );
                         }
                         thread::sleep(Duration::from_millis(20));
@@ -1297,6 +1634,7 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Arc;
 
     #[test]
     fn resolves_default_and_custom_ports() {
@@ -1318,35 +1656,68 @@ mod tests {
 
     #[test]
     fn selects_fallback_port_when_default_port_is_excluded_or_unusable() {
-        // Explicit override always wins.
+        // Explicit override always wins, whether reused or cold-bound.
         assert_eq!(
-            select_launch_port_with(Some("28888"), |_| false, |_| false, || Some(40000)),
-            28888
+            select_launch_port_with(
+                Some("28888"),
+                |p| if p == 28888 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+                |_| false,
+                || Some(40000)
+            ),
+            Ok(28888)
         );
-        // Reuse default port when already listening.
         assert_eq!(
-            select_launch_port_with(None, |p| p == 9527, |_| false, || Some(40000)),
-            9527
+            select_launch_port_with(Some("28888"), |_| PortProbe::Closed, |_| false, || Some(40000)),
+            Ok(28888)
+        );
+        // Reuse default port when a verified Conflux server is listening.
+        assert_eq!(
+            select_launch_port_with(
+                None,
+                |p| if p == 9527 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+                |_| false,
+                || Some(40000)
+            ),
+            Ok(9527)
         );
         // Use default port when bindable.
         assert_eq!(
-            select_launch_port_with(None, |_| false, |p| p == 9527, || Some(40000)),
-            9527
+            select_launch_port_with(None, |_| PortProbe::Closed, |p| p == 9527, || Some(40000)),
+            Ok(9527)
         );
-        // When default port is excluded/unusable, reuse a listening fallback before binding a new one.
+        // When the default port is held by a foreign/hung listener, skip it
+        // (busy: not reusable, not bindable) and reuse a verified fallback.
         assert_eq!(
-            select_launch_port_with(None, |p| p == 29527, |p| p == 19527, || Some(40000)),
-            29527
+            select_launch_port_with(
+                None,
+                |p| {
+                    if p == 9527 {
+                        PortProbe::ForeignListener
+                    } else if p == 29527 {
+                        PortProbe::HealthyConflux
+                    } else {
+                        PortProbe::Closed
+                    }
+                },
+                |p| p == 19527,
+                || Some(40000)
+            ),
+            Ok(29527)
         );
         // When default port is excluded/unusable and none are listening, pick the first bindable fallback.
         assert_eq!(
-            select_launch_port_with(None, |_| false, |p| p == 19527 || p == 29527, || Some(40000)),
-            19527
+            select_launch_port_with(None, |_| PortProbe::Closed, |p| p == 19527 || p == 29527, || Some(40000)),
+            Ok(19527)
+        );
+        // Foreign listeners on every fixed candidate are skipped, never bound.
+        assert_eq!(
+            select_launch_port_with(None, |_| PortProbe::ForeignListener, |_| true, || Some(45678)),
+            Ok(45678)
         );
         // When all fixed fallbacks are unavailable, fall back to OS ephemeral port.
         assert_eq!(
-            select_launch_port_with(None, |_| false, |_| false, || Some(45678)),
-            45678
+            select_launch_port_with(None, |_| PortProbe::Closed, |_| false, || Some(45678)),
+            Ok(45678)
         );
     }
 
@@ -1354,35 +1725,62 @@ mod tests {
     fn selects_launch_port_status_reporting_reuse_vs_cold_bind() {
         // Explicit override reports the live listening state verbatim.
         assert_eq!(
-            select_launch_port_status_with(Some("28888"), |p| p == 28888, |_| false, || Some(40000)),
-            (28888, true)
+            select_launch_port_status_with(
+                Some("28888"),
+                |p| if p == 28888 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+                |_| false,
+                || Some(40000)
+            ),
+            Ok((28888, true))
         );
         assert_eq!(
-            select_launch_port_status_with(Some("28888"), |_| false, |p| p == 28888, || Some(40000)),
-            (28888, false)
+            select_launch_port_status_with(Some("28888"), |_| PortProbe::Closed, |p| p == 28888, || Some(40000)),
+            Ok((28888, false))
         );
-        // Reuse the default port when a server is already listening.
+        // An explicit port held by a foreign/hung listener is a hard error.
+        let err = select_launch_port_status_with(
+            Some("28888"),
+            |_| PortProbe::ForeignListener,
+            |_| false,
+            || Some(40000),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("CONFLUX_PORT") && err.contains("28888"),
+            "error must name the port and env var: {err}"
+        );
+        // Reuse the default port when a verified Conflux server is listening.
         assert_eq!(
-            select_launch_port_status_with(None, |p| p == 9527, |_| false, || Some(40000)),
-            (9527, true)
+            select_launch_port_status_with(
+                None,
+                |p| if p == 9527 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+                |_| false,
+                || Some(40000)
+            ),
+            Ok((9527, true))
         );
         // Cold-bind the default port when it is free.
         assert_eq!(
-            select_launch_port_status_with(None, |_| false, |p| p == 9527, || Some(40000)),
-            (9527, false)
+            select_launch_port_status_with(None, |_| PortProbe::Closed, |p| p == 9527, || Some(40000)),
+            Ok((9527, false))
         );
         // Prefer a listening fallback over a bindable one, then ephemeral.
         assert_eq!(
-            select_launch_port_status_with(None, |p| p == 29527, |p| p == 19527, || Some(40000)),
-            (29527, true)
+            select_launch_port_status_with(
+                None,
+                |p| if p == 29527 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+                |p| p == 19527,
+                || Some(40000)
+            ),
+            Ok((29527, true))
         );
         assert_eq!(
-            select_launch_port_status_with(None, |_| false, |p| p == 19527 || p == 29527, || Some(40000)),
-            (19527, false)
+            select_launch_port_status_with(None, |_| PortProbe::Closed, |p| p == 19527 || p == 29527, || Some(40000)),
+            Ok((19527, false))
         );
         assert_eq!(
-            select_launch_port_status_with(None, |_| false, |_| false, || Some(45678)),
-            (45678, false)
+            select_launch_port_status_with(None, |_| PortProbe::Closed, |_| false, || Some(45678)),
+            Ok((45678, false))
         );
     }
 
@@ -1567,6 +1965,464 @@ mod tests {
         assert!(check_port_listening(port, 200));
         drop(listener);
         assert!(!check_port_listening(port, 120));
+    }
+
+    /// Bind an ephemeral loopback listener served by `respond`, one thread per
+    /// connection, and return the bound port. The accept loop keeps serving
+    /// for the rest of the test process so repeated probes stay deterministic.
+    fn spawn_mock_listener<F>(respond: F) -> u16
+    where
+        F: Fn(TcpStream) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock listener");
+        let port = listener.local_addr().unwrap().port();
+        let respond = Arc::new(respond);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        let respond = Arc::clone(&respond);
+                        thread::spawn(move || respond(stream));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        port
+    }
+
+    /// Drain the probe's request, reply with a canned HTTP response, close.
+    fn respond_http(mut stream: TcpStream, response: String) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut sink = [0u8; 512];
+        let _ = stream.read(&mut sink);
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// Drain the probe's request, write `head`, then spew filler far past the
+    /// 8KB probe cap to simulate a noisy foreign server.
+    fn respond_noise(mut stream: TcpStream, head: &str) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut sink = [0u8; 512];
+        let _ = stream.read(&mut sink);
+        let _ = stream.write_all(head.as_bytes());
+        let block = [b'A'; 4096];
+        for _ in 0..64 {
+            if stream.write_all(&block).is_err() {
+                break;
+            }
+        }
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn http_response(status_line: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let mut head = format!("{status_line}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    const NEW_HEALTH_BODY: &str =
+        r#"{"ok":true,"service":"conflux","version":"0.5.3","schema":"v2"}"#;
+    const LEGACY_HEALTH_BODY: &str = r#"{"ok":true,"version":"0.5.3","schema":"v2"}"#;
+
+    #[test]
+    fn probes_verify_conflux_healthz_identity_on_real_listeners() {
+        // Current Conflux health contract (with the service marker) → reuse.
+        let healthy_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 200 OK", &[("Content-Type", "application/json")], NEW_HEALTH_BODY),
+            );
+        });
+        assert_eq!(
+            probe_port_for_conflux(healthy_port, 2000),
+            PortProbe::HealthyConflux
+        );
+
+        // A Conflux server predating the service marker still verifies via
+        // the schema signature (backward compatibility for running dev servers).
+        let legacy_port = spawn_mock_listener(|stream| {
+            respond_http(stream, http_response("HTTP/1.1 200 OK", &[], LEGACY_HEALTH_BODY));
+        });
+        assert_eq!(
+            probe_port_for_conflux(legacy_port, 2000),
+            PortProbe::HealthyConflux
+        );
+
+        // Chunked health responses verify as well.
+        let chunked_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    NEW_HEALTH_BODY.len(),
+                    NEW_HEALTH_BODY
+                ),
+            );
+        });
+        assert_eq!(
+            probe_port_for_conflux(chunked_port, 2000),
+            PortProbe::HealthyConflux
+        );
+
+        // Foreign 404 JSON → not Conflux.
+        let not_found_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 404 Not Found", &[("Content-Type", "application/json")], r#"{"error":"Not Found"}"#),
+            );
+        });
+        assert_eq!(
+            probe_port_for_conflux(not_found_port, 2000),
+            PortProbe::ForeignListener
+        );
+
+        // Foreign 200 {"ok":true} without the schema signature → not Conflux.
+        let plain_ok_port = spawn_mock_listener(|stream| {
+            respond_http(stream, http_response("HTTP/1.1 200 OK", &[], r#"{"ok":true}"#));
+        });
+        assert_eq!(
+            probe_port_for_conflux(plain_ok_port, 2000),
+            PortProbe::ForeignListener
+        );
+
+        // Foreign 200 HTML → not Conflux.
+        let html_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 200 OK", &[("Content-Type", "text/html")], "<html>dev server</html>"),
+            );
+        });
+        assert_eq!(
+            probe_port_for_conflux(html_port, 2000),
+            PortProbe::ForeignListener
+        );
+
+        // A spoofed service marker on an otherwise-valid body → not Conflux.
+        let spoofed_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 200 OK", &[], r#"{"ok":true,"service":"other","schema":"v2"}"#),
+            );
+        });
+        assert_eq!(
+            probe_port_for_conflux(spoofed_port, 2000),
+            PortProbe::ForeignListener
+        );
+
+        // A momentarily slow but healthy Conflux still verifies within budget
+        // (single-shot semantics: the wall-clock budget is the cutoff).
+        let slow_port = spawn_mock_listener(|stream| {
+            thread::sleep(Duration::from_millis(250));
+            respond_http(stream, http_response("HTTP/1.1 200 OK", &[], NEW_HEALTH_BODY));
+        });
+        assert_eq!(
+            probe_port_for_conflux(slow_port, 2000),
+            PortProbe::HealthyConflux
+        );
+
+        // Nothing listening → closed.
+        let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(probe_port_for_conflux(closed_port, 2000), PortProbe::Closed);
+    }
+
+    #[test]
+    fn probes_time_out_cleanly_on_hung_listeners_within_budget() {
+        // Accept the connection but never send a byte — a frozen event loop.
+        let hung_port = spawn_mock_listener(|stream| {
+            thread::sleep(Duration::from_secs(10));
+            drop(stream);
+        });
+        let started = Instant::now();
+        assert_eq!(
+            probe_port_for_conflux(hung_port, 400),
+            PortProbe::ForeignListener
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "hung-listener probe must stay bounded, took {elapsed:?}"
+        );
+
+        // A hung listener on a default/fallback port is skipped, never reused:
+        // selection advances to the next bindable fallback for a cold start.
+        assert_eq!(
+            select_launch_port_status_with(
+                None,
+                |p| if p == 9527 { probe_port_for_conflux(hung_port, 400) } else { PortProbe::Closed },
+                |p| p == 19527,
+                || Some(40000),
+            ),
+            Ok((19527, false))
+        );
+    }
+
+    #[test]
+    fn probes_cap_noisy_oversized_responses_without_panicking_or_hanging() {
+        // A foreign server that keeps spewing bytes past the 8KB cap must be
+        // rejected promptly, without unbounded buffering, panic, or hang.
+        let noisy_port = spawn_mock_listener(|stream| {
+            respond_noise(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+            );
+        });
+        let started = Instant::now();
+        assert_eq!(
+            probe_port_for_conflux(noisy_port, 2000),
+            PortProbe::ForeignListener
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "noisy-listener probe must stay bounded"
+        );
+
+        // Close-delimited noise (no Content-Length) must hit the raw read cap
+        // and be rejected just as promptly.
+        let spew_port = spawn_mock_listener(|stream| {
+            respond_noise(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n");
+        });
+        let started = Instant::now();
+        assert_eq!(
+            probe_port_for_conflux(spew_port, 2000),
+            PortProbe::ForeignListener
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "close-delimited noise must stay bounded"
+        );
+    }
+
+    #[test]
+    fn explicit_conflux_port_reuses_verified_conflux_and_errors_on_foreign_listeners() {
+        // Explicit CONFLUX_PORT pointing at a verified Conflux listener reuses it.
+        let healthy_port = spawn_mock_listener(|stream| {
+            respond_http(stream, http_response("HTTP/1.1 200 OK", &[], NEW_HEALTH_BODY));
+        });
+        assert_eq!(
+            select_launch_port_status_with(
+                Some(&healthy_port.to_string()),
+                |p| probe_port_for_conflux(p, 2000),
+                |_| false,
+                || None,
+            ),
+            Ok((healthy_port, true))
+        );
+
+        // Explicit CONFLUX_PORT held by a foreign listener is a clear error,
+        // never a silent attach to the foreign server.
+        let foreign_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 200 OK", &[("Content-Type", "text/html")], "<html>foreign</html>"),
+            );
+        });
+        let err = select_launch_port_status_with(
+            Some(&foreign_port.to_string()),
+            |p| probe_port_for_conflux(p, 2000),
+            |_| false,
+            || None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&foreign_port.to_string()),
+            "error must name the occupied port: {err}"
+        );
+    }
+
+    #[test]
+    fn parses_bounded_http_response_framing_edge_cases() {
+        let body = NEW_HEALTH_BODY;
+        let full = http_response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "application/json")],
+            body,
+        );
+
+        // Complete content-length response.
+        assert_eq!(
+            parse_http_response(full.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Truncated body stays incomplete until EOF, then becomes invalid.
+        let truncated = &full[..full.len() - 5];
+        assert_eq!(
+            parse_http_response(truncated.as_bytes(), false),
+            ParsedResponse::Incomplete
+        );
+        assert_eq!(
+            parse_http_response(truncated.as_bytes(), true),
+            ParsedResponse::Invalid
+        );
+
+        // LF-only line endings and uppercase header names still parse.
+        let lf_only = format!("HTTP/1.1 200 OK\nCONTENT-LENGTH: {}\n\n{body}", body.len());
+        assert_eq!(
+            parse_http_response(lf_only.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Close-delimited bodies complete only at EOF.
+        let close_delimited = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
+        assert_eq!(
+            parse_http_response(close_delimited.as_bytes(), false),
+            ParsedResponse::Incomplete
+        );
+        assert_eq!(
+            parse_http_response(close_delimited.as_bytes(), true),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Oversized declared bodies are rejected outright.
+        let huge = format!("HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n{body}");
+        assert_eq!(
+            parse_http_response(huge.as_bytes(), false),
+            ParsedResponse::Invalid
+        );
+
+        // Malformed status lines are invalid.
+        assert_eq!(
+            parse_http_response(b"NOT-HTTP 200 OK\r\nContent-Length: 2\r\n\r\n{}", false),
+            ParsedResponse::Invalid
+        );
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 ok\r\n\r\n", false),
+            ParsedResponse::Invalid
+        );
+
+        // HTTP/1.0 status lines parse like 1.1.
+        let http10 = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(
+            parse_http_response(http10.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // A header line without a colon is invalid.
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n", false),
+            ParsedResponse::Invalid
+        );
+
+        // Duplicate Content-Length: the last one wins.
+        let dup_cl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(
+            parse_http_response(dup_cl.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Trailing bytes after the declared body are ignored.
+        let extra = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}GARBAGE",
+            body.len()
+        );
+        assert_eq!(
+            parse_http_response(extra.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Missing header terminator stays incomplete.
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2", false),
+            ParsedResponse::Incomplete
+        );
+    }
+
+    #[test]
+    fn rejects_non_ok_statuses_even_with_conflux_shaped_bodies() {
+        // Only 200 + the exact payload counts: a proxy-style 204/301 carrying
+        // a Conflux-shaped body must never be treated as a reusable server.
+        assert_eq!(
+            classify_healthz_response(19527, 204, NEW_HEALTH_BODY),
+            PortProbe::ForeignListener
+        );
+        assert_eq!(
+            classify_healthz_response(19527, 301, NEW_HEALTH_BODY),
+            PortProbe::ForeignListener
+        );
+        assert_eq!(
+            classify_healthz_response(19527, 200, NEW_HEALTH_BODY),
+            PortProbe::HealthyConflux
+        );
+        assert_eq!(
+            classify_healthz_response(19527, 200, ""),
+            PortProbe::ForeignListener
+        );
+    }
+
+    #[test]
+    fn decodes_chunked_healthz_bodies() {
+        let body = NEW_HEALTH_BODY;
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        assert_eq!(
+            parse_http_response(chunked.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+
+        // Missing final chunk stays incomplete; malformed sizes are invalid.
+        let partial = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            body.len()
+        );
+        assert_eq!(
+            parse_http_response(partial.as_bytes(), false),
+            ParsedResponse::Incomplete
+        );
+
+        // Chunk extensions and trailer lines decode cleanly.
+        let with_trailers = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x};name=val\r\n{body}\r\n0\r\nX-Foo: bar\r\n\r\n",
+            body.len()
+        );
+        assert_eq!(
+            parse_http_response(with_trailers.as_bytes(), false),
+            ParsedResponse::Complete { status: 200, body: body.to_string() }
+        );
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false),
+            ParsedResponse::Invalid
+        );
+
+        // A hostile near-`usize::MAX` chunk size after a valid chunk must be
+        // rejected as invalid, never overflow the running-body arithmetic.
+        let hostile = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nX\r\n{:x}\r\n",
+            usize::MAX
+        );
+        assert_eq!(
+            parse_http_response(hostile.as_bytes(), false),
+            ParsedResponse::Invalid
+        );
+    }
+
+    #[test]
+    fn verifies_conflux_health_payload_contract() {
+        assert!(is_conflux_health_payload(
+            r#"{"ok":true,"service":"conflux","version":"0.5.3","schema":"v2"}"#
+        ));
+        // Field order is irrelevant; legacy servers without `service` verify.
+        assert!(is_conflux_health_payload(r#"{"schema":"v2","ok":true,"version":"0.5.3"}"#));
+        assert!(!is_conflux_health_payload(r#"{"ok":true}"#));
+        assert!(!is_conflux_health_payload(r#"{"ok":true,"schema":"v2","service":"other"}"#));
+        assert!(!is_conflux_health_payload(r#"{"ok":"true","schema":"v2"}"#));
+        assert!(!is_conflux_health_payload(r#"{"ok":true,"schema":"v3"}"#));
+        assert!(!is_conflux_health_payload(r#"{"ok":false,"schema":"v2"}"#));
+        assert!(!is_conflux_health_payload("<html>ok</html>"));
+        assert!(!is_conflux_health_payload("ok"));
+        assert!(!is_conflux_health_payload(r#"[1,2,3]"#));
     }
 
     #[test]

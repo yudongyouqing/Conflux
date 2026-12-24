@@ -42,6 +42,13 @@ async function main() {
   mkdirSync(artifacts, { recursive: true });
   await withWorkspaceFixture(async ({ web, request }) => {
     const post = (path, body, status = 200) => request(path, { method: "POST", body, status });
+    // Pins the exact /healthz identity contract the Tauri shell's port-reuse
+    // probe verifies (apps/desktop-tauri/src-tauri/src/lib.rs) — if this shape
+    // drifts, the desktop stops reusing healthy servers as Conflux.
+    const health = await request("/healthz");
+    assert.equal(health.ok, true);
+    assert.equal(health.service, "conflux");
+    assert.equal(health.schema, "v2");
     const initial = await request("/workspace/tree");
     assert.deepEqual(initial.rooms, []);
     const twins = initial.threads.filter((thread) => thread.name === "验收会话");
