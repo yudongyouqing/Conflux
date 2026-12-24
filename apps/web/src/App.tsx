@@ -472,6 +472,12 @@ export default function App() {
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
+  // Cold start: the first `/workspace/tree` fetch runs CLI probes and can take
+  // seconds — hold a quiet skeleton instead of flashing the empty-workspace
+  // CTA. `isPending` is only true before the FIRST load settles, so background
+  // refetches of an already-loaded tree never flash the skeleton either.
+  const treeInitialLoad = treeQuery.isPending;
+  const treeLoadFailed = treeQuery.isError && !treeQuery.data;
   const federationNodes = federationNodesQuery.data?.nodes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
@@ -1429,6 +1435,59 @@ export default function App() {
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
+  // What the main canvas shows with no open thread: a quiet cold-start
+  // skeleton while the first tree fetch runs, a crisp retry state when that
+  // fetch failed, and only then the real empty-workspace CTA.
+  const workspaceEmptyCanvas =
+    treeInitialLoad ? (
+      <div
+        data-testid="workspace-cold-start-skeleton"
+        role="status"
+        aria-busy="true"
+        aria-label="正在加载工作区"
+        className="flex flex-1 flex-col items-center justify-center p-8"
+      >
+        <div className="w-full max-w-xs space-y-2.5">
+          <span className="block h-3.5 w-2/5 animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-full animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-4/5 animate-pulse rounded bg-tile" />
+          <span className="block h-3 w-3/5 animate-pulse rounded bg-tile" />
+        </div>
+      </div>
+    ) : treeLoadFailed ? (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="text-sm font-semibold text-ink">工作区加载失败</div>
+        <button
+          type="button"
+          data-testid="workspace-retry-btn"
+          onClick={() => void treeQuery.refetch()}
+          className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep"
+        >
+          重试
+        </button>
+      </div>
+    ) : (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setNewWsModal({ open: true })}
+            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+          >
+            + 新建工作区
+          </button>
+          <button
+            type="button"
+            onClick={() => handleOpenImportSessions(null)}
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
+          >
+            导入会话
+          </button>
+        </div>
+      </div>
+    );
+
   const workspaceHeaderInner = (
     <>
       <div
@@ -1629,6 +1688,9 @@ export default function App() {
           activeCalls={activeCalls}
           activeThreadId={activeThreadId}
           localHostname={localHostname}
+          isLoading={treeInitialLoad}
+          loadFailed={treeLoadFailed}
+          onRetryLoad={() => void treeQuery.refetch()}
           curatedProjectsOnly
           cliProbes={cliProbes}
           activeMachine={activeMachine}
@@ -1677,25 +1739,7 @@ export default function App() {
 
               {/* Workspace Split Container */}
               {!activeThread ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                  <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setNewWsModal({ open: true })}
-                      className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
-                    >
-                      + 新建工作区
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenImportSessions(null)}
-                      className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
-                    >
-                      导入会话
-                    </button>
-                  </div>
-                </div>
+                workspaceEmptyCanvas
               ) : (
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
                   {/* LEFT PANE: Primary Chat Canvas */}

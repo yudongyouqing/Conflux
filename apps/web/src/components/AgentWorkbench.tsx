@@ -1838,6 +1838,11 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
+    // Anchor the page to the file generation it was requested from: if the
+    // transcript is rotated/re-tailed while this fetch is in flight, the cache
+    // cursor drops below this mark and prepending would splice unrelated
+    // history into the new file's items.
+    const cursorAtFetch = current.next_cursor;
     const el = timelineRef.current;
     const prevScrollHeight = el?.scrollHeight ?? 0;
     const prevScrollTop = el?.scrollTop ?? 0;
@@ -1847,6 +1852,7 @@ export function AgentWorkbench({
       const older = await api.getThreadTranscriptBefore(threadId, before, 200);
       qc.setQueryData<ThreadTranscriptResponse>(["thread-transcript", threadId], (prev) => {
         if (!prev) return older;
+        if (prev.next_cursor < cursorAtFetch) return prev;
         const seen = new Set(prev.items.map((i) => i.id));
         const prepended = older.items.filter((i) => !seen.has(i.id));
         return {
