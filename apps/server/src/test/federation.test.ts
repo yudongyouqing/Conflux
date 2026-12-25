@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentThread } from "@conflux/shared";
 import { startHttpServer } from "../http/server.js";
-import { resetLiveEventBusForTest } from "../core/event-bus.js";
+import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
 import { isLoopbackAddress } from "../core/federation/types.js";
 import { resolveGitBinary } from "../core/git-worktree.js";
 
@@ -1466,6 +1466,779 @@ test("federation presence: stalled SSE handshakes time out and retry; healthy st
     if (prevHandshake === undefined) delete process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS;
     else process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS = prevHandshake;
     await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+// Shared scaffolding for the scripted-peer federation scenarios below: a
+// uniform thread fixture, the /api/federation/info responder, and a scripted
+// peer whose timeouts never trip long-lived SSE streams on slow CI runners.
+function mkFedThread(prefix: string, id: string): AgentThread {
+  const now = new Date().toISOString();
+  return {
+    id,
+    project_id: null,
+    name: `${prefix}-${id}`,
+    kind: "external",
+    runtime: "claude",
+    state: "idle",
+    approval_mode: "ask",
+    incoming_call_mode: "auto",
+    host: `${prefix}-node`,
+    workdir: `/tmp/${prefix}`,
+    worktree_path: null,
+    worktree_branch: null,
+    base_branch: null,
+    model: null,
+    instructions: null,
+    extra_env: null,
+    provider_thread_id: null,
+    active_turn_id: null,
+    pid: null,
+    parent_thread_id: null,
+    last_synced_context_id: 0,
+    last_seen_at: now,
+    heartbeat_at: now,
+    created_at: now,
+    updated_at: now,
+    live: true,
+  } as AgentThread;
+}
+
+function fedInfoBody(nodeId: string, hostname: string, port: number): string {
+  return JSON.stringify({
+    node_id: nodeId,
+    hostname,
+    platform: "linux",
+    version: "0.4.0",
+    port,
+    active_threads: 1,
+    locked_threads: 0,
+  });
+}
+
+async function startScriptedPeer(
+  mkHandler: (port: number) => import("node:http").RequestListener,
+): Promise<{ server: import("node:http").Server; base: string; port: number }> {
+  const scripted = createHttpServer();
+  await new Promise<void>((r) => scripted.listen(0, "127.0.0.1", r));
+  scripted.headersTimeout = 0;
+  scripted.requestTimeout = 0;
+  scripted.keepAliveTimeout = 30_000;
+  const port = (scripted.address() as { port: number }).port;
+  scripted.on("request", mkHandler(port));
+  return { server: scripted, base: `http://127.0.0.1:${port}`, port };
+}
+
+test("federation: an unterminated >2MB SSE frame overflows the buffer, disconnects cleanly, and reconnects", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-overflow-a-"));
+  const mkThread = (id: string) => mkFedThread("overflow", id);
+
+  // Only the FIRST SSE connection floods a >2MB unterminated frame, gated
+  // until the test has confirmed aggregation so the overflow hits a session
+  // with cached threads to protect; every later connection is well-behaved,
+  // proving the overflow disconnect is recoverable rather than wedged.
+  let sseOpens = 0;
+  let floodRes: import("node:http").ServerResponse | null = null;
+  let floodReleased = false;
+  const flood = `data: ${"x".repeat(Math.floor(2.2 * 1024 * 1024))}`;
+  const deliverFlood = () => {
+    try {
+      // No trailing \n\n: the aggregator's read buffer must hit its cap,
+      // abort the stream, and protect the cached threads.
+      floodRes?.write(flood);
+    } catch {
+      // response already gone
+    }
+  };
+  const releaseFlood = () => {
+    floodReleased = true;
+    deliverFlood();
+  };
+  const { server: scripted, base: scriptedBase } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("overflow-node-id", "overflow-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ seq: 1, threads: [mkThread("s-ov")] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      sseOpens += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      if (sseOpens === 1) {
+        floodRes = res;
+        if (floodReleased) deliverFlood();
+      }
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteThreadOnA = async (): Promise<AgentThread | undefined> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.find((t) => t.id.endsWith("::s-ov"));
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "overflow-node-id")?.connected);
+  };
+
+  // Durable evidence instead of polling the transient connected=false window:
+  // the disconnect announcement carries the thread in its protective state,
+  // and the callback runs synchronously with the disconnect itself.
+  const protectiveAnnouncements: AgentThread[] = [];
+  let announceAtSseOpens = 0;
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    const payload = ev.payload as Record<string, unknown> | undefined;
+    if (ev.type === "thread.updated" && payload?.action === "remote_disconnected") {
+      protectiveAnnouncements.push(payload.thread as AgentThread);
+      announceAtSseOpens = sseOpens;
+    }
+  });
+
+  try {
+    // 1. Healthy aggregate first, so the overflow has state to protect.
+    await until("overflow thread aggregated", async () => Boolean(await remoteThreadOnA()), 20_000);
+    assert.ok(await nodeConnected(), "node starts connected before the flood");
+
+    // 2. Release the flood on connection #1: the cap trips, the node is
+    //    announced offline with the protective lock, never OOMing.
+    releaseFlood();
+    await until("overflow announces the protective disconnect", () => protectiveAnnouncements.length >= 1);
+    assert.equal(announceAtSseOpens, 1, "the overflow tore down the first connection specifically");
+    const locked = protectiveAnnouncements[0];
+    assert.ok(locked.id.endsWith("::s-ov"), "the overflowed node's thread is the one protected");
+    assert.equal(locked.live, false);
+    assert.equal(locked.lock?.reason, "remote_disconnected");
+
+    // 3. Recovery: the reconnect ladder retries, connection #2 is clean, and
+    //    the fresh snapshot clears the protective state.
+    await until("overflow recovers on a clean stream", async () => {
+      const connected = await nodeConnected();
+      return connected && sseOpens >= 2;
+    }, 20_000);
+    const healed = await remoteThreadOnA();
+    assert.ok(healed, "thread re-aggregated after overflow recovery");
+    assert.notEqual(healed!.lock?.reason, "remote_disconnected", "protective lock clears on resync");
+  } finally {
+    unsubscribe();
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+test("federation: slow snapshots retry without tearing down the healthy SSE stream, then install with buffered frames", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  const prevSnapshotTimeout = process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = "400";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-slowretry-a-"));
+  const mkThread = (id: string) => mkFedThread("slowretry", id);
+
+  // The scripted peer keeps ONE SSE stream for the whole healthy phase. Its
+  // snapshot endpoint stalls the first two requests past the (400ms) timeout,
+  // then answers immediately — a slow DERP/Tailnet link that heals.
+  let snapshotRequests = 0;
+  let delayAllSnapshots = false;
+  const snapshotDelayMs = 1500;
+  let sseOpens = 0;
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const emit = (ev: Record<string, unknown>) => {
+    try {
+      sseRes?.write(`data: ${JSON.stringify(ev)}\n\n`);
+    } catch {
+      // response already gone
+    }
+  };
+  let onSseOpen: (() => void) | null = null;
+  const { server: scripted, base: scriptedBase } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("slowretry-node-id", "slowretry-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      snapshotRequests += 1;
+      const slow = snapshotRequests <= 2 || delayAllSnapshots;
+      // Fast answers carry a higher seq so the buffered live frame (seq 11)
+      // replays cleanly over the installed anchor.
+      const seq = slow ? 1 : 10;
+      const threads = [mkThread("s-slow")];
+      const delay = slow ? snapshotDelayMs : 0;
+      setTimeout(() => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ seq, threads }));
+      }, delay);
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      sseOpens += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      onSseOpen?.();
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  // The live frame must be emitted the moment the stream opens so it lands
+  // while the FIRST (doomed) snapshot is still in flight.
+  onSseOpen = () => {
+    emit({
+      id: 11,
+      type: "thread.updated",
+      thread_id: "s-live",
+      payload: { action: "presence_online", thread: mkThread("s-live") },
+    });
+  };
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads
+      .filter((t) => t.id.startsWith("remote::"))
+      .map((t) => t.remote_thread_id ?? t.id);
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "slowretry-node-id")?.connected);
+  };
+
+  try {
+    // 1. Two snapshot attempts have already timed out while the stream stayed
+    //    up: the node must still be connected over the SAME SSE connection.
+    await until("two slow snapshot attempts observed", async () => snapshotRequests >= 2, 20_000);
+    assert.ok(await nodeConnected(), "slow snapshots never tear down the healthy SSE stream");
+    assert.equal(sseOpens, 1, "no SSE reconnect while only the snapshot is slow");
+
+    // 2. The third attempt succeeds: the snapshot installs and the frame that
+    //    raced past every failed attempt replays over the anchor.
+    await until("retry installs the snapshot", async () =>
+      (await remoteIdsOnA()).includes("s-slow"),
+    );
+    await until("buffered live frame survives the retries", async () =>
+      (await remoteIdsOnA()).includes("s-live"),
+    );
+    assert.ok(snapshotRequests >= 3, "the install came from a bounded snapshot-only retry");
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(sseOpens, 1, "healthy stream is still the original connection");
+    assert.ok(await nodeConnected());
+
+    // 3. Persistently failing snapshots (stream healthy) eventually fall back
+    //    to the full reconnect: after the mid-flight SSE drop the fresh stream
+    //    burns through its snapshot retries and tears itself down.
+    delayAllSnapshots = true;
+    sseRes?.destroy();
+    sseRes = null;
+    await until("stream restart observed", async () => sseOpens >= 2, 20_000);
+    await until("persistent snapshot failures escalate to full reconnect", async () => sseOpens >= 3, 20_000);
+  } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    if (prevSnapshotTimeout === undefined) delete process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+    else process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = prevSnapshotTimeout;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+test("federation: repeated offline reconnect failures announce the disconnect once per outage", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-spam-a-"));
+  const mkThread = (id: string) => mkFedThread("spam", id);
+
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const { server: scripted, base: scriptedBase, port: scriptedPort } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("spam-node-id", "spam-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ seq: 1, threads: [mkThread("s-spam")] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteThreadOnA = async (): Promise<AgentThread | undefined> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.find((t) => t.id.endsWith("::s-spam"));
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "spam-node-id")?.connected);
+  };
+
+  // Count A's own offline announcements (the scripted peer never emits
+  // remote:: events, so filtering by thread/node is unambiguous).
+  const collected: Array<{ type: string; threadId: string | null; action: unknown; nodeId: unknown }> = [];
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    collected.push({
+      type: ev.type,
+      threadId: ev.thread_id ?? null,
+      action: (ev.payload as Record<string, unknown> | undefined)?.action,
+      nodeId: (ev.payload as Record<string, unknown> | undefined)?.node_id,
+    });
+  });
+
+  const darkWindowMs = 1_300;
+  const goDark = async () => {
+    sseRes?.destroy();
+    sseRes = null;
+    await new Promise<void>((r) => scripted.close(() => r()));
+    await new Promise((r) => setTimeout(r, darkWindowMs));
+  };
+  const relight = async () => {
+    await new Promise<void>((r) => scripted.listen(scriptedPort, "127.0.0.1", r));
+    await until("node reconnects after outage", nodeConnected, 20_000);
+    await until("thread is live again after outage", async () => {
+      const t = await remoteThreadOnA();
+      return Boolean(t && t.live !== false && t.lock?.reason !== "remote_disconnected");
+    });
+  };
+  const nodeDisconnectedCount = () =>
+    collected.filter(
+      (ev) => ev.type === "federation.updated" && ev.action === "node_disconnected" && ev.nodeId === "spam-node-id",
+    ).length;
+
+  try {
+    await until("spam guard thread aggregated", async () => Boolean(await remoteThreadOnA()), 20_000);
+    const remoteId = (await remoteThreadOnA())!.id;
+    const protectiveLockEvents = () =>
+      collected.filter((ev) => ev.type === "session.lock_changed" && ev.threadId === remoteId).length;
+    const remoteDisconnectedEvents = () =>
+      collected.filter(
+        (ev) => ev.type === "thread.updated" && ev.action === "remote_disconnected" && ev.threadId === remoteId,
+      ).length;
+
+    // 1. First outage: one announcement for the whole dark window, no matter
+    //    how many reconnect attempts fail inside it.
+    await goDark();
+    assert.equal(nodeDisconnectedCount(), 1, "exactly one node_disconnected per outage");
+    assert.equal(protectiveLockEvents(), 1, "exactly one protective lock event per outage");
+    assert.equal(remoteDisconnectedEvents(), 1, "exactly one remote_disconnected per outage");
+    assert.ok(!(await nodeConnected()), "node still offline inside the dark window");
+
+    // 2. The outage ends: the node returns, threads unlock, and the dedup
+    //    flag resets so the NEXT genuine outage can announce again.
+    await relight();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(nodeDisconnectedCount(), 1, "no extra announcements after recovery");
+
+    // 3. Second outage across several failed retries: again exactly one.
+    await goDark();
+    assert.equal(nodeDisconnectedCount(), 2, "a new outage announces again (flag was reset)");
+    assert.equal(protectiveLockEvents(), 2);
+    assert.equal(remoteDisconnectedEvents(), 2);
+  } finally {
+    unsubscribe();
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+test("federation: the SSE buffer cap env seam overrides the 2MB default", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  const prevCap = process.env.CONFLUX_FEDERATION_SSE_BUFFER_BYTES;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  process.env.CONFLUX_FEDERATION_SSE_BUFFER_BYTES = "65536";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-seamcap-a-"));
+  const mkThread = (id: string) => mkFedThread("seamcap", id);
+
+  // Same gated-flood shape as the default-cap test, but sized for the 64KB
+  // seam: 100KB unterminated must trip it.
+  let sseOpens = 0;
+  let floodRes: import("node:http").ServerResponse | null = null;
+  let floodReleased = false;
+  const flood = `data: ${"x".repeat(100 * 1024)}`;
+  const deliverFlood = () => {
+    try {
+      floodRes?.write(flood);
+    } catch {
+      // response already gone
+    }
+  };
+  const { server: scripted, base: scriptedBase } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("seamcap-node-id", "seamcap-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ seq: 1, threads: [mkThread("s-seam")] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      sseOpens += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      if (sseOpens === 1) {
+        floodRes = res;
+        if (floodReleased) deliverFlood();
+      }
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteThreadOnA = async (): Promise<AgentThread | undefined> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.find((t) => t.id.endsWith("::s-seam"));
+  };
+  const nodeConnected = async () => {
+    const res = (await fetch(`${baseA}/federation/nodes`)).json() as Promise<{
+      nodes: Array<{ node_id: string; connected: boolean }>;
+    }>;
+    return Boolean((await res).nodes.find((n) => n.node_id === "seamcap-node-id")?.connected);
+  };
+
+  const protectiveAnnouncements: AgentThread[] = [];
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    const payload = ev.payload as Record<string, unknown> | undefined;
+    if (ev.type === "thread.updated" && payload?.action === "remote_disconnected") {
+      protectiveAnnouncements.push(payload.thread as AgentThread);
+    }
+  });
+
+  try {
+    await until("seam thread aggregated", async () => Boolean(await remoteThreadOnA()), 20_000);
+    assert.ok(await nodeConnected(), "node starts connected before the flood");
+    floodReleased = true;
+    deliverFlood();
+    await until("small cap still trips on overflow", () => protectiveAnnouncements.length >= 1);
+    assert.equal(
+      protectiveAnnouncements[0].lock?.reason,
+      "remote_disconnected",
+      "the env-tuned cap protects cached threads",
+    );
+    await until("seam-cap node recovers", async () => (await nodeConnected()) && sseOpens >= 2, 20_000);
+  } finally {
+    unsubscribe();
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    if (prevCap === undefined) delete process.env.CONFLUX_FEDERATION_SSE_BUFFER_BYTES;
+    else process.env.CONFLUX_FEDERATION_SSE_BUFFER_BYTES = prevCap;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+test("federation: a snapshot landing after the stream died never revives the session", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  const prevSnapshotTimeout = process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "2000";
+  // Generous timeout: the in-flight snapshot must SUCCEED at the transport
+  // level and be discarded purely because its stream was torn down.
+  process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = "5000";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-latesnap-a-"));
+  const mkThread = (id: string) => mkFedThread("latesnap", id);
+
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const { server: scripted, base: scriptedBase } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("latesnap-node-id", "latesnap-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      // Every snapshot answers, but slowly: the first response outlives the
+      // SSE stream that requested it.
+      setTimeout(() => {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ seq: 1, threads: [mkThread("s-late")] }));
+      }, 1000);
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      sseRes = res;
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteThreadOnA = async (): Promise<AgentThread | undefined> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads.find((t) => t.id.endsWith("::s-late"));
+  };
+
+  // node_synced counts installs: without the liveness guard the late response
+  // installs once AND the real reconnect installs again (2); with the guard
+  // only the reconnect's install counts (1).
+  let nodeSyncedCount = 0;
+  const unsubscribe = subscribeLiveEvents((ev) => {
+    const payload = ev.payload as Record<string, unknown> | undefined;
+    if (ev.type === "federation.updated" && payload?.action === "node_synced" && payload?.node_id === "latesnap-node-id") {
+      nodeSyncedCount += 1;
+    }
+  });
+
+  try {
+    // Wait for the first SSE stream + its slow snapshot to be in flight, then
+    // kill the stream: the snapshot response arrives ~800ms later, while the
+    // 2000ms reconnect backoff keeps any new attach from claiming it.
+    await until("first stream open", () => sseRes !== null, 20_000);
+    await new Promise((r) => setTimeout(r, 200));
+    sseRes?.destroy();
+    sseRes = null;
+    // The reconnect at ~2s opens a fresh stream whose own (also slow)
+    // snapshot installs at ~3.3s. Waiting past that window before counting
+    // is what discriminates: WITHOUT the guard the late response installs at
+    // ~1s AND the reconnect installs again (2); WITH it only the reconnect
+    // ever installs (1).
+    await until("reconnected snapshot installs the thread", async () => Boolean(await remoteThreadOnA()), 20_000);
+    await new Promise((r) => setTimeout(r, 3500));
+    assert.equal(
+      nodeSyncedCount,
+      1,
+      "a snapshot that outlives its stream is discarded, not installed",
+    );
+  } finally {
+    unsubscribe();
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    if (prevSnapshotTimeout === undefined) delete process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+    else process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = prevSnapshotTimeout;
+    await appA.close();
+    await new Promise<void>((r) => scripted.close(() => r()));
+    try {
+      rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Windows handle lag; temp dirs are disposable.
+    }
+  }
+});
+
+test("federation: a failed framesDropped resync enters the retry ladder instead of wedging", async () => {
+  resetLiveEventBusForTest();
+  const prevBackoff = process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+  const prevSnapshotTimeout = process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+  process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = "200";
+  // Above request #1's 400ms delay so the FIRST snapshot installs (arming
+  // framesDropped), while the never-answering resync still times out.
+  process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = "1000";
+  const dataA = mkdtempSync(join(tmpdir(), "cfx-fed-resync-a-"));
+  const mkThread = (id: string) => mkFedThread("resync", id);
+
+  // 1001 identical upserts overflow the 1000-frame buffer while the first
+  // snapshot is still in flight, arming framesDropped for the install.
+  let snapshotRequests = 0;
+  let sseRes: import("node:http").ServerResponse | null = null;
+  const { server: scripted, base: scriptedBase } = await startScriptedPeer((port) => (req, res) => {
+    if (req.url?.startsWith("/api/federation/info")) {
+      res.setHeader("content-type", "application/json");
+      res.end(fedInfoBody("resync-node-id", "resync-node", port));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/threads")) {
+      snapshotRequests += 1;
+      if (snapshotRequests === 1) {
+        // Slow enough for the 1001 frames to overflow the buffer first.
+        setTimeout(() => {
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ seq: 1, threads: [mkThread("s-r1")] }));
+        }, 400);
+        return;
+      }
+      if (snapshotRequests === 2) {
+        // The resync itself fails: never answer, let the 300ms timeout bite.
+        return;
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ seq: 2, threads: [mkThread("s-r1"), mkThread("s-r2")] }));
+      return;
+    }
+    if (req.url?.startsWith("/api/federation/events")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": connected\n\n");
+      const frame = `data: ${JSON.stringify({
+        id: 3,
+        type: "thread.updated",
+        thread_id: "s-r2",
+        payload: { action: "presence_online", thread: mkThread("s-r2") },
+      })}\n\n`;
+      sseRes = res;
+      res.write(frame.repeat(1001));
+      return;
+    }
+    res.statusCode = 404;
+    res.end();
+  });
+
+  const portA = await getFreePort();
+  const baseA = `http://127.0.0.1:${portA}`;
+  const appA = await startHttpServer({
+    host: "127.0.0.1",
+    port: portA,
+    overrideDataDir: dataA,
+    federationOptions: {
+      enabled: true,
+      probeIntervalMs: 150,
+      manualPeers: [scriptedBase],
+      useTailscaleDetector: false,
+    },
+  });
+
+  const remoteIdsOnA = async (): Promise<string[]> => {
+    const res = (await fetch(`${baseA}/threads`)).json() as Promise<{ threads: AgentThread[] }>;
+    return (await res).threads
+      .filter((t) => t.id.startsWith("remote::"))
+      .map((t) => t.remote_thread_id ?? t.id);
+  };
+
+  try {
+    // 1. The first install lands (s-r1 from the snapshot; s-r2 via the
+    //    overflowed-but-replayed buffer) and arms the resync.
+    await until("first install lands", async () => (await remoteIdsOnA()).includes("s-r1"), 20_000);
+    await until("replayed overflow frame lands", async () => (await remoteIdsOnA()).includes("s-r2"));
+    // 2. The resync (request #2) fails; without the retry wiring nothing
+    //    would ever issue request #3 and the session would silently freeze.
+    await until("failed resync escalates into another retry", async () => snapshotRequests >= 3, 20_000);
+    // 3. The retry installs the authoritative pair and the session converges.
+    await until("resync retry installs both threads", async () => {
+      const ids = await remoteIdsOnA();
+      return ids.includes("s-r1") && ids.includes("s-r2");
+    });
+  } finally {
+    if (prevBackoff === undefined) delete process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS;
+    else process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS = prevBackoff;
+    if (prevSnapshotTimeout === undefined) delete process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS;
+    else process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS = prevSnapshotTimeout;
+    await appA.close();
+    sseRes?.end();
     await new Promise<void>((r) => scripted.close(() => r()));
     try {
       rmSync(dataA, { recursive: true, force: true, maxRetries: 3 });

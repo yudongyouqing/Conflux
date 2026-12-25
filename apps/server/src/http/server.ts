@@ -244,7 +244,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
     if (getToolRegistry() === toolRegistry) setToolRegistry(null);
-    await stopMicaBridge();
+    // Stop THIS server's bridge only: a co-hosted server's bridge must keep
+    // running (the registry is keyed per-DB for exactly that reason).
+    await stopMicaBridge(db);
     // Release the parked Claude spare process with everything else it holds.
     await disposePrewarmedClaude();
     await threadManager.shutdown();

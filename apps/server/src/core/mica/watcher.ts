@@ -1025,27 +1025,45 @@ export class MicaBridgeService {
   }
 }
 
-let bridgeService: MicaBridgeService | null = null;
+// Keyed per-DB (like the federation aggregator registry) so two servers in
+// one process — tests, tooling — each own their bridge: starting one must
+// never stop the other's, and closing one leaves the other intact.
+const bridgesByDb = new WeakMap<DB, MicaBridgeService>();
+let lastStarted: { db: DB; service: MicaBridgeService } | null = null;
 
 export function startMicaBridge(db: DB, opts: MicaBridgeOptions = {}): MicaBridgeService {
-  stopMicaBridgeSync();
-  bridgeService = new MicaBridgeService(db, opts);
-  bridgeService.ensureWatching();
-  return bridgeService;
-}
-
-export function getMicaBridge(): MicaBridgeService | null {
-  return bridgeService;
-}
-
-function stopMicaBridgeSync(): void {
-  const existing = bridgeService;
-  bridgeService = null;
+  const existing = bridgesByDb.get(db);
   if (existing) void existing.stop();
+  const service = new MicaBridgeService(db, opts);
+  bridgesByDb.set(db, service);
+  lastStarted = { db, service };
+  service.ensureWatching();
+  return service;
 }
 
-export async function stopMicaBridge(): Promise<void> {
-  const existing = bridgeService;
-  bridgeService = null;
-  if (existing) await existing.stop();
+/**
+ * The bridge owning one server's DB. The legacy no-arg form returns the most
+ * recently started instance for callers without a DB at hand; server-owned
+ * code paths should always pass their DB so co-hosted servers never share a
+ * bridge.
+ */
+export function getMicaBridge(db?: DB): MicaBridgeService | null {
+  if (db !== undefined) return bridgesByDb.get(db) ?? null;
+  return lastStarted?.service ?? null;
+}
+
+export async function stopMicaBridge(db?: DB): Promise<void> {
+  if (db !== undefined) {
+    const existing = bridgesByDb.get(db);
+    if (!existing) return;
+    bridgesByDb.delete(db);
+    if (lastStarted?.service === existing) lastStarted = null;
+    await existing.stop();
+    return;
+  }
+  const existing = lastStarted;
+  if (!existing) return;
+  lastStarted = null;
+  bridgesByDb.delete(existing.db);
+  await existing.service.stop();
 }
