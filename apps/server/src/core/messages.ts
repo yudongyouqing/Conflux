@@ -790,7 +790,96 @@ export function recordRemoteDelegationEdge(
     thread_id: input.to_thread,
     payload: { phase: "asked", message: msg },
   });
+  // The remote worker's terminal signal can win the race against this local
+  // insert (a fast remote turn settles while the create-response is still in
+  // flight): consume the aggregator's buffered verdict so the fresh edge can
+  // never strand as permanently pending. The optional call keeps older
+  // aggregator shapes (and test seams) that predate the verdict buffer.
+  const verdict = getFederationAggregator(db)?.takeRemoteDelegationVerdict?.(input.to_thread);
+  if (verdict) {
+    terminalizeRemoteDelegationMessages(db, input.to_thread, {
+      status: verdict.status,
+      reply: verdict.reply,
+    });
+  }
   return msg;
+}
+
+/**
+ * Terminal outcome of a remote delegation edge — the contract between the
+ * federation aggregator (which produces verdicts from remote lifecycle
+ * signals) and `terminalizeRemoteDelegationMessages` (which persists them).
+ */
+export type RemoteDelegationStatus = "replied" | "failed" | "cancelled";
+
+/** Concise fallback reply for a remote delegation edge that settles without a worker summary. */
+function remoteDelegationFallbackReply(status: RemoteDelegationStatus): string {
+  if (status === "failed") return "远程委派任务失败：未知错误";
+  if (status === "cancelled") return "远程委派任务已取消";
+  return "（远程委派任务完成，无文本输出）";
+}
+
+/**
+ * Terminalize the local `pending`/`seen` remote delegation edges pointing at
+ * `toThread` (`remote::<node>::<worker>`) once that remote worker completed,
+ * stopped, or failed. Matches ONLY message rows created by
+ * `recordRemoteDelegationEdge` (`remote_node_id` set, `remote_message_id`
+ * NULL, `del_*` trace), so regular cross-machine `ask_peer` mirrors — which
+ * carry the peer's own message id and settle via `syncMirroredRemoteMessage`
+ * — and any already-terminal row are never touched. A failed outcome persists
+ * as `replied` with a failure summary, exactly like the local
+ * `terminalizeDelegationMessage` flow (`failed` is not a legal MessageStatus
+ * anywhere in the UI).
+ */
+export function terminalizeRemoteDelegationMessages(
+  db: DB,
+  toThread: string,
+  input: { status: RemoteDelegationStatus; reply?: string | null },
+): Message[] {
+  const trimmedReply = typeof input.reply === "string" ? input.reply.trim() : "";
+  const reply = trimmedReply ? trimmedReply.slice(0, 2000) : remoteDelegationFallbackReply(input.status);
+  const msgStatus: Message["status"] = input.status === "cancelled" ? "cancelled" : "replied";
+  const now = nowIso();
+  const rows = db
+    .prepare(
+      `SELECT id, edge_id FROM messages
+       WHERE to_thread = ? AND remote_node_id IS NOT NULL AND remote_message_id IS NULL
+         AND trace_id LIKE 'del\\_%' ESCAPE '\\'
+         AND status IN ('pending', 'seen')`,
+    )
+    .all(toThread) as Array<{ id: number; edge_id: number | null }>;
+  if (rows.length === 0) return [];
+
+  const settled: Message[] = [];
+  db.transaction(() => {
+    const settle = db.prepare(
+      `UPDATE messages SET status = ?, reply = ?, replied_at = ?
+       WHERE id = ? AND status IN ('pending', 'seen')`,
+    );
+    const touchEdge = db.prepare(`UPDATE edges SET last_interact_at = ? WHERE rowid = ?`);
+    for (const row of rows) {
+      const res = settle.run(msgStatus, reply, now, row.id);
+      if (res.changes === 0) continue;
+      const updated = getMessage(db, row.id);
+      if (!updated) continue;
+      if (row.edge_id != null) touchEdge.run(now, row.edge_id);
+      settled.push(updated);
+    }
+  }).immediate();
+
+  for (const updated of settled) {
+    notifyMessageWaiters(updated);
+    const sender =
+      updated.from_session === WEB_CONSOLE_ID ? null : getThread(db, updated.from_session);
+    publishLiveEvent({
+      type: "peer.message",
+      project_id: sender?.project_id ?? null,
+      thread_id: toThread,
+      room_id: updated.room_id,
+      payload: { phase: msgStatus, message: updated },
+    });
+  }
+  return settled;
 }
 
 export async function approvePendingCall(
