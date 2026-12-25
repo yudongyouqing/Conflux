@@ -1,6 +1,5 @@
 import {
   WEB_CONSOLE_ID,
-  type AgentTemplate,
   type AgentThread,
   type ApprovalDecision,
   type ApprovalMode,
@@ -36,7 +35,6 @@ import {
   type RuntimePrewarmResponse,
   type ManagedDeliveryMode,
   type Message,
-  type MicaBadgeState,
   type PromptAttachment,
   type PromptAttachmentMimeType,
   type MicaDomainInfo,
@@ -73,8 +71,6 @@ import {
   type UpdatePluginSettingsRequest,
   type UpdatePluginThemeRequest,
   type UpdatePluginThemeResponse,
-  type Room,
-  type RoomTask,
   type RuntimeId,
   type RuntimeSettings,
   type SkillContentResponse,
@@ -91,7 +87,6 @@ import {
   type PendingToolApproval,
   type ToolPolicyUpdateRequest,
   type ToolPolicyUpdateResponse,
-  type ThreadApproval,
   type ThreadAgentsResponse,
   type ThreadBackgroundTasksResponse,
   type ThreadCompactResponse,
@@ -148,9 +143,6 @@ import {
   type SubagentMessagesResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
-  type WorkflowDefinition,
-  type WorkflowRun,
-  type WorkflowStepDefinition,
   type WorkspaceCreateMode,
   type WorkspaceFileContent,
   type WorkspaceFileEntry,
@@ -362,19 +354,11 @@ export const api = {
     }),
 
   // Projects
-  listProjects: () => request<{ projects: Project[] }>("/projects"),
   listDiscoveredProjects: () =>
     request<{ projects: DiscoveredProjectCandidate[] }>("/projects/discovered"),
   createProject: (body: { root_path: string; name?: string }) =>
     request<{ project: Project }>("/projects", { method: "POST", body: JSON.stringify(body) }),
   deleteProject: (id: number) => request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
-  searchProjectFiles: (projectId: number, q: string) =>
-    request<{ files: ProjectFileMatch[] }>(
-      `/projects/${projectId}/files?q=${encodeURIComponent(q)}&limit=25`,
-    ),
-
-  // Templates (legacy compatibility)
-  listTemplates: () => request<{ templates: AgentTemplate[] }>("/templates"),
 
   // Agent Threads (Workspaces)
   createThread: (body: {
@@ -686,10 +670,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listPendingApprovals: (roomId?: number) =>
-    request<{ approvals: ThreadApproval[] }>(
-      `/approvals/pending${roomId !== undefined ? `?room_id=${roomId}` : ""}`,
-    ),
   rollbackCheckpoint: (threadId: string, checkpointId: number) =>
     request<{ ok: boolean; checkpoint_id: number }>(
       `/threads/${threadId}/checkpoints/${checkpointId}/rollback`,
@@ -905,7 +885,6 @@ export const api = {
 
   // Mica external terminal bridge
   getMicaStatus: () => request<MicaStatusResponse>("/mica/status"),
-  listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
   listMicaDomains: () => request<{ running: boolean; domains: MicaDomainInfo[] }>("/mica/domains"),
   reconnectMicaDomain: (domain_id: string) =>
     request<{ domain: MicaDomainInfo }>("/mica/domains/reconnect", {
@@ -983,36 +962,8 @@ export const api = {
       `/threads/${threadId}/mica/read${qs.toString() ? `?${qs.toString()}` : ""}`,
     );
   },
-  setMicaBadge: (
-    threadId: string,
-    body: { state: MicaBadgeState; text?: string; sticky?: boolean },
-  ) =>
-    request<{ ok: boolean }>(`/threads/${threadId}/mica/badge`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
 
-  // Legacy room/context/workflow endpoints kept typed for non-breaking migration
-  createRoom: (body: { name: string; description?: string; project_id?: number | null; members?: string[] }) =>
-    request<{ room: Room }>("/rooms", { method: "POST", body: JSON.stringify(body) }),
-  getRoomDetail: (roomId: number) =>
-    request<{ room: Room; tasks: RoomTask[]; messages: Message[]; pending_approvals: ThreadApproval[] }>(
-      `/rooms/${roomId}`,
-    ),
-  deleteRoom: (roomId: number) => request<{ ok: boolean }>(`/rooms/${roomId}`, { method: "DELETE" }),
-  joinRoom: (roomId: number, thread_id: string) =>
-    request<{ room: Room }>(`/rooms/${roomId}/join`, { method: "POST", body: JSON.stringify({ thread_id }) }),
-  summonRoom: (roomId: number, body: { executor_thread_id: string; prompt: string; delivery_mode?: ManagedDeliveryMode }) =>
-    request<{ task: RoomTask; message_id: number; delivered: boolean; delivery_method: string }>(
-      `/rooms/${roomId}/summon`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  broadcastRoom: (roomId: number, prompt: string) =>
-    request<{
-      room_id: number;
-      dispatched: Array<{ thread_id: string; task_id: number }>;
-      failed?: Array<{ thread_id: string; error: string }>;
-    }>(`/rooms/${roomId}/broadcast`, { method: "POST", body: JSON.stringify({ prompt }) }),
+  // Shared context entries & cross-thread handoff
   queryContext: (opts: { project_id?: number; room_id?: number; query?: string } = {}) => {
     const qs = new URLSearchParams();
     if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
@@ -1033,25 +984,6 @@ export const api = {
     id: number,
     body: { title?: string; content?: string; pinned?: boolean; kind?: ContextKind; expected_version?: number },
   ) => request<{ entry: ContextEntry }>(`/context/${id}`, { method: "PUT", body: JSON.stringify(body) }),
-  deleteContext: (id: number) => request<{ ok: boolean }>(`/context/${id}`, { method: "DELETE" }),
-  createWorkflow: (body: {
-    name: string;
-    description?: string | null;
-    project_id?: number | null;
-    room_id?: number | null;
-    steps: WorkflowStepDefinition[];
-  }) => request<{ workflow: WorkflowDefinition }>("/workflows", { method: "POST", body: JSON.stringify(body) }),
-  deleteWorkflow: (id: number) => request<{ ok: boolean }>(`/workflows/${id}`, { method: "DELETE" }),
-  listWorkflowRuns: (opts: { project_id?: number; workflow_id?: number } = {}) => {
-    const qs = new URLSearchParams();
-    if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
-    if (opts.workflow_id !== undefined) qs.set("workflow_id", String(opts.workflow_id));
-    return request<{ runs: WorkflowRun[] }>(`/workflow-runs${qs.toString() ? `?${qs}` : ""}`);
-  },
-  startWorkflowRun: (workflowId: number, body: { input?: string; project_id?: number | null; room_id?: number | null }) =>
-    request<{ run: WorkflowRun }>(`/workflows/${workflowId}/runs`, { method: "POST", body: JSON.stringify(body) }),
-  approveWorkflowStep: (stepId: number, body: { approved: boolean; comment?: string }) =>
-    request<{ run: WorkflowRun }>(`/workflow-steps/${stepId}/approve`, { method: "POST", body: JSON.stringify(body) }),
   handoffContext: (body: {
     from_thread: string;
     to_thread: string;

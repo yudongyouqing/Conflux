@@ -10,7 +10,6 @@ import type {
   PluginViewInfo,
   PluginViewRenderResponse,
   PluginViewsResponse,
-  WorkflowDefinition,
 } from "@conflux/shared";
 
 const dom = new JSDOM("<!doctype html><html><head></head><body><div id=\"root\"></div></body></html>", {
@@ -40,7 +39,6 @@ const { PluginViewRenderer, PluginViewErrorBoundary } = await import(
   "../src/components/PluginViewRenderer.tsx"
 );
 const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
-const { WorkflowView } = await import("../src/components/WorkflowView.tsx");
 const { PluginsView } = await import("../src/components/PluginsView.tsx");
 
 const originalFetch = globalThis.fetch;
@@ -423,190 +421,6 @@ describe("CommandPalette plugin commands", () => {
         view.getByTestId("palette-plugin-command-notice").textContent ?? "",
         /octo\/demo 共 2 条/,
       );
-    });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// WorkflowView tool steps
-// ---------------------------------------------------------------------------
-
-describe("WorkflowView tool steps", () => {
-  const workflows: WorkflowDefinition[] = [
-    {
-      id: 11,
-      name: "工具链工作流",
-      description: null,
-      project_id: null,
-      room_id: null,
-      created_at: "2026-12-15T00:00:00Z",
-      updated_at: "2026-12-15T00:00:00Z",
-      steps: [
-        {
-          key: "ls",
-          title: "列目录",
-          kind: "tool",
-          depends_on: [],
-          target_thread_id: null,
-          prompt_template: "",
-          include_handoff: false,
-          tool_name: "conflux.workspace.list_files",
-          tool_input_json: "{}",
-        },
-        {
-          key: "report",
-          title: "汇总",
-          kind: "agent",
-          depends_on: ["ls"],
-          target_thread_id: "thr-1",
-          prompt_template: "上游输出：{{steps.ls.output}}",
-          include_handoff: false,
-        },
-      ],
-    },
-  ];
-
-  function runsResponse() {
-    return {
-      runs: [
-        {
-          id: 21,
-          workflow_id: 11,
-          workflow_name: "工具链工作流",
-          project_id: null,
-          room_id: null,
-          status: "completed",
-          input: "hello wf",
-          initiated_by: "web-console",
-          created_at: "2026-12-15T00:00:00Z",
-          updated_at: "2026-12-15T00:00:00Z",
-          completed_at: "2026-12-15T00:00:00Z",
-          steps: [
-            {
-              id: 31,
-              run_id: 21,
-              step_key: "ls",
-              title: "列目录",
-              kind: "tool",
-              depends_on: [],
-              target_thread_id: null,
-              prompt_template: "",
-              include_handoff: false,
-              status: "done",
-              message_id: null,
-              output: '{"entries":[{"name":"hello.txt"}],"count":1}',
-              error: null,
-              started_at: null,
-              completed_at: null,
-              tool_name: "conflux.workspace.list_files",
-              tool_input_json: "{}",
-            },
-            {
-              id: 32,
-              run_id: 21,
-              step_key: "report",
-              title: "汇总",
-              kind: "agent",
-              depends_on: ["ls"],
-              target_thread_id: "thr-1",
-              prompt_template: "上游输出：{{steps.ls.output}}",
-              include_handoff: false,
-              status: "done",
-              message_id: null,
-              output: "汇总完成",
-              error: null,
-              started_at: null,
-              completed_at: null,
-              tool_name: null,
-              tool_input_json: null,
-            },
-          ],
-        },
-      ],
-    };
-  }
-
-  it("renders tool step kind with its tool name in existing runs", async () => {
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url.includes("/workflow-runs")) return jsonRes(runsResponse());
-      return jsonRes({});
-    }) as typeof fetch;
-
-    const view = render(
-      withQueryClient(
-        React.createElement(WorkflowView, {
-          projectId: null,
-          workflows,
-          allThreads: [] as AgentThread[],
-          onSelectThread: () => {},
-        }),
-      ),
-    );
-
-    await waitFor(() => {
-      assert.ok(view.getByTestId("workflow-run-21"));
-    });
-    assert.match(
-      view.getByTestId("workflow-run-tool-name-ls").textContent ?? "",
-      /conflux\.workspace\.list_files/,
-    );
-  });
-
-  it("creates tool steps from the builder with tool_name and tool_input_json", async () => {
-    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const method = init?.method ?? "GET";
-      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-      calls.push({ method, url, body });
-      if (url.includes("/workflow-runs")) return jsonRes({ runs: [] });
-      if (url.endsWith("/workflows") && method === "POST") {
-        return jsonRes({ workflow: { ...workflows[0], id: 99, steps: body.steps } }, 201);
-      }
-      return jsonRes({});
-    }) as typeof fetch;
-
-    const view = render(
-      withQueryClient(
-        React.createElement(WorkflowView, {
-          projectId: null,
-          workflows,
-          allThreads: [] as AgentThread[],
-          onSelectThread: () => {},
-        }),
-      ),
-    );
-
-    fireEvent.click(view.getByTestId("new-workflow-btn"));
-    const form = view.getByTestId("workflow-builder-form");
-    assert.ok(form);
-
-    // Switch step 0 to a tool step: tool fields replace thread selection.
-    const kindSelect = form.querySelectorAll("select")[0] as HTMLSelectElement;
-    fireEvent.change(kindSelect, { target: { value: "tool" } });
-    const toolNameInput = await waitFor(() =>
-      view.getByTestId("workflow-step-tool-name-0"),
-    ) as HTMLInputElement;
-    fireEvent.change(toolNameInput, { target: { value: "test.wf.echo" } });
-    fireEvent.change(view.getByTestId("workflow-step-tool-input-0"), {
-      target: { value: '{"text": "{{input}}"}' },
-    });
-
-    // The first text input in the builder is the workflow name (required).
-    const nameInput = form.querySelector("input") as HTMLInputElement;
-    fireEvent.change(nameInput, { target: { value: "工具步骤工作流" } });
-    fireEvent.submit(form);
-
-    await waitFor(() => {
-      const created = calls.find((c) => c.method === "POST" && c.url.endsWith("/workflows"));
-      assert.ok(created, "builder submitted the workflow");
-      const steps = (created.body as { steps?: Array<Record<string, unknown>> }).steps ?? [];
-      const toolStep = steps.find((s) => s.key === "plan") ?? steps[0];
-      assert.equal(toolStep.kind, "tool");
-      assert.equal(toolStep.tool_name, "test.wf.echo");
-      assert.equal(toolStep.tool_input_json, '{"text": "{{input}}"}');
-      assert.equal(toolStep.target_thread_id, null);
     });
   });
 });

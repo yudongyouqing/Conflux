@@ -1177,10 +1177,7 @@ export default function App() {
         delete next[threadId];
         return next;
       });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
-        qc.invalidateQueries({ queryKey: ["archive-sessions"] }),
-      ]);
+      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
     },
     [qc],
   );

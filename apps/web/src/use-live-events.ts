@@ -330,13 +330,12 @@ export function applyLiveEventToCache(
           prev ? { ...prev, threads: prev.threads.filter((t) => t.id !== tid) } : prev,
         );
         qc.setQueryData<Graph>(["graph"], (prev) => removeThreadFromGraph(prev, tid));
-        scheduleInvalidate(["archive-sessions"]);
         break;
       }
 
       if (action === "imported") {
         // Re-import resurrects a soft-dismissed session: refresh the curated
-        // tree and the archive modal (already_imported flips back to true).
+        // tree (the archive modal refetches imperatively when reopened).
         if (incoming) {
           const hasTree = qc.getQueryData<WorkspaceTreeResponse>(["workspace-tree"]) !== undefined;
           if (hasTree) {
@@ -349,7 +348,6 @@ export function applyLiveEventToCache(
         } else {
           scheduleInvalidate(["workspace-tree"]);
         }
-        scheduleInvalidate(["archive-sessions"]);
         break;
       }
 
@@ -402,9 +400,6 @@ export function applyLiveEventToCache(
         qc.setQueryData<ThreadDetailResponse>(["thread-detail", incoming.id], (prev) =>
           prev ? { ...prev, thread: { ...prev.thread, ...incoming } } : prev,
         );
-        if (parsed.payload.action === "archived" || parsed.payload.action === "unarchived") {
-          scheduleInvalidate(["archived-threads"]);
-        }
 
         const currentGraph = qc.getQueryData<Graph>(["graph"]);
         if (currentGraph) {
@@ -517,19 +512,6 @@ export function applyLiveEventToCache(
       }
       break;
 
-    case "room.message":
-    case "room.task":
-      scheduleInvalidate(["workspace-tree"]);
-      if (parsed.room_id) {
-        scheduleInvalidate(["room-detail", parsed.room_id]);
-      }
-      break;
-
-    case "workflow.updated":
-      scheduleInvalidate(["workspace-tree"]);
-      scheduleInvalidate(["workflow-runs"]);
-      break;
-
     case "context.updated":
       scheduleInvalidate(["context"]);
       break;
@@ -622,6 +604,11 @@ export function applyLiveEventToCache(
       scheduleInvalidate(["tool-approvals"]);
       scheduleInvalidate(["tool-invocations"]);
       break;
+
+    // Intentionally unhandled: `room.message` / `room.task` / `workflow.updated`
+    // only fed the since-removed rooms/workflows views; the MCP/CLI
+    // collaboration engine keeps running server-side, and the thread-level
+    // effects of room tasks still arrive as thread.*/approval.* events above.
   }
 }
 

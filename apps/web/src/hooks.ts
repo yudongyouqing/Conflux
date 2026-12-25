@@ -292,7 +292,7 @@ export function applyMicaScreenFrame(prevText: string, frame: MicaScreenFrame): 
     : combined;
 }
 
-export interface MicaLiveScreenState {
+interface MicaLiveScreenState {
   paneId: number | null;
   text: string;
   cols: number | null;
@@ -420,30 +420,11 @@ export function useMicaSnapshot(threadId: string | null, active: boolean) {
   });
 }
 
-export function useRoomDetail(roomId: number | null) {
-  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
-  return useQuery({
-    queryKey: ["room-detail", roomId],
-    queryFn: () => api.getRoomDetail(roomId!),
-    enabled: roomId !== null,
-    refetchInterval,
-  });
-}
-
 export function useContextEntries(opts: { project_id?: number; room_id?: number }) {
   return useQuery({
     queryKey: ["context", opts.project_id ?? null, opts.room_id ?? null],
     queryFn: () => api.queryContext(opts),
     enabled: opts.project_id !== undefined || opts.room_id !== undefined,
-  });
-}
-
-export function useWorkflowRuns(workflowId?: number) {
-  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
-  return useQuery({
-    queryKey: ["workflow-runs", workflowId ?? "all"],
-    queryFn: () => api.listWorkflowRuns(workflowId ? { workflow_id: workflowId } : {}),
-    refetchInterval,
   });
 }
 
@@ -454,14 +435,6 @@ export function useGraph(enabled = true) {
     queryFn: api.getGraph,
     enabled,
     refetchInterval,
-  });
-}
-
-export function useTemplates() {
-  return useQuery({
-    queryKey: ["templates"],
-    queryFn: api.listTemplates,
-    staleTime: 30_000,
   });
 }
 
@@ -489,14 +462,6 @@ export function useTakeoverSettings() {
     queryKey: ["takeover-settings"],
     queryFn: api.getTakeoverSettings,
     staleTime: 30_000,
-  });
-}
-
-export function useArchiveSearch(q: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ["archive-sessions", q],
-    queryFn: () => api.searchArchiveSessions(q),
-    enabled,
   });
 }
 
@@ -715,50 +680,3 @@ export function usePluginViewModel(
   });
 }
 
-export function useInvalidateWorkspace() {
-  const qc = useQueryClient();
-  return () => {
-    void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-    void qc.invalidateQueries({ queryKey: ["graph"] });
-    void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
-  };
-}
-
-export function useCreateProject() {
-  const invalidate = useInvalidateWorkspace();
-  return useMutation({
-    mutationFn: api.createProject,
-    onSuccess: invalidate,
-  });
-}
-
-export function useCreateThread() {
-  const invalidate = useInvalidateWorkspace();
-  return useMutation({
-    mutationFn: api.createThread,
-    onSuccess: invalidate,
-  });
-}
-
-export function useResolveApproval() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (vars: {
-      threadId: string;
-      approvalId: number;
-      decision: "accept" | "decline" | "cancel";
-      option_id?: string;
-      answers?: Record<string, string | string[]>;
-    }) =>
-      api.resolveApproval(vars.threadId, vars.approvalId, {
-        decision: vars.decision,
-        option_id: vars.option_id,
-        answers: vars.answers,
-      }),
-    onSuccess: (_data, vars) => {
-      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-      void qc.invalidateQueries({ queryKey: ["thread-detail", vars.threadId] });
-      void qc.invalidateQueries({ queryKey: ["thread-events", vars.threadId] });
-    },
-  });
-}
