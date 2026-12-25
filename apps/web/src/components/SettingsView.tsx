@@ -274,6 +274,10 @@ export function SettingsView({
   const [resetAllOpen, setResetAllOpen] = useState(false);
   const [resetAllBusy, setResetAllBusy] = useState(false);
   const [resetAllError, setResetAllError] = useState<string | null>(null);
+  // Partial-failure state: DB tables wiped, but some dataDir entries were
+  // locked (EBUSY/EPERM) and survived. The reload is held back until the
+  // user acknowledges — auto-reloading would hide the warning entirely.
+  const [resetAllFailedPaths, setResetAllFailedPaths] = useState<string[] | null>(null);
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
   const networkQuery = useNetworkInfo();
@@ -950,11 +954,27 @@ export function SettingsView({
     }
   };
 
+  const closeResetAllDialog = () => {
+    if (resetAllBusy) return;
+    setResetAllOpen(false);
+    setResetAllFailedPaths(null);
+  };
+
+  const reloadAfterResetAll = () => {
+    setResetAllFailedPaths(null);
+    setResetAllOpen(false);
+    if (onAfterResetAll) {
+      onAfterResetAll();
+    } else {
+      window.location.reload();
+    }
+  };
+
   const handleConfirmResetAll = async () => {
     setResetAllBusy(true);
     setResetAllError(null);
     try {
-      await api.resetAllSettingsAndStorage();
+      const res = await api.resetAllSettingsAndStorage();
       try {
         window.localStorage.clear();
       } catch {
@@ -972,12 +992,14 @@ export function SettingsView({
       } catch {
         /* ignore non-desktop environment */
       }
-      setResetAllOpen(false);
-      if (onAfterResetAll) {
-        onAfterResetAll();
-      } else {
-        window.location.reload();
+      if (res.failed_paths && res.failed_paths.length > 0) {
+        // Tables and browser storage are already wiped; only locked files
+        // remain. Keep the dialog open with a manual reload so the leftover
+        // is acknowledged instead of being reloaded away silently.
+        setResetAllFailedPaths(res.failed_paths);
+        return;
       }
+      reloadAfterResetAll();
     } catch (err) {
       setResetAllError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2711,6 +2733,7 @@ export function SettingsView({
                   data-testid="settings-reset-all-btn"
                   onClick={() => {
                     setResetAllError(null);
+                    setResetAllFailedPaths(null);
                     setResetAllOpen(true);
                   }}
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-danger/40 bg-danger-soft px-3 text-xs font-medium text-danger transition-colors hover:bg-danger/15"
@@ -2725,52 +2748,94 @@ export function SettingsView({
 
         <ModalShell
           open={resetAllOpen}
-          onClose={() => {
-            if (!resetAllBusy) setResetAllOpen(false);
-          }}
+          onClose={closeResetAllDialog}
           testId="settings-reset-all-dialog"
           ariaLabel="确认清空全部设置与本地存储"
           dismissible={!resetAllBusy}
           panelClassName="w-full max-w-md rounded-2xl border border-line-strong p-5 space-y-4"
         >
-          <div className="space-y-1.5">
-            <h2 className="m-0 text-sm font-semibold text-ink">确认清空全部设置与本地存储？</h2>
-            <p className="m-0 text-xs leading-relaxed text-ink-muted">
-              将停止正在运行的托管会话，并永久清空 Conflux 本地数据库、附件、自定义背景、插件密钥与界面偏好设置。项目源码和外部 CLI 原始记录不会被改动。
-            </p>
-          </div>
+          {resetAllFailedPaths ? (
+            <>
+              <div className="space-y-1.5">
+                <h2 className="m-0 text-sm font-semibold text-ink">设置与记录已清空</h2>
+                <p className="m-0 text-xs leading-relaxed text-ink-muted">
+                  但有本地文件被其他程序占用，未能删除。
+                </p>
+              </div>
+              <div
+                role="alert"
+                data-testid="settings-reset-all-partial-warning"
+                className="space-y-1 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+              >
+                <div className="font-medium">未能删除的文件（{resetAllFailedPaths.length} 项）</div>
+                <div className="break-all font-mono leading-relaxed">
+                  {resetAllFailedPaths.join("、")}
+                </div>
+                <div className="leading-relaxed text-ink-muted">
+                  关闭占用它的程序后可重新清空，或刷新页面继续使用。
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="settings-reset-all-stay-btn"
+                  onClick={closeResetAllDialog}
+                  className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  留在此页
+                </button>
+                <button
+                  type="button"
+                  data-testid="settings-reset-all-reload-btn"
+                  onClick={reloadAfterResetAll}
+                  className="inline-flex h-8 items-center rounded-md bg-accent px-3 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep"
+                >
+                  刷新页面
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="space-y-1.5">
+                <h2 className="m-0 text-sm font-semibold text-ink">确认清空全部设置与本地存储？</h2>
+                <p className="m-0 text-xs leading-relaxed text-ink-muted">
+                  将停止正在运行的托管会话，并永久清空 Conflux 本地数据库、附件、自定义背景、插件密钥与界面偏好设置。项目源码和外部 CLI 原始记录不会被改动。
+                </p>
+              </div>
 
-          {resetAllError && (
-            <div
-              role="alert"
-              data-testid="settings-reset-all-error"
-              className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
-            >
-              清空失败：{resetAllError}
-            </div>
+              {resetAllError && (
+                <div
+                  role="alert"
+                  data-testid="settings-reset-all-error"
+                  className="rounded-lg border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger"
+                >
+                  清空失败：{resetAllError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="settings-reset-all-cancel-btn"
+                  disabled={resetAllBusy}
+                  onClick={closeResetAllDialog}
+                  className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="settings-reset-all-confirm-btn"
+                  disabled={resetAllBusy}
+                  onClick={() => void handleConfirmResetAll()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-danger/50 bg-danger-soft px-3 text-xs font-semibold text-danger transition-colors hover:bg-danger/20 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{resetAllBusy ? "清空中…" : "确认清空并重载"}</span>
+                </button>
+              </div>
+            </>
           )}
-
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              data-testid="settings-reset-all-cancel-btn"
-              disabled={resetAllBusy}
-              onClick={() => setResetAllOpen(false)}
-              className="inline-flex h-8 items-center rounded-md border border-line-strong bg-elev px-3 text-xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-50"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="settings-reset-all-confirm-btn"
-              disabled={resetAllBusy}
-              onClick={() => void handleConfirmResetAll()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-danger/50 bg-danger-soft px-3 text-xs font-semibold text-danger transition-colors hover:bg-danger/20 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>{resetAllBusy ? "清空中…" : "确认清空并重载"}</span>
-            </button>
-          </div>
         </ModalShell>
 
         {/* Unified Floating Frosted Unsaved-Changes Bar */}
