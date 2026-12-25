@@ -535,8 +535,66 @@ export function openDb(config: Config): DB {
   db.pragma("foreign_keys = ON");
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
 
-  const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
-  if (current < SCHEMA_VERSION) {
+  const initialVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+  if (initialVersion > SCHEMA_VERSION) {
+    // Never open a newer database with an older binary: the schema below it
+    // may have shapes we cannot read, so surface a clear upgrade-required
+    // error instead of crashing later on missing/renamed structures. Close
+    // the handle first so callers (and tests on Windows) never keep the file
+    // locked by a dead connection.
+    db.close();
+    throw new Error(
+      `数据目录由更新版本的 Conflux 创建（schema v${initialVersion} > 当前支持 v${SCHEMA_VERSION}），请升级 Conflux 后重试`,
+    );
+  }
+  if (initialVersion < SCHEMA_VERSION) {
+    // The whole upgrade runs as one BEGIN IMMEDIATE transaction: two
+    // processes opening an older DB simultaneously (desktop server + stdio
+    // `conflux mcp`) serialize on the write lock instead of racing ALTER
+    // TABLE into `duplicate column name` crashes, and a crash mid-upgrade
+    // rolls back to the intact old schema instead of a half-migrated one.
+    try {
+      db.exec(`BEGIN IMMEDIATE`);
+      // Re-read AFTER acquiring the write lock: a concurrent process may
+      // have completed the same migration while we waited — for this run
+      // the block below is a no-op then.
+      const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+      if (current < SCHEMA_VERSION) {
+        runSchemaMigrations(db, config);
+      }
+      db.exec(`COMMIT`);
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK`);
+      } catch (rollbackErr) {
+        const rollbackMessage =
+          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        if (!/no transaction is active/i.test(rollbackMessage)) {
+          // A ROLLBACK that failed for a real reason (BUSY/IOERR) leaves an
+          // open write transaction behind — never swallow that silently.
+          logger.error({ err: rollbackErr, dbPath: config.dbPath }, "db migration rollback failed");
+          db.close();
+          const original = err instanceof Error ? err.message : String(err);
+          throw new Error(`${original}；此外迁移回滚失败：${rollbackMessage}`, {
+            cause: rollbackErr,
+          });
+        }
+        // The transaction was already closed (e.g. the failure was the
+        // COMMIT itself, or BEGIN never acquired the lock).
+      }
+      logger.error({ err, dbPath: config.dbPath }, "db migration failed");
+      db.close();
+      throw err;
+    }
+  }
+
+  scheduleWalCheckpoint(db, config.dbPath);
+  return db;
+}
+
+function runSchemaMigrations(db: DB, config: Config): void {
+  const fromVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+  {
     db.exec(SCHEMA_SQL);
     const threadCols = new Set(
       (db.pragma("table_info(agent_threads)") as Array<{ name: string }>).map((c) => c.name),
@@ -699,9 +757,10 @@ export function openDb(config: Config): DB {
     // every other scope's state. Rebuild it with the composite PK; legacy
     // NULL project_id rows map to the 0 sentinel (the old PK guaranteed one
     // row per plugin_id, so the mapping can never collide). The rebuild runs
-    // as one transaction: DDL is transactional in SQLite, so a crash mid-
-    // upgrade rolls back to the intact v37 table instead of leaving a
-    // half-renamed schema or silently wiped state behind.
+    // inside the caller's BEGIN IMMEDIATE migration transaction (SQLite DDL
+    // is transactional): a crash mid-upgrade rolls back to the intact v37
+    // table instead of leaving a half-renamed schema or silently wiped state
+    // behind — and no nested BEGIN is possible or needed.
     const pluginStateCols = db.pragma("table_info(plugin_states)") as Array<{
       name: string;
       pk: number;
@@ -710,49 +769,35 @@ export function openDb(config: Config): DB {
     // only its PK shape decides whether the v37 rebuild is still needed.
     const hasCompositePk = (pluginStateCols.find((c) => c.name === "scope")?.pk ?? 0) > 0;
     if (!hasCompositePk) {
-      try {
-        db.exec(`
-          BEGIN IMMEDIATE;
-          CREATE TABLE plugin_states_v38 (
-            plugin_id TEXT NOT NULL,
-            scope     TEXT NOT NULL,
-            project_id INTEGER NOT NULL DEFAULT 0,
-            enabled   INTEGER NOT NULL DEFAULT 1,
-            trusted   INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (plugin_id, scope, project_id)
+      db.exec(`
+        CREATE TABLE plugin_states_v38 (
+          plugin_id TEXT NOT NULL,
+          scope     TEXT NOT NULL,
+          project_id INTEGER NOT NULL DEFAULT 0,
+          enabled   INTEGER NOT NULL DEFAULT 1,
+          trusted   INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (plugin_id, scope, project_id)
+        );
+        INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
+          SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
+          FROM plugin_states
+          -- Orphaned project slots (their project was deleted before the
+          -- composite-PK era, which never cleaned plugin_states) are dropped:
+          -- keeping them would block same-id plugins from ever cleaning
+          -- their settings and resurrect stale state on project-id reuse.
+          WHERE NOT (
+            scope = 'project'
+            AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
           );
-          INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
-            SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
-            FROM plugin_states
-            -- Orphaned project slots (their project was deleted before the
-            -- composite-PK era, which never cleaned plugin_states) are dropped:
-            -- keeping them would block same-id plugins from ever cleaning
-            -- their settings and resurrect stale state on project-id reuse.
-            WHERE NOT (
-              scope = 'project'
-              AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
-            );
-          DROP TABLE plugin_states;
-          ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
-          COMMIT;
-        `);
-      } catch (err) {
-        try {
-          db.exec(`ROLLBACK;`);
-        } catch {
-          // transaction already closed (e.g. the failure was the COMMIT itself)
-        }
-        throw err;
-      }
+        DROP TABLE plugin_states;
+        ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
+      `);
     }
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
-    logger.info({ from: current, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");
+    logger.info({ from: fromVersion, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");
   }
-
-  scheduleWalCheckpoint(db, config.dbPath);
-  return db;
 }
 
 export function walFileSize(dbPath: string): number {

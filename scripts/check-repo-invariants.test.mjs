@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { findIssueRefsInComments, findStrayArtifacts } from "./check-repo-invariants.mjs";
+import {
+  findIssueRefsInComments,
+  findStrayArtifacts,
+  extractTauriCommandFns,
+  extractGenerateHandlerEntries,
+  checkTauriCommandAcl,
+} from "./check-repo-invariants.mjs";
 import { checkTokenViolations } from "./check-style-tokens.mjs";
 
 test("findIssueRefsInComments catches issue and PR references in comments", () => {
@@ -75,4 +81,93 @@ test("findStrayArtifacts catches temp test loaders, build dirs, browser profiles
   assert.ok(violations.some((v) => v.includes("test-build")));
   assert.ok(violations.some((v) => v.includes("-browser")));
   assert.ok(violations.some((v) => v.includes(".tmp")));
+});
+
+const SAMPLE_RUST_SOURCE = `
+#[tauri::command]
+fn pick_directory() -> Option<String> { None }
+
+#[tauri::command]
+pub fn show_window(app: AppHandle) {}
+
+#[tauri::command]
+pub async fn updater_check(app: AppHandle) -> Result<(), String> { Ok(()) }
+
+// Not a command.
+fn helper() {}
+
+const HANDLERS: &str = stringify!(tauri::generate_handler![
+    pick_directory,
+    show_window,
+    updater::updater_check
+]);
+`;
+
+test("extractTauriCommandFns parses plain, pub, and pub async command fns", () => {
+  assert.deepEqual([...extractTauriCommandFns(SAMPLE_RUST_SOURCE)].sort(), [
+    "pick_directory",
+    "show_window",
+    "updater_check",
+  ]);
+});
+
+test("extractGenerateHandlerEntries resolves module-pathed entries", () => {
+  assert.deepEqual([...extractGenerateHandlerEntries(SAMPLE_RUST_SOURCE)].sort(), [
+    "pick_directory",
+    "show_window",
+    "updater_check",
+  ]);
+});
+
+function alignedAclInputs() {
+  return {
+    rustSources: [SAMPLE_RUST_SOURCE],
+    permissions: {
+      permission: [
+        {
+          identifier: "allow-conflux-commands",
+          commands: { allow: ["pick_directory", "show_window", "updater_check"] },
+        },
+      ],
+    },
+    capabilities: {
+      remote: { urls: ["http://127.0.0.1:*", "http://localhost:*"] },
+      permissions: ["core:default", "allow-conflux-commands"],
+    },
+  };
+}
+
+test("checkTauriCommandAcl passes when commands, permissions, and capabilities align", () => {
+  assert.deepEqual(checkTauriCommandAcl(alignedAclInputs()), []);
+});
+
+test("checkTauriCommandAcl catches commands missing from permissions or the handler list", () => {
+  const inputs = alignedAclInputs();
+  inputs.rustSources[0] += `\n#[tauri::command]\nfn orphan_command() {}\n`;
+  const violations = checkTauriCommandAcl(inputs);
+  assert.equal(violations.length, 2);
+  assert.ok(
+    violations.some((v) => /orphan_command is not registered in tauri::generate_handler!/.test(v)),
+  );
+  assert.ok(violations.some((v) => /orphan_command is missing from permissions/.test(v)));
+});
+
+test("checkTauriCommandAcl catches dead permission entries with no command behind them", () => {
+  const inputs = alignedAclInputs();
+  inputs.permissions.permission[0].commands.allow.push("ghost_command");
+  const violations = checkTauriCommandAcl(inputs);
+  assert.equal(violations.length, 1);
+  assert.match(violations[0], /ghost_command matches no #\[tauri::command\] fn/);
+});
+
+test("checkTauriCommandAcl catches missing capability grants and local origins", () => {
+  const inputs = alignedAclInputs();
+  inputs.capabilities = {
+    remote: { urls: ["http://localhost:*"] },
+    permissions: ["core:default"],
+  };
+  const violations = checkTauriCommandAcl(inputs);
+  assert.equal(violations.length, 2);
+  assert.ok(violations.some((v) => v.includes("must grant allow-conflux-commands")));
+  assert.ok(violations.some((v) => v.includes("http://127.0.0.1:*")));
 });

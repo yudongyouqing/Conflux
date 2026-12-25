@@ -167,40 +167,61 @@ pub fn download_progress_percent(downloaded: u64, total: Option<u64>) -> Option<
 /// installer fails on the exclusively locked `better_sqlite3.node` and SQLite
 /// WAL files held by the running server child process.
 ///
+/// When `install` fails after the server was stopped, `restart_server` brings
+/// the local backend back so the shell is never left alive with a dead server;
+/// a failed recovery appends its own diagnostic to the surfaced error instead
+/// of masking the install failure.
+///
 /// Kept as a standalone (closure-injected) function so ordering is unit-tested
 /// without spawning a real installer.
-pub fn install_update_with_server_shutdown<S, D, E>(
+pub fn install_update_with_server_shutdown<S, D, R, F>(
     stop_server: S,
     install: D,
-    restart: E,
+    restart_after_install: R,
+    restart_server: F,
 ) -> Result<(), String>
 where
     S: FnOnce(),
     D: FnOnce() -> Result<(), String>,
-    E: FnOnce() -> Result<(), String>,
+    R: FnOnce() -> Result<(), String>,
+    F: FnOnce() -> Result<(), String>,
 {
     stop_server();
-    install()?;
-    restart()
+    match install() {
+        Ok(()) => restart_after_install(),
+        Err(install_error) => match restart_server() {
+            Ok(()) => Err(install_error),
+            Err(respawn_error) => Err(format!(
+                "{install_error}\n\n安装失败后恢复本地服务也未成功：{respawn_error}"
+            )),
+        },
+    }
 }
 
 /// Managed updater state: guarded status metadata, the live pending-update
-/// handle, and the pre-install server-stop hook (captures the `AppHandle` to
-/// reach the managed server state).
+/// handle, the pre-install server-stop hook, and the install-failure server
+/// respawn hook (both capture the `AppHandle` to reach the managed server
+/// state).
 pub struct UpdaterState {
     pub current_version: String,
     inner: std::sync::Mutex<UpdaterInner>,
     pending_handle: std::sync::Mutex<Option<Update>>,
     stop_server: Box<dyn Fn() + Send + Sync>,
+    restart_server: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
 impl UpdaterState {
-    pub fn new(current_version: String, stop_server: Box<dyn Fn() + Send + Sync>) -> Self {
+    pub fn new(
+        current_version: String,
+        stop_server: Box<dyn Fn() + Send + Sync>,
+        restart_server: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
         Self {
             current_version,
             inner: std::sync::Mutex::new(UpdaterInner::default()),
             pending_handle: std::sync::Mutex::new(None),
             stop_server,
+            restart_server,
         }
     }
 
@@ -224,6 +245,11 @@ impl UpdaterState {
     /// Stop the managed local Node server so installers can replace locked files.
     pub fn stop_managed_server(&self) {
         (self.stop_server)();
+    }
+
+    /// Respawn the managed local Node server after a failed install (recovery).
+    pub fn restart_managed_server(&self) -> Result<(), String> {
+        (self.restart_server)()
     }
 
     /// Store a freshly checked update (metadata + live handle) for later install.
@@ -378,11 +404,13 @@ pub async fn updater_download_and_install(app: AppHandle) -> Result<UpdaterSnaps
         || state.stop_managed_server(),
         || update.install(&bytes).map_err(|e| format_updater_error(&e)),
         || app.restart(),
+        || state.restart_managed_server(),
     );
 
     // The app exits inside install (Windows NSIS relaunches the installer) or
-    // restart (macOS/Linux); reaching this point means the install failed —
-    // surface it so the UI can offer a retry.
+    // restart (macOS/Linux); reaching this point means the install failed and
+    // the recovery hook already tried to bring the local server back —
+    // surface the error (plus any recovery diagnostic) so the UI can retry.
     state.restore_pending_handle(update);
     let snapshot = {
         let mut inner = state.lock_inner();
@@ -519,16 +547,24 @@ mod tests {
                 Ok(())
             },
             || {
-                order.lock().unwrap().push("restart");
+                order.lock().unwrap().push("restart-app");
+                Ok(())
+            },
+            || {
+                order.lock().unwrap().push("restart-server");
                 Ok(())
             },
         );
         assert!(result.is_ok());
-        assert_eq!(*order.lock().unwrap(), vec!["stop-server", "install", "restart"]);
+        // A successful install restarts the app and never invokes recovery.
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["stop-server", "install", "restart-app"]
+        );
     }
 
     #[test]
-    fn install_sequence_does_not_restart_when_install_fails() {
+    fn install_failure_invokes_the_server_recovery_hook_and_reports_the_install_error() {
         let order = std::sync::Mutex::new(Vec::new());
         let result = install_update_with_server_shutdown(
             || order.lock().unwrap().push("stop-server"),
@@ -537,11 +573,38 @@ mod tests {
                 Err("installer exited with 0x2".to_string())
             },
             || {
-                order.lock().unwrap().push("restart");
+                order.lock().unwrap().push("restart-app");
+                Ok(())
+            },
+            || {
+                order.lock().unwrap().push("restart-server");
                 Ok(())
             },
         );
+        // Successful recovery still surfaces the original install failure.
         assert_eq!(result.unwrap_err(), "installer exited with 0x2");
-        assert_eq!(*order.lock().unwrap(), vec!["stop-server", "install"]);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["stop-server", "install", "restart-server"]
+        );
+    }
+
+    #[test]
+    fn install_failure_with_failed_recovery_surfaces_both_errors_cleanly() {
+        let result = install_update_with_server_shutdown(
+            || {},
+            || Err("installer exited with 0x2".to_string()),
+            || Ok(()),
+            || Err("无法启动 Node.js 服务（node）：spawn 失败".to_string()),
+        );
+        let err = result.unwrap_err();
+        assert!(err.contains("installer exited with 0x2"));
+        assert!(err.contains("无法启动 Node.js 服务（node）：spawn 失败"));
+        // Both diagnostics appear in order, install error first.
+        let install_at = err.find("installer exited").expect("install error present");
+        let respawn_at = err
+            .find("无法启动 Node.js 服务")
+            .expect("recovery error present");
+        assert!(install_at < respawn_at);
     }
 }
