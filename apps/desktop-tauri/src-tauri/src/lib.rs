@@ -50,27 +50,428 @@ pub enum NavigationDecision {
     Deny,
 }
 
+/// Grace window for the local Node server to run its POSIX signal handlers
+/// (close HTTP/SSE, settle agent runs, flush SQLite) before SIGKILL escalation.
+#[cfg(unix)]
+const GRACEFUL_STOP_BUDGET_MS: u64 = 2000;
+/// Bounded readiness budget for a respawned local server (updater recovery):
+/// far shorter than a cold start because caches and node_modules already
+/// exist, but with headroom for antivirus scans of the just-replaced install.
+const RESPAWN_READINESS_TIMEOUT_SECS: u64 = 15;
+
+/// Launch parameters of the desktop-owned local Node server, kept so the
+/// shell can respawn it when an updater install fails after stopping it.
+#[derive(Debug, Clone)]
+pub struct ServerLaunchSpec {
+    pub node_bin: PathBuf,
+    pub entry: PathBuf,
+    pub web_dist: Option<PathBuf>,
+    pub compile_cache_dir: Option<PathBuf>,
+    pub bind_host: String,
+    pub port: u16,
+    pub log_path: PathBuf,
+}
+
+/// Minimal Win32 Job Object FFI (zero new crates): the spawned Node server is
+/// assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the kernel
+/// terminates the entire tree — server plus agent CLI / prewarmed Claude /
+/// extension-host grandchildren — the moment our job handle closes, including
+/// when the desktop shell itself crashes or is killed.
+#[cfg(windows)]
+mod win32 {
+    #![allow(non_snake_case, non_upper_case_globals)]
+
+    use std::ffi::c_void;
+
+    pub type HANDLE = *mut c_void;
+    pub type BOOL = i32;
+
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub const JobObjectExtendedLimitInformation: u32 = 9;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        pub PerProcessUserTimeLimit: i64,
+        pub PerJobUserTimeLimit: i64,
+        pub LimitFlags: u32,
+        pub MinimumWorkingSetSize: usize,
+        pub MaximumWorkingSetSize: usize,
+        pub ActiveProcessLimit: u32,
+        pub Affinity: usize,
+        pub PriorityClass: u32,
+        pub SchedulingClass: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct IO_COUNTERS {
+        pub ReadOperationCount: u64,
+        pub WriteOperationCount: u64,
+        pub OtherOperationCount: u64,
+        pub ReadTransferCount: u64,
+        pub WriteTransferCount: u64,
+        pub OtherTransferCount: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        pub BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        pub IoInfo: IO_COUNTERS,
+        // The four trailing SIZE_T fields are part of the ABI: the kernel
+        // rejects SetInformationJobObject with ERROR_BAD_LENGTH when the
+        // structure is passed without them (112 vs the required 144 bytes
+        // on x64), silently disabling kill-on-close.
+        pub ProcessMemoryLimit: usize,
+        pub JobMemoryLimit: usize,
+        pub PeakProcessMemoryUsed: usize,
+        pub JobMemoryUsed: usize,
+    }
+
+    extern "system" {
+        pub fn CreateJobObjectW(lpJobAttributes: *mut c_void, lpName: *const u16) -> HANDLE;
+        pub fn SetInformationJobObject(
+            hJob: HANDLE,
+            JobObjectInformationClass: u32,
+            lpJobObjectInformation: *const c_void,
+            cbJobObjectInformationLength: u32,
+        ) -> BOOL;
+        pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+        pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    }
+}
+
+/// Owned kill-on-close Job Object handle.
+#[cfg(windows)]
+struct JobHandle(win32::HANDLE);
+
+// Win32 job handles are process-wide (never thread-affined), so moving this
+// guard across threads is safe; CloseHandle from any thread triggers the
+// same kernel kill-on-close semantics.
+#[cfg(windows)]
+unsafe impl Send for JobHandle {}
+
+/// Report a Win32 job-FFI failure as a child-only termination degradation;
+/// one place so the support-triage message stays identical across call sites.
+#[cfg(windows)]
+fn report_job_degradation(api: &str) {
+    report_degradation(&format!(
+        "{api} failed ({}); server tree termination degraded to child-only",
+        std::io::Error::last_os_error()
+    ));
+}
+
+#[cfg(windows)]
+impl JobHandle {
+    fn create() -> Option<Self> {
+        let job = unsafe { win32::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if job.is_null() {
+            report_job_degradation("CreateJobObjectW");
+            return None;
+        }
+        let mut info = win32::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = win32::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            win32::SetInformationJobObject(
+                job,
+                win32::JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<win32::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            report_job_degradation("SetInformationJobObject");
+            unsafe { win32::CloseHandle(job) };
+            return None;
+        }
+        Some(Self(job))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { win32::CloseHandle(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Minimal POSIX signal FFI (zero new crates) for whole-process-group stops.
+#[cfg(unix)]
+mod unix_ffi {
+    // Signal numbers are identical across the supported Unix targets (Linux
+    // and macOS); value 0 is the standard liveness-only probe.
+    pub const SIGTERM: i32 = 15;
+    pub const SIGKILL: i32 = 9;
+
+    extern "C" {
+        pub fn kill(pid: i32, sig: i32) -> i32;
+    }
+}
+
+/// A child process tracked for full-tree termination: its own process group
+/// on Unix, a kill-on-close Job Object on Windows. `stop()` terminates the
+/// whole tree — gracefully where the platform supports it — and `Drop` runs
+/// the same path so an exiting or unwinding shell cannot leak the tree.
+pub struct TrackedChild {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+}
+
+impl TrackedChild {
+    pub fn spawn(mut cmd: Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Own process group: a signal to -pgid reaches the whole server
+            // tree (agent CLIs and workers inherit the group).
+            unsafe { cmd.process_group(0) };
+        }
+        let child = cmd.spawn()?;
+        #[cfg(windows)]
+        let job = Self::assign_kill_on_close_job(&child);
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// Put the freshly spawned child into a kill-on-close job so the entire
+    /// tree dies with the shell even on a hard crash. Degrades to child-only
+    /// termination if the Win32 calls fail (nested-job edge cases).
+    #[cfg(windows)]
+    fn assign_kill_on_close_job(child: &Child) -> Option<JobHandle> {
+        use std::os::windows::io::AsRawHandle;
+        let job = JobHandle::create()?;
+        let assigned = unsafe { win32::AssignProcessToJobObject(job.0, child.as_raw_handle()) };
+        if assigned == 0 {
+            report_job_degradation("AssignProcessToJobObject");
+            return None;
+        }
+        Some(job)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Terminate the tracked process tree: graceful SIGTERM-to-group window
+    /// on Unix; kernel-level whole-tree reap via the job on Windows.
+    pub fn stop(&mut self) {
+        #[cfg(unix)]
+        self.stop_unix();
+        #[cfg(windows)]
+        self.stop_windows();
+    }
+
+    /// Unix: SIGTERM the process group so the Node server runs its shutdown
+    /// handlers (HTTP/SSE close, agent settle), then SIGKILL whatever is left.
+    /// If the direct child already exited on its own, the group may still
+    /// carry stray grandchildren (a server that crashed before reaping its
+    /// agent CLIs), so sweep the group before returning.
+    #[cfg(unix)]
+    fn stop_unix(&mut self) {
+        let pid = self.child.id() as i32;
+        if self.child.try_wait().ok().flatten().is_some() {
+            // The pgid stays reserved while any group member lives, so this
+            // can never hit an unrelated recycled pid; an empty group just
+            // returns ESRCH.
+            unsafe { unix_ffi::kill(-pid, unix_ffi::SIGKILL) };
+            return;
+        }
+        // Negative pid addresses the whole process group created at spawn.
+        unsafe { unix_ffi::kill(-pid, unix_ffi::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_millis(GRACEFUL_STOP_BUDGET_MS);
+        while Instant::now() < deadline {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        unsafe { unix_ffi::kill(-pid, unix_ffi::SIGKILL) };
+        let _ = self.child.wait();
+    }
+
+    /// Windows: TerminateProcess-style kills never reach Node's POSIX signal
+    /// handlers, so there is no graceful signal window here — closing the
+    /// kill-on-close job handle makes the kernel reap the entire tree
+    /// atomically (server + grandchildren), which is what actually prevents
+    /// orphaned agent CLIs and exclusively locked SQLite files.
+    #[cfg(windows)]
+    fn stop_windows(&mut self) {
+        if let Some(job) = self.job.take() {
+            drop(job);
+        } else {
+            // Job assignment failed at spawn: degrade to direct-child kill.
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for TrackedChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct ManagedServer {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<TrackedChild>>,
+    /// Suppresses readiness-failure handling once shutdown has begun.
     quitting: AtomicBool,
+    /// Set on the final app exit; the updater recovery path must never
+    /// respawn the server afterwards.
+    exited: AtomicBool,
+    /// Cold-start launch parameters kept for the updater-failure respawn.
+    /// None when the shell reuses an externally owned server (warm start).
+    launch: Option<ServerLaunchSpec>,
 }
 
 impl ManagedServer {
-    fn new(child: Option<Child>) -> Self {
+    fn new(child: Option<TrackedChild>) -> Self {
         Self {
             child: Mutex::new(child),
             quitting: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            launch: None,
         }
     }
 
+    /// Spawn the local Node server per the launch spec, tracked for
+    /// whole-tree termination.
+    fn from_launch(spec: ServerLaunchSpec) -> Result<Self, String> {
+        let tracked = spawn_tracked_server(&spec)?;
+        Ok(Self {
+            child: Mutex::new(Some(tracked)),
+            quitting: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            launch: Some(spec),
+        })
+    }
+
+    /// Final app shutdown: nothing may resurrect the server afterwards.
     fn stop(&self) {
         self.quitting.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        self.exited.store(true, Ordering::SeqCst);
+        if let Some(mut tracked) = self.take_child_for_shutdown() {
+            tracked.stop();
         }
+    }
+
+    /// Stop the tree ahead of an updater install while remaining
+    /// respawnable for the install-failure recovery path.
+    fn stop_for_update(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+        if let Some(mut tracked) = self.take_child_for_shutdown() {
+            tracked.stop();
+        }
+    }
+
+    /// Take the tracked child for termination; a poisoned mutex still yields
+    /// the guard because the guarded `Option` is plain data that survives the
+    /// panic that poisoned it — silently skipping the kill is strictly worse.
+    fn take_child_for_shutdown(&self) -> Option<TrackedChild> {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    }
+
+    /// Recovery hook after a failed updater install: bring the local server
+    /// back so the shell is never left alive with a dead backend — verified
+    /// against an actual `/healthz` response, not just a successful spawn
+    /// (a half-replaced install can crash the respawned Node within
+    /// milliseconds). Warm starts (external server reuse) have nothing of
+    /// ours to restart.
+    fn respawn_after_update_failure(&self) -> Result<(), String> {
+        if self.exited.load(Ordering::SeqCst) {
+            return Err("桌面正在退出，已跳过本地服务恢复".to_string());
+        }
+        let Some(spec) = self.launch.as_ref() else {
+            return Ok(());
+        };
+        // Preserve the pre-install server log for post-mortem instead of
+        // letting the respawn truncate it (best-effort: a missing or locked
+        // old log just falls through to a fresh one).
+        let _ = std::fs::rename(
+            &spec.log_path,
+            spec.log_path.with_extension("pre-install.log"),
+        );
+        let mut tracked = spawn_tracked_server(spec)?;
+        if let Err(boot_err) = wait_for_server_boot(spec, &mut tracked) {
+            tracked.stop();
+            return Err(format!("恢复后的本地服务未能就绪：{boot_err}"));
+        }
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check under the lock: a final `stop()` racing between the early
+        // check and this insert must never leave a resurrected server behind.
+        if guard.is_none() && !self.exited.load(Ordering::SeqCst) {
+            *guard = Some(tracked);
+            self.quitting.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        drop(guard);
+        // A racing sibling respawn won the slot (or the app is finally
+        // exiting): discard our duplicate tree without touching the live one.
+        tracked.stop();
+        Ok(())
+    }
+}
+
+/// Poll a freshly (re)spawned local server until it answers `/healthz` with
+/// the Conflux identity, fails fast when the process dies first, and reports
+/// the server log tail on either failure.
+fn wait_for_server_boot(spec: &ServerLaunchSpec, tracked: &mut TrackedChild) -> Result<(), String> {
+    wait_for_server_boot_within(
+        spec,
+        tracked,
+        Duration::from_secs(RESPAWN_READINESS_TIMEOUT_SECS),
+    )
+}
+
+/// Test seam for [`wait_for_server_boot`]: the same loop with an injectable
+/// readiness budget so the timeout path stays unit-testable without 15s of
+/// wall time.
+fn wait_for_server_boot_within(
+    spec: &ServerLaunchSpec,
+    tracked: &mut TrackedChild,
+    budget: Duration,
+) -> Result<(), String> {
+    let log_detail = || {
+        read_log_tail(&spec.log_path, 8)
+            .map(|tail| format!("\n\n后端日志（{}）：\n{tail}", spec.log_path.display()))
+            .unwrap_or_else(|| format!("\n\n日志文件：{}", spec.log_path.display()))
+    };
+    let deadline = Instant::now() + budget;
+    loop {
+        if probe_port_for_conflux(spec.port, HEALTHZ_PROBE_BUDGET_MS) == PortProbe::HealthyConflux {
+            return Ok(());
+        }
+        if let Some(status) = tracked.try_wait().ok().flatten() {
+            return Err(format!("后端进程提前退出（{status}）{}", log_detail()));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "等待后端就绪（127.0.0.1:{} 通过 /healthz 校验）超时（{} 秒）{}",
+                spec.port,
+                budget.as_secs_f64(),
+                log_detail()
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1110,6 +1511,37 @@ fn server_startup_log_path() -> PathBuf {
     env::temp_dir().join("conflux-desktop-server.log")
 }
 
+/// Append a shell-side diagnostic line to `desktop-shell.log` next to the
+/// server log. Release builds have no stderr (`windows_subsystem = "windows"`
+/// on Windows, GUI launches elsewhere), so degradation paths (job-object
+/// fallback, spawn failures) need a persistent trail for support.
+#[cfg(windows)]
+fn append_shell_log(line: &str) {
+    let path = server_startup_log_path().with_file_name("desktop-shell.log");
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(file, "[{ts}] {line}");
+}
+
+/// Report a degradation both on stderr (dev builds) and in the persistent
+/// shell log (release builds), so a silently degraded tree-termination mode
+/// stays diagnosable after the fact. Windows-only callers today (job-object
+/// fallbacks); gate it so Unix builds stay free of dead-code warnings.
+#[cfg(windows)]
+fn report_degradation(line: &str) {
+    eprintln!("[conflux-tauri] {line}");
+    append_shell_log(line);
+}
+
 fn read_log_tail(log_path: &Path, max_lines: usize) -> Option<String> {
     let content = std::fs::read_to_string(log_path).ok()?;
     let lines: Vec<&str> = content
@@ -1129,22 +1561,16 @@ pub fn node_compile_cache_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("node-compile-cache")
 }
 
-fn spawn_local_node_server(
-    node_bin: &Path,
-    entry: &Path,
-    web_dist: Option<&Path>,
-    compile_cache_dir: Option<&Path>,
-    bind_host: &str,
-    port: u16,
-    log_path: &Path,
-) -> Result<Child, String> {
-    let mut cmd = Command::new(node_bin);
-    cmd.arg(entry)
+/// Assemble the Node server command from the launch spec (args, env, log
+/// redirection, cwd, and the Windows no-window flag).
+fn build_server_command(spec: &ServerLaunchSpec) -> Command {
+    let mut cmd = Command::new(&spec.node_bin);
+    cmd.arg(&spec.entry)
         .arg("serve")
         .arg("--host")
-        .arg(bind_host)
+        .arg(&spec.bind_host)
         .arg("--port")
-        .arg(port.to_string())
+        .arg(spec.port.to_string())
         .stdin(Stdio::null());
 
     // Mark desktop-launched servers so non-essential Swagger UI assets are skipped
@@ -1154,7 +1580,7 @@ fn spawn_local_node_server(
     // Enable Node 22 native V8 compile cache unless explicitly overridden so
     // repeat launches skip parsing/compiling the server bundle.
     if env::var_os("NODE_COMPILE_CACHE").is_none() {
-        if let Some(cache_dir) = compile_cache_dir {
+        if let Some(cache_dir) = &spec.compile_cache_dir {
             let _ = std::fs::create_dir_all(cache_dir);
             cmd.env("NODE_COMPILE_CACHE", cache_dir);
         }
@@ -1163,7 +1589,7 @@ fn spawn_local_node_server(
     // Redirect stdout/stderr to a log file instead of inheriting potentially
     // invalid GUI handles on Windows Explorer launches, and preserve real
     // startup diagnostics when the server fails to boot.
-    if let Ok(log_file) = std::fs::File::create(log_path) {
+    if let Ok(log_file) = std::fs::File::create(&spec.log_path) {
         let stderr_stdio = log_file
             .try_clone()
             .map(Stdio::from)
@@ -1173,11 +1599,11 @@ fn spawn_local_node_server(
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    if let Some(dist) = web_dist {
+    if let Some(dist) = &spec.web_dist {
         cmd.env("CONFLUX_WEB_DIST", dist);
     }
 
-    if let Some(parent) = entry.parent().and_then(|p| p.parent()) {
+    if let Some(parent) = spec.entry.parent().and_then(|p| p.parent()) {
         cmd.current_dir(parent);
     }
 
@@ -1188,8 +1614,13 @@ fn spawn_local_node_server(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("无法启动 Node.js 服务（{}）：{e}", node_bin.display()))
+    cmd
+}
+
+/// Spawn the local Node server tracked for whole-tree termination.
+fn spawn_tracked_server(spec: &ServerLaunchSpec) -> Result<TrackedChild, String> {
+    TrackedChild::spawn(build_server_command(spec))
+        .map_err(|e| format!("无法启动 Node.js 服务（{}）：{e}", spec.node_bin.display()))
 }
 
 /// Bridge script with the default dark startup appearance.
@@ -1394,17 +1825,18 @@ pub fn run() {
                     .ok()
                     .map(|base| node_compile_cache_dir(&normalize_host_path(base)));
                 let log_path = server_startup_log_path();
-                match spawn_local_node_server(
-                    &node_bin,
-                    &entry,
-                    web_dist.as_deref(),
-                    compile_cache_dir.as_deref(),
-                    &bind_host,
+                let spec = ServerLaunchSpec {
+                    node_bin: node_bin.clone(),
+                    entry: entry.clone(),
+                    web_dist: web_dist.clone(),
+                    compile_cache_dir: compile_cache_dir.clone(),
+                    bind_host: bind_host.clone(),
                     port,
-                    &log_path,
-                ) {
-                    Ok(child) => {
-                        app.manage(ManagedServer::new(Some(child)));
+                    log_path: log_path.clone(),
+                };
+                match ManagedServer::from_launch(spec) {
+                    Ok(server) => {
+                        app.manage(server);
                         Some((node_bin, entry, log_path))
                     }
                     Err(err) => {
@@ -1417,13 +1849,22 @@ pub fn run() {
 
             // Desktop auto-updater: managed status + the pre-install hook that
             // terminates the bundled Node server (Windows NSIS upgrades would
-            // otherwise fail on locked better_sqlite3.node / SQLite WAL files).
+            // otherwise fail on locked better_sqlite3.node / SQLite WAL files),
+            // plus the install-failure recovery hook that respawns it so the
+            // shell is never left alive with a dead backend.
             let updater_app_handle = handle.clone();
+            let updater_recovery_handle = handle.clone();
             app.manage(updater::UpdaterState::new(
                 app.package_info().version.to_string(),
                 Box::new(move || {
                     if let Some(srv) = updater_app_handle.try_state::<ManagedServer>() {
-                        srv.stop();
+                        srv.stop_for_update();
+                    }
+                }),
+                Box::new(move || {
+                    match updater_recovery_handle.try_state::<ManagedServer>() {
+                        Some(srv) => srv.respawn_after_update_failure(),
+                        None => Err("桌面服务状态不可用，无法恢复本地服务".to_string()),
                     }
                 }),
             ));
@@ -2679,6 +3120,18 @@ mod tests {
             .as_array()
             .expect("permissions must be configured");
         assert!(perms.iter().any(|p| p.as_str() == Some("allow-conflux-commands")));
+        // The webview only ever talks to the Rust-mediated confluxDesktop
+        // commands (zero @tauri-apps/plugin-process/plugin-updater imports in
+        // apps/web/src), so neither plugin's default permission may be granted
+        // to remote origins.
+        assert!(
+            !perms.iter().any(|p| p.as_str() == Some("process:default")),
+            "process:default is unused by apps/web and must not be granted to remote origins"
+        );
+        assert!(
+            !perms.iter().any(|p| p.as_str() == Some("updater:default")),
+            "updater:default is unused by apps/web and must not be granted to remote origins"
+        );
 
         let perm_raw = include_str!("../permissions/conflux-commands.json");
         let perm_doc: serde_json::Value = serde_json::from_str(perm_raw).unwrap();
@@ -2703,5 +3156,378 @@ mod tests {
                 "allow-conflux-commands must allow {cmd}"
             );
         }
+    }
+
+    /// Node script that spawns a long-lived grandchild reporting its pid via a
+    /// file, then stays alive itself. The grandchild keeps the default
+    /// process group on Unix (no setsid), so group signals reach it; on
+    /// Windows job membership is inherited regardless of process groups.
+    const NODE_TREE_PARENT_SCRIPT: &str = r#"
+const { spawn } = require("child_process");
+const fs = require("fs");
+const pidFile = process.argv[1];
+spawn(
+  process.execPath,
+  ["-e", "require('fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(function () {}, 1000);", pidFile],
+  { stdio: "ignore" },
+);
+setInterval(function () {}, 1000);
+"#;
+
+    /// Test-only Win32 process liveness probe (synchronizable handle + the
+    /// classic signaled/timeout wait), mirroring how the job tests observe
+    /// grandchildren that the Rust side never spawned directly.
+    #[cfg(windows)]
+    mod test_win_ffi {
+        #![allow(non_snake_case)]
+
+        use std::ffi::c_void;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 258;
+
+        extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+            fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+            fn CloseHandle(hObject: *mut c_void) -> i32;
+        }
+
+        pub fn process_alive(pid: u32) -> bool {
+            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                return false;
+            }
+            let wait = unsafe { WaitForSingleObject(handle, 0) };
+            unsafe { CloseHandle(handle) };
+            // WAIT_OBJECT_0 (0) = terminated; WAIT_FAILED = not observable.
+            wait == WAIT_TIMEOUT
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            // Signal 0 is the standard existence probe (EPERM still means alive).
+            unsafe { unix_ffi::kill(pid as i32, 0) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            test_win_ffi::process_alive(pid)
+        }
+    }
+
+    fn wait_for_pid_file(path: &Path, timeout_secs: u64) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("grandchild pid file never appeared at {}", path.display());
+    }
+
+    fn wait_for_process_exit(pid: u32, timeout_secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        while Instant::now() < deadline {
+            if !process_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !process_alive(pid)
+    }
+
+    fn spawn_node_tree_parent(pid_file: &Path) -> TrackedChild {
+        let mut cmd = Command::new("node");
+        cmd.arg("-e")
+            .arg(NODE_TREE_PARENT_SCRIPT)
+            .arg(pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        TrackedChild::spawn(cmd).expect("spawn node parent with grandchild")
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("conflux-tauri-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    /// Build a launch spec whose "server" is a fake node script — the port is
+    /// either a mock /healthz listener (ready path) or a closed port
+    /// (`closed_ephemeral_port`).
+    fn fake_server_launch_spec(dir: &Path, entry_js: &str, port: u16) -> ServerLaunchSpec {
+        let entry = dir
+            .join("apps")
+            .join("server")
+            .join("dist")
+            .join("index.cjs");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, entry_js).unwrap();
+        ServerLaunchSpec {
+            node_bin: PathBuf::from("node"),
+            entry,
+            web_dist: None,
+            compile_cache_dir: None,
+            bind_host: "127.0.0.1".to_string(),
+            port,
+            log_path: dir.join("server.log"),
+        }
+    }
+
+    /// An ephemeral port that had a listener and now has none: probes on it
+    /// stay `Closed` for the readiness watcher's lifetime.
+    fn closed_ephemeral_port() -> u16 {
+        let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        port
+    }
+
+    fn managed_server_pid(server: &ManagedServer) -> u32 {
+        server
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(TrackedChild::id)
+            .expect("managed server owns a tracked child")
+    }
+
+    /// The kernel rejects a short JOBOBJECT_EXTENDED_LIMIT_INFORMATION with
+    /// ERROR_BAD_LENGTH, which would silently disable kill-on-close — the
+    /// exact regression this size guard pins (x64 ABI: 144 bytes).
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn win32_job_limit_struct_matches_the_kernel_abi_size() {
+        assert_eq!(
+            std::mem::size_of::<win32::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(),
+            144
+        );
+        assert_eq!(
+            std::mem::size_of::<win32::JOBOBJECT_BASIC_LIMIT_INFORMATION>(),
+            64
+        );
+        assert_eq!(std::mem::size_of::<win32::IO_COUNTERS>(), 48);
+    }
+
+    #[test]
+    fn stopping_a_tracked_child_kills_the_grandchild_process_tree() {
+        let dir = temp_test_dir("stop-tree");
+        let pid_file = dir.join("grandchild.pid");
+
+        let mut tracked = spawn_node_tree_parent(&pid_file);
+        let grandchild_pid = wait_for_pid_file(&pid_file, 10);
+        assert!(process_alive(grandchild_pid));
+
+        tracked.stop();
+        assert!(
+            wait_for_process_exit(grandchild_pid, 10),
+            "grandchild must die with the tracked child (job object on Windows, process group on Unix)"
+        );
+        // Stopping again after the tree is gone stays a no-op.
+        tracked.stop();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_a_tracked_child_still_terminates_the_tree() {
+        let dir = temp_test_dir("drop-tree");
+        let pid_file = dir.join("grandchild.pid");
+
+        let tracked = spawn_node_tree_parent(&pid_file);
+        let grandchild_pid = wait_for_pid_file(&pid_file, 10);
+        // Drop (the crash/unwind path) must run the same whole-tree stop as
+        // an explicit stop(): the shell dying can never leak the server tree.
+        drop(tracked);
+        assert!(
+            wait_for_process_exit(grandchild_pid, 10),
+            "grandchild must die when the tracked child is dropped"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_sweeps_stray_grandchildren_when_the_direct_child_already_died() {
+        let dir = temp_test_dir("sweep-stray");
+        let pid_file = dir.join("grandchild.pid");
+
+        let mut tracked = spawn_node_tree_parent(&pid_file);
+        let grandchild_pid = wait_for_pid_file(&pid_file, 10);
+        // Kill ONLY the direct child: the server "crashed", stranding the
+        // grandchild (an agent CLI) in the tracked process group.
+        tracked.child.kill().expect("kill direct child only");
+        let _ = tracked.child.wait();
+        assert!(
+            process_alive(grandchild_pid),
+            "grandchild must survive the parent-only kill"
+        );
+        // stop() must sweep the whole leftover group with SIGKILL.
+        tracked.stop();
+        assert!(
+            wait_for_process_exit(grandchild_pid, 10),
+            "stray grandchild must be swept from the dead child's group"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_escalates_to_sigkill_when_the_child_ignores_sigterm() {
+        let mut cmd = Command::new("node");
+        cmd.arg("-e")
+            .arg("process.on('SIGTERM', function () {}); setInterval(function () {}, 1000);")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut tracked = TrackedChild::spawn(cmd).expect("spawn stubborn node");
+        let pid = tracked.id();
+
+        let started = Instant::now();
+        tracked.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "SIGTERM-ignoring child must still be terminated within the graceful budget + escalation"
+        );
+        assert!(
+            wait_for_process_exit(pid, 10),
+            "SIGKILL escalation must terminate the SIGTERM-ignoring child"
+        );
+    }
+
+    #[test]
+    fn managed_server_respawns_after_update_failure_and_refuses_after_final_stop() {
+        let dir = temp_test_dir("respawn");
+        // Recovery verifies a real /healthz response, so stand in a Conflux-
+        // shaped listener for the respawned fake server.
+        let health_port = spawn_mock_listener(|stream| {
+            respond_http(
+                stream,
+                http_response("HTTP/1.1 200 OK", &[], NEW_HEALTH_BODY),
+            );
+        });
+        let spec = fake_server_launch_spec(&dir, "setInterval(function () {}, 1000);\n", health_port);
+
+        let server = ManagedServer::from_launch(spec).expect("spawn fake local server");
+        let first_pid = managed_server_pid(&server);
+        assert!(process_alive(first_pid));
+
+        // Updater pre-install stop: tree dead, but still respawnable.
+        server.stop_for_update();
+        assert!(
+            wait_for_process_exit(first_pid, 10),
+            "update stop must terminate the managed server tree"
+        );
+        assert!(server.child.lock().unwrap().is_none());
+
+        // Install failed → recovery respawns a fresh tracked tree and
+        // verifies its readiness against /healthz before reporting success.
+        server
+            .respawn_after_update_failure()
+            .expect("respawn after failed install");
+        // The pre-install log survives for post-mortem instead of being
+        // truncated by the respawn's fresh log file.
+        assert!(
+            dir.join("server.pre-install.log").exists(),
+            "respawn must preserve the pre-install server log"
+        );
+        let second_pid = managed_server_pid(&server);
+        assert_ne!(first_pid, second_pid);
+        assert!(process_alive(second_pid));
+
+        // Final app exit: the tree dies and recovery must never resurrect it.
+        server.stop();
+        assert!(
+            wait_for_process_exit(second_pid, 10),
+            "final stop must terminate the respawned server tree"
+        );
+        let err = server
+            .respawn_after_update_failure()
+            .expect_err("final stop forbids respawn");
+        assert!(
+            err.contains("退出"),
+            "refusal must stay user-readable: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn respawn_recovery_fails_loudly_when_the_server_dies_immediately() {
+        let dir = temp_test_dir("respawn-dead");
+        // A half-replaced install can crash the respawned Node at once: the
+        // recovery hook must surface that as an error instead of reporting a
+        // resurrection that never happened. No listener stands in for the
+        // server here, so readiness can only come from the (dying) process.
+        let spec = fake_server_launch_spec(&dir, "process.exit(3);\n", closed_ephemeral_port());
+
+        let server = ManagedServer::from_launch(spec).expect("spawn fake local server");
+        let first_pid = managed_server_pid(&server);
+        server.stop_for_update();
+        assert!(wait_for_process_exit(first_pid, 10));
+
+        let err = server
+            .respawn_after_update_failure()
+            .expect_err("immediately-dying respawn must fail recovery");
+        assert!(
+            err.contains("未能就绪") && err.contains("提前退出"),
+            "failure must name the readiness failure and early exit: {err}"
+        );
+        assert!(
+            server.child.lock().unwrap().is_none(),
+            "dead respawn must not be tracked"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_boot_watch_times_out_with_a_clear_error_when_never_becoming_ready() {
+        let dir = temp_test_dir("boot-timeout");
+        // Alive but never listening: the "half-replaced install that hangs
+        // instead of crashing" case — only the deadline can end the wait.
+        let spec = fake_server_launch_spec(
+            &dir,
+            "setInterval(function () {}, 1000);\n",
+            closed_ephemeral_port(),
+        );
+
+        let mut tracked = spawn_tracked_server(&spec).expect("spawn silent fake server");
+        let err = wait_for_server_boot_within(&spec, &mut tracked, Duration::from_millis(300))
+            .expect_err("silent server must trip the readiness deadline");
+        assert!(err.contains("超时"), "timeout error must be named: {err}");
+        assert!(
+            err.contains(&spec.port.to_string()),
+            "timeout error must name the probed port: {err}"
+        );
+        tracked.stop();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_start_managed_server_recovery_is_a_no_op() {
+        // Reusing an externally owned server: the recovery hook has nothing
+        // of ours to restart and must succeed without spawning anything.
+        let server = ManagedServer::new(None);
+        server
+            .respawn_after_update_failure()
+            .expect("no managed server → nothing to restart");
+        assert!(server.child.lock().unwrap().is_none());
     }
 }
