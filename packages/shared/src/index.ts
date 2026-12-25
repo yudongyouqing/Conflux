@@ -1566,6 +1566,8 @@ export interface WorkspaceTerminalRunResult {
   stderr: string;
   exit_code: number | null;
   duration_ms: number;
+  /** Command hit the execution timeout and its whole process tree was killed. */
+  timed_out?: boolean;
 }
 
 export interface OpenSystemTerminalResponse {

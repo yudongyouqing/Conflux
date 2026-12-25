@@ -2,11 +2,17 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
+  ARCHIVE_SCAN_YIELD_EVERY,
   CODEX_RECENT_ACTIVITY_MS,
   isUserInputToolName,
   makeLock,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
   TAIL_READ_BYTES,
   WAITING_INPUT_NO_PID_TIMEOUT_MS,
+  yieldEventLoop,
+  type ArchiveSearchOptions,
+  type ArchiveSearchResult,
   type DiscoveredSession,
   type RuntimeSessionScanner,
   type ScanOptions,
@@ -128,7 +134,12 @@ export function isCodexSubagentSource(source: unknown): boolean {
   return false;
 }
 
-function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
+/**
+ * Classify a Codex rollout's client flavor from `session_meta` originator /
+ * source fields. Shared with `source-backfill.ts` so live scans and
+ * historical backfills always agree on the variant label.
+ */
+export function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
   const orig = typeof originator === "string" ? originator.trim().toLowerCase() : "";
   const src = typeof source === "string" ? source.trim().toLowerCase() : "";
   if (orig === "conflux") return "conflux";
@@ -479,13 +490,27 @@ export function createCodexScanner(
       }
       return built.map((b) => b.session);
     },
-    searchArchive(q: string, limit: number): DiscoveredSession[] {
+    async searchArchive(
+      q: string,
+      limit: number,
+      opts: ArchiveSearchOptions = {},
+    ): Promise<ArchiveSearchResult> {
       const needle = q.trim().toLowerCase();
+      const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
       const threadNames = readThreadNames();
       const now = Date.now();
       const out: DiscoveredSession[] = [];
+      let probed = 0;
+      let has_more = false;
       for (const file of listRollouts(allDayDirs(sessionsRoot)).sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        if (out.length >= limit) break;
+        // Both breaks only fire while unprobed rollouts remain, so has_more
+        // never claims truncation on a fully scanned archive.
+        if (out.length >= limit || probed >= probeCap) {
+          has_more = true;
+          break;
+        }
+        probed++;
+        if (probed % ARCHIVE_SCAN_YIELD_EVERY === 0) await yieldEventLoop();
         const entry = buildSession(file, threadNames, now);
         if (!entry) continue;
         const { session } = entry;
@@ -493,7 +518,7 @@ export function createCodexScanner(
         if (needle && !hay.includes(needle)) continue;
         out.push(session);
       }
-      return out;
+      return { sessions: out, has_more };
     },
   };
 }

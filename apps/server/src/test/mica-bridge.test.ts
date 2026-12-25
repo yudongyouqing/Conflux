@@ -21,7 +21,7 @@ import {
   type MicaRunResult,
   type MicaRunner,
 } from "../core/mica/client.js";
-import { MicaBridgeService } from "../core/mica/watcher.js";
+import { MicaBridgeService, getMicaBridge, startMicaBridge, stopMicaBridge } from "../core/mica/watcher.js";
 
 // The shim doubles as the module owning the cross-process lock + atomic
 // replace discipline; the test mutates state through the same helpers so it
@@ -1236,5 +1236,207 @@ test("MicaBridgeService.stop awaits in-flight list and badge children before res
     stopWalCheckpoint(db);
     if (db.open) db.close();
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("mica bridge registry is per-DB: co-hosted bridges stay independent across start and stop", async () => {
+  resetLiveEventBusForTest();
+  const dataA = mkdtempSync(join(tmpdir(), "conflux-mica-registry-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "conflux-mica-registry-b-"));
+  const dbA: DB = openDb({ dataDir: dataA, dbPath: join(dataA, "conflux-v2.db"), scope: "global" });
+  const dbB: DB = openDb({ dataDir: dataB, dbPath: join(dataB, "conflux-v2.db"), scope: "global" });
+  const threadA = insertThread(dbA, {
+    project_id: null,
+    name: "注册表隔离线程A",
+    kind: "external",
+    runtime: "claude",
+    workdir: dataA,
+  });
+  updateThread(dbA, threadA.id, { mica_pane_id: 7 });
+
+  // A badge-path-only runner: every invocation is recorded so bridge liveness
+  // is observable without touching a real GUI.
+  const recordingRunner = (sink: string[]): MicaRunner => ({
+    async exec(args): Promise<MicaRunResult> {
+      sink.push(args[0]);
+      return { stdout: "", stderr: "", code: 1 };
+    },
+    spawn() {
+      throw new Error("watch spawn is not exercised by this runner");
+    },
+  });
+  const callsA: string[] = [];
+  const callsB: string[] = [];
+  const tickA = () => {
+    updateThread(dbA, threadA.id, { state: "waiting_approval" });
+    publishLiveEvent({
+      type: "thread.updated",
+      thread_id: threadA.id,
+      payload: { action: "test" },
+    });
+  };
+
+  try {
+    const bridgeA = startMicaBridge(dbA, {
+      createRunner: () => recordingRunner(callsA),
+      badgeDebounceMs: 5,
+      notRunningRetryMs: 60_000,
+    });
+    assert.equal(getMicaBridge(dbA), bridgeA);
+    assert.equal(getMicaBridge(), bridgeA, "legacy no-arg getter returns the latest started bridge");
+
+    tickA();
+    await pollUntil(() => callsA.includes("badge"), { label: "bridge A mirrors badges before B starts" });
+    callsA.length = 0;
+
+    // The regression this guards: starting server B's bridge used to stop
+    // server A's outright (process-global singleton).
+    const bridgeB = startMicaBridge(dbB, {
+      createRunner: () => recordingRunner(callsB),
+      badgeDebounceMs: 5,
+      notRunningRetryMs: 60_000,
+    });
+    assert.notEqual(bridgeA, bridgeB);
+    assert.equal(getMicaBridge(dbA), bridgeA, "starting B never displaces A's registry slot");
+    assert.equal(getMicaBridge(dbB), bridgeB);
+    assert.equal(getMicaBridge(), bridgeB);
+
+    tickA();
+    await pollUntil(() => callsA.includes("badge"), { label: "bridge A survives bridge B starting" });
+
+    // Stopping B (server B closing) must leave A fully intact.
+    await stopMicaBridge(dbB);
+    assert.equal(getMicaBridge(dbB), null);
+    assert.equal(getMicaBridge(), null, "legacy getter drops the stopped latest bridge");
+    assert.equal(getMicaBridge(dbA), bridgeA, "A's registry slot survives B's stop");
+
+    callsA.length = 0;
+    tickA();
+    await pollUntil(() => callsA.includes("badge"), { label: "bridge A still mirrors badges after B stopped" });
+    assert.ok(!callsB.includes("badge"), "bridge B never mirrors A's threads");
+
+    // Restarting A's own DB slot must stop the previous A bridge (no double
+    // mirroring) while the registry keeps pointing at the fresh instance.
+    const callsA2: string[] = [];
+    const bridgeA2 = startMicaBridge(dbA, {
+      createRunner: () => recordingRunner(callsA2),
+      badgeDebounceMs: 5,
+      notRunningRetryMs: 60_000,
+    });
+    assert.notEqual(bridgeA2, bridgeA, "same-DB restart replaces the slot");
+    assert.equal(getMicaBridge(dbA), bridgeA2);
+    callsA.length = 0;
+    tickA();
+    await pollUntil(() => callsA2.includes("badge"), { label: "restarted bridge mirrors badges" });
+    assert.ok(!callsA.includes("badge"), "the replaced bridge stopped mirroring");
+  } finally {
+    await stopMicaBridge(dbA);
+    await stopMicaBridge(dbB);
+    stopWalCheckpoint(dbA);
+    stopWalCheckpoint(dbB);
+    if (dbA.open) dbA.close();
+    if (dbB.open) dbB.close();
+    rmSync(dataA, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(dataB, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("dual co-hosted HTTP servers keep independent Mica bridges; closing one leaves the other intact", async () => {
+  resetLiveEventBusForTest();
+  const dataA = mkdtempSync(join(tmpdir(), "conflux-mica-dual-a-"));
+  const repoA = mkdtempSync(join(tmpdir(), "conflux-mica-dual-repo-a-"));
+  const dataB = mkdtempSync(join(tmpdir(), "conflux-mica-dual-b-"));
+  const repoB = mkdtempSync(join(tmpdir(), "conflux-mica-dual-repo-b-"));
+  const stateA = join(dataA, "state.json");
+  const stateB = join(dataB, "state.json");
+  const serverA = await startServer(dataA, createShimRunner(stateA));
+  const dbA: DB = openDb({ dataDir: dataA, dbPath: join(dataA, "conflux-v2.db"), scope: "global" });
+  const threadA = insertThread(dbA, {
+    project_id: null,
+    name: "双服务器线程A",
+    kind: "external",
+    runtime: "claude",
+    workdir: repoA,
+  });
+
+  const lastBadgeFor = (statePath: string, paneId: number) =>
+    readShimLog<ShimBadgeRecord>(statePath, "badges")
+      .filter((b) => b.pane_id === paneId)
+      .at(-1);
+  const tick = (db: DB, threadId: string, state: ThreadState) => {
+    updateThread(db, threadId, { state });
+    publishLiveEvent({ type: "thread.updated", thread_id: threadId, payload: { action: "test" } });
+  };
+
+  let serverB: Awaited<ReturnType<typeof startServer>> | null = null;
+  let dbB: DB | null = null;
+  try {
+    // 1. Server A owns a live bridge: binding a pane opens it through A's shim.
+    const openA = await jsonPost(serverA.baseUrl, `/threads/${threadA.id}/mica/open`, { mode: "tab" });
+    assert.equal(openA.status, 200);
+    const paneA = ((await openA.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    tick(dbA, threadA.id, "waiting_approval");
+    await pollUntil(
+      () => lastBadgeFor(stateA, paneA)?.state === "attention",
+      { label: "server A badge mirror before server B starts", detail: () => JSON.stringify(lastBadgeFor(stateA, paneA)) },
+    );
+
+    // 2. Server B joins the process: its bridge start must not stop A's, and
+    //    B's own mirror comes up against ITS shim state file.
+    serverB = await startServer(dataB, createShimRunner(stateB));
+    dbB = openDb({ dataDir: dataB, dbPath: join(dataB, "conflux-v2.db"), scope: "global" });
+    const threadB = insertThread(dbB, {
+      project_id: null,
+      name: "双服务器线程B",
+      kind: "external",
+      runtime: "claude",
+      workdir: repoB,
+    });
+    const openB = await jsonPost(serverB.baseUrl, `/threads/${threadB.id}/mica/open`, { mode: "tab" });
+    assert.equal(openB.status, 200);
+    const paneB = ((await openB.json()) as { pane: MicaPaneInfo }).pane.pane_id;
+    tick(dbA, threadA.id, "running");
+    tick(dbB, threadB.id, "waiting_approval");
+    await pollUntil(
+      () => lastBadgeFor(stateA, paneA)?.state === "running",
+      { label: "server A badge mirror survives server B starting", detail: () => JSON.stringify(lastBadgeFor(stateA, paneA)) },
+    );
+    await pollUntil(
+      () => lastBadgeFor(stateB, paneB)?.state === "attention",
+      { label: "server B badge mirror works on its own shim", detail: () => JSON.stringify(lastBadgeFor(stateB, paneB)) },
+    );
+
+    // 3. Close server A — the FIRST-started one. A no-arg stop would kill the
+    //    most recently started bridge (B's); the per-DB stop must leave B intact.
+    await serverA.app.close();
+    tick(dbB, threadB.id, "running");
+    await pollUntil(
+      () => lastBadgeFor(stateB, paneB)?.state === "running",
+      { label: "server B badge mirror survives server A closing", detail: () => JSON.stringify(lastBadgeFor(stateB, paneB)) },
+    );
+    const statusB = (await (await fetch(`${serverB.baseUrl}/mica/status`)).json()) as {
+      available: boolean;
+      running: boolean;
+    };
+    assert.equal(statusB.available, true, "server B routes keep talking to B's bridge");
+    const focusB = await fetch(`${serverB.baseUrl}/threads/${threadB.id}/mica/focus`, { method: "POST" });
+    assert.equal(focusB.status, 200, "server B mica routes stay healthy after A closed");
+  } finally {
+    try {
+      await serverA.app.close();
+    } catch {
+      // already closed by the close-A-first leg
+    }
+    if (serverB) await serverB.app.close();
+    stopWalCheckpoint(dbA);
+    if (dbB) {
+      stopWalCheckpoint(dbB);
+      if (dbB.open) dbB.close();
+    }
+    if (dbA.open) dbA.close();
+    rmSync(dataA, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoA, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(dataB, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repoB, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });

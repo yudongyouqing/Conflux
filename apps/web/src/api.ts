@@ -191,6 +191,9 @@ function readConsoleFederationSecret(): string {
 
 const consoleFederationSecret = readConsoleFederationSecret();
 
+/** Events requested per `/threads/:id/events` page (a full page may mean more remain). */
+export const THREAD_EVENTS_PAGE_SIZE = 500;
+
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
 }
@@ -314,7 +317,17 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   resetAllSettingsAndStorage: () =>
-    request<{ ok: true; cleared_tables: number; cleared_paths: number }>("/settings/reset-all", {
+    request<{
+      ok: true;
+      cleared_tables: number;
+      cleared_paths: number;
+      /**
+       * dataDir entry names locked on disk (EBUSY/EPERM) that could not be
+       * deleted. Optional: servers predating this field simply omit it and
+       * the UI falls back to the plain reload.
+       */
+      failed_paths?: string[];
+    }>("/settings/reset-all", {
       method: "POST",
       body: JSON.stringify({ confirm: "RESET_ALL" }),
     }),
@@ -607,7 +620,7 @@ export const api = {
   dismissThread: (id: string) =>
     request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
   listThreadEvents: (id: string, after = 0) =>
-    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
+    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=${THREAD_EVENTS_PAGE_SIZE}`),
   sendPrompt: (
     id: string,
     body: {
@@ -731,7 +744,9 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
+      `/threads/archive?${qs.toString()}`,
+    );
   },
   importArchiveSession: (body: {
     runtime: RuntimeId;
@@ -754,7 +769,7 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
       `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
     );
   },

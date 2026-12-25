@@ -31,9 +31,37 @@ const PENDING_FRAMES_LIMIT = 1000;
 
 const DEFAULT_SSE_HANDSHAKE_MS = 10_000;
 
+/** Peer SSE frames are small event-bus envelopes; anything near this size is a broken/malicious stream (parity with the mica-mux line cap). */
+const DEFAULT_MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
+
+/**
+ * A snapshot over a slow DERP/Tailnet link can legitimately take seconds;
+ * tearing the healthy SSE stream down for it flaps protection locks, so the
+ * default budget is generous and overridable.
+ */
+const DEFAULT_SNAPSHOT_TIMEOUT_MS = 8_000;
+const MAX_SNAPSHOT_TIMEOUT_MS = 120_000;
+
+/** Snapshot-only refetch ladder while the SSE stream itself stays healthy. */
+const SNAPSHOT_RETRY_BACKOFF_MS = [400, 800];
+/** After this many consecutive snapshot failures the full reconnect takes over. */
+const MAX_CONSECUTIVE_SNAPSHOT_FAILURES = 3;
+
 function sseHandshakeTimeoutMs(): number {
   const raw = Number(process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SSE_HANDSHAKE_MS;
+}
+
+function maxSseBufferBytes(): number {
+  const raw = Number(process.env.CONFLUX_FEDERATION_SSE_BUFFER_BYTES);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_SSE_BUFFER_BYTES;
+}
+
+function snapshotTimeoutMs(): number {
+  const raw = Number(process.env.CONFLUX_FEDERATION_SNAPSHOT_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0
+    ? Math.min(raw, MAX_SNAPSHOT_TIMEOUT_MS)
+    : DEFAULT_SNAPSHOT_TIMEOUT_MS;
 }
 
 function reconnectBackoffMs(idx: number): number {
@@ -85,6 +113,16 @@ interface NodeSession {
    * entries a newer install already replayed.
    */
   snapshotAttempt: number;
+  /** Snapshot-only retry timer used while the SSE stream stays healthy. */
+  snapshotRetryTimer: NodeJS.Timeout | null;
+  /** Consecutive snapshot failures; the full reconnect takes over at the cap. */
+  snapshotFailures: number;
+  /**
+   * True while the offline announcement for this node has already been
+   * broadcast: repeated reconnect failures must not re-spam identical
+   * `remote_disconnected` / lock events. Reset on the next successful connect.
+   */
+  disconnectAnnounced: boolean;
 }
 
 /**
@@ -211,6 +249,9 @@ export class FederationAggregator {
       snapshotInstalled: false,
       framesDropped: false,
       snapshotAttempt: 0,
+      snapshotRetryTimer: null,
+      snapshotFailures: 0,
+      disconnectAnnounced: false,
       connected: false,
       abort: null,
       reconnectTimer: null,
@@ -236,11 +277,61 @@ export class FederationAggregator {
           if (ok) {
             session.backoffIdx = 0;
           } else {
-            this.scheduleReconnect(session);
+            this.handleSnapshotFailure(session);
           }
         });
       },
     });
+  }
+
+  /**
+   * A failed snapshot no longer tears down a healthy SSE stream: frames keep
+   * buffering and only the snapshot is refetched with backoff. The full
+   * reconnect ladder is reserved for a stream that died too, or for snapshot
+   * failures persistent enough that the cached view can no longer be trusted.
+   */
+  private handleSnapshotFailure(session: NodeSession): void {
+    if (this.stopped) return;
+    if (!session.connected || session.abort?.signal.aborted) {
+      this.scheduleReconnect(session);
+      return;
+    }
+    session.snapshotFailures += 1;
+    if (session.snapshotFailures >= MAX_CONSECUTIVE_SNAPSHOT_FAILURES) {
+      this.markNodeDisconnected(session.nodeId, "snapshot keeps failing");
+      return;
+    }
+    if (session.snapshotRetryTimer) return;
+    const delay =
+      SNAPSHOT_RETRY_BACKOFF_MS[Math.min(session.snapshotFailures - 1, SNAPSHOT_RETRY_BACKOFF_MS.length - 1)];
+    session.snapshotRetryTimer = setTimeout(() => {
+      session.snapshotRetryTimer = null;
+      if (this.stopped || !session.connected) return;
+      void this.syncThreadSnapshot(session).then((ok) => {
+        if (ok) {
+          session.backoffIdx = 0;
+        } else {
+          this.handleSnapshotFailure(session);
+        }
+      });
+    }, delay);
+    session.snapshotRetryTimer.unref?.();
+  }
+
+  /**
+   * One healthy peer contact resets both failure-tracking flags: the offline
+   * announcement dedup AND the snapshot-retry budget (a budget left at the
+   * escalation cap by a previous cycle would tear down every later stream on
+   * its first transient snapshot failure).
+   */
+  private markSessionHealthy(session: NodeSession): void {
+    session.connected = true;
+    session.disconnectAnnounced = false;
+    session.snapshotFailures = 0;
+    if (session.snapshotRetryTimer) {
+      clearTimeout(session.snapshotRetryTimer);
+      session.snapshotRetryTimer = null;
+    }
   }
 
   private teardownSession(session: NodeSession): void {
@@ -249,6 +340,10 @@ export class FederationAggregator {
     if (session.reconnectTimer) {
       clearTimeout(session.reconnectTimer);
       session.reconnectTimer = null;
+    }
+    if (session.snapshotRetryTimer) {
+      clearTimeout(session.snapshotRetryTimer);
+      session.snapshotRetryTimer = null;
     }
   }
 
@@ -264,6 +359,14 @@ export class FederationAggregator {
     }
     logger.info({ nodeId, reason }, "federation node disconnected");
     session.connected = false;
+    if (session.disconnectAnnounced) {
+      // Already offline in the UI: repeated reconnect failures must not
+      // re-broadcast identical protective locks and node events every cycle.
+      this.teardownSession(session);
+      this.scheduleReconnect(session);
+      return;
+    }
+    session.disconnectAnnounced = true;
     this.teardownSession(session);
     // The sender owns the online verdict; once its connection drops, its
     // threads leave the online set immediately — details stay browsable and
@@ -331,7 +434,7 @@ export class FederationAggregator {
     session.snapshotInstalled = false;
     try {
       const res = await this.fetchImpl(`${session.baseUrl}/api/federation/threads`, {
-        signal: AbortSignal.timeout(1500),
+        signal: AbortSignal.timeout(snapshotTimeoutMs()),
         headers: { ...this.authHeaders(), Accept: "application/json" },
       });
       if (!res.ok) {
@@ -347,6 +450,11 @@ export class FederationAggregator {
       // would wipe entries the newer attempt already replayed, with an
       // already-drained buffer left to save them.
       if (attempt !== session.snapshotAttempt) return true;
+      // The stream this snapshot raced against was torn down mid-flight
+      // (overflow, eof, persistent snapshot failures): installing would flip
+      // a dead session back to "connected", strip protective locks, and reset
+      // the offline announcement. The pending reconnect owns the recovery.
+      if (!session.abort || session.abort.signal.aborted) return false;
       logger.info(
         { nodeId: session.nodeId, threads: body.threads?.length ?? 0, seq: body.seq ?? 0, attempt },
         "federation snapshot installed",
@@ -364,7 +472,9 @@ export class FederationAggregator {
         session.appliedSeq = body.seq;
       }
       session.snapshotInstalled = true;
-      session.connected = true;
+      // The peer answered authoritatively: clear the slow-snapshot retry
+      // state so the next failure starts a fresh, bounded cycle.
+      this.markSessionHealthy(session);
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
         publishLiveEvent({
@@ -382,9 +492,13 @@ export class FederationAggregator {
       if (session.framesDropped) {
         // The buffer overflowed while this snapshot was in flight, so the
         // replay may have holes. Re-read the authoritative snapshot instead
-        // of trusting a lossy reorder.
+        // of trusting a lossy reorder — and a failed re-read must enter the
+        // same retry ladder, or the session would sit "connected" forever
+        // with every subsequent frame silently buffering and dropping.
         session.framesDropped = false;
-        void this.syncThreadSnapshot(session);
+        void this.syncThreadSnapshot(session).then((ok) => {
+          if (!ok) this.handleSnapshotFailure(session);
+        });
       }
       return true;
     } catch (err) {
@@ -428,7 +542,7 @@ export class FederationAggregator {
         this.scheduleReconnect(session);
         return;
       }
-      session.connected = true;
+      this.markSessionHealthy(session);
       opts.onSubscribed?.();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -437,6 +551,13 @@ export class FederationAggregator {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
+        if (Buffer.byteLength(buffer, "utf8") > maxSseBufferBytes()) {
+          // A peer streaming bytes without a frame terminator must never grow
+          // the read buffer unboundedly: abort, protect, and let the reconnect
+          // ladder resync from the authoritative snapshot.
+          this.markNodeDisconnected(session.nodeId, "sse frame overflow");
+          return;
+        }
         let sep = buffer.indexOf("\n\n");
         while (sep >= 0) {
           const frame = buffer.slice(0, sep);
@@ -903,7 +1024,8 @@ export class FederationAggregator {
     nodeId: string,
     queryString: string,
   ): Promise<
-    { ok: true; sessions: ArchivedSessionSummary[] } | { ok: false; status: number; message: string }
+    | { ok: true; sessions: ArchivedSessionSummary[]; has_more: boolean }
+    | { ok: false; status: number; message: string }
   > {
     const session = this.sessions.get(nodeId);
     if (!session) {
@@ -920,8 +1042,13 @@ export class FederationAggregator {
       if (!res.ok) {
         return { ok: false, status: res.status, message: `远程归档读取失败 (${res.status})` };
       }
-      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[] };
-      return { ok: true, sessions: Array.isArray(body.sessions) ? body.sessions : [] };
+      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[]; has_more?: boolean };
+      return {
+        ok: true,
+        sessions: Array.isArray(body.sessions) ? body.sessions : [],
+        // Peers on older builds omit the flag; treat missing as "complete".
+        has_more: body.has_more === true,
+      };
     } catch (err) {
       return {
         ok: false,

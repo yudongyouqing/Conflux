@@ -82,6 +82,7 @@ export function ImportSessionsModal({
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [hasMore, setHasMore] = useState(false);
   const [reload, setReload] = useState(0);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState(new Set<string>());
@@ -115,6 +116,7 @@ export function ImportSessionsModal({
     let cancelled = false;
     setLoading(true);
     setLoadError("");
+    setHasMore(false);
     const fetchSessions = remoteTarget
       ? api.listRemoteArchivedSessions(remoteTarget.nodeId, {
           includeRecent: true,
@@ -122,9 +124,10 @@ export function ImportSessionsModal({
         })
       : api.searchArchiveSessions("", undefined, PAGE_SIZE, { includeRecent: true, catalog: true });
     fetchSessions
-      .then(({ sessions: items }) => {
+      .then(({ sessions: items, has_more }) => {
         if (cancelled) return;
         setSessions(items);
+        setHasMore(has_more === true);
         setSelected(
           new Set(
             items
@@ -436,6 +439,14 @@ export function ImportSessionsModal({
             >
               加载更早的会话
             </button>
+          )}
+          {hasMore && filtered.length <= limit && (
+            <div
+              data-testid="import-sessions-truncated-hint"
+              className="border-t border-line px-3 py-2 text-center text-2xs text-ink-muted"
+            >
+              历史会话较多，仅显示最近的记录
+            </div>
           )}
         </div>
         <div className="flex items-center gap-2 rounded-b-xl border-t border-line px-4 py-2.5 text-xs">

@@ -1,26 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveGitBinary } from "../core/git-worktree.js";
 import { createProject, discoverProjectCandidates, isNoiseProjectDir } from "../core/projects.js";
 import { startHttpServer } from "../http/server.js";
-import { makeDb } from "./helpers.js";
+import { initGitDir, makeDb } from "./helpers.js";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
-}
-
-function initGitDir(dir: string): void {
-  mkdirSync(dir, { recursive: true });
-  execFileSync(resolveGitBinary(), ["init", "-b", "main"], {
-    cwd: dir,
-    encoding: "utf8",
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
 }
 
 describe("Project directory discovery & enhanced session archive import", () => {
@@ -119,9 +107,11 @@ describe("Project directory discovery & enhanced session archive import", () => 
       assert.equal(archRes.statusCode, 200);
       const archBody = archRes.json() as {
         sessions: Array<{ external_session_id: string; cwd: string }>;
+        has_more: boolean;
       };
       assert.equal(archBody.sessions.length, 1);
       assert.equal(archBody.sessions[0].external_session_id, "sess-recent-a");
+      assert.equal(archBody.has_more, false, "complete small archive must not claim truncation");
 
       // Importing with ensure_project=true registers beta-repo in projects table automatically
       const impRes = await server.inject({
@@ -137,6 +127,96 @@ describe("Project directory discovery & enhanced session archive import", () => 
       const projRes = await server.inject({ method: "GET", url: "/projects" });
       const projBody = projRes.json() as { projects: Array<{ name: string }> };
       assert.ok(projBody.projects.some((p) => p.name === "beta-repo"));
+    } finally {
+      await server.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("bounds the archive catalog at 500 with has_more while by-ID imports and candidate walks reach older sessions", async () => {
+    const root = makeTempDir("cfx-proj-bigcat-");
+    const dbDir = join(root, "data");
+    const claudeHome = join(root, ".claude-fixture");
+    const repo = join(root, "big-repo");
+    mkdirSync(dbDir, { recursive: true });
+    initGitDir(repo);
+    const claudeProjDir = join(claudeHome, "projects", "fixture-proj");
+    mkdirSync(claudeProjDir, { recursive: true });
+
+    // 505 sessions: index 0 is 2 days old (outside the 24h scan window and
+    // below the 500-file probe order), the rest are staggered minutes apart.
+    const total = 505;
+    const oldestId = "sess-big-0000";
+    for (let i = 0; i < total; i++) {
+      const at = i === 0 ? Date.now() - 2 * 24 * 3600 * 1000 : Date.now() - i * 60_000;
+      const p = join(claudeProjDir, `sess-big-${String(i).padStart(4, "0")}.jsonl`);
+      writeFileSync(
+        p,
+        `${JSON.stringify({
+          type: "user",
+          cwd: repo,
+          message: { role: "user", content: `bulk session ${i}` },
+          timestamp: new Date(at).toISOString(),
+        })}\n`,
+      );
+      const t = new Date(at);
+      utimesSync(p, t, t);
+    }
+
+    const server = await startHttpServer({
+      host: "127.0.0.1",
+      port: 0,
+      overrideDataDir: dbDir,
+      discoveryOptions: {
+        enabled: true,
+        claudeHome,
+        codexHome: join(root, ".codex-empty"),
+        agyHomes: [],
+        pollIntervalMs: 60_000,
+      },
+    });
+    try {
+      // Catalog browsing is bounded: exactly the hard cap, with an honest
+      // has_more flag on the HTTP response.
+      const catRes = await server.inject({
+        method: "GET",
+        url: "/threads/archive?catalog=1&include_recent=1",
+      });
+      assert.equal(catRes.statusCode, 200);
+      const catBody = catRes.json() as {
+        sessions: Array<{ external_session_id: string }>;
+        has_more: boolean;
+      };
+      assert.equal(catBody.sessions.length, 500, "catalog result cap holds at the hard bound");
+      assert.equal(catBody.has_more, true, "a truncated catalog must flag has_more through the route");
+      assert.ok(
+        !catBody.sessions.some((s) => s.external_session_id === oldestId),
+        "the oldest session falls outside the capped page",
+      );
+
+      // By-ID import walks the FULL archive: the 505th-newest session stays
+      // importable instead of 404ing behind the probe window.
+      const impRes = await server.inject({
+        method: "POST",
+        url: "/threads/archive/import",
+        payload: { runtime: "claude", external_session_id: oldestId },
+      });
+      assert.equal(impRes.statusCode, 201, "targeted import must reach beyond the probe window");
+
+      // Candidate aggregation keeps its full-archive walk too.
+      const discovery = (
+        server as unknown as {
+          confluxDiscovery?: {
+            listKnownLocalSessions(limit: number): Promise<Array<{ external_session_id: string }>>;
+          };
+        }
+      ).confluxDiscovery;
+      assert.ok(discovery, "server exposes its discovery coordinator");
+      const known = await discovery.listKnownLocalSessions(600);
+      assert.ok(
+        known.some((s) => s.external_session_id === oldestId),
+        "listKnownLocalSessions reaches sessions beyond the newest 500",
+      );
     } finally {
       await server.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

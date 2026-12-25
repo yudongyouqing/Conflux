@@ -283,7 +283,7 @@ export function registerThreadRoutes(
       if (!ok) return sendHttpError(reply, 404, "thread not found");
       let paneClosed = false;
       if (paneId != null) {
-        const mica = getMicaBridge()?.client();
+        const mica = getMicaBridge(db)?.client();
         if (mica) {
           try {
             await mica.closePane(paneId);
@@ -1862,12 +1862,12 @@ export function registerThreadRoutes(
     };
   }>("/threads/archive", async (req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    if (!coordinator) return reply.send({ sessions: [] });
+    if (!coordinator) return reply.send({ sessions: [], has_more: false });
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const days = req.query.days ? Number(req.query.days) : undefined;
     const includeRecent =
       req.query.include_recent === "1" || req.query.include_recent === "true";
-    const sessions = coordinator.searchArchivedSessions(
+    const result = await coordinator.searchArchivedSessionsPage(
       req.query.q ?? "",
       req.query.runtime,
       Number.isFinite(limit) ? limit : 50,
@@ -1878,7 +1878,7 @@ export function registerThreadRoutes(
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
-    return reply.send({ sessions });
+    return reply.send({ sessions: result.sessions, has_more: result.has_more });
   });
 
   app.post<{

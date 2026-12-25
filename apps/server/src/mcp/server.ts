@@ -184,7 +184,7 @@ export async function ensureMcpThread(
     const registered = registerExisting.immediate();
     if (registered) {
       if (registered.mica_pane_id !== existing.mica_pane_id) {
-        getMicaBridge()?.notifyBindingChanged();
+        getMicaBridge(db)?.notifyBindingChanged();
       }
       publishLiveEvent({
         type: "thread.updated",
@@ -216,7 +216,7 @@ export async function ensureMcpThread(
     mica_pane_id: paneId,
     presence_owner: opts.presence_owner ?? null,
   });
-  if (created.mica_pane_id != null) getMicaBridge()?.notifyBindingChanged();
+  if (created.mica_pane_id != null) getMicaBridge(db)?.notifyBindingChanged();
   // A client just registered: that connection itself vouches liveness, so the
   // session enters the online set immediately instead of waiting for its
   // first tool call.
@@ -612,7 +612,7 @@ export async function createMcpServer(
         }
 
         const micaClient =
-          getMicaBridge()?.client() ??
+          getMicaBridge(db)?.client() ??
           createMicaClient(createDefaultMicaRunner(resolveMicaExecutable(db)));
         try {
           const snapshot = await micaClient.read(paneId, {
@@ -623,7 +623,7 @@ export async function createMcpServer(
         } catch (err) {
           if (err instanceof MicaCliError && err.code === "bad_target") {
             unbindMicaPane(db, paneId, "mcp_read_bad_target");
-            getMicaBridge()?.notifyBindingChanged();
+            getMicaBridge(db)?.notifyBindingChanged();
             throw new Error(
               `Mica pane #${paneId} is closed or no longer exists; stale binding cleared`,
               { cause: err },

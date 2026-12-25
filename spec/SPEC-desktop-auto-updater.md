@@ -43,7 +43,7 @@ Add native, cryptographically verified, single-channel auto-updates to the Confl
 - `Cargo.toml`:
   - Add `tauri-plugin-updater = "2"` and `tauri-plugin-process = "2"`.
 - `capabilities/default.json`:
-  - Add `"updater:default"` and `"process:default"` permissions.
+  - Grant only `allow-conflux-commands` for the local-server origin — the webview never imports `@tauri-apps/plugin-process` / `@tauri-apps/plugin-updater` (all updater calls go through the Rust-mediated `window.confluxDesktop.updater` bridge), so `"updater:default"` and `"process:default"` must stay ungranted to remote origins.
 
 ### 2. Rust Updater Module & `window.confluxDesktop.updater` Bridge (`apps/desktop-tauri/src-tauri/src/`)
 

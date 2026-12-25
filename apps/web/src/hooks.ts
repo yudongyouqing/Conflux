@@ -4,10 +4,11 @@ import type {
   AgentThread,
   GitReviewScope,
   MicaScreenFrame,
+  ThreadEvent,
   ToolApprovalDecision,
   ToolPolicyUpdateRequest,
 } from "@conflux/shared";
-import { api } from "./api";
+import { api, THREAD_EVENTS_PAGE_SIZE } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
 
 /**
@@ -29,10 +30,80 @@ export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
   } else {
     void qc.prefetchQuery({
       queryKey: ["thread-events", thread.id],
-      queryFn: () => api.listThreadEvents(thread.id),
+      queryFn: () => fetchThreadEvents(qc, thread.id),
       staleTime: 15_000,
     });
   }
+}
+
+/** Newest-event cap for one thread's cached timeline: the REST page is 500, and
+ *  incremental appends must never grow the client window without bound. */
+const MAX_CACHED_THREAD_EVENTS = 1000;
+/**
+ * Pages consumed per fetch: a full page means the outage backlog may hold more,
+ * so the fetch pages forward instead of leaving a silent gap; whatever still
+ * remains arrives on the next invalidation or the safety-net poll.
+ */
+const MAX_THREAD_EVENTS_PAGES_PER_FETCH = 4;
+
+/**
+ * Monotonic incremental merge for thread event pages: appends only events the
+ * cache does not already hold (seq-deduped, ascending) and trims the oldest
+ * head beyond the cap, keeping a contiguous seq window exactly like the
+ * server-side `after` pagination. Pure: returns the same reference when the
+ * incoming page changes nothing.
+ */
+export function mergeThreadEventsPage(current: ThreadEvent[], incoming: ThreadEvent[]): ThreadEvent[] {
+  if (incoming.length === 0) return current;
+  const seen = new Set(current.map((e) => e.seq));
+  const merged = current.slice();
+  for (const ev of incoming) {
+    // Tolerate a malformed element (proxy garbage) instead of throwing from
+    // inside a setQueryData-style updater.
+    if (!ev || typeof ev.seq !== "number") continue;
+    if (seen.has(ev.seq)) continue;
+    seen.add(ev.seq);
+    merged.push(ev);
+  }
+  merged.sort((a, b) => a.seq - b.seq);
+  return merged.length > MAX_CACHED_THREAD_EVENTS ? merged.slice(-MAX_CACHED_THREAD_EVENTS) : merged;
+}
+
+/**
+ * Incremental `thread-events` query function: when the cache already holds a
+ * page for the thread, fetch only `after` its newest seq and merge, instead of
+ * re-reading the full window on every SSE invalidation. A cold cache (first
+ * load, cleared after a delete/reset) naturally performs the full `after=0`
+ * fetch; the query key scopes the lookup to exactly one thread. A full page
+ * pages forward (bounded) so a long outage backlog cannot leave a silent gap
+ * in the middle of the timeline.
+ */
+export async function fetchThreadEvents(
+  qc: QueryClient,
+  threadId: string,
+): Promise<{ events: ThreadEvent[] } | null> {
+  const cached = qc.getQueryData<{ events: ThreadEvent[] }>(["thread-events", threadId]);
+  let events = cached && Array.isArray(cached.events) ? cached.events : [];
+  let after = events.length > 0 ? Math.max(...events.map((e) => e.seq)) : 0;
+  let merged = false;
+  for (let page = 0; page < MAX_THREAD_EVENTS_PAGES_PER_FETCH; page++) {
+    const resp = await api.listThreadEvents(threadId, after);
+    if (!resp || !Array.isArray(resp.events)) {
+      // Anomalous body: keep the established passthrough semantics for the
+      // first page; once a page has merged, keep the merged view over nulling.
+      return merged ? { events } : resp;
+    }
+    if (resp.events.length === 0) break;
+    events = mergeThreadEventsPage(events, resp.events);
+    merged = true;
+    const newest = Math.max(...resp.events.map((e) => e.seq));
+    if (newest <= after) break;
+    after = newest;
+    if (resp.events.length < THREAD_EVENTS_PAGE_SIZE) break;
+  }
+  // An empty page must never wipe the visible timeline: the cached reference
+  // (or the cold empty page) passes through; merged pages return the window.
+  return { events };
 }
 
 /**
@@ -95,10 +166,11 @@ export function useThreadDetail(threadId: string | null) {
 }
 
 export function useThreadEvents(threadId: string | null) {
+  const qc = useQueryClient();
   const refetchInterval = useAdaptiveRefetchInterval(20_000, 4_000);
   return useQuery({
     queryKey: ["thread-events", threadId],
-    queryFn: () => api.listThreadEvents(threadId!),
+    queryFn: () => fetchThreadEvents(qc, threadId!),
     enabled: Boolean(threadId),
     staleTime: 15_000,
     refetchInterval,

@@ -10,6 +10,7 @@ import {
 import {
   enableTailscaleServe,
   getTailscaleServeStatus,
+  parseTailscaleServeStatus,
   resolveTailscaleBinary,
 } from "../core/tailscale/serve.js";
 
@@ -177,4 +178,130 @@ test("macOS detector avoids spawning Tailscale.app when no Tailscale interface i
   assert.equal(snap.running, false);
   assert.equal(snap.backend_state, "Stopped");
   assert.deepEqual(calls, [], "must not spawn Tailscale.app bundle executable when tunnel interface is down");
+});
+
+test("parseTailscaleServeStatus matches exact backend ports structurally, never digit substrings", () => {
+  // Modern `serve status --json` shape: Web handler maps keyed by host:port.
+  const webShape = JSON.stringify({
+    "machine.tail1234.ts.net": {
+      Web: {
+        "machine.tail1234.ts.net:443": {
+          Handlers: {
+            "/": { Proxy: "http://127.0.0.1:19527" },
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(parseTailscaleServeStatus(webShape, 9527), { enabled: false, https_url: null });
+  assert.deepEqual(parseTailscaleServeStatus(webShape, 19527), {
+    enabled: true,
+    https_url: "https://machine.tail1234.ts.net",
+  });
+
+  // TCP forward shape (serve --bg <port>) under a DNS host key.
+  const tcpShape = JSON.stringify({
+    "machine.tail1234.ts.net": { TCP: { "443": { TCPForward: "127.0.0.1:9527" } } },
+  });
+  assert.deepEqual(parseTailscaleServeStatus(tcpShape, 9527), {
+    enabled: true,
+    https_url: "https://machine.tail1234.ts.net",
+  });
+  assert.deepEqual(parseTailscaleServeStatus(tcpShape, 19527), { enabled: false, https_url: null });
+
+  // Legacy simplified shape (serve port keyed at the top level, no host): the
+  // port matches but no public URL can be attributed.
+  const legacyShape = JSON.stringify({ "443": { TCP: { target: "http://127.0.0.1:9527" } } });
+  assert.deepEqual(parseTailscaleServeStatus(legacyShape, 9527), { enabled: true, https_url: null });
+  assert.deepEqual(parseTailscaleServeStatus(legacyShape, 19527), { enabled: false, https_url: null });
+
+  // Multiple hosts on non-443 serve ports: each port maps to ITS site URL.
+  const multiHost = JSON.stringify({
+    "alpha.tail1234.ts.net": {
+      Web: {
+        "alpha.tail1234.ts.net:8443": {
+          Handlers: { "/": { Proxy: "http://127.0.0.1:9527" } },
+        },
+      },
+    },
+    "beta.tail1234.ts.net": {
+      Web: {
+        "beta.tail1234.ts.net:443": {
+          Handlers: { "/": { Proxy: "http://localhost:19527" } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(parseTailscaleServeStatus(multiHost, 9527), {
+    enabled: true,
+    https_url: "https://alpha.tail1234.ts.net",
+  });
+  assert.deepEqual(parseTailscaleServeStatus(multiHost, 19527), {
+    enabled: true,
+    https_url: "https://beta.tail1234.ts.net",
+  });
+
+  // IPv6 loopback backends (bracketed) and unbracketed non-forward literals.
+  const ipv6Shape = JSON.stringify({
+    "machine.tail1234.ts.net": {
+      Web: {
+        "machine.tail1234.ts.net:443": {
+          Handlers: { "/": { Proxy: "http://[::1]:9527" } },
+        },
+      },
+    },
+  });
+  assert.deepEqual(parseTailscaleServeStatus(ipv6Shape, 9527), {
+    enabled: true,
+    https_url: "https://machine.tail1234.ts.net",
+  });
+  assert.deepEqual(parseTailscaleServeStatus(ipv6Shape, 1), { enabled: false, https_url: null });
+  assert.deepEqual(
+    parseTailscaleServeStatus(
+      JSON.stringify({ "machine.tail1234.ts.net": { TCP: { "443": { TCPForward: "fd7a::1" } } } }),
+      1,
+    ),
+    { enabled: false, https_url: null },
+    "unbracketed IPv6 literal is not a host:port forward for port 1",
+  );
+
+  // Empty / unrelated payloads report not-served instead of guessing.
+  assert.deepEqual(parseTailscaleServeStatus("{}", 9527), { enabled: false, https_url: null });
+  assert.deepEqual(parseTailscaleServeStatus("", 9527), { enabled: false, https_url: null });
+});
+
+test("parseTailscaleServeStatus text fallback stays boundary-safe for legacy non-JSON output", () => {
+  const legacyText = "https://machine.tail1234.ts.net/ => http://127.0.0.1:9527\n";
+  assert.deepEqual(parseTailscaleServeStatus(legacyText, 9527), {
+    enabled: true,
+    https_url: "https://machine.tail1234.ts.net",
+  });
+  // ":19527" must not light up port 9527 the way a substring check would.
+  assert.deepEqual(parseTailscaleServeStatus(legacyText.replace("9527", "19527"), 9527), {
+    enabled: false,
+    https_url: null,
+  });
+  // A trailing slash after the port is still the same port.
+  assert.deepEqual(parseTailscaleServeStatus("https://machine.tail1234.ts.net/ => http://127.0.0.1:9527/\n", 9527), {
+    enabled: true,
+    https_url: "https://machine.tail1234.ts.net",
+  });
+  // Multi-host legacy output attributes each port to ITS site's URL.
+  const multiHostText = [
+    "https://alpha.tail1234.ts.net/ => http://127.0.0.1:19527",
+    "https://beta.tail1234.ts.net/ => http://127.0.0.1:9527",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseTailscaleServeStatus(multiHostText, 9527), {
+    enabled: true,
+    https_url: "https://beta.tail1234.ts.net",
+  });
+  assert.deepEqual(parseTailscaleServeStatus(multiHostText, 19527), {
+    enabled: true,
+    https_url: "https://alpha.tail1234.ts.net",
+  });
+  assert.deepEqual(parseTailscaleServeStatus("tailscale serve is off\n", 9527), {
+    enabled: false,
+    https_url: null,
+  });
 });

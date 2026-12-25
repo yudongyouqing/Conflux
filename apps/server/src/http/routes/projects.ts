@@ -224,7 +224,7 @@ export function registerProjectRoutes(
       return reply.send({ projects: discoveredProjectsCache.projects });
     }
     const coordinator = getDiscoveryCoordinator(db);
-    const sessions = coordinator ? coordinator.listKnownLocalSessions(300) : [];
+    const sessions = coordinator ? await coordinator.listKnownLocalSessions(300) : [];
     const projects = await discoverProjectCandidates(db, sessions);
     discoveredProjectsCache = { at: Date.now(), projects };
     return reply.send({ projects });

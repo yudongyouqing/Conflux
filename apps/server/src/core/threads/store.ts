@@ -978,8 +978,8 @@ export function deleteThreadRow(db: DB, id: string): boolean {
  * while keeping the DB row, the on-disk `.jsonl` transcript, and any git
  * worktree fully intact. The `dismissed_at` tombstone also stops the
  * discovery coordinator's passive polls from resurrecting the session, and
- * `searchArchivedSessions` reports it as not-imported so the archive import
- * flow can bring it back at any time.
+ * the archive search (`searchArchivedSessionsPage`) reports it as
+ * not-imported so the archive import flow can bring it back at any time.
  */
 export function dismissThread(db: DB, id: string): boolean {
   const res = db

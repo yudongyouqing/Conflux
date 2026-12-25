@@ -1392,10 +1392,12 @@ export default function App() {
   const [copyStatus, setCopyStatus] = useState("");
   const [headerRenaming, setHeaderRenaming] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState("");
+  const [headerRenameError, setHeaderRenameError] = useState<string | null>(null);
   const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
   const headerRenameCommittedRef = useRef(false);
   useEffect(() => {
     setHeaderRenaming(false);
+    setHeaderRenameError(null);
   }, [activeThreadId]);
   useEffect(() => {
     if (!headerRenaming) return;
@@ -1406,6 +1408,7 @@ export default function App() {
     if (!activeThread || activeIsRemote) return;
     headerRenameCommittedRef.current = false;
     setHeaderNameDraft(activeThread.name);
+    setHeaderRenameError(null);
     setHeaderRenaming(true);
   };
   const commitHeaderRename = () => {
@@ -1414,13 +1417,27 @@ export default function App() {
     setHeaderRenaming(false);
     const trimmed = headerNameDraft.trim();
     if (activeThread && trimmed && trimmed !== activeThread.name) {
-      void handleRenameThread(activeThread.id, trimmed);
+      const renamedId = activeThread.id;
+      handleRenameThread(renamedId, trimmed).catch((err: unknown) => {
+        // A slow failure landing after the user switched threads must not
+        // blame the thread now shown in the header.
+        if (activeThreadIdRef.current !== renamedId) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setHeaderRenameError(`重命名失败：${msg || "请稍后重试"}`);
+      });
     }
   };
   const cancelHeaderRename = () => {
     headerRenameCommittedRef.current = true;
     setHeaderRenaming(false);
   };
+  // Rename failures next to the title are transient — same rhythm as the
+  // copy-branch status; the row stays on its old name either way.
+  useEffect(() => {
+    if (!headerRenameError) return;
+    const timer = window.setTimeout(() => setHeaderRenameError(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [headerRenameError]);
   useEffect(() => {
     if (!copyStatus) return;
     const timer = window.setTimeout(() => setCopyStatus(""), 1800);
@@ -1538,6 +1555,16 @@ export default function App() {
           >
             {activeThread ? activeThread.name : "未选择工作区"}
           </h1>
+        )}
+        {headerRenameError && (
+          <span
+            role="alert"
+            data-testid="header-rename-error"
+            title={headerRenameError}
+            className="min-w-0 shrink-0 truncate text-2xs font-medium text-danger"
+          >
+            {headerRenameError}
+          </span>
         )}
         {headerSource && (
           <span
@@ -1705,9 +1732,9 @@ export default function App() {
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
           onOpenAddProject={handleOpenAddProject}
-          onRemoveProject={(id) => void handleRemoveProject(id)}
+          onRemoveProject={handleRemoveProject}
           onOpenImportSessions={handleOpenImportSessions}
-          onDismissThread={(id) => void handleDismissThread(id)}
+          onDismissThread={handleDismissThread}
           onRenameThread={handleRenameThread}
           onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}

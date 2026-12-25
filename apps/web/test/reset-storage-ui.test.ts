@@ -176,4 +176,80 @@ describe("SettingsView 数据与重置 one-click reset flow", () => {
     assert.equal(afterResetCalled, 0);
     assert.equal(window.localStorage.getItem("keep-me"), "1");
   });
+
+  it("keeps the partial-failure warning visible with a manual reload when reset-all reports failed_paths", async () => {
+    window.localStorage.setItem("wipe-me-anyway", "1");
+    let afterResetCalled = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/settings/reset-all")) {
+        return jsonResp({ ok: true, cleared_tables: 26, cleared_paths: 3, failed_paths: ["appearance-media"] });
+      }
+      if (url.endsWith("/settings")) return jsonResp({ settings: {} });
+      if (url.endsWith("/settings/takeover")) return jsonResp({ takeover_mode: "observe" });
+      if (url.endsWith("/system/network")) return jsonResp({ hostname: "dev-win", local_ips: [] });
+      if (url.endsWith("/federation/nodes")) return jsonResp({ nodes: [], settings: { enabled: true, auto_discovery: true, manual_peers: [], has_secret: false } });
+      if (url.endsWith("/mica/status")) return jsonResp({ available: false });
+      if (url.endsWith("/appearance/media")) return jsonResp({ items: [] });
+      return jsonResp({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(SettingsView, {
+          cliProbes: PROBES,
+          onSelectTheme: () => {},
+          onAfterResetAll: () => {
+            afterResetCalled += 1;
+          },
+        }),
+      ),
+    );
+
+    fireEvent.click(view.getByTestId("settings-nav-storage"));
+    fireEvent.click(view.getByTestId("settings-reset-all-btn"));
+    fireEvent.click(view.getByTestId("settings-reset-all-confirm-btn"));
+
+    // Partial failure: warning appears, stays mounted (no auto reload hook).
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-reset-all-partial-warning"));
+    });
+    const warning = view.getByTestId("settings-reset-all-partial-warning");
+    assert.equal(warning.getAttribute("role"), "alert");
+    assert.match(warning.textContent ?? "", /1 项/);
+    assert.match(warning.textContent ?? "", /appearance-media/);
+    // The confirm row must be swapped out for the manual reload actions.
+    assert.equal(view.queryByTestId("settings-reset-all-confirm-btn"), null);
+    assert.ok(view.getByTestId("settings-reset-all-reload-btn"));
+
+    // Browser storage was still wiped (DB tables were cleared server-side).
+    assert.equal(window.localStorage.length, 0);
+
+    // No reload yet — only the explicit user-triggered button performs it.
+    assert.equal(afterResetCalled, 0);
+
+    // Staying on the page closes the dialog cleanly without reloading.
+    fireEvent.click(view.getByTestId("settings-reset-all-stay-btn"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("settings-reset-all-dialog"), null);
+    });
+    assert.equal(view.queryByTestId("settings-reset-all-partial-warning"), null);
+    assert.equal(afterResetCalled, 0);
+
+    // Re-opening starts a fresh confirm flow, not the stale partial warning.
+    fireEvent.click(view.getByTestId("settings-reset-all-btn"));
+    assert.ok(view.getByTestId("settings-reset-all-confirm-btn"));
+    assert.equal(view.queryByTestId("settings-reset-all-partial-warning"), null);
+
+    // Re-confirming reproduces the warning; the reload button then fires once.
+    fireEvent.click(view.getByTestId("settings-reset-all-confirm-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("settings-reset-all-partial-warning"));
+    });
+    fireEvent.click(view.getByTestId("settings-reset-all-reload-btn"));
+    await waitFor(() => {
+      assert.equal(afterResetCalled, 1);
+    });
+  });
 });
