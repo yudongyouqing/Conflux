@@ -2399,12 +2399,27 @@ mod tests {
         assert_eq!(classify_navigation("not a url", 9527), NavigationDecision::Deny);
     }
 
+    /// Wait briefly for a freshly dropped ephemeral test listener to stop
+    /// accepting connections. On Linux, parallel `cargo test` threads using
+    /// `Command::process_group(0)` run `fork()` + `execve()`, so a sibling
+    /// forked child can briefly hold an inherited `O_CLOEXEC` duplicate of the
+    /// listening fd until `execve()` closes it. Polling within a short budget
+    /// absorbs that fork window while still failing deterministically if
+    /// `check_port_listening` itself regresses.
+    fn wait_until_port_closed(port: u16, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        while check_port_listening(port, 40) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn detects_listening_and_closed_local_ports() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
         assert!(check_port_listening(port, 200));
         drop(listener);
+        wait_until_port_closed(port, Duration::from_millis(500));
         assert!(!check_port_listening(port, 120));
     }
 
@@ -2571,6 +2586,7 @@ mod tests {
         let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
+        wait_until_port_closed(closed_port, Duration::from_millis(500));
         assert_eq!(probe_port_for_conflux(closed_port, 2000), PortProbe::Closed);
     }
 
@@ -3292,6 +3308,7 @@ setInterval(function () {}, 1000);
         let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let port = closed.local_addr().unwrap().port();
         drop(closed);
+        wait_until_port_closed(port, Duration::from_millis(500));
         port
     }
 
