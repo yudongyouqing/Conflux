@@ -314,7 +314,17 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   resetAllSettingsAndStorage: () =>
-    request<{ ok: true; cleared_tables: number; cleared_paths: number }>("/settings/reset-all", {
+    request<{
+      ok: true;
+      cleared_tables: number;
+      cleared_paths: number;
+      /**
+       * dataDir entry names locked on disk (EBUSY/EPERM) that could not be
+       * deleted. Optional: servers predating this field simply omit it and
+       * the UI falls back to the plain reload.
+       */
+      failed_paths?: string[];
+    }>("/settings/reset-all", {
       method: "POST",
       body: JSON.stringify({ confirm: "RESET_ALL" }),
     }),

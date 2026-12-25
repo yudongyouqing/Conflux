@@ -15,7 +15,7 @@ interface SessionRowProps {
   pending: number;
   call?: { partnerName: string; hop: number };
   onSelect: (id: string) => void;
-  onDismiss?: (id: string) => void;
+  onDismiss?: (id: string) => Promise<void> | void;
   onRename?: (id: string, name: string) => Promise<void> | void;
   onPrefetch?: (thread: AgentThread) => void;
 }

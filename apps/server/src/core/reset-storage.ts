@@ -58,12 +58,20 @@ export interface ResetAllDependencies {
   extensionHostAutoSync?: boolean;
   pluginSecrets?: PluginSecretsStore | null;
   onClearCaches?: () => void;
+  /**
+   * Seam over `rmSync(target, { recursive: true, force: true })` for one
+   * dataDir entry. Injectable so tests can simulate Windows EBUSY/EPERM
+   * locks deterministically instead of racing real file handles.
+   */
+  removePath?: (target: string) => void;
 }
 
 export interface ResetAllResult {
   ok: true;
   cleared_tables: number;
   cleared_paths: number;
+  /** dataDir entry names whose removal failed (e.g. EBUSY/EPERM locks); empty when fully clean. */
+  failed_paths: string[];
 }
 
 /**
@@ -141,6 +149,8 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
   // 3. Remove all non-live files/dirs under dataDir (attachments, backdrop
   //    media, plugin-secrets.key, backups, wake-logs, legacy DBs, etc.).
   let clearedPaths = 0;
+  const failedPaths: string[] = [];
+  const removePath = deps.removePath ?? ((target: string) => rmSync(target, { recursive: true, force: true }));
   const dbBase = dbPath !== ":memory:" ? basename(dbPath).toLowerCase() : "";
   const keepNames = new Set<string>(["desktop-server.log"]);
   if (dbBase) {
@@ -155,9 +165,12 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
       if (keepNames.has(entry.toLowerCase())) continue;
       const target = join(dataDir, entry);
       try {
-        rmSync(target, { recursive: true, force: true });
+        removePath(target);
         clearedPaths += 1;
       } catch (err) {
+        // Table wipes already succeeded — a locked leftover file must be
+        // reported to the caller (and the UI), never silently swallowed.
+        failedPaths.push(entry);
         logger.warn({ err, target }, "failed to remove dataDir entry during reset-all");
       }
     }
@@ -187,11 +200,12 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
     type: "project.updated",
     payload: { action: "reset_all", cleared_tables: clearedTables },
   });
-  logger.info({ clearedTables, clearedPaths, dataDir }, "conflux local settings & storage reset");
+  logger.info({ clearedTables, clearedPaths, failedPaths, dataDir }, "conflux local settings & storage reset");
 
   return {
     ok: true,
     cleared_tables: clearedTables,
     cleared_paths: clearedPaths,
+    failed_paths: failedPaths,
   };
 }

@@ -53,10 +53,10 @@ interface WorkspaceSidebarProps {
   onOpenNewWorkspace: (prefillDir?: string) => void;
   curatedProjectsOnly?: boolean;
   onOpenAddProject?: () => void;
-  onRemoveProject?: (projectId: number) => void;
+  onRemoveProject?: (projectId: number) => Promise<void> | void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
   /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
-  onDismissThread?: (threadId: string) => void;
+  onDismissThread?: (threadId: string) => Promise<void> | void;
   /** Inline double-click rename of a local session. */
   onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
   /** Prefetch thread detail + transcript/events on hover/pointerdown for instant switching. */
@@ -312,6 +312,35 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
+  // Immediate feedback for failed row/dir actions (quick-create, rename,
+  // dismiss, remove-project): without it a rejection dies as an unhandled
+  // rejection with no visible feedback (and quick-create strands its busy
+  // lock).
+  const [actionError, setActionError] = useState<string | null>(null);
+  const runSidebarAction = (
+    label: string,
+    run: () => Promise<unknown> | void,
+    onSettled?: () => void,
+  ) => {
+    setActionError(null);
+    const fail = (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(`${label}失败：${msg || "请稍后重试"}`);
+    };
+    // `run` is invoked synchronously so sync handlers keep their exact
+    // click-time semantics; async rejections (and sync throws) feed the alert.
+    let result: Promise<unknown> | void;
+    try {
+      result = run();
+    } catch (err) {
+      fail(err);
+      onSettled?.();
+      return;
+    }
+    Promise.resolve(result)
+      .catch(fail)
+      .finally(() => onSettled?.());
+  };
   const machineTriggerRef = useRef<HTMLButtonElement | null>(null);
   const federationQuery = useFederationNodes();
   const networkQuery = useNetworkInfo();
@@ -947,8 +976,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         pending={(thread.pending_approvals ?? 0) + Number(pendingCallThreadIds.has(thread.id))}
         call={callPartnerByThread.get(thread.id)}
         onSelect={onSelectThread}
-        onDismiss={inbox || isRemote ? undefined : onDismissThread}
-        onRename={isRemote ? undefined : onRenameThread}
+        onDismiss={
+          inbox || isRemote || !onDismissThread
+            ? undefined
+            : (id) => runSidebarAction("移除会话", () => onDismissThread(id))
+        }
+        onRename={
+          isRemote || !onRenameThread
+            ? undefined
+            : (id, name) => runSidebarAction("重命名", () => onRenameThread(id, name))
+        }
         onPrefetch={onPrefetchThread}
       />
     );
@@ -994,6 +1031,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             onChange={event => { setQuery(event.target.value); setSearchClosed({}); }}
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
+
+        {actionError && (
+          <div
+            role="alert"
+            data-testid="sidebar-action-error"
+            className="mx-3 mb-2 flex shrink-0 items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-1.5 text-2xs text-danger"
+          >
+            <span className="min-w-0 flex-1 break-all leading-relaxed">{actionError}</span>
+            <button
+              type="button"
+              aria-label="关闭错误提示"
+              title="关闭错误提示"
+              onClick={() => setActionError(null)}
+              className="mt-px inline-flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-danger/15"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
 
         {/* Dual-Zone Sidebar Body: Flat Live Inbox + Denoised Project Tree */}
         <div className="flex-1 space-y-2 overflow-y-auto overscroll-contain px-1.5 py-2">
@@ -1483,8 +1539,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                               onClick={() => {
                                 setOpenQuickLaunchDirKey(null);
                                 setQuickLaunchBusyKey(itemBusyKey);
-                                Promise.resolve(onQuickCreateSession(dirGroup.dirPath, rt.id)).finally(
-                                  () => setQuickLaunchBusyKey(null),
+                                runSidebarAction("新建会话", () => onQuickCreateSession(dirGroup.dirPath, rt.id), () =>
+                                  setQuickLaunchBusyKey(null),
                                 );
                               }}
                               className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs text-ink hover:bg-tile-hover disabled:opacity-45 transition-colors"
@@ -1529,7 +1585,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             data-testid={`sidebar-dir-remove-${dirGroup.dirName}`}
                             onClick={() => {
                               setOpenMenuDirKey(null);
-                              onRemoveProject!(dirGroup.projectId!);
+                              runSidebarAction("移出项目", () => onRemoveProject!(dirGroup.projectId!));
                             }}
                             className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-danger hover:bg-danger-soft transition-colors"
                           >
