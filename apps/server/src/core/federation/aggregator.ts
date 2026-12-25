@@ -10,7 +10,11 @@ import type {
 import type { DB } from "../db.js";
 import { logger } from "../../log.js";
 import { publishLiveEvent } from "../event-bus.js";
-import { syncMirroredRemoteMessage } from "../messages.js";
+import {
+  syncMirroredRemoteMessage,
+  terminalizeRemoteDelegationMessages,
+  type RemoteDelegationStatus,
+} from "../messages.js";
 import { isUnsafePathFragment } from "../path-confine.js";
 import {
   isAllowedRemoteThreadSubpath,
@@ -47,6 +51,70 @@ const SNAPSHOT_RETRY_BACKOFF_MS = [400, 800];
 /** After this many consecutive snapshot failures the full reconnect takes over. */
 const MAX_CONSECUTIVE_SNAPSHOT_FAILURES = 3;
 
+/**
+ * Terminal verdicts buffered for remote delegation edges whose completion
+ * signal arrived before `recordRemoteDelegationEdge` inserted the local row
+ * (a fast remote turn can settle while the create-response is still in
+ * flight). Bounded and short-lived: they are consumed once at edge creation.
+ */
+const REMOTE_DELEGATION_VERDICT_LIMIT = 128;
+const REMOTE_DELEGATION_VERDICT_TTL_MS = 10 * 60_000;
+/**
+ * Last complete agent text streamed by each remote worker. Codex and ACP
+ * terminal frames carry no summary in their payloads (the final text travels
+ * as preceding `text` thread events), so the delegation reply falls back to
+ * this snapshot of the worker's own closing message.
+ */
+const REMOTE_AGENT_TEXT_LIMIT = 256;
+/**
+ * A brand-new remote worker may legitimately sit `idle` in an authoritative
+ * snapshot for a few seconds before its initial prompt is claimed; only an
+ * edge that has aged past this window settles from snapshot state alone.
+ */
+const SNAPSHOT_IDLE_DELEGATION_SETTLE_MS = 60_000;
+
+/**
+ * Narrow a remote `thread.event` SSE payload into the executor's inner
+ * `{ type, payload }` frame record; null for anything else on the wire.
+ */
+function parseThreadEventFrame(
+  payload: Record<string, unknown>,
+): { type: string; payload: Record<string, unknown> } | null {
+  const event = payload.event;
+  if (!event || typeof event !== "object") return null;
+  const rec = event as { type?: unknown; payload?: unknown };
+  if (typeof rec.type !== "string") return null;
+  return {
+    type: rec.type,
+    payload:
+      rec.payload && typeof rec.payload === "object"
+        ? (rec.payload as Record<string, unknown>)
+        : {},
+  };
+}
+
+/**
+ * Map a remote turn's terminal status onto the local delegation verdict.
+ * Unmapped values (e.g. codex `in_progress`) settle nothing.
+ */
+function mapTerminalTurnStatus(raw: string | undefined): RemoteDelegationStatus | null {
+  switch (raw) {
+    case "completed":
+    case "success":
+      return "replied";
+    case "interrupted":
+    case "cancelled":
+    case "canceled":
+      return "cancelled";
+    case "failed":
+    case "error":
+    case "unknown":
+      return "failed";
+    default:
+      return null;
+  }
+}
+
 function sseHandshakeTimeoutMs(): number {
   const raw = Number(process.env.CONFLUX_FEDERATION_SSE_HANDSHAKE_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SSE_HANDSHAKE_MS;
@@ -70,6 +138,13 @@ function reconnectBackoffMs(idx: number): number {
   const raw = Number(process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS);
   if (Number.isFinite(raw) && raw > 0) return raw;
   return RECONNECT_BACKOFF_MS[Math.min(idx, RECONNECT_BACKOFF_MS.length - 1)];
+}
+
+function snapshotIdleDelegationSettleMs(): number {
+  // Test seam: keeps the premature-settle guard while letting reconnect-heal
+  // scenarios run in sub-second time.
+  const raw = Number(process.env.CONFLUX_FEDERATION_DELEGATION_IDLE_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : SNAPSHOT_IDLE_DELEGATION_SETTLE_MS;
 }
 
 export interface FederationAggregatorOptions {
@@ -140,6 +215,11 @@ export class FederationAggregator {
   private readonly opts: FederationAggregatorOptions;
   private readonly fetchImpl: typeof fetch;
   private readonly sessions = new Map<string, NodeSession>();
+  private readonly remoteDelegationVerdicts = new Map<
+    string,
+    { status: RemoteDelegationStatus; reply: string | null; expiresAt: number }
+  >();
+  private readonly remoteAgentTexts = new Map<string, string>();
   private prober: PeerProber | null = null;
   private stopped = false;
 
@@ -427,6 +507,238 @@ export class FederationAggregator {
     };
   }
 
+  /**
+   * Terminalize the local pending remote delegation edges of one remote
+   * worker (`remote::<node>::<thread>`), and buffer the verdict when the edge
+   * row does not exist yet — the remote turn can settle before
+   * `recordRemoteDelegationEdge` inserts it. Transient disconnects never
+   * route through here: `markNodeDisconnected` alone must not fail a
+   * still-running remote worker that will resync cleanly on reconnect.
+   */
+  private terminalizeRemoteDelegation(
+    namespacedThreadId: string,
+    status: RemoteDelegationStatus,
+    reply: string | null,
+  ): void {
+    if (this.stopped || !this.db.open) return;
+    // Codex/ACP terminal frames carry no summary: fall back to the worker's
+    // own closing text streamed just before the frame.
+    const effectiveReply = reply ?? this.takeRemoteAgentText(namespacedThreadId);
+    const settled = terminalizeRemoteDelegationMessages(this.db, namespacedThreadId, {
+      status,
+      reply: effectiveReply,
+    });
+    if (settled.length > 0) {
+      logger.info(
+        { threadId: namespacedThreadId, status, count: settled.length },
+        "remote delegation edge settled",
+      );
+      return;
+    }
+    // Keep the first verdict: the `thread.event` result frame carries the
+    // worker's summary text, the `turn_finished` echo that follows does not.
+    if (this.remoteDelegationVerdicts.has(namespacedThreadId)) return;
+    const now = Date.now();
+    for (const [key, verdict] of this.remoteDelegationVerdicts) {
+      if (verdict.expiresAt <= now) this.remoteDelegationVerdicts.delete(key);
+    }
+    while (this.remoteDelegationVerdicts.size >= REMOTE_DELEGATION_VERDICT_LIMIT) {
+      const oldest = this.remoteDelegationVerdicts.keys().next().value;
+      if (oldest === undefined) break;
+      this.remoteDelegationVerdicts.delete(oldest);
+      logger.info(
+        { threadId: oldest },
+        "remote delegation verdict buffer cap reached, oldest verdict evicted",
+      );
+    }
+    this.remoteDelegationVerdicts.set(namespacedThreadId, {
+      status,
+      reply: effectiveReply,
+      expiresAt: now + REMOTE_DELEGATION_VERDICT_TTL_MS,
+    });
+  }
+
+  /** Track the last complete agent text a remote worker streamed (delegation reply fallback). */
+  private trackRemoteAgentText(
+    namespacedThreadId: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const frame = parseThreadEventFrame(payload);
+    if (!frame || frame.type !== "text") return;
+    const text = typeof frame.payload.text === "string" ? frame.payload.text.trim() : "";
+    if (!text) return;
+    while (this.remoteAgentTexts.size >= REMOTE_AGENT_TEXT_LIMIT) {
+      const oldest = this.remoteAgentTexts.keys().next().value;
+      if (oldest === undefined) break;
+      this.remoteAgentTexts.delete(oldest);
+    }
+    this.remoteAgentTexts.set(namespacedThreadId, text.slice(0, 2000));
+  }
+
+  private takeRemoteAgentText(namespacedThreadId: string): string | null {
+    const text = this.remoteAgentTexts.get(namespacedThreadId);
+    if (text === undefined) return null;
+    this.remoteAgentTexts.delete(namespacedThreadId);
+    return text;
+  }
+
+  /**
+   * Consume the buffered terminal verdict for a brand-new remote delegation
+   * edge. Remote dispatch always creates a fresh worker thread, so any verdict
+   * buffered for that id belongs to this delegation's own lifecycle — even an
+   * aged one applies rather than stranding the fresh edge as pending (the TTL
+   * only prunes the buffer, never the consumed verdict).
+   */
+  takeRemoteDelegationVerdict(
+    namespacedThreadId: string,
+  ): { status: RemoteDelegationStatus; reply: string | null } | null {
+    const verdict = this.remoteDelegationVerdicts.get(namespacedThreadId);
+    if (!verdict) return null;
+    this.remoteDelegationVerdicts.delete(namespacedThreadId);
+    return { status: verdict.status, reply: verdict.reply };
+  }
+
+  /**
+   * Terminal status frames a remote worker emits at turn end (verified against
+   * the executor's wire shapes): codex `{phase:"turn_completed", turnStatus}`,
+   * claude/ACP result frames `{status, result?, error?}` (no `phase`), and the
+   * executor's own `submit_failed` error frame. Retryable error frames carry
+   * no `status` field and never match.
+   */
+  private maybeTerminalizeFromThreadEvent(
+    namespacedThreadId: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const frame = parseThreadEventFrame(payload);
+    if (!frame || (frame.type !== "status" && frame.type !== "error")) return;
+    const p = frame.payload;
+    let rawStatus: string | undefined;
+    let reply: string | null = null;
+    if (p.phase === "turn_completed") {
+      rawStatus = typeof p.turnStatus === "string" ? p.turnStatus : undefined;
+      if (typeof p.error === "string" && p.error) reply = p.error;
+    } else if (p.phase === "submit_failed") {
+      rawStatus = "failed";
+      if (typeof p.error === "string" && p.error) reply = p.error;
+    } else if (p.phase === undefined && typeof p.status === "string") {
+      rawStatus = p.status;
+      if (typeof p.result === "string" && p.result.trim()) reply = p.result;
+      else if (typeof p.error === "string" && p.error) reply = p.error;
+    }
+    const status = mapTerminalTurnStatus(rawStatus);
+    if (!status) return;
+    this.terminalizeRemoteDelegation(namespacedThreadId, status, reply);
+  }
+
+  /**
+   * Settle pending remote delegation edges from a remote `thread.updated`
+   * upsert. Explicit lifecycle actions carry the authoritative outcome
+   * (`turn_finished.state`, `stopped`, `process_exited`); any other upsert
+   * only counts an active-to-terminal state transition on a thread that was
+   * really mid-turn (`active_turn_id` set), so the initial `started`/`idle`
+   * event of a brand-new remote worker — whose initial prompt has not been
+   * claimed yet — can never settle its edge prematurely.
+   */
+  private maybeTerminalizeFromThreadUpsert(
+    namespacedThreadId: string,
+    action: unknown,
+    payloadState: unknown,
+    prev: AgentThread | undefined,
+    next: AgentThread,
+  ): void {
+    if (action === "turn_finished" && typeof payloadState === "string") {
+      const status = mapTerminalTurnStatus(payloadState);
+      if (status) {
+        this.terminalizeRemoteDelegation(namespacedThreadId, status, null);
+      } else {
+        logger.info(
+          { threadId: namespacedThreadId, state: payloadState },
+          "turn_finished carried an unmapped state; delegation edge left pending",
+        );
+      }
+      return;
+    }
+    if (action === "process_exited") {
+      // The executor settles an in-flight run as failed when the provider
+      // process dies unexpectedly.
+      this.terminalizeRemoteDelegation(namespacedThreadId, "failed", "远程会话进程意外退出");
+      return;
+    }
+    if (action === "stopped") {
+      // A user/orchestrator stop settles the in-flight run as interrupted.
+      this.terminalizeRemoteDelegation(namespacedThreadId, "cancelled", null);
+      return;
+    }
+    const wasRunningTurn = prev?.state === "running" && prev.active_turn_id != null;
+    if (!wasRunningTurn || next.active_turn_id != null) return;
+    // The create-response cache write can be NEWER than an SSE frame still in
+    // flight: `createRemoteThread` caches the post-`turn_started` row while
+    // the older `started` (idle, no active turn) frame lands afterwards.
+    // Never read an active-to-terminal "transition" out of an object that is
+    // not strictly newer than the cache already holds — both timestamps come
+    // from the same sender, so the comparison is skew-free, and a genuine
+    // turn end always also emits an explicit `turn_finished` that settles the
+    // edge even when this guard skips a same-millisecond upsert.
+    const prevUpdated = Date.parse(prev!.updated_at ?? "");
+    const nextUpdated = Date.parse(next.updated_at ?? "");
+    if (!Number.isFinite(prevUpdated) || !Number.isFinite(nextUpdated) || nextUpdated <= prevUpdated) {
+      return;
+    }
+    if (next.state === "idle") {
+      this.terminalizeRemoteDelegation(namespacedThreadId, "replied", null);
+    } else if (next.state === "stopped") {
+      this.terminalizeRemoteDelegation(namespacedThreadId, "cancelled", null);
+    } else if (next.state === "error") {
+      this.terminalizeRemoteDelegation(namespacedThreadId, "failed", null);
+    }
+  }
+
+  /**
+   * Snapshot reconciliation: after installing an authoritative thread
+   * snapshot, settle pending remote delegation edges whose completion events
+   * were missed while disconnected. A target absent from the peer's online
+   * export was deleted or stopped while we were away; `stopped`/`error`
+   * states map directly; an `idle` target settles only once the edge has aged
+   * past the initial-claim window, so a freshly spawned worker is never
+   * settled before its prompt runs.
+   */
+  private reconcileRemoteDelegationSnapshot(
+    session: NodeSession,
+    nextThreads: Map<string, AgentThread>,
+  ): void {
+    if (this.stopped || !this.db.open) return;
+    const rows = this.db
+      .prepare(
+        `SELECT to_thread, created_at FROM messages
+         WHERE remote_node_id = ? AND remote_message_id IS NULL
+           AND trace_id LIKE 'del\\_%' ESCAPE '\\'
+           AND status IN ('pending', 'seen')`,
+      )
+      .all(session.nodeId) as Array<{ to_thread: string; created_at: string }>;
+    for (const row of rows) {
+      const parsed = parseRemoteThreadId(row.to_thread);
+      if (!parsed || parsed.node_id !== session.nodeId) continue;
+      const next = nextThreads.get(parsed.thread_id);
+      if (!next) {
+        this.terminalizeRemoteDelegation(row.to_thread, "cancelled", null);
+        continue;
+      }
+      if (next.state === "stopped" || next.state === "error") {
+        this.terminalizeRemoteDelegation(
+          row.to_thread,
+          next.state === "error" ? "failed" : "cancelled",
+          null,
+        );
+        continue;
+      }
+      if (next.state !== "idle") continue;
+      const createdMs = Date.parse(row.created_at);
+      if (Number.isFinite(createdMs) && Date.now() - createdMs >= snapshotIdleDelegationSettleMs()) {
+        this.terminalizeRemoteDelegation(row.to_thread, "replied", null);
+      }
+    }
+  }
+
   private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
     // A fresh authoritative snapshot is in flight: frames arriving meanwhile
     // must buffer, never apply against a soon-to-be-replaced cache.
@@ -489,6 +801,10 @@ export class FederationAggregator {
       for (const frame of backlog) {
         this.handleRemoteFrame(session, frame);
       }
+      // Heal delegation edges whose completion events were missed while
+      // disconnected: the replay above already settled what it could, so only
+      // genuinely-still-pending edges settle from authoritative state.
+      this.reconcileRemoteDelegationSnapshot(session, nextThreads);
       if (session.framesDropped) {
         // The buffer overflowed while this snapshot was in flight, so the
         // replay may have holes. Re-read the authoritative snapshot instead
@@ -622,6 +938,24 @@ export class FederationAggregator {
         // a removal older than the installed snapshot must not delete an
         // entry the snapshot still exports.
         const action = envelope.payload?.action;
+        if (action === "delegation_cancelled") {
+          // The peer's cancel_delegation carries only ids (no thread object)
+          // but is an authoritative lifecycle end for a delegated worker.
+          if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
+          if (
+            typeof envelope?.id === "number" &&
+            session.appliedSeq > 0 &&
+            envelope.id <= session.appliedSeq
+          ) {
+            return;
+          }
+          this.terminalizeRemoteDelegation(
+            remoteThreadId(session.nodeId, rawThreadId),
+            "cancelled",
+            null,
+          );
+          return;
+        }
         if (
           action === "deleted" ||
           action === "presence_offline" ||
@@ -636,6 +970,17 @@ export class FederationAggregator {
             envelope.id <= session.appliedSeq
           ) {
             return;
+          }
+          if (action === "deleted" || action === "dismissed" || action === "archived") {
+            // Hard removals end any delegation to that worker — keyed off the
+            // frame itself (not the local cache, which an earlier offline
+            // upsert may already have evicted) and idempotent. Presence flaps
+            // (offline/presence_offline) deliberately settle nothing.
+            this.terminalizeRemoteDelegation(
+              remoteThreadId(session.nodeId, rawThreadId),
+              "cancelled",
+              null,
+            );
           }
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
@@ -683,6 +1028,34 @@ export class FederationAggregator {
           // peer already removed.
           return;
         }
+        const next = this.toRemoteThread(session, thread);
+        // Explicit lifecycle ends settle pending delegation edges even when
+        // the payload's liveness flag routes the frame into the removal path
+        // below (a stopped or exited process arrives with live=false). The
+        // same seq anchor as the removal path applies: a frame older than the
+        // installed snapshot must not settle an edge the snapshot supersedes.
+        const staleVsSnapshot =
+          typeof envelope?.id === "number" &&
+          session.appliedSeq > 0 &&
+          envelope.id <= session.appliedSeq;
+        if (!staleVsSnapshot) {
+          this.maybeTerminalizeFromThreadUpsert(
+            next.id,
+            action,
+            envelope.payload?.state,
+            prev,
+            next,
+          );
+        } else if (
+          action === "turn_finished" ||
+          action === "process_exited" ||
+          action === "stopped"
+        ) {
+          logger.info(
+            { threadId: next.id, action, frameSeq: envelope?.id, appliedSeq: session.appliedSeq },
+            "terminal upsert older than the installed snapshot skipped",
+          );
+        }
         // Archived or offline payloads describe a thread that left the peer's
         // export set — cache the departure as a removal instead of retaining
         // a ghost. Explicitly imported sessions are exempt from the offline
@@ -694,15 +1067,15 @@ export class FederationAggregator {
           action !== "archive_imported" &&
           (thread.archived === true || (thread.live === false && !thread.imported_at))
         ) {
-          if (
-            typeof envelope?.id === "number" &&
-            session.appliedSeq > 0 &&
-            envelope.id <= session.appliedSeq
-          ) {
-            return;
-          }
+          // Same staleness anchor as the terminalize branch above.
+          if (staleVsSnapshot) return;
           if (!prev) return;
           session.threads.delete(thread.id);
+          if (thread.archived === true) {
+            // An archived payload leaves the export set for good — same
+            // terminal treatment as the explicit `archived` action above.
+            this.terminalizeRemoteDelegation(prev.id, "cancelled", null);
+          }
           publishLiveEvent({
             type: "thread.updated",
             thread_id: prev.id,
@@ -710,7 +1083,6 @@ export class FederationAggregator {
           });
           return;
         }
-        const next = this.toRemoteThread(session, thread);
         // Event ordering vs lock_changed is not guaranteed; never let a
         // lock-less update snapshot erase a fresher lock verdict.
         if (!next.lock && prev?.lock) next.lock = prev.lock;
@@ -759,6 +1131,10 @@ export class FederationAggregator {
       case "git.dirty": {
         if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
         const namespacedId = remoteThreadId(session.nodeId, rawThreadId);
+        if (envelope.type === "thread.event") {
+          this.trackRemoteAgentText(namespacedId, envelope.payload ?? {});
+          this.maybeTerminalizeFromThreadEvent(namespacedId, envelope.payload ?? {});
+        }
         const rewrittenPayload = rewriteRemoteThreadPayload(
           envelope.payload ?? {},
           session.nodeId,
