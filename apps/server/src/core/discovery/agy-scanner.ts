@@ -3,12 +3,21 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { logger } from "../../log.js";
 import {
+  ARCHIVE_SCAN_YIELD_EVERY,
   isPidAlive,
   isUserInputToolName,
   makeLock,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
   STALE_LOCK_TIMEOUT_MS,
   TAIL_READ_BYTES,
+  WAITING_INPUT_NO_PID_TIMEOUT_MS,
+  WAITING_INPUT_PID_TIMEOUT_MS,
+  yieldEventLoop,
+  type ArchiveSearchOptions,
+  type ArchiveSearchResult,
   type DiscoveredRuntime,
   type DiscoveredSession,
   type RuntimeSessionScanner,
@@ -19,6 +28,8 @@ import { extractAgyUserText, readHeadLines, readTailLines } from "./transcript-r
 const HOST = hostname() || "localhost";
 const MAX_TRACKED_CONVERSATIONS = 400;
 const FULL_REFRESH_INTERVAL_MS = 60_000;
+/** Min spacing between summaries-DB degradation warnings. */
+const SUMMARY_WARN_THROTTLE_MS = 5 * 60_000;
 
 interface PresenceEntry {
   pid: number | null;
@@ -299,6 +310,8 @@ export function createAgyScanner(
   const presenceFileCache = new Map<string, CachedPresenceFile>();
   const summaryDbCache = new Map<string, CachedSummaryDb>();
   const hotByRoot = new Map<string, Map<string, string>>();
+  /** Throttle for the summaries-DB degradation warning (per scanner). */
+  let lastSummaryWarnAt = 0;
   let lastFullListAt = 0;
   let dirty = true;
 
@@ -412,8 +425,20 @@ export function createAgyScanner(
         byId,
       });
       return byId;
-    } catch {
-      // Incompatible schema or transient lock: keep last good cache if present.
+    } catch (err) {
+      // Incompatible schema or transient lock (SQLITE_BUSY / EBUSY while the
+      // IDE writes): keep the last good cache when present; otherwise this
+      // runtime's conversations lose their cwd metadata and drop out of scans
+      // — loud (but throttled, since a persistently broken DB fails every
+      // ~3s poll) logging keeps that degradation observable instead of silent.
+      const nowMs = Date.now();
+      if (nowMs - lastSummaryWarnAt > SUMMARY_WARN_THROTTLE_MS) {
+        lastSummaryWarnAt = nowMs;
+        logger.warn(
+          { err, root, degradedToStaleCache: cached !== undefined },
+          "agy conversation_summaries unreadable",
+        );
+      }
       return cached?.byId ?? byId;
     } finally {
       try {
@@ -554,6 +579,65 @@ export function createAgyScanner(
     return facts;
   }
 
+  /**
+   * Build one conversation's session snapshot. Callers must have verified the
+   * summary carries a real workspace `cwd` (Codex parity: without the real
+   * cwd a resume is impossible, and the tool root must never leak in as a
+   * fake workdir or mint a junk project row on import).
+   */
+  function buildConversationSession(
+    file: AgyTranscriptFile,
+    variant: string,
+    presenceInfo: PresenceEntry | undefined,
+    summary: SummaryMeta | undefined,
+    now: number,
+  ): DiscoveredSession {
+    const lockSeen = presenceInfo !== undefined;
+    const presencePid = presenceInfo?.pid ?? null;
+    // null = opaque lock file without a pid; true/false = checked liveness.
+    const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
+    const facts = probeFacts(file);
+    let locked = false;
+    let reason: "external_busy" | "waiting_user_input" = "external_busy";
+    if (lockSeen && pidAlive !== false) {
+      const ageMs = now - file.mtimeMs;
+      if (facts.waitingUserInput) {
+        // Presence lock + live PID blocked on an interactive choice tool must
+        // stay locked until answered or closed (never expire on silence). An
+        // exclusively OS-locked file is self-expiring hard liveness proof (the
+        // OS releases the handle when the holder dies); PID liveness is weaker
+        // — after a CLI crash the OS may reuse that PID for an unrelated
+        // long-lived process — so PID-backed and opaque locks carry absolute
+        // age caps instead.
+        const capMs = presenceInfo?.osLocked
+          ? Number.POSITIVE_INFINITY
+          : pidAlive === true
+            ? WAITING_INPUT_PID_TIMEOUT_MS
+            : WAITING_INPUT_NO_PID_TIMEOUT_MS;
+        locked = ageMs <= capMs;
+        reason = "waiting_user_input";
+      } else {
+        // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
+        // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
+        // merely because the CLI or IDE holds presence/<id>.lock while idle.
+        const stale = ageMs > STALE_LOCK_TIMEOUT_MS;
+        locked = !stale && facts.unclosedTurn;
+      }
+    }
+    return {
+      runtime: "antigravity" as DiscoveredRuntime,
+      external_session_id: file.conversationId,
+      cwd: summary?.cwd ?? "",
+      title: facts.title ?? summary?.title ?? null,
+      transcript_path: file.path,
+      source_variant: variant,
+      pid: presencePid,
+      presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
+      lock: makeLock({ locked, reason, host: HOST }),
+      last_activity_at: new Date(file.mtimeMs).toISOString(),
+    };
+  }
+
   function buildSessions(
     root: string,
     variant: string,
@@ -566,10 +650,13 @@ export function createAgyScanner(
     const files = useHotOnly ? statHotTranscripts(root, presence) : listAllTranscripts(root);
 
     const windowMs = scanOpts?.windowMs;
-    // Exclude spawned Antigravity subagent conversations before capping so
-    // background helper agents never clutter the sidebar or evict user sessions.
+    // Exclude spawned Antigravity subagent conversations and conversations
+    // without a real workspace cwd before capping so background helper agents
+    // never clutter the sidebar or evict user sessions, and the internal tool
+    // root (~/.gemini/antigravity-cli) never leaks in as a fake workdir.
     const candidates = files.filter((f) => {
-      if (summaries.get(f.conversationId)?.isSubagent) return false;
+      const meta = summaries.get(f.conversationId);
+      if (meta?.isSubagent || !meta?.cwd) return false;
       return windowMs === undefined || now - f.mtimeMs < windowMs || presence.has(f.conversationId);
     });
 
@@ -582,43 +669,15 @@ export function createAgyScanner(
       hotByRoot.set(root, nextHot);
     }
 
-    return selected.map((file) => {
-      const presenceInfo = presence.get(file.conversationId);
-      const lockSeen = presenceInfo !== undefined;
-      const presencePid = presenceInfo?.pid ?? null;
-      // null = opaque lock file without a pid; true/false = checked liveness.
-      const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
-      const facts = probeFacts(file);
-      const summary = summaries.get(file.conversationId);
-      let locked = false;
-      let reason: "external_busy" | "waiting_user_input" = "external_busy";
-      if (lockSeen && pidAlive !== false) {
-        if (facts.waitingUserInput) {
-          // Presence lock + live PID blocked on an interactive choice tool must
-          // stay locked until answered or closed (never expire on silence).
-          locked = true;
-          reason = "waiting_user_input";
-        } else {
-          // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
-          // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
-          // merely because the CLI or IDE holds presence/<id>.lock while idle.
-          const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
-          locked = !stale && facts.unclosedTurn;
-        }
-      }
-      return {
-        runtime: "antigravity" as DiscoveredRuntime,
-        external_session_id: file.conversationId,
-        cwd: summary?.cwd || root,
-        title: facts.title ?? summary?.title ?? null,
-        transcript_path: file.path,
-        source_variant: variant,
-        pid: presencePid,
-        presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
-        lock: makeLock({ locked, reason, host: HOST }),
-        last_activity_at: new Date(file.mtimeMs).toISOString(),
-      };
-    });
+    return selected.map((file) =>
+      buildConversationSession(
+        file,
+        variant,
+        presence.get(file.conversationId),
+        summaries.get(file.conversationId),
+        now,
+      ),
+    );
   }
 
   return {
@@ -658,20 +717,51 @@ export function createAgyScanner(
       }
       return out;
     },
-    searchArchive(q: string, limit: number): DiscoveredSession[] {
+    async searchArchive(
+      q: string,
+      limit: number,
+      opts: ArchiveSearchOptions = {},
+    ): Promise<ArchiveSearchResult> {
       const needle = q.trim().toLowerCase();
+      const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
       const now = Date.now();
       const out: DiscoveredSession[] = [];
+      let probed = 0;
+      let has_more = false;
       for (const home of homes) {
         if (!existsSync(home.root)) continue;
-        for (const session of buildSessions(home.root, home.variant, now)) {
-          if (out.length >= limit) return out;
+        const presence = readPresenceLock(home.root);
+        const summaries = readConversationSummaries(home.root);
+        // Subagent sidechains and conversations without a real workspace cwd
+        // are filtered before probing so neither consumes the scan budget.
+        const files = listAllTranscripts(home.root)
+          .filter((f) => {
+            const meta = summaries.get(f.conversationId);
+            return !meta?.isSubagent && Boolean(meta?.cwd);
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const file of files) {
+          // The early return only fires while unprobed conversations remain,
+          // so has_more never claims truncation on a fully scanned archive.
+          if (out.length >= limit || probed >= probeCap) {
+            has_more = true;
+            return { sessions: out, has_more };
+          }
+          probed++;
+          if (probed % ARCHIVE_SCAN_YIELD_EVERY === 0) await yieldEventLoop();
+          const session = buildConversationSession(
+            file,
+            home.variant,
+            presence.get(file.conversationId),
+            summaries.get(file.conversationId),
+            now,
+          );
           const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
           if (needle && !hay.includes(needle)) continue;
           out.push(session);
         }
       }
-      return out;
+      return { sessions: out, has_more };
     },
   };
 }

@@ -325,6 +325,55 @@ describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", (
     assert.equal(importedPayloads[0]?.external_session_id, "ext-1");
   });
 
+  it("ImportSessionsModal shows a truncation hint only when the archive reports has_more", async () => {
+    const base: ArchivedSessionSummary = {
+      runtime: "claude",
+      external_session_id: "ext-trunc-1",
+      cwd: "/Users/dev/code/Conflux",
+      title: "截断提示用会话",
+      transcript_path: "/tmp/ext-trunc-1.jsonl",
+      last_activity_at: "2026-12-06T12:00:00Z",
+      already_imported: false,
+    };
+    let responseBody: unknown = { sessions: [base], has_more: true };
+    globalThis.fetch = (async () => jsonRes(responseBody)) as typeof fetch;
+
+    const truncated = render(
+      withQueryClient(
+        React.createElement(ImportSessionsModal, {
+          open: true,
+          projects: [makeProject()],
+          onClose: () => {},
+          onImported: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => assert.ok(truncated.getByTestId("import-session-row")));
+    assert.ok(
+      truncated.getByTestId("import-sessions-truncated-hint"),
+      "has_more: true surfaces the truncation hint",
+    );
+
+    cleanup();
+    responseBody = { sessions: [base], has_more: false };
+    const complete = render(
+      withQueryClient(
+        React.createElement(ImportSessionsModal, {
+          open: true,
+          projects: [makeProject()],
+          onClose: () => {},
+          onImported: () => {},
+        }),
+      ),
+    );
+    await waitFor(() => assert.ok(complete.getByTestId("import-session-row")));
+    assert.equal(
+      complete.queryByTestId("import-sessions-truncated-hint"),
+      null,
+      "complete archives never show the truncation hint",
+    );
+  });
+
   it("keeps hidden selections, retries failures and includes older sessions in subdirectories", async () => {
     const sessions = Array.from({ length: 91 }, (_, i) => ({
       runtime: i ? "codex" : "claude",

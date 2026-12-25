@@ -903,7 +903,8 @@ export class FederationAggregator {
     nodeId: string,
     queryString: string,
   ): Promise<
-    { ok: true; sessions: ArchivedSessionSummary[] } | { ok: false; status: number; message: string }
+    | { ok: true; sessions: ArchivedSessionSummary[]; has_more: boolean }
+    | { ok: false; status: number; message: string }
   > {
     const session = this.sessions.get(nodeId);
     if (!session) {
@@ -920,8 +921,13 @@ export class FederationAggregator {
       if (!res.ok) {
         return { ok: false, status: res.status, message: `远程归档读取失败 (${res.status})` };
       }
-      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[] };
-      return { ok: true, sessions: Array.isArray(body.sessions) ? body.sessions : [] };
+      const body = (await res.json()) as { sessions?: ArchivedSessionSummary[]; has_more?: boolean };
+      return {
+        ok: true,
+        sessions: Array.isArray(body.sessions) ? body.sessions : [],
+        // Peers on older builds omit the flag; treat missing as "complete".
+        has_more: body.has_more === true,
+      };
     } catch (err) {
       return {
         ok: false,

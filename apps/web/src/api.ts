@@ -731,7 +731,9 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
+      `/threads/archive?${qs.toString()}`,
+    );
   },
   importArchiveSession: (body: {
     runtime: RuntimeId;
@@ -754,7 +756,7 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
       `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
     );
   },

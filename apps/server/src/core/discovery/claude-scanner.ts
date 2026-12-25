@@ -2,10 +2,16 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
+  ARCHIVE_SCAN_YIELD_EVERY,
   isPidAlive,
   isUserInputToolName,
+  MAX_CATALOG_SCAN_PER_SCANNER,
   resolveScanLock,
+  sanitizeArchiveCap,
   TAIL_READ_BYTES,
+  yieldEventLoop,
+  type ArchiveSearchOptions,
+  type ArchiveSearchResult,
   type DiscoveredSession,
   type RuntimeSessionScanner,
   type ScanOptions,
@@ -80,7 +86,12 @@ function isClaudeInterruptedUserRecord(rec: Record<string, unknown>): boolean {
   return /^\[Request interrupted by user/i.test(text.trim());
 }
 
-function normalizeClaudeVariant(raw: unknown): string | null {
+/**
+ * Classify a Claude session's client flavor from registry/transcript hints
+ * (`entrypoint` / `kind` / `source`). Shared with `source-backfill.ts` so
+ * live scans and historical backfills always agree on the variant label.
+ */
+export function normalizeClaudeVariant(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const lower = raw.trim().toLowerCase();
   if (!lower) return null;
@@ -422,18 +433,32 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
       }
       return selected.map((f) => buildSession(f, active));
     },
-    searchArchive(q: string, limit: number): DiscoveredSession[] {
+    async searchArchive(
+      q: string,
+      limit: number,
+      opts: ArchiveSearchOptions = {},
+    ): Promise<ArchiveSearchResult> {
       const needle = q.trim().toLowerCase();
+      const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
       const active = readActiveSessions();
       const out: DiscoveredSession[] = [];
+      let probed = 0;
+      let has_more = false;
       for (const file of listAllTranscriptFiles().sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        if (out.length >= limit) break;
+        // Both breaks only fire while unprobed files remain, so has_more never
+        // claims truncation on a fully scanned archive.
+        if (out.length >= limit || probed >= probeCap) {
+          has_more = true;
+          break;
+        }
+        probed++;
+        if (probed % ARCHIVE_SCAN_YIELD_EVERY === 0) await yieldEventLoop();
         const session = buildSession(file, active);
         const hay = `${session.title ?? ""} ${session.cwd} ${file.encodedCwd} ${file.sessionId}`.toLowerCase();
         if (needle && !hay.includes(needle)) continue;
         out.push(session);
       }
-      return out;
+      return { sessions: out, has_more };
     },
   };
 }

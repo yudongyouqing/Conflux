@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { AgentThread } from "@conflux/shared";
 import { startHttpServer } from "../http/server.js";
 import { resetLiveEventBusForTest } from "../core/event-bus.js";
+import { initGitDir } from "./helpers.js";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -273,6 +274,9 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
   const dataB = mkdtempSync(join(tmpdir(), "cfx-cur2-b-"));
   const claudeHome = mkdtempSync(join(tmpdir(), "cfx-cur2-claude-"));
   const repoDir = mkdtempSync(join(tmpdir(), "cfx-cur2-repo-"));
+  // A real Git workdir: imports with ensure_project must register genuine
+  // project directories, while noise dirs (bare temp paths) never mint rows.
+  initGitDir(repoDir);
   const projDir = join(claudeHome, "projects", "C--repo");
   mkdirSync(projDir, { recursive: true });
   mkdirSync(join(claudeHome, "sessions"), { recursive: true });
@@ -381,6 +385,7 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
       await fetch(`${baseB}/api/federation/archive?include_recent=1&catalog=1&limit=20`)
     ).json()) as {
       sessions: Array<{ external_session_id: string; already_imported: boolean; cwd: string }>;
+      has_more: boolean;
     };
     assert.ok(
       peerArchive.sessions.some((s) => s.external_session_id === archiveSessionId),
@@ -390,6 +395,7 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
       peerArchive.sessions.some((s) => s.external_session_id === liveSessionId && !s.already_imported),
       "dismissed session stays re-importable",
     );
+    assert.equal(peerArchive.has_more, false, "peer archive route forwards the completeness flag");
 
     // 4. Loopback proxy browse on A reaches the same list.
     const nodes = ((await (await fetch(`${baseA}/federation/nodes`)).json()) as {
@@ -403,11 +409,13 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
       )
     ).json()) as {
       sessions: Array<{ external_session_id: string }>;
+      has_more: boolean;
     };
     assert.ok(
       proxyArchive.sessions.some((s) => s.external_session_id === archiveSessionId),
       "loopback archive proxy lists the remote archive",
     );
+    assert.equal(proxyArchive.has_more, false, "loopback archive proxy forwards the peer's completeness flag");
     const unknownNode = await fetch(`${baseA}/federation/nodes/node-missing/archive`);
     assert.equal(unknownNode.status, 404);
 

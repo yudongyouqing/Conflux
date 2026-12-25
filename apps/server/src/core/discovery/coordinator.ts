@@ -16,7 +16,7 @@ import { logger } from "../../log.js";
 import { getSetting, resolveRuntimeExecutable, setSetting } from "../runtime-env.js";
 import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo, normalizePathKey } from "../git-worktree.js";
-import { ensureProjectForDir, listProjects } from "../projects.js";
+import { ensureProjectForDir, inspectGitRepoFast, isNoiseProjectDir, listProjects } from "../projects.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
 import {
@@ -37,7 +37,15 @@ import { createCodexScanner } from "./codex-scanner.js";
 import { createCodexProcessProbe, type CodexProcessProbe } from "./codex-process-probe.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
-import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
+import {
+  isPidAlive,
+  MAX_CATALOG_RESULTS,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
+  yieldEventLoop,
+  type DiscoveredSession,
+  type RuntimeSessionScanner,
+} from "./types.js";
 
 const HOST = hostname() || "localhost";
 const DEFAULT_POLL_INTERVAL_MS = 3000;
@@ -123,10 +131,6 @@ function isRelevantWatchFilename(filename: string | Buffer | null | undefined): 
   if (name.includes("/subagents/")) return false;
   if (/\.(log|tmp|bak|swp|wal|shm|db-wal|db-shm|pb|pbtxt)$/i.test(name)) return false;
   return true;
-}
-
-function yieldEventLoop(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
 }
 
 type LockThreadInput = Pick<AgentThread, "id" | "kind" | "origin" | "state" | "host" | "runtime" | "external_session_id">;
@@ -829,13 +833,31 @@ export class DiscoveryCoordinator {
     }
   }
 
-  searchArchivedSessions(
+  /**
+   * Archive search returning the page plus an honest `has_more` flag for
+   * truncated catalogs. Catalog and directory-scoped queries run a bounded
+   * full-archive walk (probe/results caps), plain keyword searches only take
+   * enough headroom to fill the page, and every scanner yields cooperatively
+   * so HTTP/SSE handling never starves behind a huge archive.
+   */
+  async searchArchivedSessionsPage(
     q: string,
     runtime?: string,
     limit = 50,
-    opts: { dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean } = {},
-  ): ArchivedSessionSummary[] {
-    const capped = opts.catalog ? Infinity : Math.max(1, Math.min(limit, 200));
+    opts: {
+      dir?: string;
+      includeRecent?: boolean;
+      days?: number;
+      catalog?: boolean;
+      /** Test seam: per-scanner transcript probe cap for this query. */
+      probeCap?: number;
+      /** Test seam: maximum sessions returned in catalog mode (≤ hard cap). */
+      resultCap?: number;
+    } = {},
+  ): Promise<{ sessions: ArchivedSessionSummary[]; has_more: boolean }> {
+    const capped = opts.catalog
+      ? Math.min(sanitizeArchiveCap(opts.resultCap, MAX_CATALOG_RESULTS), MAX_CATALOG_RESULTS)
+      : Math.min(sanitizeArchiveCap(limit, 200), 200);
     const needle = q.trim().toLowerCase();
     const dirFilter = opts.dir?.trim() ? normalizePathKey(resolve(opts.dir.trim())) : null;
     const includeRecent = Boolean(opts.includeRecent);
@@ -892,28 +914,43 @@ export class DiscoveryCoordinator {
       out.push(summarize(session));
     };
 
+    const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
+    // Headroom: collect max(page size, probe budget) matches per scanner, so
+    // consider()'s scope/dedup filters can still fill the page (plain keyword
+    // searches only need the classic 2x page headroom).
+    const scanLimit = opts.catalog || dirFilter ? Math.max(capped, probeCap) : capped * 2;
+
     for (const session of this.sessionsByKey.values()) consider(session);
+    let scanIncomplete = false;
     for (const scanner of this.scanners) {
       if (runtime && scanner.runtime !== runtime) continue;
       try {
-        // Apply scope, de-duplication and global ordering before taking a page.
-        const scanLimit = opts.catalog || dirFilter ? Infinity : capped * 2;
-        for (const session of scanner.searchArchive(needle, scanLimit)) consider(session);
+        const res = await scanner.searchArchive(needle, scanLimit, { probeCap });
+        if (res.has_more) scanIncomplete = true;
+        for (const session of res.sessions) consider(session);
       } catch (err) {
+        // A failed scanner walk must never let has_more claim the archive was
+        // fully scanned — flag the page as incomplete alongside the warning.
+        scanIncomplete = true;
         logger.warn({ err, runtime: scanner.runtime }, "archive search failed");
       }
+      // Yield between runtimes so HTTP/SSE requests are never queued behind a
+      // multi-scanner archive walk.
+      await yieldEventLoop();
     }
     out.sort(
       (a, b) => (Date.parse(b.last_activity_at) || 0) - (Date.parse(a.last_activity_at) || 0),
     );
-    return out.slice(0, capped);
+    const sessions = out.slice(0, capped);
+    return { sessions, has_more: out.length > capped || scanIncomplete };
   }
 
   /**
    * Collect known local sessions across live memory and scanner archives so
    * project-directory discovery can surface real candidate repositories.
+   * Async with cooperative yields — bounded archive walks per scanner.
    */
-  listKnownLocalSessions(limit = 300): DiscoveredSession[] {
+  async listKnownLocalSessions(limit = 300): Promise<DiscoveredSession[]> {
     const out: DiscoveredSession[] = [];
     const seen = new Set<string>();
     const push = (session: DiscoveredSession): void => {
@@ -925,27 +962,41 @@ export class DiscoveryCoordinator {
     for (const session of this.sessionsByKey.values()) push(session);
     for (const scanner of this.scanners) {
       try {
-        for (const session of scanner.searchArchive("", limit)) push(session);
+        // Candidate aggregation favors completeness over probe bounds: the
+        // result limit stays tight while the walk may traverse the full
+        // archive (cooperative yields keep the event loop responsive), so a
+        // repository whose only sessions predate the newest files still
+        // surfaces as a project candidate.
+        const res = await scanner.searchArchive("", limit, {
+          probeCap: Number.POSITIVE_INFINITY,
+        });
+        for (const session of res.sessions) push(session);
       } catch (err) {
         logger.warn({ err, runtime: scanner.runtime }, "candidate session archive scan failed");
       }
+      await yieldEventLoop();
     }
     return out;
   }
 
-  importArchivedSession(input: {
+  async importArchivedSession(input: {
     runtime: RuntimeId;
     external_session_id: string;
     ensure_project?: boolean;
-  }): AgentThread | null {
+  }): Promise<AgentThread | null> {
     const key = sessionKey(input.runtime, input.external_session_id);
     let session = this.sessionsByKey.get(key) ?? null;
     if (!session) {
       for (const scanner of this.scanners) {
         if (scanner.runtime !== input.runtime) continue;
-        const found = scanner
-          .searchArchive(input.external_session_id, 5)
-          .find((s) => s.external_session_id === input.external_session_id);
+        // By-ID import is a targeted single-session lookup, not a catalog
+        // flood: probe the full archive (yields still protect the event loop)
+        // so sessions older than the catalog's newest-file window stay
+        // importable instead of 404ing.
+        const res = await scanner.searchArchive(input.external_session_id, 5, {
+          probeCap: Number.POSITIVE_INFINITY,
+        });
+        const found = res.sessions.find((s) => s.external_session_id === input.external_session_id);
         if (found) {
           session = found;
           break;
@@ -954,7 +1005,12 @@ export class DiscoveryCoordinator {
     }
     if (!session) return null;
     this.sessionsByKey.set(key, session);
-    if (input.ensure_project) {
+    if (
+      input.ensure_project &&
+      !isNoiseProjectDir(session.cwd, inspectGitRepoFast(session.cwd).isGit)
+    ) {
+      // Internal/noise directories (CLI tool roots, home, temp, app dirs) must
+      // never be minted as project rows by an archive import.
       ensureProjectForDir(this.db, session.cwd);
     }
     const imported = upsertObservedThread(this.db, {

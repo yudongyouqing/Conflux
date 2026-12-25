@@ -2,38 +2,12 @@ import { existsSync } from "node:fs";
 import type { DB } from "../db.js";
 import { invalidateProjectCache } from "../projects.js";
 import { readAgySubagentIds } from "./agy-scanner.js";
-import { isCodexSubagentSource } from "./codex-scanner.js";
+import { normalizeClaudeVariant } from "./claude-scanner.js";
+import { isCodexSubagentSource, normalizeCodexVariant } from "./codex-scanner.js";
 import { readHeadLines } from "./transcript-reader.js";
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function classifyCodexMeta(originator: unknown, source: unknown): string | null {
-  const orig = typeof originator === "string" ? originator.trim().toLowerCase() : "";
-  const src = typeof source === "string" ? source.trim().toLowerCase() : "";
-  if (orig === "conflux") return "conflux";
-  if (orig.includes("desktop") || orig.includes("app")) return "codex-app";
-  if (orig.includes("vscode") || orig.includes("ide") || orig.includes("cursor") || orig.includes("windsurf")) {
-    return "codex-ide";
-  }
-  if (orig.includes("tui") || orig.includes("cli") || orig.includes("exec")) return "codex-cli";
-  if (src === "vscode") return "codex-ide";
-  if (src === "cli" || src === "exec") return "codex-cli";
-  return null;
-}
-
-function classifyClaudeEntrypoint(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const lower = raw.trim().toLowerCase();
-  if (!lower) return null;
-  if (lower.includes("desktop") || lower.includes("app")) return "claude-app";
-  if (lower.includes("vscode") || lower.includes("ide") || lower.includes("cursor") || lower.includes("jetbrains")) {
-    return "claude-ide";
-  }
-  if (lower.includes("sdk")) return "claude-sdk";
-  if (lower === "cli" || lower.includes("terminal")) return "claude-cli";
-  return null;
 }
 
 function inferVariantFromTranscript(runtime: string, transcriptPath: string): string | null {
@@ -54,7 +28,7 @@ function inferVariantFromTranscript(runtime: string, transcriptPath: string): st
       try {
         const rec = JSON.parse(line);
         if (!isRecord(rec) || rec.type !== "session_meta" || !isRecord(rec.payload)) continue;
-        return classifyCodexMeta(rec.payload.originator, rec.payload.source) ?? "codex-cli";
+        return normalizeCodexVariant(rec.payload.originator, rec.payload.source) ?? "codex-cli";
       } catch {
         continue;
       }
@@ -68,9 +42,9 @@ function inferVariantFromTranscript(runtime: string, transcriptPath: string): st
         const rec = JSON.parse(line);
         if (!isRecord(rec)) continue;
         const found =
-          classifyClaudeEntrypoint(rec.entrypoint) ??
-          classifyClaudeEntrypoint(rec.source) ??
-          classifyClaudeEntrypoint(rec.client);
+          normalizeClaudeVariant(rec.entrypoint) ??
+          normalizeClaudeVariant(rec.source) ??
+          normalizeClaudeVariant(rec.client);
         if (found) return found;
       } catch {
         continue;

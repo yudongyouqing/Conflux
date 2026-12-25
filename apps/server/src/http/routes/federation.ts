@@ -257,11 +257,11 @@ export function registerFederationRoutes(
     };
   }>("/api/federation/archive", async (req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    if (!coordinator) return reply.send({ sessions: [] });
+    if (!coordinator) return reply.send({ sessions: [], has_more: false });
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const days = req.query.days ? Number(req.query.days) : undefined;
     const includeRecent = req.query.include_recent === "1" || req.query.include_recent === "true";
-    const sessions = coordinator.searchArchivedSessions(
+    const result = await coordinator.searchArchivedSessionsPage(
       req.query.q ?? "",
       req.query.runtime,
       Number.isFinite(limit) ? limit : 50,
@@ -272,7 +272,11 @@ export function registerFederationRoutes(
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
-    return reply.send({ sessions: sessions.slice(0, FEDERATION_ARCHIVE_PEER_LIMIT) });
+    const sessions = result.sessions.slice(0, FEDERATION_ARCHIVE_PEER_LIMIT);
+    return reply.send({
+      sessions,
+      has_more: result.has_more || result.sessions.length > sessions.length,
+    });
   });
 
   app.post<{
@@ -286,7 +290,7 @@ export function registerFederationRoutes(
     if (!validated.ok) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: validated.message });
     }
-    const thread = coordinator.importArchivedSession({
+    const thread = await coordinator.importArchivedSession({
       runtime: validated.runtime,
       external_session_id: validated.externalSessionId,
       ensure_project: Boolean(req.body?.ensure_project),
@@ -490,7 +494,7 @@ export function registerFederationRoutes(
     if (!res.ok) {
       return reply.code(res.status).send({ code: "REMOTE_ARCHIVE_FAILED", message: res.message });
     }
-    return reply.send({ sessions: res.sessions });
+    return reply.send({ sessions: res.sessions, has_more: res.has_more });
   });
 
   app.post<{
