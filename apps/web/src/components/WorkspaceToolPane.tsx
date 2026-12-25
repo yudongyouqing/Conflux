@@ -1175,10 +1175,15 @@ export function WorkspaceToolPane({
               )}
               {termLogs.map((entry, i) => (
                 <div key={i} className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-success">
+                  <div
+                    className={`flex items-center justify-between gap-2 ${entry.ok ? "text-success" : "text-danger"}`}
+                  >
                     <span>$ {entry.command}</span>
                     <span className="text-2xs text-ink-faint">
-                      exit {entry.exit_code ?? 0} · {entry.duration_ms}ms
+                      {entry.timed_out
+                        ? "超时终止"
+                        : `exit ${entry.exit_code ?? "—"}`}{" "}
+                      · {entry.duration_ms}ms
                     </span>
                   </div>
                   {entry.stdout && (
@@ -1283,13 +1288,23 @@ export function WorkspaceToolPane({
             <>
               <div className="flex items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5 font-mono text-2xs">
                 <span className="truncate text-ink">{selectedFilePath}</span>
-                <button
-                  type="button"
-                  onClick={() => void onSendPromptToAgent(`请查看并说明 @${selectedFilePath} 的关键实现。`)}
-                  className="shrink-0 rounded bg-accent px-2 py-0.5 font-sans text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                >
-                  引用到对话
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {fileContent.data?.truncated && !fileContent.data.binary && (
+                    <span
+                      data-testid="file-truncated-badge"
+                      className="rounded bg-warning-soft px-1.5 py-0.5 font-sans text-warning"
+                    >
+                      已截断，仅显示前 256 KB
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void onSendPromptToAgent(`请查看并说明 @${selectedFilePath} 的关键实现。`)}
+                    className="rounded bg-accent px-2 py-0.5 font-sans text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                  >
+                    引用到对话
+                  </button>
+                </div>
               </div>
               <div className="flex-1 overflow-auto p-3.5 font-mono text-2xs leading-relaxed text-ink">
                 {fileContent.isLoading ? (
@@ -1410,8 +1425,9 @@ export function WorkspaceToolPane({
             <Globe className="h-7 w-7 text-ink-faint" />
             <div className="text-xs font-medium text-ink">实时 Web 预览</div>
             <p className="max-w-sm text-2xs leading-relaxed text-ink-faint">
-              在「终端」启动本地开发服务（如 <span className="font-mono text-ink">npm run dev</span>），或在上方输入{" "}
-              <span className="font-mono text-ink">http://localhost:5173</span> 即可实时边聊边看页面。
+              需要一直运行的命令（如 <span className="font-mono text-ink">npm run dev</span>）请在系统终端或
+              Mica 终端启动，内嵌终端只跑短命令；服务起来后在上方输入{" "}
+              <span className="font-mono text-ink">http://localhost:5173</span> 即可实时预览。
             </p>
           </div>
         )}
