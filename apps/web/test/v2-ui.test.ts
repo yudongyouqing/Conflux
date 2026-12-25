@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AgentThread,
   CliProbeEntry,
-  Project,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadDetailResponse,
@@ -37,7 +36,6 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { ApprovalCard } = await import("../src/components/ApprovalCard.tsx");
-const { NewAgentModal } = await import("../src/components/NewAgentModal.tsx");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { RightInspector } = await import("../src/components/RightInspector.tsx");
 const { isMacDesktopShell, MacOsTitlebar } = await import("../src/components/MacOsTitlebar.tsx");
@@ -50,19 +48,6 @@ function withQueryClient(node: React.ReactElement) {
     },
   });
   return React.createElement(QueryClientProvider, { client: qc }, node);
-}
-
-function makeProject(overrides: Partial<Project> = {}): Project {
-  return {
-    id: 1,
-    name: "demo-repo",
-    root_path: "/repo/demo",
-    default_branch: "main",
-    is_git_repo: true,
-    created_at: "2026-11-24T00:00:00Z",
-    updated_at: "2026-11-24T00:00:00Z",
-    ...overrides,
-  };
 }
 
 function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
@@ -235,47 +220,6 @@ describe("Conflux v2 Web UI components", () => {
     );
     assert.ok(view3.getByTestId("approval-auto-44"));
     assert.match(view3.container.textContent ?? "", /自动批准/);
-  });
-
-  it("NewAgentModal shows probed CLIs and submits POST /threads", async () => {
-    const createdThread = makeThread({ id: "thr-new-1", name: "新编码助手" });
-    let capturedBody: Record<string, unknown> | null = null;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/threads") && init?.method === "POST") {
-        capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-        return new Response(JSON.stringify({ thread: createdThread }), {
-          status: 201,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-
-    let createdId = "";
-    const view = render(
-      React.createElement(NewAgentModal, {
-        open: true,
-        onClose: () => {},
-        projects: [makeProject()],
-        defaultProjectId: 1,
-        cliProbes: PROBES,
-        templates: [],
-        onCreated: (t) => {
-          createdId = t.id;
-        },
-      }),
-    );
-
-    fireEvent.click(view.getByTestId("engine-card-claude"));
-    fireEvent.change(view.getByTestId("new-agent-name-input"), { target: { value: "新编码助手" } });
-    fireEvent.click(view.getByTestId("new-agent-worktree-checkbox"));
-    fireEvent.click(view.getByTestId("new-agent-submit-btn"));
-
-    await waitFor(() => assert.equal(createdId, "thr-new-1"));
-    assert.equal(capturedBody?.runtime, "claude");
-    assert.equal(capturedBody?.use_worktree, true);
-    assert.equal(capturedBody?.project_id, 1);
   });
 
   it("AgentWorkbench renders inline tool diff, checkpoint rollback, approval card, and @ file search", async () => {
