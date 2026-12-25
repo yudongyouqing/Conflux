@@ -283,7 +283,7 @@ export function registerThreadRoutes(
       if (!ok) return sendHttpError(reply, 404, "thread not found");
       let paneClosed = false;
       if (paneId != null) {
-        const mica = getMicaBridge()?.client();
+        const mica = getMicaBridge(db)?.client();
         if (mica) {
           try {
             await mica.closePane(paneId);

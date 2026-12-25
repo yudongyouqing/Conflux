@@ -12,7 +12,6 @@ import { publishLiveEvent } from "../../core/event-bus.js";
 import { logger } from "../../log.js";
 import { resolveMicaExecutable } from "../../core/runtime-env.js";
 import { getThread, updateThread } from "../../core/threads/store.js";
-import { getThreadManager } from "../../core/threads/executor.js";
 import {
   createDefaultMicaRunner,
   createMicaClient,
@@ -48,12 +47,15 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
   const { db, sendHttpError, write } = ctx;
 
   // The bridge owns the runner (and thus test shims); fall back to a direct
-  // default-runner client only when the bridge was never mounted.
+  // default-runner client only when the bridge was never mounted. Lookup is
+  // DB-scoped so co-hosted servers never borrow each other's bridge.
   const client = (): MicaClient =>
-    getMicaBridge()?.client() ?? createMicaClient(createDefaultMicaRunner(resolveMicaExecutable(db)));
+    getMicaBridge(db)?.client() ?? createMicaClient(createDefaultMicaRunner(resolveMicaExecutable(db)));
 
   const decorate = (thread: AgentThread): AgentThread => {
-    const manager = getThreadManager();
+    // The owning manager travels with the context: the module-global slot
+    // cannot disambiguate two servers living in one process.
+    const manager = ctx.threadManager;
     return manager ? manager.decorateThread(thread) : thread;
   };
 
@@ -86,7 +88,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
   // A pane disappeared underneath us: drop the binding, tell the client why.
   const handleBadTarget = (reply: Parameters<ServerContext["sendHttpError"]>[0], thread: AgentThread): void => {
     unbindMicaPane(db, thread.mica_pane_id!, "bad_target");
-    getMicaBridge()?.notifyBindingChanged();
+    getMicaBridge(db)?.notifyBindingChanged();
     sendHttpError(reply, 404, "绑定的 Mica pane 已关闭，已自动解除绑定，请重新打开或绑定其他 Pane");
   };
 
@@ -114,7 +116,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     try {
       const result = await client().list();
       // Local stdio MCP can update the shared DB from another process.
-      if (result.running) getMicaBridge()?.ensureWatching();
+      if (result.running) getMicaBridge(db)?.ensureWatching();
       return reply.send({
         available: true,
         running: result.running,
@@ -335,7 +337,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
       if (!updated) return sendHttpError(reply, 404, "thread not found");
       const decorated = decorate(updated);
       publishThreadUpdated(decorated, "mica_bound", { pane_id: pane.pane_id });
-      getMicaBridge()?.notifyBindingChanged();
+      getMicaBridge(db)?.notifyBindingChanged();
       await syncMicaTabTitle(decorated);
       return reply.send({ pane, thread: decorated, reused: false });
     } catch (err) {
@@ -370,7 +372,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         }
         const decorated = decorate(updated);
         publishThreadUpdated(decorated, "mica_bound", { pane_id: paneId });
-        getMicaBridge()?.notifyBindingChanged();
+        getMicaBridge(db)?.notifyBindingChanged();
         await syncMicaTabTitle(decorated);
         return reply.send({ pane, thread: decorated });
       } catch (err) {
@@ -412,7 +414,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
       }
       const decorated = decorate(updated);
       publishThreadUpdated(decorated, "mica_unbound", { reason: closePane ? "user_closed_pane" : "user" });
-      getMicaBridge()?.notifyBindingChanged();
+      getMicaBridge(db)?.notifyBindingChanged();
       return reply.send({ thread: decorated, ...(paneClosed ? { pane_closed: true } : {}) });
     },
   );
@@ -475,7 +477,7 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     if (thread.mica_pane_id == null) {
       return sendHttpError(reply, 400, "该线程未绑定 Mica pane，请先「在 Mica 中打开」或绑定已有 Pane");
     }
-    const bridge = getMicaBridge();
+    const bridge = getMicaBridge(db);
     if (!bridge) {
       return sendHttpError(reply, 503, "Mica 桥接服务未启动");
     }
@@ -646,8 +648,8 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
       // Explicit writes win over the thread-state mirror: sticky badges hold
       // until cleared/unbound, others get a grace window. A manual "none"
       // releases the hold immediately so auto-syncing resumes.
-      if (state === "none") getMicaBridge()?.clearManualBadge(thread.mica_pane_id);
-      else getMicaBridge()?.markManualBadge(thread.mica_pane_id, Boolean(req.body?.sticky));
+      if (state === "none") getMicaBridge(db)?.clearManualBadge(thread.mica_pane_id);
+      else getMicaBridge(db)?.markManualBadge(thread.mica_pane_id, Boolean(req.body?.sticky));
       return reply.send({ ok: true });
     } catch (err) {
       if (isMicaCliError(err) && err.code === "bad_target") return handleBadTarget(reply, thread);

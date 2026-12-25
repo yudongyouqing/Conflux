@@ -925,7 +925,7 @@ export class ThreadManager {
   decorateThread(thread: AgentThread): AgentThread {
     const adapter = this.adapters[thread.runtime];
     const coordinator = getDiscoveryCoordinator(this.db);
-    const micaDomainLock = getMicaBridge()?.getDomainDisconnectLock(thread.mica_pane_id) ?? null;
+    const micaDomainLock = getMicaBridge(this.db)?.getDomainDisconnectLock(thread.mica_pane_id) ?? null;
     const baseLock = coordinator ? coordinator.computeEffectiveLock(thread) : undefined;
     const effectiveLock = micaDomainLock ?? baseLock;
     return {
