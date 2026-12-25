@@ -29,6 +29,86 @@ export interface AcpPermissionOption {
   kind?: string;
 }
 
+/**
+ * Longest streamed text/thought buffer kept per turn, as UTF-8 bytes (the tail
+ * is kept). Runaway streams must never grow a connection without bound.
+ */
+const MAX_TURN_TEXT_BYTES = 256 * 1024;
+/**
+ * Slack left after a cap clip: once the buffer sits at the cap, further chunks
+ * append cheaply into the slack instead of re-clipping on every single token.
+ */
+const TURN_TEXT_CLIP_HEADROOM_BYTES = 32 * 1024;
+
+/**
+ * Keep the tail of a turn buffer within the byte cap. The cut is advanced past
+ * UTF-8 continuation bytes so the result never starts mid-character (which
+ * would also split a surrogate pair) and always decodes back cleanly.
+ */
+function clipTurnTail(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return { text: buf.subarray(start).toString("utf8"), truncated: true };
+}
+
+/**
+ * Turn-scoped text accumulator capped to the last `MAX_TURN_TEXT_BYTES`. The
+ * running byte size is tracked so the under-cap path never rescans or re-copies
+ * the accumulated text (a chunk-per-token stream would otherwise be quadratic).
+ */
+class TailCappedText {
+  text = "";
+  truncated = false;
+  /** Stamp of when this run began streaming (0 = not started), so a boundary
+   *  that closes several runs emits them in the order they began. */
+  startedAt = 0;
+  private bytes = 0;
+
+  append(chunk: string): void {
+    const chunkBytes = Buffer.byteLength(chunk, "utf8");
+    if (chunkBytes === 0) return;
+    if (this.bytes + chunkBytes <= MAX_TURN_TEXT_BYTES) {
+      this.bytes += chunkBytes;
+      this.text += chunk;
+      return;
+    }
+    // Clip below the cap to leave append headroom: one clip then amortizes a
+    // full headroom of cheap appends instead of running per chunk.
+    const clipped = clipTurnTail(this.text + chunk, MAX_TURN_TEXT_BYTES - TURN_TEXT_CLIP_HEADROOM_BYTES);
+    this.text = clipped.text;
+    this.bytes = Buffer.byteLength(this.text, "utf8");
+    this.truncated = true;
+  }
+
+  /** Empty the accumulator, returning what it held. */
+  take(): { text: string; truncated: boolean; startedAt: number } {
+    const out = { text: this.text, truncated: this.truncated, startedAt: this.startedAt };
+    this.reset();
+    return out;
+  }
+
+  reset(): void {
+    this.text = "";
+    this.bytes = 0;
+    this.truncated = false;
+    this.startedAt = 0;
+  }
+}
+
+/** Text carried by one `session/update` frame, in any of the shapes ACP agents use. */
+export function extractUpdateText(update: Record<string, unknown>): string | null {
+  const content = update.content;
+  if (typeof content === "string" && content.length > 0) return content;
+  if (content && typeof content === "object" && !Array.isArray(content)) {
+    const c = content as Record<string, unknown>;
+    if (c.type === "text" && typeof c.text === "string" && c.text.length > 0) return c.text;
+  }
+  if (typeof update.text === "string" && update.text.length > 0) return update.text;
+  return null;
+}
+
 export interface AcpInitializeInfo {
   protocolVersion?: number;
   agentInfo?: { name?: string; title?: string; version?: string };
@@ -90,9 +170,17 @@ export class AcpStreamConnection implements ManagedConnection {
   private sessionId: string | null = null;
   private activeTurnId: string | null = null;
   private cancelRequested = false;
-  /** Accumulates streaming agent_message_chunk deltas for the active turn so
-   *  turn completion delivers the full assembled message rather than the final chunk. */
-  private turnChunkBuffer = "";
+  /** Tail-capped accumulators for the active turn's streamed text and thought
+   *  chunks. Chunks are published live as ephemeral deltas; these buffers exist
+   *  to synthesize the complete block at each segment boundary (tool_call, full
+   *  frame, turn settlement) so the durable timeline keeps exactly one row per
+   *  segment instead of one row per chunk. Each run's `startedAt` stamp keeps
+   *  boundary closes in stream-start order, matching the live view. */
+  private turnChunk = new TailCappedText();
+  private turnThought = new TailCappedText();
+  private turnRunCounter = 0;
+  /** Completed message segments of the active turn, total-byte capped; the last
+   *  entry is the turn's final text. */
   private turnTextSegments: string[] = [];
   private initInfo: AcpInitializeInfo | null = null;
   private discoveredModels: string[] = [];
@@ -252,7 +340,8 @@ export class AcpStreamConnection implements ManagedConnection {
       const turnId = `acp-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
       this.activeTurnId = turnId;
       this.cancelRequested = false;
-      this.turnChunkBuffer = "";
+      this.turnChunk.reset();
+      this.turnThought.reset();
       this.turnTextSegments = [];
 
       // ACP session/prompt stays pending until the entire turn finishes, so we
@@ -278,12 +367,14 @@ export class AcpStreamConnection implements ManagedConnection {
             const cancelled = this.cancelRequested || out.stopReason === "cancelled";
             let finalText: string | null = null;
             if (this.activeTurnId === turnId) {
-              if (this.turnChunkBuffer.trim()) {
-                this.turnTextSegments.push(this.turnChunkBuffer);
-              }
+              // Chunks streamed live-only: hand the assembled tail to the executor
+              // as one complete block so the timeline persists it exactly once
+              // before the terminal status row. A turn cut short by a rejection
+              // or a dead process keeps whatever the executor's own partial
+              // stream captured instead (its flushPartialStream owns that path).
+              this.flushStreamedSegments();
               const lastSegment = this.turnTextSegments[this.turnTextSegments.length - 1];
               finalText = lastSegment ? lastSegment.trim() : null;
-              this.turnChunkBuffer = "";
               this.turnTextSegments = [];
               this.activeTurnId = null;
               this.cancelRequested = false;
@@ -300,7 +391,8 @@ export class AcpStreamConnection implements ManagedConnection {
           (err) => {
             const cancelled = this.cancelRequested;
             if (this.activeTurnId === turnId) {
-              this.turnChunkBuffer = "";
+              this.turnChunk.reset();
+              this.turnThought.reset();
               this.turnTextSegments = [];
               this.activeTurnId = null;
               this.cancelRequested = false;
@@ -638,6 +730,66 @@ export class AcpStreamConnection implements ManagedConnection {
     );
   }
 
+  /** Record one completed message segment; total memory stays byte-capped by
+   *  dropping the oldest entries (only the last one feeds the turn's final text). */
+  private pushTurnTextSegment(segment: string): void {
+    this.turnTextSegments.push(segment);
+    let total = 0;
+    for (const seg of this.turnTextSegments) total += Buffer.byteLength(seg, "utf8");
+    while (this.turnTextSegments.length > 1 && total > MAX_TURN_TEXT_BYTES) {
+      total -= Buffer.byteLength(this.turnTextSegments[0], "utf8");
+      this.turnTextSegments.shift();
+    }
+  }
+
+  /**
+   * Close the currently streaming text and thought runs: the assembled text is
+   * emitted as a synthetic full `agent_message`/`agent_thought` frame (which the
+   * executor persists as one complete block and uses to retire the live stream)
+   * and recorded for the turn's final text. Whitespace-only runs are dropped.
+   */
+  private flushStreamedSegments(): void {
+    const text = this.turnChunk.take();
+    const thought = this.turnThought.take();
+    const emitText = (): void => {
+      if (text.text.trim()) {
+        this.pushTurnTextSegment(text.text);
+        this.emitSegmentUpdate("agent_message", text.text, text.truncated);
+      }
+    };
+    const emitThought = (): void => {
+      if (thought.text.trim()) {
+        this.emitSegmentUpdate("agent_thought", thought.text, thought.truncated);
+      }
+    };
+    // Close both runs in the order they began streaming so the persisted
+    // timeline keeps the live chronology (reasoning above the answer it
+    // preceded); a run that never started (stamp 0) sorts last.
+    if (thought.startedAt !== 0 && (text.startedAt === 0 || thought.startedAt < text.startedAt)) {
+      emitThought();
+      emitText();
+    } else {
+      emitText();
+      emitThought();
+    }
+  }
+
+  private emitSegmentUpdate(
+    sessionUpdate: "agent_message" | "agent_thought",
+    text: string,
+    truncated: boolean,
+  ): void {
+    this.handlers.onNotification?.("acp/session_update", {
+      ...(this.sessionId ? { sessionId: this.sessionId } : {}),
+      update: {
+        sessionUpdate,
+        content: { type: "text", text },
+        ...(truncated ? { truncated: true } : {}),
+      },
+      turnId: this.activeTurnId ?? undefined,
+    });
+  }
+
   private handleInboundNotification(method: string, params: unknown): void {
     if (method === "session/update") {
       const p = (params && typeof params === "object" ? params : {}) as Record<string, unknown>;
@@ -673,18 +825,35 @@ export class AcpStreamConnection implements ManagedConnection {
       if (this.activeTurnId && update) {
         const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
         if (kind === "agent_message_chunk") {
-          const content = update.content as { type?: unknown; text?: unknown } | undefined;
-          const chunk =
-            typeof content?.text === "string"
-              ? content.text
-              : typeof update.text === "string"
-                ? update.text
-                : "";
-          if (chunk) this.turnChunkBuffer += chunk;
-        } else if (kind === "tool_call" && this.turnChunkBuffer.trim()) {
-          // Separate pre-tool narration from the post-tool final response.
-          this.turnTextSegments.push(this.turnChunkBuffer);
-          this.turnChunkBuffer = "";
+          const chunk = extractUpdateText(update);
+          if (chunk) {
+            if (this.turnChunk.text === "") this.turnChunk.startedAt = ++this.turnRunCounter;
+            this.turnChunk.append(chunk);
+          }
+        } else if (kind === "agent_thought_chunk") {
+          const chunk = extractUpdateText(update);
+          if (chunk) {
+            if (this.turnThought.text === "") this.turnThought.startedAt = ++this.turnRunCounter;
+            this.turnThought.append(chunk);
+          }
+        } else if (kind === "agent_message") {
+          // The full frame is the durable record and supersedes the streamed
+          // prefix: drop the pending chunk buffer instead of flushing a second
+          // copy of the same text alongside it. A frame whose text cannot be
+          // extracted (array/non-text/empty content) supersedes nothing — keep
+          // the buffer so the boundary flush still records what streamed.
+          const full = extractUpdateText(update);
+          if (full) {
+            this.turnChunk.reset();
+            this.pushTurnTextSegment(full);
+          }
+        } else if (kind === "agent_thought") {
+          const fullThought = extractUpdateText(update);
+          if (fullThought) this.turnThought.reset();
+        } else if (kind === "tool_call") {
+          // Separate pre-tool narration (and the pending thought run) from the
+          // post-tool final response: each closes as one complete block.
+          this.flushStreamedSegments();
         }
       }
       this.handlers.onNotification?.("acp/session_update", {

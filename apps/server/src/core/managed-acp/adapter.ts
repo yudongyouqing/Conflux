@@ -29,7 +29,7 @@ import type {
   RuntimeAdapter,
   ServerRequestClassification,
 } from "../managed/adapter.js";
-import { AcpStreamConnection, type AcpPermissionOption } from "./connection.js";
+import { AcpStreamConnection, extractUpdateText, type AcpPermissionOption } from "./connection.js";
 
 const TEXT_CAP = 2000;
 
@@ -94,17 +94,6 @@ function buildAcpMcpServers(
     );
     return [];
   }
-}
-
-function extractUpdateText(update: Record<string, unknown>): string | null {
-  const content = update.content;
-  if (typeof content === "string" && content.length > 0) return content;
-  if (content && typeof content === "object" && !Array.isArray(content)) {
-    const c = content as Record<string, unknown>;
-    if (c.type === "text" && typeof c.text === "string" && c.text.length > 0) return c.text;
-  }
-  if (typeof update.text === "string" && update.text.length > 0) return update.text;
-  return null;
 }
 
 /**
@@ -620,13 +609,29 @@ export function createAcpAdapter(opts: {
         if (kind === "agent_message_chunk" || kind === "agent_message") {
           const text = extractUpdateText(update);
           if (!text) return null;
+          if (kind === "agent_message_chunk") {
+            // Streaming chunks are live-view only: AcpConnection assembles them
+            // and emits one complete agent_message at each segment boundary, so
+            // the durable timeline holds one row per segment, never per chunk.
+            return {
+              type: "text",
+              payload: { phase: "delta", delta: text },
+              turnId,
+              agentText: null,
+              turnCompleted: null,
+              ephemeral: true,
+            };
+          }
           return {
             type: "text",
-            payload: { text, delta: kind === "agent_message_chunk" },
+            payload: {
+              text,
+              ...(update.truncated === true ? { truncated: true } : {}),
+            },
             turnId,
-            // Streaming chunks are assembled by AcpConnection and delivered as a single
-            // complete agentText on acp/turn_completed; full agent_message frames pass directly.
-            agentText: kind === "agent_message" ? text : null,
+            // Full frames (real or synthesized at a boundary) are the durable
+            // record and count toward the turn's final text.
+            agentText: text,
             turnCompleted: null,
           };
         }
@@ -634,9 +639,22 @@ export function createAcpAdapter(opts: {
         if (kind === "agent_thought_chunk" || kind === "agent_thought") {
           const text = extractUpdateText(update);
           if (!text) return null;
+          if (kind === "agent_thought_chunk") {
+            return {
+              type: "thinking",
+              payload: { text, delta: true },
+              turnId,
+              agentText: null,
+              turnCompleted: null,
+              ephemeral: true,
+            };
+          }
           return {
             type: "thinking",
-            payload: { text, delta: kind === "agent_thought_chunk" },
+            payload: {
+              text,
+              ...(update.truncated === true ? { truncated: true } : {}),
+            },
             turnId,
             agentText: null,
             turnCompleted: null,

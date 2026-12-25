@@ -191,6 +191,9 @@ function readConsoleFederationSecret(): string {
 
 const consoleFederationSecret = readConsoleFederationSecret();
 
+/** Events requested per `/threads/:id/events` page (a full page may mean more remain). */
+export const THREAD_EVENTS_PAGE_SIZE = 500;
+
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
 }
@@ -607,7 +610,7 @@ export const api = {
   dismissThread: (id: string) =>
     request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
   listThreadEvents: (id: string, after = 0) =>
-    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
+    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=${THREAD_EVENTS_PAGE_SIZE}`),
   sendPrompt: (
     id: string,
     body: {
