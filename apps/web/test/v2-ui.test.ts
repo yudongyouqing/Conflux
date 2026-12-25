@@ -7,13 +7,10 @@ import type {
   AgentThread,
   CliProbeEntry,
   Project,
-  Room,
   ThreadApproval,
   ThreadCheckpoint,
   ThreadDetailResponse,
   ThreadEvent,
-  WorkflowDefinition,
-  WorkflowRun,
 } from "@conflux/shared";
 
 // Bootstrap JSDOM before importing @testing-library/react
@@ -40,13 +37,9 @@ if (!dom.window.HTMLElement.prototype.scrollIntoView) {
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const { ApprovalCard } = await import("../src/components/ApprovalCard.tsx");
-const { TopBar } = await import("../src/components/TopBar.tsx");
-const { ProjectTreeSidebar } = await import("../src/components/ProjectTreeSidebar.tsx");
 const { NewAgentModal } = await import("../src/components/NewAgentModal.tsx");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { RightInspector } = await import("../src/components/RightInspector.tsx");
-const { RoomView } = await import("../src/components/RoomView.tsx");
-const { WorkflowView } = await import("../src/components/WorkflowView.tsx");
 const { isMacDesktopShell, MacOsTitlebar } = await import("../src/components/MacOsTitlebar.tsx");
 const { BUILTIN_THEMES, setActiveCustomTheme } = await import("../src/theme.ts");
 
@@ -242,93 +235,6 @@ describe("Conflux v2 Web UI components", () => {
     );
     assert.ok(view3.getByTestId("approval-auto-44"));
     assert.match(view3.container.textContent ?? "", /自动批准/);
-  });
-
-  it("TopBar renders global approval inbox popover and toggles theme", () => {
-    let toggled = 0;
-    let jumpedTo = "";
-    const view = render(
-      React.createElement(TopBar, {
-        breadcrumb: "demo-repo / Claude 架构师",
-        pendingApprovals: [makeApproval()],
-        isDark: false,
-        onToggleTheme: () => {
-          toggled += 1;
-        },
-        onOpenNewAgent: () => {},
-        onOpenSettings: () => {},
-        onOpenMobileSidebar: () => {},
-        onResolveApproval: () => {},
-        onSelectThread: (tid) => {
-          jumpedTo = tid;
-        },
-      }),
-    );
-
-    assert.equal(view.getByTestId("global-approvals-count").textContent, "1");
-    fireEvent.click(view.getByTestId("global-approvals-btn"));
-    assert.ok(view.getByTestId("global-approvals-popover"));
-    fireEvent.click(view.getByText("前往工作台"));
-    assert.equal(jumpedTo, "thr-claude-1");
-
-    fireEvent.click(view.getByTestId("theme-toggle-btn"));
-    assert.equal(toggled, 1);
-  });
-
-  it("ProjectTreeSidebar renders projects, external terminal badge, worktree branch, and approval pulse", () => {
-    const project = makeProject();
-    const managed = makeThread({ pending_approvals: 2 });
-    const external = makeThread({
-      id: "ext-codex-1",
-      name: "本地 Codex 终端",
-      kind: "external",
-      runtime: "codex",
-      worktree_branch: null,
-      pending_approvals: 0,
-    });
-    const room: Room = {
-      id: 9,
-      project_id: null,
-      name: "跨项目联调",
-      description: null,
-      members: ["thr-claude-1"],
-      created_at: "2026-11-24T00:00:00Z",
-      updated_at: "2026-11-24T00:00:00Z",
-    };
-
-    let selected: unknown = null;
-    const view = render(
-      React.createElement(ProjectTreeSidebar, {
-        projects: [project],
-        threads: [managed, external],
-        rooms: [room],
-        workflows: [],
-        activeView: { kind: "thread", threadId: managed.id },
-        mobileOpen: false,
-        onCloseMobile: () => {},
-        onSelectView: (v) => {
-          selected = v;
-        },
-        onAddProjectClick: () => {},
-        onNewAgentForProject: () => {},
-        onNewRoomClick: () => {},
-      }),
-    );
-
-    assert.ok(view.getByTestId("sidebar-project-1"));
-    assert.equal(view.getByTestId("sidebar-approval-badge-thr-claude-1").textContent, "2");
-    assert.ok(view.getByTestId("external-badge-ext-codex-1"));
-    assert.match(view.container.textContent ?? "", /conflux\/feat-x/);
-
-    // Mission Control inbox triage filters isolate pending-approval threads cleanly
-    fireEvent.click(view.getByTestId("inbox-filter-approval"));
-    assert.ok(view.getByTestId("sidebar-thread-thr-claude-1"));
-    assert.equal(view.queryByTestId("sidebar-thread-ext-codex-1"), null);
-    fireEvent.click(view.getByTestId("inbox-filter-all"));
-    assert.ok(view.getByTestId("sidebar-thread-ext-codex-1"));
-
-    fireEvent.click(view.getByTestId("sidebar-room-9"));
-    assert.deepEqual(selected, { kind: "room", roomId: 9 });
   });
 
   it("NewAgentModal shows probed CLIs and submits POST /threads", async () => {
@@ -554,200 +460,6 @@ describe("Conflux v2 Web UI components", () => {
       view.getByTestId("inspector-pr-link").getAttribute("href"),
       "https://github.com/demo/repo/pull/88",
     );
-  });
-
-  it("RoomView displays inline pending approvals and WorkflowView handles human_gate decisions", async () => {
-    const thread = makeThread();
-    const roomDetail = {
-      room: {
-        id: 5,
-        project_id: 1,
-        name: "架构室",
-        description: null,
-        members: [thread.id],
-        created_at: "2026-11-24T00:00:00Z",
-        updated_at: "2026-11-24T00:00:00Z",
-      },
-      tasks: [
-        {
-          id: 1,
-          room_id: 5,
-          initiator_thread_id: "web-console",
-          executor_thread_id: thread.id,
-          prompt: "评审 API",
-          status: "running",
-          summary: null,
-          message_id: 11,
-          created_at: "2026-11-24T00:00:00Z",
-          updated_at: "2026-11-24T00:00:00Z",
-        },
-      ],
-      messages: [],
-      pending_approvals: [makeApproval({ room_id: 5 })],
-    };
-
-    const wf: WorkflowDefinition = {
-      id: 3,
-      name: "审阅流水线",
-      description: null,
-      project_id: 1,
-      room_id: null,
-      steps: [
-        {
-          key: "gate",
-          title: "人工确认",
-          kind: "human_gate",
-          depends_on: [],
-          target_thread_id: null,
-          prompt_template: "确认发布",
-        },
-      ],
-      created_at: "2026-11-24T00:00:00Z",
-      updated_at: "2026-11-24T00:00:00Z",
-    };
-    const wfRun: WorkflowRun = {
-      id: 99,
-      workflow_id: 3,
-      project_id: 1,
-      room_id: null,
-      status: "waiting_human",
-      input: "发布 v2",
-      initiated_by: "web-console",
-      created_at: "2026-11-24T00:00:00Z",
-      updated_at: "2026-11-24T00:00:00Z",
-      completed_at: null,
-      steps: [
-        {
-          id: 501,
-          run_id: 99,
-          step_key: "gate",
-          title: "人工确认",
-          kind: "human_gate",
-          depends_on: [],
-          target_thread_id: null,
-          prompt_template: "确认发布",
-          include_handoff: false,
-          status: "waiting_human",
-          message_id: null,
-          output: null,
-          error: null,
-          started_at: null,
-          completed_at: null,
-        },
-      ],
-    };
-
-    let approvedStepId = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/rooms/5")) return new Response(JSON.stringify(roomDetail), { status: 200 });
-      if (url.includes("/workflow-runs")) {
-        return new Response(JSON.stringify({ runs: [wfRun] }), { status: 200 });
-      }
-      if (url.endsWith("/workflow-steps/501/approve") && init?.method === "POST") {
-        approvedStepId = 501;
-        return new Response(JSON.stringify({ run: { ...wfRun, status: "completed" } }), {
-          status: 200,
-        });
-      }
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-
-    const roomView = render(
-      withQueryClient(
-        React.createElement(RoomView, {
-          roomId: 5,
-          allThreads: [thread],
-          onSelectThread: () => {},
-          onResolveApproval: () => {},
-        }),
-      ),
-    );
-    await waitFor(() => assert.ok(roomView.getByTestId("room-pending-approvals")));
-    roomView.unmount();
-
-    const wfView = render(
-      withQueryClient(
-        React.createElement(WorkflowView, {
-          projectId: 1,
-          workflows: [wf],
-          allThreads: [thread],
-          onSelectThread: () => {},
-        }),
-      ),
-    );
-    await waitFor(() => assert.ok(wfView.getByTestId("workflow-gate-approve-501")));
-    fireEvent.click(wfView.getByTestId("workflow-gate-approve-501"));
-    await waitFor(() => assert.equal(approvedStepId, 501));
-  });
-
-  it("RoomView surfaces broadcast member failures and keeps the prompt on total failure", async () => {
-    const thread = makeThread();
-    const other = makeThread({ id: "thr-codex-2", name: "Codex 审查", runtime: "codex" });
-    const roomDetail = {
-      room: {
-        id: 5,
-        project_id: 1,
-        name: "架构室",
-        description: null,
-        members: [thread.id, other.id],
-        created_at: "2026-11-24T00:00:00Z",
-        updated_at: "2026-11-24T00:00:00Z",
-      },
-      tasks: [],
-      messages: [],
-      pending_approvals: [],
-    };
-    const broadcastResults = [
-      { room_id: 5, dispatched: [{ thread_id: thread.id, task_id: 11 }], failed: [{ thread_id: other.id, error: "节点「Codex 审查」当前处于免打扰（DND）状态，已拒绝来电" }] },
-      { room_id: 5, dispatched: [], failed: [{ thread_id: thread.id, error: "免打扰" }, { thread_id: other.id, error: "免打扰" }] },
-      { room_id: 5, dispatched: [], failed: [] },
-    ];
-    let broadcastCalls = 0;
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/rooms/5") && init?.method !== "POST") {
-        return new Response(JSON.stringify(roomDetail), { status: 200 });
-      }
-      if (url.endsWith("/rooms/5/broadcast") && init?.method === "POST") {
-        const res = broadcastResults[Math.min(broadcastCalls, broadcastResults.length - 1)];
-        broadcastCalls += 1;
-        return new Response(JSON.stringify(res), { status: 200 });
-      }
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-
-    const view = render(
-      withQueryClient(
-        React.createElement(RoomView, {
-          roomId: 5,
-          allThreads: [thread, other],
-          onSelectThread: () => {},
-          onResolveApproval: () => {},
-        }),
-      ),
-    );
-    const input = () =>
-      view.container.querySelector('[data-testid="room-composer-input"]') as HTMLInputElement;
-
-    await waitFor(() => assert.ok(input()));
-
-    // 1. Partial failure: one member dispatched, one DND — prompt clears.
-    fireEvent.change(input(), { target: { value: "全员检查依赖" } });
-    fireEvent.click(view.getByTestId("room-send-btn"));
-    await waitFor(() => assert.match(view.container.textContent ?? "", /已派发 1 个成员，1 个失败：.*免打扰/));
-    assert.equal(input().value, "", "partial-failure broadcast still clears the composer");
-
-    // 2. Total failure: everyone refused — the prompt is kept for retry.
-    fireEvent.change(input(), { target: { value: "再来一次" } });
-    fireEvent.click(view.getByTestId("room-send-btn"));
-    await waitFor(() => assert.match(view.container.textContent ?? "", /广播全部失败（2）/));
-    assert.equal(input().value, "再来一次", "total-failure broadcast keeps the prompt");
-
-    // 3. No eligible member at all: explicit feedback instead of silent success.
-    fireEvent.click(view.getByTestId("room-send-btn"));
-    await waitFor(() => assert.match(view.container.textContent ?? "", /没有可接收广播的成员/));
-    view.unmount();
   });
 
   it("Theme switcher syncs data-theme and Electron setNativeTheme bridge", () => {

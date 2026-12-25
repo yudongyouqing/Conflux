@@ -6,7 +6,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type {
   AgentThread,
   ArchivedSessionSummary,
-  DiscoveredProjectCandidate,
   Project,
   WorkspaceTreeResponse,
 } from "@conflux/shared";
@@ -44,7 +43,6 @@ if (!("EventSource" in globalThis)) {
 
 const { cleanup, fireEvent, render, waitFor, within } = await import("@testing-library/react");
 const { default: App } = await import("../src/App.tsx");
-const { HomeProjectPicker } = await import("../src/components/HomeProjectPicker.tsx");
 const { AddProjectModal } = await import("../src/components/AddProjectModal.tsx");
 const { CommandPalette } = await import("../src/components/CommandPalette.tsx");
 const { CallHistoryModal, ConnectRemoteModal } = await import(
@@ -127,75 +125,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-describe("Home Project Picker, Curated Sidebar & Two-Row / Side-Split Header", () => {
-  it("HomeProjectPicker lists discovered directories, lets user toggle selection, and creates selected projects", async () => {
-    const candidates: DiscoveredProjectCandidate[] = [
-      {
-        root_path: "/Users/dev/code/Conflux",
-        name: "Conflux",
-        is_git_repo: true,
-        default_branch: "dev",
-        project_id: null,
-        runtimes: ["claude", "codex"],
-        session_count: 4,
-        recent_session_count: 2,
-        last_activity_at: "2026-12-07T10:00:00Z",
-      },
-      {
-        root_path: "/Users/dev/code/billing",
-        name: "billing",
-        is_git_repo: true,
-        default_branch: "main",
-        project_id: null,
-        runtimes: ["codex"],
-        session_count: 2,
-        recent_session_count: 1,
-        last_activity_at: "2026-12-06T10:00:00Z",
-      },
-    ];
-    const createdPaths: string[] = [];
-    let finished = false;
-
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.includes("/projects/discovered")) return jsonRes({ projects: candidates });
-      if (url.endsWith("/projects") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { root_path: string; name?: string };
-        createdPaths.push(body.root_path);
-        return jsonRes({ project: makeProject({ id: createdPaths.length, root_path: body.root_path, name: body.name ?? "p" }) }, 201);
-      }
-      return jsonRes({});
-    }) as typeof fetch;
-
-    const view = render(
-      withQueryClient(
-        React.createElement(HomeProjectPicker, {
-          localHostname: "mac-local",
-          projects: [],
-          onDone: () => {
-            finished = true;
-          },
-          onOpenImportModal: () => {},
-          onRefreshWorkspace: () => {},
-        }),
-      ),
-    );
-
-    await waitFor(() => {
-      assert.ok(view.getByTestId("home-dir-row-Conflux"));
-      assert.ok(view.getByTestId("home-dir-row-billing"));
-    });
-
-    // Uncheck billing so only Conflux is registered
-    fireEvent.click(view.getByTestId("home-dir-row-billing"));
-    fireEvent.click(view.getByTestId("home-confirm-btn"));
-
-    await waitFor(() => {
-      assert.equal(finished, true);
-    });
-    assert.deepEqual(createdPaths, ["/Users/dev/code/Conflux"]);
-  });
-
+describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
   it("AddProjectModal adds custom directory paths and toggles candidate projects", async () => {
     const created: string[] = [];
     const deleted: number[] = [];

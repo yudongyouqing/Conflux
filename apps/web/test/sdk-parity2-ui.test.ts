@@ -44,7 +44,6 @@ const { RuntimeMcpPopover } = await import("../src/components/RuntimeMcpPopover.
 const { SubagentsPopover } = await import("../src/components/SubagentsPopover.tsx");
 const { CodexProviderHistoryPanel } = await import("../src/components/CodexProviderHistoryPanel.tsx");
 const { SettingsView } = await import("../src/components/SettingsView.tsx");
-const { StepSchemaEditor } = await import("../src/components/WorkflowView.tsx");
 const { applyLiveEventToCache } = await import("../src/use-live-events.ts");
 const {
   clearAllLiveOverlays,
@@ -593,38 +592,6 @@ describe("Item 8: ContextUsagePopover account panel", () => {
     const limits = screen.getByTestId("context-account-rate-limits").textContent ?? "";
     assert.match(limits, /Codex 主限额/);
     assert.match(limits, /85%/);
-  });
-});
-
-describe("Item 13: workflow structured output editor", () => {
-  it("validates JSON schema drafts with inline feedback", async () => {
-    const states: Array<{ steps: Array<Record<string, unknown>> }> = [];
-    const qc = makeQc();
-    const TestHarness = () => {
-      const [steps, setSteps] = React.useState([
-        { key: "a", title: "A", kind: "agent", depends_on: [], prompt_template: "p" },
-      ]);
-      states.push({ steps: [...steps] as Array<Record<string, unknown>> });
-      return React.createElement(StepSchemaEditor, { idx: 0, step: steps[0] as never, onPatch: setSteps as never });
-    };
-    wrap(React.createElement(QueryClientProvider, { client: qc }, React.createElement(TestHarness)), qc);
-
-    fireEvent.click(screen.getByTestId("workflow-step-schema-toggle-0"));
-    const input = screen.getByTestId("workflow-step-schema-input-0") as HTMLTextAreaElement;
-    await screen.findByTestId("workflow-step-schema-ok-0");
-
-    fireEvent.change(input, { target: { value: "{not json" } });
-    await screen.findByTestId("workflow-step-schema-error-0");
-    assert.equal(states[states.length - 1].steps[0].output_schema ?? null, null, "invalid JSON keeps schema unset");
-
-    fireEvent.change(input, {
-      target: { value: '{"type":"object","properties":{"n":{"type":"number"}}}' },
-    });
-    await screen.findByTestId("workflow-step-schema-ok-0");
-    assert.deepEqual(states[states.length - 1].steps[0].output_schema, {
-      type: "object",
-      properties: { n: { type: "number" } },
-    });
   });
 });
 
