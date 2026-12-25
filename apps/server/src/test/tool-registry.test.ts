@@ -749,7 +749,7 @@ test("dynamic MCP exposure: namespaced tools listed, invoked through the gateway
     const registry = createToolRegistry(db);
     const caller = insertToolThread(db, "mcp-tools-caller", ws.dir);
 
-    const server = createMcpServer(db, caller.id, {}, { toolRegistry: registry });
+    const server = await createMcpServer(db, caller.id, {}, { toolRegistry: registry });
     const client = new Client({ name: "tools-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);

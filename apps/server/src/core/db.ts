@@ -54,7 +54,7 @@ export function isLockError(error: unknown): boolean {
 
 export async function retryOnBusy<T>(
   _db: DB,
-  op: () => T,
+  op: () => T | Promise<T>,
   opts: { budgetMs?: number; pauseMs?: number } = {},
 ): Promise<T> {
   const budgetMs = opts.budgetMs ?? BUSY_TIMEOUT_MS;
@@ -62,7 +62,9 @@ export async function retryOnBusy<T>(
   const startedAt = Date.now();
   for (;;) {
     try {
-      return op();
+      // `await` also settles async ops (write-wrapped async work) so their
+      // lock rejections retry on the same budget as synchronous ones.
+      return await op();
     } catch (error) {
       if (!isLockError(error) || Date.now() - startedAt >= budgetMs) throw error;
     }

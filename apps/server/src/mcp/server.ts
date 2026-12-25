@@ -96,7 +96,7 @@ function dirLeaf(dirPath: string): string {
  * Ensure an external MCP caller (local stdio or remote Streamable HTTP over LAN/Tailscale)
  * is mapped 1:1 to `agent_threads` by its real `session_id` + `cwd` + `host`.
  */
-export function ensureMcpThread(
+export async function ensureMcpThread(
   db: DB,
   opts: {
     id?: string;
@@ -116,7 +116,7 @@ export function ensureMcpThread(
      */
     force_remote?: boolean;
   } = {},
-): string {
+): Promise<string> {
   const externalSessionId =
     opts.external_session_id?.trim() ||
     process.env.CONFLUX_EXTERNAL_SESSION_ID?.trim() ||
@@ -135,7 +135,7 @@ export function ensureMcpThread(
     opts.force_remote === true || host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const rawDir = opts.project_dir?.trim() || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workdir = isRemoteHost ? rawDir : resolve(rawDir);
-  const project = isRemoteHost ? null : ensureProjectForDir(db, workdir);
+  const project = isRemoteHost ? null : await ensureProjectForDir(db, workdir);
   // Pane IDs address the Mica instance on this machine. Only stdio callers
   // that omit the option may inherit their own shell's environment.
   const paneId = isRemoteHost
@@ -275,7 +275,7 @@ export {
 } from "../core/mcp-tool-bridge.js";
 import { attachToolRegistryToMcpServer, disposeMcpToolBridge } from "../core/mcp-tool-bridge.js";
 
-export function createMcpServer(
+export async function createMcpServer(
   db: DB,
   defaultThreadId?: string,
   peerMeta: {
@@ -295,17 +295,17 @@ export function createMcpServer(
      */
     remoteAddress?: string;
   } = {},
-): McpServer {
+): Promise<McpServer> {
   const isRemoteCaller = Boolean(opts.remoteAddress);
   let currentThreadId =
     defaultThreadId ||
-    ensureMcpThread(db, {
+    (await ensureMcpThread(db, {
       host: peerMeta.host,
       project_dir: peerMeta.project_dir,
       runtime: peerMeta.runtime,
       name: peerMeta.name,
       mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
-    });
+    }));
   // F7-03: the delegation depth cap binds to the identity this connection
   // STARTED as, not just the current one — re-registering as a fresh
   // session_id mid-connection must not reset a worker's recursion budget.
@@ -524,7 +524,7 @@ export function createMcpServer(
         // to its observed source address so the row stays remote-origin.
         let host = args.host?.trim() || getThread(db, currentThreadId)?.host;
         if (isRemoteCaller && (!host || isLocalHostName(host))) host = opts.remoteAddress;
-        currentThreadId = ensureMcpThread(db, {
+        currentThreadId = await ensureMcpThread(db, {
           id: targetId,
           name: args.name,
           project_dir: args.cwd,
@@ -790,7 +790,7 @@ export function createMcpServer(
       try {
         touchHeartbeat();
         const manager = resolveThreadManager();
-        const res = getDelegationResult(db, manager, {
+        const res = await getDelegationResult(db, manager, {
           thread_id: args.thread_id,
           ...(args.run_id !== undefined ? { run_id: args.run_id } : {}),
           ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
@@ -841,7 +841,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   // close may stop the session, so a reconnect that supersedes us turns our
   // late close into an atomic conditional no-op.
   const presenceOwner = randomUUID();
-  const threadId = ensureMcpThread(db, { presence_owner: presenceOwner });
+  const threadId = await ensureMcpThread(db, { presence_owner: presenceOwner });
   // stdio runs in its own process: when no shared executor exists, own a local
   // ThreadManager so delegation tools still work; tear it down with the transport.
   const sharedManager = getThreadManager();
@@ -851,7 +851,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
     // server process depends on it) and re-pump after transient failures.
     localManager.startQueuePolling();
   }
-  const server = createMcpServer(db, threadId, {}, { threadManager: localManager });
+  const server = await createMcpServer(db, threadId, {}, { threadManager: localManager });
   const transport = new StdioServerTransport();
 
   const beat = setInterval(() => {

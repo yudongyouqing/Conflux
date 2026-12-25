@@ -104,7 +104,7 @@ test("v2 config isolates conflux-v2.db from legacy data.db and initializes schem
   }
 });
 
-test("projects CRUD, auto-registration from dir, and @ file search", () => {
+test("projects CRUD, auto-registration from dir, and @ file search", async () => {
   const { db, cleanup } = makeDb();
   const { repoDir, cleanup: cleanupRepo } = makeTempGitRepo();
   try {
@@ -112,13 +112,13 @@ test("projects CRUD, auto-registration from dir, and @ file search", () => {
     writeFileSync(join(repoDir, "node_modules", "pkg", "ignored.js"), "// skip\n", "utf8");
     writeFileSync(join(repoDir, "src", "workbench.tsx"), "export function Workbench() {}\n", "utf8");
 
-    const proj = createProject(db, { root_path: repoDir, name: "DemoProj" });
+    const proj = await createProject(db, { root_path: repoDir, name: "DemoProj" });
     assert.equal(proj.name, "DemoProj");
     assert.equal(proj.is_git_repo, true);
     assert.equal(proj.default_branch, "main");
     assert.equal(listProjects(db).length, 1);
 
-    const autoFound = ensureProjectForDir(db, join(repoDir, "src"));
+    const autoFound = await ensureProjectForDir(db, join(repoDir, "src"));
     assert.equal(autoFound?.id, proj.id);
 
     const matches = searchProjectFiles(repoDir, "work");
@@ -146,7 +146,7 @@ test("projects CRUD, auto-registration from dir, and @ file search", () => {
   }
 });
 
-test("invisible Git checkpoints snapshot & rollback tracked + untracked changes with zero git log/stash pollution", () => {
+test("invisible Git checkpoints snapshot & rollback tracked + untracked changes with zero git log/stash pollution", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     const initialCommits = git(repoDir, ["rev-list", "--count", "HEAD"]);
@@ -157,7 +157,7 @@ test("invisible Git checkpoints snapshot & rollback tracked + untracked changes 
     writeFileSync(join(repoDir, "src", "app.ts"), "export const answer = 43;\n", "utf8");
     writeFileSync(join(repoDir, "pre-existing.txt"), "keep-me\n", "utf8");
 
-    const snap = createInvisibleCheckpoint(repoDir, "thread-cp-1", 1);
+    const snap = await createInvisibleCheckpoint(repoDir, "thread-cp-1", 1);
     assert.ok(snap, "checkpoint snapshot must be created");
     assert.match(snap.refName, /^refs\/conflux\/checkpoints\/thread-cp-1\/1$/);
 
@@ -169,7 +169,7 @@ test("invisible Git checkpoints snapshot & rollback tracked + untracked changes 
     writeFileSync(join(repoDir, "src", "app.ts"), "BROKEN CODE\n", "utf8");
     writeFileSync(join(repoDir, "bad-new-file.ts"), "should be deleted\n", "utf8");
 
-    rollbackToCheckpoint(repoDir, snap.refName);
+    await rollbackToCheckpoint(repoDir, snap.refName);
 
     assert.equal(readFileSync(join(repoDir, "src", "app.ts"), "utf8"), "export const answer = 43;\n");
     assert.equal(readFileSync(join(repoDir, "pre-existing.txt"), "utf8"), "keep-me\n");
@@ -177,14 +177,14 @@ test("invisible Git checkpoints snapshot & rollback tracked + untracked changes 
     assert.equal(git(repoDir, ["rev-list", "--count", "HEAD"]), "1");
     assert.equal(git(repoDir, ["stash", "list"]), "");
 
-    const deletedRefs = deleteThreadCheckpoints(repoDir, "thread-cp-1");
+    const deletedRefs = await deleteThreadCheckpoints(repoDir, "thread-cp-1");
     assert.equal(deletedRefs, 1);
   } finally {
     cleanup();
   }
 });
 
-test("createWorktree accepts valid custom branch names and normalizes whitespace to hyphens", () => {
+test("createWorktree accepts valid custom branch names and normalizes whitespace to hyphens", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     const cases: Array<[string, string]> = [
@@ -196,23 +196,23 @@ test("createWorktree accepts valid custom branch names and normalizes whitespace
       ["a".repeat(120), "a".repeat(120)],
     ];
     for (const [raw, expected] of cases) {
-      const wt = createWorktree(repoDir, "hint", raw);
+      const wt = await createWorktree(repoDir, "hint", raw);
       assert.equal(wt.branch, expected, `branch for ${JSON.stringify(raw)}`);
       // The worktree really sits on the requested branch and refs/heads/<branch> exists.
       assert.equal(git(wt.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), expected);
       assert.ok(git(repoDir, ["rev-parse", "--verify", `refs/heads/${expected}`]).length > 0);
-      cleanupWorktree(repoDir, wt.worktreePath, wt.branch, true);
+      await cleanupWorktree(repoDir, wt.worktreePath, wt.branch, true);
     }
     // Whitespace-only input routes to the auto-generated conflux/<slug> branch.
-    const auto = createWorktree(repoDir, "auto-name", "   ");
+    const auto = await createWorktree(repoDir, "auto-name", "   ");
     assert.match(auto.branch, /^conflux\/auto-name-/);
-    cleanupWorktree(repoDir, auto.worktreePath, auto.branch, true);
+    await cleanupWorktree(repoDir, auto.worktreePath, auto.branch, true);
   } finally {
     cleanup();
   }
 });
 
-test("createWorktree rejects invalid custom branch names with a clean 400 before spawning git", () => {
+test("createWorktree rejects invalid custom branch names with a clean 400 before spawning git", async () => {
   const { repoDir, cleanup: cleanupRepo } = makeTempGitRepo();
   const nonRepo = mkdtempSync(join(tmpdir(), "conflux-v2-nonrepo-"));
   try {
@@ -250,7 +250,7 @@ test("createWorktree rejects invalid custom branch names with a clean 400 before
       // Validation runs before the git-repo probe: even a non-repo directory
       // surfaces the branch-name error, proving no git subprocess was spawned
       // and raw git stderr can never leak into the response.
-      assert.throws(
+      await assert.rejects(
         () => createWorktree(nonRepo, "hint", bad),
         (err: unknown) => {
           const e = err as Error & { statusCode?: number };
@@ -265,7 +265,7 @@ test("createWorktree rejects invalid custom branch names with a clean 400 before
       );
     }
     // A real repo rejects too and leaves no worktree directory or branch behind.
-    assert.throws(() => createWorktree(repoDir, "guard", "--force"));
+    await assert.rejects(() => createWorktree(repoDir, "guard", "--force"));
     assert.equal(existsSync(join(repoDir, ".conflux-worktrees")), false);
     assert.equal(git(repoDir, ["branch", "--list", "*force*"]), "");
   } finally {
@@ -295,7 +295,7 @@ test("resolveGhBinary returns an existing explicit path and falls back to discov
   }
 });
 
-test("checkoutPrWorktree validates PR head branch names (hostile fallback + valid passthrough)", () => {
+test("checkoutPrWorktree validates PR head branch names (hostile fallback + valid passthrough)", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   const bareOrigin = mkdtempSync(join(tmpdir(), "conflux-v2-origin-"));
   const ghShimDir = mkdtempSync(join(tmpdir(), "conflux-v2-gh-"));
@@ -330,20 +330,20 @@ process.exit(1);
 
     // Hostile head name: replaced by the neutral fallback label; the worktree
     // itself always sits on the locally generated fetch branch.
-    const wt7 = checkoutPrWorktree(repoDir, 7, writeShim("gh-hostile.cjs", "--force", 7));
+    const wt7 = await checkoutPrWorktree(repoDir, 7, writeShim("gh-hostile.cjs", "--force", 7));
     assert.notEqual(wt7.branch, "--force");
     assert.equal(wt7.branch, "pr-7");
     assert.equal(wt7.baseBranch, "main");
     assert.equal(wt7.prUrl, "https://github.com/demo/repo/pull/7");
     assert.match(git(wt7.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), /^pr-7-[0-9a-f]{4}$/);
-    cleanupWorktree(repoDir, wt7.worktreePath, wt7.branch, true);
+    await cleanupWorktree(repoDir, wt7.worktreePath, wt7.branch, true);
 
     // Well-formed head name: kept verbatim as the branch label.
-    const wt8 = checkoutPrWorktree(repoDir, 8, writeShim("gh-valid.cjs", "feat/auth", 8));
+    const wt8 = await checkoutPrWorktree(repoDir, 8, writeShim("gh-valid.cjs", "feat/auth", 8));
     assert.equal(wt8.branch, "feat/auth");
     assert.equal(wt8.prUrl, "https://github.com/demo/repo/pull/8");
     assert.match(git(wt8.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]), /^pr-8-[0-9a-f]{4}$/);
-    cleanupWorktree(repoDir, wt8.worktreePath, wt8.branch, true);
+    await cleanupWorktree(repoDir, wt8.worktreePath, wt8.branch, true);
   } finally {
     cleanup();
     rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
@@ -409,11 +409,11 @@ test("web mirror of branch name validation stays rule-for-rule identical to the 
   }
 });
 
-test("Git worktree create, live diff, merge-back, conflict auto-abort, and cleanup", () => {
+test("Git worktree create, live diff, merge-back, conflict auto-abort, and cleanup", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     // 1. Happy path: create worktree, edit tracked + untracked files, inspect status/diff, merge back.
-    const wt1 = createWorktree(repoDir, "feature-alpha");
+    const wt1 = await createWorktree(repoDir, "feature-alpha");
     assert.ok(existsSync(wt1.worktreePath));
     assert.match(wt1.branch, /^conflux\/feature-alpha-/);
     // `.gitignore` is untouched; `.git/info/exclude` gets `.conflux-worktrees/`.
@@ -424,36 +424,36 @@ test("Git worktree create, live diff, merge-back, conflict auto-abort, and clean
     writeFileSync(join(wt1.worktreePath, "src", "app.ts"), "export const answer = 99;\n", "utf8");
     writeFileSync(join(wt1.worktreePath, "notes.md"), "new note\n", "utf8");
 
-    const status = getGitStatus(wt1.worktreePath, wt1.baseBranch);
+    const status = await getGitStatus(wt1.worktreePath, wt1.baseBranch);
     assert.equal(status.dirty, true);
     assert.ok(status.files.some((f) => f.path === "src/app.ts" && f.status === "modified"));
     assert.ok(status.files.some((f) => f.path === "notes.md" && f.status === "untracked"));
 
-    const diffAll = getGitDiff(wt1.worktreePath);
+    const diffAll = await getGitDiff(wt1.worktreePath);
     assert.ok(diffAll.diff.includes("+export const answer = 99;"));
     assert.ok(diffAll.diff.includes("+new note"));
 
-    const mergeOk = mergeWorktreeBack(repoDir, wt1.worktreePath, wt1.branch, wt1.baseBranch);
+    const mergeOk = await mergeWorktreeBack(repoDir, wt1.worktreePath, wt1.branch, wt1.baseBranch);
     assert.equal(mergeOk.ok, true);
     assert.equal(readFileSync(join(repoDir, "src", "app.ts"), "utf8"), "export const answer = 99;\n");
 
-    cleanupWorktree(repoDir, wt1.worktreePath, wt1.branch, true);
+    await cleanupWorktree(repoDir, wt1.worktreePath, wt1.branch, true);
     assert.equal(existsSync(wt1.worktreePath), false);
 
     // 2. Conflict path: divergent edits on main and worktree -> auto merge --abort + conflict list.
-    const wt2 = createWorktree(repoDir, "conflict-case");
+    const wt2 = await createWorktree(repoDir, "conflict-case");
     writeFileSync(join(wt2.worktreePath, "README.md"), "# Demo Repo\nfrom worktree\n", "utf8");
     writeFileSync(join(repoDir, "README.md"), "# Demo Repo\nfrom main branch\n", "utf8");
     git(repoDir, ["add", "README.md"]);
     git(repoDir, ["commit", "-m", "main edit"]);
 
-    const mergeConflict = mergeWorktreeBack(repoDir, wt2.worktreePath, wt2.branch, wt2.baseBranch);
+    const mergeConflict = await mergeWorktreeBack(repoDir, wt2.worktreePath, wt2.branch, wt2.baseBranch);
     assert.equal(mergeConflict.ok, false);
     assert.ok(mergeConflict.conflicts?.includes("README.md"));
     // Main repo must remain completely clean after automatic merge --abort.
-    assert.equal(getGitStatus(repoDir).dirty, false);
+    assert.equal((await getGitStatus(repoDir)).dirty, false);
 
-    cleanupWorktree(repoDir, wt2.worktreePath, wt2.branch, true);
+    await cleanupWorktree(repoDir, wt2.worktreePath, wt2.branch, true);
   } finally {
     cleanup();
   }
@@ -486,7 +486,7 @@ test("resolveLaunchPlan ignores sibling node.exe in nvm-windows style cmd shims 
   }
 });
 
-test("createWorktreePr auto-commits, pushes to origin, creates PR via gh CLI, and reuses existing PR", () => {
+test("createWorktreePr auto-commits, pushes to origin, creates PR via gh CLI, and reuses existing PR", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   const bareOrigin = mkdtempSync(join(tmpdir(), "conflux-v2-origin-"));
   const ghShimDir = mkdtempSync(join(tmpdir(), "conflux-v2-gh-"));
@@ -520,10 +520,10 @@ process.exit(1);
       "utf8",
     );
 
-    const wt = createWorktree(repoDir, "pr-feature");
+    const wt = await createWorktree(repoDir, "pr-feature");
     writeFileSync(join(wt.worktreePath, "src", "pr-file.ts"), "export const pr = 1;\n", "utf8");
 
-    const first = createWorktreePr(wt.worktreePath, wt.branch, "main", {
+    const first = await createWorktreePr(wt.worktreePath, wt.branch, "main", {
       title: "feat: lightweight PR",
       draft: true,
       ghPath: ghShim,
@@ -534,12 +534,12 @@ process.exit(1);
 
     // Second invocation after a follow-up edit pushes cleanly and links existing PR
     writeFileSync(join(wt.worktreePath, "src", "pr-file.ts"), "export const pr = 2;\n", "utf8");
-    const second = createWorktreePr(wt.worktreePath, wt.branch, "main", { ghPath: ghShim });
+    const second = await createWorktreePr(wt.worktreePath, wt.branch, "main", { ghPath: ghShim });
     assert.equal(second.ok, true, second.message);
     assert.equal(second.existing, true);
     assert.equal(second.pr_url, "https://github.com/demo/repo/pull/42");
 
-    cleanupWorktree(repoDir, wt.worktreePath, wt.branch, true);
+    await cleanupWorktree(repoDir, wt.worktreePath, wt.branch, true);
   } finally {
     cleanup();
     rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });

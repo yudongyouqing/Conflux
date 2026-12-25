@@ -423,7 +423,7 @@ test("coordinator layers 24h sessions into agent_threads, archives older ones, a
       archived.some((s) => s.external_session_id === oldId),
       "old session must be searchable in the archive",
     );
-    const imported = coordinator.importArchivedSession({
+    const imported = await coordinator.importArchivedSession({
       runtime: "claude",
       external_session_id: oldId,
     });

@@ -139,13 +139,49 @@ export function useThreadGitDiff(
   });
 }
 
-export function useThreadPrDetail(threadId: string | null) {
+/**
+ * Poll decision for PR detail queries: no polling without live interest
+ * (`poll: false` — PR popover / review pane closed and no linked PR); stop
+ * once the server reports gh is unavailable (every further round-trip would
+ * just re-confirm it) and while the tab is hidden; otherwise poll each minute.
+ */
+export function prDetailRefetchInterval(
+  data: { gh_available?: boolean } | undefined,
+  docHidden: boolean,
+  poll = true,
+): number | false {
+  if (!poll) return false;
+  if (data?.gh_available === false) return false;
+  if (docHidden) return false;
+  return 60_000;
+}
+
+/**
+ * PR detail (checks, comments, state) for the active thread. One fetch keeps
+ * the topbar PR badge working (it also lets the server associate a
+ * branch-opened PR with the thread); the 60s polling behind it only runs
+ * while there is live interest — the PR popover / review pane open or the
+ * thread already carrying a PR — and always stops when the server reports
+ * `gh_available: false` or the tab is hidden. `enabled: false` silences the
+ * query entirely.
+ */
+export function useThreadPrDetail(
+  threadId: string | null,
+  opts: { enabled?: boolean; poll?: boolean } = {},
+) {
+  const enabled = opts.enabled ?? true;
+  const poll = opts.poll ?? true;
   return useQuery({
     queryKey: ["thread-pr-detail", threadId],
     queryFn: () => api.getPrDetail(threadId!),
-    enabled: Boolean(threadId),
+    enabled: Boolean(threadId) && enabled,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: (query) =>
+      prDetailRefetchInterval(
+        query.state.data,
+        typeof document !== "undefined" && document.hidden,
+        poll,
+      ),
   });
 }
 

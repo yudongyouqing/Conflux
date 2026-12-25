@@ -286,7 +286,7 @@ export function registerFederationRoutes(
     if (!validated.ok) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: validated.message });
     }
-    const thread = coordinator.importArchivedSession({
+    const thread = await coordinator.importArchivedSession({
       runtime: validated.runtime,
       external_session_id: validated.externalSessionId,
       ensure_project: Boolean(req.body?.ensure_project),

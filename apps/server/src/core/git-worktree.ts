@@ -96,25 +96,91 @@ export function resolveGitBinary(): string {
   return cachedGitBin;
 }
 
-function runGit(
+interface SubprocessResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Async execFile with the exact semantics the old `execFileSync` calls had:
+ * no shell, `windowsHide`, utf8 stdout/stderr, `timeout` (kill + error), and
+ * `maxBuffer` enforcement. `input` (the stdin patch for `git apply`) is piped
+ * through `child.stdin`; an EPIPE from a child that exits before reading is
+ * swallowed on the stream so the exec callback's real exit error surfaces
+ * instead of an unhandled stream error.
+ */
+function execFileP(
+  cmd: string,
+  args: string[],
+  opts: {
+    cwd: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs: number;
+    maxBuffer: number;
+    input?: string;
+  },
+): Promise<SubprocessResult> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = execFile(
+      cmd,
+      args,
+      {
+        cwd: opts.cwd,
+        env: opts.env ?? process.env,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: opts.timeoutMs,
+        maxBuffer: opts.maxBuffer,
+        ...(opts.input !== undefined
+          ? { stdio: ["pipe", "pipe", "pipe"] as const }
+          : { stdio: ["ignore", "pipe", "pipe"] as const }),
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const e = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+          const out = typeof e.stdout === "string" ? e.stdout : (e.stdout?.toString("utf8") ?? stdout);
+          const errOut =
+            typeof e.stderr === "string" ? e.stderr : (e.stderr?.toString("utf8") ?? stderr);
+          rejectPromise(
+            Object.assign(err, { stdout: out, stderr: errOut }) as Error & {
+              stdout: string;
+              stderr: string;
+            },
+          );
+          return;
+        }
+        resolvePromise({ ok: true, stdout, stderr });
+      },
+    );
+    if (opts.input !== undefined && child.stdin) {
+      // A fast-exiting child (bad patch) closes stdin before the write lands;
+      // the exec callback still reports the nonzero exit, so the EPIPE is
+      // expected — anything else gets logged, never silently discarded.
+      child.stdin.on("error", (err) => {
+        if ((err as NodeJS.ErrnoException).code !== "EPIPE") {
+          logger.warn({ err, cmd }, "git stdin write failed; relying on exit status");
+        }
+      });
+      child.stdin.end(opts.input);
+    }
+  });
+}
+
+async function runGit(
   cwd: string,
   args: string[],
   opts: { env?: NodeJS.ProcessEnv; allowFailure?: boolean; timeoutMs?: number; input?: string } = {},
-): { ok: boolean; stdout: string; stderr: string } {
+): Promise<SubprocessResult> {
   const git = resolveGitBinary();
   try {
-    const stdout = execFileSync(git, args, {
+    return await execFileP(git, args, {
       cwd,
-      env: opts.env ?? process.env,
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: opts.timeoutMs ?? 15_000,
+      env: opts.env,
+      timeoutMs: opts.timeoutMs ?? 15_000,
       maxBuffer: 16 * 1024 * 1024,
-      ...(opts.input !== undefined
-        ? { input: opts.input, stdio: ["pipe", "pipe", "pipe"] as const }
-        : { stdio: ["ignore", "pipe", "pipe"] as const }),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
     });
-    return { ok: true, stdout, stderr: "" };
   } catch (err: unknown) {
     const e = err as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string };
     const stdout = typeof e.stdout === "string" ? e.stdout : (e.stdout?.toString("utf8") ?? "");
@@ -133,29 +199,88 @@ export function normalizePathKey(dir: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-export function isGitRepo(dir: string): boolean {
-  if (!existsSync(dir)) return false;
-  const res = runGit(dir, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true });
-  return res.ok && res.stdout.trim() === "true";
+// ---- isGitRepo short-TTL cache ----
+// `git rev-parse` probes fire on nearly every Git route and on each agent-turn
+// checkpoint; a 5s cache keyed by the normalized directory removes the repeat
+// subprocesses. Entries are only trusted while the directory's own `.git`
+// entry signature (kind + mtime) still matches, so `git init` after a negative
+// check or `.git` deletion after a positive one forces an immediate re-probe.
+const GIT_REPO_CACHE_TTL_MS = 5_000;
+const GIT_REPO_CACHE_MAX_ENTRIES = 500;
+
+interface GitRepoCacheEntry {
+  at: number;
+  isRepo: boolean;
+  gitStamp: string | null;
 }
 
-export function getGitTopLevel(dir: string): string | null {
+const gitRepoCache = new Map<string, GitRepoCacheEntry>();
+
+function gitEntryStamp(dir: string): string | null {
+  try {
+    const st = statSync(join(dir, ".git"));
+    return `${st.isDirectory() ? "dir" : "file"}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return null;
+  }
+}
+
+function cacheGitRepo(key: string, isRepo: boolean, stamp: string | null): void {
+  // Concurrent probes of the same dir can resolve out of order (e.g. a timed
+  // out probe finishing last): never let a stale answer overwrite a fresher
+  // one that landed inside the TTL window.
+  const existing = gitRepoCache.get(key);
+  if (existing && Date.now() - existing.at < GIT_REPO_CACHE_TTL_MS) return;
+  if (gitRepoCache.size >= GIT_REPO_CACHE_MAX_ENTRIES && !gitRepoCache.has(key)) {
+    const oldestKey = gitRepoCache.keys().next().value;
+    if (oldestKey !== undefined) gitRepoCache.delete(oldestKey);
+  }
+  gitRepoCache.set(key, { at: Date.now(), isRepo, gitStamp: stamp });
+}
+
+/** Drop cached repo probes (tests mutate directories between assertions). */
+export function clearIsGitRepoCache(): void {
+  gitRepoCache.clear();
+}
+
+export async function isGitRepo(dir: string): Promise<boolean> {
+  // A missing directory is never cached: it can appear (with `.git`) at any
+  // moment, and a `null` stamp would then match the stale negative entry.
+  if (!existsSync(dir)) {
+    gitRepoCache.delete(normalizePathKey(dir));
+    return false;
+  }
+  const key = normalizePathKey(dir);
+  const stamp = gitEntryStamp(dir);
+  const cached = gitRepoCache.get(key);
+  if (cached && Date.now() - cached.at < GIT_REPO_CACHE_TTL_MS && cached.gitStamp === stamp) {
+    return cached.isRepo;
+  }
+  const res = await runGit(dir, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true });
+  const isRepo = res.ok && res.stdout.trim() === "true";
+  cacheGitRepo(key, isRepo, stamp);
+  return isRepo;
+}
+
+export async function getGitTopLevel(dir: string): Promise<string | null> {
   if (!existsSync(dir)) return null;
-  const res = runGit(dir, ["rev-parse", "--show-toplevel"], { allowFailure: true });
+  const res = await runGit(dir, ["rev-parse", "--show-toplevel"], { allowFailure: true });
   return res.ok && res.stdout.trim() ? resolve(res.stdout.trim()) : null;
 }
 
-export function getCurrentBranch(dir: string): string | null {
-  if (!isGitRepo(dir)) return null;
-  const res = runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true });
+export async function getCurrentBranch(dir: string): Promise<string | null> {
+  // No isGitRepo pre-probe here: callers that verified the repo already hold
+  // the cached answer, and in a non-repo `rev-parse` simply fails (allowFailure)
+  // and returns null — one subprocess instead of two in the common path.
+  const res = await runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true });
   if (!res.ok) return null;
   const name = res.stdout.trim();
   return name && name !== "HEAD" ? name : null;
 }
 
-export function getDefaultBranch(dir: string): string | null {
-  if (!isGitRepo(dir)) return null;
-  const sym = runGit(dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
+export async function getDefaultBranch(dir: string): Promise<string | null> {
+  if (!(await isGitRepo(dir))) return null;
+  const sym = await runGit(dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
     allowFailure: true,
   });
   if (sym.ok && sym.stdout.trim()) {
@@ -164,8 +289,8 @@ export function getDefaultBranch(dir: string): string | null {
   return getCurrentBranch(dir);
 }
 
-function ensureWorktreeExcluded(projectRoot: string): void {
-  const gitCommon = runGit(projectRoot, ["rev-parse", "--git-common-dir"], { allowFailure: true });
+async function ensureWorktreeExcluded(projectRoot: string): Promise<void> {
+  const gitCommon = await runGit(projectRoot, ["rev-parse", "--git-common-dir"], { allowFailure: true });
   if (!gitCommon.ok || !gitCommon.stdout.trim()) return;
   const commonDir = resolve(projectRoot, gitCommon.stdout.trim());
   const infoDir = join(commonDir, "info");
@@ -255,11 +380,11 @@ export function validateGitBranchName(raw: string): string | null {
  * on branch `conflux/<slug>` from HEAD, excluding `.conflux-worktrees/` via
  * `.git/info/exclude` so the repository's `.gitignore` stays untouched.
  */
-export function createWorktree(
+export async function createWorktree(
   projectRoot: string,
   nameHint: string,
   customBranchName?: string | null,
-): CreatedWorktree {
+): Promise<CreatedWorktree> {
   const customName = customBranchName?.trim();
   // Validate before spawning any git subprocess: a leading-dash or malformed
   // name would otherwise be parsed as a `git worktree add` option or surface
@@ -270,31 +395,31 @@ export function createWorktree(
       throw Object.assign(new Error(`无效的分支名：${issue}`), { statusCode: 400 });
     }
   }
-  if (!isGitRepo(projectRoot)) {
+  if (!(await isGitRepo(projectRoot))) {
     throw Object.assign(new Error("当前项目目录不是 Git 仓库，无法创建独立 Worktree"), {
       statusCode: 400,
     });
   }
-  const headCheck = runGit(projectRoot, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
+  const headCheck = await runGit(projectRoot, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   if (!headCheck.ok) {
     throw Object.assign(new Error("当前 Git 仓库尚无任何提交（HEAD 不存在），无法创建 Worktree"), {
       statusCode: 400,
     });
   }
-  ensureWorktreeExcluded(projectRoot);
-  const baseBranch = getCurrentBranch(projectRoot) ?? "HEAD";
+  await ensureWorktreeExcluded(projectRoot);
+  const baseBranch = (await getCurrentBranch(projectRoot)) ?? "HEAD";
   const slug = slugifyWorktreeName(customName || nameHint);
   const branch = customName ? normalizeGitBranchName(customName) : `conflux/${slug}`;
   const containerDir = join(projectRoot, ".conflux-worktrees");
   mkdirSync(containerDir, { recursive: true });
   const worktreePath = join(containerDir, slug);
-  const existingBranch = runGit(projectRoot, ["rev-parse", "--verify", `refs/heads/${branch}`], {
+  const existingBranch = await runGit(projectRoot, ["rev-parse", "--verify", `refs/heads/${branch}`], {
     allowFailure: true,
   });
   if (existingBranch.ok) {
-    runGit(projectRoot, ["worktree", "add", worktreePath, branch]);
+    await runGit(projectRoot, ["worktree", "add", worktreePath, branch]);
   } else {
-    runGit(projectRoot, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
+    await runGit(projectRoot, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
   }
   return { worktreePath, branch, baseBranch };
 }
@@ -303,12 +428,12 @@ export function createWorktree(
  * PR checkout mode: fetch an existing GitHub PR into a dedicated worktree
  * under `.conflux-worktrees/pr-<number>` and return its branch & PR URL.
  */
-export function checkoutPrWorktree(
+export async function checkoutPrWorktree(
   projectRoot: string,
   prNumberInput: number | string,
   ghPath?: string,
-): CreatedWorktree & { prUrl: string | null } {
-  if (!isGitRepo(projectRoot)) {
+): Promise<CreatedWorktree & { prUrl: string | null }> {
+  if (!(await isGitRepo(projectRoot))) {
     throw Object.assign(new Error("当前项目目录不是 Git 仓库，无法检出 PR"), { statusCode: 400 });
   }
   const rawNumber = String(prNumberInput).trim().replace(/^#/, "");
@@ -316,20 +441,20 @@ export function checkoutPrWorktree(
   if (!/^[1-9]\d*$/.test(rawNumber) || !Number.isSafeInteger(prNum)) {
     throw Object.assign(new Error("请输入合法的 PR 编号（例如 42）"), { statusCode: 400 });
   }
-  ensureWorktreeExcluded(projectRoot);
+  await ensureWorktreeExcluded(projectRoot);
 
-  let baseBranch = getDefaultBranch(projectRoot) ?? getCurrentBranch(projectRoot) ?? "main";
+  let baseBranch = (await getDefaultBranch(projectRoot)) ?? (await getCurrentBranch(projectRoot)) ?? "main";
   let prUrl: string | null = null;
   let localBranch = `pr-${prNum}`;
   const ghBin = resolveGhBinary(ghPath);
   if (ghBin) {
-    const view = runGh(projectRoot, ghBin, [
+    const view = await runGh(projectRoot, ghBin, [
       "pr",
       "view",
       String(prNum),
       "--json",
       "headRefName,baseRefName,url",
-      ...originArgs(projectRoot),
+      ...(await originArgs(projectRoot)),
     ]);
     if (view.ok) {
       try {
@@ -361,7 +486,7 @@ export function checkoutPrWorktree(
   }
 
   const fetchBranch = `pr-${prNum}-${randomUUID().slice(0, 4)}`;
-  const fetchRes = runGit(
+  const fetchRes = await runGit(
     projectRoot,
     ["fetch", "origin", `pull/${prNum}/head:refs/heads/${fetchBranch}`],
     { allowFailure: true, timeoutMs: 30_000 },
@@ -376,7 +501,7 @@ export function checkoutPrWorktree(
   const containerDir = join(projectRoot, ".conflux-worktrees");
   mkdirSync(containerDir, { recursive: true });
   const worktreePath = join(containerDir, `pr-${prNum}-${randomUUID().slice(0, 4)}`);
-  runGit(projectRoot, ["worktree", "add", worktreePath, fetchBranch]);
+  await runGit(projectRoot, ["worktree", "add", worktreePath, fetchBranch]);
   return {
     worktreePath,
     branch: localBranch || fetchBranch,
@@ -399,30 +524,30 @@ function assertSafeRelativeGitPath(workdir: string, relPath: string): string {
   return trimmed;
 }
 
-export function stageGitFiles(
+export async function stageGitFiles(
   workdir: string,
   paths: string[] | null,
   staged: boolean,
-): GitStatusResponse {
-  if (!isGitRepo(workdir)) {
+): Promise<GitStatusResponse> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   if (!paths || paths.length === 0) {
     if (staged) {
-      runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"]);
+      await runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"]);
     } else {
-      runGit(workdir, ["reset", "HEAD"], { allowFailure: true });
+      await runGit(workdir, ["reset", "HEAD"], { allowFailure: true });
     }
     return getGitStatus(workdir);
   }
   const safePaths = paths.map((p) => assertSafeRelativeGitPath(workdir, p));
   if (staged) {
-    runGit(workdir, ["add", "--", ...safePaths]);
+    await runGit(workdir, ["add", "--", ...safePaths]);
   } else {
-    const res = runGit(workdir, ["reset", "HEAD", "--", ...safePaths], { allowFailure: true });
+    const res = await runGit(workdir, ["reset", "HEAD", "--", ...safePaths], { allowFailure: true });
     if (!res.ok) {
       // Unborn HEAD fallback
-      runGit(workdir, ["rm", "--cached", "--", ...safePaths], { allowFailure: true });
+      await runGit(workdir, ["rm", "--cached", "--", ...safePaths], { allowFailure: true });
     }
   }
   return getGitStatus(workdir);
@@ -457,17 +582,17 @@ function assertSafeHunkPatch(workdir: string, rawPatch: string): string {
 }
 
 /** Stage or unstage a single unified diff hunk patch against the Git index. */
-export function stageGitHunk(
+export async function stageGitHunk(
   workdir: string,
   patch: string,
   unstage = false,
-): GitActionResult {
-  if (!isGitRepo(workdir)) {
+): Promise<GitActionResult> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   const body = assertSafeHunkPatch(workdir, patch);
   const args = ["apply", "--cached", "--unidiff-zero", ...(unstage ? ["--reverse"] : []), "-"];
-  const res = runGit(workdir, args, { allowFailure: true, input: body });
+  const res = await runGit(workdir, args, { allowFailure: true, input: body });
   if (!res.ok) {
     return {
       ok: false,
@@ -477,24 +602,24 @@ export function stageGitHunk(
   return {
     ok: true,
     message: unstage ? "已取消暂存该代码块" : "已暂存该代码块",
-    status: getGitStatus(workdir),
+    status: await getGitStatus(workdir),
   };
 }
 
 /** Revert a single unified diff hunk from the working tree. */
-export function revertGitHunk(workdir: string, patch: string): GitActionResult {
-  if (!isGitRepo(workdir)) {
+export async function revertGitHunk(workdir: string, patch: string): Promise<GitActionResult> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   const body = assertSafeHunkPatch(workdir, patch);
   // Try reversing both index & working tree first (handles staged hunks cleanly),
   // then fall back to working-tree-only reverse for unstaged hunks.
-  let res = runGit(workdir, ["apply", "--reverse", "--index", "--unidiff-zero", "-"], {
+  let res = await runGit(workdir, ["apply", "--reverse", "--index", "--unidiff-zero", "-"], {
     allowFailure: true,
     input: body,
   });
   if (!res.ok) {
-    res = runGit(workdir, ["apply", "--reverse", "--unidiff-zero", "-"], {
+    res = await runGit(workdir, ["apply", "--reverse", "--unidiff-zero", "-"], {
       allowFailure: true,
       input: body,
     });
@@ -508,18 +633,18 @@ export function revertGitHunk(workdir: string, patch: string): GitActionResult {
   return {
     ok: true,
     message: "已还原该代码块",
-    status: getGitStatus(workdir),
+    status: await getGitStatus(workdir),
   };
 }
 
 /** Discard working-tree & staged modifications for a single file (or remove untracked file). */
-export function revertGitFile(workdir: string, relPath: string): GitActionResult {
-  if (!isGitRepo(workdir)) {
+export async function revertGitFile(workdir: string, relPath: string): Promise<GitActionResult> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   const safePath = assertSafeRelativeGitPath(workdir, relPath);
   const full = resolve(workdir, safePath);
-  const status = getGitStatus(workdir);
+  const status = await getGitStatus(workdir);
   const entry = status.files.find((f) => f.path === safePath);
   if (entry?.status === "untracked") {
     if (existsSync(full)) {
@@ -528,13 +653,13 @@ export function revertGitFile(workdir: string, relPath: string): GitActionResult
     return {
       ok: true,
       message: `已删除未跟踪文件 ${safePath}`,
-      status: getGitStatus(workdir),
+      status: await getGitStatus(workdir),
     };
   }
-  runGit(workdir, ["reset", "HEAD", "--", safePath], { allowFailure: true });
-  const checkoutRes = runGit(workdir, ["checkout", "HEAD", "--", safePath], { allowFailure: true });
+  await runGit(workdir, ["reset", "HEAD", "--", safePath], { allowFailure: true });
+  const checkoutRes = await runGit(workdir, ["checkout", "HEAD", "--", safePath], { allowFailure: true });
   if (!checkoutRes.ok) {
-    const rmRes = runGit(workdir, ["rm", "-f", "--", safePath], { allowFailure: true });
+    const rmRes = await runGit(workdir, ["rm", "-f", "--", safePath], { allowFailure: true });
     if (!rmRes.ok) {
       return {
         ok: false,
@@ -545,30 +670,30 @@ export function revertGitFile(workdir: string, relPath: string): GitActionResult
   return {
     ok: true,
     message: `已还原 ${safePath}`,
-    status: getGitStatus(workdir),
+    status: await getGitStatus(workdir),
   };
 }
 
-export function commitGitChanges(workdir: string, message: string): GitCommitResult {
-  if (!isGitRepo(workdir)) {
+export async function commitGitChanges(workdir: string, message: string): Promise<GitCommitResult> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   const msg = message.trim();
   if (!msg) {
     throw Object.assign(new Error("请输入 Commit 提交信息"), { statusCode: 400 });
   }
-  const stagedCheck = runGit(workdir, ["diff", "--cached", "--quiet"], { allowFailure: true });
+  const stagedCheck = await runGit(workdir, ["diff", "--cached", "--quiet"], { allowFailure: true });
   if (stagedCheck.ok) {
     // Nothing explicitly staged yet — stage all workspace changes except .conflux-worktrees
-    const status = getGitStatus(workdir);
+    const status = await getGitStatus(workdir);
     if (!status.dirty) {
       return { ok: false, commit_sha: null, message: "工作区没有可提交的改动" };
     }
-    runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"]);
+    await runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"]);
   }
 
-  const hasName = runGit(workdir, ["config", "user.name"], { allowFailure: true }).stdout.trim();
-  const hasEmail = runGit(workdir, ["config", "user.email"], { allowFailure: true }).stdout.trim();
+  const hasName = (await runGit(workdir, ["config", "user.name"], { allowFailure: true })).stdout.trim();
+  const hasEmail = (await runGit(workdir, ["config", "user.email"], { allowFailure: true })).stdout.trim();
   const commitArgs = [
     ...(!hasName ? ["-c", "user.name=Conflux"] : []),
     ...(!hasEmail ? ["-c", "user.email=conflux@local"] : []),
@@ -576,7 +701,7 @@ export function commitGitChanges(workdir: string, message: string): GitCommitRes
     "-m",
     msg,
   ];
-  const res = runGit(workdir, commitArgs, { allowFailure: true });
+  const res = await runGit(workdir, commitArgs, { allowFailure: true });
   if (!res.ok) {
     return {
       ok: false,
@@ -584,7 +709,7 @@ export function commitGitChanges(workdir: string, message: string): GitCommitRes
       message: (res.stderr || res.stdout).trim() || "git commit 失败",
     };
   }
-  const sha = runGit(workdir, ["rev-parse", "--short", "HEAD"], { allowFailure: true }).stdout.trim();
+  const sha = (await runGit(workdir, ["rev-parse", "--short", "HEAD"], { allowFailure: true })).stdout.trim();
   return {
     ok: true,
     commit_sha: sha || null,
@@ -592,15 +717,15 @@ export function commitGitChanges(workdir: string, message: string): GitCommitRes
   };
 }
 
-export function pushGitBranch(workdir: string): GitPushResult {
-  if (!isGitRepo(workdir)) {
+export async function pushGitBranch(workdir: string): Promise<GitPushResult> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
-  const branch = getCurrentBranch(workdir);
+  const branch = await getCurrentBranch(workdir);
   if (!branch) {
     return { ok: false, branch: null, message: "当前处于游离 HEAD 状态，无法推送分支" };
   }
-  const res = runGit(workdir, ["push", "-u", "origin", branch], {
+  const res = await runGit(workdir, ["push", "-u", "origin", branch], {
     allowFailure: true,
     timeoutMs: 30_000,
   });
@@ -678,11 +803,11 @@ function parseNumstatOutput(stdout: string): Map<string, { additions: number; de
   return statMap;
 }
 
-function resolveCompareBaseRef(
+async function resolveCompareBaseRef(
   workdir: string,
   currentBranch: string | null,
   baseBranch: string | null,
-): { ref: string; mergeBase: string } | null {
+): Promise<{ ref: string; mergeBase: string } | null> {
   const candidates: string[] = [];
   if (baseBranch) {
     candidates.push(baseBranch, `origin/${baseBranch}`);
@@ -694,9 +819,9 @@ function resolveCompareBaseRef(
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);
     if (currentBranch && trimmed === currentBranch) continue;
-    const verify = runGit(workdir, ["rev-parse", "--verify", "--quiet", trimmed], { allowFailure: true });
+    const verify = await runGit(workdir, ["rev-parse", "--verify", "--quiet", trimmed], { allowFailure: true });
     if (!verify.ok || !verify.stdout.trim()) continue;
-    const mb = runGit(workdir, ["merge-base", trimmed, "HEAD"], { allowFailure: true });
+    const mb = await runGit(workdir, ["merge-base", trimmed, "HEAD"], { allowFailure: true });
     if (mb.ok && mb.stdout.trim()) {
       return { ref: trimmed, mergeBase: mb.stdout.trim() };
     }
@@ -733,13 +858,13 @@ function sumDiffTotals(files: GitFileChange[]): { total_additions: number; total
   return { total_additions, total_deletions };
 }
 
-export function getGitStatus(
+export async function getGitStatus(
   workdir: string,
   baseBranch: string | null = null,
   opts?: { scope?: GitReviewScope; agentFiles?: string[] },
-): GitStatusResponse {
+): Promise<GitStatusResponse> {
   const scope: GitReviewScope = opts?.scope ?? "uncommitted";
-  if (!isGitRepo(workdir)) {
+  if (!(await isGitRepo(workdir))) {
     return {
       is_git_repo: false,
       branch: null,
@@ -752,14 +877,14 @@ export function getGitStatus(
       total_deletions: 0,
     };
   }
-  const branch = getCurrentBranch(workdir);
-  const statusRes = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+  const branch = await getCurrentBranch(workdir);
+  const statusRes = await runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
     allowFailure: true,
   });
   const uncommittedFiles = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
 
   // Enrich with numstat additions/deletions for tracked changes + untracked line counts.
-  const numstatRes = runGit(workdir, ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"], {
+  const numstatRes = await runGit(workdir, ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"], {
     allowFailure: true,
   });
   if (numstatRes.ok && numstatRes.stdout) {
@@ -785,7 +910,7 @@ export function getGitStatus(
   let ahead: number | undefined;
   let behind: number | undefined;
   if (baseBranch && branch && branch !== baseBranch) {
-    const lr = runGit(workdir, ["rev-list", "--left-right", "--count", `${baseBranch}...HEAD`], {
+    const lr = await runGit(workdir, ["rev-list", "--left-right", "--count", `${baseBranch}...HEAD`], {
       allowFailure: true,
     });
     if (lr.ok) {
@@ -801,16 +926,16 @@ export function getGitStatus(
   let compareBase: string | null = null;
 
   if (scope === "branch" || scope === "agent") {
-    const resolvedBase = resolveCompareBaseRef(workdir, branch, baseBranch);
+    const resolvedBase = await resolveCompareBaseRef(workdir, branch, baseBranch);
     if (resolvedBase) {
       compareBase = resolvedBase.ref;
-      const ns = runGit(
+      const ns = await runGit(
         workdir,
         ["-c", "core.quotepath=false", "diff", "--name-status", resolvedBase.mergeBase],
         { allowFailure: true },
       );
       const branchFiles = ns.ok ? parseNameStatusOutput(ns.stdout) : [];
-      const bNum = runGit(
+      const bNum = await runGit(
         workdir,
         ["-c", "core.quotepath=false", "diff", "--numstat", resolvedBase.mergeBase],
         { allowFailure: true },
@@ -906,19 +1031,19 @@ function buildUntrackedDiff(workdir: string, relPath: string): string {
   }
 }
 
-export function getGitDiff(
+export async function getGitDiff(
   workdir: string,
   targetPath?: string | null,
   opts?: { scope?: GitReviewScope; baseBranch?: string | null; agentFiles?: string[] },
-): GitDiffResponse {
+): Promise<GitDiffResponse> {
   const scope: GitReviewScope = opts?.scope ?? "uncommitted";
-  if (!isGitRepo(workdir)) {
+  if (!(await isGitRepo(workdir))) {
     return { path: targetPath ?? null, diff: "", truncated: false, scope };
   }
-  const branch = getCurrentBranch(workdir);
+  const branch = await getCurrentBranch(workdir);
   const resolvedBase =
     scope === "branch" || scope === "agent"
-      ? resolveCompareBaseRef(workdir, branch, opts?.baseBranch ?? null)
+      ? await resolveCompareBaseRef(workdir, branch, opts?.baseBranch ?? null)
       : null;
   const diffRef = resolvedBase?.mergeBase ?? "HEAD";
 
@@ -941,7 +1066,7 @@ export function getGitDiff(
     ) {
       throw Object.assign(new Error("invalid diff path outside workdir"), { statusCode: 400 });
     }
-    const tracked = runGit(
+    const tracked = await runGit(
       workdir,
       ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", targetPath],
       { allowFailure: true },
@@ -967,13 +1092,13 @@ export function getGitDiff(
     if (paths.length === 0) {
       return { path: null, diff: "", truncated: false, scope };
     }
-    const tracked = runGit(
+    const tracked = await runGit(
       workdir,
       ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef, "--", ...paths],
       { allowFailure: true },
     );
     let combined = tracked.ok ? tracked.stdout : "";
-    const status = getGitStatus(workdir);
+    const status = await getGitStatus(workdir);
     const untrackedSet = new Set(status.files.filter((f) => f.status === "untracked").map((f) => f.path));
     for (const p of paths) {
       if (untrackedSet.has(p) && combined.length < MAX_DIFF_CHARS) {
@@ -992,13 +1117,13 @@ export function getGitDiff(
   const headCheck =
     scope === "branch" && resolvedBase
       ? { ok: true }
-      : runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
+      : await runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   const tracked = headCheck.ok
-    ? runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef], { allowFailure: true })
-    : runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], { allowFailure: true });
+    ? await runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", diffRef], { allowFailure: true })
+    : await runGit(workdir, ["-c", "core.quotepath=false", "diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"], { allowFailure: true });
   let combined = tracked.ok ? tracked.stdout : "";
 
-  const status = getGitStatus(workdir);
+  const status = await getGitStatus(workdir);
   for (const file of status.files) {
     if (file.status === "untracked" && combined.length < MAX_DIFF_CHARS) {
       combined += (combined && !combined.endsWith("\n") ? "\n" : "") + buildUntrackedDiff(workdir, file.path);
@@ -1018,20 +1143,20 @@ export function getGitDiff(
  * Refuses if the main working tree has uncommitted changes; on merge conflict
  * automatically runs `git merge --abort` and returns the conflicted file list.
  */
-export function mergeWorktreeBack(
+export async function mergeWorktreeBack(
   projectRoot: string,
   worktreePath: string,
   worktreeBranch: string,
   targetBranch: string,
-): GitMergeResult {
-  if (!isGitRepo(projectRoot)) {
+): Promise<GitMergeResult> {
+  if (!(await isGitRepo(projectRoot))) {
     throw Object.assign(new Error("项目目录不是 Git 仓库"), { statusCode: 400 });
   }
   // Auto-commit uncommitted worktree changes onto the worktree branch so nothing is lost.
-  const wtStatus = getGitStatus(worktreePath);
+  const wtStatus = await getGitStatus(worktreePath);
   if (wtStatus.dirty) {
-    runGit(worktreePath, ["add", "-A"]);
-    runGit(worktreePath, [
+    await runGit(worktreePath, ["add", "-A"]);
+    await runGit(worktreePath, [
       "-c",
       "user.name=Conflux",
       "-c",
@@ -1042,7 +1167,7 @@ export function mergeWorktreeBack(
     ]);
   }
 
-  const mainStatus = getGitStatus(projectRoot);
+  const mainStatus = await getGitStatus(projectRoot);
   if (mainStatus.dirty) {
     throw Object.assign(
       new Error("主工作区存在未提交改动，请先提交或暂存后再合并 Worktree 分支"),
@@ -1050,12 +1175,12 @@ export function mergeWorktreeBack(
     );
   }
 
-  const currentMainBranch = getCurrentBranch(projectRoot);
+  const currentMainBranch = await getCurrentBranch(projectRoot);
   if (targetBranch && targetBranch !== "HEAD" && currentMainBranch !== targetBranch) {
-    runGit(projectRoot, ["checkout", targetBranch]);
+    await runGit(projectRoot, ["checkout", targetBranch]);
   }
 
-  const mergeRes = runGit(
+  const mergeRes = await runGit(
     projectRoot,
     [
       "-c",
@@ -1072,7 +1197,7 @@ export function mergeWorktreeBack(
   );
 
   if (!mergeRes.ok) {
-    const conflictRes = runGit(projectRoot, ["diff", "--name-only", "--diff-filter=U"], {
+    const conflictRes = await runGit(projectRoot, ["diff", "--name-only", "--diff-filter=U"], {
       allowFailure: true,
     });
     const conflicts = conflictRes.ok
@@ -1081,7 +1206,7 @@ export function mergeWorktreeBack(
           .map((s) => s.trim())
           .filter(Boolean)
       : [];
-    runGit(projectRoot, ["merge", "--abort"], { allowFailure: true });
+    await runGit(projectRoot, ["merge", "--abort"], { allowFailure: true });
     return {
       ok: false,
       merged_branch: worktreeBranch,
@@ -1102,23 +1227,20 @@ export function mergeWorktreeBack(
   };
 }
 
-function runGh(
+async function runGh(
   cwd: string,
   ghBin: string,
   args: string[],
-): { ok: boolean; stdout: string; stderr: string } {
+): Promise<SubprocessResult> {
   const isNodeScript = /\.(?:cjs|mjs|js)$/i.test(ghBin);
   const cmd = isNodeScript ? process.execPath : ghBin;
   const cmdArgs = isNodeScript ? [ghBin, ...args] : args;
   try {
-    const stdout = execFileSync(cmd, cmdArgs, {
+    return await execFileP(cmd, cmdArgs, {
       cwd,
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 30_000,
-      stdio: ["ignore", "pipe", "pipe"],
+      timeoutMs: 30_000,
+      maxBuffer: 1024 * 1024,
     });
-    return { ok: true, stdout, stderr: "" };
   } catch (err) {
     const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
     return {
@@ -1136,12 +1258,12 @@ function runGh(
  * Lightweight PR creation: auto-commit worktree changes if dirty,
  * push branch to origin, and delegate PR lookup/creation to local `gh` CLI.
  */
-export function createWorktreePr(
+export async function createWorktreePr(
   worktreePath: string,
   worktreeBranch: string,
   baseBranch: string,
   opts: { title?: string; body?: string; draft?: boolean; ghPath?: string } = {},
-): GitCreatePrResult {
+): Promise<GitCreatePrResult> {
   const ghBin = resolveGhBinary(opts.ghPath);
   if (!ghBin) {
     return {
@@ -1153,10 +1275,10 @@ export function createWorktreePr(
     };
   }
 
-  const wtStatus = getGitStatus(worktreePath);
+  const wtStatus = await getGitStatus(worktreePath);
   if (wtStatus.dirty) {
-    runGit(worktreePath, ["add", "-A"]);
-    runGit(worktreePath, [
+    await runGit(worktreePath, ["add", "-A"]);
+    await runGit(worktreePath, [
       "-c",
       "user.name=Conflux",
       "-c",
@@ -1167,7 +1289,7 @@ export function createWorktreePr(
     ]);
   }
 
-  const pushRes = runGit(worktreePath, ["push", "-u", "origin", worktreeBranch], {
+  const pushRes = await runGit(worktreePath, ["push", "-u", "origin", worktreeBranch], {
     allowFailure: true,
     timeoutMs: 30_000,
   });
@@ -1181,7 +1303,7 @@ export function createWorktreePr(
     };
   }
 
-  const existingRes = runGh(worktreePath, ghBin, ["pr", "view", worktreeBranch, "--json", "url"]);
+  const existingRes = await runGh(worktreePath, ghBin, ["pr", "view", worktreeBranch, "--json", "url"]);
   if (existingRes.ok) {
     try {
       const parsed = JSON.parse(existingRes.stdout) as { url?: unknown };
@@ -1208,7 +1330,7 @@ export function createWorktreePr(
   }
   if (opts.draft) createArgs.push("--draft");
 
-  const createRes = runGh(worktreePath, ghBin, createArgs);
+  const createRes = await runGh(worktreePath, ghBin, createArgs);
   if (!createRes.ok) {
     return {
       ok: false,
@@ -1249,8 +1371,8 @@ function normalizeCheckStatus(raw: Record<string, unknown>): PrCheckItem["status
 }
 
 /** Use the checkout remote even when gh has selected an upstream fork as its default. */
-function originArgs(workdir: string): string[] {
-  const remote = runGit(workdir, ["remote", "get-url", "origin"], { allowFailure: true });
+async function originArgs(workdir: string): Promise<string[]> {
+  const remote = await runGit(workdir, ["remote", "get-url", "origin"], { allowFailure: true });
   const match = remote.stdout.trim().match(/(?:https?:\/\/|ssh:\/\/|^)(?:[^/@]+@)?([\w.-]+)[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/i);
   return match ? ["--repo", match[1] + "/" + match[2]] : [];
 }
@@ -1262,7 +1384,7 @@ export async function listGitPrs(workdir: string, limit: number, number?: number
   const args = number ? ["pr", "view", String(number)] : ["pr", "list", "--state", "all", "--limit", String(limit)];
   const script = /\.[cm]?js$/i.test(gh);
   const { stdout } = await promisify(execFile)(script ? process.execPath : gh,
-    [...(script ? [gh] : []), ...args, ...originArgs(workdir), "--json", fields],
+    [...(script ? [gh] : []), ...args, ...(await originArgs(workdir)), "--json", fields],
     { cwd: workdir, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
   const data = JSON.parse(stdout);
   return number ? [data] : data;
@@ -1273,12 +1395,12 @@ export async function listGitPrs(workdir: string, limit: number, number?: number
  * (`statusCheckRollup`), and review/issue comments so the user can review checks
  * and send comments directly to the active Agent with one click.
  */
-export function getPrDetail(
+export async function getPrDetail(
   workdir: string,
   branchOverride?: string | null,
   ghPath?: string,
   number?: number,
-): PrDetailResponse {
+): Promise<PrDetailResponse> {
   const ghBin = resolveGhBinary(ghPath);
   if (!ghBin) {
     return {
@@ -1287,19 +1409,19 @@ export function getPrDetail(
       message: "未检测到 GitHub CLI (gh)，请先安装并执行 gh auth login。",
     };
   }
-  if (!isGitRepo(workdir)) {
+  if (!(await isGitRepo(workdir))) {
     return { gh_available: true, pr: null, message: "当前目录不是 Git 仓库" };
   }
 
-  const branch = branchOverride?.trim() || getCurrentBranch(workdir);
+  const branch = branchOverride?.trim() || (await getCurrentBranch(workdir));
   const args = [
     "pr",
     "view",
-    ...(number ? [String(number), ...originArgs(workdir)] : branch ? [branch] : []),
+    ...(number ? [String(number), ...(await originArgs(workdir))] : branch ? [branch] : []),
     "--json",
     "number,title,state,url,headRefName,baseRefName,isDraft,statusCheckRollup,comments,reviews",
   ];
-  const view = runGh(workdir, ghBin, args);
+  const view = await runGh(workdir, ghBin, args);
   if (!view.ok) {
     return {
       gh_available: true,
@@ -1348,7 +1470,7 @@ export function getPrDetail(
 
     const comments: PrReviewComment[] = [];
     // Inline diff review comments via gh api (best-effort)
-    const inlineRes = runGh(workdir, ghBin, [
+    const inlineRes = await runGh(workdir, ghBin, [
       "api",
       `repos/${new URL(data.url).pathname.split("/").slice(1, 3).join("/")}/pulls/${data.number}/comments`,
     ]);
@@ -1429,10 +1551,10 @@ export function getPrDetail(
   }
 }
 
-export function mergeGitPr(
+export async function mergeGitPr(
   workdir: string,
   opts: { method?: "squash" | "merge" | "rebase"; deleteBranch?: boolean; ghPath?: string } = {},
-): PrMergeResult {
+): Promise<PrMergeResult> {
   const ghBin = resolveGhBinary(opts.ghPath);
   if (!ghBin) {
     return { ok: false, message: "未检测到 GitHub CLI (gh)" };
@@ -1440,7 +1562,7 @@ export function mergeGitPr(
   const flag =
     opts.method === "merge" ? "--merge" : opts.method === "rebase" ? "--rebase" : "--squash";
   const args = ["pr", "merge", flag, ...(opts.deleteBranch ? ["--delete-branch"] : [])];
-  const res = runGh(workdir, ghBin, args);
+  const res = await runGh(workdir, ghBin, args);
   if (!res.ok) {
     return {
       ok: false,
@@ -1450,28 +1572,28 @@ export function mergeGitPr(
   return { ok: true, message: "已通过 gh pr merge 合并 PR" };
 }
 
-export function cleanupWorktree(
+export async function cleanupWorktree(
   projectRoot: string,
   worktreePath: string,
   branchName?: string | null,
   force = true,
-): void {
-  if (isGitRepo(projectRoot) && existsSync(worktreePath)) {
+): Promise<void> {
+  if ((await isGitRepo(projectRoot)) && existsSync(worktreePath)) {
     const args = ["worktree", "remove", ...(force ? ["--force"] : []), worktreePath];
-    const res = runGit(projectRoot, args, { allowFailure: true });
+    const res = await runGit(projectRoot, args, { allowFailure: true });
     if (!res.ok) {
       logger.warn(
         { worktreePath, stderr: res.stderr.trim().slice(0, 200) },
         "git worktree remove failed; falling back to directory delete",
       );
       rmSync(worktreePath, { recursive: true, force: true });
-      runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+      await runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
     }
   } else if (existsSync(worktreePath)) {
     rmSync(worktreePath, { recursive: true, force: true });
   }
-  if (isGitRepo(projectRoot)) {
-    const prune = runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
+  if (await isGitRepo(projectRoot)) {
+    const prune = await runGit(projectRoot, ["worktree", "prune"], { allowFailure: true });
     if (!prune.ok) {
       logger.warn(
         { projectRoot, stderr: prune.stderr.trim().slice(0, 200) },
@@ -1479,7 +1601,7 @@ export function cleanupWorktree(
       );
     }
     if (branchName && branchName.startsWith("conflux/")) {
-      const del = runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
+      const del = await runGit(projectRoot, ["branch", "-D", branchName], { allowFailure: true });
       if (!del.ok) {
         logger.warn(
           { projectRoot, branchName, stderr: del.stderr.trim().slice(0, 200) },
@@ -1523,9 +1645,9 @@ export class WorktreeDirtyError extends Error {
  * be treated as clean. A missing directory has nothing left to protect and
  * reports 0.
  */
-export function countWorktreeDirtyFiles(workdir: string): number {
+export async function countWorktreeDirtyFiles(workdir: string): Promise<number> {
   if (!existsSync(workdir)) return 0;
-  const res = runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
+  const res = await runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
     allowFailure: true,
   });
   if (!res.ok) {
@@ -1548,13 +1670,13 @@ export interface CheckpointSnapshot {
  * using a throwaway GIT_INDEX_FILE. Leaves the user's staging area, HEAD, git log,
  * and git stash 100% untouched.
  */
-export function createInvisibleCheckpoint(
+export async function createInvisibleCheckpoint(
   workdir: string,
   threadId: string,
   runId: number | string,
-): CheckpointSnapshot | null {
-  if (!isGitRepo(workdir)) return null;
-  const headRes = runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
+): Promise<CheckpointSnapshot | null> {
+  if (!(await isGitRepo(workdir))) return null;
+  const headRes = await runGit(workdir, ["rev-parse", "--verify", "HEAD"], { allowFailure: true });
   if (!headRes.ok || !headRes.stdout.trim()) return null;
   const headSha = headRes.stdout.trim();
 
@@ -1562,13 +1684,13 @@ export function createInvisibleCheckpoint(
   const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
   try {
     // Seed temporary index from HEAD, then capture full working tree minus .conflux-worktrees.
-    runGit(workdir, ["read-tree", headSha], { env });
-    runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"], { env, allowFailure: true });
-    const treeRes = runGit(workdir, ["write-tree"], { env });
+    await runGit(workdir, ["read-tree", headSha], { env });
+    await runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"], { env, allowFailure: true });
+    const treeRes = await runGit(workdir, ["write-tree"], { env });
     const treeSha = treeRes.stdout.trim();
     if (!treeSha) return null;
 
-    const commitRes = runGit(
+    const commitRes = await runGit(
       workdir,
       [
         "-c",
@@ -1587,7 +1709,7 @@ export function createInvisibleCheckpoint(
     const commitSha = commitRes.stdout.trim();
     const safeThread = threadId.replace(/[^A-Za-z0-9._-]/g, "_");
     const refName = `refs/conflux/checkpoints/${safeThread}/${runId}`;
-    runGit(workdir, ["update-ref", refName, commitSha]);
+    await runGit(workdir, ["update-ref", refName, commitSha]);
     return { refName, treeSha, commitSha };
   } catch (err) {
     logger.warn({ err, workdir, threadId, runId }, "invisible checkpoint creation skipped");
@@ -1602,24 +1724,24 @@ export function createInvisibleCheckpoint(
  * removing untracked files added after the checkpoint while preserving `.git` and
  * `.conflux-worktrees/` and leaving `HEAD` / `git log` / `git stash` untouched.
  */
-export function rollbackToCheckpoint(workdir: string, refName: string): void {
-  if (!isGitRepo(workdir)) {
+export async function rollbackToCheckpoint(workdir: string, refName: string): Promise<void> {
+  if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("工作目录不是 Git 仓库，无法回滚快照"), { statusCode: 400 });
   }
-  const verify = runGit(workdir, ["rev-parse", "--verify", refName], { allowFailure: true });
+  const verify = await runGit(workdir, ["rev-parse", "--verify", refName], { allowFailure: true });
   if (!verify.ok) {
     throw Object.assign(new Error(`快照引用不存在：${refName}`), { statusCode: 404 });
   }
   const snapCommit = verify.stdout.trim();
-  const snapTree = runGit(workdir, ["rev-parse", `${snapCommit}^{tree}`]).stdout.trim();
+  const snapTree = (await runGit(workdir, ["rev-parse", `${snapCommit}^{tree}`])).stdout.trim();
 
   // Compute files present now (excluding .conflux-worktrees) vs files in the snapshot tree.
-  const statusNow = getGitStatus(workdir);
+  const statusNow = await getGitStatus(workdir);
   const currentUntracked = statusNow.files
     .filter((f) => f.status === "untracked")
     .map((f) => f.path);
 
-  const snapListRes = runGit(workdir, ["ls-tree", "-r", "--name-only", snapTree]);
+  const snapListRes = await runGit(workdir, ["ls-tree", "-r", "--name-only", snapTree]);
   const snapFiles = new Set(
     snapListRes.stdout
       .split(/\r?\n/)
@@ -1642,14 +1764,14 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
   const tempIndex = join(tmpdir(), `conflux-restore-${randomUUID()}.index`);
   const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
   try {
-    runGit(workdir, ["read-tree", snapTree], { env });
-    runGit(workdir, ["checkout-index", "-a", "-f"], { env });
+    await runGit(workdir, ["read-tree", snapTree], { env });
+    await runGit(workdir, ["checkout-index", "-a", "-f"], { env });
   } finally {
     rmSync(tempIndex, { force: true });
   }
 
   // Remove tracked files that did not exist in the snapshot tree.
-  const trackedNow = runGit(workdir, ["ls-files"]).stdout
+  const trackedNow = (await runGit(workdir, ["ls-files"])).stdout
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -1665,11 +1787,11 @@ export function rollbackToCheckpoint(workdir: string, refName: string): void {
 }
 
 /** Delete all internal checkpoint refs created for a thread. */
-export function deleteThreadCheckpoints(workdir: string, threadId: string): number {
-  if (!isGitRepo(workdir)) return 0;
+export async function deleteThreadCheckpoints(workdir: string, threadId: string): Promise<number> {
+  if (!(await isGitRepo(workdir))) return 0;
   const safeThread = threadId.replace(/[^A-Za-z0-9._-]/g, "_");
   const prefix = `refs/conflux/checkpoints/${safeThread}/`;
-  const listed = runGit(workdir, ["for-each-ref", "--format=%(refname)", prefix], {
+  const listed = await runGit(workdir, ["for-each-ref", "--format=%(refname)", prefix], {
     allowFailure: true,
   });
   if (!listed.ok) {
@@ -1681,7 +1803,7 @@ export function deleteThreadCheckpoints(workdir: string, threadId: string): numb
   }
   let removed = 0;
   for (const ref of listed.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-    const res = runGit(workdir, ["update-ref", "-d", ref], { allowFailure: true });
+    const res = await runGit(workdir, ["update-ref", "-d", ref], { allowFailure: true });
     if (res.ok) removed++;
     else {
       logger.warn(

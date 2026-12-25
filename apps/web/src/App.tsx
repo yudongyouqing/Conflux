@@ -867,7 +867,12 @@ export default function App() {
   // screens so graph/skills/plugins/settings never query workspace git state.
   const workspaceMetaThreadId = screen === "workspace" ? deferredMetaThreadId : null;
   const gitStatus = useThreadGitStatus(workspaceMetaThreadId);
-  const prDetail = useThreadPrDetail(workspaceMetaThreadId);
+  // One PR fetch keeps the statusbar badge alive; the recurring gh polling
+  // behind it only runs while the Overview popover/panel is open or the
+  // thread already carries a PR (and never when gh is missing / tab hidden).
+  const prDetail = useThreadPrDetail(workspaceMetaThreadId, {
+    poll: overviewVisible || Boolean(activeThread?.pr_url),
+  });
   const activeThreadDetail = useThreadDetail(screen === "workspace" ? (activeThread?.id ?? null) : null);
   const pullsThreadId = screen === "workspace" ? (activeThread?.id ?? null) : null;
   const pullsQuery = useQuery({

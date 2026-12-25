@@ -715,10 +715,10 @@ test("Hook heartbeat and Streamable HTTP bind local Mica panes with one watch", 
     const remote = { session_id: "mica-remote-peer", host: remoteHost };
     assert.equal((await heartbeat(remote)).mica_pane_id, null);
     assert.equal((await heartbeat({ ...remote, mica_pane_id: 8 })).mica_pane_id, null);
-    assert.equal(getThread(db, ensureMcpThread(db, {
+    assert.equal(getThread(db, await ensureMcpThread(db, {
       id: "mcp-remote", project_dir: dataDir, host: remoteHost,
     }))?.mica_pane_id, null);
-    assert.equal(getThread(db, ensureMcpThread(db, {
+    assert.equal(getThread(db, await ensureMcpThread(db, {
       id: "mcp-local", project_dir: dataDir, host: localHost,
     }))?.mica_pane_id, 9);
 

@@ -24,7 +24,7 @@ function initGitDir(dir: string): void {
 }
 
 describe("Project directory discovery & enhanced session archive import", () => {
-  it("discoverProjectCandidates aggregates sessions, strips worktrees, filters noise, and counts recent 7d", () => {
+  it("discoverProjectCandidates aggregates sessions, strips worktrees, filters noise, and counts recent 7d", async () => {
     const root = makeTempDir("cfx-proj-disc-");
     const repoA = join(root, "repo-alpha");
     const repoB = join(root, "repo-beta");
@@ -35,12 +35,12 @@ describe("Project directory discovery & enhanced session archive import", () => 
 
     const { db, cleanup } = makeDb();
     try {
-      const projA = createProject(db, { root_path: repoA, name: "repo-alpha" });
+      const projA = await createProject(db, { root_path: repoA, name: "repo-alpha" });
       const now = Date.now();
       const twoDaysAgo = new Date(now - 2 * 24 * 3600 * 1000).toISOString();
       const tenDaysAgo = new Date(now - 10 * 24 * 3600 * 1000).toISOString();
 
-      const candidates = discoverProjectCandidates(db, [
+      const candidates = await discoverProjectCandidates(db, [
         { runtime: "claude", cwd: join(repoA, ".conflux-worktrees", "feat-x"), last_activity_at: twoDaysAgo },
         { runtime: "codex", cwd: repoA, last_activity_at: tenDaysAgo },
         { runtime: "antigravity", cwd: repoB, last_activity_at: twoDaysAgo },

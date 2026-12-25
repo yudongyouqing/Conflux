@@ -112,10 +112,10 @@ interface BaselineSnapshot {
  *  - Plain directories: recursive mtime+size manifest skipping `.git` /
  *    `node_modules`.
  */
-function captureBaseline(cwd: string): { snapshot: BaselineSnapshot; fingerprint: string } {
-  if (isGitRepo(cwd)) {
+async function captureBaseline(cwd: string): Promise<{ snapshot: BaselineSnapshot; fingerprint: string }> {
+  if (await isGitRepo(cwd)) {
     const files: Record<string, string> = {};
-    for (const f of getGitStatus(cwd).files) {
+    for (const f of (await getGitStatus(cwd)).files) {
       files[f.path] = hashFileBytes(resolve(cwd, f.path)) ?? DELETED_MARKER;
     }
     const snapshot: BaselineSnapshot = { kind: "git", files };
@@ -178,14 +178,14 @@ function parseBaseline(row: DelegationRow): BaselineSnapshot | null {
  * further edited, restored, staged away, committed, or deleted counts as an
  * unexpected mutation by the read-only worker.
  */
-function computeReadOnlyViolations(
+async function computeReadOnlyViolations(
   cwd: string,
   baseline: BaselineSnapshot,
-): { violation: boolean; unexpected: string[] } {
+): Promise<{ violation: boolean; unexpected: string[] }> {
   if (baseline.kind === "git") {
-    if (!isGitRepo(cwd)) return { violation: false, unexpected: [] };
+    if (!(await isGitRepo(cwd))) return { violation: false, unexpected: [] };
     const current: Record<string, string> = {};
-    for (const f of getGitStatus(cwd).files) {
+    for (const f of (await getGitStatus(cwd)).files) {
       current[f.path] = hashFileBytes(resolve(cwd, f.path)) ?? DELETED_MARKER;
     }
     const unexpected: string[] = [];
@@ -391,16 +391,16 @@ function extractFinalMessage(db: DB, run: ThreadRun | null): string | null {
   return texts.length > 0 ? texts.join("\n\n") : null;
 }
 
-function collectWorktreeSummary(
+async function collectWorktreeSummary(
   workdir: string,
   includeDiff: boolean,
-): {
+): Promise<{
   touched_files: string[];
   diff_stat: string | null;
   diff: string | null;
   diff_truncated: boolean;
-} {
-  const status = getGitStatus(workdir);
+}> {
+  const status = await getGitStatus(workdir);
   if (!status.is_git_repo) {
     return { touched_files: [], diff_stat: null, diff: null, diff_truncated: false };
   }
@@ -416,7 +416,7 @@ function collectWorktreeSummary(
   if (!includeDiff) {
     return { touched_files: touched, diff_stat: diffStat, diff: null, diff_truncated: false };
   }
-  const raw = getGitDiff(workdir);
+  const raw = await getGitDiff(workdir);
   const truncated = raw.truncated || raw.diff.length > MAX_DELEGATION_DIFF_CHARS;
   return {
     touched_files: touched,
@@ -599,7 +599,7 @@ export async function delegateTask(
       await manager.resumeThread(threadId);
     }
     if (mode === "read_only") {
-      const baseline = captureBaseline(thread.workdir);
+      const baseline = await captureBaseline(thread.workdir);
       baselineFingerprint = baseline.fingerprint;
       baselineFilesJson = JSON.stringify(baseline.snapshot);
     }
@@ -622,7 +622,7 @@ export async function delegateTask(
     if (mode === "read_only") {
       // Baseline AFTER worktree materialization but BEFORE the audit run
       // starts, so the snapshot matches the directory the worker will read.
-      const baseline = captureBaseline(created.workdir);
+      const baseline = await captureBaseline(created.workdir);
       baselineFingerprint = baseline.fingerprint;
       baselineFilesJson = JSON.stringify(baseline.snapshot);
     }
@@ -705,7 +705,7 @@ export async function delegateTask(
   }
 
   const freshRow = getDelegationRow(db, delegationRow.id) ?? delegationRow;
-  const result = getDelegationResultInternal(db, threadId, runId, true, freshRow);
+  const result = await getDelegationResultInternal(db, threadId, runId, true, freshRow);
   const waitResult: DelegateTaskWaitResult = {
     ...result,
     message_id: messageId,
@@ -718,13 +718,13 @@ export async function delegateTask(
   return waitResult;
 }
 
-function getDelegationResultInternal(
+async function getDelegationResultInternal(
   db: DB,
   threadId: string,
   runId: number | null,
   includeDiff: boolean,
   preloadedRow?: DelegationRow | null,
-): DelegationResult {
+): Promise<DelegationResult> {
   const thread = getThread(db, threadId);
   if (!thread) {
     throw Object.assign(new Error(`thread not found: ${threadId}`), { statusCode: 404 });
@@ -740,7 +740,7 @@ function getDelegationResultInternal(
   const status = deriveDelegationStatus(run, pendingApprovals, row);
   const finalMessage = extractFinalMessage(db, run);
   const workdir = thread.workdir;
-  const summary = collectWorktreeSummary(workdir, includeDiff);
+  const summary = await collectWorktreeSummary(workdir, includeDiff);
 
   const mode: DelegationMode = row?.mode === "read_only" ? "read_only" : "implement";
   let readOnlyViolation = false;
@@ -748,7 +748,7 @@ function getDelegationResultInternal(
   if (mode === "read_only") {
     const baseline = row ? parseBaseline(row) : null;
     const verdict = baseline
-      ? computeReadOnlyViolations(workdir, baseline)
+      ? await computeReadOnlyViolations(workdir, baseline)
       : { violation: false, unexpected: [] };
     readOnlyViolation = verdict.violation;
     unexpectedFiles = verdict.unexpected;
@@ -793,11 +793,11 @@ function getDelegationResultInternal(
 }
 
 /** Inspect a delegation's live outcome: status, final message, diff, violations. */
-export function getDelegationResult(
+export async function getDelegationResult(
   db: DB,
   _manager: ThreadManager | null,
   input: { thread_id: string; run_id?: number | null; include_diff?: boolean },
-): DelegationResult {
+): Promise<DelegationResult> {
   return getDelegationResultInternal(
     db,
     input.thread_id,

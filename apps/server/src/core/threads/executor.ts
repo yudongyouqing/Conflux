@@ -1046,7 +1046,7 @@ export class ThreadManager {
     }
     const baseDir = resolve(input.workdir?.trim() || project?.root_path || process.cwd());
     if (!project) {
-      project = ensureProjectForDir(this.db, baseDir);
+      project = await ensureProjectForDir(this.db, baseDir);
     }
 
     const name =
@@ -1055,7 +1055,7 @@ export class ThreadManager {
     let workdir = baseDir;
     let worktreePath: string | null = null;
     let worktreeBranch: string | null = null;
-    let baseBranch: string | null = isGitRepo(baseDir) ? getCurrentBranch(baseDir) : null;
+    let baseBranch: string | null = (await isGitRepo(baseDir)) ? await getCurrentBranch(baseDir) : null;
     let prUrl: string | null = null;
 
     const mode: WorkspaceCreateMode =
@@ -1065,14 +1065,14 @@ export class ThreadManager {
       if (!input.pr_number) {
         throw Object.assign(new Error("检出 PR 模式必须提供 pr_number"), { statusCode: 400 });
       }
-      const wt = checkoutPrWorktree(project?.root_path ?? baseDir, input.pr_number);
+      const wt = await checkoutPrWorktree(project?.root_path ?? baseDir, input.pr_number);
       workdir = wt.worktreePath;
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
       prUrl = wt.prUrl;
     } else if (mode === "worktree") {
-      const wt = createWorktree(project?.root_path ?? baseDir, name, input.branch_name);
+      const wt = await createWorktree(project?.root_path ?? baseDir, name, input.branch_name);
       workdir = wt.worktreePath;
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
@@ -1121,7 +1121,7 @@ export class ThreadManager {
     } catch (err) {
       updateThread(this.db, thread.id, { state: "error" });
       if (worktreePath && project?.root_path) {
-        cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+        await cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
       }
       throw err;
     }
@@ -3676,7 +3676,7 @@ export class ThreadManager {
     if (source.worktree_path) {
       const project = source.project_id ? getProject(this.db, source.project_id) : null;
       const root = project?.root_path ?? source.workdir;
-      const wt = createWorktree(root, nextName, null);
+      const wt = await createWorktree(root, nextName, null);
       workdir = wt.worktreePath;
       worktreePath = wt.worktreePath;
       worktreeBranch = wt.branch;
@@ -3774,7 +3774,7 @@ export class ThreadManager {
         if (worktreePath) {
           const project = source.project_id ? getProject(this.db, source.project_id) : null;
           if (project?.root_path) {
-            cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
+            await cleanupWorktree(project.root_path, worktreePath, worktreeBranch, true);
           }
         }
         throw err;
@@ -4119,7 +4119,7 @@ export class ThreadManager {
     // Codex `thread/revert` only truncates persisted conversation history — it
     // does NOT restore local working-tree files. Always restore files from the
     // Git checkpoint snapshot, and also revert Codex's dialogue best-effort.
-    rollbackToCheckpoint(thread.workdir, cp.ref_name);
+    await rollbackToCheckpoint(thread.workdir, cp.ref_name);
     let revertedDialogue = false;
     if (live?.runtime === "codex" && live.adapter.revertThread && cp.run_id !== null) {
       const run = listThreadRuns(this.db, threadId, 200).find((r) => r.id === cp.run_id);
@@ -4367,12 +4367,12 @@ export class ThreadManager {
     if (!deletedOnLive && thread.provider_thread_id) {
       await this.deleteProviderSessionQuietly(thread);
     }
-    deleteThreadCheckpoints(thread.workdir, threadId);
+    await deleteThreadCheckpoints(thread.workdir, threadId);
     deleteThreadAttachments(this.resolveDataDir(), threadId);
     if (opts.removeWorktree && thread.worktree_path) {
       const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
       if (project?.root_path) {
-        cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
+        await cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
       }
     }
     const deleted = deleteThreadRow(this.db, threadId);
@@ -4425,18 +4425,18 @@ export class ThreadManager {
       await this.stopThread(threadId);
     }
     if (opts.force !== true) {
-      const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path);
+      const dirtyCount = await countWorktreeDirtyFiles(thread.worktree_path);
       if (dirtyCount > 0) throw new WorktreeDirtyError(dirtyCount);
     }
     const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
     if (!project) {
       throw Object.assign(new Error("找不到所属项目，无法清理 Worktree"), { statusCode: 400 });
     }
-    cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
+    await cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
     // Checkpoint refs live in the repo-wide shared ref store and `thread.workdir`
     // (the worktree itself) no longer exists here, so prune them from the
     // project root only after the removal succeeded.
-    deleteThreadCheckpoints(project.root_path, threadId);
+    await deleteThreadCheckpoints(project.root_path, threadId);
     const updated = this.decorateThread(
       updateThread(this.db, threadId, {
         workdir: project.root_path,
@@ -4698,50 +4698,11 @@ export class ThreadManager {
     const thread = getThread(this.db, threadId);
     if (!thread) return;
 
-    // 1. Pre-turn invisible Git checkpoint (zero pollution to staging/log/stash).
-    const cpSnap = createInvisibleCheckpoint(thread.workdir, threadId, claimed.id);
-    let checkpointId: number | null = claimed.checkpoint_id ?? null;
-    if (cpSnap) {
-      const cpRow = recordThreadCheckpoint(this.db, {
-        threadId,
-        runId: claimed.id,
-        refName: cpSnap.refName,
-        treeSha: cpSnap.treeSha,
-        commitSha: cpSnap.commitSha,
-        summary: claimed.prompt.slice(0, 120),
-      });
-      updateThreadRun(this.db, claimed.id, { checkpoint_id: cpRow.id });
-      checkpointId = cpRow.id;
-      const ev = appendThreadEvent(this.db, {
-        threadId,
-        runId: claimed.id,
-        type: "status",
-        payload: { phase: "checkpoint", checkpointId: cpRow.id, refName: cpRow.ref_name },
-      });
-      publishLiveEvent({
-        type: "thread.event",
-        project_id: thread.project_id,
-        thread_id: threadId,
-        payload: { event: ev },
-      });
-    }
-
-    // 2. Prompt-Cache-friendly incremental pinned memory append. A bare slash
-    //    command must reach the runtime verbatim (Claude only recognizes a
-    //    command when the whole message is the command), so the suffix waits
-    //    for the next ordinary turn instead of being folded in here.
-    const inc = collectIncrementalPinnedMemory(this.db, {
-      projectId: thread.project_id,
-      roomId: claimed.room_id,
-      afterId: thread.last_synced_context_id,
-    });
-    const isBareCommand = /^\/[\w:-]+$/.test(claimed.prompt.trim());
-    const effectivePrompt =
-      inc.suffix && !isBareCommand ? `${claimed.prompt}${inc.suffix}` : claimed.prompt;
-    if (inc.count > 0 && inc.maxId > thread.last_synced_context_id && !isBareCommand) {
-      updateThread(this.db, threadId, { last_synced_context_id: inc.maxId });
-    }
-
+    // Hold the submitting slot from claim time onward: the invisible Git
+    // checkpoint below awaits real subprocesses now, and a second pump, a
+    // stopThread, a child death, or a shutdown must never interleave with the
+    // claimed run. Frames arriving while awaiting defer until the turn starts
+    // (the submitting flag routes them into live.deferred), so nothing is lost.
     live.submitting = true;
     live.submittingRunId = claimed.id;
     live.agentTexts = [];
@@ -4752,7 +4713,73 @@ export class ThreadManager {
     live.stream = emptyStream();
     live.toolOutputs.clear();
 
+    // 1. Pre-turn invisible Git checkpoint (zero pollution to staging/log/stash).
+    const cpSnap = await createInvisibleCheckpoint(thread.workdir, threadId, claimed.id);
+    // A stop / child death / shutdown that fired while the checkpoint was in
+    // flight already settled this claimed run (via submittingRunId) and
+    // detached the live entry; the turn must not start on a dead connection.
+    // The defensive settle is a no-op for already-settled runs (fromStates
+    // guard) and only covers detach paths that do not settle on their own.
+    if (this.live.get(threadId) !== live) {
+      if (this.db.open) {
+        try {
+          this.settleRunAbnormally(live, claimed.id, "interrupted", "thread detached before turn start");
+        } catch (err) {
+          logger.warn(
+            { err, threadId, runId: claimed.id },
+            "post-checkpoint defensive settle failed; run may need manual settlement",
+          );
+        }
+      }
+      return;
+    }
+
+    // Everything from here through the turn submission is guarded: a throw in
+    // the checkpoint-row recording or pinned-memory writes must release the
+    // submitting slot and settle the claimed run, never wedge the thread.
+    let checkpointId: number | null = claimed.checkpoint_id ?? null;
     try {
+      if (cpSnap) {
+        const cpRow = recordThreadCheckpoint(this.db, {
+          threadId,
+          runId: claimed.id,
+          refName: cpSnap.refName,
+          treeSha: cpSnap.treeSha,
+          commitSha: cpSnap.commitSha,
+          summary: claimed.prompt.slice(0, 120),
+        });
+        updateThreadRun(this.db, claimed.id, { checkpoint_id: cpRow.id });
+        checkpointId = cpRow.id;
+        const ev = appendThreadEvent(this.db, {
+          threadId,
+          runId: claimed.id,
+          type: "status",
+          payload: { phase: "checkpoint", checkpointId: cpRow.id, refName: cpRow.ref_name },
+        });
+        publishLiveEvent({
+          type: "thread.event",
+          project_id: thread.project_id,
+          thread_id: threadId,
+          payload: { event: ev },
+        });
+      }
+
+      // 2. Prompt-Cache-friendly incremental pinned memory append. A bare slash
+      //    command must reach the runtime verbatim (Claude only recognizes a
+      //    command when the whole message is the command), so the suffix waits
+      //    for the next ordinary turn instead of being folded in here.
+      const inc = collectIncrementalPinnedMemory(this.db, {
+        projectId: thread.project_id,
+        roomId: claimed.room_id,
+        afterId: thread.last_synced_context_id,
+      });
+      const isBareCommand = /^\/[\w:-]+$/.test(claimed.prompt.trim());
+      const effectivePrompt =
+        inc.suffix && !isBareCommand ? `${claimed.prompt}${inc.suffix}` : claimed.prompt;
+      if (inc.count > 0 && inc.maxId > thread.last_synced_context_id && !isBareCommand) {
+        updateThread(this.db, threadId, { last_synced_context_id: inc.maxId });
+      }
+
       const turnAttachments = this.claimedAttachments(thread, claimed.id);
       const turnSkills = this.claimedSkills(thread, claimed.id);
       const embeddedContext =

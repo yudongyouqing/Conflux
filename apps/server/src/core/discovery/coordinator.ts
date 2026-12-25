@@ -933,11 +933,11 @@ export class DiscoveryCoordinator {
     return out;
   }
 
-  importArchivedSession(input: {
+  async importArchivedSession(input: {
     runtime: RuntimeId;
     external_session_id: string;
     ensure_project?: boolean;
-  }): AgentThread | null {
+  }): Promise<AgentThread | null> {
     const key = sessionKey(input.runtime, input.external_session_id);
     let session = this.sessionsByKey.get(key) ?? null;
     if (!session) {
@@ -955,7 +955,7 @@ export class DiscoveryCoordinator {
     if (!session) return null;
     this.sessionsByKey.set(key, session);
     if (input.ensure_project) {
-      ensureProjectForDir(this.db, session.cwd);
+      await ensureProjectForDir(this.db, session.cwd);
     }
     const imported = upsertObservedThread(this.db, {
       runtime: session.runtime,
@@ -1036,7 +1036,7 @@ export class DiscoveryCoordinator {
     const prompt = input.prompt.trim();
 
     if (mode === "worktree_fork") {
-      if (!isGitRepo(thread.workdir)) {
+      if (!(await isGitRepo(thread.workdir))) {
         return {
           ok: false,
           status: 400,
