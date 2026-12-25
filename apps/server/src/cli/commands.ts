@@ -109,8 +109,8 @@ export function buildCli(_argv?: string[]): Command {
     .description("Register a local project directory")
     .action(async (rootPath: string, cmdOpts: { name?: string }) => {
       const g = program.opts<GlobalOpts>();
-      await withDb(g, (db) => {
-        const project = createProject(db, { root_path: rootPath, name: cmdOpts.name });
+      await withDb(g, async (db) => {
+        const project = await createProject(db, { root_path: rootPath, name: cmdOpts.name });
         process.stdout.write(`${JSON.stringify({ project }, null, 2)}\n`);
       });
     });

@@ -1007,11 +1007,11 @@ export class DiscoveryCoordinator {
     this.sessionsByKey.set(key, session);
     if (
       input.ensure_project &&
-      !isNoiseProjectDir(session.cwd, inspectGitRepoFast(session.cwd).isGit)
+      !isNoiseProjectDir(session.cwd, (await inspectGitRepoFast(session.cwd)).isGit)
     ) {
       // Internal/noise directories (CLI tool roots, home, temp, app dirs) must
       // never be minted as project rows by an archive import.
-      ensureProjectForDir(this.db, session.cwd);
+      await ensureProjectForDir(this.db, session.cwd);
     }
     const imported = upsertObservedThread(this.db, {
       runtime: session.runtime,
@@ -1092,7 +1092,7 @@ export class DiscoveryCoordinator {
     const prompt = input.prompt.trim();
 
     if (mode === "worktree_fork") {
-      if (!isGitRepo(thread.workdir)) {
+      if (!(await isGitRepo(thread.workdir))) {
         return {
           ok: false,
           status: 400,

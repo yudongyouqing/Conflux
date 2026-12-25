@@ -71,7 +71,7 @@ export function createServerContext(
     return sendError(reply, httpError(status, message), status);
   }
 
-  function write<T>(op: () => T): Promise<T> {
+  function write<T>(op: () => T | Promise<T>): Promise<T> {
     return retryOnBusy(db, op, { budgetMs: BUSY_TIMEOUT_MS });
   }
 

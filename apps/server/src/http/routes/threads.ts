@@ -1312,7 +1312,7 @@ export function registerThreadRoutes(
       if (scope !== "uncommitted") {
         const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
         return reply.send(
-          getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
+          await getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
         );
       }
       const force = req.query.refresh === "1" || req.query.refresh === "true";
@@ -1326,7 +1326,7 @@ export function registerThreadRoutes(
           return reply.send(cached.payload);
         }
       }
-      const payload = getGitStatus(thread.workdir, thread.base_branch);
+      const payload = await getGitStatus(thread.workdir, thread.base_branch);
       if (gitStatusCache.size >= GIT_STATUS_CACHE_MAX_ENTRIES && !gitStatusCache.has(cacheKey)) {
         const oldestKey = gitStatusCache.keys().next().value;
         if (oldestKey !== undefined) gitStatusCache.delete(oldestKey);
@@ -1346,7 +1346,7 @@ export function registerThreadRoutes(
         rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
       const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
       return reply.send(
-        getGitDiff(thread.workdir, req.query.path ?? null, {
+        await getGitDiff(thread.workdir, req.query.path ?? null, {
           scope,
           baseBranch: thread.base_branch,
           agentFiles,
@@ -1387,7 +1387,7 @@ export function registerThreadRoutes(
     const project = thread.project_id ? getProject(db, thread.project_id) : null;
     if (!project) return sendHttpError(reply, 400, "找不到所属项目目录");
     const targetBranch = thread.base_branch || project.default_branch || "main";
-    const result = mergeWorktreeBack(
+    const result = await mergeWorktreeBack(
       project.root_path,
       thread.worktree_path,
       thread.worktree_branch,
@@ -1411,7 +1411,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const status = stageGitFiles(thread.workdir, req.body?.paths ?? null, Boolean(req.body?.staged));
+      const status = await stageGitFiles(thread.workdir, req.body?.paths ?? null, Boolean(req.body?.staged));
       invalidateGitStatusCache(thread.workdir);
       publishLiveEvent({
         type: "git.dirty",
@@ -1428,7 +1428,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
+      const result = await stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1447,7 +1447,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = revertGitHunk(thread.workdir, req.body?.patch ?? "");
+      const result = await revertGitHunk(thread.workdir, req.body?.patch ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1466,7 +1466,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = revertGitFile(thread.workdir, req.body?.path ?? "");
+      const result = await revertGitFile(thread.workdir, req.body?.path ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1485,7 +1485,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = commitGitChanges(thread.workdir, req.body?.message ?? "");
+      const result = await commitGitChanges(thread.workdir, req.body?.message ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1502,7 +1502,7 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string } }>("/threads/:id/git/push", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const result = pushGitBranch(thread.workdir);
+    const result = await pushGitBranch(thread.workdir);
     invalidateGitStatusCache(thread.workdir);
     return reply.send(result);
   });
@@ -1557,9 +1557,9 @@ export function registerThreadRoutes(
     if (req.query.number) {
       if (!/^[1-9]\d*$/.test(req.query.number)) return sendHttpError(reply, 400, "无效的 PR 编号");
       // Browsing another PR must never change the current thread's PR association.
-      return reply.send(getPrDetail(thread.workdir, null, undefined, Number(req.query.number)));
+      return reply.send(await getPrDetail(thread.workdir, null, undefined, Number(req.query.number)));
     }
-    const detail = getPrDetail(thread.workdir, thread.worktree_branch);
+    const detail = await getPrDetail(thread.workdir, thread.worktree_branch);
     if (detail.pr?.url && detail.pr.url !== thread.pr_url) {
       updateThread(db, thread.id, { pr_url: detail.pr.url });
     }
@@ -1572,13 +1572,13 @@ export function registerThreadRoutes(
   }>("/threads/:id/git/pr", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const branch = thread.worktree_branch || getCurrentBranch(thread.workdir);
+    const branch = thread.worktree_branch || (await getCurrentBranch(thread.workdir));
     if (!branch) {
       return sendHttpError(reply, 400, "当前工作区不在有效的 Git 分支上，无法创建 PR");
     }
     const project = thread.project_id ? getProject(db, thread.project_id) : null;
     const targetBranch = thread.base_branch || project?.default_branch || "main";
-    const result = createWorktreePr(thread.workdir, branch, targetBranch, req.body ?? {});
+    const result = await createWorktreePr(thread.workdir, branch, targetBranch, req.body ?? {});
     if (result.ok && result.pr_url) {
       const updated = updateThread(db, thread.id, { pr_url: result.pr_url });
       if (updated) {
@@ -1618,14 +1618,14 @@ export function registerThreadRoutes(
     // dirtiness refuses the same way so the UI can offer the force escape.
     if (wantsCleanup && req.body?.force !== true) {
       try {
-        const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path!);
+        const dirtyCount = await countWorktreeDirtyFiles(thread.worktree_path!);
         if (dirtyCount > 0) return sendWorktreeDirty(reply, dirtyCount);
       } catch (err) {
         if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
         throw err;
       }
     }
-    let result = mergeGitPr(thread.workdir, {
+    let result = await mergeGitPr(thread.workdir, {
       method: req.body?.method ?? "squash",
       deleteBranch: Boolean(thread.worktree_path),
     });
@@ -1641,7 +1641,7 @@ export function registerThreadRoutes(
         let retained: string | null = null;
         if (req.body?.force !== true) {
           try {
-            const newlyDirty = countWorktreeDirtyFiles(thread.worktree_path!);
+            const newlyDirty = await countWorktreeDirtyFiles(thread.worktree_path!);
             if (newlyDirty > 0) retained = `Worktree 有 ${newlyDirty} 个文件未提交，已保留 Worktree`;
           } catch {
             retained = "Worktree 状态无法确认，已保留 Worktree";

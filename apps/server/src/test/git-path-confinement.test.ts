@@ -46,8 +46,8 @@ function makeTempGitRepo(): { repoDir: string; cleanup: () => void } {
   };
 }
 
-function assertRejected400(fn: () => unknown, label: string): void {
-  assert.throws(
+function assertRejected400(fn: () => Promise<unknown>, label: string): Promise<void> {
+  return assert.rejects(
     fn,
     (err: { statusCode?: number }) => err.statusCode === 400,
     `${label} must be rejected with 400`,
@@ -125,7 +125,7 @@ test("classifyRealpath separates inside, verified escape, and unverifiable paths
   }
 });
 
-test("cross-drive and absolute paths are rejected by stage, diff, and hunk patch guards", () => {
+test("cross-drive and absolute paths are rejected by stage, diff, and hunk patch guards", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     const evilPaths = [
@@ -139,15 +139,15 @@ test("cross-drive and absolute paths are rejected by stage, diff, and hunk patch
       ":(exclude)src/app.ts",
     ];
     for (const p of evilPaths) {
-      assertRejected400(() => stageGitFiles(repoDir, [p], true), `stageGitFiles ${p}`);
-      assertRejected400(() => getGitDiff(repoDir, p), `getGitDiff ${p}`);
-      assertRejected400(() => revertGitFile(repoDir, p), `revertGitFile ${p}`);
+      await assertRejected400(() => stageGitFiles(repoDir, [p], true), `stageGitFiles ${p}`);
+      await assertRejected400(() => getGitDiff(repoDir, p), `getGitDiff ${p}`);
+      await assertRejected400(() => revertGitFile(repoDir, p), `revertGitFile ${p}`);
     }
 
     // Even an absolute path pointing INSIDE the workdir is refused: the git
     // review API takes repo-relative paths only. This is a deliberate
     // tightening — an absolute path was never a legitimate input here.
-    assertRejected400(
+    await assertRejected400(
       () => getGitDiff(repoDir, join(repoDir, "src", "app.ts")),
       "absolute-inside path",
     );
@@ -156,13 +156,13 @@ test("cross-drive and absolute paths are rejected by stage, diff, and hunk patch
     for (const target of evilPatchTargets) {
       const patch = `--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n-a\n+b\n`;
       const unprefixed = `--- ${target}\n+++ ${target}\n@@ -1 +1 @@\n-a\n+b\n`;
-      assertRejected400(() => stageGitHunk(repoDir, patch), `stageGitHunk ${target}`);
-      assertRejected400(() => stageGitHunk(repoDir, unprefixed), `stageGitHunk unprefixed ${target}`);
-      assertRejected400(() => revertGitHunk(repoDir, unprefixed), `revertGitHunk ${target}`);
+      await assertRejected400(() => stageGitHunk(repoDir, patch), `stageGitHunk ${target}`);
+      await assertRejected400(() => stageGitHunk(repoDir, unprefixed), `stageGitHunk unprefixed ${target}`);
+      await assertRejected400(() => revertGitHunk(repoDir, unprefixed), `revertGitHunk ${target}`);
     }
 
     // A syntactically valid hunk on a real in-repo file still applies cleanly.
-    const ok = stageGitHunk(
+    const ok = await stageGitHunk(
       repoDir,
       "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-export const answer = 42;\n+export const answer = 43;\n",
       false,
@@ -173,7 +173,7 @@ test("cross-drive and absolute paths are rejected by stage, diff, and hunk patch
   }
 });
 
-test("legitimate nested paths including spaces and Unicode still stage and diff cleanly", () => {
+test("legitimate nested paths including spaces and Unicode still stage and diff cleanly", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     mkdirSync(join(repoDir, "dir with space"), { recursive: true });
@@ -181,7 +181,7 @@ test("legitimate nested paths including spaces and Unicode still stage and diff 
     writeFileSync(join(repoDir, ".config"), "dotfile\n", "utf8");
     writeFileSync(join(repoDir, "foo..bar.md"), "dots inside\n", "utf8");
 
-    const staged = stageGitFiles(
+    const staged = await stageGitFiles(
       repoDir,
       ["dir with space/中文 文件.md", ".config", "foo..bar.md"],
       true,
@@ -190,17 +190,17 @@ test("legitimate nested paths including spaces and Unicode still stage and diff 
     assert.ok(staged.files.some((f) => f.path === ".config" && f.staged));
     assert.ok(staged.files.some((f) => f.path === "foo..bar.md" && f.staged));
 
-    const diff = getGitDiff(repoDir, "dir with space/中文 文件.md");
+    const diff = await getGitDiff(repoDir, "dir with space/中文 文件.md");
     assert.ok(diff.diff.includes("+你好"), `untracked preview must include content: ${diff.diff}`);
 
     // Exact boundary: the ".."-prefixed name keeps the long-standing rejection.
-    assertRejected400(() => stageGitFiles(repoDir, ["..config"], true), "..config");
+    await assertRejected400(() => stageGitFiles(repoDir, ["..config"], true), "..config");
   } finally {
     cleanup();
   }
 });
 
-test("agent review scope drops Windows-style absolute paths even when they resolve inside on POSIX", () => {
+test("agent review scope drops Windows-style absolute paths even when they resolve inside on POSIX", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     // On POSIX, "D:/secret.txt" is a legal in-repo path; the guard must still
@@ -213,7 +213,7 @@ test("agent review scope drops Windows-style absolute paths even when they resol
       writeFileSync(join(repoDir, "D:", "secret.txt"), "cross-drive-content\n", "utf8");
     }
 
-    const status = getGitStatus(repoDir, null, {
+    const status = await getGitStatus(repoDir, null, {
       scope: "agent",
       agentFiles: ["D:/secret.txt", "d:\\secret.txt", "src/app.ts"],
     });
@@ -222,7 +222,7 @@ test("agent review scope drops Windows-style absolute paths even when they resol
       assert.ok(!/secret/i.test(f.path), `agent scope must drop absolute path: ${f.path}`);
     }
 
-    const agentDiff = getGitDiff(repoDir, null, {
+    const agentDiff = await getGitDiff(repoDir, null, {
       scope: "agent",
       agentFiles: ["D:/secret.txt", "d:\\secret.txt"],
     });
@@ -233,7 +233,7 @@ test("agent review scope drops Windows-style absolute paths even when they resol
   }
 });
 
-test("symlinks pointing outside the repo never leak content through diff previews", () => {
+test("symlinks pointing outside the repo never leak content through diff previews", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   const outsideDir = mkdtempSync(join(tmpdir(), "conflux-git-outside-"));
   try {
@@ -244,24 +244,24 @@ test("symlinks pointing outside the repo never leak content through diff preview
     symlinkSync(join(outsideDir, "sub"), join(repoDir, "leak-dir"), "dir");
 
     // Untracked line counting must not read through an escaping symlink.
-    const status = getGitStatus(repoDir);
+    const status = await getGitStatus(repoDir);
     const link = status.files.find((f) => f.path.replace(/\\/g, "/") === "leak-link.txt");
     assert.ok(link, "untracked symlink appears in status");
     assert.equal(link?.additions, undefined, "must not count lines of the out-of-repo target");
 
     // Full-repo untracked previews must stay free of the secret content.
-    const allDiff = getGitDiff(repoDir);
+    const allDiff = await getGitDiff(repoDir);
     assert.ok(!allDiff.diff.includes("TOP_SECRET_OUTSIDE"), `diff leaked: ${allDiff.diff}`);
     assert.ok(!allDiff.diff.includes("OUTSIDE_INNER"), `diff leaked: ${allDiff.diff}`);
 
     // Direct diff requests on escaping symlinks are rejected with 400.
-    assertRejected400(() => getGitDiff(repoDir, "leak-link.txt"), "file symlink");
-    assertRejected400(() => getGitDiff(repoDir, "leak-dir/inner.txt"), "mid-path dir symlink");
+    await assertRejected400(() => getGitDiff(repoDir, "leak-link.txt"), "file symlink");
+    await assertRejected400(() => getGitDiff(repoDir, "leak-dir/inner.txt"), "mid-path dir symlink");
 
     // A symlink whose target stays inside the repo still previews normally.
     writeFileSync(join(repoDir, "real.txt"), "inside-content\n", "utf8");
     symlinkSync(join(repoDir, "real.txt"), join(repoDir, "in-link.txt"), "file");
-    const inDiff = getGitDiff(repoDir, "in-link.txt");
+    const inDiff = await getGitDiff(repoDir, "in-link.txt");
     assert.ok(inDiff.diff.includes("+inside-content"), `in-repo symlink preview: ${inDiff.diff}`);
   } finally {
     cleanup();
@@ -269,11 +269,11 @@ test("symlinks pointing outside the repo never leak content through diff preview
   }
 });
 
-test("diffing a deleted tracked file keeps working (missing paths are not symlink escapes)", () => {
+test("diffing a deleted tracked file keeps working (missing paths are not symlink escapes)", async () => {
   const { repoDir, cleanup } = makeTempGitRepo();
   try {
     rmSync(join(repoDir, "src", "app.ts"));
-    const diff = getGitDiff(repoDir, "src/app.ts");
+    const diff = await getGitDiff(repoDir, "src/app.ts");
     assert.ok(diff.diff.includes("-export const answer = 42;"), `deletion diff: ${diff.diff}`);
   } finally {
     cleanup();

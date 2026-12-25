@@ -3442,7 +3442,7 @@ test("executor reverts codex turns natively, rolls checkpoints back through thre
 
     // Checkpoint rollback restores working-tree files from the Git snapshot AND
     // also reverts Codex's persisted dialogue via thread/revert.
-    const snap = createInvisibleCheckpoint(repo.dir, thread.id, claimed.id);
+    const snap = await createInvisibleCheckpoint(repo.dir, thread.id, claimed.id);
     assert.ok(snap, "git checkpoint created");
     writeFileSync(join(repo.dir, "hello.txt"), "dirty-after-checkpoint\n", "utf8");
     const cp = recordThreadCheckpoint(db, {

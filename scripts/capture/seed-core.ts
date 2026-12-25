@@ -63,7 +63,7 @@ async function seed(home: string) {
   const db = openDb(resolveConfig("global", home));
   const isShowcase = process.argv.includes("--showcase");
   const nowIso = new Date().toISOString();
-  const addThread = (
+  const addThread = async (
     id: string,
     name: string,
     dir: string,
@@ -76,7 +76,7 @@ async function seed(home: string) {
     return insertThread(db, {
       id,
       name,
-      project_id: isRemote ? null : ensureProjectForDir(db, workdir)!.id,
+      project_id: isRemote ? null : (await ensureProjectForDir(db, workdir))!.id,
       workdir,
       kind: "external",
       runtime,
@@ -91,7 +91,7 @@ async function seed(home: string) {
       seedShowcaseGitRepo(confluxDir);
     }
 
-    const conflux = addThread(
+    const conflux = await addThread(
       "cap-claude-conflux",
       "Conflux · Core",
       "Conflux",
@@ -106,7 +106,7 @@ async function seed(home: string) {
           }
         : {},
     );
-    const voice = addThread(
+    const voice = await addThread(
       "cap-claude-voice",
       "Conflux · Web UI",
       isShowcase ? "Conflux" : "voice-agent",
@@ -119,7 +119,7 @@ async function seed(home: string) {
           }
         : {},
     );
-    const mica = addThread(
+    const mica = await addThread(
       "cap-codex-mica",
       "Mica Terminal",
       isShowcase ? "mica" : "winGhostty",
@@ -133,7 +133,7 @@ async function seed(home: string) {
           }
         : {},
     );
-    const remoteNode = addThread(
+    const remoteNode = await addThread(
       "cap-agent-recall",
       "macOS Release Runner",
       isShowcase ? "Conflux" : "AgentRecall",
@@ -226,8 +226,8 @@ async function seed(home: string) {
     }
     if (process.argv.includes("--chat-first")) {
       // External threads receive messages in the MCP inbox without launching a CLI.
-      addThread("cap-chat-first", "验收会话", "smoke-room", "codex");
-      addThread("cap-chat-twin", "验收会话", "smoke-room", "codex");
+      await addThread("cap-chat-first", "验收会话", "smoke-room", "codex");
+      await addThread("cap-chat-twin", "验收会话", "smoke-room", "codex");
     }
     console.log("seeded", home);
   } finally {

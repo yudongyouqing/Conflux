@@ -82,10 +82,10 @@ export function findProjectByPath(db: DB, rootPath: string): Project | null {
   return null;
 }
 
-export function createProject(
+export async function createProject(
   db: DB,
   input: { root_path: string; name?: string },
-): Project {
+): Promise<Project> {
   const trimmed = input.root_path?.trim();
   if (!trimmed) {
     throw Object.assign(new Error("root_path is required"), { statusCode: 400 });
@@ -97,8 +97,8 @@ export function createProject(
 
   const existing = findProjectByPath(db, absPath);
   if (existing) {
-    const isGit = isGitRepo(absPath);
-    const defaultBranch = isGit ? getDefaultBranch(absPath) : null;
+    const isGit = await isGitRepo(absPath);
+    const defaultBranch = isGit ? await getDefaultBranch(absPath) : null;
     const nextName = input.name?.trim() || existing.name;
     db.prepare(
       `UPDATE projects SET name = ?, default_branch = ?, is_git_repo = ?, updated_at = ? WHERE id = ?`,
@@ -107,8 +107,8 @@ export function createProject(
     return getProject(db, existing.id)!;
   }
 
-  const isGit = isGitRepo(absPath);
-  const defaultBranch = isGit ? getDefaultBranch(absPath) : null;
+  const isGit = await isGitRepo(absPath);
+  const defaultBranch = isGit ? await getDefaultBranch(absPath) : null;
   const name = input.name?.trim() || basename(absPath) || absPath;
   const now = nowIso();
   const res = db
@@ -152,7 +152,10 @@ export function findExistingProjectForDir(db: DB, dir: string | null | undefined
  * Find or automatically create a Project for an external MCP session's project_dir.
  * Returns null when the directory does not exist on disk.
  */
-export function ensureProjectForDir(db: DB, dir: string | null | undefined): Project | null {
+export async function ensureProjectForDir(
+  db: DB,
+  dir: string | null | undefined,
+): Promise<Project | null> {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
   const existing = findExistingProjectForDir(db, abs);
@@ -381,7 +384,7 @@ function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
  * without spawning `git`; only an unparseable HEAD layout in a real repo falls
  * back to one bounded `getDefaultBranch` subprocess, whose result is cached too.
  */
-export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
+export async function inspectGitRepoFast(absPath: string): Promise<GitRepoInspectResult> {
   const key = normalizePathKey(absPath);
   const now = Date.now();
   const cached = gitInspectCache.get(key);
@@ -390,7 +393,7 @@ export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
   }
   let result = inspectGitRepoFs(absPath);
   if (result.isGit && result.defaultBranch === null) {
-    const fallback = getDefaultBranch(absPath);
+    const fallback = await getDefaultBranch(absPath);
     if (fallback) result = { isGit: true, defaultBranch: fallback };
   }
   if (gitInspectCache.size >= GIT_INSPECT_MAX_ENTRIES && !gitInspectCache.has(key)) {
@@ -459,10 +462,10 @@ export interface ProjectDiscoverySessionSource {
  * observed/managed threads in SQLite, and scanner-discovered local sessions.
  * Noise and non-existent directories are omitted unless already registered.
  */
-export function discoverProjectCandidates(
+export async function discoverProjectCandidates(
   db: DB,
   discoveredSessions: ProjectDiscoverySessionSource[] = [],
-): DiscoveredProjectCandidate[] {
+): Promise<DiscoveredProjectCandidate[]> {
   const now = Date.now();
   const byKey = new Map<
     string,
@@ -480,10 +483,10 @@ export function discoverProjectCandidates(
     }
   >();
 
-  const ensureEntry = (
+  const ensureEntry = async (
     rawPath: string,
     registered?: Project | null,
-  ): ReturnType<typeof byKey.get> => {
+  ): Promise<ReturnType<typeof byKey.get>> => {
     const cleaned = stripConfluxWorktreeSuffix(rawPath.trim());
     if (!cleaned) return undefined;
     const absPath = resolve(cleaned);
@@ -511,7 +514,7 @@ export function discoverProjectCandidates(
       isGit = registered.is_git_repo;
       defaultBranch = registered.default_branch;
     } else {
-      const inspected = inspectGitRepoFast(absPath);
+      const inspected = await inspectGitRepoFast(absPath);
       isGit = inspected.isGit;
       defaultBranch = inspected.defaultBranch;
     }
@@ -535,7 +538,7 @@ export function discoverProjectCandidates(
   };
 
   for (const project of listProjects(db)) {
-    ensureEntry(project.root_path, project);
+    await ensureEntry(project.root_path, project);
   }
 
   // Pull existing local threads from DB for runtime + recency signals.
@@ -548,7 +551,7 @@ export function discoverProjectCandidates(
     .all() as Array<{ workdir: string; runtime: RuntimeId; ts: string }>;
 
   for (const row of threadRows) {
-    const entry = ensureEntry(row.workdir);
+    const entry = await ensureEntry(row.workdir);
     if (!entry) continue;
     entry.runtimes.add(row.runtime);
     const ts = Date.parse(row.ts) || 0;
@@ -561,7 +564,7 @@ export function discoverProjectCandidates(
   // Aggregate scanner-discovered local sessions (importable session counts).
   for (const session of discoveredSessions) {
     if (!session.cwd?.trim()) continue;
-    const entry = ensureEntry(session.cwd);
+    const entry = await ensureEntry(session.cwd);
     if (!entry) continue;
     entry.runtimes.add(session.runtime);
     entry.session_count += 1;

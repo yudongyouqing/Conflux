@@ -289,7 +289,7 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
         claimedHost = sourceIp;
       }
     }
-    const peerId = ensureMcpThread(db, {
+    const peerId = await ensureMcpThread(db, {
       id: threadId,
       external_session_id: requestedId,
       host: claimedHost,
@@ -305,7 +305,7 @@ export function registerMcpHttpRoutes(app: FastifyInstance, ctx: ServerContext):
     // delegation tools spawn workers on the owning executor — critical when
     // several servers live in one process (tests, tooling). Same reasoning
     // for the ToolRegistry: /mcp tool invocations audit into this server's db.
-    const server = createMcpServer(
+    const server = await createMcpServer(
       db,
       peerId,
       { allowMicaEnv: false },
