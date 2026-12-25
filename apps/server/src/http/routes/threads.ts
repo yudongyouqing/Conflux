@@ -1862,12 +1862,12 @@ export function registerThreadRoutes(
     };
   }>("/threads/archive", async (req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    if (!coordinator) return reply.send({ sessions: [] });
+    if (!coordinator) return reply.send({ sessions: [], has_more: false });
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const days = req.query.days ? Number(req.query.days) : undefined;
     const includeRecent =
       req.query.include_recent === "1" || req.query.include_recent === "true";
-    const sessions = coordinator.searchArchivedSessions(
+    const result = await coordinator.searchArchivedSessionsPage(
       req.query.q ?? "",
       req.query.runtime,
       Number.isFinite(limit) ? limit : 50,
@@ -1878,7 +1878,7 @@ export function registerThreadRoutes(
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
-    return reply.send({ sessions });
+    return reply.send({ sessions: result.sessions, has_more: result.has_more });
   });
 
   app.post<{
@@ -1889,7 +1889,7 @@ export function registerThreadRoutes(
     if (!req.body?.external_session_id?.trim()) {
       return sendHttpError(reply, 400, "external_session_id is required");
     }
-    const thread = coordinator.importArchivedSession({
+    const thread = await coordinator.importArchivedSession({
       runtime: req.body.runtime,
       external_session_id: req.body.external_session_id.trim(),
       ensure_project: Boolean(req.body.ensure_project),
