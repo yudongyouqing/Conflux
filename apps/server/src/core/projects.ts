@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
   DiscoveredProjectCandidate,
@@ -57,11 +57,19 @@ export function invalidateProjectCache(db: DB): void {
   projectIndexCache.delete(db);
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 function getNormalizedProjects(db: DB): NormalizedProjectEntry[] {
   let entries = projectIndexCache.get(db);
   if (!entries) {
     entries = listProjects(db).map((project) => {
-      const normRoot = normalizePathKey(project.root_path);
+      const normRoot = normalizePathKey(safeRealpath(project.root_path));
       return {
         project,
         normRoot,
@@ -75,7 +83,7 @@ function getNormalizedProjects(db: DB): NormalizedProjectEntry[] {
 }
 
 export function findProjectByPath(db: DB, rootPath: string): Project | null {
-  const target = normalizePathKey(rootPath);
+  const target = normalizePathKey(safeRealpath(rootPath));
   for (const entry of getNormalizedProjects(db)) {
     if (entry.normRoot === target) return entry.project;
   }
@@ -128,28 +136,40 @@ export async function createProject(
 }
 
 /**
- * Find an already-registered Project matching this directory (exact path or a
- * subdir of a project root) WITHOUT creating one. Used by passive discovery:
- * observed external sessions must never mint junk project rows.
+ * Find an already-registered Project matching this directory (exact path,
+ * subdir of a project root, or git linked worktree of a registered repo)
+ * WITHOUT creating one. Used by passive discovery and external MCP/hook
+ * registration so observed/hook sessions never mint junk project rows.
  */
 export function findExistingProjectForDir(db: DB, dir: string | null | undefined): Project | null {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
-  const norm = normalizePathKey(abs);
   const entries = getNormalizedProjects(db);
-  for (const entry of entries) {
-    if (entry.normRoot === norm) return entry.project;
-  }
-  for (const entry of entries) {
-    if (norm.startsWith(entry.normPrefixSlash) || norm.startsWith(entry.normPrefixBackslash)) {
-      return entry.project;
+  const matchNormalized = (candidate: string): Project | null => {
+    const norm = normalizePathKey(safeRealpath(candidate));
+    for (const entry of entries) {
+      if (entry.normRoot === norm) return entry.project;
     }
+    for (const entry of entries) {
+      if (norm.startsWith(entry.normPrefixSlash) || norm.startsWith(entry.normPrefixBackslash)) {
+        return entry.project;
+      }
+    }
+    return null;
+  };
+  const direct = matchNormalized(abs);
+  if (direct) return direct;
+  const canonical = resolveCanonicalProjectRoot(abs);
+  if (canonical !== abs) {
+    return matchNormalized(canonical);
   }
   return null;
 }
 
 /**
- * Find or automatically create a Project for an external MCP session's project_dir.
+ * Find or create a Project for an explicit user action (new thread or explicit
+ * archive import). Git linked worktrees are normalized back to their main
+ * repository root so temporary worktrees never mint standalone project rows.
  * Returns null when the directory does not exist on disk.
  */
 export async function ensureProjectForDir(
@@ -160,8 +180,11 @@ export async function ensureProjectForDir(
   const abs = resolve(dir.trim());
   const existing = findExistingProjectForDir(db, abs);
   if (existing) return existing;
-  if (!existsSync(abs) || !statSync(abs).isDirectory()) return null;
-  return createProject(db, { root_path: abs });
+  const canonical = resolveCanonicalProjectRoot(abs);
+  const target =
+    existsSync(canonical) && statSync(canonical).isDirectory() ? canonical : abs;
+  if (!existsSync(target) || !statSync(target).isDirectory()) return null;
+  return createProject(db, { root_path: target });
 }
 
 export function deleteProject(db: DB, id: number): boolean {
@@ -404,12 +427,43 @@ export async function inspectGitRepoFast(absPath: string): Promise<GitRepoInspec
   return result;
 }
 
-function stripConfluxWorktreeSuffix(dirPath: string): string {
-  const idx = dirPath.indexOf(".conflux-worktrees");
-  if (idx > 0) {
-    return dirPath.slice(0, idx).replace(/[\\/]+$/, "");
+function stripWorktreeSuffix(dirPath: string): string {
+  const match = dirPath.match(/[\\/]\.(?:conflux-worktrees|worktrees)(?:[\\/]|$)/i);
+  if (match && typeof match.index === "number" && match.index > 0) {
+    return dirPath.slice(0, match.index).replace(/[\\/]+$/, "");
   }
   return dirPath;
+}
+
+/**
+ * Resolve a directory that lives inside a git linked worktree back to its main
+ * repository root using pure filesystem reads (`.git` gitfile -> `commondir`),
+ * falling back to stripping `.worktrees` / `.conflux-worktrees` path segments.
+ * Submodules (which lack `commondir`) and regular repos are returned unchanged.
+ */
+export function resolveCanonicalProjectRoot(dirPath: string): string {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return trimmed;
+  let dir = resolve(trimmed);
+  for (;;) {
+    const gitDir = resolveLocalGitDir(dir);
+    if (gitDir) {
+      const common = readUtf8Safe(join(gitDir, "commondir"))?.trim();
+      if (common) {
+        const commonGitDir = resolve(gitDir, common);
+        if (basename(commonGitDir).toLowerCase() === ".git") {
+          const mainRoot = dirname(commonGitDir);
+          if (mainRoot && mainRoot !== commonGitDir) return mainRoot;
+        }
+      }
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const stripped = stripWorktreeSuffix(resolve(trimmed));
+  return stripped || resolve(trimmed);
 }
 
 /** Identify non-project system / dot / temp directories to keep discovery clean. */
@@ -487,7 +541,7 @@ export async function discoverProjectCandidates(
     rawPath: string,
     registered?: Project | null,
   ): Promise<ReturnType<typeof byKey.get>> => {
-    const cleaned = stripConfluxWorktreeSuffix(rawPath.trim());
+    const cleaned = resolveCanonicalProjectRoot(rawPath.trim());
     if (!cleaned) return undefined;
     const absPath = resolve(cleaned);
     const key = normalizePathKey(absPath);
