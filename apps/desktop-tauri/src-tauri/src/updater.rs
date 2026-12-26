@@ -1,21 +1,8 @@
-//! Desktop auto-updater (single-channel Stable via GitHub Releases `latest.json`).
-//!
-//! All updater state lives in the managed [`UpdaterState`] so the webview only
-//! ever talks to the three Tauri commands through `window.confluxDesktop.updater`
-//! — the strict Webview CSP never needs to reach GitHub directly (Rust owns the
-//! HTTP + Ed25519 minisign verification inside `tauri-plugin-updater`).
-//!
-//! Windows NSIS in-place upgrades additionally require the bundled Node server
-//! to be terminated before the installer replaces files: `better_sqlite3.node`
-//! and the SQLite WAL files stay exclusively locked otherwise (see
-//! [`install_update_with_server_shutdown`]).
-
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const UPDATER_STATUS_EVENT: &str = "conflux://updater-status";
 
-/// Lifecycle of the updater as surfaced to the webview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UpdaterStatus {
     #[default]
@@ -44,8 +31,6 @@ impl UpdaterStatus {
     }
 }
 
-/// Metadata of a pending update; kept separate from the live plugin handle so
-/// snapshots stay cheap, clonable, and unit-testable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingUpdateMeta {
     pub version: String,
@@ -54,9 +39,6 @@ pub struct PendingUpdateMeta {
     pub body: Option<String>,
 }
 
-/// Serializable status snapshot returned by `updater_get_status` and emitted
-/// with every `conflux://updater-status` event. Serialized camelCase to match
-/// the webview-side `UpdaterSnapshot` contract.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdaterSnapshot {
@@ -76,8 +58,6 @@ pub struct UpdaterSnapshot {
     pub error: Option<String>,
 }
 
-/// Mutable updater status; guarded by a std mutex that is only ever locked in
-/// synchronous sections (never held across `.await` points).
 #[derive(Debug, Default)]
 pub struct UpdaterInner {
     pub status: UpdaterStatus,
@@ -151,8 +131,7 @@ impl UpdaterInner {
     }
 }
 
-/// Download progress as a rounded percentage (0–100); `None` while the total
-/// payload size is still unknown so the UI can show an indeterminate bar.
+// Download progress as a rounded percentage (0–100); `None` while the total
 pub fn download_progress_percent(downloaded: u64, total: Option<u64>) -> Option<u32> {
     let total = total?;
     if total == 0 {
@@ -162,18 +141,7 @@ pub fn download_progress_percent(downloaded: u64, total: Option<u64>) -> Option<
     Some(pct.clamp(0.0, 100.0).round() as u32)
 }
 
-/// Drive the final install phase: the bundled Node server MUST terminate
-/// before the updater touches installed files, otherwise the Windows NSIS
-/// installer fails on the exclusively locked `better_sqlite3.node` and SQLite
-/// WAL files held by the running server child process.
-///
-/// When `install` fails after the server was stopped, `restart_server` brings
-/// the local backend back so the shell is never left alive with a dead server;
-/// a failed recovery appends its own diagnostic to the surfaced error instead
-/// of masking the install failure.
-///
-/// Kept as a standalone (closure-injected) function so ordering is unit-tested
-/// without spawning a real installer.
+// Drive the final install phase: the bundled Node server MUST terminate
 pub fn install_update_with_server_shutdown<S, D, R, F>(
     stop_server: S,
     install: D,
@@ -198,10 +166,6 @@ where
     }
 }
 
-/// Managed updater state: guarded status metadata, the live pending-update
-/// handle, the pre-install server-stop hook, and the install-failure server
-/// respawn hook (both capture the `AppHandle` to reach the managed server
-/// state).
 pub struct UpdaterState {
     pub current_version: String,
     inner: std::sync::Mutex<UpdaterInner>,
@@ -225,7 +189,7 @@ impl UpdaterState {
         }
     }
 
-    /// Lock the inner status, surviving an unrelated panic (poisoning).
+    // Lock the inner status, surviving an unrelated panic (poisoning).
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, UpdaterInner> {
         self.inner
             .lock()
@@ -242,23 +206,22 @@ impl UpdaterState {
         self.lock_inner().snapshot(&self.current_version)
     }
 
-    /// Stop the managed local Node server so installers can replace locked files.
+    // Stop the managed local Node server so installers can replace locked files.
     pub fn stop_managed_server(&self) {
         (self.stop_server)();
     }
 
-    /// Respawn the managed local Node server after a failed install (recovery).
+    // Respawn the managed local Node server after a failed install (recovery).
     pub fn restart_managed_server(&self) -> Result<(), String> {
         (self.restart_server)()
     }
 
-    /// Store a freshly checked update (metadata + live handle) for later install.
+    // Store a freshly checked update (metadata + live handle) for later install.
     pub fn store_pending(&self, update: Update) {
         *self.lock_pending_handle() = Some(update);
     }
 
-    /// Take the live pending-update handle for download/install; keeps the
-    /// metadata so status snapshots stay populated while it is in flight.
+    // Take the live pending-update handle for download/install; keeps the
     pub fn take_pending_handle(&self) -> Option<Update> {
         self.lock_pending_handle().take()
     }
@@ -267,9 +230,7 @@ impl UpdaterState {
         *self.lock_pending_handle() = Some(update);
     }
 
-    /// Fold a download chunk callback into the guarded status state. The plugin
-    /// reports the content length with every chunk; only the first wins so a
-    /// late `None` never erases a known total.
+    // Fold a download chunk callback into the guarded status state. The plugin
     pub fn record_download_chunk(&self, chunk_len: usize, total: Option<u64>) {
         let mut inner = self.lock_inner();
         if inner.total_bytes.is_none() {
@@ -302,7 +263,6 @@ pub async fn updater_check(app: AppHandle) -> Result<UpdaterSnapshot, String> {
     {
         let mut inner = state.lock_inner();
         if busy_status(&inner) {
-            // A check/download/install cycle is already in flight; never clobber it.
             return Ok(inner.snapshot(&state.current_version));
         }
         inner.begin_check();
@@ -357,8 +317,6 @@ pub async fn updater_download_and_install(app: AppHandle) -> Result<UpdaterSnaps
     };
     emit_status(&app, &state.snapshot());
 
-    // Download + minisign verification; stream progress into the managed state
-    // and out to the webview as conflux://updater-status events.
     let progress_app = app.clone();
     let download_result = update
         .download(
@@ -376,7 +334,6 @@ pub async fn updater_download_and_install(app: AppHandle) -> Result<UpdaterSnaps
     let bytes = match download_result {
         Ok(bytes) => bytes,
         Err(message) => {
-            // Restore the handle + metadata so the user can retry without re-checking.
             state.restore_pending_handle(update);
             let snapshot = {
                 let mut inner = state.lock_inner();
@@ -407,10 +364,6 @@ pub async fn updater_download_and_install(app: AppHandle) -> Result<UpdaterSnaps
         || state.restart_managed_server(),
     );
 
-    // The app exits inside install (Windows NSIS relaunches the installer) or
-    // restart (macOS/Linux); reaching this point means the install failed and
-    // the recovery hook already tried to bring the local server back —
-    // surface the error (plus any recovery diagnostic) so the UI can retry.
     state.restore_pending_handle(update);
     let snapshot = {
         let mut inner = state.lock_inner();
@@ -488,9 +441,7 @@ mod tests {
         assert_eq!(download_progress_percent(1, Some(3)), Some(33));
         assert_eq!(download_progress_percent(0, Some(0)), Some(0));
         assert_eq!(download_progress_percent(999, Some(0)), Some(0));
-        // Unknown total stays indeterminate instead of inventing a percentage.
         assert_eq!(download_progress_percent(999, None), None);
-        // Never exceed 100 even if the server misreports the content length.
         assert_eq!(download_progress_percent(300, Some(200)), Some(100));
     }
 
@@ -529,7 +480,6 @@ mod tests {
         assert_eq!(inner.status, UpdaterStatus::Error);
         assert_eq!(inner.error.as_deref(), Some("下载校验失败"));
 
-        // A fresh check clears the error and can land on up-to-date.
         inner.begin_check();
         assert_eq!(inner.error, None);
         inner.finish_check(None);
@@ -556,7 +506,6 @@ mod tests {
             },
         );
         assert!(result.is_ok());
-        // A successful install restarts the app and never invokes recovery.
         assert_eq!(
             *order.lock().unwrap(),
             vec!["stop-server", "install", "restart-app"]
@@ -581,7 +530,6 @@ mod tests {
                 Ok(())
             },
         );
-        // Successful recovery still surfaces the original install failure.
         assert_eq!(result.unwrap_err(), "installer exited with 0x2");
         assert_eq!(
             *order.lock().unwrap(),
@@ -600,7 +548,6 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("installer exited with 0x2"));
         assert!(err.contains("无法启动 Node.js 服务（node）：spawn 失败"));
-        // Both diagnostics appear in order, install error first.
         let install_at = err.find("installer exited").expect("install error present");
         let respawn_at = err
             .find("无法启动 Node.js 服务")

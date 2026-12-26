@@ -22,23 +22,10 @@ pub mod updater;
 
 const DEFAULT_PORT: u16 = 9527;
 const FALLBACK_PORTS: &[u16] = &[19527, 29527, 39527];
-/// Default bind host for the desktop-launched local server. Loopback keeps
-/// the unauthenticated local HTTP routes (command execution, settings reset)
-/// off the LAN; intentional cross-machine access opts in via `CONFLUX_HOST=0.0.0.0`.
 const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 const MIN_NODE_MAJOR_VERSION: u32 = 22;
-/// Cold-start readiness budget for spawning the local Node server.
-/// Early crashes still fail immediately via `try_wait()`, while 45s gives
-/// first-time Windows Defender scans of freshly staged `node_modules` enough
-/// headroom to finish cleanly instead of tripping a false 15s timeout.
 pub const COLD_START_TIMEOUT_SECS: u64 = 45;
-/// Total wall-clock budget (connect + request + response) for one `/healthz`
-/// identity probe against a candidate port, so a foreign or hung listener can
-/// never stall startup behind the port-selection scan.
 const HEALTHZ_PROBE_BUDGET_MS: u64 = 750;
-/// Hard cap on bytes buffered from one candidate `/healthz` response, so a
-/// noisy or malicious foreign server can neither balloon the probe nor keep
-/// it reading forever.
 const HEALTHZ_MAX_RESPONSE_BYTES: usize = 8 * 1024;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template.png");
@@ -50,17 +37,10 @@ pub enum NavigationDecision {
     Deny,
 }
 
-/// Grace window for the local Node server to run its POSIX signal handlers
-/// (close HTTP/SSE, settle agent runs, flush SQLite) before SIGKILL escalation.
 #[cfg(unix)]
 const GRACEFUL_STOP_BUDGET_MS: u64 = 2000;
-/// Bounded readiness budget for a respawned local server (updater recovery):
-/// far shorter than a cold start because caches and node_modules already
-/// exist, but with headroom for antivirus scans of the just-replaced install.
 const RESPAWN_READINESS_TIMEOUT_SECS: u64 = 15;
 
-/// Launch parameters of the desktop-owned local Node server, kept so the
-/// shell can respawn it when an updater install fails after stopping it.
 #[derive(Debug, Clone)]
 pub struct ServerLaunchSpec {
     pub node_bin: PathBuf,
@@ -72,11 +52,6 @@ pub struct ServerLaunchSpec {
     pub log_path: PathBuf,
 }
 
-/// Minimal Win32 Job Object FFI (zero new crates): the spawned Node server is
-/// assigned to a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the kernel
-/// terminates the entire tree — server plus agent CLI / prewarmed Claude /
-/// extension-host grandchildren — the moment our job handle closes, including
-/// when the desktop shell itself crashes or is killed.
 #[cfg(windows)]
 mod win32 {
     #![allow(non_snake_case, non_upper_case_globals)]
@@ -119,10 +94,6 @@ mod win32 {
     pub struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         pub BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
         pub IoInfo: IO_COUNTERS,
-        // The four trailing SIZE_T fields are part of the ABI: the kernel
-        // rejects SetInformationJobObject with ERROR_BAD_LENGTH when the
-        // structure is passed without them (112 vs the required 144 bytes
-        // on x64), silently disabling kill-on-close.
         pub ProcessMemoryLimit: usize,
         pub JobMemoryLimit: usize,
         pub PeakProcessMemoryUsed: usize,
@@ -142,18 +113,13 @@ mod win32 {
     }
 }
 
-/// Owned kill-on-close Job Object handle.
 #[cfg(windows)]
 struct JobHandle(win32::HANDLE);
 
-// Win32 job handles are process-wide (never thread-affined), so moving this
-// guard across threads is safe; CloseHandle from any thread triggers the
-// same kernel kill-on-close semantics.
 #[cfg(windows)]
 unsafe impl Send for JobHandle {}
 
-/// Report a Win32 job-FFI failure as a child-only termination degradation;
-/// one place so the support-triage message stays identical across call sites.
+// Report a Win32 job-FFI failure as a child-only termination degradation;
 #[cfg(windows)]
 fn report_job_degradation(api: &str) {
     report_degradation(&format!(
@@ -199,11 +165,8 @@ impl Drop for JobHandle {
     }
 }
 
-/// Minimal POSIX signal FFI (zero new crates) for whole-process-group stops.
 #[cfg(unix)]
 mod unix_ffi {
-    // Signal numbers are identical across the supported Unix targets (Linux
-    // and macOS); value 0 is the standard liveness-only probe.
     pub const SIGTERM: i32 = 15;
     pub const SIGKILL: i32 = 9;
 
@@ -212,10 +175,6 @@ mod unix_ffi {
     }
 }
 
-/// A child process tracked for full-tree termination: its own process group
-/// on Unix, a kill-on-close Job Object on Windows. `stop()` terminates the
-/// whole tree — gracefully where the platform supports it — and `Drop` runs
-/// the same path so an exiting or unwinding shell cannot leak the tree.
 pub struct TrackedChild {
     child: Child,
     #[cfg(windows)]
@@ -227,8 +186,6 @@ impl TrackedChild {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // Own process group: a signal to -pgid reaches the whole server
-            // tree (agent CLIs and workers inherit the group).
             unsafe { cmd.process_group(0) };
         }
         let child = cmd.spawn()?;
@@ -241,9 +198,7 @@ impl TrackedChild {
         })
     }
 
-    /// Put the freshly spawned child into a kill-on-close job so the entire
-    /// tree dies with the shell even on a hard crash. Degrades to child-only
-    /// termination if the Win32 calls fail (nested-job edge cases).
+    // Put the freshly spawned child into a kill-on-close job so the entire
     #[cfg(windows)]
     fn assign_kill_on_close_job(child: &Child) -> Option<JobHandle> {
         use std::os::windows::io::AsRawHandle;
@@ -264,8 +219,7 @@ impl TrackedChild {
         self.child.try_wait()
     }
 
-    /// Terminate the tracked process tree: graceful SIGTERM-to-group window
-    /// on Unix; kernel-level whole-tree reap via the job on Windows.
+    // Terminate the tracked process tree: graceful SIGTERM-to-group window
     pub fn stop(&mut self) {
         #[cfg(unix)]
         self.stop_unix();
@@ -273,22 +227,14 @@ impl TrackedChild {
         self.stop_windows();
     }
 
-    /// Unix: SIGTERM the process group so the Node server runs its shutdown
-    /// handlers (HTTP/SSE close, agent settle), then SIGKILL whatever is left.
-    /// If the direct child already exited on its own, the group may still
-    /// carry stray grandchildren (a server that crashed before reaping its
-    /// agent CLIs), so sweep the group before returning.
+    // Unix: SIGTERM the process group so the Node server runs its shutdown
     #[cfg(unix)]
     fn stop_unix(&mut self) {
         let pid = self.child.id() as i32;
         if self.child.try_wait().ok().flatten().is_some() {
-            // The pgid stays reserved while any group member lives, so this
-            // can never hit an unrelated recycled pid; an empty group just
-            // returns ESRCH.
             unsafe { unix_ffi::kill(-pid, unix_ffi::SIGKILL) };
             return;
         }
-        // Negative pid addresses the whole process group created at spawn.
         unsafe { unix_ffi::kill(-pid, unix_ffi::SIGTERM) };
         let deadline = Instant::now() + Duration::from_millis(GRACEFUL_STOP_BUDGET_MS);
         while Instant::now() < deadline {
@@ -301,17 +247,12 @@ impl TrackedChild {
         let _ = self.child.wait();
     }
 
-    /// Windows: TerminateProcess-style kills never reach Node's POSIX signal
-    /// handlers, so there is no graceful signal window here — closing the
-    /// kill-on-close job handle makes the kernel reap the entire tree
-    /// atomically (server + grandchildren), which is what actually prevents
-    /// orphaned agent CLIs and exclusively locked SQLite files.
+    // Windows: TerminateProcess-style kills never reach Node's POSIX signal
     #[cfg(windows)]
     fn stop_windows(&mut self) {
         if let Some(job) = self.job.take() {
             drop(job);
         } else {
-            // Job assignment failed at spawn: degrade to direct-child kill.
             let _ = self.child.kill();
         }
         let _ = self.child.wait();
@@ -326,13 +267,8 @@ impl Drop for TrackedChild {
 
 struct ManagedServer {
     child: Mutex<Option<TrackedChild>>,
-    /// Suppresses readiness-failure handling once shutdown has begun.
     quitting: AtomicBool,
-    /// Set on the final app exit; the updater recovery path must never
-    /// respawn the server afterwards.
     exited: AtomicBool,
-    /// Cold-start launch parameters kept for the updater-failure respawn.
-    /// None when the shell reuses an externally owned server (warm start).
     launch: Option<ServerLaunchSpec>,
 }
 
@@ -346,8 +282,7 @@ impl ManagedServer {
         }
     }
 
-    /// Spawn the local Node server per the launch spec, tracked for
-    /// whole-tree termination.
+    // Spawn the local Node server per the launch spec, tracked for
     fn from_launch(spec: ServerLaunchSpec) -> Result<Self, String> {
         let tracked = spawn_tracked_server(&spec)?;
         Ok(Self {
@@ -358,7 +293,7 @@ impl ManagedServer {
         })
     }
 
-    /// Final app shutdown: nothing may resurrect the server afterwards.
+    // Final app shutdown: nothing may resurrect the server afterwards.
     fn stop(&self) {
         self.quitting.store(true, Ordering::SeqCst);
         self.exited.store(true, Ordering::SeqCst);
@@ -367,8 +302,7 @@ impl ManagedServer {
         }
     }
 
-    /// Stop the tree ahead of an updater install while remaining
-    /// respawnable for the install-failure recovery path.
+    // Stop the tree ahead of an updater install while remaining
     fn stop_for_update(&self) {
         self.quitting.store(true, Ordering::SeqCst);
         if let Some(mut tracked) = self.take_child_for_shutdown() {
@@ -376,9 +310,7 @@ impl ManagedServer {
         }
     }
 
-    /// Take the tracked child for termination; a poisoned mutex still yields
-    /// the guard because the guarded `Option` is plain data that survives the
-    /// panic that poisoned it — silently skipping the kill is strictly worse.
+    // Take the tracked child for termination; a poisoned mutex still yields
     fn take_child_for_shutdown(&self) -> Option<TrackedChild> {
         let mut guard = self
             .child
@@ -387,12 +319,7 @@ impl ManagedServer {
         guard.take()
     }
 
-    /// Recovery hook after a failed updater install: bring the local server
-    /// back so the shell is never left alive with a dead backend — verified
-    /// against an actual `/healthz` response, not just a successful spawn
-    /// (a half-replaced install can crash the respawned Node within
-    /// milliseconds). Warm starts (external server reuse) have nothing of
-    /// ours to restart.
+    // Recovery hook after a failed updater install: bring the local server
     fn respawn_after_update_failure(&self) -> Result<(), String> {
         if self.exited.load(Ordering::SeqCst) {
             return Err("桌面正在退出，已跳过本地服务恢复".to_string());
@@ -400,9 +327,6 @@ impl ManagedServer {
         let Some(spec) = self.launch.as_ref() else {
             return Ok(());
         };
-        // Preserve the pre-install server log for post-mortem instead of
-        // letting the respawn truncate it (best-effort: a missing or locked
-        // old log just falls through to a fresh one).
         let _ = std::fs::rename(
             &spec.log_path,
             spec.log_path.with_extension("pre-install.log"),
@@ -416,24 +340,18 @@ impl ManagedServer {
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Re-check under the lock: a final `stop()` racing between the early
-        // check and this insert must never leave a resurrected server behind.
         if guard.is_none() && !self.exited.load(Ordering::SeqCst) {
             *guard = Some(tracked);
             self.quitting.store(false, Ordering::SeqCst);
             return Ok(());
         }
         drop(guard);
-        // A racing sibling respawn won the slot (or the app is finally
-        // exiting): discard our duplicate tree without touching the live one.
         tracked.stop();
         Ok(())
     }
 }
 
-/// Poll a freshly (re)spawned local server until it answers `/healthz` with
-/// the Conflux identity, fails fast when the process dies first, and reports
-/// the server log tail on either failure.
+// Poll a freshly (re)spawned local server until it answers `/healthz` with
 fn wait_for_server_boot(spec: &ServerLaunchSpec, tracked: &mut TrackedChild) -> Result<(), String> {
     wait_for_server_boot_within(
         spec,
@@ -442,9 +360,7 @@ fn wait_for_server_boot(spec: &ServerLaunchSpec, tracked: &mut TrackedChild) -> 
     )
 }
 
-/// Test seam for [`wait_for_server_boot`]: the same loop with an injectable
-/// readiness budget so the timeout path stays unit-testable without 15s of
-/// wall time.
+// Test seam for [`wait_for_server_boot`]: the same loop with an injectable
 fn wait_for_server_boot_within(
     spec: &ServerLaunchSpec,
     tracked: &mut TrackedChild,
@@ -487,12 +403,7 @@ pub fn resolve_port(raw: Option<&str>) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-/// Resolve the bind host for the local Conflux server: an explicit, non-blank
-/// `CONFLUX_HOST` wins verbatim (trimmed) so intentional LAN / multi-machine
-/// federation hubs can opt in with `0.0.0.0`; anything else defaults to
-/// loopback so unauthenticated local routes never leak onto the network.
-/// The shell itself always probes and loads the app via `127.0.0.1`, so only
-/// loopback or wildcard (`0.0.0.0`) hosts are actually usable from the desktop.
+// Resolve the bind host for the local Conflux server: an explicit, non-blank
 pub fn resolve_bind_host(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -504,9 +415,7 @@ pub fn build_app_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/")
 }
 
-/// Raw TCP liveness probe used to poll the readiness of a server we spawned
-/// ourselves. Identity verification (is the listener actually Conflux?) lives
-/// in [`probe_port_for_conflux`].
+// Raw TCP liveness probe used to poll the readiness of a server we spawned
 pub fn check_port_listening(port: u16, timeout_ms: u64) -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
@@ -523,27 +432,14 @@ pub fn pick_ephemeral_port(bind_host: &str) -> Option<u16> {
         .map(|addr| addr.port())
 }
 
-/// What a candidate port probe found behind its TCP listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortProbe {
-    /// A Conflux server answered `GET /healthz` with the exact health contract.
     HealthyConflux,
-    /// Something accepts TCP connections but is not a healthy Conflux server
-    /// (foreign app, wrong status/body, or a hung listener that timed out).
     ForeignListener,
-    /// Nothing is listening on the port.
     Closed,
 }
 
-/// Probe one candidate port over loopback and classify its listener by
-/// Conflux identity, not just TCP liveness: send `GET /healthz` with
-/// `Connection: close` and verify the response against the Conflux health
-/// contract. Strictly bounded by `budget_ms` wall-clock time (connect gets a
-/// third, the response read gets the rest via deadline-adjusted socket
-/// timeouts) and by [`HEALTHZ_MAX_RESPONSE_BYTES`], so a noisy or frozen
-/// foreign server can neither stall nor balloon the probe. IPv4 loopback
-/// only, matching `build_app_url` and the WebView origin — servers bound
-/// solely to `::1` are invisible to the desktop shell (pre-existing scope).
+// Probe one candidate port over loopback and classify its listener by
 pub fn probe_port_for_conflux(port: u16, budget_ms: u64) -> PortProbe {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
@@ -556,8 +452,6 @@ pub fn probe_port_for_conflux(port: u16, budget_ms: u64) -> PortProbe {
     let request = format!(
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: conflux-tauri/healthz\r\n\r\n"
     );
-    // Every rejection is logged so a skipped or errored port selection stays
-    // reconstructable from the shell's stderr after the fact.
     let note_foreign = |reason: &str| {
         eprintln!("[conflux-tauri] /healthz probe on 127.0.0.1:{port}: rejected ({reason})");
         PortProbe::ForeignListener
@@ -581,16 +475,11 @@ pub fn probe_port_for_conflux(port: u16, budget_ms: u64) -> PortProbe {
             ParsedResponse::Incomplete => {}
         }
         let read_budget = remaining();
-        // A zero-duration socket timeout is an error on some platforms, and a
-        // WouldBlock/TimedOut read here means the overall budget is exhausted
-        // (the read timeout is always the remaining budget) — a hung listener.
         if read_budget.is_zero() || stream.set_read_timeout(Some(read_budget)).is_err() {
             return note_foreign(&format!("no complete response within {budget_ms}ms"));
         }
         match stream.read(&mut chunk) {
             Ok(0) => {
-                // Connection closed: close-delimited bodies (no framing
-                // header) end here, everything else had to complete above.
                 return match parse_http_response(&raw, true) {
                     ParsedResponse::Complete { status, body } => {
                         classify_healthz_response(port, status, &body)
@@ -622,12 +511,6 @@ fn classify_healthz_response(port: u16, status: u16, body: &str) -> PortProbe {
     PortProbe::ForeignListener
 }
 
-/// Minimal bounded HTTP/1.x response parser for the `/healthz` identity
-/// probe: case-insensitive status/header tokens, CRLF or LF header line
-/// endings, and content-length, chunked (strict CRLF framing), or
-/// connection-close body framing. Anything malformed maps to `Invalid`; a
-/// response still missing bytes maps to `Incomplete` so the caller keeps
-/// reading.
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedResponse {
     Incomplete,
@@ -703,7 +586,6 @@ fn parse_http_response(raw: &[u8], at_eof: bool) -> ParsedResponse {
             body: String::from_utf8_lossy(&body_bytes[..len]).into_owned(),
         };
     }
-    // No framing header: the body is delimited by the connection close.
     if at_eof {
         ParsedResponse::Complete {
             status,
@@ -714,14 +596,10 @@ fn parse_http_response(raw: &[u8], at_eof: bool) -> ParsedResponse {
     }
 }
 
-/// Decode a chunked transfer body (strict CRLF framing) into the caller's
-/// parse result: malformed framing is `Invalid`, and a response still missing
-/// its terminating zero chunk is `Incomplete`.
+// Decode a chunked transfer body (strict CRLF framing) into the caller's
 fn decode_chunked(mut raw: &[u8], status: u16) -> ParsedResponse {
     let mut body = Vec::new();
     loop {
-        // The next chunk-size line (or trailer terminator) has not fully
-        // arrived yet — keep reading instead of rejecting.
         let Some(sep) = find_subslice(raw, b"\r\n") else {
             return ParsedResponse::Incomplete;
         };
@@ -736,7 +614,6 @@ fn decode_chunked(mut raw: &[u8], status: u16) -> ParsedResponse {
         };
         raw = &raw[sep + 2..];
         if size == 0 {
-            // Consume optional trailer lines up to the terminating empty line.
             loop {
                 let Some(end) = find_subslice(raw, b"\r\n") else {
                     return ParsedResponse::Incomplete;
@@ -750,8 +627,6 @@ fn decode_chunked(mut raw: &[u8], status: u16) -> ParsedResponse {
                 raw = &raw[end + 2..];
             }
         }
-        // A hostile near-`usize::MAX` chunk size must never overflow the
-        // running-body arithmetic (debug builds would panic here).
         let Some(total) = size.checked_add(body.len()) else {
             return ParsedResponse::Invalid;
         };
@@ -778,12 +653,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Verify a `/healthz` body against the Conflux health contract:
-/// `{"ok":true,"schema":"v2",...}` where an optional `service` marker must
-/// read `"conflux"` when present. Conflux servers predating the marker still
-/// verify through the `schema` signature; foreign `{"ok":true}` endpoints do
-/// not. The `schema` value is matched exactly, so a future contract bump
-/// must update this probe in lockstep with the server.
+// Verify a `/healthz` body against the Conflux health contract:
 fn is_conflux_health_payload(body: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
@@ -803,17 +673,7 @@ fn is_conflux_health_payload(body: &str) -> bool {
     }
 }
 
-/// Choose the port for launching or reusing the local Conflux server and
-/// report whether a `/healthz`-verified Conflux server is already listening
-/// on it.
-///
-/// Honors explicit `CONFLUX_PORT` verbatim: a verified Conflux listener is
-/// reused, a free port is cold-bound, and a foreign or hung listener is a
-/// hard error (never silently attached to the WebView). Without an explicit
-/// port, prefers `DEFAULT_PORT` and then `FALLBACK_PORTS`, skipping ports
-/// held by listeners that fail the identity probe (busy: not reusable, not
-/// bindable), and finally falls back to an OS ephemeral port when no fixed
-/// port is usable (for example when Windows Hyper-V/WinNAT excludes port 9527).
+// Choose the port for launching or reusing the local Conflux server and
 pub fn select_launch_port_status_with<P, B, E>(
     explicit_raw: Option<&str>,
     probe: P,
@@ -840,8 +700,6 @@ where
 
     match probe(DEFAULT_PORT) {
         PortProbe::HealthyConflux => return Ok((DEFAULT_PORT, true)),
-        // A foreign/hung listener keeps the port busy: not reusable, not
-        // bindable — advance to the fallback ports instead of attaching to it.
         PortProbe::ForeignListener => {}
         PortProbe::Closed => {
             if is_bindable(DEFAULT_PORT) {
@@ -872,7 +730,7 @@ where
     Ok((ephemeral().unwrap_or(DEFAULT_PORT), false))
 }
 
-/// Choose the port for launching or reusing the local Conflux server.
+// Choose the port for launching or reusing the local Conflux server.
 pub fn select_launch_port_with<P, B, E>(
     explicit_raw: Option<&str>,
     probe: P,
@@ -887,9 +745,7 @@ where
     Ok(select_launch_port_status_with(explicit_raw, probe, is_bindable, ephemeral)?.0)
 }
 
-/// Resolve the launch port plus whether a `/healthz`-verified Conflux server
-/// already listens on it, so `setup()` can reuse the probe result instead of
-/// checking the port twice.
+// Resolve the launch port plus whether a `/healthz`-verified Conflux server
 fn select_launch_port_status(
     explicit_raw: Option<&str>,
     bind_host: &str,
@@ -902,20 +758,16 @@ fn select_launch_port_status(
     )
 }
 
-/// Native window backdrop color matching the web UI's startup palette, so the
-/// very first frame is already themed instead of flashing the WebView2
-/// default white before any CSS loads.
+// Native window backdrop color matching the web UI's startup palette, so the
 pub fn window_background_color_for_theme(light: bool) -> tauri::window::Color {
     if light {
-        // #eceef2 — light app background
         tauri::window::Color(236, 238, 242, 255)
     } else {
-        // #09090b — dark app background / rail tone
         tauri::window::Color(9, 9, 11, 255)
     }
 }
 
-/// Strict `#rrggbb` normalization for persisted startup theme colors.
+// Strict `#rrggbb` normalization for persisted startup theme colors.
 fn normalize_hex_color(raw: &str) -> Option<String> {
     let hex = raw.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -924,7 +776,7 @@ fn normalize_hex_color(raw: &str) -> Option<String> {
     Some(format!("#{}", hex.to_ascii_lowercase()))
 }
 
-/// Parse a strict `#rrggbb` hex string into an opaque native window color.
+// Parse a strict `#rrggbb` hex string into an opaque native window color.
 pub fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
     let normalized = normalize_hex_color(hex)?;
     let r = u8::from_str_radix(&normalized[1..3], 16).ok()?;
@@ -933,8 +785,6 @@ pub fn parse_hex_color(hex: &str) -> Option<tauri::window::Color> {
     Some(tauri::window::Color(r, g, b, 255))
 }
 
-/// Persisted Frame-0 appearance (light/dark `mode` + paper `bg`) so the native
-/// window and webview already match the user's active theme on first paint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StartupTheme {
     mode: String,
@@ -993,13 +843,12 @@ fn parse_startup_theme(content: &str) -> Option<StartupTheme> {
     Some(StartupTheme { mode, bg })
 }
 
-/// Where the startup theme preference lives inside the app config dir.
+// Where the startup theme preference lives inside the app config dir.
 pub fn startup_theme_preference_path(config_dir: &Path) -> PathBuf {
     config_dir.join("startup-theme.json")
 }
 
-/// Load the persisted startup theme as `(native Theme, window Color, mode, bg)`
-/// for the webview builder; any missing/invalid file falls back to dark.
+// Load the persisted startup theme as `(native Theme, window Color, mode, bg)`
 fn load_startup_theme(path: &Path) -> (Theme, tauri::window::Color, String, String) {
     let theme = std::fs::read_to_string(path)
         .ok()
@@ -1008,7 +857,7 @@ fn load_startup_theme(path: &Path) -> (Theme, tauri::window::Color, String, Stri
     (theme.native_theme(), theme.color(), theme.mode, theme.bg)
 }
 
-/// Persist the sanitized startup theme; I/O errors are ignored gracefully.
+// Persist the sanitized startup theme; I/O errors are ignored gracefully.
 fn save_startup_theme(path: &Path, mode: &str, bg: Option<&str>) {
     let is_light = mode.trim().eq_ignore_ascii_case("light");
     let mode = if is_light { "light" } else { "dark" };
@@ -1022,9 +871,7 @@ fn save_startup_theme(path: &Path, mode: &str, bg: Option<&str>) {
     let _ = std::fs::write(path, json.to_string());
 }
 
-/// Classify WebView navigation targets: only the local Conflux origin stays inside
-/// the WebView; safe external http(s)/mailto links hand off to the OS handler, and
-/// dangerous or credential-bearing URLs are denied.
+// Classify WebView navigation targets: only the local Conflux origin stays inside
 pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecision {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
@@ -1039,8 +886,6 @@ pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecisi
         return NavigationDecision::Deny;
     }
 
-    // The embedded zero-network boot page is the only allowed page on the
-    // WebView's own asset origin; every other embedded-origin path is denied.
     if is_embedded_boot_page(&parsed) {
         return NavigationDecision::AllowLocal;
     }
@@ -1062,9 +907,7 @@ pub fn classify_navigation(raw_url: &str, allowed_port: u16) -> NavigationDecisi
     }
 }
 
-/// The WebView's own embedded asset origin used by `frontendDist`: custom
-/// protocol (`tauri://localhost`) on macOS/Linux and `http(s)://tauri.localhost`
-/// when served through the WebView2 local HTTP bridge on Windows.
+// The WebView's own embedded asset origin used by `frontendDist`: custom
 fn is_tauri_asset_origin(parsed: &Url) -> bool {
     match parsed.scheme() {
         "http" | "https" => parsed.host_str() == Some("tauri.localhost"),
@@ -1073,8 +916,7 @@ fn is_tauri_asset_origin(parsed: &Url) -> bool {
     }
 }
 
-/// The dark boot page shown while the local server boots in parallel on cold
-/// launches; it is embedded by Tauri and never touches the network.
+// The dark boot page shown while the local server boots in parallel on cold
 fn is_embedded_boot_page(parsed: &Url) -> bool {
     is_tauri_asset_origin(parsed) && parsed.port().is_none() && parsed.path() == "/boot.html"
 }
@@ -1133,9 +975,7 @@ pub fn resolve_web_dist_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
-/// so child processes like Node.js receive standard paths (Node.js fails
-/// `realpathSync` with `EISDIR` when passed `\\?\C:\...` as an entry script).
+// Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
 pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}");
@@ -1157,16 +997,7 @@ fn normalize_host_path(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Build the ordered list of candidate root directories searched when locating
-/// the local Node server entry and built Web UI dist.
-///
-/// In debug/dev builds (`npm run dev:desktop` / `cargo run`), prefer the
-/// monorepo workspace root (`apps/server/dist` & `apps/web/dist`) ahead of
-/// `src-tauri/resources/`, because `dev:desktop` rebuilds workspace packages
-/// without re-running `stage:server` and would otherwise load stale staged
-/// resources left behind by an earlier `build:desktop` / `refresh:desktop`.
-/// In release/packaged builds, keep `resource_dir()` and the executable's
-/// directory first so installed bundles remain self-contained.
+// Build the ordered list of candidate root directories searched when locating
 pub fn build_candidate_roots(
     resource_dir: Option<PathBuf>,
     exe_path: Option<PathBuf>,
@@ -1228,7 +1059,6 @@ fn candidate_roots(app: &AppHandle) -> Vec<PathBuf> {
     let resource_dir = app.path().resource_dir().ok();
     let exe_path = env::current_exe().ok();
     let cwd = env::current_dir().ok();
-    // Compile-time monorepo root for local cargo run / dev builds and fallback.
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -1260,10 +1090,6 @@ fn discover_web_dist(app: &AppHandle) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // When CONFLUX_SERVER_ENTRY points to an explicit workspace/worktree build,
-    // prefer the sibling web dist from that same workspace before falling back
-    // to candidate_roots (which starts at current_exe() and may point to another
-    // checkout when sharing CARGO_TARGET_DIR).
     if let Ok(server_entry) = env::var("CONFLUX_SERVER_ENTRY") {
         let entry_path = normalize_host_path(PathBuf::from(server_entry.trim()));
         let mut entry_roots = Vec::new();
@@ -1277,7 +1103,7 @@ fn discover_web_dist(app: &AppHandle) -> Option<PathBuf> {
     resolve_web_dist_from_roots(&candidate_roots(app)).map(normalize_host_path)
 }
 
-/// Parse a Node.js `--version` string (e.g. `"v22.23.4\n"`) into its major version.
+// Parse a Node.js `--version` string (e.g. `"v22.23.4\n"`) into its major version.
 pub fn parse_node_major_version(raw: &str) -> Option<u32> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     trimmed.split('.').next()?.parse::<u32>().ok()
@@ -1349,9 +1175,7 @@ fn collect_node_candidates(
     out
 }
 
-/// Locate a usable Node.js binary: checks explicit override, PATH entries, and
-/// OS-standard install paths so GUI launches (such as macOS Finder `.app` launches
-/// with minimal PATH) still find Homebrew/nvm/fnm/Volta/Node installations.
+// Locate a usable Node.js binary: checks explicit override, PATH entries, and
 pub fn resolve_node_executable_from_candidates(
     explicit: Option<&str>,
     path_env: Option<&str>,
@@ -1362,9 +1186,7 @@ pub fn resolve_node_executable_from_candidates(
         .next()
 }
 
-/// Locate a Node.js >= 22 binary across explicit override, PATH, and standard
-/// install directories, skipping older Node installations when a compatible one
-/// is available.
+// Locate a Node.js >= 22 binary across explicit override, PATH, and standard
 pub fn resolve_node_executable_with_version<F>(
     explicit: Option<&str>,
     path_env: Option<&str>,
@@ -1511,10 +1333,7 @@ fn server_startup_log_path() -> PathBuf {
     env::temp_dir().join("conflux-desktop-server.log")
 }
 
-/// Append a shell-side diagnostic line to `desktop-shell.log` next to the
-/// server log. Release builds have no stderr (`windows_subsystem = "windows"`
-/// on Windows, GUI launches elsewhere), so degradation paths (job-object
-/// fallback, spawn failures) need a persistent trail for support.
+// Append a shell-side diagnostic line to `desktop-shell.log` next to the
 #[cfg(windows)]
 fn append_shell_log(line: &str) {
     let path = server_startup_log_path().with_file_name("desktop-shell.log");
@@ -1532,10 +1351,7 @@ fn append_shell_log(line: &str) {
     let _ = writeln!(file, "[{ts}] {line}");
 }
 
-/// Report a degradation both on stderr (dev builds) and in the persistent
-/// shell log (release builds), so a silently degraded tree-termination mode
-/// stays diagnosable after the fact. Windows-only callers today (job-object
-/// fallbacks); gate it so Unix builds stay free of dead-code warnings.
+// Report a degradation both on stderr (dev builds) and in the persistent
 #[cfg(windows)]
 fn report_degradation(line: &str) {
     eprintln!("[conflux-tauri] {line}");
@@ -1556,13 +1372,12 @@ fn read_log_tail(log_path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join("\n"))
 }
 
-/// Persistent V8 bytecode compile cache directory for Node.js >= 22 (`NODE_COMPILE_CACHE`).
+// Persistent V8 bytecode compile cache directory for Node.js >= 22 (`NODE_COMPILE_CACHE`).
 pub fn node_compile_cache_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("node-compile-cache")
 }
 
-/// Assemble the Node server command from the launch spec (args, env, log
-/// redirection, cwd, and the Windows no-window flag).
+// Assemble the Node server command from the launch spec (args, env, log
 fn build_server_command(spec: &ServerLaunchSpec) -> Command {
     let mut cmd = Command::new(&spec.node_bin);
     cmd.arg(&spec.entry)
@@ -1573,12 +1388,8 @@ fn build_server_command(spec: &ServerLaunchSpec) -> Command {
         .arg(spec.port.to_string())
         .stdin(Stdio::null());
 
-    // Mark desktop-launched servers so non-essential Swagger UI assets are skipped
-    // on startup unless the user opts in via CONFLUX_ENABLE_DOCS=1.
     cmd.env("CONFLUX_DESKTOP", "1");
 
-    // Enable Node 22 native V8 compile cache unless explicitly overridden so
-    // repeat launches skip parsing/compiling the server bundle.
     if env::var_os("NODE_COMPILE_CACHE").is_none() {
         if let Some(cache_dir) = &spec.compile_cache_dir {
             let _ = std::fs::create_dir_all(cache_dir);
@@ -1586,9 +1397,6 @@ fn build_server_command(spec: &ServerLaunchSpec) -> Command {
         }
     }
 
-    // Redirect stdout/stderr to a log file instead of inheriting potentially
-    // invalid GUI handles on Windows Explorer launches, and preserve real
-    // startup diagnostics when the server fails to boot.
     if let Ok(log_file) = std::fs::File::create(&spec.log_path) {
         let stderr_stdio = log_file
             .try_clone()
@@ -1617,22 +1425,18 @@ fn build_server_command(spec: &ServerLaunchSpec) -> Command {
     cmd
 }
 
-/// Spawn the local Node server tracked for whole-tree termination.
+// Spawn the local Node server tracked for whole-tree termination.
 fn spawn_tracked_server(spec: &ServerLaunchSpec) -> Result<TrackedChild, String> {
     TrackedChild::spawn(build_server_command(spec))
         .map_err(|e| format!("无法启动 Node.js 服务（{}）：{e}", spec.node_bin.display()))
 }
 
-/// Bridge script with the default dark startup appearance.
+// Bridge script with the default dark startup appearance.
 pub fn build_desktop_bridge_script() -> String {
     build_desktop_bridge_script_inner("dark", "#09090b")
 }
 
-/// Bridge script carrying the persisted startup theme: applies data-theme,
-/// `--boot-bg` and the html background at document-start (before first paint,
-/// boot page included) and exposes the themed `setNativeTheme(mode, bg)`
-/// bridge. Inputs are sanitized so only `dark`/`light` and strict `#rrggbb`
-/// ever reach the injected JavaScript.
+// Bridge script carrying the persisted startup theme: applies data-theme,
 pub fn build_desktop_bridge_script_with_theme(mode: &str, bg_hex: &str) -> String {
     let mode = if mode.trim().eq_ignore_ascii_case("light") {
         "light"
@@ -1749,7 +1553,6 @@ fn set_native_theme(app: AppHandle, mode: String, bg: Option<String>) {
         let _ = win.set_theme(Some(theme));
         let _ = win.set_background_color(Some(color));
     }
-    // Persist the appearance so the next launch paints Frame-0 in this theme.
     if let Ok(config_dir) = app.path().app_config_dir() {
         save_startup_theme(&startup_theme_preference_path(&config_dir), &mode, bg.as_deref());
     }
@@ -1762,9 +1565,6 @@ pub fn run() {
         match select_launch_port_status(explicit_port.as_deref(), &bind_host) {
             Ok(selection) => selection,
             Err(message) => {
-                // Explicit CONFLUX_PORT held by a foreign/hung listener: fail
-                // loudly (nonzero exit, like every other startup failure)
-                // instead of silently attaching the WebView to it.
                 show_startup_error_dialog(&message);
                 std::process::exit(1);
             }
@@ -1784,10 +1584,6 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle();
 
-            // Reuse an existing healthy local Conflux server when already
-            // listening; on cold launch spawn and own the local Node server
-            // immediately — the boot page + readiness thread below overlap the
-            // server boot with window creation instead of blocking setup().
             let cold_start: Option<(PathBuf, PathBuf, PathBuf)> = if already_listening {
                 app.manage(ManagedServer::new(None));
                 None
@@ -1847,11 +1643,6 @@ pub fn run() {
                 }
             };
 
-            // Desktop auto-updater: managed status + the pre-install hook that
-            // terminates the bundled Node server (Windows NSIS upgrades would
-            // otherwise fail on locked better_sqlite3.node / SQLite WAL files),
-            // plus the install-failure recovery hook that respawns it so the
-            // shell is never left alive with a dead backend.
             let updater_app_handle = handle.clone();
             let updater_recovery_handle = handle.clone();
             app.manage(updater::UpdaterState::new(
@@ -1869,7 +1660,6 @@ pub fn run() {
                 }),
             ));
 
-            // Native system tray with Show / Quit actions
             let show_item = MenuItem::with_id(app, "show", "显示 Conflux", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Conflux", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -1914,10 +1704,6 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Frame-0 theme: reuse the persisted appearance so the window and
-            // boot page already match the user's active light/dark/custom
-            // palette before any web CSS loads; fall back to a temp dir (never
-            // panic) when the app config dir is unavailable.
             let config_dir = app
                 .path()
                 .app_config_dir()
@@ -1925,9 +1711,6 @@ pub fn run() {
             let (initial_theme, initial_bg, theme_mode, theme_bg) =
                 load_startup_theme(&startup_theme_preference_path(&config_dir));
 
-            // Build main WebView window: warm starts point straight at the
-            // local Conflux server; cold starts show the embedded zero-network
-            // boot page (already themed) while the server boots in parallel.
             let initial_url = if already_listening {
                 WebviewUrl::External(
                     build_app_url(port)
@@ -1958,11 +1741,6 @@ pub fn run() {
                     NavigationDecision::Deny => false,
                 });
 
-            // macOS uses an overlay titlebar paired with the web UI's 40px (`h-10`)
-            // draggable header strip. In tao, `title_bar_frame_height = close_h (~16pt) + y`,
-            // so `y = 24.0` produces a 40pt native titlebar container that vertically
-            // centers the traffic lights on the exact 20px midline of `MacOsTitlebar`,
-            // while `x = 14.0` clears `pl-20` (80px) with 14px breathing room.
             #[cfg(target_os = "macos")]
             {
                 win_builder = win_builder
@@ -1989,12 +1767,6 @@ pub fn run() {
                 }
             });
 
-            // Cold launch: poll server readiness off the UI thread and swap the
-            // boot page for the real app the moment the port answers /healthz
-            // as Conflux — the identity check keeps a foreign process that
-            // grabbed the selected port from being mistaken for our booting
-            // child (the child then fails on EADDRINUSE and surfaces its own
-            // startup error instead).
             if let Some((node_bin, entry, log_path)) = cold_start {
                 let app_handle = handle.clone();
                 let target_url = build_app_url(port);
@@ -2097,7 +1869,6 @@ mod tests {
 
     #[test]
     fn selects_fallback_port_when_default_port_is_excluded_or_unusable() {
-        // Explicit override always wins, whether reused or cold-bound.
         assert_eq!(
             select_launch_port_with(
                 Some("28888"),
@@ -2111,7 +1882,6 @@ mod tests {
             select_launch_port_with(Some("28888"), |_| PortProbe::Closed, |_| false, || Some(40000)),
             Ok(28888)
         );
-        // Reuse default port when a verified Conflux server is listening.
         assert_eq!(
             select_launch_port_with(
                 None,
@@ -2121,13 +1891,10 @@ mod tests {
             ),
             Ok(9527)
         );
-        // Use default port when bindable.
         assert_eq!(
             select_launch_port_with(None, |_| PortProbe::Closed, |p| p == 9527, || Some(40000)),
             Ok(9527)
         );
-        // When the default port is held by a foreign/hung listener, skip it
-        // (busy: not reusable, not bindable) and reuse a verified fallback.
         assert_eq!(
             select_launch_port_with(
                 None,
@@ -2145,17 +1912,14 @@ mod tests {
             ),
             Ok(29527)
         );
-        // When default port is excluded/unusable and none are listening, pick the first bindable fallback.
         assert_eq!(
             select_launch_port_with(None, |_| PortProbe::Closed, |p| p == 19527 || p == 29527, || Some(40000)),
             Ok(19527)
         );
-        // Foreign listeners on every fixed candidate are skipped, never bound.
         assert_eq!(
             select_launch_port_with(None, |_| PortProbe::ForeignListener, |_| true, || Some(45678)),
             Ok(45678)
         );
-        // When all fixed fallbacks are unavailable, fall back to OS ephemeral port.
         assert_eq!(
             select_launch_port_with(None, |_| PortProbe::Closed, |_| false, || Some(45678)),
             Ok(45678)
@@ -2164,7 +1928,6 @@ mod tests {
 
     #[test]
     fn selects_launch_port_status_reporting_reuse_vs_cold_bind() {
-        // Explicit override reports the live listening state verbatim.
         assert_eq!(
             select_launch_port_status_with(
                 Some("28888"),
@@ -2178,7 +1941,6 @@ mod tests {
             select_launch_port_status_with(Some("28888"), |_| PortProbe::Closed, |p| p == 28888, || Some(40000)),
             Ok((28888, false))
         );
-        // An explicit port held by a foreign/hung listener is a hard error.
         let err = select_launch_port_status_with(
             Some("28888"),
             |_| PortProbe::ForeignListener,
@@ -2190,7 +1952,6 @@ mod tests {
             err.contains("CONFLUX_PORT") && err.contains("28888"),
             "error must name the port and env var: {err}"
         );
-        // Reuse the default port when a verified Conflux server is listening.
         assert_eq!(
             select_launch_port_status_with(
                 None,
@@ -2200,12 +1961,10 @@ mod tests {
             ),
             Ok((9527, true))
         );
-        // Cold-bind the default port when it is free.
         assert_eq!(
             select_launch_port_status_with(None, |_| PortProbe::Closed, |p| p == 9527, || Some(40000)),
             Ok((9527, false))
         );
-        // Prefer a listening fallback over a bindable one, then ephemeral.
         assert_eq!(
             select_launch_port_status_with(
                 None,
@@ -2288,7 +2047,6 @@ mod tests {
         let path = startup_theme_preference_path(&dir);
         assert_eq!(path, dir.join("startup-theme.json"));
 
-        // Light custom paper roundtrips verbatim.
         save_startup_theme(&path, "light", Some("#eef4f8"));
         let (theme, color, mode, bg) = load_startup_theme(&path);
         assert_eq!(theme, Theme::Light);
@@ -2296,7 +2054,6 @@ mod tests {
         assert_eq!(mode, "light");
         assert_eq!(bg, "#eef4f8");
 
-        // Invalid bg for light mode is sanitized to the light fallback.
         save_startup_theme(&path, "light", Some("not-hex"));
         let (theme, color, mode, bg) = load_startup_theme(&path);
         assert_eq!(theme, Theme::Light);
@@ -2304,14 +2061,12 @@ mod tests {
         assert_eq!(mode, "light");
         assert_eq!(bg, "#eceef2");
 
-        // Raw invalid bg on disk also falls back to the light default.
         fs::write(&path, "{\"mode\":\"light\",\"bg\":\"#xyz123\"}").unwrap();
         let (theme, color, _, bg) = load_startup_theme(&path);
         assert_eq!(theme, Theme::Light);
         assert_eq!(color, tauri::window::Color(236, 238, 242, 255));
         assert_eq!(bg, "#eceef2");
 
-        // Missing file falls back to the dark default.
         let _ = fs::remove_file(&path);
         let (theme, color, mode, bg) = load_startup_theme(&path);
         assert_eq!(theme, Theme::Dark);
@@ -2319,7 +2074,6 @@ mod tests {
         assert_eq!(mode, "dark");
         assert_eq!(bg, "#09090b");
 
-        // Corrupt file falls back to the dark default as well.
         fs::write(&path, "not json").unwrap();
         let (theme, _, mode, _) = load_startup_theme(&path);
         assert_eq!(theme, Theme::Dark);
@@ -2336,7 +2090,6 @@ mod tests {
         assert!(script.contains("root.style.setProperty(\"--boot-bg\", \"#eef4f8\");"));
         assert!(script.contains("bg: typeof bg === \"string\" ? bg : null"));
 
-        // Bogus mode/bg are sanitized to the dark defaults before injection.
         let script = build_desktop_bridge_script_with_theme("bogus", "not-hex");
         assert!(script.contains("window.__CONFLUX_BOOT_THEME__ = { mode: \"dark\", bg: \"#09090b\" };"));
         assert!(script.contains("root.dataset.theme = \"dark\";"));
@@ -2349,7 +2102,6 @@ mod tests {
         assert!(script.contains("pickProjectDirectory"));
         assert!(script.contains("setNativeTheme"));
         assert!(script.contains("isTauri: true"));
-        // Rust-mediated updater bridge (no direct webview HTTP to GitHub).
         assert!(script.contains("invoke(\"updater_get_status\")"));
         assert!(script.contains("invoke(\"updater_check\")"));
         assert!(script.contains("invoke(\"updater_download_and_install\")"));
@@ -2399,13 +2151,7 @@ mod tests {
         assert_eq!(classify_navigation("not a url", 9527), NavigationDecision::Deny);
     }
 
-    /// Wait briefly for a freshly dropped ephemeral test listener to stop
-    /// accepting connections. On Linux, parallel `cargo test` threads using
-    /// `Command::process_group(0)` run `fork()` + `execve()`, so a sibling
-    /// forked child can briefly hold an inherited `O_CLOEXEC` duplicate of the
-    /// listening fd until `execve()` closes it. Polling within a short budget
-    /// absorbs that fork window while still failing deterministically if
-    /// `check_port_listening` itself regresses.
+    // Wait briefly for a freshly dropped ephemeral test listener to stop
     fn wait_until_port_closed(port: u16, budget: Duration) {
         let deadline = Instant::now() + budget;
         while check_port_listening(port, 40) && Instant::now() < deadline {
@@ -2423,9 +2169,7 @@ mod tests {
         assert!(!check_port_listening(port, 120));
     }
 
-    /// Bind an ephemeral loopback listener served by `respond`, one thread per
-    /// connection, and return the bound port. The accept loop keeps serving
-    /// for the rest of the test process so repeated probes stay deterministic.
+    // Bind an ephemeral loopback listener served by `respond`, one thread per
     fn spawn_mock_listener<F>(respond: F) -> u16
     where
         F: Fn(TcpStream) + Send + Sync + 'static,
@@ -2447,7 +2191,7 @@ mod tests {
         port
     }
 
-    /// Drain the probe's request, reply with a canned HTTP response, close.
+    // Drain the probe's request, reply with a canned HTTP response, close.
     fn respond_http(mut stream: TcpStream, response: String) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut sink = [0u8; 512];
@@ -2457,8 +2201,7 @@ mod tests {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
-    /// Drain the probe's request, write `head`, then spew filler far past the
-    /// 8KB probe cap to simulate a noisy foreign server.
+    // Drain the probe's request, write `head`, then spew filler far past the
     fn respond_noise(mut stream: TcpStream, head: &str) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut sink = [0u8; 512];
@@ -2488,7 +2231,6 @@ mod tests {
 
     #[test]
     fn probes_verify_conflux_healthz_identity_on_real_listeners() {
-        // Current Conflux health contract (with the service marker) → reuse.
         let healthy_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2500,8 +2242,6 @@ mod tests {
             PortProbe::HealthyConflux
         );
 
-        // A Conflux server predating the service marker still verifies via
-        // the schema signature (backward compatibility for running dev servers).
         let legacy_port = spawn_mock_listener(|stream| {
             respond_http(stream, http_response("HTTP/1.1 200 OK", &[], LEGACY_HEALTH_BODY));
         });
@@ -2510,7 +2250,6 @@ mod tests {
             PortProbe::HealthyConflux
         );
 
-        // Chunked health responses verify as well.
         let chunked_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2526,7 +2265,6 @@ mod tests {
             PortProbe::HealthyConflux
         );
 
-        // Foreign 404 JSON → not Conflux.
         let not_found_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2538,7 +2276,6 @@ mod tests {
             PortProbe::ForeignListener
         );
 
-        // Foreign 200 {"ok":true} without the schema signature → not Conflux.
         let plain_ok_port = spawn_mock_listener(|stream| {
             respond_http(stream, http_response("HTTP/1.1 200 OK", &[], r#"{"ok":true}"#));
         });
@@ -2547,7 +2284,6 @@ mod tests {
             PortProbe::ForeignListener
         );
 
-        // Foreign 200 HTML → not Conflux.
         let html_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2559,7 +2295,6 @@ mod tests {
             PortProbe::ForeignListener
         );
 
-        // A spoofed service marker on an otherwise-valid body → not Conflux.
         let spoofed_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2571,8 +2306,6 @@ mod tests {
             PortProbe::ForeignListener
         );
 
-        // A momentarily slow but healthy Conflux still verifies within budget
-        // (single-shot semantics: the wall-clock budget is the cutoff).
         let slow_port = spawn_mock_listener(|stream| {
             thread::sleep(Duration::from_millis(250));
             respond_http(stream, http_response("HTTP/1.1 200 OK", &[], NEW_HEALTH_BODY));
@@ -2582,7 +2315,6 @@ mod tests {
             PortProbe::HealthyConflux
         );
 
-        // Nothing listening → closed.
         let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
@@ -2592,7 +2324,6 @@ mod tests {
 
     #[test]
     fn probes_time_out_cleanly_on_hung_listeners_within_budget() {
-        // Accept the connection but never send a byte — a frozen event loop.
         let hung_port = spawn_mock_listener(|stream| {
             thread::sleep(Duration::from_secs(10));
             drop(stream);
@@ -2608,8 +2339,6 @@ mod tests {
             "hung-listener probe must stay bounded, took {elapsed:?}"
         );
 
-        // A hung listener on a default/fallback port is skipped, never reused:
-        // selection advances to the next bindable fallback for a cold start.
         assert_eq!(
             select_launch_port_status_with(
                 None,
@@ -2623,8 +2352,6 @@ mod tests {
 
     #[test]
     fn probes_cap_noisy_oversized_responses_without_panicking_or_hanging() {
-        // A foreign server that keeps spewing bytes past the 8KB cap must be
-        // rejected promptly, without unbounded buffering, panic, or hang.
         let noisy_port = spawn_mock_listener(|stream| {
             respond_noise(
                 stream,
@@ -2641,8 +2368,6 @@ mod tests {
             "noisy-listener probe must stay bounded"
         );
 
-        // Close-delimited noise (no Content-Length) must hit the raw read cap
-        // and be rejected just as promptly.
         let spew_port = spawn_mock_listener(|stream| {
             respond_noise(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n");
         });
@@ -2659,7 +2384,6 @@ mod tests {
 
     #[test]
     fn explicit_conflux_port_reuses_verified_conflux_and_errors_on_foreign_listeners() {
-        // Explicit CONFLUX_PORT pointing at a verified Conflux listener reuses it.
         let healthy_port = spawn_mock_listener(|stream| {
             respond_http(stream, http_response("HTTP/1.1 200 OK", &[], NEW_HEALTH_BODY));
         });
@@ -2673,8 +2397,6 @@ mod tests {
             Ok((healthy_port, true))
         );
 
-        // Explicit CONFLUX_PORT held by a foreign listener is a clear error,
-        // never a silent attach to the foreign server.
         let foreign_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -2703,13 +2425,11 @@ mod tests {
             body,
         );
 
-        // Complete content-length response.
         assert_eq!(
             parse_http_response(full.as_bytes(), false),
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Truncated body stays incomplete until EOF, then becomes invalid.
         let truncated = &full[..full.len() - 5];
         assert_eq!(
             parse_http_response(truncated.as_bytes(), false),
@@ -2720,14 +2440,12 @@ mod tests {
             ParsedResponse::Invalid
         );
 
-        // LF-only line endings and uppercase header names still parse.
         let lf_only = format!("HTTP/1.1 200 OK\nCONTENT-LENGTH: {}\n\n{body}", body.len());
         assert_eq!(
             parse_http_response(lf_only.as_bytes(), false),
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Close-delimited bodies complete only at EOF.
         let close_delimited = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
         assert_eq!(
             parse_http_response(close_delimited.as_bytes(), false),
@@ -2738,14 +2456,12 @@ mod tests {
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Oversized declared bodies are rejected outright.
         let huge = format!("HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n{body}");
         assert_eq!(
             parse_http_response(huge.as_bytes(), false),
             ParsedResponse::Invalid
         );
 
-        // Malformed status lines are invalid.
         assert_eq!(
             parse_http_response(b"NOT-HTTP 200 OK\r\nContent-Length: 2\r\n\r\n{}", false),
             ParsedResponse::Invalid
@@ -2755,20 +2471,17 @@ mod tests {
             ParsedResponse::Invalid
         );
 
-        // HTTP/1.0 status lines parse like 1.1.
         let http10 = format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert_eq!(
             parse_http_response(http10.as_bytes(), false),
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // A header line without a colon is invalid.
         assert_eq!(
             parse_http_response(b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n", false),
             ParsedResponse::Invalid
         );
 
-        // Duplicate Content-Length: the last one wins.
         let dup_cl = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: 999\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -2778,7 +2491,6 @@ mod tests {
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Trailing bytes after the declared body are ignored.
         let extra = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}GARBAGE",
             body.len()
@@ -2788,7 +2500,6 @@ mod tests {
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Missing header terminator stays incomplete.
         assert_eq!(
             parse_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 2", false),
             ParsedResponse::Incomplete
@@ -2797,8 +2508,6 @@ mod tests {
 
     #[test]
     fn rejects_non_ok_statuses_even_with_conflux_shaped_bodies() {
-        // Only 200 + the exact payload counts: a proxy-style 204/301 carrying
-        // a Conflux-shaped body must never be treated as a reusable server.
         assert_eq!(
             classify_healthz_response(19527, 204, NEW_HEALTH_BODY),
             PortProbe::ForeignListener
@@ -2829,7 +2538,6 @@ mod tests {
             ParsedResponse::Complete { status: 200, body: body.to_string() }
         );
 
-        // Missing final chunk stays incomplete; malformed sizes are invalid.
         let partial = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
             body.len()
@@ -2839,7 +2547,6 @@ mod tests {
             ParsedResponse::Incomplete
         );
 
-        // Chunk extensions and trailer lines decode cleanly.
         let with_trailers = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x};name=val\r\n{body}\r\n0\r\nX-Foo: bar\r\n\r\n",
             body.len()
@@ -2853,8 +2560,6 @@ mod tests {
             ParsedResponse::Invalid
         );
 
-        // A hostile near-`usize::MAX` chunk size after a valid chunk must be
-        // rejected as invalid, never overflow the running-body arithmetic.
         let hostile = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nX\r\n{:x}\r\n",
             usize::MAX
@@ -2870,7 +2575,6 @@ mod tests {
         assert!(is_conflux_health_payload(
             r#"{"ok":true,"service":"conflux","version":"0.5.3","schema":"v2"}"#
         ));
-        // Field order is irrelevant; legacy servers without `service` verify.
         assert!(is_conflux_health_payload(r#"{"schema":"v2","ok":true,"version":"0.5.3"}"#));
         assert!(!is_conflux_health_payload(r#"{"ok":true}"#));
         assert!(!is_conflux_health_payload(r#"{"ok":true,"schema":"v2","service":"other"}"#));
@@ -2884,14 +2588,10 @@ mod tests {
 
     #[test]
     fn resolves_bind_host_defaulting_to_loopback_with_explicit_lan_opt_in() {
-        // Desktop binds loopback by default so unauthenticated local routes
-        // (command execution, settings reset) stay off the LAN.
         assert_eq!(DEFAULT_BIND_HOST, "127.0.0.1");
         assert_eq!(resolve_bind_host(None), "127.0.0.1");
         assert_eq!(resolve_bind_host(Some("")), "127.0.0.1");
         assert_eq!(resolve_bind_host(Some("  \t ")), "127.0.0.1");
-        // Explicit opt-in wins verbatim after trimming; the shell itself always
-        // reaches the server via 127.0.0.1, so 0.0.0.0 is the working LAN opt-in.
         assert_eq!(resolve_bind_host(Some("0.0.0.0")), "0.0.0.0");
         assert_eq!(resolve_bind_host(Some(" ::1 ")), "::1");
         assert_eq!(resolve_bind_host(Some(" 192.168.1.23 ")), "192.168.1.23");
@@ -2899,8 +2599,6 @@ mod tests {
 
     #[test]
     fn webview_url_and_readiness_probe_stay_on_loopback_even_when_bound_to_all_interfaces() {
-        // With the LAN opt-in (0.0.0.0) the WebView URL, readiness probe, and
-        // navigation allowlist must still target loopback only — never 0.0.0.0.
         let listener = TcpListener::bind(("0.0.0.0", 0)).expect("bind all interfaces");
         let port = listener.local_addr().unwrap().port();
         assert_eq!(build_app_url(port), format!("http://127.0.0.1:{port}/"));
@@ -2944,7 +2642,6 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&base);
 
-        // Fresh monorepo workspace build outputs.
         let ws_server = base.join("apps").join("server").join("dist").join("index.js");
         let ws_web_index = base.join("apps").join("web").join("dist").join("index.html");
         fs::create_dir_all(ws_server.parent().unwrap()).unwrap();
@@ -2952,7 +2649,6 @@ mod tests {
         fs::write(&ws_server, "// workspace server").unwrap();
         fs::write(&ws_web_index, "<!doctype html><!-- workspace -->").unwrap();
 
-        // Stale staged resources left in src-tauri/resources from an earlier build:desktop.
         let src_tauri = base.join("apps").join("desktop-tauri").join("src-tauri");
         let staged_server = src_tauri
             .join("resources")
@@ -2971,7 +2667,6 @@ mod tests {
 
         let debug_exe = src_tauri.join("target").join("debug").join("conflux-tauri.exe");
 
-        // Debug (`npm run dev:desktop`): must choose fresh workspace dist over stale src-tauri/resources.
         let dev_roots = build_candidate_roots(
             Some(src_tauri.join("target").join("debug")),
             Some(debug_exe),
@@ -2988,7 +2683,6 @@ mod tests {
             Some(ws_web_index.parent().unwrap())
         );
 
-        // Release / installed bundle: must prefer its own bundled resources ahead of any workspace checkout.
         let installed_dir = base.join("installed");
         let bundled_res = installed_dir.join("resources");
         let bundled_server = bundled_res.join("server").join("dist").join("index.js");
@@ -3136,10 +2830,6 @@ mod tests {
             .as_array()
             .expect("permissions must be configured");
         assert!(perms.iter().any(|p| p.as_str() == Some("allow-conflux-commands")));
-        // The webview only ever talks to the Rust-mediated confluxDesktop
-        // commands (zero @tauri-apps/plugin-process/plugin-updater imports in
-        // apps/web/src), so neither plugin's default permission may be granted
-        // to remote origins.
         assert!(
             !perms.iter().any(|p| p.as_str() == Some("process:default")),
             "process:default is unused by apps/web and must not be granted to remote origins"
@@ -3174,10 +2864,6 @@ mod tests {
         }
     }
 
-    /// Node script that spawns a long-lived grandchild reporting its pid via a
-    /// file, then stays alive itself. The grandchild keeps the default
-    /// process group on Unix (no setsid), so group signals reach it; on
-    /// Windows job membership is inherited regardless of process groups.
     const NODE_TREE_PARENT_SCRIPT: &str = r#"
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -3190,9 +2876,6 @@ spawn(
 setInterval(function () {}, 1000);
 "#;
 
-    /// Test-only Win32 process liveness probe (synchronizable handle + the
-    /// classic signaled/timeout wait), mirroring how the job tests observe
-    /// grandchildren that the Rust side never spawned directly.
     #[cfg(windows)]
     mod test_win_ffi {
         #![allow(non_snake_case)]
@@ -3215,7 +2898,6 @@ setInterval(function () {}, 1000);
             }
             let wait = unsafe { WaitForSingleObject(handle, 0) };
             unsafe { CloseHandle(handle) };
-            // WAIT_OBJECT_0 (0) = terminated; WAIT_FAILED = not observable.
             wait == WAIT_TIMEOUT
         }
     }
@@ -3223,7 +2905,6 @@ setInterval(function () {}, 1000);
     fn process_alive(pid: u32) -> bool {
         #[cfg(unix)]
         {
-            // Signal 0 is the standard existence probe (EPERM still means alive).
             unsafe { unix_ffi::kill(pid as i32, 0) == 0 }
         }
         #[cfg(windows)]
@@ -3280,9 +2961,7 @@ setInterval(function () {}, 1000);
         dir
     }
 
-    /// Build a launch spec whose "server" is a fake node script — the port is
-    /// either a mock /healthz listener (ready path) or a closed port
-    /// (`closed_ephemeral_port`).
+    // Build a launch spec whose "server" is a fake node script — the port is
     fn fake_server_launch_spec(dir: &Path, entry_js: &str, port: u16) -> ServerLaunchSpec {
         let entry = dir
             .join("apps")
@@ -3302,8 +2981,7 @@ setInterval(function () {}, 1000);
         }
     }
 
-    /// An ephemeral port that had a listener and now has none: probes on it
-    /// stay `Closed` for the readiness watcher's lifetime.
+    // An ephemeral port that had a listener and now has none: probes on it
     fn closed_ephemeral_port() -> u16 {
         let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
         let port = closed.local_addr().unwrap().port();
@@ -3322,9 +3000,7 @@ setInterval(function () {}, 1000);
             .expect("managed server owns a tracked child")
     }
 
-    /// The kernel rejects a short JOBOBJECT_EXTENDED_LIMIT_INFORMATION with
-    /// ERROR_BAD_LENGTH, which would silently disable kill-on-close — the
-    /// exact regression this size guard pins (x64 ABI: 144 bytes).
+    // The kernel rejects a short JOBOBJECT_EXTENDED_LIMIT_INFORMATION with
     #[cfg(all(windows, target_pointer_width = "64"))]
     #[test]
     fn win32_job_limit_struct_matches_the_kernel_abi_size() {
@@ -3353,7 +3029,6 @@ setInterval(function () {}, 1000);
             wait_for_process_exit(grandchild_pid, 10),
             "grandchild must die with the tracked child (job object on Windows, process group on Unix)"
         );
-        // Stopping again after the tree is gone stays a no-op.
         tracked.stop();
 
         let _ = fs::remove_dir_all(&dir);
@@ -3366,8 +3041,6 @@ setInterval(function () {}, 1000);
 
         let tracked = spawn_node_tree_parent(&pid_file);
         let grandchild_pid = wait_for_pid_file(&pid_file, 10);
-        // Drop (the crash/unwind path) must run the same whole-tree stop as
-        // an explicit stop(): the shell dying can never leak the server tree.
         drop(tracked);
         assert!(
             wait_for_process_exit(grandchild_pid, 10),
@@ -3385,15 +3058,12 @@ setInterval(function () {}, 1000);
 
         let mut tracked = spawn_node_tree_parent(&pid_file);
         let grandchild_pid = wait_for_pid_file(&pid_file, 10);
-        // Kill ONLY the direct child: the server "crashed", stranding the
-        // grandchild (an agent CLI) in the tracked process group.
         tracked.child.kill().expect("kill direct child only");
         let _ = tracked.child.wait();
         assert!(
             process_alive(grandchild_pid),
             "grandchild must survive the parent-only kill"
         );
-        // stop() must sweep the whole leftover group with SIGKILL.
         tracked.stop();
         assert!(
             wait_for_process_exit(grandchild_pid, 10),
@@ -3430,8 +3100,6 @@ setInterval(function () {}, 1000);
     #[test]
     fn managed_server_respawns_after_update_failure_and_refuses_after_final_stop() {
         let dir = temp_test_dir("respawn");
-        // Recovery verifies a real /healthz response, so stand in a Conflux-
-        // shaped listener for the respawned fake server.
         let health_port = spawn_mock_listener(|stream| {
             respond_http(
                 stream,
@@ -3444,7 +3112,6 @@ setInterval(function () {}, 1000);
         let first_pid = managed_server_pid(&server);
         assert!(process_alive(first_pid));
 
-        // Updater pre-install stop: tree dead, but still respawnable.
         server.stop_for_update();
         assert!(
             wait_for_process_exit(first_pid, 10),
@@ -3452,13 +3119,9 @@ setInterval(function () {}, 1000);
         );
         assert!(server.child.lock().unwrap().is_none());
 
-        // Install failed → recovery respawns a fresh tracked tree and
-        // verifies its readiness against /healthz before reporting success.
         server
             .respawn_after_update_failure()
             .expect("respawn after failed install");
-        // The pre-install log survives for post-mortem instead of being
-        // truncated by the respawn's fresh log file.
         assert!(
             dir.join("server.pre-install.log").exists(),
             "respawn must preserve the pre-install server log"
@@ -3467,7 +3130,6 @@ setInterval(function () {}, 1000);
         assert_ne!(first_pid, second_pid);
         assert!(process_alive(second_pid));
 
-        // Final app exit: the tree dies and recovery must never resurrect it.
         server.stop();
         assert!(
             wait_for_process_exit(second_pid, 10),
@@ -3487,10 +3149,6 @@ setInterval(function () {}, 1000);
     #[test]
     fn respawn_recovery_fails_loudly_when_the_server_dies_immediately() {
         let dir = temp_test_dir("respawn-dead");
-        // A half-replaced install can crash the respawned Node at once: the
-        // recovery hook must surface that as an error instead of reporting a
-        // resurrection that never happened. No listener stands in for the
-        // server here, so readiness can only come from the (dying) process.
         let spec = fake_server_launch_spec(&dir, "process.exit(3);\n", closed_ephemeral_port());
 
         let server = ManagedServer::from_launch(spec).expect("spawn fake local server");
@@ -3516,8 +3174,6 @@ setInterval(function () {}, 1000);
     #[test]
     fn server_boot_watch_times_out_with_a_clear_error_when_never_becoming_ready() {
         let dir = temp_test_dir("boot-timeout");
-        // Alive but never listening: the "half-replaced install that hangs
-        // instead of crashing" case — only the deadline can end the wait.
         let spec = fake_server_launch_spec(
             &dir,
             "setInterval(function () {}, 1000);\n",
@@ -3539,8 +3195,6 @@ setInterval(function () {}, 1000);
 
     #[test]
     fn warm_start_managed_server_recovery_is_a_no_op() {
-        // Reusing an externally owned server: the recovery hook has nothing
-        // of ours to restart and must succeed without spawning anything.
         let server = ManagedServer::new(None);
         server
             .respawn_after_update_failure()
