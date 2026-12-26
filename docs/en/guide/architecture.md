@@ -15,8 +15,8 @@ Conflux solves this with a **local-first** architecture: local SQLite WAL + Fast
 ```text
 Clients
   ├── apps/desktop-tauri   Tauri v2 shell (Rust), tray, external-link boundary, server staging
-  └── apps/web             Vite + React 18 + Tailwind + React Flow workspace
-                           (Workbench, Plugins Manager, Skill Manager, PR browser, Graph, Rooms, Workflows)
+  └── apps/web             Vite + React 18 + Tailwind workspace
+                           (Workbench, Docked Overview, Plugins Manager, Skill Manager, PR browser, Graph, Settings)
 
 Server (apps/server · Fastify)
   ├── HTTP API + SSE + OpenAPI (/docs)
@@ -42,11 +42,11 @@ Shared Contracts, SDK & Guards
 
 Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners pair with a unified `RuntimeAdapter` driving all three native protocols (Claude Agent SDK, Codex app-server, and Antigravity `agy acp`): live model discovery/switching, background tasks & subagents, dynamic MCP & OAuth, native session ops, MCP elicitation cards, account/rate-limit telemetry, and Codex native code review. See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
 
-### 2. Unified Workbench, Git & PR Review
+### 2. Unified Workbench, Pure-Directory Workspaces & Git / PR Review
 
-- Manage **managed threads** (direct directory / Git worktree / PR checkout) alongside **observed external sessions**;
-- Built-in right-hand Git inspector and repository PR browser with inline diff annotations queued straight back to agents;
-- Global Approvals inbox, multi-agent Rooms, and DAG Workflows supporting structured JSON Schema outputs and tool nodes.
+- **Add Workspace** is strictly directory-first (detected directories from other agents + local directory import), decoupled from runtime/session setup;
+- Manage **managed threads** (direct directory / Git worktree / PR checkout) alongside **observed external sessions**, with pre-first-turn runtime/worktree switching (`PATCH /threads/:id/setup`) and in-place local-to-worktree promotion (`POST /threads/:id/promote-worktree`);
+- Single-row docked approval bar above the composer, 4-line masked Live Tail for running commands, auto-expanded failed commands with one-click error copy, docked Overview drawer, and right-hand Git/PR diff review.
 
 ### 3. Plugin System, Extension Host & Unified Tool Gateway
 

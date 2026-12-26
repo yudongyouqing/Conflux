@@ -15,8 +15,8 @@ Conflux 以**本地优先**架构解决这些问题：单机 SQLite WAL + Fastif
 ```text
 客户端
   ├── apps/desktop-tauri   Tauri v2 桌面壳（Rust）、托盘、外链安全边界与服务端资源打包
-  └── apps/web             Vite + React 18 + Tailwind + React Flow 工作空间
-                           （Workbench、Plugins Manager、Skill Manager、PR 浏览器、Graph、Rooms、Workflows）
+  └── apps/web             Vite + React 18 + Tailwind 工作空间
+                           （Workbench、Docked Overview、Plugins Manager、Skill Manager、PR 浏览器、Graph、Settings）
 
 服务端（apps/server · Fastify）
   ├── HTTP API + SSE + OpenAPI (/docs)
@@ -42,11 +42,11 @@ Conflux 以**本地优先**架构解决这些问题：单机 SQLite WAL + Fastif
 
 内置 Claude Code、Codex CLI 与 Antigravity（AGY）增量扫描器，同时通过统一 `RuntimeAdapter` 驱动三大原生受管协议（Claude Agent SDK、Codex app-server、Antigravity `agy acp`）：支持实时模型发现与切换、后台任务与子智能体追踪、动态 MCP 与 OAuth、原生会话操作、MCP Elicitation 卡片、账号与速率限制监控及 Codex 原生代码审查。详见 [插件与原生 SDK 指南](/guide/plugins-and-sdk)。
 
-### 2. 统一工作台、Git 与 PR 审阅
+### 2. 统一工作台、纯目录工作区与 Git / PR 审阅
 
-- 同屏管理**受管线程**（直开目录 / Git Worktree / PR Checkout）与**外部观测会话**；
-- 内置右侧 Git 检查器与仓库 PR 浏览器，支持行内 Diff 批注一键回传给智能体；
-- 提供全局审批收件箱（Approvals）、多智能体房间编排（Rooms）与支持结构化输出和工具节点的有向无环图工作流（DAG Workflows）。
+- 「添加工作区」严格聚焦目录管理（其他 Agent 已有目录 + 导入目录），与会话/运行时配置解耦；
+- 同屏管理**受管线程**（直开目录 / Git Worktree / PR Checkout）与**外部观测会话**，支持首轮前原地切换运行时与本地/Worktree 模式，以及已有历史会话一键迁入独立 Worktree；
+- 顶部单行停靠审批条、运行中 Live Tail 实时输出与失败自动展开；右侧支持停靠概览抽屉与分屏 Git / PR 审阅、行内 Diff 批注回传智能体。
 
 ### 3. 插件系统、Extension Host 与统一工具网关
 
