@@ -19,6 +19,7 @@ import {
   ArchiveRestore,
   Crosshair,
   FolderPlus,
+  GitBranch,
   GitFork,
   Loader2,
   RefreshCw,
@@ -33,6 +34,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { validateGitBranchName } from "../git-branch";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { SmoothDisclosure } from "./SmoothDisclosure";
@@ -146,6 +148,10 @@ export function ComposerControlHub({
   const [revertTurns, setRevertTurns] = useState(1);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteWithWorktree, setDeleteWithWorktree] = useState(false);
+  // Direct -> worktree promotion state
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [promoteBranch, setPromoteBranch] = useState("");
+  const [promoteCarry, setPromoteCarry] = useState(false);
   // Codex native goal & context injection state
   const [goalInfo, setGoalInfo] = useState<ThreadGoalInfo | null>(null);
   const [goalObjective, setGoalObjective] = useState("");
@@ -170,6 +176,7 @@ export function ComposerControlHub({
   const has1mContext = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
   const activeProfile = thread.sdk_config?.permission_profile ?? null;
   const archived = thread.archived === true;
+  const promoteBranchIssue = promoteBranch.trim() ? validateGitBranchName(promoteBranch) : null;
 
   useEffect(() => {
     setOpen(false);
@@ -217,6 +224,9 @@ export function ComposerControlHub({
     setRevertTurns(1);
     setDeleteArmed(false);
     setDeleteWithWorktree(false);
+    setPromoteOpen(false);
+    setPromoteBranch("");
+    setPromoteCarry(false);
     setGoalInfo(null);
     setGoalObjective("");
     setGoalStatus("active");
@@ -1680,6 +1690,83 @@ export function ComposerControlHub({
                 </span>
               )}
             </div>
+
+            {thread.kind === "managed" && !thread.worktree_path && (
+              <div className="space-y-1.5 border-t border-line pt-2.5" data-testid="hub-promote-section">
+                {!promoteOpen ? (
+                  <button
+                    type="button"
+                    data-testid="hub-promote-worktree-btn"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setPromoteBranch("");
+                      setPromoteCarry(false);
+                      setPromoteOpen(true);
+                    }}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                  >
+                    <GitBranch className="h-3 w-3" />
+                    移入 Worktree
+                  </button>
+                ) : (
+                  <div className="space-y-1.5 rounded-lg border border-line bg-surface px-2.5 py-2">
+                    <div className="text-ink">移入独立 Worktree，会话与历史保持不变。</div>
+                    <input
+                      type="text"
+                      data-testid="hub-promote-branch-input"
+                      value={promoteBranch}
+                      maxLength={120}
+                      aria-invalid={promoteBranchIssue ? "true" : undefined}
+                      onChange={(e) => setPromoteBranch(e.target.value)}
+                      placeholder="分支名（可选，留空自动生成）"
+                      className="h-7 w-full rounded-lg border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                    />
+                    {promoteBranchIssue && (
+                      <div role="alert" className="text-2xs text-danger">
+                        {promoteBranchIssue}
+                      </div>
+                    )}
+                    <label className="flex items-center gap-1.5 text-ink">
+                      <input
+                        type="checkbox"
+                        data-testid="hub-promote-carry-check"
+                        checked={promoteCarry}
+                        onChange={(e) => setPromoteCarry(e.target.checked)}
+                      />
+                      携带未提交改动
+                    </label>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPromoteOpen(false)}
+                        className="h-6 rounded-full px-3 text-ink-muted transition-colors hover:bg-tile-hover"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="hub-promote-confirm-btn"
+                        disabled={busy !== null || Boolean(promoteBranchIssue)}
+                        onClick={() =>
+                          void run("promote", async () => {
+                            const res = await api.promoteThreadWorktree(thread.id, {
+                              branch_name: promoteBranch.trim() || null,
+                              carry_changes: promoteCarry,
+                            });
+                            setPromoteOpen(false);
+                            refreshThread();
+                            setNotice(`已移入 Worktree（分支 ${res.thread.worktree_branch ?? "自动生成"}）`);
+                          })
+                        }
+                        className="h-6 rounded-full bg-accent px-2.5 font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+                      >
+                        {busy === "promote" ? "移入中…" : "确认移入"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Stop & permanent delete: release the writer lock (to apply
                 launch-time config via restart) or remove the thread for good. */}

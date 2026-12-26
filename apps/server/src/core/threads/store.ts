@@ -670,6 +670,7 @@ export function updateThread(
   patch: Partial<{
     project_id: number | null;
     name: string;
+    runtime: RuntimeId;
     state: ThreadState;
     approval_mode: ApprovalMode;
     incoming_call_mode: IncomingCallMode;
