@@ -55,6 +55,7 @@ import {
   type ThreadMcpToolCallResponse,
   type ThreadOrigin,
   type ThreadOutputStylesResponse,
+  type ThreadPromoteWorktreeRequest,
   type ThreadProviderItemsResponse,
   type ThreadProviderTurnsResponse,
   type ThreadRateLimitInfo,
@@ -69,6 +70,7 @@ import {
   type ThreadRuntimeSkillsResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
+  type ThreadSetupUpdateRequest,
   type ThreadShellResponse,
   type ThreadSubagentsResponse,
   type ThreadAgentsResponse,
@@ -119,6 +121,7 @@ import {
 } from "../cli-probe.js";
 import { ensureProjectForDir, getProject } from "../projects.js";
 import {
+  carryUncommittedChanges,
   checkoutPrWorktree,
   cleanupWorktree,
   countWorktreeDirtyFiles,
@@ -4451,6 +4454,176 @@ export class ThreadManager {
       payload: { action: "worktree_cleaned", thread: updated },
     });
     return updated;
+  }
+
+  // Patch runtime/model/workspace_mode on a prompt-less managed thread and reset any idle process.
+  async updateThreadSetup(threadId: string, input: ThreadSetupUpdateRequest): Promise<AgentThread> {
+    const thread = this.requireSetupEditableThread(threadId);
+    if (input.runtime !== undefined && !isValidRuntime(input.runtime)) {
+      throw errorWithStatus(`unsupported runtime: ${input.runtime}`, 400);
+    }
+    const mode = input.workspace_mode;
+    if (mode !== undefined && mode !== "direct" && mode !== "worktree") {
+      throw errorWithStatus("workspace_mode 必须为 direct 或 worktree", 400);
+    }
+    if (input.runtime === undefined && mode === undefined && input.model === undefined) {
+      throw errorWithStatus("至少提供 runtime 或 workspace_mode 之一", 400);
+    }
+
+    const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
+    const patch: Parameters<typeof updateThread>[2] = {};
+    const runtimeChanged = input.runtime !== undefined && input.runtime !== thread.runtime;
+    let stoppedForRespawn = false;
+
+    if (mode === "worktree" && !thread.worktree_path) {
+      const wt = await createWorktree(project?.root_path ?? thread.workdir, thread.name, input.branch_name ?? null);
+      await this.stopLiveForRespawn(threadId);
+      stoppedForRespawn = true;
+      Object.assign(patch, {
+        workdir: wt.worktreePath,
+        worktree_path: wt.worktreePath,
+        worktree_branch: wt.branch,
+        base_branch: wt.baseBranch,
+        provider_thread_id: null,
+      });
+    } else if (mode === "direct" && thread.worktree_path) {
+      const dirtyCount = await countWorktreeDirtyFiles(thread.worktree_path);
+      if (dirtyCount > 0) throw new WorktreeDirtyError(dirtyCount);
+      const rootPath = project?.root_path ?? resolve(thread.worktree_path, "..", "..");
+      await this.stopLiveForRespawn(threadId);
+      stoppedForRespawn = true;
+      await cleanupWorktree(rootPath, thread.worktree_path, thread.worktree_branch, true);
+      Object.assign(patch, {
+        workdir: rootPath,
+        worktree_path: null,
+        worktree_branch: null,
+        provider_thread_id: null,
+      });
+    }
+    if (runtimeChanged || input.model !== undefined) {
+      if (!stoppedForRespawn) await this.stopLiveForRespawn(threadId);
+      if (runtimeChanged) patch.runtime = input.runtime;
+      patch.model = runtimeChanged && input.model === undefined ? null : (input.model?.trim() || null);
+      patch.provider_thread_id = null;
+    }
+
+    const updated = this.decorateThread(updateThread(this.db, threadId, patch)!);
+    appendThreadEvent(this.db, {
+      threadId,
+      type: "status",
+      payload: {
+        phase: "setup_updated",
+        ...(input.runtime ? { runtime: input.runtime } : {}),
+        ...(mode ? { workspace_mode: mode } : {}),
+      },
+    });
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: { action: "setup_updated", thread: updated },
+    });
+    return updated;
+  }
+
+  // Promote a managed direct-mode thread in place into an isolated git worktree.
+  async promoteThreadWorktree(
+    threadId: string,
+    input: ThreadPromoteWorktreeRequest,
+  ): Promise<AgentThread> {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    if (thread.kind !== "managed") {
+      throw errorWithStatus("外部会话不能移入 Worktree，请新建托管会话或使用接管", 409);
+    }
+    if (thread.worktree_path) {
+      throw errorWithStatus("该会话已在独立 Worktree 中，无需重复移入", 409);
+    }
+    const live = this.live.get(threadId);
+    if (thread.state === "running" || thread.state === "waiting_approval" || live?.activeTurn || live?.submitting) {
+      throw errorWithStatus("会话正在执行中，请等待本轮结束或先中断再移入 Worktree", 409);
+    }
+    if (!(await isGitRepo(thread.workdir))) {
+      throw errorWithStatus("当前项目目录不是 Git 仓库，无法移入 Worktree", 400);
+    }
+    let dirtyCount: number;
+    try {
+      dirtyCount = await countWorktreeDirtyFiles(thread.workdir);
+    } catch (err) {
+      if (err instanceof WorktreeDirtyError) {
+        throw errorWithStatus("无法确认工作区是否有未提交改动，请先提交后再移入 Worktree", 409);
+      }
+      throw err;
+    }
+    if (dirtyCount > 0 && input.carry_changes !== true) {
+      throw errorWithStatus(
+        `工作区有 ${dirtyCount} 个文件未提交。请先提交，或勾选「携带未提交改动」后重试`,
+        409,
+      );
+    }
+    const project = thread.project_id ? getProject(this.db, thread.project_id) : null;
+    const rootPath = project?.root_path ?? thread.workdir;
+    const wt = await createWorktree(rootPath, thread.name, input.branch_name ?? null);
+    let carried = 0;
+    if (dirtyCount > 0 && input.carry_changes === true) {
+      try {
+        carried = await carryUncommittedChanges(thread.workdir, wt.worktreePath);
+      } catch (err) {
+        await cleanupWorktree(rootPath, wt.worktreePath, wt.branch, true);
+        throw err;
+      }
+    }
+    await this.stopLiveForRespawn(threadId);
+    const updated = this.decorateThread(
+      updateThread(this.db, threadId, {
+        workdir: wt.worktreePath,
+        worktree_path: wt.worktreePath,
+        worktree_branch: wt.branch,
+        base_branch: wt.baseBranch,
+      })!,
+    );
+    appendThreadEvent(this.db, {
+      threadId,
+      type: "status",
+      payload: { phase: "worktree_promoted", branch: wt.branch, carried_changes: carried },
+    });
+    publishLiveEvent({
+      type: "thread.updated",
+      project_id: updated.project_id,
+      thread_id: updated.id,
+      payload: { action: "worktree_promoted", thread: updated },
+    });
+    return updated;
+  }
+
+  // Guard setup mutations: managed, prompt-less, and idle.
+  private requireSetupEditableThread(threadId: string): AgentThread {
+    const thread = getThread(this.db, threadId);
+    if (!thread) throw errorWithStatus("thread not found", 404);
+    if (thread.kind !== "managed") {
+      throw errorWithStatus("外部会话不支持修改启动配置，请新建托管会话后再试", 409);
+    }
+    if (listThreadRuns(this.db, threadId, 1).length > 0) {
+      throw errorWithStatus(
+        "会话已发送过消息，不能再修改运行时或工作区模式；如需隔离请使用「移入 Worktree」",
+        409,
+      );
+    }
+    const live = this.live.get(threadId);
+    if (
+      thread.state === "running" ||
+      thread.state === "waiting_approval" ||
+      live?.activeTurn ||
+      live?.submitting
+    ) {
+      throw errorWithStatus("会话正在执行中，请等待本轮结束或先中断再修改启动配置", 409);
+    }
+    return thread;
+  }
+
+  // Stop an idle live process so the next prompt re-spawns under updated settings.
+  private async stopLiveForRespawn(threadId: string): Promise<void> {
+    if (this.live.has(threadId)) await this.stopThread(threadId);
   }
 
   startQueuePolling(intervalMs = 2000): void {

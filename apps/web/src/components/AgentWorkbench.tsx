@@ -26,6 +26,7 @@ import {
   type ThreadCheckpoint,
   type ThreadEvent,
   type ThreadRewindFilesResponse,
+  type ThreadWorkspaceMode,
   type ThreadTranscriptResponse,
   type TranscriptItem,
   type WorkspaceTreeResponse,
@@ -1758,6 +1759,80 @@ function RewindFilesControl({
 /** One-shot notices carried across a takeover jump to a freshly created thread (survives remounts). */
 const pendingThreadNotices = new Map<string, string>();
 
+const PRE_TURN_RUNTIME_LABELS: Record<RuntimeId, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  acp: "ACP",
+};
+
+// Inline runtime/worktree switcher shown on empty pre-first-turn managed sessions.
+function PreTurnSetupSwitcher({
+  thread,
+  runtimeChoices,
+  busy,
+  onApply,
+}: {
+  thread: AgentThread;
+  runtimeChoices: RuntimeId[];
+  busy: boolean;
+  onApply: (patch: { runtime?: RuntimeId; workspace_mode?: ThreadWorkspaceMode }) => void;
+}) {
+  const currentMode: ThreadWorkspaceMode = thread.worktree_path ? "worktree" : "direct";
+  return (
+    <div
+      data-testid="pre-turn-setup"
+      className="mt-5 flex flex-wrap items-center justify-center gap-2.5"
+    >
+      <div className="inline-flex items-center gap-0.5 rounded-full border border-line bg-elev p-0.5">
+        {runtimeChoices.map((runtime) => {
+          const active = runtime === thread.runtime;
+          return (
+            <button
+              key={runtime}
+              type="button"
+              data-testid={`pre-turn-runtime-${runtime}`}
+              disabled={busy || active}
+              aria-pressed={active}
+              onClick={() => onApply({ runtime })}
+              className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+                active
+                  ? "bg-tile-active font-semibold text-ink"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+              }`}
+            >
+              {PRE_TURN_RUNTIME_LABELS[runtime]}
+            </button>
+          );
+        })}
+      </div>
+      <span className="h-4 w-px bg-line" />
+      <div className="inline-flex items-center gap-0.5 rounded-full border border-line bg-elev p-0.5">
+        {(["direct", "worktree"] as const).map((mode) => {
+          const active = mode === currentMode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              data-testid={`pre-turn-mode-${mode}`}
+              disabled={busy || active}
+              aria-pressed={active}
+              onClick={() => onApply({ workspace_mode: mode })}
+              className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+                active
+                  ? "bg-tile-active font-semibold text-ink"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+              }`}
+            >
+              {mode === "direct" ? "本地目录" : "Worktree"}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 const PRIMARY_FORK_RUNTIMES: RuntimeId[] = ["antigravity", "claude", "codex"];
 
 export function AgentWorkbench({
@@ -1988,6 +2063,7 @@ export function AgentWorkbench({
 
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [exportingMd, setExportingMd] = useState(false);
+  const [setupBusy, setSetupBusy] = useState(false);
 
   const handleLoadOlderTranscript = async () => {
     const current = transcriptQuery.data;
@@ -2710,6 +2786,30 @@ export function AgentWorkbench({
     }
   };
 
+  const handlePreTurnSetup = async (patch: {
+    runtime?: RuntimeId;
+    workspace_mode?: ThreadWorkspaceMode;
+  }) => {
+    if (!thread || setupBusy) return;
+    setSetupBusy(true);
+    setActionError(null);
+    try {
+      const res = await api.updateThreadSetup(thread.id, patch);
+      setActionNotice(
+        patch.workspace_mode === "worktree"
+          ? `已切换为 Worktree（分支 ${res.thread.worktree_branch ?? "自动生成"}）`
+          : patch.workspace_mode === "direct"
+            ? "已切换为本地目录模式"
+            : `已切换运行时为 ${PRE_TURN_RUNTIME_LABELS[patch.runtime ?? thread.runtime]}`,
+      );
+      invalidateThread();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
   const handleRollback = async (checkpointId: number) => {
     setActionError(null);
     try {
@@ -2821,6 +2921,16 @@ export function AgentWorkbench({
   // or MCP state, and only managed sessions accept image attachments.
   const managedLive = thread.kind === "managed" && thread.live === true;
   const canAttach = thread.kind === "managed";
+  const preFirstTurn =
+    Boolean(detailQuery.data) &&
+    thread.kind === "managed" &&
+    runs.length === 0 &&
+    timeline.length === 0 &&
+    !isBusy &&
+    thread.archived !== true;
+  const preTurnRuntimeChoices = (["claude", "codex", "antigravity", "acp"] as RuntimeId[]).filter(
+    (r) => r === thread.runtime || !cliProbes.some((p) => p.runtime === r && !p.available),
+  );
   // Only persisted events that replace or conclude a streamed block retire the
   // live tail; unrelated events (e.g. task_started, api_retry) must not hide
   // the already-streamed prefix mid-turn.
@@ -2992,8 +3102,16 @@ export function AgentWorkbench({
                   </>
                 )}
               </p>
+              {preFirstTurn && (
+                <PreTurnSetupSwitcher
+                  thread={thread}
+                  runtimeChoices={preTurnRuntimeChoices}
+                  busy={setupBusy}
+                  onApply={(patch) => void handlePreTurnSetup(patch)}
+                />
+              )}
               {!composerLocked && (
-                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   {[
                     "梳理当前项目结构与入口",
                     "检查最近改动并跑一遍测试",

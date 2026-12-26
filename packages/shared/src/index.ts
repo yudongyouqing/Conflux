@@ -759,6 +759,20 @@ export function joinModelEffort(model: string | null | undefined, effort: string
   return `${m}@${e}`;
 }
 
+export type ThreadWorkspaceMode = "direct" | "worktree";
+
+export interface ThreadSetupUpdateRequest {
+  runtime?: RuntimeId;
+  model?: string | null;
+  workspace_mode?: ThreadWorkspaceMode;
+  branch_name?: string | null;
+}
+
+export interface ThreadPromoteWorktreeRequest {
+  branch_name?: string | null;
+  carry_changes?: boolean;
+}
+
 export interface ThreadDetailResponse {
   thread: AgentThread;
   runs: ThreadRun[];

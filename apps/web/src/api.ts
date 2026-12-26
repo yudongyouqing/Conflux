@@ -114,6 +114,8 @@ import {
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
+  type ThreadPromoteWorktreeRequest,
+  type ThreadSetupUpdateRequest,
   type ThreadAuthInfoResponse,
   type TurnSkillReference,
   type ThreadAuthLoginResponse,
@@ -636,6 +638,16 @@ export const api = {
     request<{ thread: AgentThread; hotSwitched: boolean }>(`/threads/${id}/model`, {
       method: "POST",
       body: JSON.stringify({ model }),
+    }),
+  updateThreadSetup: (id: string, body: ThreadSetupUpdateRequest) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/setup`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  promoteThreadWorktree: (id: string, body: ThreadPromoteWorktreeRequest) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/promote-worktree`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   setApprovalMode: (id: string, approval_mode: ApprovalMode) =>
     request<{ thread: AgentThread }>(`/threads/${id}/approval-mode`, {

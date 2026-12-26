@@ -7,9 +7,10 @@ import {
   rmSync,
   statSync,
   appendFileSync,
+  copyFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   GitActionResult,
@@ -422,6 +423,48 @@ export async function createWorktree(
     await runGit(projectRoot, ["worktree", "add", "-b", branch, worktreePath, "HEAD"]);
   }
   return { worktreePath, branch, baseBranch };
+}
+
+// Copy tracked diffs and untracked files from sourceDir into a fresh worktree without mutating sourceDir.
+export async function carryUncommittedChanges(
+  sourceDir: string,
+  worktreePath: string,
+): Promise<number> {
+  const tracked = await runGit(
+    sourceDir,
+    ["-c", "core.quotepath=false", "diff", "--binary", "HEAD"],
+    { allowFailure: true },
+  );
+  if (!tracked.ok) {
+    throw Object.assign(
+      new Error(`读取未提交改动失败：${(tracked.stderr || tracked.stdout).trim().slice(0, 200)}`),
+      { statusCode: 400 },
+    );
+  }
+  let carried = 0;
+  if (tracked.stdout.trim()) {
+    const applied = await runGit(worktreePath, ["apply", "--whitespace=nowarn", "-"], {
+      allowFailure: true,
+      input: tracked.stdout.endsWith("\n") ? tracked.stdout : `${tracked.stdout}\n`,
+    });
+    if (!applied.ok) {
+      throw Object.assign(
+        new Error(`未提交改动无法完整带入 Worktree：${(applied.stderr || applied.stdout).trim().slice(0, 200)}`),
+        { statusCode: 409 },
+      );
+    }
+    carried++;
+  }
+  const status = await getGitStatus(sourceDir);
+  for (const file of status.files.filter((f) => f.status === "untracked")) {
+    const src = resolve(sourceDir, file.path);
+    const dest = resolve(worktreePath, file.path);
+    if (isPathOutsideRoot(sourceDir, src) || isPathOutsideRoot(worktreePath, dest)) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    copyFileSync(src, dest);
+    carried++;
+  }
+  return carried;
 }
 
 /**

@@ -14,6 +14,8 @@ import {
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpServerConfig,
+  type ThreadPromoteWorktreeRequest,
+  type ThreadSetupUpdateRequest,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
   type TakeoverMode,
@@ -1670,6 +1672,37 @@ export function registerThreadRoutes(
         const thread = await requireManager().cleanupThreadWorktree(req.params.id, {
           force: req.body?.force === true,
         });
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
+  );
+
+  app.patch<{ Params: { id: string }; Body: ThreadSetupUpdateRequest }>(
+    "/threads/:id/setup",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().updateThreadSetup(req.params.id, req.body ?? {});
+        invalidateGitStatusCache();
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: ThreadPromoteWorktreeRequest }>(
+    "/threads/:id/promote-worktree",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().promoteThreadWorktree(req.params.id, {
+          branch_name: req.body?.branch_name ?? null,
+          carry_changes: req.body?.carry_changes === true,
+        });
+        invalidateGitStatusCache();
         return reply.send({ thread });
       } catch (err) {
         if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
