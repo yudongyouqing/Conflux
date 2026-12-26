@@ -886,6 +886,27 @@ export function upsertObservedThread(
   return created;
 }
 
+// Pin an active or external session into a curated project folder.
+export function adoptThreadIntoProject(
+  db: DB,
+  id: string,
+  projectId: number | null,
+): AgentThread | null {
+  const existing = getThread(db, id);
+  if (!existing) return null;
+  const resolvedProjectId =
+    projectId !== null
+      ? projectId
+      : (existing.project_id ?? findExistingProjectForDir(db, existing.workdir)?.id ?? null);
+  const now = nowIso();
+  db.prepare(
+    `UPDATE agent_threads
+     SET project_id = ?, dismissed_at = NULL, imported_at = COALESCE(imported_at, ?), updated_at = ?
+     WHERE id = ?`,
+  ).run(resolvedProjectId, now, now, id);
+  return getThread(db, id);
+}
+
 export function listThreadsByMicaPane(db: DB, paneId: number): AgentThread[] {
   const rows = db
     .prepare(

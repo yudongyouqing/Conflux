@@ -202,9 +202,15 @@ test("DiscoveryCoordinator auto-binds promoted sessions via paneMatcherDeps with
   const dir = mkdtempSync(join(tmpdir(), "conflux-disc-pane-"));
   const claudeHome = join(dir, "claude");
   const projDir = join(claudeHome, "projects", "demo-proj");
+  const sessionsDir = join(claudeHome, "sessions");
   const repoDir = join(dir, "repo");
   mkdirSync(projDir, { recursive: true });
+  mkdirSync(sessionsDir, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
+  writeFileSync(
+    join(sessionsDir, "sess-auto-1.json"),
+    JSON.stringify({ pid: process.pid, sessionId: "sess-auto-1", cwd: repoDir }),
+  );
   writeFileSync(
     join(projDir, "sess-auto-1.jsonl"),
     JSON.stringify({

@@ -70,6 +70,7 @@ import {
   collectThreadAgentEditedFiles,
 } from "../../core/side-question.js";
 import {
+  adoptThreadIntoProject,
   dismissThread,
   getThread,
   listPendingThreadApprovals,
@@ -1013,6 +1014,35 @@ export function registerThreadRoutes(
       return reply.send({
         thread: await requireManager().tagThread(req.params.id, tag),
       });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { project_id?: number | null } }>(
+    "/threads/:id/adopt",
+    async (req, reply) => {
+      const existing = getThread(db, req.params.id);
+      if (!existing) return sendHttpError(reply, 404, "thread not found");
+      const rawProjectId = req.body?.project_id;
+      let targetProjectId: number | null = null;
+      if (rawProjectId !== undefined && rawProjectId !== null) {
+        if (typeof rawProjectId !== "number" || !Number.isInteger(rawProjectId) || rawProjectId <= 0) {
+          return sendHttpError(reply, 400, "project_id 必须为正整数或 null");
+        }
+        if (!getProject(db, rawProjectId)) {
+          return sendHttpError(reply, 404, "project not found");
+        }
+        targetProjectId = rawProjectId;
+      }
+      const updated = adoptThreadIntoProject(db, existing.id, targetProjectId);
+      if (!updated) return sendHttpError(reply, 404, "thread not found");
+      const decorated = ctx.threadManager ? ctx.threadManager.decorateThread(updated) : updated;
+      publishLiveEvent({
+        type: "thread.updated",
+        project_id: decorated.project_id,
+        thread_id: decorated.id,
+        payload: { action: "imported", thread: decorated },
+      });
+      return reply.send({ thread: decorated });
     },
   );
 

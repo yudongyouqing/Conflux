@@ -40,6 +40,7 @@ const POST_EXACT_SUBPATHS = new Set([
   "/call-mode",
   "/name",
   "/tag",
+  "/adopt",
   "/archive",
   "/thinking",
   "/output-styles/reload",
@@ -196,6 +197,7 @@ export function rewriteRemoteThreadPayload(
     out.id = namespacedId;
     out.remote_node_id = nodeId;
     out.remote_thread_id = rawThreadId;
+    out.live = rec.live === true;
     if (!out.host) out.host = hostname;
   }
   return out;

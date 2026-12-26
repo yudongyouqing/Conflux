@@ -673,19 +673,20 @@ export default function App() {
         : null,
     [activeFederationNode],
   );
+  const remoteProjectsLoaded = remoteWorkspaceQuery.isSuccess;
   const remoteProjects = remoteWorkspaceQuery.data?.projects ?? EMPTY_PROJECTS;
   const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
 
   const projectsForMachine = useCallback(
-    (machineId: string): Project[] => {
-      if (machineId === "local" || machineId.startsWith("host:")) return EMPTY_PROJECTS;
-      if (machineId === activeFederationNode?.node_id) return remoteProjects;
-      return (
-        qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
-          ?.projects ?? EMPTY_PROJECTS
-      );
+    (machineId: string): Project[] | undefined => {
+      if (machineId === "local" || machineId.startsWith("host:")) return undefined;
+      if (machineId === activeFederationNode?.node_id) {
+        return remoteProjectsLoaded ? remoteProjects : undefined;
+      }
+      return qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
+        ?.projects;
     },
-    [activeFederationNode?.node_id, remoteProjects, qc],
+    [activeFederationNode?.node_id, remoteProjectsLoaded, remoteProjects, qc],
   );
   const pickForMachine = useCallback(
     (machineId: string, preferredThreadId: string | null): string | null =>
@@ -1090,6 +1091,21 @@ export default function App() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
         qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+      ]);
+    },
+    [qc],
+  );
+
+  const handleAdoptThread = useCallback(
+    async (threadId: string, projectId: number) => {
+      await api.adoptThread(threadId, { project_id: projectId });
+      const remoteNodeId = threadId.startsWith("remote::") ? threadId.split("::")[1] : null;
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+        ...(remoteNodeId
+          ? [qc.invalidateQueries({ queryKey: ["remote-node-workspace", remoteNodeId] })]
+          : []),
       ]);
     },
     [qc],
@@ -1614,7 +1630,7 @@ export default function App() {
           cliProbes={cliProbes}
           activeMachine={activeMachine}
           onSelectMachine={handleSelectMachine}
-          remoteProjects={remoteProjects}
+          remoteProjects={remoteProjectsLoaded ? remoteProjects : undefined}
           remoteCliProbes={remoteCliProbes}
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
@@ -1623,6 +1639,7 @@ export default function App() {
           onOpenImportSessions={handleOpenImportSessions}
           onDismissThread={handleDismissThread}
           onRenameThread={handleRenameThread}
+          onAdoptThread={handleAdoptThread}
           onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
           onOpenNetworkSettings={handleOpenNetworkSettings}

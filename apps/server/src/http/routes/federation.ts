@@ -52,7 +52,13 @@ function localFederationThreads(
   return listThreads(ctx.db)
     .filter((t) => !t.id.startsWith("remote::"))
     .map((t) => (manager ? manager.decorateThread(t) : t))
-    .filter((t) => opts.includeOffline || computeThreadLive(t, { manager }) || Boolean(t.imported_at));
+    .filter(
+      (t) =>
+        opts.includeOffline ||
+        t.kind === "managed" ||
+        computeThreadLive(t, { manager }) ||
+        Boolean(t.imported_at),
+    );
 }
 
 const FEDERATION_ARCHIVE_PEER_LIMIT = 500;

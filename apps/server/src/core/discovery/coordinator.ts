@@ -362,10 +362,8 @@ export class DiscoveryCoordinator {
             this.transcriptExistsCache.set(session.transcript_path, { exists: true, at: now });
           }
           const pidVerifiedAlive = isPidAlive(session.pid) || session.presence_live === true;
-          const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
-          if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
-
           const existing = byRuntimeExt.get(key) ?? byRuntimeId.get(key) ?? null;
+          if (!session.lock.locked && !pidVerifiedAlive && !existing?.imported_at) continue;
           if (existing?.dismissed_at && !session.lock.locked && !pidVerifiedAlive) continue;
           this.promoteSession(
             session,

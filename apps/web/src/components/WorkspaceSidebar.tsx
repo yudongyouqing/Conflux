@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type {
   AgentThread,
   CliProbeEntry,
@@ -13,6 +13,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   compareThreadRecency,
+  isCuratedWorkspaceThread,
   isLocalHostLabelFor,
   isMeaningfulSidebarThread,
   isThreadLocked,
@@ -50,6 +51,7 @@ interface WorkspaceSidebarProps {
   onOpenImportSessions?: (dirPath?: string | null) => void;
   onDismissThread?: (threadId: string) => Promise<void> | void;
   onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
+  onAdoptThread?: (threadId: string, projectId: number) => Promise<void> | void;
   onPrefetchThread?: (thread: AgentThread) => void;
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
   cliProbes?: CliProbeEntry[];
@@ -247,15 +249,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onOpenImportSessions,
   onDismissThread,
   onRenameThread,
+  onAdoptThread,
   onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
   activeMachine,
   onSelectMachine,
-  remoteProjects = [],
+  remoteProjects,
   remoteCliProbes,
   onOpenNetworkSettings,
 }: WorkspaceSidebarProps) {
+  const remoteProjectsList = remoteProjects ?? EMPTY_PROJECTS;
+  const remoteProjectsLoaded = remoteProjects !== undefined;
   const qc = useQueryClient();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -281,6 +286,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [onSelectMachine],
   );
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
+  const [draggingThreadId, setDraggingThreadId] = useState<string | null>(null);
+  const [dragOverDirKey, setDragOverDirKey] = useState<string | null>(null);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -493,14 +500,20 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return m;
   }, [projects]);
 
+  const remoteProjectsById = useMemo(() => {
+    const m = new Map<number, Project>();
+    for (const p of remoteProjectsList) m.set(p.id, p);
+    return m;
+  }, [remoteProjectsList]);
+
   const remoteProjectsByPath = useMemo(() => {
     const m = new Map<string, Project>();
-    for (const p of remoteProjects) {
+    for (const p of remoteProjectsList) {
       m.set(p.root_path, p);
       m.set(normalizePathKey(p.root_path), p);
     }
     return m;
-  }, [remoteProjects]);
+  }, [remoteProjectsList]);
 
   const callPartnerByThread = useMemo(() => {
     const map = new Map<string, { partnerName: string; status: Message["status"]; hop: number }>();
@@ -674,7 +687,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
-    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjects.length > 0) {
+    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjectsList.length > 0) {
       const nodeMeta = federationNodes.find((n) => n.node_id === nodeFilter);
       const nodeKey = `node:${nodeFilter}`;
       let hostEntry = hosts.get(nodeKey);
@@ -688,7 +701,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         };
         hosts.set(nodeKey, hostEntry);
       }
-      for (const proj of remoteProjects) {
+      for (const proj of remoteProjectsList) {
         if (!hostEntry.dirs.has(proj.root_path)) {
           hostEntry.dirs.set(proj.root_path, {
             dirPath: proj.root_path,
@@ -706,27 +719,23 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       if (thread.origin === "delegated" && thread.id !== activeThreadId) {
         continue;
       }
+      if (curatedProjectsOnly && !isCuratedWorkspaceThread(thread)) {
+        continue;
+      }
       const hostEntry = entryFor(thread);
       const isFederationHost = hostEntry.nodeId !== null;
+      const hostProjectsById = isFederationHost ? remoteProjectsById : projectsById;
       const hostProjectsByPath = isFederationHost ? remoteProjectsByPath : projectsByPath;
-      const rawDirPath = baseWorkdirKey(thread, projectsById);
+      const rawDirPath = baseWorkdirKey(thread, hostProjectsById);
       const matchedProj =
-        (thread.project_id && !isFederationHost ? projectsById.get(thread.project_id) : null) ??
+        (thread.project_id != null ? hostProjectsById.get(thread.project_id) : null) ??
         hostProjectsByPath.get(rawDirPath) ??
         hostProjectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
       const hostHasCuratedRegistry =
-        hostEntry.key === "local" || (isFederationHost && remoteProjects.length > 0);
-      if (curatedProjectsOnly && hostHasCuratedRegistry) {
-        if (!matchedProj) continue;
-        const isPassiveOfflineObserved =
-          thread.kind === "external" &&
-          thread.origin === "observed" &&
-          !thread.imported_at &&
-          !isThreadLocked(thread) &&
-          !isServerOnline(thread) &&
-          thread.id !== activeThreadId;
-        if (isPassiveOfflineObserved) continue;
+        hostEntry.key === "local" || (isFederationHost && remoteProjectsLoaded);
+      if (curatedProjectsOnly && hostHasCuratedRegistry && !matchedProj) {
+        continue;
       }
       const dirPath = matchedProj?.root_path ?? rawDirPath;
       let dirEntry = hostEntry.dirs.get(dirPath);
@@ -789,19 +798,21 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       });
       host.dirs = new Map(sortedDirs.map((d) => [d.dirPath, d]));
     }
-    return ordered;
+    return ordered.filter((h) => h.dirs.size > 0);
   }, [
     scopedThreads,
     needle,
     projects,
     projectsById,
     projectsByPath,
+    remoteProjectsById,
     remoteProjectsByPath,
     localLabel,
     isLocalHostLabel,
     nodeFilter,
     federationNodes,
-    remoteProjects,
+    remoteProjectsList,
+    remoteProjectsLoaded,
     activeThreadId,
     curatedProjectsOnly,
   ]);
@@ -818,7 +829,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         machine === nodeFilter
           ? remoteProjects
           : qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machine])
-              ?.projects ?? EMPTY_PROJECTS;
+              ?.projects;
       if (
         !isVisibleInMachineWorkspace(t, {
           localHostname: localLabel,
@@ -880,7 +891,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [selectedFederationNode, selectedDirectHost]);
 
   function sessionRow(thread: AgentThread, inbox: boolean, project: string) {
-    const isRemote = thread.remote_node_id || thread.id.startsWith("remote::");
+    const isRemote = Boolean(thread.remote_node_id || thread.id.startsWith("remote::"));
+    const remoteDisconnected = Boolean(selectedFederationNode && !selectedFederationNode.connected);
+    const canDragToProject = inbox && Boolean(onAdoptThread) && (!isRemote || !remoteDisconnected);
     return (
       <SessionRow
         key={thread.id}
@@ -893,6 +906,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         locked={isThreadLocked(thread)}
         pending={(thread.pending_approvals ?? 0) + Number(pendingCallThreadIds.has(thread.id))}
         call={callPartnerByThread.get(thread.id)}
+        draggable={canDragToProject}
+        onDragStart={
+          canDragToProject
+            ? (e: DragEvent<HTMLButtonElement>) => {
+                setDraggingThreadId(thread.id);
+                e.dataTransfer?.setData("application/x-conflux-thread-id", thread.id);
+                e.dataTransfer?.setData("text/plain", thread.id);
+                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+              }
+            : undefined
+        }
+        onDragEnd={
+          canDragToProject
+            ? () => {
+                setDraggingThreadId(null);
+                setDragOverDirKey(null);
+              }
+            : undefined
+        }
         onSelect={onSelectThread}
         onDismiss={
           inbox || isRemote || !onDismissThread
@@ -982,9 +1014,15 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 </span>
               </div>
               <div className="space-y-0.5">
-                {liveInboxThreads.map(thread =>
-                  sessionRow(thread, true, dirDisplayName(baseWorkdirKey(thread, projectsById))),
-                )}
+                {liveInboxThreads.map(thread => {
+                  const hostProjMap =
+                    thread.remote_node_id ? remoteProjectsById : projectsById;
+                  return sessionRow(
+                    thread,
+                    true,
+                    dirDisplayName(baseWorkdirKey(thread, hostProjMap)),
+                  );
+                })}
               </div>
             </section>
           )}
@@ -1337,12 +1375,48 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               const quickLaunchOpen = openQuickLaunchDirKey === dirKey;
               const anyPopoverOpen = menuOpen || quickLaunchOpen;
 
+              const canDropThread = Boolean(
+                onAdoptThread && dirGroup.projectId !== null && !hostDisconnected,
+              );
+              const isDropTarget = dragOverDirKey === dirKey;
+              const handleDirDragOver = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread) return;
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                if (dragOverDirKey !== dirKey) setDragOverDirKey(dirKey);
+              };
+              const handleDirDragLeave = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread) return;
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                if (dragOverDirKey === dirKey) setDragOverDirKey(null);
+              };
+              const handleDirDrop = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread || dirGroup.projectId === null || !onAdoptThread) return;
+                e.preventDefault();
+                const droppedId =
+                  e.dataTransfer?.getData("application/x-conflux-thread-id") ||
+                  e.dataTransfer?.getData("text/plain") ||
+                  draggingThreadId;
+                setDragOverDirKey(null);
+                setDraggingThreadId(null);
+                if (!droppedId) return;
+                setClosedGroups((prev) => ({ ...prev, [dirKey]: false }));
+                const targetProjectId = dirGroup.projectId;
+                runSidebarAction("加入工作区", () => onAdoptThread(droppedId, targetProjectId));
+              };
+
               return (
                 <div
                   key={dirKey}
                   data-testid={`sidebar-dir-${dirGroup.dirName}`}
                   data-open={dirOpen ? "true" : "false"}
-                  className="cfx-acc-group"
+                  data-drop-active={isDropTarget ? "true" : undefined}
+                  onDragOver={handleDirDragOver}
+                  onDragLeave={handleDirDragLeave}
+                  onDrop={handleDirDrop}
+                  className={`cfx-acc-group rounded-xl transition-colors ${
+                    isDropTarget ? "bg-accent/10 ring-1 ring-inset ring-accent" : ""
+                  }`}
                 >
                   <div
                     data-dir-menu-root={anyPopoverOpen ? "true" : undefined}
