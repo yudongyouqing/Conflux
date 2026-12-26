@@ -6,6 +6,8 @@
 - **显式推送**：任何 push 前必须先在对话中告知分支与提交；拒绝权限即用户意图，禁止绕行。
 - **分级合并**：无行为变更的 `docs`/`chore` PR 全绿后可自动合并；`feat`/`fix` PR 即使全绿也留给用户手动合并。
 - PR 操作仅用 `gh` CLI；`dev -> main` 需用户确认；合并后清理本地分支。
+- **发版版本号规范（`v26.日期.版本号`）**：后续所有正式发版统一采用 `v<YY>.<日期>.<序号>` 格式（例如 `v26.1227.1`；`package.json` / `Cargo.toml` / `tauri.conf.json` 中使用符合 SemVer 的无前导零数字格式，如 `26.1227.1` 或 1 月 5 日用 `26.105.1`），同一天多次发版依次递增末尾序号（从 `1` 开始）。
+- **发版全量文档同步**：每次发布新版本（`dev -> main` 或版本号递增）时，必须同步更新官网 VitePress 文档（`docs/`，含中英首页 `docs/index.md` / `docs/en/index.md`、指南 `docs/guide/**` / `docs/en/guide/**` 与 `docs/public/llms.txt`）、双语 README（`README.md` / `docs/README.en.md`）、`CHANGELOG.md` 以及所有面向用户的其他文档，确保任意形式的文档都与新版本能力保持一致，并验证 `npm run docs:build` 通过。
 - `AGENTS.md` 与 `CLAUDE.md` 同步维护（英/中并行）。
 
 ## Pull Request 规范
