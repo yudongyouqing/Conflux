@@ -20,16 +20,6 @@ import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
 import { logger } from "../log.js";
 
-/**
- * Encrypted plugin secret & settings store.
- *
- * - Backed by the `plugin_settings` SQLite table (`value_json` column).
- * - `is_secret = 1` rows hold AES-256-GCM ciphertext envelopes; the key lives
- *   in a 0600-permission key file inside the Conflux dataDir.
- * - Plaintext secrets never appear in logs, HTTP responses, or non-secret
- *   read paths — masked views only report `configured` + `source`.
- */
-
 const KEY_FILE_NAME = "plugin-secrets.key";
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -49,11 +39,7 @@ function isLoopbackOrLinkLocalHost(hostname: string): boolean {
   return false;
 }
 
-/**
- * Manifest `default` values on `extendsNetworkPermission` settings may only
- * auto-grant safe public `https:` origins (never `http:`, loopback, or cloud
- * metadata IPs) so an untrusted manifest cannot silently grant itself localhost.
- */
+// Manifest `default` values on `extendsNetworkPermission` settings may only
 export function isSafeManifestDefaultNetworkUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw.trim());
@@ -68,17 +54,9 @@ export function isSafeManifestDefaultNetworkUrl(raw: string): boolean {
 export interface ResolvedSecret {
   value: string | null;
   source: "stored" | "env" | "none" | "blocked";
-  /** Present when `source === "blocked"`: why the envFallback was refused. */
   blockedReason?: string;
 }
 
-/**
- * Env var prefixes/suffixes that may NEVER be reached through a manifest
- * `envFallback` — host AI provider, cloud/system control-plane, and Conflux
- * internal secrets. These would bypass the scrubbed plugin-worker env, which
- * is the only sanctioned channel besides the encrypted store, so the gate
- * applies to builtin plugins too.
- */
 const ENV_FALLBACK_ALWAYS_BLOCKED_PREFIXES = [
   "ANTHROPIC_",
   "CLAUDE_",
@@ -105,8 +83,6 @@ const ENV_FALLBACK_ALWAYS_BLOCKED_PREFIXES = [
 const ENV_FALLBACK_ALWAYS_BLOCKED_NAMES = new Set([
   "NPM_TOKEN",
   "NODE_AUTH_TOKEN",
-  // Connection strings routinely embed passwords and service-account JSON is
-  // a full credential blob — neither may flow into any plugin.
   "DATABASE_URL",
   "REDIS_URL",
   "MONGODB_URI",
@@ -136,29 +112,18 @@ const ENV_FALLBACK_ALWAYS_BLOCKED_SUFFIXES = [
   "_DB_URL",
   "_CONNECTION_STRING",
   "_DSN",
-  // Underscore-free credential tails (PGPASSWORD, MY_APIKEY, …).
   "APIKEY",
   "PASSWORD",
   "_PASS",
 ] as const;
 
-/**
- * Extra credential shapes denied to non-builtin plugins: a third-party
- * manifest must not read host integration tokens either (GITHUB_TOKEN,
- * GH_TOKEN, SLACK_TOKEN, …) — those could be exfiltrated through the
- * plugin's own declared network origin. Only Conflux-shipped builtin
- * plugins (e.g. the GitHub reference plugin's GITHUB_TOKEN fallback) keep
- * that right.
- */
 const ENV_FALLBACK_THIRD_PARTY_BLOCKED_SUFFIXES = ["_TOKEN", "_KEY", "_CREDENTIAL"] as const;
 
-/** Token names that dodge the credential-shape suffixes but are host secrets all the same. */
 const ENV_FALLBACK_THIRD_PARTY_BLOCKED_NAMES = new Set(["GITHUB_PAT", "GH_PAT"]);
 
-/** Warn once per (plugin, env var) so polling plugins cannot spam the log. */
 const envFallbackWarned = new Set<string>();
 
-/** Human-readable block reason for a manifest `envFallback` name, or null when allowed. */
+// Human-readable block reason for a manifest `envFallback` name, or null when allowed.
 export function envFallbackBlockedReason(envName: string, scope?: PluginScope): string | null {
   const name = envName.trim().toUpperCase();
   const compact = name.replace(/_/g, "");
@@ -171,15 +136,10 @@ export function envFallbackBlockedReason(envName: string, scope?: PluginScope): 
   if (ENV_FALLBACK_ALWAYS_BLOCKED_SUFFIXES.some((s) => name.endsWith(s))) {
     return `envFallback 指向宿主敏感凭据（${envName}），已被拒绝`;
   }
-  // Underscore-free credential spellings (ANTHROPICKEY, CLIENTSECRET,
-  // PGPASSWORD) are blocked for EVERY scope — the always tier has no
-  // builtin carve-out for credential tails.
   if (["APIKEY", "PASSWORD", "PASSPHRASE", "SECRET", "KEY", "PASS"].some((tail) => compact.endsWith(tail))) {
     return `envFallback 指向宿主敏感凭据（${envName}），已被拒绝`;
   }
   if (scope !== "builtin") {
-    // Token-shaped names are reserved for builtin plugins; also catch
-    // underscore-free spellings (GITHUBTOKEN, MYTOKEN, GITLABPAT).
     if (
       ENV_FALLBACK_THIRD_PARTY_BLOCKED_NAMES.has(name) ||
       ENV_FALLBACK_THIRD_PARTY_BLOCKED_SUFFIXES.some((s) => name.endsWith(s)) ||
@@ -211,12 +171,12 @@ export class PluginSecretsStore {
     this.dataDir = dataDir;
   }
 
-  /** Drop the cached AES key so a fresh key file is created after a full data reset. */
+  // Drop the cached AES key so a fresh key file is created after a full data reset.
   clearCachedKey(): void {
     this.key = null;
   }
 
-  /** Load (or atomically create with 0600 permissions) the AES-256 key. */
+  // Load (or atomically create with 0600 permissions) the AES-256 key.
   private loadKey(): Buffer {
     if (this.key) return this.key;
     const keyPath = join(this.dataDir, KEY_FILE_NAME);
@@ -234,8 +194,6 @@ export class PluginSecretsStore {
     const fresh = randomBytes(KEY_BYTES);
     let fd: number | null = null;
     try {
-      // Atomic exclusive create with 0600: eliminates both the world-readable
-      // umask window and concurrent startup key-overwrite races.
       fd = openSync(
         keyPath,
         fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
@@ -248,7 +206,6 @@ export class PluginSecretsStore {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === "EEXIST") {
-        // Another Conflux process created the key first; adopt it instead of clobbering.
         return readExisting();
       }
       throw err;
@@ -257,19 +214,13 @@ export class PluginSecretsStore {
     }
     try {
       chmodSync(keyPath, 0o600);
-    } catch {
-      // Windows chmod is mostly a no-op; the dataDir confinement still applies.
-    }
+    } catch { /* ignore */ }
     this.key = fresh;
     logger.info({ keyPath }, "created plugin secrets encryption key");
     return fresh;
   }
 
-  /**
-   * AES-256-GCM encrypt:
-   * - When `aad` (e.g. `pluginId:key`) is supplied -> `v2.<iv>.<tag>.<ct>` with GCM AAD binding.
-   * - Otherwise -> `v1.<iv>.<tag>.<ct>`.
-   */
+  // AES-256-GCM encrypt:
   encrypt(plaintext: string, aad?: string): string {
     const key = this.loadKey();
     const iv = randomBytes(IV_BYTES);
@@ -284,7 +235,7 @@ export class PluginSecretsStore {
     return [prefix, b64url(iv), b64url(tag), b64url(ct)].join(".");
   }
 
-  /** Decrypt a `v2` (AAD-bound) or legacy `v1` envelope; returns null on tamper/corrupt payloads. */
+  // Decrypt a `v2` (AAD-bound) or legacy `v1` envelope; returns null on tamper/corrupt payloads.
   decrypt(envelope: string, aad?: string): string | null {
     const isV2 = envelope.startsWith(`${ENVELOPE_V2}.`);
     const isV1 = envelope.startsWith(`${ENVELOPE_V1}.`);
@@ -309,8 +260,6 @@ export class PluginSecretsStore {
     }
   }
 
-  // -- raw row access ---------------------------------------------------------
-
   private getRow(db: DB, pluginId: string, key: string): { value_json: string; is_secret: number } | undefined {
     return db
       .prepare(`SELECT value_json, is_secret FROM plugin_settings WHERE plugin_id = ? AND key = ?`)
@@ -328,7 +277,7 @@ export class PluginSecretsStore {
     ).run(pluginId, key, valueJson, isSecret ? 1 : 0, nowIso());
   }
 
-  /** Persist one setting; secrets are transparently encrypted with plugin/key AAD. */
+  // Persist one setting; secrets are transparently encrypted with plugin/key AAD.
   setSetting(db: DB, pluginId: string, key: string, value: unknown, isSecret: boolean): void {
     if (isSecret) {
       if (typeof value !== "string") throw makeHttpErr(400, `密钥设置 ${key} 的值必须是字符串`);
@@ -355,7 +304,7 @@ export class PluginSecretsStore {
     db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
   }
 
-  /** Plain (non-secret) setting value; secret rows are never decrypted here. */
+  // Plain (non-secret) setting value; secret rows are never decrypted here.
   getSetting(db: DB, pluginId: string, key: string): { value: unknown; exists: boolean } {
     const row = this.getRow(db, pluginId, key);
     if (!row) return { value: undefined, exists: false };
@@ -367,7 +316,7 @@ export class PluginSecretsStore {
     }
   }
 
-  /** Decrypt a stored secret (plaintext leaves this method only toward plugin runtime). */
+  // Decrypt a stored secret (plaintext leaves this method only toward plugin runtime).
   getStoredSecret(db: DB, pluginId: string, key: string): string | null {
     const row = this.getRow(db, pluginId, key);
     if (!row || row.is_secret !== 1) return null;
@@ -380,13 +329,7 @@ export class PluginSecretsStore {
     return typeof envelope === "string" ? this.decrypt(envelope, `${pluginId}:${key}`) : null;
   }
 
-  /**
-   * Resolve a secret per the Extension Host contract: encrypted store first,
-   * then the manifest `envFallback` variable. `envFallback` is gated by
-   * `envFallbackBlockedReason` (host provider/system secrets are never
-   * reachable; host integration tokens only for builtin plugins) so a
-   * third-party manifest cannot read the host process's secrets.
-   */
+  // Resolve a secret per the Extension Host contract: encrypted store first,
   resolveSecret(
     db: DB,
     pluginId: string,
@@ -412,8 +355,6 @@ export class PluginSecretsStore {
     }
     return { value: null, source: "none" };
   }
-
-  // -- masked HTTP views --------------------------------------------------------
 
   private settingView(
     db: DB,
@@ -445,7 +386,7 @@ export class PluginSecretsStore {
     return view;
   }
 
-  /** Masked settings view: secret values are never included. */
+  // Masked settings view: secret values are never included.
   listSettingsView(
     db: DB,
     pluginId: string,
@@ -458,10 +399,7 @@ export class PluginSecretsStore {
     };
   }
 
-  /**
-   * Validate + persist a settings patch. Unknown keys are rejected; secret
-   * values are encrypted before storage; null/"" clears a key.
-   */
+  // Validate + persist a settings patch. Unknown keys are rejected; secret
   updateSettings(
     db: DB,
     pluginId: string,
@@ -508,10 +446,7 @@ export class PluginSecretsStore {
     return this.listSettingsView(db, pluginId, defs, scope);
   }
 
-  /**
-   * Current network prefixes granted by `extendsNetworkPermission` settings
-   * (unset keys fall back to their declared default).
-   */
+  // Current network prefixes granted by `extendsNetworkPermission` settings
   networkGrantedSettingPrefixes(db: DB, pluginId: string, defs: PluginSettingDefinition[]): string[] {
     const out: string[] = [];
     for (const def of defs) {

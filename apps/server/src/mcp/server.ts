@@ -56,12 +56,9 @@ import { logger } from "../log.js";
 
 const LOCAL_HOST = hostname() || "localhost";
 
-/** True when `host` names THIS machine (local-origin thread, F8-01 boundary). */
+// True when `host` names THIS machine (local-origin thread, F8-01 boundary).
 export function isLocalHostName(host: string | null | undefined): boolean {
   const normalized = host?.trim().toLowerCase();
-  // `localhost` is the schema default / legacy backfill for "this machine",
-  // so it must judge as local too — otherwise remote callers could bind or
-  // spoof those rows.
   return normalized === LOCAL_HOST.toLowerCase() || normalized === "localhost";
 }
 
@@ -71,8 +68,6 @@ function ok(data: unknown) {
 
 function fail(err: unknown) {
   const msg = err instanceof Error ? err.message : String(err);
-  // Surface structured refusals' HTTP-style status (e.g. [429] depth cap) so
-  // MCP tool callers see the same code HTTP callers would.
   const status = (err as { statusCode?: number } | null)?.statusCode;
   const text = typeof status === "number" ? `Error: [${status}] ${msg}` : `Error: ${msg}`;
   return { content: [{ type: "text" as const, text }], isError: true };
@@ -92,10 +87,7 @@ function dirLeaf(dirPath: string): string {
   return parts[parts.length - 1] || basename(cleaned) || "workspace";
 }
 
-/**
- * Ensure an external MCP caller (local stdio or remote Streamable HTTP over LAN/Tailscale)
- * is mapped 1:1 to `agent_threads` by its real `session_id` + `cwd` + `host`.
- */
+// Ensure an external MCP caller (local stdio or remote Streamable HTTP over LAN/Tailscale)
 export async function ensureMcpThread(
   db: DB,
   opts: {
@@ -107,13 +99,7 @@ export async function ensureMcpThread(
     external_session_id?: string;
     incoming_call_mode?: IncomingCallMode;
     mica_pane_id?: number | null;
-    /** Registration generation token; its connection alone may stop the session. */
     presence_owner?: string;
-    /**
-     * Non-loopback HTTP registration: apply remote semantics (no local project
-     * auto-registration, no pane binding, unresolved workdir) even when the
-     * claimed host string collides with this machine's hostname (F8-01).
-     */
     force_remote?: boolean;
   } = {},
 ): Promise<string> {
@@ -135,11 +121,7 @@ export async function ensureMcpThread(
     opts.force_remote === true || host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const rawDir = opts.project_dir?.trim() || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workdir = isRemoteHost ? rawDir : resolve(rawDir);
-  // External MCP/hook sessions attach only to projects the user already registered;
-  // never auto-mint junk project rows for ad-hoc directories or temporary worktrees.
   const project = isRemoteHost ? null : findExistingProjectForDir(db, workdir);
-  // Pane IDs address the Mica instance on this machine. Only stdio callers
-  // that omit the option may inherit their own shell's environment.
   const paneId = isRemoteHost
     ? null
     : parseMicaPaneId(
@@ -149,12 +131,6 @@ export async function ensureMcpThread(
       );
 
   if (existing) {
-    // Heartbeat, generation takeover and stopped-state restoration share one
-    // IMMEDIATE write transaction: a close committed by the previous owner
-    // between the outer read and this point is observed on the in-transaction
-    // re-read and undone atomically with the ownership switch. Split
-    // statements could strand the new owner on a stopped row (owner=new,
-    // state=stopped, offline despite a live connection).
     const registerExisting = db.transaction((): ReturnType<typeof getThread> => {
       const fresh = getThread(db, existing.id);
       if (!fresh) return null;
@@ -162,8 +138,6 @@ export async function ensureMcpThread(
       const patch: Parameters<typeof updateThread>[2] = {
         ...(fresh.state === "stopped" ? { state: "idle" } : {}),
         ...(paneId !== null && paneId !== fresh.mica_pane_id ? { mica_pane_id: paneId } : {}),
-        // force_remote promises "no pane binding": a stale binding on the row
-        // must not survive the remote rebind either.
         ...(opts.force_remote === true && fresh.mica_pane_id != null ? { mica_pane_id: null } : {}),
         ...(host && host !== fresh.host ? { host } : {}),
         ...(opts.project_dir?.trim() && workdir !== fresh.workdir ? { workdir } : {}),
@@ -196,8 +170,6 @@ export async function ensureMcpThread(
       });
       return existing.id;
     }
-    // The row vanished mid-registration (deleted concurrently): fall through
-    // and recreate it under the same id.
   }
 
   const runtime = opts.runtime && isValidRuntime(opts.runtime) ? opts.runtime : detectExternalRuntime();
@@ -219,9 +191,6 @@ export async function ensureMcpThread(
     presence_owner: opts.presence_owner ?? null,
   });
   if (created.mica_pane_id != null) getMicaBridge(db)?.notifyBindingChanged();
-  // A client just registered: that connection itself vouches liveness, so the
-  // session enters the online set immediately instead of waiting for its
-  // first tool call.
   heartbeatThread(db, created.id);
   publishLiveEvent({
     type: "thread.updated",
@@ -264,13 +233,6 @@ function resolvePeerTarget(db: DB, rawTarget: string): string {
   return key;
 }
 
-// ---------------------------------------------------------------------------
-// Dynamic Tool Registry -> MCP bridge
-// ---------------------------------------------------------------------------
-// The schema/sync/policy mirroring lives in core (`core/mcp-tool-bridge.ts`)
-// so the Claude SDK in-process bridge reuses the exact same implementation;
-// both names stay re-exported here for existing importers.
-
 export {
   attachToolRegistryToMcpServer,
   disposeMcpToolBridge,
@@ -290,11 +252,6 @@ export async function createMcpServer(
   opts: {
     threadManager?: ThreadManager | null;
     toolRegistry?: ToolRegistry | null;
-    /**
-     * Source address of a non-loopback Streamable HTTP caller (F8-01). Absent
-     * (stdio, in-process bridges, loopback HTTP) = fully trusted local session;
-     * present = remote posture for identity binding, pane reads and delegation.
-     */
     remoteAddress?: string;
   } = {},
 ): Promise<McpServer> {
@@ -308,13 +265,6 @@ export async function createMcpServer(
       name: peerMeta.name,
       mica_pane_id: peerMeta.allowMicaEnv === false ? null : undefined,
     }));
-  // F7-03: the delegation depth cap binds to the identity this connection
-  // STARTED as, not just the current one — re-registering as a fresh
-  // session_id mid-connection must not reset a worker's recursion budget.
-  // Residual, accepted: the cap is an anti-runaway guard over self-declared
-  // identity chains, not a sandbox — loopback is fully trusted (F8-01), so a
-  // deliberately adversarial local process could still mint a fresh root
-  // session per connection (or spawn a CLI directly), just as it could before.
   const sessionOriginThreadId = currentThreadId;
 
   const server = new McpServer({
@@ -322,14 +272,10 @@ export async function createMcpServer(
     version: APP_VERSION,
   });
 
-  // Every liveness voucher this server writes goes through one helper so the
-  // self-beat policy stays uniform across tools.
   const touchHeartbeat = () => {
     heartbeatThread(db, currentThreadId);
   };
 
-  // Delegation tools drive the local ThreadManager: prefer the explicitly
-  // injected owner (multi-instance HTTP tests / production), else the global.
   const resolveThreadManager = (): ThreadManager => {
     const manager = opts.threadManager ?? getThreadManager();
     if (!manager) {
@@ -341,12 +287,6 @@ export async function createMcpServer(
     return manager;
   };
 
-  /**
-   * F8-01 identity guard for mid-session rebinding (`register_peer`): a
-   * connection may declare a fresh/offline thread as itself, but never steal a
-   * thread that another live connection or managed process currently owns.
-   * Remote callers additionally may not claim managed or local-origin threads.
-   */
   const assertPeerRebindAllowed = (targetId: string): void => {
     if (targetId === currentThreadId) return;
     const target = getThread(db, targetId);
@@ -371,8 +311,6 @@ export async function createMcpServer(
       );
     }
   };
-
-  // ---- 4 Golden Inter-Agent Mesh Tools ----
 
   server.tool(
     "list_peers",
@@ -506,7 +444,6 @@ export async function createMcpServer(
     },
   );
 
-  // Optional identity helper for remote sessions to declare explicit name / cwd / host / incoming policy
   server.tool(
     "register_peer",
     "Declare or update this peer's display name, original working directory, hostname, and incoming-call policy.",
@@ -522,8 +459,6 @@ export async function createMcpServer(
       try {
         const targetId = args.session_id?.trim() || currentThreadId;
         assertPeerRebindAllowed(targetId);
-        // A remote caller may never claim this machine's hostname: fall back
-        // to its observed source address so the row stays remote-origin.
         let host = args.host?.trim() || getThread(db, currentThreadId)?.host;
         if (isRemoteCaller && (!host || isLocalHostName(host))) host = opts.remoteAddress;
         currentThreadId = await ensureMcpThread(db, {
@@ -544,8 +479,6 @@ export async function createMcpServer(
     },
   );
 
-  // Read-only thin adapter over the core Mica bridge so agents can inspect
-  // terminal output without stealing focus or altering scrollback state.
   server.tool(
     "read_mica_snapshot",
     "Read a side-effect-free plain-text snapshot (screen and optional scrollback) from a bound Mica terminal pane.",
@@ -579,9 +512,6 @@ export async function createMcpServer(
         let paneId: number;
         let resolvedThreadId: string | null = null;
         if (args.pane_id != null) {
-          // F8-01: a raw pane_id bypasses thread attribution, so it must
-          // address a pane THIS session owns — read other peers' terminals
-          // through their thread_id instead.
           const caller = getThread(db, currentThreadId);
           if (caller?.mica_pane_id !== args.pane_id) {
             throw Object.assign(
@@ -601,8 +531,6 @@ export async function createMcpServer(
           if (thread.mica_pane_id == null) {
             throw new Error(`thread "${thread.name}" is not bound to a Mica pane`);
           }
-          // Panes are local-machine resources: a non-loopback session may
-          // never read another thread's local terminal through this server.
           if (isRemoteCaller && thread.id !== currentThreadId) {
             throw Object.assign(
               new Error("远程会话只能读取自身会话的终端，不允许跨线程读取本机 pane"),
@@ -638,8 +566,6 @@ export async function createMcpServer(
       }
     },
   );
-
-  // ---- Native Delegation Tools (orchestrator -> managed worker threads) ----
 
   server.tool(
     "delegate_task",
@@ -682,10 +608,6 @@ export async function createMcpServer(
     async (args) => {
       try {
         touchHeartbeat();
-        // F8-01: a non-loopback session may only run auto-approval workers —
-        // explicitly requested OR inherited from its thread's mode — inside
-        // directories already registered as projects on this machine;
-        // everywhere else the ask-mode approval flow stays mandatory.
         const effectiveApproval =
           args.approval_mode ?? getThread(db, currentThreadId)?.approval_mode ?? "ask";
         if (
@@ -700,11 +622,6 @@ export async function createMcpServer(
         }
         const remoteNodeId = args.remote_node_id?.trim();
         if (remoteNodeId) {
-          // F7-03: cross-node dispatch is root-only AND bound to this
-          // connection's original identity — depth cannot propagate across
-          // federation nodes, so a delegated worker (or a session re-registered
-          // as a fresh id) must not chain unbounded remote hops. Checked
-          // BEFORE any remote dispatch.
           assertRemoteDelegationAllowed(db, currentThreadId);
           assertRemoteDelegationAllowed(db, sessionOriginThreadId);
           const aggregator = getFederationAggregator(db);
@@ -756,9 +673,6 @@ export async function createMcpServer(
             remote_node_id: remoteNodeId,
           });
         }
-        // Local path: delegateTask asserts the depth cap on the CURRENT
-        // identity; the connection's original identity is asserted here so a
-        // mid-session register_peer swap cannot reset it.
         assertDelegationDepthAllowed(db, sessionOriginThreadId);
         const manager = resolveThreadManager();
         const res = await delegateTask(db, manager, currentThreadId, {
@@ -826,10 +740,6 @@ export async function createMcpServer(
     },
   );
 
-  // ---- Dynamic Tool Registry exposure (conflux_tool__ namespaced) ----
-  // All Conflux tools registered in the unified ToolRegistry with
-  // enabled && expose_to_mcp are mirrored onto this MCP server and kept in
-  // sync (add/remove/update + sendToolListChanged) as policies change.
   const toolRegistry = opts.toolRegistry ?? getToolRegistry() ?? createToolRegistry(db);
   attachToolRegistryToMcpServer(server, toolRegistry, () => currentThreadId);
 
@@ -839,18 +749,11 @@ export async function createMcpServer(
 export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: string } = {}): Promise<void> {
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db = openDb(config);
-  // Each registration mints its own generation token: only this connection's
-  // close may stop the session, so a reconnect that supersedes us turns our
-  // late close into an atomic conditional no-op.
   const presenceOwner = randomUUID();
   const threadId = await ensureMcpThread(db, { presence_owner: presenceOwner });
-  // stdio runs in its own process: when no shared executor exists, own a local
-  // ThreadManager so delegation tools still work; tear it down with the transport.
   const sharedManager = getThreadManager();
   const localManager = sharedManager ?? new ThreadManager(db);
   if (!sharedManager) {
-    // Keep stdio-spawned workers heartbeating (graph liveness in the HTTP
-    // server process depends on it) and re-pump after transient failures.
     localManager.startQueuePolling();
   }
   const server = await createMcpServer(db, threadId, {}, { threadManager: localManager });
@@ -859,9 +762,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
   const beat = setInterval(() => {
     try {
       if (db.open) heartbeatThread(db, threadId);
-    } catch {
-      // ignore transient lock
-    }
+    } catch { /* ignore */ }
   }, 30_000);
   beat.unref();
 
@@ -873,23 +774,17 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
     disposeMcpToolBridge(server);
     try {
       if (db.open) stopThreadIfPresenceOwner(db, threadId, presenceOwner);
-    } catch {
-      // ignore on exit
-    }
+    } catch { /* ignore */ }
     if (!sharedManager) {
       try {
         await localManager.shutdown();
-      } catch {
-        // ignore teardown races on exit
-      }
+      } catch { /* ignore */ }
     }
     stopWalCheckpoint(db);
     if (db.open) db.close();
   };
   process.once("SIGINT", cleanup);
   process.once("SIGTERM", cleanup);
-  // Graceful stdio close (parent CLI exited without a signal) must also take
-  // the session offline in time instead of waiting for TTL convergence.
   transport.onclose = cleanup;
 
   logger.info({ threadId, dbPath: config.dbPath }, "conflux mcp mesh server starting on stdio");

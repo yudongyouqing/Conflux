@@ -87,22 +87,17 @@ export type SettingsTab =
 interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
   onSelectTheme: (themeName: string | null) => void;
-  /** Enabled plugin themes shown alongside built-ins; omit to hide the section. */
   pluginThemes?: ResolvedPluginTheme[];
   activePluginThemeId?: string | null;
   onSelectPluginTheme?: (theme: ResolvedPluginTheme | null) => void;
-  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
   onResetThemeSafeMode?: () => void;
-  /** Project-directory curation props — provide all three to enable the Projects tab. */
   localHostname?: string;
   projects?: Project[];
   onOpenImportModal?: (dirPath?: string | null) => void;
   onRefreshWorkspace?: () => Promise<void> | void;
   onDoneProjects?: () => void;
-  /** Jump straight to a section (e.g. the update badge focusing 软件更新); consumed once. */
   focusTab?: SettingsTab | null;
   onFocusTabConsumed?: () => void;
-  /** Optional post-reset callback (defaults to `window.location.reload()`). */
   onAfterResetAll?: () => void;
 }
 
@@ -116,7 +111,6 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   storage: "数据与重置",
 };
 
-/** Canonical order of the single settings page; the sidebar mirrors it as a TOC. */
 const SECTION_ORDER: SettingsTab[] = [
   "appearance",
   "projects",
@@ -127,22 +121,17 @@ const SECTION_ORDER: SettingsTab[] = [
   "storage",
 ];
 
-/** Breathing room kept above a section when jumping to it from the nav. */
 const SECTION_SCROLL_OFFSET_PX = 24;
-/** Scroll-spy picks the last section whose top enters this band below the container top. */
 const SPY_THRESHOLD_PX = 80;
-/** Scroll-spy stays quiet this long after a programmatic nav jump. */
 const SCROLL_LOCK_MS = 500;
-/** A nav jump owns the spy until the glide lands within this distance… */
 const SCROLL_TARGET_EPSILON_PX = 4;
-/** …but never longer than this cap, so mid-glide layout shifts cannot wedge it. */
 const SCROLL_TARGET_MAX_MS = 1600;
 
 function prefersReducedMotion(): boolean {
   return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
 }
 
-/** requestAnimationFrame with a jsdom-safe synchronous fallback. */
+// requestAnimationFrame with a jsdom-safe synchronous fallback.
 function scheduleFrame(callback: () => void): void {
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(callback);
   else callback();
@@ -173,7 +162,7 @@ function formatPubDate(raw: string | null): string {
   return parsed.toISOString().slice(0, 10);
 }
 
-/** LocalStorage-backed toggle for the silent on-launch update check. */
+// LocalStorage-backed toggle for the silent on-launch update check.
 function AutoCheckToggle() {
   const [enabled, setEnabled] = useState(() => getAutoCheckEnabled());
   return (
@@ -217,9 +206,6 @@ const RUNTIME_PLACEHOLDERS: Record<string, string> = {
   mica: "mica",
 };
 
-// Guardrail numeric bounds — mirror of the server constants in
-// apps/server/src/core/runtime-env.ts (packages/shared is intentionally not
-// used as the carrier); a server-side parity test pins both copies together.
 const MIN_AUTONOMOUS_HOPS = 1;
 const MAX_AUTONOMOUS_HOPS = 20;
 const MIN_PAIR_COOLDOWN_MS = 0;
@@ -274,9 +260,6 @@ export function SettingsView({
   const [resetAllOpen, setResetAllOpen] = useState(false);
   const [resetAllBusy, setResetAllBusy] = useState(false);
   const [resetAllError, setResetAllError] = useState<string | null>(null);
-  // Partial-failure state: DB tables wiped, but some dataDir entries were
-  // locked (EBUSY/EPERM) and survived. The reload is held back until the
-  // user acknowledges — auto-reloading would hide the warning entirely.
   const [resetAllFailedPaths, setResetAllFailedPaths] = useState<string[] | null>(null);
   const settingsQuery = useSettings();
   const micaStatus = useMicaStatus();
@@ -287,16 +270,11 @@ export function SettingsView({
   const hasProjectsTab = Boolean(
     projects !== undefined && localHostname !== undefined && onRefreshWorkspace,
   );
-  // activeTab tracks the highlighted section for the nav TOC and header title;
-  // every section stays mounted on one continuous scrollable page.
   const [activeTab, setActiveTab] = useState<SettingsTab>("appearance");
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const sectionRefs = useRef<Partial<Record<SettingsTab, HTMLElement | null>>>({});
-  // Timestamp until which scroll-spy yields to a programmatic nav jump.
   const scrollLockUntilRef = useRef(0);
-  // Nav jump the page is gliding toward; the spy stays quiet until it lands.
   const scrollTargetRef = useRef<{ top: number; until: number; lastDistance?: number } | null>(null);
-  // Narrow-viewport pill strip, kept horizontally centered on the active pill.
   const stripNavRef = useRef<HTMLElement | null>(null);
 
   const renderedSections = useMemo(
@@ -315,8 +293,6 @@ export function SettingsView({
       container.scrollTop -
       SECTION_SCROLL_OFFSET_PX;
     if (typeof container.scrollTo === "function") {
-      // The browser clamps the final position; mirror that in the glide target
-      // the spy waits on so the arrival check can actually converge.
       const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
       scrollTargetRef.current = {
         top: Math.min(Math.max(0, targetTop), maxTop),
@@ -334,10 +310,6 @@ export function SettingsView({
     scrollToSection(id);
   };
 
-  // External focus requests (update badge → 软件更新) land once, highlight the
-  // target section, and never fight manual navigation afterwards. A request
-  // that cannot be honored yet (projects before its props arrive) stays
-  // pending instead of being silently consumed.
   useEffect(() => {
     if (!focusTab) return;
     if (focusTab === "projects" && !hasProjectsTab) return;
@@ -347,10 +319,6 @@ export function SettingsView({
     scheduleFrame(() => scrollToSection(focusTab));
   }, [focusTab, hasProjectsTab, onFocusTabConsumed]);
 
-  // Scroll-spy: rAF-throttled listener on the page's own scroll container. It
-  // only follows manual scrolling — after a nav jump it stays quiet until the
-  // glide lands (or the user scrolls away from the target), so the highlight
-  // never flickers through the sections the jump passes.
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -373,7 +341,6 @@ export function SettingsView({
       }
       if (Date.now() < scrollLockUntilRef.current) return;
       if (renderedSections.length === 0) return;
-      // Scrolled to the bottom: short trailing sections still highlight cleanly.
       if (
         container.scrollHeight - container.clientHeight > 4 &&
         container.scrollTop + container.clientHeight >= container.scrollHeight - 4
@@ -401,8 +368,6 @@ export function SettingsView({
       }
     };
     container.addEventListener("scroll", requestSpy, { passive: true });
-    // Re-check the highlight when layout shifts without a scroll (viewport
-    // resize, projects list loading, disclosures expanding).
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver === "function") {
       observer = new ResizeObserver(requestSpy);
@@ -419,8 +384,6 @@ export function SettingsView({
     };
   }, [renderedSections]);
 
-  // Narrow-viewport pill strip: keep the active pill revealed as the spy or a
-  // nav click moves the highlight, so "where am I" never slides off-screen.
   useEffect(() => {
     const pill = stripNavRef.current?.querySelector<HTMLElement>('[aria-current="location"]');
     pill?.scrollIntoView?.({
@@ -430,7 +393,6 @@ export function SettingsView({
     });
   }, [activeTab]);
 
-  // Desktop auto-updater: mirror the Rust state locally + follow progress events.
   const updaterSupported = isDesktopUpdaterAvailable();
   const [updaterState, setUpdaterState] = useState<UpdaterSnapshot | null>(null);
   const [updaterAction, setUpdaterAction] = useState<"check" | "download" | null>(null);
@@ -483,19 +445,14 @@ export function SettingsView({
 
   const [form, setForm] = useState<RuntimeSettings | null>(null);
   const [baseline, setBaseline] = useState<RuntimeSettings | null>(null);
-  // Free-typing drafts for the numeric guardrail fields: committing only on
-  // blur keeps backspace from snapping the value back to the default mid-edit.
   const [hopsDraft, setHopsDraft] = useState<string | null>(null);
   const [cooldownDraft, setCooldownDraft] = useState<string | null>(null);
-  // One-line validation feedback for those fields (clamped or rejected input).
   const [guardrailHint, setGuardrailHint] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
   const [prewarming, setPrewarming] = useState(false);
   const [prewarmStatus, setPrewarmStatus] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  // Errors render in their own danger banner; they must never paint a failed
-  // save/toggle green just because they share the notice slot.
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [expandedRuntime, setExpandedRuntime] = useState<Record<string, boolean>>({});
   const [activeThemeName, setActiveThemeName] = useState<string>(
@@ -590,7 +547,6 @@ export function SettingsView({
 
   const isDirty = useMemo(() => !settingsEqual(form, baseline), [form, baseline]);
 
-  // Auto-dismiss transient feedback toast
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 2600);
@@ -603,7 +559,6 @@ export function SettingsView({
     return () => window.clearTimeout(timer);
   }, [errorNotice]);
 
-  // Projects section state (discovered candidates load whenever the section is enabled)
   const discoveredQuery = useDiscoveredProjects(hasProjectsTab);
   const [projectSearch, setProjectSearch] = useState("");
   const [addPathOpen, setAddPathOpen] = useState(false);
@@ -757,13 +712,11 @@ export function SettingsView({
     setGuardrailHint(null);
   };
 
-  /** Commit the hops draft on blur: clamp into bounds and explain every change. */
   const commitHopsDraft = () => {
     if (hopsDraft === null) return;
     const raw = hopsDraft.trim();
     setHopsDraft(null);
     if (!raw) {
-      // Covers a cleared field and browser badInput (letters sanitize to "").
       setGuardrailHint("最大互调跳数不能为空，已保留原值");
       return;
     }
@@ -783,7 +736,6 @@ export function SettingsView({
     setForm((prev) => (prev ? { ...prev, max_autonomous_hops: clamped } : prev));
   };
 
-  /** Commit the cooldown draft on blur: clamp into bounds and explain every change. */
   const commitCooldownDraft = () => {
     if (cooldownDraft === null) return;
     const raw = cooldownDraft.trim();
@@ -823,11 +775,9 @@ export function SettingsView({
     }
   };
 
-  // Workspace Overview default sections: instant switches backed by localStorage.
   const [overviewPrefs, setOverviewPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
   );
-  // Stay in sync when the Overview customize menu writes prefs elsewhere in-tab.
   useEffect(() => {
     const onPrefsChanged = (e: Event) =>
       setOverviewPrefs((e as CustomEvent<OverviewSectionPrefs>).detail);
@@ -907,8 +857,6 @@ export function SettingsView({
     }
   };
 
-  // Per-node connectivity probe: authenticated RTT against the peer's info
-  // endpoint (a 403 means the shared secret mismatched).
   const [nodeTestState, setNodeTestState] = useState<
     Record<
       string,
@@ -977,25 +925,16 @@ export function SettingsView({
       const res = await api.resetAllSettingsAndStorage();
       try {
         window.localStorage.clear();
-      } catch {
-        /* ignore private storage errors */
-      }
+      } catch { /* ignore */ }
       try {
         window.sessionStorage.clear();
-      } catch {
-        /* ignore private storage errors */
-      }
+      } catch { /* ignore */ }
       qc.clear();
       onResetThemeSafeMode?.();
       try {
         window.confluxDesktop?.setNativeTheme?.("dark", "#09090b");
-      } catch {
-        /* ignore non-desktop environment */
-      }
+      } catch { /* ignore */ }
       if (res.failed_paths && res.failed_paths.length > 0) {
-        // Tables and browser storage are already wiped; only locked files
-        // remain. Keep the dialog open with a manual reload so the leftover
-        // is acknowledged instead of being reloaded away silently.
         setResetAllFailedPaths(res.failed_paths);
         return;
       }
@@ -1007,8 +946,6 @@ export function SettingsView({
     }
   };
 
-  // Sidebar groups mirror the on-page document order so the scroll-spy TOC
-  // walks the list monotonically while the user scrolls.
   const generalTabs: Array<{ id: SettingsTab; label: string; icon: typeof Palette }> = [
     { id: "appearance", label: "外观", icon: Palette },
     ...(hasProjectsTab ? [{ id: "projects" as const, label: "项目目录", icon: Folder }] : []),
@@ -1046,7 +983,6 @@ export function SettingsView({
       data-testid="settings-view"
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface md:flex-row"
     >
-      {/* Contextual Left Sidebar (md+): anchor-jump TOC mirroring the page order */}
       <aside
         aria-label="设置分组导航"
         className="cfx-sidebar-swap hidden w-[272px] shrink-0 flex-col border-r border-line bg-paper md:flex"
@@ -1102,9 +1038,7 @@ export function SettingsView({
         </nav>
       </aside>
 
-      {/* Right Main Column */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top 40px Header aligned with left sidebar header */}
         <header className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-line bg-paper px-4">
           <div className="flex min-w-0 items-center gap-2 text-xs">
             <strong className="font-semibold text-ink md:hidden">系统设置</strong>
@@ -1136,7 +1070,6 @@ export function SettingsView({
           )}
         </header>
 
-        {/* Narrow-viewport horizontal TOC strip (< md) so 390px never overflows */}
         <nav
           ref={stripNavRef}
           aria-label="设置分类"
@@ -1164,14 +1097,12 @@ export function SettingsView({
           })}
         </nav>
 
-        {/* Single continuous scrollable page: the nav TOC jumps between anchors */}
         <div
           ref={scrollContainerRef}
           data-testid="settings-scroll-container"
           className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 pb-24 sm:px-9"
         >
           <div className="mx-auto max-w-2xl space-y-8">
-            {/* SECTION 1: Appearance */}
             <section
               id="settings-section-appearance"
               aria-labelledby="settings-heading-appearance"
@@ -1271,7 +1202,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              {/* Plugin themes contributed by enabled plugins */}
               {pluginThemes && pluginThemes.length > 0 && (
                 <div data-testid="settings-plugin-themes" className="space-y-2.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
@@ -1363,7 +1293,6 @@ export function SettingsView({
                 </div>
               )}
 
-              {/* Surface skin & bubble radius controls (hairline-separated open section) */}
               <div data-testid="settings-skin-section" className="space-y-3 border-t border-line pt-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-ink">会话皮肤</span>
@@ -1428,7 +1357,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              {/* Custom image / video workspace backdrop (hairline-separated open section) */}
               <div data-testid="settings-backdrop-section" className="space-y-3 border-t border-line pt-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1640,7 +1568,6 @@ export function SettingsView({
                 )}
               </div>
 
-              {/* One-click Safe Mode Reset for plugin theme recovery */}
               {onResetThemeSafeMode && (
                 <div
                   data-testid="settings-theme-safe-mode"
@@ -1669,7 +1596,6 @@ export function SettingsView({
               )}
             </section>
 
-            {/* SECTION 2: Projects (Flat, Direct, Instant Toggle Switches, Zero Counts) */}
             {hasProjectsTab && (
               <section
                 id="settings-section-projects"
@@ -1819,7 +1745,6 @@ export function SettingsView({
               </section>
             )}
 
-            {/* SECTION 3: Sessions & Guardrails */}
             <section
               id="settings-section-sessions"
               aria-labelledby="settings-heading-sessions"
@@ -1911,7 +1836,6 @@ export function SettingsView({
                 </div>
               )}
 
-              {/* Takeover mode: how sending into a locally observed session takes it over */}
               <div className="space-y-2.5" data-testid="settings-takeover-section">
                 <div className="text-xs font-semibold text-ink">接管方式（本地发现的会话）</div>
                 <div className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-rail p-1">
@@ -1946,7 +1870,6 @@ export function SettingsView({
                 </p>
               </div>
 
-              {/* Workspace Overview default sections */}
               <div className="space-y-2.5" data-testid="settings-overview-section">
                 <div className="text-xs font-semibold text-ink">工作区概览默认显示</div>
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
@@ -1984,7 +1907,6 @@ export function SettingsView({
               </div>
             </section>
 
-            {/* SECTION 4: Runtimes & Mica (Merged Probe + Inline Path Editor) */}
             <section
               id="settings-section-runtimes"
               aria-labelledby="settings-heading-runtimes"
@@ -2105,7 +2027,6 @@ export function SettingsView({
                   );
                 })}
 
-                {/* Mica terminal row */}
                 <div data-testid="settings-mica-probe">
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <div className="flex min-w-0 items-center gap-2.5">
@@ -2165,7 +2086,6 @@ export function SettingsView({
               </div>
             </section>
 
-            {/* SECTION 5: Network & Multi-node Federation (Zero meaningless counts) */}
             <section
               id="settings-section-network"
               aria-labelledby="settings-heading-network"
@@ -2190,7 +2110,6 @@ export function SettingsView({
                 </button>
               </div>
 
-              {/* Tailscale card */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-ink">Tailscale 组网</div>
                 <div
@@ -2246,7 +2165,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              {/* Discovered / connected remote nodes */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-ink">远程节点</div>
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
@@ -2319,7 +2237,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              {/* Manual peers & shared secret */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold text-ink">手动接入与密钥</div>
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
@@ -2418,9 +2335,6 @@ export function SettingsView({
                         value={federationSecret ?? ""}
                         onChange={(e) => setFederationSecret(e.target.value)}
                         onKeyDown={(e) => {
-                          // Enter submits exactly like the 更新 button; blur
-                          // never auto-saves so clicking 保存/清除密钥 cannot
-                          // race a duplicate save.
                           if (e.key === "Enter" && federationSecret?.trim()) {
                             e.preventDefault();
                             void handleSaveFederation({
@@ -2457,7 +2371,6 @@ export function SettingsView({
               </div>
             </section>
 
-            {/* SECTION 6: Desktop auto-updater */}
             <section
               id="settings-section-update"
               aria-labelledby="settings-heading-update"
@@ -2493,7 +2406,6 @@ export function SettingsView({
                   data-testid="updater-status-card"
                   className="rounded-xl border border-line bg-paper px-3.5 py-2.5"
                 >
-                  {/* Single-row primary updater bar */}
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <span
@@ -2553,7 +2465,6 @@ export function SettingsView({
                     </div>
                   </div>
 
-                  {/* Available update expansion */}
                   {updaterState?.status === "available" && updaterState.availableVersion && (
                     <div
                       data-testid="updater-available-card"
@@ -2606,7 +2517,6 @@ export function SettingsView({
                     </div>
                   )}
 
-                  {/* Download progress expansion */}
                   {(updaterState?.status === "downloading" ||
                     updaterState?.status === "ready" ||
                     updaterState?.status === "installing") && (
@@ -2665,7 +2575,6 @@ export function SettingsView({
                     </div>
                   )}
 
-                  {/* Error expansion */}
                   {updaterState?.status === "error" && (
                     <div
                       data-testid="updater-error-card"
@@ -2701,7 +2610,6 @@ export function SettingsView({
               )}
             </section>
 
-            {/* SECTION 7: Data & Factory Reset */}
             <section
               id="settings-section-storage"
               aria-labelledby="settings-heading-storage"
@@ -2838,7 +2746,6 @@ export function SettingsView({
           )}
         </ModalShell>
 
-        {/* Unified Floating Frosted Unsaved-Changes Bar */}
         {isDirty && form && (
           <div
             data-testid="settings-save-bar"

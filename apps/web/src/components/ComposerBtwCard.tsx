@@ -18,18 +18,13 @@ export interface ComposerBtwCardProps {
   thread: AgentThread;
   entries: SideQuestionEntry[];
   onEntriesChange: (updater: (prev: SideQuestionEntry[]) => SideQuestionEntry[]) => void;
-  /** Optional trigger from typing `/btw <question>` in the composer or pressing ⌘E. */
   pendingTrigger?: { id: number; question: string } | null;
   onConsumeTrigger?: () => void;
   onPromoteToThread?: (question: string, answer: string) => Promise<void> | void;
   onClose: () => void;
 }
 
-/**
- * Lightweight translucent `/btw` floating card docked right above the main chat
- * composer. Never occupies a fixed right-panel tab, never interrupts an active
- * turn, and never writes to the main thread timeline.
- */
+// Lightweight translucent `/btw` floating card docked right above the main chat
 export function ComposerBtwCard({
   open,
   thread,
@@ -108,9 +103,7 @@ export function ComposerBtwCard({
       await navigator.clipboard.writeText(entry.answer);
       setCopiedId(entry.id);
       window.setTimeout(() => setCopiedId((cur) => (cur === entry.id ? null : cur)), 1500);
-    } catch {
-      // ignore clipboard errors
-    }
+    } catch { /* ignore */ }
   };
 
   const handlePromote = async (entry: SideQuestionEntry) => {
@@ -131,7 +124,6 @@ export function ComposerBtwCard({
       data-testid="composer-btw-card"
       className="cfx-glass-overlay mb-2 overflow-hidden rounded-xl border border-line-strong/80 shadow-raised"
     >
-      {/* Compact Header */}
       <div className="flex items-center justify-between gap-2 border-b border-line/60 px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="rounded bg-elev px-1.5 py-0.5 font-mono text-2xs font-semibold text-ink">
@@ -197,7 +189,6 @@ export function ComposerBtwCard({
         </div>
       </div>
 
-      {/* Answer Stream (compact, scrollable up to 220px) */}
       {entries.length > 0 && (
         <div className="max-h-56 space-y-2.5 overflow-y-auto overscroll-contain px-3 py-2.5">
           {entries.map((entry) => (
@@ -223,7 +214,6 @@ export function ComposerBtwCard({
         </div>
       )}
 
-      {/* Inline Quick Input */}
       <form
         onSubmit={(e) => {
           e.preventDefault();

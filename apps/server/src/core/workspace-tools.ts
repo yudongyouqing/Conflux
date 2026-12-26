@@ -22,27 +22,18 @@ import { isRelativeEscape } from "./path-confine.js";
 
 const MAX_FILE_READ_BYTES = 256 * 1024;
 const MAX_TERM_OUTPUT_CHARS = 64_000;
-/** Per-stream stdout/stderr capture cap: enough headroom over the 64k-char
- *  payload slice that nothing legitimate gets clipped early, while a runaway
- *  producer can never grow the buffer without bound. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
-/** Grace period between SIGTERM and SIGKILL when tree-killing a timed-out
- *  command on POSIX (Windows taskkill /F needs no escalation). */
 const TREE_KILL_GRACE_MS = 2_000;
 const MIN_TERM_TIMEOUT_MS = 100;
 const MAX_TERM_TIMEOUT_MS = 600_000;
 
-/** Clamp a caller-supplied timeout into a safe execution window: junk
- *  values fall back to the default, the floor prevents instant kills, and
- *  the ceiling keeps a runaway request from pinning a slot forever. */
+// Clamp a caller-supplied timeout into a safe execution window: junk
 export function clampTimeoutMs(raw: number | undefined): number {
   if (raw === undefined || !Number.isFinite(raw)) return 30_000;
   return Math.min(Math.max(Math.floor(raw), MIN_TERM_TIMEOUT_MS), MAX_TERM_TIMEOUT_MS);
 }
 
-/** Collect pipe output up to `cap` bytes. Once the cap is exceeded the
- *  overflow flag latches and further chunks are dropped, so the caller can
- *  kill the producer instead of buffering its entire output. */
+// Collect pipe output up to `cap` bytes. Once the cap is exceeded the
 function createBoundedOutputCollector(cap: number) {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -92,8 +83,6 @@ function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   if (isRelativeEscape(rel)) {
     throw Object.assign(new Error("path escapes workspace directory"), { statusCode: 400 });
   }
-  // Realpath confinement: prevent symlinks inside the workspace from escaping
-  // to arbitrary host files (e.g. /etc/passwd or ~/.muiltchat/plugin-secrets.key).
   if (existsSync(absRoot)) {
     let realRoot: string;
     try {
@@ -122,15 +111,7 @@ function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   return target;
 }
 
-/**
- * Execute a shell command inside a workspace's exact `workdir` for the
- * embedded terminal panel. Output capture and the execution timeout are both
- * bounded, and either limit kills the command's WHOLE process tree: on
- * Windows via `taskkill /T /F` through the wrapper PID, on POSIX via a signal
- * to the child's process group (spawned detached for that purpose) with a
- * SIGKILL escalation — never a bare `child.kill()` that would orphan every
- * grandchild the shell spawned.
- */
+// Execute a shell command inside a workspace's exact `workdir` for the
 export function execWorkspaceCommand(
   workdir: string,
   command: string,
@@ -162,8 +143,6 @@ export function execWorkspaceCommand(
       env.Path = merged;
       env.PATH = merged;
     }
-    // Reproduces exec()'s exact `cmd.exe /d /s /c "line"` invocation, so shell
-    // semantics (chcp UTF-8 + quoting rules) stay byte-for-byte identical.
     file = comspecExecutable();
     shellArgs = ["/d", "/s", "/c", `"chcp 65001 >nul && ${cmd}"`];
     verbatimArgs = true;
@@ -187,8 +166,6 @@ export function execWorkspaceCommand(
     const child = spawn(file, shellArgs, {
       cwd: absCwd,
       env,
-      // POSIX: own process group so limits can signal the whole tree. Windows
-      // needs no detachment — taskkill /T walks the wrapper's children.
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
@@ -207,8 +184,6 @@ export function execWorkspaceCommand(
       if (spawnError) {
         stderr = errStr || spawnError.message;
       } else if (killReason) {
-        // Lead with the explanation so it stays visible even when the command
-        // flooded stderr up to the 64k-char payload cap.
         const base =
           killReason === "timeout"
             ? `命令超过 ${timeoutMs} ms 未结束`
@@ -232,8 +207,6 @@ export function execWorkspaceCommand(
       });
     };
 
-    /** Close our read ends of still-open pipes: settles `close` without any
-     *  signalable process left, and delivers EPIPE to the next write. */
     const releaseHeldPipes = (): boolean => {
       const heldPipes: Readable[] = [];
       if (child.stdout && !child.stdout.destroyed) heldPipes.push(child.stdout);
@@ -246,9 +219,6 @@ export function execWorkspaceCommand(
     const stopProcessTree = (reason: "timeout" | "output") => {
       if (settled || killInitiated) return;
       killInitiated = true;
-      // Last-resort settle: if every kill attempt fails (permission denied,
-      // taskkill failure, an escaped daemon holding the pipes), `close` may
-      // never arrive — the caller must never hang past the grace period.
       watchdogTimer = setTimeout(() => {
         if (settled) return;
         releaseHeldPipes();
@@ -256,9 +226,6 @@ export function execWorkspaceCommand(
         finish(null);
       }, TREE_KILL_GRACE_MS * 2);
       if (process.platform === "win32") {
-        // taskkill /T can only walk the tree while the wrapper PID is still
-        // alive — signalling a slot the exited child no longer owns risks
-        // hitting an unrelated, recycled PID.
         if (child.exitCode === null && child.signalCode === null && child.pid) {
           killReason = reason;
           killAction = "signaled";
@@ -267,12 +234,6 @@ export function execWorkspaceCommand(
           return;
         }
       } else if (child.pid) {
-        // Group-liveness probe: ESRCH means nothing is left to signal; EPERM
-        // means the group exists but is not signalable by us — still try, the
-        // watchdog settles honestly if nothing works. Residual risk: if the
-        // whole original group already died and the pgid was recycled into an
-        // unrelated group before this probe, the group kill could hit that
-        // group — accepted, the window is within one scheduler tick.
         let groupGone = false;
         try {
           process.kill(-child.pid, 0);
@@ -288,31 +249,19 @@ export function execWorkspaceCommand(
           } catch {
             try {
               child.kill("SIGTERM");
-            } catch {
-              // unsignalable — the watchdog will settle honestly
-            }
+            } catch { /* ignore */ }
           }
           escalationTimer = setTimeout(() => {
             try {
               process.kill(-pid, "SIGKILL");
-            } catch {
-              // already gone or unsignalable
-            }
+            } catch { /* ignore */ }
             try {
               child.kill("SIGKILL");
-            } catch {
-              // already gone or unsignalable
-            }
+            } catch { /* ignore */ }
           }, TREE_KILL_GRACE_MS);
           return;
         }
       }
-      // Nothing left to signal (wrapper exited, and on POSIX its whole group
-      // is gone) yet the run is still pending: grandchildren that escaped the
-      // group are holding the pipes. Closing our read ends settles `close`
-      // and delivers EPIPE to the next pipe writer. Streams already closed
-      // mean the command genuinely finished inside the budget — no
-      // killReason, no false timeout report.
       if (releaseHeldPipes()) {
         killReason = reason;
         killAction = "detached";
@@ -337,7 +286,7 @@ export function execWorkspaceCommand(
 type SystemTerminalLauncher = (absCwd: string) => Promise<OpenSystemTerminalResponse>;
 let customSystemTerminalLauncher: SystemTerminalLauncher | null = null;
 
-/** Test hook to intercept OS terminal launches without spawning real GUI windows. */
+// Test hook to intercept OS terminal launches without spawning real GUI windows.
 export function setSystemTerminalLauncherForTest(launcher: SystemTerminalLauncher | null): void {
   customSystemTerminalLauncher = launcher;
 }
@@ -394,10 +343,7 @@ function detectMacTerminalApp(): string {
   return "Terminal";
 }
 
-/**
- * Open the host OS's default system terminal directly in the thread's `workdir`.
- * Uses argv arrays (no shell string interpolation) to avoid command injection.
- */
+// Open the host OS's default system terminal directly in the thread's `workdir`.
 export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSystemTerminalResponse> {
   const absCwd = resolve(workdir);
   if (!existsSync(absCwd) || !statSync(absCwd).isDirectory()) {
@@ -448,8 +394,6 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
       }
     }
 
-    // Fallback when Windows Terminal isn't installed: spawn a visible PowerShell
-    // window via Start-Process, passing the path via env to avoid any escaping issues.
     const psOk = await spawnDetachedTerminal(
       "powershell.exe",
       [
@@ -476,7 +420,6 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
     throw Object.assign(new Error("无法启动 Windows 系统终端"), { statusCode: 500 });
   }
 
-  // Linux / BSD: honour $TERMINAL first, then probe common desktop terminals.
   const linuxCandidates: Array<{ cmd: string; args: string[]; label: string }> = [];
   const envTerminal = (process.env.TERMINAL ?? "").trim();
   if (envTerminal) {
@@ -505,7 +448,7 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
   throw Object.assign(new Error("未找到可用的系统终端应用"), { statusCode: 500 });
 }
 
-/** List immediate children inside a workspace directory for the File Explorer. */
+// List immediate children inside a workspace directory for the File Explorer.
 export function listWorkspaceDirectory(workdir: string, subPath = ""): WorkspaceFileEntry[] {
   const absRoot = resolve(workdir);
   const targetDir = resolveInsideWorkspace(absRoot, subPath);
@@ -537,10 +480,7 @@ export function listWorkspaceDirectory(workdir: string, subPath = ""): Workspace
   return results;
 }
 
-/** Read a single file inside the workspace with size cap and binary
- *  detection. Only the first MAX_FILE_READ_BYTES bytes (plus a one-byte
- *  sentinel) ever touch memory, so opening a multi-GB log or SQLite file
- *  from the file tree cannot balloon the heap. */
+// Read a single file inside the workspace with size cap and binary
 export function readWorkspaceFile(workdir: string, relPath: string): WorkspaceFileContent {
   const absRoot = resolve(workdir);
   const target = resolveInsideWorkspace(absRoot, relPath);
@@ -550,14 +490,7 @@ export function readWorkspaceFile(workdir: string, relPath: string): WorkspaceFi
   const st = statSync(target);
   let fd: number | undefined;
   try {
-    // Open the path the confinement probe verified, not the original: a
-    // final-component symlink swapped in after the probe cannot redirect this
-    // read (the resolved path no longer passes through it). The residual race
-    // — swapping an ancestor directory between realpath and open — is far
-    // narrower than re-resolving the original path would be.
     fd = openSync(realpathSync(target), "r");
-    // The sentinel byte past the cap proves there is more content than we
-    // return, even if the file grew or shrank after statSync.
     const buf = Buffer.alloc(MAX_FILE_READ_BYTES + 1);
     let filled = 0;
     while (filled < buf.length) {
@@ -599,7 +532,7 @@ function probeTcpPort(port: number, timeoutMs = 180): Promise<boolean> {
 
 const DEFAULT_PREVIEW_PORTS = [5173, 3000, 4173, 5174, 3001, 8080, 8000];
 
-/** Probe common local dev server ports in parallel so the Live Preview pane auto-discovers active apps. */
+// Probe common local dev server ports in parallel so the Live Preview pane auto-discovers active apps.
 export async function detectLocalPreviewUrls(
   ports: number[] = DEFAULT_PREVIEW_PORTS,
 ): Promise<Array<{ port: number; url: string }>> {

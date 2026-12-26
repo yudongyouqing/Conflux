@@ -62,8 +62,6 @@ export async function retryOnBusy<T>(
   const startedAt = Date.now();
   for (;;) {
     try {
-      // `await` also settles async ops (write-wrapped async work) so their
-      // lock rejections retry on the same budget as synchronous ones.
       return await op();
     } catch (error) {
       if (!isLockError(error) || Date.now() - startedAt >= budgetMs) throw error;
@@ -539,27 +537,14 @@ export function openDb(config: Config): DB {
 
   const initialVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
   if (initialVersion > SCHEMA_VERSION) {
-    // Never open a newer database with an older binary: the schema below it
-    // may have shapes we cannot read, so surface a clear upgrade-required
-    // error instead of crashing later on missing/renamed structures. Close
-    // the handle first so callers (and tests on Windows) never keep the file
-    // locked by a dead connection.
     db.close();
     throw new Error(
       `数据目录由更新版本的 Conflux 创建（schema v${initialVersion} > 当前支持 v${SCHEMA_VERSION}），请升级 Conflux 后重试`,
     );
   }
   if (initialVersion < SCHEMA_VERSION) {
-    // The whole upgrade runs as one BEGIN IMMEDIATE transaction: two
-    // processes opening an older DB simultaneously (desktop server + stdio
-    // `conflux mcp`) serialize on the write lock instead of racing ALTER
-    // TABLE into `duplicate column name` crashes, and a crash mid-upgrade
-    // rolls back to the intact old schema instead of a half-migrated one.
     try {
       db.exec(`BEGIN IMMEDIATE`);
-      // Re-read AFTER acquiring the write lock: a concurrent process may
-      // have completed the same migration while we waited — for this run
-      // the block below is a no-op then.
       const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
       if (current < SCHEMA_VERSION) {
         runSchemaMigrations(db, config);
@@ -572,8 +557,6 @@ export function openDb(config: Config): DB {
         const rollbackMessage =
           rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
         if (!/no transaction is active/i.test(rollbackMessage)) {
-          // A ROLLBACK that failed for a real reason (BUSY/IOERR) leaves an
-          // open write transaction behind — never swallow that silently.
           logger.error({ err: rollbackErr, dbPath: config.dbPath }, "db migration rollback failed");
           db.close();
           const original = err instanceof Error ? err.message : String(err);
@@ -581,8 +564,6 @@ export function openDb(config: Config): DB {
             cause: rollbackErr,
           });
         }
-        // The transaction was already closed (e.g. the failure was the
-        // COMMIT itself, or BEGIN never acquired the lock).
       }
       logger.error({ err, dbPath: config.dbPath }, "db migration failed");
       db.close();
@@ -631,41 +612,27 @@ function runSchemaMigrations(db: DB, config: Config): void {
     if (!threadCols.has("source_variant")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN source_variant TEXT`);
     }
-    // Separates "a trusted component vouched this session is alive" from any
-    // observed activity signal (transcript mtime), which may lag or regress.
     if (!threadCols.has("heartbeat_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN heartbeat_at TEXT`);
     }
-    // Registration generation token: each MCP registration mints a fresh one
-    // so a late close from a superseded connection is a conditional no-op.
     if (!threadCols.has("presence_owner")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN presence_owner TEXT`);
     }
-    // Soft-dismiss tombstone: keeps the row (and the transcript on disk) while
-    // hiding the session from lists so passive polling cannot resurrect it.
     if (!threadCols.has("dismissed_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN dismissed_at TEXT`);
     }
-    // Explicit user import timestamp distinguishing curated imports from
-    // passive observations in the curated sidebar.
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
     }
-    // Main agent the thread runs as (Claude options.agent / agy acp --agent).
     if (!threadCols.has("agent")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN agent TEXT`);
     }
-    // Free-form user tag surfaced as a badge and synced to the SDK session.
     if (!threadCols.has("tag")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN tag TEXT`);
     }
-    // Soft archive: the row and transcript stay on disk but lists hide it.
     if (!threadCols.has("archived")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
     }
-    // Session guardrails (budget/turns/fallback/thinking display), extra
-    // workspace directories, runtime sandboxing and the optional structured-
-    // output schema — all nullable so pre-existing rows keep runtime defaults.
     if (!threadCols.has("max_budget_usd")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN max_budget_usd REAL`);
     }
@@ -729,14 +696,12 @@ function runSchemaMigrations(db: DB, config: Config): void {
     const workflowStepCols = new Set(
       (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
     );
-    // Deterministic tool steps: namespaced tool + interpolated JSON input.
     if (!workflowStepCols.has("tool_name")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_name TEXT`);
     }
     if (!workflowStepCols.has("tool_input_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
     }
-    // Agent steps may pin a JSON Schema their final output is constrained to.
     if (!workflowStepCols.has("output_schema_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN output_schema_json TEXT`);
     }
@@ -754,21 +719,10 @@ function runSchemaMigrations(db: DB, config: Config): void {
         WHERE last_message_id IS NULL
       `);
     }
-    // v37 -> v38: `plugin_states` had a single-column PK on plugin_id, so a
-    // toggle/trust in one project overwrote the only row and silently reset
-    // every other scope's state. Rebuild it with the composite PK; legacy
-    // NULL project_id rows map to the 0 sentinel (the old PK guaranteed one
-    // row per plugin_id, so the mapping can never collide). The rebuild runs
-    // inside the caller's BEGIN IMMEDIATE migration transaction (SQLite DDL
-    // is transactional): a crash mid-upgrade rolls back to the intact v37
-    // table instead of leaving a half-renamed schema or silently wiped state
-    // behind — and no nested BEGIN is possible or needed.
     const pluginStateCols = db.pragma("table_info(plugin_states)") as Array<{
       name: string;
       pk: number;
     }>;
-    // SCHEMA_SQL just ran `CREATE TABLE IF NOT EXISTS`, so the table exists;
-    // only its PK shape decides whether the v37 rebuild is still needed.
     const hasCompositePk = (pluginStateCols.find((c) => c.name === "scope")?.pk ?? 0) > 0;
     if (!hasCompositePk) {
       db.exec(`

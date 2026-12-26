@@ -12,15 +12,13 @@ import { AnchoredPopover } from "./AnchoredPopover";
 
 export type ContextUsageTone = "default" | "warning" | "danger";
 
-/** Share of the context window that counts as "nearly full". */
 const WARNING_PERCENT = 75;
 const DANGER_PERCENT = 90;
 const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
-/** Orca-style hover intent timing: long enough that crossing the ring doesn't flash, short enough to feel instant. */
 const HOVER_OPEN_DELAY_MS = 150;
 const HOVER_CLOSE_DELAY_MS = 100;
 
-/** Ring color by how close the window is to full; the number beside it carries the same fact. */
+// Ring color by how close the window is to full; the number beside it carries the same fact.
 export function contextUsageTone(percent: number | null): ContextUsageTone {
   if (percent === null || !Number.isFinite(percent)) return "default";
   if (percent > DANGER_PERCENT) return "danger";
@@ -36,7 +34,7 @@ export function formatTokenCount(tokens: number): string {
   return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
 }
 
-/** Session cost as the runtime estimates it; tiny spends read as under a cent. */
+// Session cost as the runtime estimates it; tiny spends read as under a cent.
 export function formatSessionCost(usd: number): string {
   if (!Number.isFinite(usd)) return "—";
   if (usd > 0 && usd < 0.005) return "<$0.01";
@@ -66,7 +64,7 @@ export function rateLimitLabel(rateLimitType: string): string {
   return RATE_LIMIT_LABELS[rateLimitType] ?? "套餐限额";
 }
 
-/** "03:20" style countdown to a reset time; "即将" when it is about to pass. */
+// "03:20" style countdown to a reset time; "即将" when it is about to pass.
 export function formatResetCountdown(resetsAt: number | null, nowMs: number): string | null {
   if (resetsAt === null || !Number.isFinite(resetsAt)) return null;
   const remaining = Math.max(0, resetsAt - nowMs);
@@ -94,7 +92,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   free_space: "剩余空间",
 };
 
-/** Categories in reading order: what fills the window (largest first), then reserves, then what is left. */
+// Categories in reading order: what fills the window (largest first), then reserves, then what is l...
 export function orderedCategories(
   categories: ThreadContextUsageCategory[] | undefined,
 ): ThreadContextUsageCategory[] {
@@ -121,8 +119,6 @@ function CategoryBar({ category, contextWindow }: { category: ThreadContextUsage
   const label = (category.id && CATEGORY_LABELS[category.id]) || category.name || "其他";
   const share =
     contextWindow && contextWindow > 0 ? Math.min(100, (category.tokens / contextWindow) * 100) : 0;
-  // Bar length is the magnitude; the label carries identity. Only the window's
-  // contents take the accent — reserves and out-of-window rows stay neutral.
   const barClass =
     category.kind === "used" ? "bg-accent" : category.kind === "buffer" ? "bg-ink/30" : "bg-ink/15";
   return (
@@ -146,25 +142,15 @@ function CategoryBar({ category, contextWindow }: { category: ThreadContextUsage
 
 interface ContextUsagePopoverProps {
   threadId: string;
-  /** False hides the pill entirely (e.g. non-interactive external sessions). */
   enabled: boolean;
-  /** Whether the runtime process is currently live (defaults to `enabled` for backward compat). */
   live?: boolean;
-  /** Whether a stopped managed thread can be woken directly from this popover. */
   canActivate?: boolean;
-  /** Wake/resume callback for stopped managed sessions. */
   onActivate?: () => Promise<void>;
-  /** Compaction must wait while a turn is running. */
   compactDisabled: boolean;
-  /** Runtime of the thread; only Claude/Codex support native compaction. */
   runtime?: string | null;
 }
 
-/**
- * Composer pill showing how full the context window is, with a frosted-glass
- * breakdown (token counters, category bars, session cost, rate-limit alerts)
- * and a one-click native compaction action.
- */
+// Composer pill showing how full the context window is, with a frosted-glass
 export function ContextUsagePopover({
   threadId,
   enabled,
@@ -210,9 +196,6 @@ export function ContextUsagePopover({
   const [reinitError, setReinitError] = useState<string | null>(null);
   const [reinitNotice, setReinitNotice] = useState<string | null>(null);
   const [activating, setActivating] = useState(false);
-  // Account summary & plan rate limits (Codex account/read + Claude accountInfo
-  // + offline transcript limits for stopped threads). Lazy-fetch when the
-  // popover opens so switching threads never fires extra RPCs — live or not.
   const accountQuery = useThreadAccount(threadId, open, open);
   const account = accountQuery.data?.account ?? null;
   const accountLimits = accountQuery.data?.rate_limits ?? [];
@@ -222,8 +205,6 @@ export function ContextUsagePopover({
   const accountResetCredits = accountQuery.data?.reset_credits ?? null;
   const [resetCreditBusy, setResetCreditBusy] = useState(false);
   const [resetCreditNotice, setResetCreditNotice] = useState<string | null>(null);
-  // Reset countdowns while an alert is on screen, so "resets in 3 minutes" does
-  // not sit frozen after the panel has been open for a while.
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [authInfo, setAuthInfo] = useState<ThreadAuthInfoResponse | null>(null);
   const [providerSession, setProviderSession] = useState<ProviderSessionInfoResponse | null>(null);
@@ -235,8 +216,6 @@ export function ContextUsagePopover({
     verificationUrl: string | null;
     userCode: string | null;
   } | null>(null);
-  // Drafts for API-key style methods (e.g. Codex `apiKey`): the key is typed
-  // here and only submitted with the explicit login click.
   const [apiKeyDraft, setApiKeyDraft] = useState<Record<string, string>>({});
   const alertCount = (usage?.rate_limits ?? []).filter((r) => r.status !== "allowed").length;
   const refetchUsageRef = useRef(usageQuery.refetch);
@@ -265,7 +244,6 @@ export function ContextUsagePopover({
         if (!cancelled) setAuthInfo(res);
       })
       .catch(() => {
-        // non-fatal
       });
     return () => {
       cancelled = true;
@@ -280,7 +258,6 @@ export function ContextUsagePopover({
         if (!cancelled) setProviderSession(res);
       })
       .catch(() => {
-        // non-fatal
       });
     return () => {
       cancelled = true;
@@ -288,8 +265,6 @@ export function ContextUsagePopover({
   }, [open, threadId]);
   useEffect(() => {
     if (!open) return;
-    // Reset countdowns tick while any window is on screen (alerts or the
-    // account block's meters), so "2 小时后重置" never sits frozen.
     const limitRowsOnScreen =
       alertCount > 0 || accountLimits.some((l) => l.resets_at !== null);
     if (!limitRowsOnScreen) return;
@@ -325,7 +300,6 @@ export function ContextUsagePopover({
     }
   };
 
-  /** Claude reinitialize: re-send the session's initialize request on the live CLI. */
   const handleReinitialize = async () => {
     if (reinitState === "working") return;
     setReinitState("working");
@@ -358,15 +332,12 @@ export function ContextUsagePopover({
     }
   };
 
-  /** One-click Codex plan-limit extension: burn a reset credit and refetch. */
   const handleConsumeResetCredit = async () => {
     if (resetCreditBusy) return;
     setResetCreditBusy(true);
     setResetCreditNotice(null);
     try {
       const res = await api.consumeCodexResetCredit(threadId);
-      // The runtime outcome already carries a full sentence; the fallbacks only
-      // cover runtimes that answered without one.
       setResetCreditNotice(
         res.ok ? (res.message ?? "已使用重置额度") : (res.message ?? "未能使用重置额度"),
       );
@@ -378,7 +349,6 @@ export function ContextUsagePopover({
     }
   };
 
-  /** API-key style login: the typed key rides the authenticate request body. */
   const submitApiKeyLogin = (methodId: string, methodName: string, apiKey: string) => {
     if (!apiKey.trim() || authBusy !== null) return;
     setAuthBusy(methodId);
@@ -396,13 +366,8 @@ export function ContextUsagePopover({
 
   if (!enabled) return null;
 
-  // Claude and Codex expose a native compaction RPC; Antigravity compacts its
-  // own conversations through the CLI (idle/live or stopped). Other ACP
-  // agents would only ever see the button error out.
   const supportsNativeCompact =
     runtime == null || runtime === "claude" || runtime === "codex" || runtime === "antigravity";
-  // `agy conversations compact` works on the CLI's conversation store, so an
-  // Antigravity thread needs neither a live session nor prior usage data.
   const agyCompact = runtime === "antigravity";
   const compactBtn = (
     <button
@@ -423,13 +388,9 @@ export function ContextUsagePopover({
   const categories = orderedCategories(usage?.categories).slice(0, 10);
   const usageRateLimits = usage?.rate_limits ?? [];
   const accountLimitTypes = new Set(accountLimits.map((l) => l.rate_limit_type));
-  // Avoid duplicating rate limits that are already rendered in the account block.
   const rateLimits = usageRateLimits.filter((r) => !accountLimitTypes.has(r.rate_limit_type));
   const alerts = rateLimits.filter((r) => r.status !== "allowed");
   const healthy = rateLimits.filter((r) => r.status === "allowed" && r.utilization !== null);
-  // Codex `account/usage/read` numeric summary: a few counters from its
-  // `summary` object (falling back to top-level numbers), kept compact so
-  // unknown fields still render readably.
   const usageRecord = accountQuery.data?.usage ?? null;
   const usageSummary =
     usageRecord && typeof usageRecord.summary === "object" && usageRecord.summary !== null && !Array.isArray(usageRecord.summary)
@@ -617,8 +578,6 @@ export function ContextUsagePopover({
           </div>
         )}
 
-        {/* Account summary, plan rate-limit meters and credit surfaces
-            (rendered even before first token usage, live or offline). */}
         {showAccountBlock && (
           <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-account-block">
             <div className="text-2xs font-medium text-ink-muted">账号与套餐</div>
@@ -717,8 +676,6 @@ export function ContextUsagePopover({
           </div>
         )}
 
-        {/* Login / logout controls are independent of the account row: a logged-out
-            user (account === null, no rate limits) still needs to see them. */}
         {authInfo?.supported && (authInfo.methods.length > 0 || authInfo.can_logout) && (
           <div className="mt-3 space-y-1.5 border-t border-line pt-2.5" data-testid="context-acp-auth-controls">
                 <div className="flex flex-wrap items-center gap-1">
@@ -975,11 +932,7 @@ function RateLimitAlert({ limit, nowMs }: { limit: ThreadRateLimitInfo; nowMs: n
   );
 }
 
-/**
- * One account plan-limit window as a compact meter: label · percent · reset
- * countdown. The countdown renders for healthy windows too — knowing a limit
- * resets in 2 hours matters before it is about to trip.
- */
+// One account plan-limit window as a compact meter: label · percent · reset
 function RateLimitMeterRow({ limit, nowMs }: { limit: ThreadRateLimitInfo; nowMs: number }) {
   const label = limit.label ?? rateLimitLabel(limit.rate_limit_type);
   const countdown = formatResetCountdown(limit.resets_at, nowMs);

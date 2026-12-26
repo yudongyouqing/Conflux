@@ -39,23 +39,9 @@ import {
 } from "./mux-transport.js";
 import { isRemoteThread } from "./pane-matcher.js";
 
-/**
- * Process-level Mica bridge:
- * - prefers a single persistent full-duplex `mica-mux` v2 Named Pipe/UDS control
- *   connection (with `hello(suppress_native_toast)`, `after_seq` replay,
- *   metadata-backed rebinding, and refcounted live `screen_frame` streaming),
- * - falls back cleanly to the legacy v1 `mica` CLI + `mica watch` child process
- *   when connected to an older Mica installation or v1 test shim,
- * - mirrors pane lifecycle/cwd/prompt/progress/notification events onto the SSE
- *   live-event bus and mirrors Conflux thread state onto Mica tab badges.
- */
-
 export interface MicaBridgeOptions {
-  /** Injectable runner so tests can point everything at a CLI shim. */
   createRunner?: () => MicaRunner;
-  /** Optional explicit mica-mux socket/pipe path (tests or custom deployments). */
   muxEndpoint?: string | null;
-  /** Negotiate toast suppression when Conflux is online to avoid duplicate Windows toasts. */
   suppressNativeToast?: boolean;
   watchEvents?: string[];
   reconnectBaseMs?: number;
@@ -64,7 +50,6 @@ export interface MicaBridgeOptions {
   badgeDebounceMs?: number;
 }
 
-/** How long a non-sticky explicit badge survives before the mirror resumes. */
 const MANUAL_BADGE_HOLD_MS = 5_000;
 
 const DEFAULT_WATCH_EVENTS = ["lifecycle", "exit", "cwd", "prompt", "badge"];
@@ -84,7 +69,6 @@ const V2_WATCH_EVENTS = [
   "resync_required",
 ];
 
-/** Mica caps badge text at 32 Unicode chars; thread names are trimmed to fit. */
 const BADGE_TEXT_LIMIT = 32;
 
 function readLockEngaged(payload: Record<string, unknown> | undefined): boolean | undefined {
@@ -124,10 +108,7 @@ function computeBadgeForThread(
   }
 }
 
-/**
- * Drop every thread binding to a vanished pane and broadcast the unbind so
- * clients immediately stop offering dead-pane actions.
- */
+// Drop every thread binding to a vanished pane and broadcast the unbind so
 export function unbindMicaPane(db: DB, paneId: number, reason: string): void {
   for (const thread of listThreadsByMicaPane(db, paneId)) {
     const updated = updateThread(db, thread.id, { mica_pane_id: null });
@@ -216,7 +197,7 @@ export class MicaBridgeService {
     });
   }
 
-  /** Unified Mica client: prefers persistent mica-mux v2 pipe, falls back to legacy CLI. */
+  // Unified Mica client: prefers persistent mica-mux v2 pipe, falls back to legacy CLI.
   client(): MicaClient {
     const legacy = () => createMicaClient(this.createRunner());
 
@@ -248,7 +229,6 @@ export class MicaBridgeService {
           });
         }
       }
-      // Mode 2 semantics: visible opens ensure a Mica GUI window attaches to the new pane.
       if (mode !== "headless" && pane.gui_attached === false) {
         try {
           await conn.focusPane(pane.pane_id, true);
@@ -398,10 +378,7 @@ export class MicaBridgeService {
     };
   }
 
-  /**
-   * Protective disconnect lock for threads bound to a non-local Mica domain
-   * whose SSH/WSL transport is currently disconnected or reconnecting.
-   */
+  // Protective disconnect lock for threads bound to a non-local Mica domain
   getDomainDisconnectLock(paneId: number | null | undefined): SessionLockState | null {
     if (paneId == null) return null;
     const domainId = this.paneDomains.get(paneId);
@@ -432,11 +409,7 @@ export class MicaBridgeService {
     }
   }
 
-  /**
-   * Reference-counted live screen stream subscription for a pane.
-   * Ensures `pane.subscribe_screen` runs while at least one viewer is attached
-   * and sends `pane.unsubscribe_screen` immediately when the last viewer leaves.
-   */
+  // Reference-counted live screen stream subscription for a pane.
   async acquireScreenStream(
     paneId: number,
     listener: (frame: MicaScreenFrame) => void,
@@ -459,7 +432,6 @@ export class MicaBridgeService {
     bucket.listeners.add(listener);
 
     try {
-      // Always send subscribe_screen so even a second concurrent viewer receives an initial full frame.
       await conn.subscribeScreen(paneId, bucket.opts);
     } catch (err) {
       bucket.listeners.delete(listener);
@@ -603,7 +575,6 @@ export class MicaBridgeService {
         logger.warn({ err }, "mica-mux events.subscribe failed");
       }
 
-      // Re-attach any active live screen streams after a reconnect.
       for (const [paneId, bucket] of this.screenStreams.entries()) {
         if (bucket.listeners.size > 0) {
           void conn.subscribeScreen(paneId, bucket.opts).catch((err) => {
@@ -640,7 +611,6 @@ export class MicaBridgeService {
       }
       if (this.stopped || this.muxConn?.isOpen() || this.watchHandle) return;
 
-      // Prefer mica-mux v2 direct control-plane pipe whenever supported.
       if (endpoint) {
         if (!endpoint.running) {
           this.scheduleProbe();
@@ -662,7 +632,6 @@ export class MicaBridgeService {
         }
       }
 
-      // Legacy v1 CLI fallback (`mica list` + `mica watch`).
       if (listMicaBoundThreads(this.db).length === 0) return;
       let running: boolean;
       try {
@@ -700,10 +669,7 @@ export class MicaBridgeService {
     }
   }
 
-  /**
-   * Bind a single pane carrying `metadata["conflux.thread_id"]` to its matching
-   * local unbound thread (never unbinds other panes).
-   */
+  // Bind a single pane carrying `metadata["conflux.thread_id"]` to its matching
   private rebindPaneFromMetadata(pane: MicaPaneInfo, claimedPanes?: Set<number>): void {
     if (this.stopped || !this.db.open) return;
     const threadId = pane.metadata?.["conflux.thread_id"]?.trim();
@@ -731,11 +697,7 @@ export class MicaBridgeService {
     }
   }
 
-  /**
-   * Reconcile local thread bindings against an authoritative `pane.list` snapshot:
-   * - restores bindings carried in `metadata["conflux.thread_id"]` after Conflux restarts,
-   * - clears stale bindings whose panes no longer exist in `mica-mux`.
-   */
+  // Reconcile local thread bindings against an authoritative `pane.list` snapshot:
   reconcilePanesFromMux(panes: MicaPaneInfo[]): void {
     if (this.stopped || !this.db.open) return;
     const liveIds = new Set(panes.map((p) => p.pane_id));
@@ -986,10 +948,7 @@ export class MicaBridgeService {
     unbindMicaPane(this.db, paneId, reason);
   }
 
-  /**
-   * Mode 2 safe teardown: closes Conflux's control-plane pipe and timers ONLY.
-   * Never closes or kills Mica panes so background terminal sessions survive Conflux restarts.
-   */
+  // Mode 2 safe teardown: closes Conflux's control-plane pipe and timers ONLY.
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -1025,9 +984,6 @@ export class MicaBridgeService {
   }
 }
 
-// Keyed per-DB (like the federation aggregator registry) so two servers in
-// one process — tests, tooling — each own their bridge: starting one must
-// never stop the other's, and closing one leaves the other intact.
 const bridgesByDb = new WeakMap<DB, MicaBridgeService>();
 let lastStarted: { db: DB; service: MicaBridgeService } | null = null;
 
@@ -1041,12 +997,7 @@ export function startMicaBridge(db: DB, opts: MicaBridgeOptions = {}): MicaBridg
   return service;
 }
 
-/**
- * The bridge owning one server's DB. The legacy no-arg form returns the most
- * recently started instance for callers without a DB at hand; server-owned
- * code paths should always pass their DB so co-hosted servers never share a
- * bridge.
- */
+// The bridge owning one server's DB. The legacy no-arg form returns the most
 export function getMicaBridge(db?: DB): MicaBridgeService | null {
   if (db !== undefined) return bridgesByDb.get(db) ?? null;
   return lastStarted?.service ?? null;

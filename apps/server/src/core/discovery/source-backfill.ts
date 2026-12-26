@@ -56,10 +56,7 @@ function inferVariantFromTranscript(runtime: string, transcriptPath: string): st
   return null;
 }
 
-/**
- * One-time idempotent startup backfill for historical external threads stored
- * before `source_variant` extraction was introduced (older than the 24h scan window).
- */
+// One-time idempotent startup backfill for historical external threads stored
 export function backfillLegacySourceVariants(db: DB): number {
   const rows = db
     .prepare(
@@ -112,11 +109,7 @@ function isCodexSubagentTranscript(transcriptPath: string): boolean {
   return false;
 }
 
-/**
- * Startup cleanup for previously-imported observed external threads that belong
- * to spawned Antigravity or Codex subagents. Never touches managed threads,
- * running/waiting threads, or threads participating in rooms/runs/messages.
- */
+// Startup cleanup for previously-imported observed external threads that belong
 export function pruneObservedSubagentThreads(
   db: DB,
   opts: { agyHomes?: Array<{ root: string }> } = {},
@@ -177,8 +170,6 @@ export function pruneObservedSubagentThreads(
       delFts.run(id);
       prunedThreads += delThread.run(id).changes;
     }
-    // The project's plugin enable/trust slots die with it; leaving orphaned
-    // rows would resurrect stale state for a future project reusing the id.
     db.prepare(
       `DELETE FROM plugin_states
        WHERE scope = 'project'

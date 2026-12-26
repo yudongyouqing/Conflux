@@ -1,14 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
 
-/**
- * Network admission shared by `/api/federation/*` and `/mcp` (F8-01): only
- * loopback, RFC1918 LAN and Tailscale CGNAT callers get past the boundary, and
- * an optional shared secret (multi-user tailnets) is compared constant-time.
- *
- * The structural request/reply types keep the helpers unit-testable without a
- * live Fastify instance while still accepting the real objects.
- */
-
 export interface AdmissionRequest {
   socket: { remoteAddress?: string | null };
   headers: Record<string, string | string[] | undefined>;
@@ -18,7 +9,7 @@ export interface AdmissionReply {
   code(status: number): { send(body: unknown): AdmissionReply };
 }
 
-/** Strip the IPv4-mapped IPv6 prefix so `::ffff:127.0.0.1` judges as loopback. */
+// Strip the IPv4-mapped IPv6 prefix so `::ffff:127.0.0.1` judges as loopback.
 function normalizeIp(ip: string): string {
   return ip.replace(/^::ffff:/, "");
 }
@@ -49,12 +40,7 @@ export function secretsMatch(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-/**
- * Extract the caller-provided shared secret: the canonical
- * `x-conflux-federation-secret` header, or the standard MCP
- * `Authorization: Bearer <secret>` form for clients that cannot set
- * custom headers.
- */
+// Extract the caller-provided shared secret: the canonical
 export function extractProvidedSecret(headers: AdmissionRequest["headers"]): string | undefined {
   const header = headers["x-conflux-federation-secret"];
   const xSecret = Array.isArray(header) ? header[0] : header;
@@ -68,10 +54,7 @@ export function extractProvidedSecret(headers: AdmissionRequest["headers"]): str
   return undefined;
 }
 
-/**
- * Federation admission: trusted network segment + (when configured) the shared
- * secret, applied to every caller including loopback.
- */
+// Federation admission: trusted network segment + (when configured) the shared
 export function federationAdmission(
   req: AdmissionRequest,
   reply: AdmissionReply,
@@ -93,11 +76,7 @@ export function federationAdmission(
   return null;
 }
 
-/**
- * `/mcp` admission: loopback callers keep zero-token ergonomics (local
- * Claude/Codex MCP clients must never need a secret); non-loopback callers
- * pass the same network + secret boundary as federation.
- */
+// `/mcp` admission: loopback callers keep zero-token ergonomics (local
 export function mcpHttpAdmission(
   req: AdmissionRequest,
   reply: AdmissionReply,

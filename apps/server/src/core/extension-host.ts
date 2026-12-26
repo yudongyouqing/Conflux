@@ -45,18 +45,6 @@ import {
   type ViewRenderResult,
 } from "./extension-host-protocol.js";
 
-/**
- * Isolated Node.js Extension Host.
- *
- * Owns one lazily-forked worker child (`child_process.fork`, `shell: false`,
- * `stdio: ["ignore", "pipe", "pipe", "ipc"]`) and speaks bidirectional
- * JSON-RPC 2.0 with it. Activated executable plugins contribute tools that
- * are bridged straight into the owning ToolRegistry (unregistering triggers
- * MCP `sendToolListChanged` through the registry change listeners). Worker
- * stdout/stderr are piped into the pino stderr logger — never stdout, which
- * belongs to the MCP JSON-RPC channel.
- */
-
 const execFileAsync = promisify(execFile);
 
 const ACTIVATE_TIMEOUT_MS = 60_000;
@@ -71,11 +59,6 @@ const MAX_BACKOFF_MS = 30_000;
 const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const HOST_PROBE_KEY = "__host_probe__";
-/**
- * Minimal environment allowlist for forked plugin workers.
- * Host secrets (GITHUB_TOKEN, ANTHROPIC_API_KEY, CONFLUX_API_TOKEN, etc.) are
- * never inherited by plugin workers; secrets flow solely via sdk.secrets.get.
- */
 const WORKER_ENV_ALLOWLIST = [
   "PATH",
   "Path",
@@ -109,7 +92,7 @@ function buildSafeWorkerEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** Stream a Fetch response body with a strict byte ceiling (cancels reader early). */
+// Stream a Fetch response body with a strict byte ceiling (cancels reader early).
 async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
@@ -126,9 +109,7 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
         total += remaining;
         try {
           await reader.cancel();
-        } catch {
-          // ignore stream cancel errors
-        }
+        } catch { /* ignore */ }
         break;
       }
       chunks.push(value);
@@ -137,9 +118,7 @@ async function readBoundedResponseText(res: Response, maxBytes: number): Promise
   } finally {
     try {
       reader.releaseLock();
-    } catch {
-      // already released
-    }
+    } catch { /* ignore */ }
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -176,9 +155,7 @@ export interface ExtensionHostOptions {
   db: DB;
   toolRegistry: ToolRegistry;
   secrets: PluginSecretsStore;
-  /** Override user home directory for plugin discovery (used by tests). */
   homeDir?: string;
-  /** Base respawn cooldown after a crash (doubles per consecutive failure). */
   crashBackoffMs?: number;
 }
 
@@ -193,10 +170,7 @@ function makeErr(
   );
 }
 
-/**
- * Parse a git remote URL into `owner/repo`. Handles https, ssh, and scp-like
- * forms; returns null when fewer than two path segments remain.
- */
+// Parse a git remote URL into `owner/repo`. Handles https, ssh, and scp-like
 export function parseGitRemoteRepo(rawUrl: string): string | null {
   let url = rawUrl.trim();
   if (!url) return null;
@@ -220,7 +194,7 @@ export function parseGitRemoteRepo(rawUrl: string): string | null {
   return `${segments[segments.length - 2]}/${segments[segments.length - 1]}`;
 }
 
-/** Normalize `network:<prefix>` permission strings for prefix matching. */
+// Normalize `network:<prefix>` permission strings for prefix matching.
 function normalizeNetworkPrefix(prefix: string): string {
   return prefix.replace(/\/+$/, "");
 }
@@ -233,9 +207,7 @@ function urlMatchesPrefix(href: string, prefix: string): boolean {
 interface ActivePluginState {
   tools: string[];
   manifest: PluginManifest;
-  /** Allowlisted events the manifest declared via contributes.hooks.events. */
   hookEvents: Set<string>;
-  /** Discovery slot the plugin was activated from (state-row + envFallback gating). */
   scope: PluginScope;
   projectId: number | null;
 }
@@ -253,7 +225,7 @@ interface CrashBackoffState {
   consecutiveFailures: number;
 }
 
-/** Filter a manifest's hook events down to the delivery allowlist. */
+// Filter a manifest's hook events down to the delivery allowlist.
 function declaredHookEvents(manifest: PluginManifest): Set<string> {
   const events = manifest.contributes?.hooks?.events ?? [];
   return new Set(events.filter((ev): ev is PluginHookEvent => (PLUGIN_HOOK_EVENT_ALLOWLIST as readonly string[]).includes(ev)));
@@ -266,7 +238,6 @@ export class ExtensionHost {
   private readonly pluginOpts: PluginManagerOptions;
   private readonly baseBackoffMs: number;
 
-  /** Per-plugin isolated worker processes (plus `__host_probe__` for lazy pings). */
   private readonly workers = new Map<string, WorkerSlot>();
   private readonly crashStates = new Map<string, CrashBackoffState>();
   private readonly activePlugins = new Map<string, ActivePluginState>();
@@ -279,9 +250,6 @@ export class ExtensionHost {
     this.secrets = opts.secrets;
     this.pluginOpts = opts.homeDir !== undefined ? { homeDir: opts.homeDir } : {};
     this.baseBackoffMs = Math.max(0, opts.crashBackoffMs ?? 1_000);
-    // Read-only event hooks: dispatch matching allowlisted events as
-    // non-blocking JSON-RPC notifications to active plugins that declared
-    // them. Every failure is isolated so publishLiveEvent never breaks.
     this.unsubscribeEvents = subscribeLiveEvents((ev) => this.dispatchEventToPlugins(ev));
   }
 
@@ -305,8 +273,6 @@ export class ExtensionHost {
       }
     }
   }
-
-  // -- worker lifecycle --------------------------------------------------------
 
   private workerEntryPath(): string {
     const ext = __filename.endsWith(".ts") ? ".ts" : ".js";
@@ -427,7 +393,7 @@ export class ExtensionHost {
     };
   }
 
-  /** Fork an isolated worker for `slotKey` (lazily) and handshake with `host.ping`. */
+  // Fork an isolated worker for `slotKey` (lazily) and handshake with `host.ping`.
   private async ensureWorkerFor(slotKey: string): Promise<WorkerSlot> {
     if (this.disposed) throw makeErr("EXTENSION_HOST_DISPOSED: 扩展宿主已关闭");
     let slot = this.workers.get(slotKey);
@@ -454,7 +420,6 @@ export class ExtensionHost {
       slot = { slotKey, child: null, peer: null, spawnPromise: null, expectingExit: false };
       this.workers.set(slotKey, slot);
     } else {
-      // Refresh insertion order so workerPid() without args tracks the latest spawned worker.
       this.workers.delete(slotKey);
       this.workers.set(slotKey, slot);
     }
@@ -466,8 +431,6 @@ export class ExtensionHost {
         throw makeErr(`EXTENSION_HOST_ENTRY_MISSING: 找不到 worker 入口：${entry}`);
       }
       currentSlot.expectingExit = false;
-      // fork() never spawns through a shell; scrubbed env blocks host secret leakage;
-      // stdio keeps MCP stdout clean.
       const worker = fork(entry, [], {
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         env: buildSafeWorkerEnv(),
@@ -489,7 +452,6 @@ export class ExtensionHost {
         logger.error({ err, plugin: slotKey }, "extension host worker process error");
       });
       worker.on("exit", (code, signal) => {
-        // Stale exit from a worker this slot already replaced: ignore.
         if (currentSlot.child !== worker) return;
         if (this.disposed || currentSlot.expectingExit) return;
         this.handleUnexpectedExit(slotKey, currentSlot, code, signal);
@@ -524,9 +486,7 @@ export class ExtensionHost {
     if (child && child.connected) {
       try {
         child.disconnect();
-      } catch {
-        // already disconnected
-      }
+      } catch { /* ignore */ }
     }
     return child;
   }
@@ -540,9 +500,7 @@ export class ExtensionHost {
         const timer = setTimeout(() => {
           try {
             child.kill("SIGKILL");
-          } catch {
-            // already dead
-          }
+          } catch { /* ignore */ }
           resolveDispose();
         }, DISPOSE_GRACE_MS);
         child.once("exit", () => {
@@ -574,14 +532,10 @@ export class ExtensionHost {
     if (slotKey === HOST_PROBE_KEY) return;
     const state = this.activePlugins.get(slotKey);
     if (!state) return;
-    // Tools were backed by the dead worker: drop only this plugin's tools so
-    // sibling plugins keep running undisturbed while MCP tool list shrinks.
     for (const name of state.tools) {
       try {
         this.registry.unregister(name);
-      } catch {
-        // already gone
-      }
+      } catch { /* ignore */ }
     }
     this.activePlugins.delete(slotKey);
     this.setPluginError(slotKey, reason, { scope: state.scope, projectId: state.projectId });
@@ -591,11 +545,7 @@ export class ExtensionHost {
     });
   }
 
-  /**
-   * Record an activation/crash error on the plugin's own composite state slot.
-   * Both callers hold the discovered entry (or the pre-delete active state),
-   * so the slot is always explicit — never guessed from plugin_id alone.
-   */
+  // Record an activation/crash error on the plugin's own composite state slot.
   private setPluginError(
     pluginId: string,
     message: string,
@@ -610,9 +560,6 @@ export class ExtensionHost {
         .get(pluginId, whereScope, whereProjectId) as
         | { enabled: number; trusted: number; last_error: string | null }
         | undefined;
-    // Seed a fresh exact-slot row from the legacy general row when that is the
-    // only state left, so recording an error never flips enabled/trusted that
-    // a pre-composite-PK database had already persisted.
     const row = selectRow(scope, projectId ?? 0) ?? selectRow("", 0);
     if (row?.last_error === message) return;
     this.db
@@ -637,9 +584,6 @@ export class ExtensionHost {
         )
         .get(pluginId, whereScope, whereProjectId) as { last_error: string | null } | undefined;
     const exact = selectError(scope, projectId ?? 0);
-    // Upgraded databases may still carry a pre-composite-PK general row that
-    // inventory reads errors from — clear it too, or a healthy plugin would
-    // surface its ancient last_error forever.
     const legacy = selectError("", 0);
     if ((!exact || exact.last_error === null) && (!legacy || legacy.last_error === null)) return;
     const clear = (whereScope: string, whereProjectId: number) =>
@@ -652,17 +596,11 @@ export class ExtensionHost {
     if (legacy && legacy.last_error !== null) clear("", 0);
   }
 
-  /**
-   * Discovery slot of the currently active worker for this plugin id, if any.
-   * Lets callers avoid deactivating a worker that belongs to a same-id
-   * deployment in another scope they are not touching.
-   */
+  // Discovery slot of the currently active worker for this plugin id, if any.
   activePluginSlot(pluginId: string): { scope: PluginScope; projectId: number | null } | null {
     const state = this.activePlugins.get(pluginId);
     return state ? { scope: state.scope, projectId: state.projectId } : null;
   }
-
-  // -- public host API -----------------------------------------------------------
 
   async ping(): Promise<{ ok: true; pid: number }> {
     const existing = [...this.workers.values()].reverse().find((s) => s.child?.connected && s.peer);
@@ -689,7 +627,7 @@ export class ExtensionHost {
     return [...this.activePlugins.keys()];
   }
 
-  /** Resolve + confine (lexically AND via realpath) the ESM entry of an executable plugin. */
+  // Resolve + confine (lexically AND via realpath) the ESM entry of an executable plugin.
   private resolveEntryPath(plugin: DiscoveredPlugin): string {
     const manifest = plugin.manifest!;
     const entryPath = resolve(plugin.entry.dir, manifest.main ?? "");
@@ -751,7 +689,6 @@ export class ExtensionHost {
         type: "plugin.updated",
         payload: { plugin_id: plugin.entry.id, action: "activation_failed", error: message },
       });
-      // Tear down the failed worker slot so broken module state does not linger.
       const failedSlot = this.workers.get(plugin.entry.id);
       if (failedSlot) {
         this.workers.delete(plugin.entry.id);
@@ -776,7 +713,7 @@ export class ExtensionHost {
     return registered;
   }
 
-  /** Bridge manifest-declared tools (that the plugin provides handlers for) into the ToolRegistry. */
+  // Bridge manifest-declared tools (that the plugin provides handlers for) into the ToolRegistry.
   private registerPluginTools(plugin: DiscoveredPlugin, reported: Set<string>): string[] {
     const manifest = plugin.manifest!;
     const declared: PluginToolContribution[] = manifest.contributes?.tools ?? [];
@@ -821,9 +758,7 @@ export class ExtensionHost {
     for (const name of state.tools) {
       try {
         this.registry.unregister(name);
-      } catch {
-        // already gone (e.g. registry reset)
-      }
+      } catch { /* ignore */ }
     }
   }
 
@@ -842,8 +777,6 @@ export class ExtensionHost {
       this.unregisterPluginTools(pluginId);
       this.activePlugins.delete(pluginId);
     }
-    // Terminate this plugin's isolated worker process so memory, timers, and
-    // ESM sub-module caches are completely released (hot reload starts fresh).
     if (slot) {
       this.workers.delete(pluginId);
       await this.killSlot(slot);
@@ -856,7 +789,7 @@ export class ExtensionHost {
     }
   }
 
-  /** Execute one plugin tool inside its isolated worker; throws on plugin errors. */
+  // Execute one plugin tool inside its isolated worker; throws on plugin errors.
   async invokeTool(
     pluginId: string,
     toolName: string,
@@ -885,15 +818,10 @@ export class ExtensionHost {
         errorCode: "PLUGIN_TOOL_FAILED",
       });
     }
-    // Raw output only: the gateway derives its own audit summary. The worker
-    // contract keeps textSummary for richer envelopes in later phases.
     return result?.output ?? null;
   }
 
-  /**
-   * Execute one plugin command handler registered via
-   * `ctx.commands.register(name, fn)` inside its isolated worker.
-   */
+  // Execute one plugin command handler registered via
   async invokeCommand(
     pluginId: string,
     commandName: string,
@@ -920,7 +848,7 @@ export class ExtensionHost {
     )) as CommandInvokeResult;
   }
 
-  /** Render one declarative view model via the plugin's registered handler. */
+  // Render one declarative view model via the plugin's registered handler.
   async renderView(
     pluginId: string,
     viewId: string,
@@ -947,18 +875,11 @@ export class ExtensionHost {
     return (result?.model ?? null) as PluginDeclarativeViewModel | null;
   }
 
-  // -- inventory sync ------------------------------------------------------------
-
   private findDiscovered(pluginId: string): DiscoveredPlugin | null {
     return findDiscoveredPlugin(this.db, pluginId, this.pluginOpts);
   }
 
-  /**
-   * Bring one plugin's activation state in line with its inventory row
-   * (enabled / trusted / valid). Explicit user actions call this directly;
-   * startup scans go through syncAll which additionally honors
-   * `activationEvents`.
-   */
+  // Bring one plugin's activation state in line with its inventory row
   async syncPlugin(pluginId: string, opts: { respectActivationEvents?: boolean } = {}): Promise<void> {
     const found = this.findDiscovered(pluginId);
     if (!found) {
@@ -972,11 +893,6 @@ export class ExtensionHost {
       }
     }
     if (pluginActivationEligible(found)) {
-      // Workers/slots are keyed by plugin id, but which same-id deployment
-      // wins can change (scope-selected delete/toggle). When the active slot
-      // no longer matches the current winner, tear the stale worker down
-      // before activating the winner — otherwise a deleted deployment's
-      // code would keep serving under the survivor's identity.
       const active = this.activePlugins.get(pluginId);
       const slotMatchesWinner =
         active !== undefined &&
@@ -989,8 +905,6 @@ export class ExtensionHost {
         try {
           await this.activatePlugin(found);
         } catch (err) {
-          // The new winner is broken. The previously working deployment is
-          // still on disk — bring it back instead of leaving the id dead.
           if (active !== undefined && !slotMatchesWinner) {
             const previous = findDiscoveredPlugin(this.db, pluginId, this.pluginOpts, {
               scope: active.scope,
@@ -1015,7 +929,7 @@ export class ExtensionHost {
     await this.deactivatePlugin(pluginId);
   }
 
-  /** Sync every discovered executable plugin (startup + crash recovery). */
+  // Sync every discovered executable plugin (startup + crash recovery).
   async syncAll(): Promise<void> {
     if (this.disposed) return;
     const all = listDiscoveredPlugins(this.db, this.pluginOpts);
@@ -1032,7 +946,7 @@ export class ExtensionHost {
     }
   }
 
-  /** Hot reload: deactivate, re-import the ESM entry with a fresh cache buster, re-activate. */
+  // Hot reload: deactivate, re-import the ESM entry with a fresh cache buster, re-activate.
   async reloadPlugin(pluginId: string): Promise<{ reloaded: boolean; registered_tools: string[] }> {
     const found = this.findDiscovered(pluginId);
     if (!found) throw makeErr(`PLUGIN_NOT_FOUND: 未找到插件：${pluginId}`, { statusCode: 404 });
@@ -1050,8 +964,6 @@ export class ExtensionHost {
     const tools = await this.activatePlugin(found);
     return { reloaded: true, registered_tools: tools };
   }
-
-  // -- worker → host sdk handlers ---------------------------------------------------
 
   private pluginManifestOrThrow(pluginId: string): PluginManifest {
     const state = this.activePlugins.get(pluginId);
@@ -1086,7 +998,6 @@ export class ExtensionHost {
     const def = this.settingDefs(manifest).find((d) => d.key === params.key);
     if (!def) return { value: undefined };
     if (def.type === "secret") {
-      // Secrets never travel through settings.get; plugins must use secrets.get.
       return { value: undefined };
     }
     const { value, exists } = this.secrets.getSetting(this.db, params.pluginId, def.key);
@@ -1119,8 +1030,6 @@ export class ExtensionHost {
     const prefixes = (manifest.permissions ?? [])
       .filter((p) => p.startsWith("network:"))
       .map((p) => p.slice("network:".length));
-    // User-configured base URLs (e.g. GitHub Enterprise apiBaseUrl) extend the
-    // granted prefixes only when the setting declares extendsNetworkPermission.
     prefixes.push(
       ...this.secrets.networkGrantedSettingPrefixes(this.db, pluginId, this.settingDefs(manifest)),
     );
@@ -1177,9 +1086,7 @@ export class ExtensionHost {
       if (!location) break;
       try {
         await res.body?.cancel();
-      } catch {
-        // ignore cancel errors on redirect body
-      }
+      } catch { /* ignore */ }
       if (redirects >= HTTP_MAX_REDIRECTS) {
         throw makeErr(`PLUGIN_HTTP_REDIRECT_LIMIT: 重定向次数超过上限（${HTTP_MAX_REDIRECTS}）`);
       }
@@ -1209,9 +1116,7 @@ export class ExtensionHost {
     return { status: res.status, ok: res.ok, headers: responseHeaders, bodyText };
   }
 
-  // -- teardown ------------------------------------------------------------------
-
-  /** Stop all active plugin workers and clear runtime state while keeping the host reusable. */
+  // Stop all active plugin workers and clear runtime state while keeping the host reusable.
   async resetAll(): Promise<void> {
     if (this.disposed) return;
     for (const pluginId of [...this.activePlugins.keys()]) {

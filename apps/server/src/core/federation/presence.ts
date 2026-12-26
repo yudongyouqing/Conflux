@@ -6,25 +6,11 @@ import { computeThreadLive, type ThreadLiveManager } from "../threads/live.js";
 
 export const DEFAULT_PRESENCE_SWEEP_MS = 15_000;
 
-/** The sweep needs the manager's decoration in addition to its liveness vote. */
 type SweepingManager = ThreadLiveManager & {
   decorateThread(thread: AgentThread): AgentThread;
 };
 
-/**
- * Periodic presence sweep for the serving side of the federation.
- *
- * Liveness is derived (heartbeat TTL), so a node cannot emit "offline" at the
- * exact moment a session dies — crashes and killed clients simply stop
- * heartbeating. This sweep recomputes the online set on a fixed cadence and
- * publishes transition events only (no per-tick replay of history):
- *
- * - `presence_online` when a session re-enters the online set;
- * - `presence_offline` when a session left it (TTL expiry, stop, death).
- *
- * Both are plain `thread.updated` actions so remote aggregators treat them
- * like any other lifecycle event, and repeated delivery is idempotent.
- */
+// Periodic presence sweep for the serving side of the federation.
 export function startPresenceSweep(
   db: DB,
   manager: SweepingManager | null,
@@ -45,9 +31,6 @@ export function startPresenceSweep(
     const nowMs = Date.now();
     for (const thread of threads) {
       byId.set(thread.id, thread);
-      // Explicitly imported sessions are curated content: the federation
-      // export keeps them regardless of liveness, so they never participate
-      // in presence transitions (an offline import must not be swept away).
       if (thread.imported_at) continue;
       if (!computeThreadLive(thread, { manager, nowMs })) continue;
       next.add(thread.id);

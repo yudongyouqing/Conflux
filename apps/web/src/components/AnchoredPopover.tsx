@@ -8,7 +8,6 @@ interface AnchoredPopoverProps {
   children: ReactNode;
   ariaLabel: string;
   testId?: string;
-  /** Which side of the anchor to prefer when both fit. */
   placement?: "top" | "bottom";
   align?: "left" | "right";
   width?: number;
@@ -25,12 +24,7 @@ function shouldAnimateExit(): boolean {
   return true;
 }
 
-/**
- * Frosted-glass panel anchored to a trigger button. Renders through a portal
- * so it never clips inside the composer or an overflow container, scales out
- * from the trigger's edge with spatial continuity, closes on outside press /
- * Escape / viewport change, and hands focus back to its trigger.
- */
+// Frosted-glass panel anchored to a trigger button. Renders through a portal
 export function AnchoredPopover({
   open,
   onClose,
@@ -47,7 +41,6 @@ export function AnchoredPopover({
   const [rendered, setRendered] = useState(open);
   const [exiting, setExiting] = useState(false);
 
-  // Measure on open, before paint, so the panel never flashes at the wrong spot.
   useLayoutEffect(() => {
     if (!open) return;
     setRect(anchorRef.current?.getBoundingClientRect() ?? null);
@@ -94,16 +87,12 @@ export function AnchoredPopover({
     const onScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (panelRef.current && target && panelRef.current.contains(target)) return;
-      // Only a container that actually scrolls THIS popover's anchor moves it:
-      // an unrelated sibling (e.g. the message timeline auto-scrolling during
-      // streaming) must never slam the popover shut.
       if (target instanceof Node && anchorRef.current) {
         if (target.contains(anchorRef.current)) {
           onClose();
         }
         return;
       }
-      // document / window scrolls affect every anchored position.
       onClose();
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -156,7 +145,6 @@ function computePopoverLayout(
   const viewportW = window.innerWidth;
   const viewportH = window.innerHeight;
   const w = Math.max(180, Math.min(width, viewportW - 20));
-  // No layout engine (unit tests): park it off-screen-free at a harmless spot.
   if (!rect || (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0)) {
     return {
       style: { left: 12, bottom: 60, width: w },

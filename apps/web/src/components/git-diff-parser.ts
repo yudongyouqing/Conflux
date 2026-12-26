@@ -274,11 +274,7 @@ export function buildSplitRows(lines: ParsedDiffLine[]): SplitDiffRow[] {
   return rows;
 }
 
-/**
- * Pre-compute syntax-highlighted HTML per diff line index once per diff update
- * so large multi-file diffs never thrash highlight.js's global 256-entry cache
- * on unrelated UI re-renders.
- */
+// Pre-compute syntax-highlighted HTML per diff line index once per diff update
 export function buildHighlightedLineMap(
   files: ParsedDiffFile[],
   hl: HighlightFn | null,

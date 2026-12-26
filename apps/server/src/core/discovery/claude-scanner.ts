@@ -65,9 +65,7 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
     try {
       const parsed = JSON.parse(line);
       if (isRecord(parsed)) out.push(parsed);
-    } catch {
-      // ignore malformed lines
-    }
+    } catch { /* ignore */ }
   }
   return out;
 }
@@ -86,11 +84,7 @@ function isClaudeInterruptedUserRecord(rec: Record<string, unknown>): boolean {
   return /^\[Request interrupted by user/i.test(text.trim());
 }
 
-/**
- * Classify a Claude session's client flavor from registry/transcript hints
- * (`entrypoint` / `kind` / `source`). Shared with `source-backfill.ts` so
- * live scans and historical backfills always agree on the variant label.
- */
+// Classify a Claude session's client flavor from registry/transcript hints
 export function normalizeClaudeVariant(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const lower = raw.trim().toLowerCase();
@@ -123,9 +117,6 @@ function inspectClaudeTailTurn(records: Record<string, unknown>[]): {
   for (let i = records.length - 1; i >= 0; i--) {
     const rec = records[i];
     const type = typeof rec.type === "string" ? rec.type : "";
-    // Only actual user/assistant turn records decide whether a reply is in flight.
-    // Trailing metadata records (cost-state, permission-mode, summary, system,
-    // last-prompt, progress, etc.) must never lock an idle background CLI.
     if (type === "assistant") {
       const message = isRecord(rec.message) ? rec.message : null;
       const content = message && Array.isArray(message.content) ? message.content : [];
@@ -135,7 +126,6 @@ function inspectClaudeTailTurn(records: Record<string, unknown>[]): {
       const waitingUserInput = toolBlocks.some((b) => isUserInputToolName(b.name));
       const stopReason = typeof message?.stop_reason === "string" ? message.stop_reason : "";
       const closed = CLOSED_STOP_REASONS.has(stopReason);
-      // A closed turn is a plain assistant text reply with no pending tool work.
       return { unclosedTurn: !closed || hasToolUse, waitingUserInput };
     }
     if (type === "user") {
@@ -201,16 +191,12 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
   const projectsDir = join(claudeHome, "projects");
   const sessionsDir = join(claudeHome, "sessions");
 
-  // File-derived facts are cached by (mtimeMs, size). Lock verdicts are
-  // re-evaluated purely in memory so active/locked sessions do zero disk I/O
-  // until the file actually changes.
   const probeCache = new Map<string, FileProbeFacts>();
   const sessionFileCache = new Map<string, CachedSessionFile>();
   const hotFiles = new Map<string, { sessionId: string; path: string; encodedCwd: string }>();
   let lastFullListAt = 0;
   let dirty = true;
 
-  /** `~/.claude/sessions/*.json` — live PID registry written by running CLIs. */
   function readActiveSessions(): Map<string, ActiveSessionMeta> {
     const map = new Map<string, ActiveSessionMeta>();
     let entries: string[];
@@ -251,9 +237,7 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
           meta,
         });
         map.set(sessionId, meta);
-      } catch {
-        // Corrupt or vanished session registry entries are skipped, never fatal.
-      }
+      } catch { /* ignore */ }
     }
     for (const key of sessionFileCache.keys()) {
       if (!seen.has(key)) sessionFileCache.delete(key);
@@ -279,8 +263,6 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
         continue;
       }
       for (const entry of entries) {
-        // Subdirectories (`<session-id>/subagents/`) are sidechains, never a
-        // main thread, so only top-level `<session-id>.jsonl` files count.
         if (!entry.endsWith(".jsonl")) continue;
         const fullPath = join(projectsDir, dir, entry);
         try {
@@ -292,9 +274,7 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
             size: st.size,
             encodedCwd: dir,
           });
-        } catch {
-          // unreadable entries are skipped
-        }
+        } catch { /* ignore */ }
       }
     }
     return files;
@@ -358,12 +338,8 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
       waitingUserInput: facts.waitingUserInput,
       mtimeMs: file.mtimeMs,
       host: HOST,
-      // Claude emits an explicit end_turn record, so a closed reply unlocks
-      // immediately instead of waiting out the write window.
       requireUnclosed: true,
     });
-    // Priority: live session registry -> transcript records -> encoded dir
-    // name (display-only last resort).
     const cwd = meta?.cwd?.trim() || facts.cwd || file.encodedCwd;
     const sourceVariant = meta?.sourceVariant ?? facts.sourceVariant ?? "claude-cli";
     return {
@@ -445,8 +421,6 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
       let probed = 0;
       let has_more = false;
       for (const file of listAllTranscriptFiles().sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        // Both breaks only fire while unprobed files remain, so has_more never
-        // claims truncation on a fully scanned archive.
         if (out.length >= limit || probed >= probeCap) {
           has_more = true;
           break;

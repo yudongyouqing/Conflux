@@ -46,15 +46,10 @@ function isMicaCliError(err: unknown): err is MicaCliError {
 export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerContext): void {
   const { db, sendHttpError, write } = ctx;
 
-  // The bridge owns the runner (and thus test shims); fall back to a direct
-  // default-runner client only when the bridge was never mounted. Lookup is
-  // DB-scoped so co-hosted servers never borrow each other's bridge.
   const client = (): MicaClient =>
     getMicaBridge(db)?.client() ?? createMicaClient(createDefaultMicaRunner(resolveMicaExecutable(db)));
 
   const decorate = (thread: AgentThread): AgentThread => {
-    // The owning manager travels with the context: the module-global slot
-    // cannot disambiguate two servers living in one process.
     const manager = ctx.threadManager;
     return manager ? manager.decorateThread(thread) : thread;
   };
@@ -68,10 +63,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     });
   };
 
-  // Bind-time tab title sync: the Conflux thread name IS the terminal's
-  // identity for the user — mirror it onto the Mica tab so it stops competing
-  // with the 32-char badge text. Best-effort: a vanished pane just means the
-  // binding is already stale.
   const syncMicaTabTitle = async (thread: AgentThread): Promise<void> => {
     if (thread.mica_pane_id == null || isRemoteThread(thread)) return;
     const name = thread.name.trim().slice(0, 64);
@@ -85,17 +76,12 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     }
   };
 
-  // A pane disappeared underneath us: drop the binding, tell the client why.
   const handleBadTarget = (reply: Parameters<ServerContext["sendHttpError"]>[0], thread: AgentThread): void => {
     unbindMicaPane(db, thread.mica_pane_id!, "bad_target");
     getMicaBridge(db)?.notifyBindingChanged();
     sendHttpError(reply, 404, "绑定的 Mica pane 已关闭，已自动解除绑定，请重新打开或绑定其他 Pane");
   };
 
-  // Local Mica panes only make sense for locally running sessions; a thread
-  // federated from a remote node must never bind, focus, or type into this
-  // machine's terminals. Check the `remote::` prefix before local DB lookup
-  // because remote threads live in federation memory, not local SQLite.
   const rejectRemoteThreadId = (
     reply: Parameters<ServerContext["sendHttpError"]>[0],
     threadId: string,
@@ -115,7 +101,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     const executable = resolveMicaExecutable(db);
     try {
       const result = await client().list();
-      // Local stdio MCP can update the shared DB from another process.
       if (result.running) getMicaBridge(db)?.ensureWatching();
       return reply.send({
         available: true,
@@ -176,11 +161,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     }
   });
 
-  /**
-   * Open a Mica terminal pane directly on a specified WSL / SSH domain (used
-   * both for lightweight remote sessions and Federation-to-Mica SSH jump without
-   * creating local SQLite thread bindings for remote federated threads).
-   */
   app.post<{
     Body: {
       domain_id?: string;
@@ -276,11 +256,8 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
           }
           return reply.send({ pane: existing, thread: decorate(thread), reused: true });
         }
-        // Stale binding: fall through and replace it with a fresh pane.
       }
 
-      // Split anchors next to the current binding (or the focused pane when
-      // unbound) and always materializes a new pane, so reuse is meaningless.
       const command = req.body?.command?.trim();
       const spawnPane = async (): Promise<MicaPaneInfo> => {
         const env = {
@@ -318,7 +295,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
           return await runSplit(thread.mica_pane_id ?? undefined);
         } catch (err) {
           if (isMicaCliError(err) && err.code === "bad_target" && thread.mica_pane_id != null) {
-            // Stale bound pane: retry splitting from the active focused pane.
             try {
               return await runSplit(undefined);
             } catch (retryErr) {
@@ -326,8 +302,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
               throw retryErr;
             }
           }
-          // Split anchors to a live instance; when Mica is not running yet a
-          // plain tab open is the closest degrade path.
           if (isNoInstance(err)) return openTabFallback();
           throw err;
         }
@@ -583,11 +557,9 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
     const literal = Boolean(req.body?.literal);
     try {
       if (literal) {
-        // Raw text first, then a separate Enter via the default escape mode.
         await client().send(thread.mica_pane_id, text, { literal: true });
         if (submit) await client().send(thread.mica_pane_id, "\\r");
       } else {
-        // Default mode interprets the two-char \r escape as Enter.
         await client().send(thread.mica_pane_id, submit ? `${text}\\r` : text);
       }
       return reply.send({ ok: true });
@@ -645,9 +617,6 @@ export function registerMicaTerminalRoutes(app: FastifyInstance, ctx: ServerCont
         ...(req.body?.text ? { text: req.body.text.slice(0, 32) } : {}),
         sticky: Boolean(req.body?.sticky),
       });
-      // Explicit writes win over the thread-state mirror: sticky badges hold
-      // until cleared/unbound, others get a grace window. A manual "none"
-      // releases the hold immediately so auto-syncing resumes.
       if (state === "none") getMicaBridge(db)?.clearManualBadge(thread.mica_pane_id);
       else getMicaBridge(db)?.markManualBadge(thread.mica_pane_id, Boolean(req.body?.sticky));
       return reply.send({ ok: true });

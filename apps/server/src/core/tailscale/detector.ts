@@ -12,15 +12,10 @@ const httpRequest = http.request;
 
 const PROBE_TIMEOUT_MS = 2000;
 const CACHE_TTL_MS = 5000;
-/** macOS `.app/Contents/MacOS/Tailscale` CLI probes can bounce the Dock icon; avoid polling it aggressively. */
 const MACOS_APP_CACHE_TTL_MS = 60_000;
 const LOCALAPI_SOCKET = "/var/run/tailscale/tailscaled.sock";
 
-/**
- * Detect whether the OS currently has an active Tailscale tunnel interface
- * (CGNAT 100.64.0.0/10 IPv4 or Tailscale ULA fd7a:115c:a1e0::/48 IPv6)
- * without spawning any subprocesses or waking macOS GUI app bundles.
- */
+// Detect whether the OS currently has an active Tailscale tunnel interface
 export function hasActiveTailscaleInterface(
   ifaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
 ): boolean {
@@ -51,20 +46,15 @@ export type TailscaleExec = (
 ) => Promise<{ stdout: string }>;
 
 export interface TailscaleDetectorOptions {
-  /** Extra/overriding binary candidates (first existing wins). */
   candidateBinaries?: string[];
-  /** Injectable executor for tests; defaults to shell-free execFile. */
   exec?: TailscaleExec;
-  /** Injectable LocalAPI status fetch for tests. */
   localApiStatus?: (() => Promise<Record<string, unknown> | null>) | null;
-  /** Injectable active-interface probe for tests. */
   hasActiveInterface?: () => boolean;
-  /** Platform override for tests (defaults to process.platform). */
   platform?: string;
   cacheTtlMs?: number;
 }
 
-/** Platform-aware binary candidates, most specific first. */
+// Platform-aware binary candidates, most specific first.
 export function candidateBinaryPaths(platform: string = process.platform): string[] {
   if (platform === "darwin") {
     return [
@@ -93,11 +83,7 @@ function firstIpv4(ips: unknown): string | null {
   return typeof v4 === "string" ? v4 : (typeof ips[0] === "string" ? (ips[0] as string) : null);
 }
 
-/**
- * Normalize the LocalAPI / `tailscale status --json` payload into the shared
- * snapshot. Missing fields degrade to null instead of guessing: a plain CGNAT
- * NIC is never reported as Tailscale.
- */
+// Normalize the LocalAPI / `tailscale status --json` payload into the shared
 export function parseStatusJson(raw: string): TailscaleStatusSnapshot {
   let parsed: unknown;
   try {
@@ -245,19 +231,11 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
             snapshot = parseStatusJson(JSON.stringify(viaSocket));
             snapshot.binary_path = `unix:${LOCALAPI_SOCKET}`;
           }
-        } catch {
-          // LocalAPI unavailable: fall through to the CLI.
-        }
+        } catch { /* ignore */ }
       }
 
       if (!snapshot) {
-        // Explicitly injected candidates are trusted as-is (tests); the default
-        // platform list is filtered down to paths that actually exist.
         const candidates = opts.candidateBinaries ?? candidateBinaryPaths(platform);
-        // On macOS, spawning `/Applications/Tailscale.app/Contents/MacOS/Tailscale`
-        // (or the `/usr/local/bin/tailscale` wrapper pointing to it) wakes LaunchServices
-        // and bounces the Tailscale Dock icon. When no Tailscale tunnel interface is up,
-        // report `Stopped` directly without spawning the `.app` executable.
         if (platform === "darwin" && !ifaceActive && (!explicit || opts.hasActiveInterface)) {
           const appBin = candidates.find((bin) => isMacAppBundleCandidate(bin) && (explicit || existsSync(bin)));
           if (appBin) {
@@ -294,7 +272,6 @@ export function createTailscaleDetector(opts: TailscaleDetectorOptions = {}): Ta
   };
 }
 
-/** Singleton shared by HTTP routes so polling never forks processes per request. */
 let sharedDetector: TailscaleDetector | null = null;
 
 export function getSharedTailscaleDetector(): TailscaleDetector {

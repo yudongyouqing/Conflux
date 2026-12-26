@@ -20,23 +20,6 @@ import { api, apiUrl } from "../api";
 import { usePluginViewModel } from "../hooks";
 import { MarkdownText } from "./MarkdownText";
 
-/**
- * Lightweight plugin panel renderer.
- *
- * Two deliberately light modes — never an iframe Webview:
- * 1. **Declarative primitives** (`renderer: "declarative"`): the plugin returns a
- *    `PluginDeclarativeViewModel` over HTTP and Conflux renders it natively with
- *    `--tk-*` semantic tokens (zero plugin JS on the client).
- * 2. **Shadow DOM Web Components** (`renderer: "web-component"`): the trusted
- *    plugin's path-confined ESM defines a custom element that is mounted inside
- *    an `attachShadow({ mode: "open" })` root with synced `--tk-*` tokens and a
- *    scoped bridge, wrapped in a React ErrorBoundary.
- */
-
-// ---------------------------------------------------------------------------
-// Shared ErrorBoundary
-// ---------------------------------------------------------------------------
-
 interface PluginViewErrorBoundaryProps {
   title: string;
   children: ReactNode;
@@ -46,7 +29,6 @@ interface PluginViewErrorBoundaryState {
   error: Error | null;
 }
 
-/** Exported for direct boundary tests; every plugin panel renders inside one. */
 export class PluginViewErrorBoundary extends Component<
   PluginViewErrorBoundaryProps,
   PluginViewErrorBoundaryState
@@ -87,10 +69,6 @@ export class PluginViewErrorBoundary extends Component<
   }
 }
 
-// ---------------------------------------------------------------------------
-// Declarative primitives
-// ---------------------------------------------------------------------------
-
 function sectionIcon(section: PluginViewSection) {
   if (section.type === "table") return Table2;
   if (section.type === "list") return GitPullRequest;
@@ -122,7 +100,7 @@ function SectionShell({
   );
 }
 
-/** Only allow safe http(s) links in declarative list items (blocks javascript:/data:). */
+// Only allow safe http(s) links in declarative list items (blocks javascript:/data:).
 function safeExternalHref(href: string | undefined): string | null {
   if (typeof href !== "string" || !href.trim()) return null;
   try {
@@ -295,10 +273,6 @@ function DeclarativeSection({ section }: { section: PluginViewSection }) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Action dispatch (shared by declarative buttons and the WC bridge)
-// ---------------------------------------------------------------------------
-
 function usePluginActionRunner(pluginId: string, viewId: string) {
   const qc = useQueryClient();
   return useMemo(
@@ -469,11 +443,6 @@ function DeclarativePluginView({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Shadow DOM Web Component host
-// ---------------------------------------------------------------------------
-
-/** Semantic tokens synced into the shadow host so plugin CSS always themes correctly. */
 const THEME_TOKENS = [
   "--tk-ink",
   "--tk-rail",
@@ -515,7 +484,6 @@ function syncThemeTokens(shadowHost: HTMLElement): void {
   }
 }
 
-/** Base styles inside the shadow root: tokens only, no hardcoded colors. */
 const SHADOW_BASE_CSS = `
 :host { display: block; }
 .cfx-plugin-wc-root {
@@ -531,7 +499,6 @@ const SHADOW_BASE_CSS = `
 }
 `;
 
-/** Scoped bridge surface handed to the mounted custom element. */
 export interface PluginWebComponentBridge {
   pluginId: string;
   invokeTool: (
@@ -551,7 +518,6 @@ interface WebComponentPluginViewProps {
   pluginId: string;
   view: PluginViewInfo;
   workdir: string | null;
-  /** Injectable ESM loader (tests); defaults to a native dynamic import. */
   loadModule?: (url: string) => Promise<unknown>;
 }
 
@@ -564,8 +530,6 @@ function WebComponentPluginView({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const runner = usePluginActionRunner(pluginId, view.id);
   const [reloadNonce, setReloadNonce] = useState(0);
-  // Async load failures cannot propagate through the ErrorBoundary (they are
-  // not render-phase errors), so they surface through explicit state instead.
   const [failed, setFailed] = useState<string | null>(null);
 
   const bridge = useMemo<PluginWebComponentBridge>(
@@ -593,8 +557,6 @@ function WebComponentPluginView({
     const tagName = view.tagName ?? "";
     if (!hostEl || !tagName || !view.uiFile) return;
     let disposed = false;
-    // attachShadow({ mode: "open" }) keeps the plugin's DOM/CSS isolated from
-    // the app while custom properties still inherit through the boundary.
     const shadow = hostEl.shadowRoot ?? hostEl.attachShadow({ mode: "open" });
     shadow.innerHTML = "";
     const style = document.createElement("style");
@@ -603,8 +565,6 @@ function WebComponentPluginView({
     const mount = document.createElement("div");
     mount.className = "cfx-plugin-wc-root";
     shadow.appendChild(mount);
-    // Pin the current semantic tokens onto the shadow host explicitly and
-    // re-sync live whenever the active theme changes on <html>.
     syncThemeTokens(hostEl);
     let observer: MutationObserver | null = null;
     if (typeof MutationObserver !== "undefined") {
@@ -674,7 +634,6 @@ function WebComponentPluginView({
             <div className="font-mono text-2xs leading-relaxed text-danger">{failed}</div>
           </div>
         )}
-        {/* The plugin's custom element lives inside this host's open shadow root. */}
         <div
           ref={hostRef}
           data-testid={`plugin-view-shadow-host-${view.id}`}
@@ -685,15 +644,10 @@ function WebComponentPluginView({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Public renderer
-// ---------------------------------------------------------------------------
-
 export interface PluginViewRendererProps {
   pluginId: string;
   view: PluginViewInfo;
   workdir?: string | null;
-  /** Injectable ESM loader for tests; production uses native dynamic import. */
   loadModule?: (url: string) => Promise<unknown>;
 }
 

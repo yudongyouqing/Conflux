@@ -65,9 +65,6 @@ const discoveredRuntimeModes = new Map<RuntimeId, CliModeOption[]>();
 const discoveredRuntimeDefaultMode = new Map<RuntimeId, string>();
 const sdkModelProbeAt = new Map<RuntimeId, number>();
 const inFlightSdkModelProbes = new Map<RuntimeId, Promise<void>>();
-// Generation fence: bumped by clearCliProbeCache() so a probe that was in
-// flight across an invalidation cannot repopulate the wiped state with
-// results from the old binary path.
 let probeEpoch = 0;
 const SDK_MODEL_PROBE_TTL_MS = 10 * 60_000;
 const SDK_MODEL_PROBE_TIMEOUT_MS = 8_000;
@@ -84,10 +81,7 @@ export interface ClaudeSdkModelItem {
   context_window?: number;
 }
 
-/**
- * Pick the context window a runtime advertised on one model row (camel/snake).
- * Never fabricates: anything but a positive finite number answers null.
- */
+// Pick the context window a runtime advertised on one model row (camel/snake).
 export function modelContextWindow(raw: { contextWindow?: unknown; context_window?: unknown }): number | null {
   for (const v of [raw?.contextWindow, raw?.context_window]) {
     if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
@@ -147,9 +141,6 @@ function shouldRunLiveSdkModelProbe(): boolean {
   return true;
 }
 
-// Unlaunchable executables refuse the probe with a null plan; the refusal
-// must be observable, not just a silent "no models" — log once per path so
-// repeated probe rounds do not spam.
 const warnedUnlaunchable = new Set<string>();
 
 function planCliLaunch(executable: string, args: string[]): CliSpawnPlan | null {
@@ -163,13 +154,7 @@ function planCliLaunch(executable: string, args: string[]): CliSpawnPlan | null 
   return null;
 }
 
-/**
- * Spawn a CLI over stdio JSON-RPC and resolve the first response matching
- * `targetId`. Windows `.cmd`/`.bat` shims (and POSIX `.js` entries without
- * the exec bit) cannot be spawned bare — the launch is planned first (node
- * script, exe, or strictly quoted cmd.exe wrapper) so the probe never dies
- * of a silent `EINVAL`. Exported for regression tests.
- */
+// Spawn a CLI over stdio JSON-RPC and resolve the first response matching
 export function probeJsonRpcStdout(
   executable: string,
   args: string[],
@@ -188,11 +173,6 @@ export function probeJsonRpcStdout(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      // A cmd.exe wrapper only hosts the real CLI: tree-kill so the process
-      // it launched cannot outlive the probe (answer or timeout). Only
-      // while the wrapper is still alive — a dead wrapper's tree is already
-      // unreachable, and its PID may have been recycled to an unrelated
-      // process by now.
       if (
         plan.killTree &&
         child.pid &&
@@ -203,9 +183,7 @@ export function probeJsonRpcStdout(
       }
       try {
         child.kill();
-      } catch {
-        // ignore
-      }
+      } catch { /* ignore */ }
       resolvePromise(val);
     };
     let child: ReturnType<typeof spawn>;
@@ -234,16 +212,10 @@ export function probeJsonRpcStdout(
             finish(parsed);
             return;
           }
-        } catch {
-          // ignore non-JSON output lines
-        }
+        } catch { /* ignore */ }
       }
     });
     child.stdout?.on("error", () => finish(null));
-    // "close" (not "exit"): short-lived CLIs answer and exit immediately —
-    // buffered stdout must flush before the probe gives up on them. The
-    // unterminated tail can be the very answer we waited for (a CLI may
-    // answer without a trailing newline), so parse it before settling.
     child.on("close", () => {
       const tail = buf.trim();
       if (tail) {
@@ -253,14 +225,11 @@ export function probeJsonRpcStdout(
             finish(parsed);
             return;
           }
-        } catch {
-          // incomplete/non-JSON tail — give up below
-        }
+        } catch { /* ignore */ }
       }
       finish(null);
     });
     child.on("error", () => finish(null));
-    // EPIPE when the child exited before draining the request writes.
     child.stdin?.on("error", () => finish(null));
     try {
       for (const req of requests) {
@@ -272,7 +241,6 @@ export function probeJsonRpcStdout(
   });
 }
 
-/** One row of Codex `model/list` (`Model` in the app-server protocol schema). */
 export interface CodexModelListEntry {
   id?: string;
   model?: string;
@@ -286,7 +254,7 @@ export interface CodexModelListEntry {
   context_window?: number;
 }
 
-/** Project Codex `model/list` rows onto models + per-model options. */
+// Project Codex `model/list` rows onto models + per-model options.
 export function parseCodexModelList(raw: CodexModelListEntry[]): {
   models: string[];
   modelOptions: CliModelOption[];
@@ -430,8 +398,6 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
       ? thoughtOpt.currentValue.trim()
       : null;
 
-  // Prefer structured `configOptions` (separate `model` + `thought_level`) over
-  // the flat `models.availableModels` cartesian product (`model-low`, `model-high`, ...).
   const modelOpt = Array.isArray(configOptions)
     ? configOptions.find((o) => o?.id === "model" || o?.category === "model")
     : undefined;
@@ -447,9 +413,6 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
       const id = (opt?.value ?? "").trim();
       if (!id) continue;
       models.push(id);
-      // Narrow per-model efforts using `availableModels` when present (e.g.
-      // `gemini-4-carbon` supports low/medium/high whereas `gemini-4-neon` also supports xhigh,
-      // and orchestrator models don't take a thinking level).
       let perModelEfforts: string[] = [];
       if (flatIds.size > 0 && globalEfforts.length > 0) {
         const matched = globalEfforts.filter((lvl) => flatIds.has(`${id}-${lvl}`));
@@ -488,7 +451,6 @@ export function parseAcpSessionModels(result: Record<string, unknown> | undefine
     }
   }
 
-  // Fallback for ACP agents that only expose `models.availableModels`.
   const models: string[] = [];
   const modelOptions: CliModelOption[] = [];
   let defaultModel: string | null = null;
@@ -593,9 +555,7 @@ async function probeClaudeSdkModels(executable?: string): Promise<ParsedSdkModel
   } finally {
     try {
       q?.close?.();
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
   }
 }
 
@@ -622,13 +582,7 @@ function triggerBackgroundSdkModelProbes(entries: CliProbeEntry[], force = false
           result = await probeClaudeSdkModels(resolvedPath);
         }
         commitSdkProbeResult(runtime, epoch, result);
-      } catch {
-        // Non-fatal: static fallback remains intact.
-      } finally {
-        // When a clearCliProbeCache() intervened the map was already wiped
-        // (and a newer probe may have re-registered) — leave it alone;
-        // otherwise no other task could have registered for this runtime,
-        // so the entry is necessarily ours.
+      } catch { /* ignore */ } finally {
         if (epoch === probeEpoch) inFlightSdkModelProbes.delete(runtime);
       }
     })();
@@ -641,9 +595,6 @@ function commitSdkProbeResult(
   epoch: number,
   result: ParsedSdkModels | null,
 ): void {
-  // A probe that was in flight across a clearCliProbeCache() must not
-  // repopulate maps or timestamps the clear just wiped — its results come
-  // from whatever binary was configured before the invalidation.
   if (epoch !== probeEpoch) return;
   sdkModelProbeAt.set(runtime, Date.now());
   if (
@@ -729,11 +680,7 @@ export function getDiscoveredModelOptions(runtime: RuntimeId): CliModelOption[] 
   return discoveredRuntimeModelOptions.get(runtime);
 }
 
-/**
- * Context window the runtime itself advertised for one model (matched by the
- * base id — `splitModelEffort` strips the `@effort` suffix first). Null when
- * nothing was discovered for that model: callers keep their own fallback.
- */
+// Context window the runtime itself advertised for one model (matched by the
 export function getDiscoveredModelContextWindow(
   runtime: RuntimeId,
   model: string | null | undefined,
@@ -786,8 +733,6 @@ export function resolveExecutableOnPath(command: string): string | null {
     const abs = resolve(trimmed);
     if (isFile(abs)) return abs;
     if (process.platform === "win32") {
-      // Only extensions we can actually launch — a `.ps1` hit would report
-      // the CLI as available while every version/model probe silently fails.
       for (const ext of [".exe", ".cmd", ".bat"]) {
         if (isFile(`${abs}${ext}`)) return `${abs}${ext}`;
       }
@@ -809,7 +754,7 @@ export function resolveExecutableOnPath(command: string): string | null {
   return null;
 }
 
-/** First non-empty trimmed stdout line, capped for display — the `--version` answer. */
+// First non-empty trimmed stdout line, capped for display — the `--version` answer.
 function firstNonEmptyLine(stdout: string | null): string | null {
   const first = (stdout ?? "")
     .split(/\r?\n/)
@@ -820,11 +765,6 @@ function firstNonEmptyLine(stdout: string | null): string | null {
 
 function readCliVersion(resolvedPath: string): string | null {
   try {
-    // npm shims resolve to `node <script> --version` (timeout kills the
-    // node process directly); only unparseable batch files fall back to the
-    // quoted cmd.exe wrapper, whose grandchild a spawn timeout cannot
-    // reach — accepted for this rare path since `--version` answers or
-    // exits promptly. The async twin below shares this caveat.
     const plan = planCliLaunch(resolvedPath, ["--version"]);
     if (!plan) return null;
     const res = spawnSync(plan.command, plan.args, {
@@ -860,17 +800,9 @@ async function readCliVersionAsync(resolvedPath: string): Promise<string | null>
 
 let cachedProbes: { at: number; entries: CliProbeEntry[] } | null = null;
 let inFlightProbe: Promise<CliProbeEntry[]> | null = null;
-// Installed CLI binaries and versions rarely change mid-session; 10 minutes
-// avoids running `--version` subprocesses repeatedly (manual refresh & settings
-// save still invalidate at once — clearCliProbeCache covers this cache, the
-// SDK model probe timestamps, and the discovered model/mode state together).
 const PROBE_TTL_MS = 10 * 60_000;
 
-/**
- * Non-blocking parallel CLI probe: runs `--version` checks concurrently via
- * async `execFile` with single-flight coalescing so `/workspace/tree` never
- * blocks the HTTP event loop for >1s on cold startup.
- */
+// Non-blocking parallel CLI probe: runs `--version` checks concurrently via
 export async function probeLocalClisAsync(
   db?: DB,
   opts: { force?: boolean } = {},
@@ -924,10 +856,6 @@ export async function probeLocalClisAsync(
       supports_steer: true,
     }));
 
-    // A settings save / reset-all during this probe bumped the generation:
-    // these entries reflect pre-invalidation executable paths, so neither
-    // cache them nor spawn SDK probes against them — the next call
-    // re-probes fresh.
     if (epoch === probeEpoch) {
       cachedProbes = { at: Date.now(), entries };
       triggerBackgroundSdkModelProbes(entries, opts.force);
@@ -947,8 +875,6 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
   if (!opts.force && cachedProbes && Date.now() - cachedProbes.at < PROBE_TTL_MS) {
     return cachedProbes.entries;
   }
-  // Mirrors the async run's epoch fence: correct today only because this
-  // function never awaits, and the guard keeps it correct if that changes.
   const epoch = probeEpoch;
   const settings = db ? getRuntimeSettings(db) : null;
   const specs: Array<{ runtime: RuntimeId; executable: string }> = [
@@ -997,15 +923,7 @@ export function probeLocalClis(db?: DB, opts: { force?: boolean } = {}): CliProb
   return entries;
 }
 
-/**
- * Invalidate cached CLI probe results. Always drops the `--version` entry
- * cache and the SDK model-probe timestamps, so the next probe re-runs at
- * once — a settings save must never keep serving entries from the old
- * binary path for another 10 minutes. `clearModels` (default) also wipes
- * the discovered models/modes so deleted or repointed CLIs cannot leak
- * stale state, and the generation bump fences out any SDK probe still in
- * flight from repopulating what was just cleared.
- */
+// Invalidate cached CLI probe results. Always drops the `--version` entry
 export function clearCliProbeCache(options: { clearModels?: boolean } = {}): void {
   const clearModels = options.clearModels !== false;
   probeEpoch += 1;
@@ -1023,12 +941,6 @@ export function clearCliProbeCache(options: { clearModels?: boolean } = {}): voi
   }
 }
 
-/**
- * Test-only access to SDK model-probe bookkeeping. Production writes go
- * through background probes (disabled under the test runner), so regression
- * tests seed and inspect this state directly to prove clearCliProbeCache
- * invalidates it.
- */
 export const sdkModelProbeTestHooks = {
   markProbed: (runtime: RuntimeId): void => {
     sdkModelProbeAt.set(runtime, Date.now());

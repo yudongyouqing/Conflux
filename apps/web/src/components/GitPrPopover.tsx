@@ -64,7 +64,6 @@ export function GitPrPopover({
   const [prTitle, setPrTitle] = useState("");
   const [prDraft, setPrDraft] = useState(false);
   const [ciChecksExpanded, setCiChecksExpanded] = useState(false);
-  // Two-step confirm guards for the destructive merge/cleanup actions.
   const [confirmMerge, setConfirmMerge] = useState(false);
   const [confirmCleanup, setConfirmCleanup] = useState(false);
 

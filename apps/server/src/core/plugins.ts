@@ -46,14 +46,12 @@ import { listProjects } from "./projects.js";
 import { isSafeManifestDefaultNetworkUrl } from "./plugin-secrets.js";
 
 export interface PluginManagerOptions {
-  /** Override user home directory (used by tests to avoid touching real ~). */
   homeDir?: string;
 }
 
 export const MANIFEST_FILE = "conflux-plugin.json";
 export const DEFAULT_CSS_FILE = "styles.css";
 export const MAX_CSS_BYTES = 128 * 1024;
-/** Hard ceiling for one web-component ESM asset served over HTTP. */
 export const MAX_VIEW_ASSET_BYTES = 256 * 1024;
 
 const HEX_RE = /^#[0-9a-f]{6}$/i;
@@ -69,9 +67,7 @@ const THEME_COLOR_KEYS: Array<keyof PluginThemePalette> = [
 ];
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]*$/;
 const THEME_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
-/** Strips block comments first so tokens hidden inside comments cannot dodge the guards. */
 const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
-/** Decodes CSS backslash escapes (\69 mport, \75 rl, etc.) before static checks. */
 const CSS_ESCAPE_RE = /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\n\r\f0-9a-fA-F])/g;
 const CSS_IMPORT_RE = /@import\b/i;
 const CSS_REMOTE_URL_RE = /url\(\s*['"]?\s*(?:(?:https?:)?\/\/)/i;
@@ -94,7 +90,6 @@ function decodeCssEscapes(css: string): string {
   });
 }
 
-/** Theme resolution priority when the same plugin id ships in several scopes. */
 const SCOPE_PRIORITY: Record<PluginScope, number> = { builtin: 0, global: 1, project: 2 };
 
 type IssueCode = PluginValidationIssue["code"];
@@ -107,7 +102,7 @@ function makeHttpErr(statusCode: number, message: string): Error & { statusCode:
   return Object.assign(new Error(message), { statusCode });
 }
 
-/** Win32-lowercasing path normalizer shared by the plugin and skill confinement math. */
+// Win32-lowercasing path normalizer shared by the plugin and skill confinement math.
 export function normKey(p: string): string {
   const resolved = resolve(p).replace(/[\\/]+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
@@ -119,12 +114,12 @@ export function isPathInside(child: string, parent: string): boolean {
   return c === p || c.startsWith(p + sep);
 }
 
-/** Absolute-looking CSS paths (POSIX root or Windows drive) are never relative. */
+// Absolute-looking CSS paths (POSIX root or Windows drive) are never relative.
 function isAbsolutePathish(p: string): boolean {
   return p.startsWith("/") || p.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(p);
 }
 
-/** True when the relative path has no `..`, `.`, empty, or absolute segments. */
+// True when the relative path has no `..`, `.`, empty, or absolute segments.
 function isSafeRelativePath(p: string): boolean {
   if (!p || p.includes("\0") || isAbsolutePathish(p)) return false;
   const segments = p.split(/[\\/]+/);
@@ -143,11 +138,6 @@ function validThemeColors(value: unknown): PluginThemePalette | null {
   return out as PluginThemePalette;
 }
 
-// ---------------------------------------------------------------------------
-// Static CSS safety guard: blocks @import and remote url(http/https/…) so
-// mounted plugin CSS can never become a silent data-exfiltration channel.
-// ---------------------------------------------------------------------------
-
 export function sanitizePluginCss(css: string): { css: string | null; issues: PluginValidationIssue[] } {
   const issues: PluginValidationIssue[] = [];
   const stripped = decodeCssEscapes(css.replace(CSS_COMMENT_RE, " "));
@@ -159,11 +149,6 @@ export function sanitizePluginCss(css: string): { css: string | null; issues: Pl
   }
   return { css: issues.length === 0 ? css : null, issues };
 }
-
-// ---------------------------------------------------------------------------
-// Built-in sample UI theme plugins (virtual: embedded manifests + CSS, never
-// writable or deletable on disk).
-// ---------------------------------------------------------------------------
 
 interface BuiltinPluginDef {
   manifest: PluginManifest;
@@ -255,11 +240,6 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Manifest validation
-// ---------------------------------------------------------------------------
-
-/** Marketplace categories a manifest may explicitly declare. */
 export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
   "theme",
   "tool",
@@ -268,12 +248,7 @@ export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
   "general",
 ];
 
-/**
- * Infer a marketplace category from a manifest's contributions. Tool-providing
- * integrations (tools/settings, e.g. the github plugin) win over everything;
- * then hook-only automations, view/command surfaces, and themes. A manifest
- * with no contributions lands in "general".
- */
+// Infer a marketplace category from a manifest's contributions. Tool-providing
 export function inferPluginCategory(manifest: PluginManifest | null): PluginCategory {
   const contributes = manifest?.contributes;
   if (!contributes) return "general";
@@ -288,7 +263,7 @@ export function inferPluginCategory(manifest: PluginManifest | null): PluginCate
   return "general";
 }
 
-/** Explicit manifest category, or the contribution-inferred fallback. */
+// Explicit manifest category, or the contribution-inferred fallback.
 export function resolvePluginCategory(manifest: PluginManifest | null): PluginCategory {
   return manifest?.category ?? inferPluginCategory(manifest);
 }
@@ -298,7 +273,7 @@ export interface ValidatedManifest {
   issues: PluginValidationIssue[];
 }
 
-/** Validate one contributes.settings entry; failed entries make the manifest invalid. */
+// Validate one contributes.settings entry; failed entries make the manifest invalid.
 function validateSettingContribution(
   value: unknown,
 ): { setting: PluginSettingDefinition | null; message: string | null } {
@@ -358,7 +333,6 @@ function validateSettingContribution(
   };
 }
 
-/** Dotted tool name accepted by the ToolRegistry (mirrors its namespace rule). */
 const TOOL_CONTRIB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9_-]*)+$/;
 
 function validateToolContribution(
@@ -407,10 +381,8 @@ function validateToolContribution(
   };
 }
 
-/** Slash/palette command name (no leading slash, no dots). */
 const COMMAND_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
-/** Custom element tag must be lowercase with at least one inner hyphen. */
 const VIEW_TAG_NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
 
 function validateCommandContribution(
@@ -511,10 +483,9 @@ function validateHooksContribution(
   return { hooks: { events }, message: null };
 }
 
-/** Permission tokens: `name:detail` where detail may be a URL prefix (`network:https://host`). */
 const PERMISSION_RE = /^[a-z0-9][a-z0-9.:/-]*$/i;
 
-/** Parse + strictly validate a conflux-plugin.json document (non-fatal). */
+// Parse + strictly validate a conflux-plugin.json document (non-fatal).
 export function validatePluginManifest(raw: string): ValidatedManifest {
   let parsed: unknown;
   try {
@@ -752,7 +723,7 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
   return { manifest, issues };
 }
 
-/** Validate one contributes.themes entry; a failed entry is skipped (non-fatal). */
+// Validate one contributes.themes entry; a failed entry is skipped (non-fatal).
 function validateThemeContribution(
   value: unknown,
 ): { theme: PluginThemeContribution | null; issue: PluginValidationIssue | null } {
@@ -787,10 +758,6 @@ function validateThemeContribution(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Path confinement for plugin assets
-// ---------------------------------------------------------------------------
-
 function realPathOrNull(p: string): string | null {
   try {
     return realpathSync(p);
@@ -799,10 +766,7 @@ function realPathOrNull(p: string): string | null {
   }
 }
 
-/**
- * Resolve a relative CSS file strictly inside the plugin directory. Rejects
- * `..` traversal, absolute paths, symlink escapes, and oversized payloads.
- */
+// Resolve a relative CSS file strictly inside the plugin directory. Rejects
 function resolveConfinedCssFile(
   pluginDir: string,
   cssFile: string,
@@ -825,7 +789,6 @@ function resolveConfinedCssFile(
   if (!fileReal) {
     return { path: null, issues: [issue("CSS_FILE_INVALID", `cssFile 不存在：${cssFile}`)] };
   }
-  // Symlinks must not escape: the real file has to live inside the real plugin dir.
   if (!isPathInside(fileReal, pluginReal)) {
     return { path: null, issues: [issue("CSS_FILE_INVALID", `cssFile 符号链接越出插件目录：${cssFile}`)] };
   }
@@ -839,11 +802,7 @@ function resolveConfinedCssFile(
   return { path: fileReal, issues: [] };
 }
 
-/**
- * Resolve a web-component `uiFile` strictly inside the plugin directory and
- * under the 256 KB serving ceiling. Rejects the same escape hatches as CSS
- * files: `..` traversal, absolute paths, symlink escapes, oversized payloads.
- */
+// Resolve a web-component `uiFile` strictly inside the plugin directory and
 export function resolveConfinedViewAsset(
   pluginDir: string,
   uiFile: string,
@@ -881,21 +840,12 @@ function writeFileAtomic(file: string, content: string): void {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Discovery
-// ---------------------------------------------------------------------------
-
 interface LoadedPlugin {
   entry: PluginInventoryEntry;
   manifest: PluginManifest | null;
-  /** themeId -> sanitized CSS payload and its guard issues. */
   cssByTheme: Map<string, { css: string | null; issues: PluginValidationIssue[] }>;
 }
 
-/**
- * A discovered plugin: the HTTP inventory entry plus its parsed manifest.
- * Consumed by the Extension Host to decide activation eligibility.
- */
 export interface DiscoveredPlugin {
   entry: PluginInventoryEntry;
   manifest: PluginManifest | null;
@@ -906,7 +856,7 @@ function globalPluginsRoot(opts: PluginManagerOptions): string {
   return join(home, ".muiltchat", "plugins");
 }
 
-/** Real (on-disk) builtin plugins shipped with the server build. */
+// Real (on-disk) builtin plugins shipped with the server build.
 function builtinPluginsRoot(): string {
   const sibling = join(__dirname, "builtin-plugins");
   if (existsSync(sibling)) return sibling;
@@ -921,10 +871,7 @@ interface PluginStateRow {
   lastError: string | null;
 }
 
-/**
- * Composite state key mirroring the `plugin_states` PK: one row per
- * (plugin, scope, project). `project_id` 0 is the scope-less sentinel.
- */
+// Composite state key mirroring the `plugin_states` PK: one row per
 function pluginStateKey(pluginId: string, scope: string, projectId: number | null): string {
   return `${pluginId}\u0000${scope}\u0000${projectId ?? 0}`;
 }
@@ -954,13 +901,7 @@ function loadPluginStateRows(db: DB): Map<string, PluginStateRow> {
   );
 }
 
-/**
- * State lookup for one (plugin, scope, project) slot. `exact` is the row written
- * for that exact slot; `legacy` is a pre-composite-PK general row (empty scope)
- * that older databases may still carry. Enabled/last_error honor either, while
- * trust only ever comes from the exact slot — a project plugin must never
- * inherit a builtin/global row's `trusted = 1` by colliding on plugin_id.
- */
+// State lookup for one (plugin, scope, project) slot. `exact` is the row written
 function lookupPluginState(
   states: Map<string, PluginStateRow>,
   pluginId: string,
@@ -972,10 +913,7 @@ function lookupPluginState(
   return { exact, general: exact ?? legacy };
 }
 
-/**
- * Default trust for a plugin with no persisted state: project-local
- * executables start untrusted; builtin/global plugins are pre-trusted.
- */
+// Default trust for a plugin with no persisted state: project-local
 function defaultTrusted(scope: PluginScope): boolean {
   return scope !== "project";
 }
@@ -1051,7 +989,6 @@ function scanDirectory(
       continue;
     }
     if (lst.isSymbolicLink()) {
-      // Followed symlinks must still resolve inside the scanned root.
       const real = realPathOrNull(fullDir);
       if (!real || !isPathInside(real, rootReal)) {
         logger.warn({ fullDir }, "skipping plugin symlink escaping plugins root");
@@ -1093,9 +1030,6 @@ function scanDirectory(
       }
       const kind = manifest?.kind ?? "declarative";
       const trustRequired = kind === "executable" && scope === "project";
-      // Scope-bound state: only the row written for this exact (plugin, scope,
-      // project) slot applies — other scopes' rows for the same plugin_id are
-      // independent since the composite-PK migration.
       const { exact, general } = lookupPluginState(states, id, scope, projectId);
       out.push({
         entry: {
@@ -1105,7 +1039,6 @@ function scanDirectory(
           description: manifest?.description ?? null,
           author: manifest?.author ?? null,
           kind,
-          // A manifest that failed to parse has nothing to infer from.
           category: manifest ? resolvePluginCategory(manifest) : "general",
           scope,
           project_id: projectId,
@@ -1141,7 +1074,6 @@ function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
   const states = loadPluginStateRows(db);
   const builtins: LoadedPlugin[] = [
     ...scanBuiltin(states),
-    // Real pre-bundled plugins shipped next to the compiled core (read-only).
     ...scanDirectory(builtinPluginsRoot(), "builtin", null, null, states),
   ];
   const builtinIds = new Set(builtins.map((p) => p.entry.id));
@@ -1162,8 +1094,6 @@ function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
     );
   }
 
-  // Prevent global/project plugins from shadowing reserved builtin plugin IDs
-  // (which would hijack builtin trust, secrets, or tools).
   for (const plugin of external) {
     if (builtinIds.has(plugin.entry.id)) {
       plugin.entry.valid = false;
@@ -1178,7 +1108,7 @@ function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
   return [...builtins, ...external];
 }
 
-/** Full discovery result (inventory entries + parsed manifests). */
+// Full discovery result (inventory entries + parsed manifests).
 export function listDiscoveredPlugins(db: DB, opts: PluginManagerOptions = {}): DiscoveredPlugin[] {
   return scanPlugins(db, opts).map(({ entry, manifest }) => ({ entry, manifest }));
 }
@@ -1187,17 +1117,11 @@ function pickWinningPlugin<T extends { entry: PluginInventoryEntry; manifest: Pl
   matches: T[],
 ): T | null {
   if (matches.length === 0) return null;
-  // Builtin plugins can never be shadowed by global/project plugins sharing their id.
   const builtin = matches.find((p) => p.entry.scope === "builtin" && p.entry.valid);
   if (builtin) return builtin;
   const ordered = [...matches].sort(
     (a, b) => SCOPE_PRIORITY[b.entry.scope] - SCOPE_PRIORITY[a.entry.scope],
   );
-  // Prefer the highest-priority copy that could actually serve the id — valid,
-  // enabled, and (for executables) activation-eligible — so the winner matches
-  // what command/view aggregation activates when same-id deployments carry
-  // divergent per-scope state; an id with no serving copy still resolves to
-  // its top-priority entry for inventory display.
   return (
     ordered.find(
       (p) =>
@@ -1209,7 +1133,7 @@ function pickWinningPlugin<T extends { entry: PluginInventoryEntry; manifest: Pl
   );
 }
 
-/** Look up one discovered plugin by id (builtin wins over shadow; else most specific scope). */
+// Look up one discovered plugin by id (builtin wins over shadow; else most specific scope).
 export function findDiscoveredPlugin(
   db: DB,
   pluginId: string,
@@ -1222,11 +1146,7 @@ export function findDiscoveredPlugin(
   return pickWinningPlugin(matches);
 }
 
-/**
- * Activation eligibility shared by the Extension Host and HTTP routes:
- * valid executable manifest with an entry file that is enabled and either
- * pre-trusted or explicitly trusted by the user.
- */
+// Activation eligibility shared by the Extension Host and HTTP routes:
 export function pluginActivationEligible(plugin: DiscoveredPlugin): boolean {
   return (
     plugin.manifest !== null &&
@@ -1264,7 +1184,7 @@ function resolveThemes(loaded: LoadedPlugin[]): ResolvedPluginTheme[] {
   return [...byThemeId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-/** Scan all plugin scopes and return the full inventory plus resolved themes. */
+// Scan all plugin scopes and return the full inventory plus resolved themes.
 export function listPluginInventory(
   db: DB,
   opts: PluginManagerOptions = {},
@@ -1279,11 +1199,7 @@ export function listPluginInventory(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Command / view aggregation (enabled plugins only)
-// ---------------------------------------------------------------------------
-
-/** Enabled, valid, AND activation-eligible (trusted) executable plugins. */
+// Enabled, valid, AND activation-eligible (trusted) executable plugins.
 function enabledExecutablePlugins(db: DB, opts: PluginManagerOptions): Array<{
   entry: PluginInventoryEntry;
   manifest: PluginManifest;
@@ -1301,7 +1217,7 @@ function enabledExecutablePlugins(db: DB, opts: PluginManagerOptions): Array<{
   return [...byId.values()].sort((a, b) => a.entry.id.localeCompare(b.entry.id));
 }
 
-/** Commands contributed by enabled executable plugins (HTTP + palette). */
+// Commands contributed by enabled executable plugins (HTTP + palette).
 export function listPluginCommands(db: DB, opts: PluginManagerOptions = {}): PluginCommandInfo[] {
   const out: PluginCommandInfo[] = [];
   for (const { entry, manifest } of enabledExecutablePlugins(db, opts)) {
@@ -1321,7 +1237,7 @@ export function listPluginCommands(db: DB, opts: PluginManagerOptions = {}): Plu
   return out;
 }
 
-/** Lightweight views contributed by enabled executable plugins. */
+// Lightweight views contributed by enabled executable plugins.
 export function listPluginViews(db: DB, opts: PluginManagerOptions = {}): PluginViewInfo[] {
   const out: PluginViewInfo[] = [];
   for (const { entry, manifest } of enabledExecutablePlugins(db, opts)) {
@@ -1342,12 +1258,7 @@ export function listPluginViews(db: DB, opts: PluginManagerOptions = {}): Plugin
   return out;
 }
 
-/**
- * Validate + normalize an optional scope discriminator. Accepts typed request
- * bodies as well as loosely-shaped objects; every field is re-validated at
- * runtime (callers converting query strings must hand over a real number for
- * `project_id`).
- */
+// Validate + normalize an optional scope discriminator. Accepts typed request
 function parseScopeSelection(
   raw: { scope?: unknown; project_id?: unknown } | PluginScopeSelection | undefined,
 ): {
@@ -1367,18 +1278,12 @@ function parseScopeSelection(
   ) {
     throw makeHttpErr(400, `project_id 必须是正整数：${JSON.stringify(projectId)}`);
   }
-  // scope=project without a project_id would target "whichever project comes
-  // first" — an arbitrary slot. Refuse instead of guessing.
   if (scope === "project" && (projectId === undefined || projectId === null)) {
     throw makeHttpErr(400, "scope=project 时必须同时提供 project_id");
   }
-  // A project_id paired with a non-project scope is contradictory: the caller
-  // believes they named a project slot while the server would act on another.
   if (scope !== undefined && scope !== "project" && projectId !== undefined && projectId !== null) {
     throw makeHttpErr(400, `project_id 仅在 scope=project 时有效：${JSON.stringify(scope)}`);
   }
-  // A project_id with no scope at all is equally contradictory — silently
-  // ignoring it would act on a slot the caller did not name.
   if (scope === undefined && projectId !== undefined && projectId !== null) {
     throw makeHttpErr(400, "project_id 必须与 scope=project 一起提供");
   }
@@ -1417,12 +1322,7 @@ function findLoadedPlugin(
   return pickWinningPlugin(loadedPluginMatches(db, pluginId, opts, sel));
 }
 
-/**
- * Same-id deployments in several scopes make a scope-less write ambiguous:
- * refuse instead of silently acting on an arbitrary slot. Invalid entries
- * (e.g. a repo's vendored copy of a builtin id) do not count — the winner
- * resolves cleanly without them.
- */
+// Same-id deployments in several scopes make a scope-less write ambiguous:
 function requireUnambiguousSelection(
   sel: { scope?: PluginScope },
   matches: LoadedPlugin[],
@@ -1431,13 +1331,7 @@ function requireUnambiguousSelection(
   throw makeHttpErr(400, "该插件 ID 存在于多个作用域，操作时必须提供 scope（scope=project 还需 project_id）");
 }
 
-/**
- * Shared resolution for every mutating plugin action: parse the scope
- * selection, refuse ambiguous id-only requests, resolve the target slot.
- * The HTTP layer calls the exported pre-flight wrapper to reject requests
- * before any side effect; the action functions call this internally so the
- * two can never drift apart.
- */
+// Shared resolution for every mutating plugin action: parse the scope
 function resolveForMutation(
   db: DB,
   pluginId: string,
@@ -1453,7 +1347,7 @@ function resolveForMutation(
   return { sel, found };
 }
 
-/** Scope guards every deletion path enforces (shared by core + pre-flight). */
+// Scope guards every deletion path enforces (shared by core + pre-flight).
 function assertDeletable(found: LoadedPlugin): void {
   if (found.entry.scope === "builtin") {
     throw makeHttpErr(403, "内置插件不可删除");
@@ -1463,12 +1357,7 @@ function assertDeletable(found: LoadedPlugin): void {
   }
 }
 
-/**
- * Side-effect-free pre-flight for mutating HTTP routes: everything
- * {@link resolveForMutation} validates, plus (for delete) the same scope
- * guards deletePlugin enforces — so a request that will be refused can never
- * have killed a worker first. Returns the resolved target slot.
- */
+// Side-effect-free pre-flight for mutating HTTP routes: everything
 export function resolvePluginForAction(
   db: DB,
   pluginId: string,
@@ -1483,10 +1372,6 @@ export function resolvePluginForAction(
   return { scope: found.entry.scope, projectId: found.entry.project_id };
 }
 
-// ---------------------------------------------------------------------------
-// Lifecycle: enable/disable, create, update, delete
-// ---------------------------------------------------------------------------
-
 export function togglePluginEnabled(
   db: DB,
   pluginId: string,
@@ -1496,8 +1381,6 @@ export function togglePluginEnabled(
   if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
   const { sel, found } = resolveForMutation(db, pluginId, opts, req);
   const enabled = Boolean(req?.enabled);
-  // Composite-key upsert: only this (plugin, scope, project) slot is written,
-  // so toggling a plugin in one project or scope never resets another's state.
   db.prepare(
     `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
@@ -1520,10 +1403,7 @@ export function togglePluginEnabled(
   return { plugin: refreshed?.entry ?? { ...found.entry, enabled } };
 }
 
-/**
- * Workspace trust approval for project-local executable plugins. Trusting is
- * what allows the Extension Host to activate the plugin's code at all.
- */
+// Workspace trust approval for project-local executable plugins. Trusting is
 export function trustPlugin(
   db: DB,
   pluginId: string,
@@ -1536,9 +1416,6 @@ export function trustPlugin(
   if (found.entry.kind !== "executable") {
     throw makeHttpErr(400, `仅可执行插件支持信任审批：${pluginId}`);
   }
-  // Composite-key upsert: trust is recorded against this plugin's own scope
-  // slot only, so trusting a project-local copy never trusts another
-  // project's (or a builtin/global) deployment of the same id.
   db.prepare(
     `INSERT INTO plugin_states (plugin_id, scope, project_id, enabled, trusted, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
@@ -1640,9 +1517,6 @@ export function updatePluginTheme(
   const themeId = typeof body.themeId === "string" ? body.themeId.trim() : "";
   if (!themeId) throw makeHttpErr(400, "themeId is required");
 
-  // Same-id deployments in several scopes need an explicit target: a theme
-  // edit rewrites manifest/CSS files on disk, so guessing the slot would
-  // silently edit another deployment.
   const { found } = resolveForMutation(db, pluginId, opts, body);
   if (found.entry.scope === "builtin") {
     throw makeHttpErr(403, "内置插件不可编辑");
@@ -1755,19 +1629,11 @@ export function deletePlugin(
   }
 
   rmSync(found.entry.dir, { recursive: true, force: true });
-  // Drop this scope slot's state row; same-id plugins in other scopes (e.g.
-  // project-local copies) keep their own enable/trust state.
   db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ? AND scope = ? AND project_id = ?`).run(
     pluginId,
     found.entry.scope,
     found.entry.project_id ?? 0,
   );
-  // Settings/secrets and tool policies are keyed by plugin id (no scope
-  // column): wipe them only when this was the last deployment of the id —
-  // a surviving same-id copy in another scope still reads them. A leftover
-  // scoped state slot for an id whose project root is temporarily unscannable
-  // also counts as a survivor, so a remounted copy never finds its secrets
-  // gone; the legacy scope-less row alone does not (it is deleted here too).
   const remaining = loadedPluginMatches(db, pluginId, opts, {});
   const survivor = pickWinningPlugin(remaining);
   const scopedStateSlots = db
@@ -1775,15 +1641,11 @@ export function deletePlugin(
     .get(pluginId) as { n: number };
   if (!survivor && scopedStateSlots.n === 0) {
     db.prepare(`DELETE FROM plugin_settings WHERE plugin_id = ?`).run(pluginId);
-    // Last deployment gone: remove every state row for the id (including the
-    // legacy scope-less row) so a reinstall starts from clean defaults.
     db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ?`).run(pluginId);
     for (const tool of found.manifest?.contributes?.tools ?? []) {
       db.prepare(`DELETE FROM tool_policies WHERE tool_name = ?`).run(tool.name);
     }
   } else if (survivor) {
-    // Survivors keep id-wide settings, but policies for tools none of them
-    // still declares must not linger for a future reinstall.
     const survivorTools = new Set(
       remaining.flatMap((m) => m.manifest?.contributes?.tools?.map((t) => t.name) ?? []),
     );
@@ -1793,9 +1655,6 @@ export function deletePlugin(
       }
     }
   }
-  // else: an invisible survivor (scoped state row whose project root is not
-  // scannable right now) — keep settings AND policies untouched rather than
-  // resetting customizations a remounted copy still relies on.
   publishLiveEvent({ type: "plugin.updated", payload: { plugin_id: pluginId, action: "deleted" } });
   return { deleted: found.entry.dir };
 }

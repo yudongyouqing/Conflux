@@ -9,13 +9,6 @@ import type {
   MicaSplitDirection,
 } from "@conflux/shared";
 
-/**
- * Thin typed wrapper around the Mica CLI control channel.
- *
- * All invocations go through execFile/spawn with shell:false so user-supplied
- * paths, commands, and terminal text can never be re-interpreted by a shell.
- */
-
 export type MicaErrorCode =
   | "spawn_failed"
   | "not_running"
@@ -76,7 +69,7 @@ function isErrnoException(err: unknown): err is NodeJS.ErrnoException {
   return typeof (err as NodeJS.ErrnoException)?.code === "string";
 }
 
-/** Default runner: direct execFile/spawn against the resolved Mica executable. */
+// Default runner: direct execFile/spawn against the resolved Mica executable.
 export function createDefaultMicaRunner(executable: string): MicaRunner {
   const runExecFile = (
     args: string[],
@@ -101,18 +94,12 @@ export function createDefaultMicaRunner(executable: string): MicaRunner {
     async exec(args, opts = {}) {
       const { err, stdout, stderr } = await runExecFile(args, opts.timeoutMs ?? 10_000);
       if (!err) return { stdout, stderr, code: 0 };
-      // execFile timeouts report killed+SIGTERM with a NULL code — check that
-      // FIRST, otherwise a wedged CLI masquerades as "not running" (list) or
-      // an anonymous exit-null failure.
       if ((err as { killed?: boolean }).killed) {
         throw new MicaCliError("timeout", `mica ${args[0]} 超时`, stderr);
       }
       if (isErrnoException(err)) {
-        // String `code` means the failure happened at spawn level, not a plain
-        // non-zero exit: ENOENT -> missing binary.
         throw new MicaCliError("spawn_failed", `无法启动 Mica CLI（${err.message}）`, stderr);
       }
-      // Non-zero exit: output may still be meaningful, surface it to the caller.
       const exitCode = (err as { code?: unknown }).code;
       return { stdout, stderr, code: typeof exitCode === "number" ? exitCode : null };
     },
@@ -139,9 +126,7 @@ export function createDefaultMicaRunner(executable: string): MicaRunner {
         kill: () => {
           try {
             child.kill();
-          } catch {
-            // already gone
-          }
+          } catch { /* ignore */ }
         },
         exited: new Promise<void>((resolve) => {
           child.on("close", () => resolve());
@@ -174,7 +159,6 @@ export interface MicaOpenPaneOptions {
 }
 
 export interface MicaSplitPaneOptions {
-  /** Anchor pane; omitted targets the focused pane of the active tab. */
   targetPaneId?: number;
   direction?: MicaSplitDirection;
   cwd: string;
@@ -188,9 +172,7 @@ export interface MicaSplitPaneOptions {
 }
 
 export interface MicaTitleOptions {
-  /** Custom tab title text; mutually exclusive with clear. */
   set?: string;
-  /** Drop the custom title and fall back to the shell/OSC title. */
   clear?: boolean;
 }
 
@@ -247,10 +229,7 @@ export interface MicaClient {
   reconnectDomain(domainId: string): Promise<MicaDomainInfo>;
 }
 
-/**
- * Tokenize a legacy command string into an argv array without invoking a shell.
- * Preserves double/single quoted spans so paths with spaces survive intact.
- */
+// Tokenize a legacy command string into an argv array without invoking a shell.
 export function splitCommandToArgv(command: string): string[] {
   const tokens: string[] = [];
   let current = "";
@@ -286,8 +265,7 @@ export function splitCommandToArgv(command: string): string[] {
   return tokens;
 }
 
-/** Mica injects MICA_PANE_ID itself and rejects external overrides; Windows
- * env vars are case-insensitive, so match either casing. */
+// Mica injects MICA_PANE_ID itself and rejects external overrides; Windows
 function pushEnvArgs(args: string[], env?: Record<string, string>): void {
   for (const [key, value] of Object.entries(env ?? {})) {
     if (key.toUpperCase() === "MICA_PANE_ID") continue;
@@ -300,7 +278,6 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
     async list() {
       const res = await runner.exec(["list", "--json"], { timeoutMs: MICA_TIMEOUTS.list });
       if (res.code !== 0) {
-        // No running Mica instance: `mica list` exits 1 without spawning the GUI.
         return { running: false, panes: [], transport: "cli_v1" };
       }
       const panes = parseJsonOutput<MicaPaneInfo[]>("list", res.stdout);
@@ -346,9 +323,6 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
     },
 
     async closePane(paneId) {
-      // Closing the last pane of the last tab exits the Mica process — the
-      // caller decides whether that is wanted; bad_target just means the pane
-      // is already gone.
       const res = await runner.exec(["close", `--pane=${paneId}`], { timeoutMs: MICA_TIMEOUTS.closePane });
       throwForExit("close", res);
     },
@@ -407,7 +381,6 @@ export function createMicaClient(runner: MicaRunner): MicaClient {
     },
 
     async setMetadata() {
-      // Legacy v1 CLI does not persist arbitrary pane metadata.
     },
 
     async listDomains() {

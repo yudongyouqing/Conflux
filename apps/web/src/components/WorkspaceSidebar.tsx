@@ -39,15 +39,8 @@ interface WorkspaceSidebarProps {
   activeCalls: Message[];
   activeThreadId: string | null;
   localHostname: string;
-  /**
-   * Cold start: the first `/workspace/tree` fetch (CLI probes included) is
-   * still in flight. Show a quiet skeleton instead of a false empty state —
-   * only true before the first load settles, never on background refetches.
-   */
   isLoading?: boolean;
-  /** The initial tree fetch failed: show a retry row, never a false empty state. */
   loadFailed?: boolean;
-  /** Retry the initial tree fetch (paired with `loadFailed`). */
   onRetryLoad?: () => void;
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
@@ -55,24 +48,15 @@ interface WorkspaceSidebarProps {
   onOpenAddProject?: () => void;
   onRemoveProject?: (projectId: number) => Promise<void> | void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
-  /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
   onDismissThread?: (threadId: string) => Promise<void> | void;
-  /** Inline double-click rename of a local session. */
   onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
-  /** Prefetch thread detail + transcript/events on hover/pointerdown for instant switching. */
   onPrefetchThread?: (thread: AgentThread) => void;
-  /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
-  /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
   cliProbes?: CliProbeEntry[];
-  /** Optional controlled active machine scope lifted into App.tsx. */
   activeMachine?: string;
   onSelectMachine?: (machineId: string) => void;
-  /** Projects registered on the currently selected remote federation node. */
   remoteProjects?: Project[];
-  /** CLI probes reported by the currently selected remote federation node. */
   remoteCliProbes?: CliProbeEntry[];
-  /** Jump straight to Settings -> 多机联邦 from the machine switcher popover. */
   onOpenNetworkSettings?: () => void;
 }
 
@@ -91,9 +75,7 @@ export function loadSavedMachineFilter(): string {
 export function saveMachineFilter(value: string): void {
   try {
     window.localStorage.setItem(SIDEBAR_MACHINE_FILTER_KEY, value);
-  } catch {
-    /* ignore storage errors in private mode */
-  }
+  } catch { /* ignore */ }
 }
 
 function formatPeerHost(baseUrl: string): string {
@@ -192,24 +174,17 @@ const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string 
 
 const isServerOnline = isThreadOnline;
 
-/** Stable empty array so cached-registry fallbacks keep one identity. */
 const EMPTY_PROJECTS: Project[] = [];
 
-/**
- * Identify non-project noise directories (home dir, tool dotfiles like .codex /
- * .claude / .gemini, OS temp dirs) so real repositories stay clean at the top.
- * Explicit Git repositories are never classified as noise.
- */
+// Identify non-project noise directories (home dir, tool dotfiles like .codex /
 export function isNoiseWorkspaceDir(dirPath: string, project?: Project | null): boolean {
   if (project?.is_git_repo) return false;
   const normalized = dirPath.replace(/\\/g, "/").replace(/\/+$/, "");
   if (!normalized) return true;
   const lower = normalized.toLowerCase();
-  // Bare home directories: C:/Users/<user>, /Users/<user>, /home/<user>, /root
   if (/^[a-z]:\/users\/[^/]+$/i.test(normalized)) return true;
   if (/^\/(?:users|home)\/[^/]+$/i.test(normalized)) return true;
   if (lower === "/root") return true;
-  // Tool config / dot directories at leaf
   const leaf = lower.split("/").pop() ?? "";
   if (
     leaf === ".codex" ||
@@ -222,8 +197,6 @@ export function isNoiseWorkspaceDir(dirPath: string, project?: Project | null): 
   ) {
     return true;
   }
-  // OS temp / app installation directories (e.g. WindowsApps\OpenAI.Codex_*\app,
-  // Program Files, macOS /Applications/*.app, AppData\Local\Programs)
   if (
     lower === "/tmp" ||
     lower === "/var/tmp" ||
@@ -251,7 +224,7 @@ function parentDisambiguatedDirName(dirPath: string): string {
   return parts[parts.length - 1] || cleaned || "workspace";
 }
 
-/** Running / locked threads pin to the top, followed by live online, then recency. */
+// Running / locked threads pin to the top, followed by live online, then recency.
 function sortThreadRows(threads: AgentThread[]): AgentThread[] {
   return [...threads].sort((a, b) => threadTier(a) - threadTier(b) || compareThreadRecency(a, b));
 }
@@ -294,13 +267,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
   const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
-  // Active machine scope: strictly one computer at a time (controlled by App.tsx when provided).
   const [internalNodeFilter, setInternalNodeFilter] = useState<string>(() => loadSavedMachineFilter());
   const nodeFilter = activeMachine ?? internalNodeFilter;
   const setNodeFilterValue = useCallback(
     (next: string) => {
       if (onSelectMachine) {
-        // Controlled mode: App.tsx's handler persists the filter itself.
         onSelectMachine(next);
         return;
       }
@@ -312,10 +283,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
-  // Immediate feedback for failed row/dir actions (quick-create, rename,
-  // dismiss, remove-project): without it a rejection dies as an unhandled
-  // rejection with no visible feedback (and quick-create strands its busy
-  // lock).
   const [actionError, setActionError] = useState<string | null>(null);
   const runSidebarAction = (
     label: string,
@@ -327,8 +294,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       const msg = err instanceof Error ? err.message : String(err);
       setActionError(`${label}失败：${msg || "请稍后重试"}`);
     };
-    // `run` is invoked synchronously so sync handlers keep their exact
-    // click-time semantics; async rejections (and sync throws) feed the alert.
     let result: Promise<unknown> | void;
     try {
       result = run();
@@ -370,7 +335,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [setNodeFilterValue],
   );
 
-  // Direct remote hosts seen in threads without a federation node id (e.g. direct LAN MCP clients).
   const directRemoteHosts = useMemo(() => {
     const map = new Map<string, { key: string; host: string; count: number }>();
     for (const t of threads) {
@@ -387,10 +351,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
   }, [threads, isLocalHostLabel]);
 
-  // Recover to "local" whenever the selected remote machine no longer exists —
-  // both on first load (after federationNodes arrives, so a saved remote filter
-  // is never wiped prematurely) and mid-session when a node vanishes while the
-  // console stays open.
   useEffect(() => {
     if (!federationQuery.isSuccess) return;
     if (nodeFilter === "local") return;
@@ -488,7 +448,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return map;
   }, [effectiveCliProbes]);
 
-  // Generic ACP joins the quick launcher only when its CLI is actually probed.
   const quickLaunchRuntimes = useMemo(
     () =>
       probeByRuntime.get("acp")?.available
@@ -534,9 +493,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return m;
   }, [projects]);
 
-  // Remote federation nodes curate against their OWN project registry, never
-  // this machine's: same-named local paths must not absorb remote sessions and
-  // remote threads must group under their real remote project directories.
   const remoteProjectsByPath = useMemo(() => {
     const m = new Map<string, Project>();
     for (const p of remoteProjects) {
@@ -575,21 +531,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return set;
   }, [activeCalls]);
 
-  // Threads demanding human attention: pending approvals, active or
-  // awaiting mesh-call partners. Shared by the row filter and machine counts.
   const attentionThreadIds = useMemo(
     () => new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]),
     [pendingCallThreadIds, callPartnerByThread],
   );
 
-  // Apply node scoping first, then filter mode. Keep:
-  // - all managed workspaces (backed by thread_events),
-  // - all online / locked / active-call / pending-approval / selected sessions,
-  // - offline external sessions ONLY when they have a readable transcript on disk
-  //   (filters out disconnected empty MCP/hook ghost shells with zero content).
-  // Unimported passive remote observed sessions never auto-flood the machine's
-  // workspace: they surface only when opened or demanding human attention, and
-  // are otherwise reachable via the on-demand archive import flow.
   const scopedThreads = useMemo(() => {
     const meaningful = threads.filter((t) =>
       isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds }),
@@ -617,10 +563,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return matching.filter((t) => t.remote_node_id === nodeFilter);
   }, [threads, activeThreadId, nodeFilter, needle, attentionThreadIds, isLocalHostLabel]);
 
-  // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
-  // that need attention or are currently open/live right at the top. Delegated
-  // workers stay quiet here unless they genuinely need a human (pending
-  // approval / awaiting call) — monitoring lives in the Live Mesh Graph.
   const liveInboxThreads = useMemo(() => {
     const items = scopedThreads.filter(
       (t) =>
@@ -658,10 +600,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     });
   }, [scopedThreads, callPartnerByThread, pendingCallThreadIds]);
 
-  // Strict Host -> Directory -> Session hierarchy. Device identity is the
-  // federation node id for remote-aggregated threads (same-name hosts on
-  // different nodes never merge), while locally-labeled hosts — including the
-  // legacy `localhost` rows — all group under this machine.
   const hostTree = useMemo(() => {
     const hosts = new Map<
       string,
@@ -710,7 +648,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       return hostEntry;
     };
 
-    // Ensure registered local projects show up even before their first workspace is created
     if (!needle && nodeFilter === "local") {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
@@ -737,8 +674,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
-    // Populate registered projects of the active remote federation computer so users can
-    // launch remote sessions directly even when that machine currently has 0 active threads.
     if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjects.length > 0) {
       const nodeMeta = federationNodes.find((n) => n.node_id === nodeFilter);
       const nodeKey = `node:${nodeFilter}`;
@@ -768,9 +703,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
 
     for (const thread of scopedThreads) {
-      // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
-      // project folders — they are monitored in the Live Mesh Graph and only
-      // become reachable here when the user explicitly opens one.
       if (thread.origin === "delegated" && thread.id !== activeThreadId) {
         continue;
       }
@@ -783,11 +715,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         hostProjectsByPath.get(rawDirPath) ??
         hostProjectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
-      // Curated mode keeps both machines clean: local Zone 2 only lists
-      // explicitly selected project directories, and federation remotes only
-      // list the projects registered on that node (passively scanned CLI
-      // sessions and uncurated noise directories stop leaking in). Direct
-      // `host:` machines carry no project registry on this console.
       const hostHasCuratedRegistry =
         hostEntry.key === "local" || (isFederationHost && remoteProjects.length > 0);
       if (curatedProjectsOnly && hostHasCuratedRegistry) {
@@ -831,8 +758,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       d.threads.some((t) => isThreadLocked(t) || isServerOnline(t) || t.id === activeThreadId);
 
     for (const host of ordered) {
-      // Drop empty non-Git auto-registered directories; keep curated user projects
-      // and real Git repositories even when empty so users can launch or import.
       const sortedDirs = Array.from(host.dirs.values())
         .filter(
           (dir) =>
@@ -844,7 +769,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           ...dir,
           threads: sortThreadRows(dir.threads),
         }));
-      // Disambiguate folders sharing the same leaf name (e.g. two nested `app` dirs).
       const nameFreq = new Map<string, number>();
       for (const dir of sortedDirs) {
         nameFreq.set(dir.dirName, (nameFreq.get(dir.dirName) ?? 0) + 1);
@@ -882,12 +806,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     curatedProjectsOnly,
   ]);
 
-  // Popover counts reflect what each machine's workspace actually shows after
-  // curation (passive noise hidden), never the raw aggregator cache size. The
-  // active node reads the live registry prop; other federated nodes fall back
-  // to their cached remote workspace so badge counts stay stable across
-  // switches instead of flipping between strict and lenient. Direct `host:`
-  // machines display their own thread counts and never consult this map.
   const visibleThreadCountByMachine = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of threads) {
@@ -1001,7 +919,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       className={`cfx-sidebar cfx-skin-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
-        {/* Top Header */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3.5">
           <span className="text-[13px] font-semibold tracking-tight text-ink">工作区</span>
           <button
@@ -1051,9 +968,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           </div>
         )}
 
-        {/* Dual-Zone Sidebar Body: Flat Live Inbox + Denoised Project Tree */}
         <div className="flex-1 space-y-2 overflow-y-auto overscroll-contain px-1.5 py-2">
-          {/* ZONE 1: Flat Live / Attention Inbox (zero tree nesting) */}
           {liveInboxThreads.length > 0 && (
             <section
               data-testid="sidebar-live-inbox"
@@ -1074,7 +989,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </section>
           )}
 
-          {/* ZONE 2: Machine Switcher Pill (Option B) + Project Workspaces Tree */}
           <div className="flex items-center justify-between gap-1.5 px-1">
             <button
               ref={machineTriggerRef}

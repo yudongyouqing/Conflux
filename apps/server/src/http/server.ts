@@ -65,44 +65,21 @@ export interface HttpServerOptions {
   port?: number;
   scope?: Scope;
   overrideDataDir?: string;
-  /** Override static web dist root (defaults to CONFLUX_WEB_DIST or apps/web/dist). */
   webDist?: string;
-  /**
-   * Register OpenAPI / Swagger UI (`/docs`). Defaults to disabled in desktop
-   * shell launches (`CONFLUX_DESKTOP=1`) unless `CONFLUX_ENABLE_DOCS=1`, saving
-   * cold-start latency and keeping Swagger UI static assets out of the desktop bundle.
-   */
   enableDocs?: boolean;
   threadManagerOptions?: ThreadManagerOptions;
   micaBridgeOptions?: MicaBridgeOptions;
-  /**
-   * Local multi-runtime session discovery. Disabled by default so tests never
-   * touch the developer's real CLI homes; the `conflux serve` entry opts in.
-   */
   discoveryOptions?: Partial<DiscoveryOptions>;
-  /**
-   * Peer-to-peer federation aggregation over LAN / Tailscale. Disabled by
-   * default; tests inject explicit peer URLs, `conflux serve` enables real
-   * Tailscale-based auto-discovery.
-   */
   federationOptions?: {
     enabled?: boolean;
     probeIntervalMs?: number;
     manualPeers?: string[];
-    /** Shared federation secret persisted into settings on startup. */
     secret?: string;
     useTailscaleDetector?: boolean;
     fetchImpl?: typeof fetch;
   };
-  /** Override user home directory for local skill discovery/management (used by tests). */
   skillsHomeDir?: string;
-  /** Override user home directory for global plugin discovery; falls back to skillsHomeDir. */
   pluginsHomeDir?: string;
-  /**
-   * Extension Host (isolated executable-plugin worker). Auto-sync activates
-   * eligible plugins on startup; only the user-facing serve entry opts in so
-   * tests never fork workers unintentionally.
-   */
   extensionHostOptions?: {
     autoSync?: boolean;
     crashBackoffMs?: number;
@@ -148,13 +125,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
 
   const app = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024 });
 
-  // Tool System: the owning server mints the process-shared registry so /tools
-  // routes and /mcp Streamable HTTP sessions execute through one gateway.
   const toolRegistry = createToolRegistry(db);
   setToolRegistry(toolRegistry);
 
-  // Plugin System: encrypted settings store + isolated Extension Host worker
-  // bridging activated executable plugins into the tool registry.
   const pluginSecrets = new PluginSecretsStore(config.dataDir);
   const extensionHost = new ExtensionHost({
     db,
@@ -195,7 +168,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     }
     setDiscoveryCoordinator(db, discovery);
   }
-  // Exposed for integration tests that need to drive scans deterministically.
   (app as FastifyInstance & { confluxDiscovery?: DiscoveryCoordinator }).confluxDiscovery =
     discovery;
 
@@ -205,8 +177,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       ? { probeIntervalMs: opts.federationOptions.probeIntervalMs }
       : {}),
     ...(opts.federationOptions?.fetchImpl ? { fetchImpl: opts.federationOptions.fetchImpl } : {}),
-    // Tailscale probing spawns a real CLI: only the user-facing serve entry
-    // opts in; tests inject explicit peer URLs instead.
     ...(opts.federationOptions?.useTailscaleDetector ? { detector: getSharedTailscaleDetector() } : {}),
   });
   if (opts.federationOptions?.enabled || opts.federationOptions?.secret !== undefined) {
@@ -236,7 +206,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
-    // Kill the extension host worker before its sdk handlers lose the db.
     await extensionHost.dispose();
     federation.stop();
     setFederationAggregator(db, null);
@@ -244,10 +213,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     setDiscoveryCoordinator(db, null);
     if (getThreadManager() === threadManager) setThreadManager(null);
     if (getToolRegistry() === toolRegistry) setToolRegistry(null);
-    // Stop THIS server's bridge only: a co-hosted server's bridge must keep
-    // running (the registry is keyed per-DB for exactly that reason).
     await stopMicaBridge(db);
-    // Release the parked Claude spare process with everything else it holds.
     await disposePrewarmedClaude();
     await threadManager.shutdown();
     stopWalCheckpoint(db);
@@ -291,8 +257,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       prefix: "/",
       decorateReply: false,
       setHeaders(reply, filePath) {
-        // Prevent WebView2 and browsers from holding stale SPA entrypoints
-        // across rebuilds while leaving content-hashed /assets/* cacheable.
         if (UNHASHED_WEB_ENTRY_RE.test(filePath)) {
           reply.header("Cache-Control", "no-store, must-revalidate");
         }
@@ -303,8 +267,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   const ctx = createServerContext(db, {
     dataDir: config.dataDir,
     port,
-    // The owning manager travels with the context so every route file talks
-    // to THIS server's executor even when several servers share a process.
     threadManager,
     toolRegistry,
   });
@@ -338,8 +300,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerMcpHttpRoutes(app, ctx);
   registerMeshRoutes(app, ctx);
   registerMicaTerminalRoutes(app, ctx);
-  // The owning manager is passed explicitly: the module-global manager slot
-  // cannot disambiguate two servers living in one process (tests, tooling).
   registerFederationRoutes(app, ctx, { threadManager });
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
   const pluginsHomeDir = opts.pluginsHomeDir ?? opts.skillsHomeDir;
@@ -349,8 +309,6 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     secrets: pluginSecrets,
     toolRegistry,
   });
-  // The registry travels explicitly: two servers in one process (tests) must
-  // never route /tools through the other server's gateway.
   registerToolRoutes(app, ctx, { toolRegistry });
   registerAppearanceRoutes(app, ctx);
 
@@ -361,26 +319,16 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     throw err;
   }
 
-  // Start background scanners/probes only after Fastify plugins and the HTTP
-  // socket are live, so heavy initial CLI-home scans never trip plugin timeouts
-  // or delay first-byte readiness.
   if (discovery.opts.enabled) {
     discovery.start();
   }
   if (opts.federationOptions?.enabled) {
     federation.start();
   }
-  // Pre-warm CLI probe cache asynchronously after the HTTP socket is live
-  // when running as an interactive server (tests leave discovery disabled).
   if (discovery.opts.enabled) {
     void probeLocalClisAsync(db);
-    // Park a spare Claude CLI process so the next session skips spawn and MCP
-    // handshakes. Strictly test-disabled and never blocking: a refusal or an
-    // old CLI lands at debug level, startup has already succeeded by now.
     void prewarmClaudeIdleProcess({ executable: resolveRuntimeExecutable(db, "claude") }).catch(() => {});
   }
-  // Activate eligible executable plugins (builtin github tool etc.) once the
-  // socket is live; failures land in plugin_states.last_error, never fatal.
   if (opts.extensionHostOptions?.autoSync) {
     void extensionHost.syncAll().catch((err) => {
       logger.warn({ err }, "extension host startup sync failed");

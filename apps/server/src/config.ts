@@ -5,21 +5,12 @@ import { existsSync, mkdirSync } from "fs";
 export type Scope = "project" | "global";
 
 export interface Config {
-  /** Root directory that contains conflux-v2.db (and WAL/SHM siblings). */
   dataDir: string;
-  /** Absolute path to the v2 SQLite database file (physically isolated from v1 data.db). */
   dbPath: string;
-  /** Effective scope used to resolve dataDir. */
   scope: Scope;
 }
 
-/**
- * Resolve the shared Conflux data directory without creating it:
- *   1. Explicit `override` argument
- *   2. `CONFLUX_HOME` env var
- *   3. Project-scoped `.muiltchat` (when scope !== "global")
- *   4. `~/.muiltchat` (global default)
- */
+// Resolve the shared Conflux data directory without creating it:
 export function resolveDataHome(opts: {
   override?: string;
   scope?: Scope;
@@ -58,7 +49,6 @@ export function resolveConfig(scope: Scope = "global", override?: string): Confi
   };
 }
 
-/** Default HTTP server settings. */
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 9527;
 

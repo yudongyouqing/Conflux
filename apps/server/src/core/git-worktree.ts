@@ -46,12 +46,6 @@ let cachedGhBin: string | null | undefined = undefined;
 
 export function resolveGhBinary(override?: string | null): string | null {
   const explicit = override?.trim() || process.env.GH_PATH?.trim();
-  // An explicit path that exists on disk wins without a subprocess probe.
-  // When it does not exist, fall through to candidate discovery instead of
-  // returning the dead path — a bare command name (e.g. "gh" on PATH) is
-  // probed like any other candidate so PATH lookups keep working. Discovery
-  // with an explicit value never reads the shared cache (writes still go
-  // through), so a stale negative result can never starve the probe.
   if (explicit && existsSync(explicit)) return explicit;
   if (!explicit && cachedGhBin !== undefined) return cachedGhBin;
   const defaults =
@@ -64,15 +58,13 @@ export function resolveGhBinary(override?: string | null): string | null {
       execFileSync(bin, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
       cachedGhBin = bin;
       return cachedGhBin;
-    } catch {
-      // try next candidate
-    }
+    } catch { /* ignore */ }
   }
   cachedGhBin = null;
   return null;
 }
 
-/** Resolve a runnable git binary, supporting Windows hosts where git is not on PowerShell PATH. */
+// Resolve a runnable git binary, supporting Windows hosts where git is not on PowerShell PATH.
 export function resolveGitBinary(): string {
   if (cachedGitBin) return cachedGitBin;
   const envPath = process.env.GIT_PATH?.trim();
@@ -89,9 +81,7 @@ export function resolveGitBinary(): string {
       execFileSync(bin, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 3000 });
       cachedGitBin = bin;
       return cachedGitBin;
-    } catch {
-      // try next candidate
-    }
+    } catch { /* ignore */ }
   }
   cachedGitBin = "git";
   return cachedGitBin;
@@ -103,14 +93,7 @@ interface SubprocessResult {
   stderr: string;
 }
 
-/**
- * Async execFile with the exact semantics the old `execFileSync` calls had:
- * no shell, `windowsHide`, utf8 stdout/stderr, `timeout` (kill + error), and
- * `maxBuffer` enforcement. `input` (the stdin patch for `git apply`) is piped
- * through `child.stdin`; an EPIPE from a child that exits before reading is
- * swallowed on the stream so the exec callback's real exit error surfaces
- * instead of an unhandled stream error.
- */
+// Async execFile with the exact semantics the old `execFileSync` calls had:
 function execFileP(
   cmd: string,
   args: string[],
@@ -155,9 +138,6 @@ function execFileP(
       },
     );
     if (opts.input !== undefined && child.stdin) {
-      // A fast-exiting child (bad patch) closes stdin before the write lands;
-      // the exec callback still reports the nonzero exit, so the EPIPE is
-      // expected — anything else gets logged, never silently discarded.
       child.stdin.on("error", (err) => {
         if ((err as NodeJS.ErrnoException).code !== "EPIPE") {
           logger.warn({ err, cmd }, "git stdin write failed; relying on exit status");
@@ -194,18 +174,12 @@ async function runGit(
   }
 }
 
-/** Normalize a filesystem path for consistent comparison (case-insensitive on Windows). */
+// Normalize a filesystem path for consistent comparison (case-insensitive on Windows).
 export function normalizePathKey(dir: string): string {
   const resolved = resolve(dir).replace(/[\\/]+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-// ---- isGitRepo short-TTL cache ----
-// `git rev-parse` probes fire on nearly every Git route and on each agent-turn
-// checkpoint; a 5s cache keyed by the normalized directory removes the repeat
-// subprocesses. Entries are only trusted while the directory's own `.git`
-// entry signature (kind + mtime) still matches, so `git init` after a negative
-// check or `.git` deletion after a positive one forces an immediate re-probe.
 const GIT_REPO_CACHE_TTL_MS = 5_000;
 const GIT_REPO_CACHE_MAX_ENTRIES = 500;
 
@@ -227,9 +201,6 @@ function gitEntryStamp(dir: string): string | null {
 }
 
 function cacheGitRepo(key: string, isRepo: boolean, stamp: string | null): void {
-  // Concurrent probes of the same dir can resolve out of order (e.g. a timed
-  // out probe finishing last): never let a stale answer overwrite a fresher
-  // one that landed inside the TTL window.
   const existing = gitRepoCache.get(key);
   if (existing && Date.now() - existing.at < GIT_REPO_CACHE_TTL_MS) return;
   if (gitRepoCache.size >= GIT_REPO_CACHE_MAX_ENTRIES && !gitRepoCache.has(key)) {
@@ -239,14 +210,12 @@ function cacheGitRepo(key: string, isRepo: boolean, stamp: string | null): void 
   gitRepoCache.set(key, { at: Date.now(), isRepo, gitStamp: stamp });
 }
 
-/** Drop cached repo probes (tests mutate directories between assertions). */
+// Drop cached repo probes (tests mutate directories between assertions).
 export function clearIsGitRepoCache(): void {
   gitRepoCache.clear();
 }
 
 export async function isGitRepo(dir: string): Promise<boolean> {
-  // A missing directory is never cached: it can appear (with `.git`) at any
-  // moment, and a `null` stamp would then match the stale negative entry.
   if (!existsSync(dir)) {
     gitRepoCache.delete(normalizePathKey(dir));
     return false;
@@ -270,9 +239,6 @@ export async function getGitTopLevel(dir: string): Promise<string | null> {
 }
 
 export async function getCurrentBranch(dir: string): Promise<string | null> {
-  // No isGitRepo pre-probe here: callers that verified the repo already hold
-  // the cached answer, and in a non-repo `rev-parse` simply fails (allowFailure)
-  // and returns null — one subprocess instead of two in the common path.
   const res = await runGit(dir, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true });
   if (!res.ok) return null;
   const name = res.stdout.trim();
@@ -326,28 +292,12 @@ export interface CreatedWorktree {
 
 const MAX_CUSTOM_BRANCH_NAME_LENGTH = 120;
 
-/**
- * Trim and collapse whitespace to hyphens — the exact normalization applied to
- * user-supplied worktree branch names before they reach `git worktree add -b`.
- * `apps/web/src/git-branch.ts` mirrors this function and the validator below;
- * keep both copies rule-for-rule identical.
- */
+// Trim and collapse whitespace to hyphens — the exact normalization applied to
 export function normalizeGitBranchName(raw: string): string {
   return raw.trim().replace(/\s+/g, "-");
 }
 
-/**
- * Validate a custom worktree branch name in pure JS against Git's
- * `check-ref-format --branch` rules (probed against real git): rejects
- * option-like leading `-`, invalid ref syntax (`..`, `//`, `@{`, `~`, `^`,
- * `:`, `?`, `*`, `[`, `\`, control chars), dot/`.lock` edge cases, reserved
- * names (`HEAD`, bare `@`), and the confusing `refs/` prefix — before any git
- * subprocess is spawned, so users get a clean Chinese 400 instead of raw git
- * stderr. Per-segment trailing dots are also rejected: `git check-ref-format`
- * accepts them, but Windows cannot create the ref directory (`refs/heads/a./b`)
- * and `git worktree add` would fail with raw English stderr. Returns null when
- * valid; otherwise a short user-facing reason.
- */
+// Validate a custom worktree branch name in pure JS against Git's
 export function validateGitBranchName(raw: string): string | null {
   const name = normalizeGitBranchName(raw);
   if (!name) return "分支名不能为空";
@@ -376,20 +326,13 @@ export function validateGitBranchName(raw: string): string | null {
   return null;
 }
 
-/**
- * Create an isolated git worktree under `<projectRoot>/.conflux-worktrees/<slug>`
- * on branch `conflux/<slug>` from HEAD, excluding `.conflux-worktrees/` via
- * `.git/info/exclude` so the repository's `.gitignore` stays untouched.
- */
+// Create an isolated git worktree under `<projectRoot>/.conflux-worktrees/<slug>`
 export async function createWorktree(
   projectRoot: string,
   nameHint: string,
   customBranchName?: string | null,
 ): Promise<CreatedWorktree> {
   const customName = customBranchName?.trim();
-  // Validate before spawning any git subprocess: a leading-dash or malformed
-  // name would otherwise be parsed as a `git worktree add` option or surface
-  // as raw English git stderr in the UI, and could poison `worktree_branch`.
   if (customName) {
     const issue = validateGitBranchName(customName);
     if (issue) {
@@ -425,7 +368,6 @@ export async function createWorktree(
   return { worktreePath, branch, baseBranch };
 }
 
-// Copy tracked diffs and untracked files from sourceDir into a fresh worktree without mutating sourceDir.
 export async function carryUncommittedChanges(
   sourceDir: string,
   worktreePath: string,
@@ -467,10 +409,7 @@ export async function carryUncommittedChanges(
   return carried;
 }
 
-/**
- * PR checkout mode: fetch an existing GitHub PR into a dedicated worktree
- * under `.conflux-worktrees/pr-<number>` and return its branch & PR URL.
- */
+// PR checkout mode: fetch an existing GitHub PR into a dedicated worktree
 export async function checkoutPrWorktree(
   projectRoot: string,
   prNumberInput: number | string,
@@ -509,10 +448,6 @@ export async function checkoutPrWorktree(
         if (parsed.baseRefName) baseBranch = parsed.baseRefName;
         if (parsed.url) prUrl = parsed.url;
         if (parsed.headRefName) {
-          // The PR author (forge side) controls this name, and it is stored as
-          // `worktree_branch` for later bare-argv use by push / gh. Keep
-          // option-like or malformed refnames out of the column; the worktree
-          // itself always sits on the locally generated fetchBranch anyway.
           if (validateGitBranchName(parsed.headRefName) === null) {
             localBranch = parsed.headRefName;
           } else {
@@ -522,9 +457,7 @@ export async function checkoutPrWorktree(
             );
           }
         }
-      } catch {
-        // fallback to pr-<num>
-      }
+      } catch { /* ignore */ }
     }
   }
 
@@ -589,7 +522,6 @@ export async function stageGitFiles(
   } else {
     const res = await runGit(workdir, ["reset", "HEAD", "--", ...safePaths], { allowFailure: true });
     if (!res.ok) {
-      // Unborn HEAD fallback
       await runGit(workdir, ["rm", "--cached", "--", ...safePaths], { allowFailure: true });
     }
   }
@@ -624,7 +556,7 @@ function assertSafeHunkPatch(workdir: string, rawPatch: string): string {
   return body;
 }
 
-/** Stage or unstage a single unified diff hunk patch against the Git index. */
+// Stage or unstage a single unified diff hunk patch against the Git index.
 export async function stageGitHunk(
   workdir: string,
   patch: string,
@@ -649,14 +581,12 @@ export async function stageGitHunk(
   };
 }
 
-/** Revert a single unified diff hunk from the working tree. */
+// Revert a single unified diff hunk from the working tree.
 export async function revertGitHunk(workdir: string, patch: string): Promise<GitActionResult> {
   if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
   }
   const body = assertSafeHunkPatch(workdir, patch);
-  // Try reversing both index & working tree first (handles staged hunks cleanly),
-  // then fall back to working-tree-only reverse for unstaged hunks.
   let res = await runGit(workdir, ["apply", "--reverse", "--index", "--unidiff-zero", "-"], {
     allowFailure: true,
     input: body,
@@ -680,7 +610,7 @@ export async function revertGitHunk(workdir: string, patch: string): Promise<Git
   };
 }
 
-/** Discard working-tree & staged modifications for a single file (or remove untracked file). */
+// Discard working-tree & staged modifications for a single file (or remove untracked file).
 export async function revertGitFile(workdir: string, relPath: string): Promise<GitActionResult> {
   if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("当前目录不是 Git 仓库"), { statusCode: 400 });
@@ -727,7 +657,6 @@ export async function commitGitChanges(workdir: string, message: string): Promis
   }
   const stagedCheck = await runGit(workdir, ["diff", "--cached", "--quiet"], { allowFailure: true });
   if (stagedCheck.ok) {
-    // Nothing explicitly staged yet — stage all workspace changes except .conflux-worktrees
     const status = await getGitStatus(workdir);
     if (!status.dirty) {
       return { ok: false, commit_sha: null, message: "工作区没有可提交的改动" };
@@ -926,7 +855,6 @@ export async function getGitStatus(
   });
   const uncommittedFiles = statusRes.ok ? parsePorcelainStatus(statusRes.stdout) : [];
 
-  // Enrich with numstat additions/deletions for tracked changes + untracked line counts.
   const numstatRes = await runGit(workdir, ["-c", "core.quotepath=false", "diff", "HEAD", "--numstat"], {
     allowFailure: true,
   });
@@ -1094,14 +1022,6 @@ export async function getGitDiff(
     const root = resolve(workdir);
     const resolvedTarget = resolve(root, targetPath);
     const rel = relative(root, resolvedTarget);
-    // Absolute-path rejection is load-bearing: on Windows, relative() across
-    // drives returns the absolute target (e.g. D:\secret.txt) which does not
-    // start with "..". Null bytes and Windows-style raw fragments are refused
-    // up front on every host; verified symlink escapes are rejected the same
-    // way; a missing path is allowed through so tracked-file deletions still
-    // diff. An unverifiable realpath (I/O hiccup, delete race) does NOT throw
-    // here — the tracked diff still serves, and the untracked preview
-    // fallback below refuses to read unverified filesystem state.
     if (
       isUnsafePathFragment(targetPath) ||
       isRelativeEscape(rel) ||
@@ -1181,11 +1101,7 @@ export async function getGitDiff(
   };
 }
 
-/**
- * Merge a worktree branch cleanly back into the project's base branch.
- * Refuses if the main working tree has uncommitted changes; on merge conflict
- * automatically runs `git merge --abort` and returns the conflicted file list.
- */
+// Merge a worktree branch cleanly back into the project's base branch.
 export async function mergeWorktreeBack(
   projectRoot: string,
   worktreePath: string,
@@ -1195,7 +1111,6 @@ export async function mergeWorktreeBack(
   if (!(await isGitRepo(projectRoot))) {
     throw Object.assign(new Error("项目目录不是 Git 仓库"), { statusCode: 400 });
   }
-  // Auto-commit uncommitted worktree changes onto the worktree branch so nothing is lost.
   const wtStatus = await getGitStatus(worktreePath);
   if (wtStatus.dirty) {
     await runGit(worktreePath, ["add", "-A"]);
@@ -1297,10 +1212,7 @@ async function runGh(
   }
 }
 
-/**
- * Lightweight PR creation: auto-commit worktree changes if dirty,
- * push branch to origin, and delegate PR lookup/creation to local `gh` CLI.
- */
+// Lightweight PR creation: auto-commit worktree changes if dirty,
 export async function createWorktreePr(
   worktreePath: string,
   worktreeBranch: string,
@@ -1360,9 +1272,7 @@ export async function createWorktreePr(
           message: `已推送最新提交并更新已有 PR`,
         };
       }
-    } catch {
-      // fall through to creation
-    }
+    } catch { /* ignore */ }
   }
 
   const createArgs = ["pr", "create", "--base", baseBranch, "--head", worktreeBranch];
@@ -1413,7 +1323,7 @@ function normalizeCheckStatus(raw: Record<string, unknown>): PrCheckItem["status
   return "pending";
 }
 
-/** Use the checkout remote even when gh has selected an upstream fork as its default. */
+// Use the checkout remote even when gh has selected an upstream fork as its default.
 async function originArgs(workdir: string): Promise<string[]> {
   const remote = await runGit(workdir, ["remote", "get-url", "origin"], { allowFailure: true });
   const match = remote.stdout.trim().match(/(?:https?:\/\/|ssh:\/\/|^)(?:[^/@]+@)?([\w.-]+)[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?$/i);
@@ -1433,11 +1343,7 @@ export async function listGitPrs(workdir: string, limit: number, number?: number
   return number ? [data] : data;
 }
 
-/**
- * Full PR Detail inspection via local `gh`: fetches PR metadata, CI checks
- * (`statusCheckRollup`), and review/issue comments so the user can review checks
- * and send comments directly to the active Agent with one click.
- */
+// Full PR Detail inspection via local `gh`: fetches PR metadata, CI checks
 export async function getPrDetail(
   workdir: string,
   branchOverride?: string | null,
@@ -1512,7 +1418,6 @@ export async function getPrDetail(
     }));
 
     const comments: PrReviewComment[] = [];
-    // Inline diff review comments via gh api (best-effort)
     const inlineRes = await runGh(workdir, ghBin, [
       "api",
       `repos/${new URL(data.url).pathname.split("/").slice(1, 3).join("/")}/pulls/${data.number}/comments`,
@@ -1543,9 +1448,7 @@ export async function getPrDetail(
             });
           }
         }
-      } catch {
-        // ignore inline comment parse error
-      }
+      } catch { /* ignore */ }
     }
 
     for (const r of data.reviews ?? []) {
@@ -1655,13 +1558,6 @@ export async function cleanupWorktree(
   }
 }
 
-/**
- * Refusal thrown when a destructive worktree operation targets a dirty tree
- * without an explicit `force`. Carries the machine-readable `WORKTREE_DIRTY`
- * code plus the dirty file count (null when dirtiness could not be verified)
- * so HTTP routes can answer with a structured 409 instead of the generic
- * conflict body — both shapes expose the same force escape hatch in the UI.
- */
 export class WorktreeDirtyError extends Error {
   readonly statusCode = 409;
   readonly code = "WORKTREE_DIRTY";
@@ -1678,16 +1574,7 @@ export class WorktreeDirtyError extends Error {
   }
 }
 
-/**
- * Count uncommitted files (staged, unstaged, untracked; `.conflux-worktrees/`
- * excluded) in a working directory. Fails CLOSED: when the directory exists
- * but `git status` cannot run (stale index.lock, corrupted index, dubious
- * ownership, non-repo), it throws `WorktreeDirtyError` with a null count
- * instead of reporting 0 — crashed-git states correlate with exactly the dirty
- * trees this guard exists to protect, so an unverifiable worktree must never
- * be treated as clean. A missing directory has nothing left to protect and
- * reports 0.
- */
+// Count uncommitted files (staged, unstaged, untracked; `.conflux-worktrees/`
 export async function countWorktreeDirtyFiles(workdir: string): Promise<number> {
   if (!existsSync(workdir)) return 0;
   const res = await runGit(workdir, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"], {
@@ -1708,11 +1595,7 @@ export interface CheckpointSnapshot {
   commitSha: string;
 }
 
-/**
- * Create an invisible Git snapshot of the entire working tree (tracked + untracked)
- * using a throwaway GIT_INDEX_FILE. Leaves the user's staging area, HEAD, git log,
- * and git stash 100% untouched.
- */
+// Create an invisible Git snapshot of the entire working tree (tracked + untracked)
 export async function createInvisibleCheckpoint(
   workdir: string,
   threadId: string,
@@ -1726,7 +1609,6 @@ export async function createInvisibleCheckpoint(
   const tempIndex = join(tmpdir(), `conflux-idx-${randomUUID()}.index`);
   const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
   try {
-    // Seed temporary index from HEAD, then capture full working tree minus .conflux-worktrees.
     await runGit(workdir, ["read-tree", headSha], { env });
     await runGit(workdir, ["add", "-A", "--", ".", ":!.conflux-worktrees"], { env, allowFailure: true });
     const treeRes = await runGit(workdir, ["write-tree"], { env });
@@ -1762,11 +1644,7 @@ export async function createInvisibleCheckpoint(
   }
 }
 
-/**
- * Restore a working directory exactly to a previously captured invisible checkpoint,
- * removing untracked files added after the checkpoint while preserving `.git` and
- * `.conflux-worktrees/` and leaving `HEAD` / `git log` / `git stash` untouched.
- */
+// Restore a working directory exactly to a previously captured invisible checkpoint,
 export async function rollbackToCheckpoint(workdir: string, refName: string): Promise<void> {
   if (!(await isGitRepo(workdir))) {
     throw Object.assign(new Error("工作目录不是 Git 仓库，无法回滚快照"), { statusCode: 400 });
@@ -1778,7 +1656,6 @@ export async function rollbackToCheckpoint(workdir: string, refName: string): Pr
   const snapCommit = verify.stdout.trim();
   const snapTree = (await runGit(workdir, ["rev-parse", `${snapCommit}^{tree}`])).stdout.trim();
 
-  // Compute files present now (excluding .conflux-worktrees) vs files in the snapshot tree.
   const statusNow = await getGitStatus(workdir);
   const currentUntracked = statusNow.files
     .filter((f) => f.status === "untracked")
@@ -1792,7 +1669,6 @@ export async function rollbackToCheckpoint(workdir: string, refName: string): Pr
       .filter(Boolean),
   );
 
-  // Remove untracked files created after the checkpoint.
   for (const relPath of currentUntracked) {
     if (!snapFiles.has(relPath)) {
       const full = resolve(workdir, relPath);
@@ -1803,7 +1679,6 @@ export async function rollbackToCheckpoint(workdir: string, refName: string): Pr
     }
   }
 
-  // Restore snapshot files into working tree using a temporary index so the user's real index stays clean.
   const tempIndex = join(tmpdir(), `conflux-restore-${randomUUID()}.index`);
   const env = { ...process.env, GIT_INDEX_FILE: tempIndex };
   try {
@@ -1813,7 +1688,6 @@ export async function rollbackToCheckpoint(workdir: string, refName: string): Pr
     rmSync(tempIndex, { force: true });
   }
 
-  // Remove tracked files that did not exist in the snapshot tree.
   const trackedNow = (await runGit(workdir, ["ls-files"])).stdout
     .split(/\r?\n/)
     .map((s) => s.trim())
@@ -1829,7 +1703,7 @@ export async function rollbackToCheckpoint(workdir: string, refName: string): Pr
   }
 }
 
-/** Delete all internal checkpoint refs created for a thread. */
+// Delete all internal checkpoint refs created for a thread.
 export async function deleteThreadCheckpoints(workdir: string, threadId: string): Promise<number> {
   if (!(await isGitRepo(workdir))) return 0;
   const safeThread = threadId.replace(/[^A-Za-z0-9._-]/g, "_");

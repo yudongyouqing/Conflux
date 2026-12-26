@@ -42,7 +42,6 @@ export interface CommandPaletteProps {
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
   onToggleTheme: () => void;
-  /** Safe Mode Reset: unmount plugin theme CSS and restore the default theme. */
   onResetThemeSafeMode: () => void;
 }
 
@@ -97,9 +96,6 @@ export function CommandPalette({
   const listRef = useRef<HTMLDivElement | null>(null);
   const mac = useMemo(() => isMacPlatform(), []);
   const modKey = mac ? "⌘" : "Ctrl+";
-  // Plugin commands load with a plain fetch while the palette is open (the
-  // palette intentionally stays react-query-free: several tests render it
-  // without a QueryClientProvider and idle traffic stays zero).
   const [pluginCommands, setPluginCommands] = useState<PluginCommandInfo[]>([]);
   useEffect(() => {
     if (!open) return;
@@ -132,9 +128,6 @@ export function CommandPalette({
     return () => window.clearTimeout(id);
   }, [open]);
 
-  // Cross-session SQLite FTS5 content search when query >= 2 chars. Each run
-  // owns an AbortController so a superseded keystroke (or closing the palette)
-  // tears down its in-flight HTTP request instead of only ignoring the result.
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 2) {
@@ -150,7 +143,6 @@ export function CommandPalette({
           if (!cancelled) setFtsHits(res.hits ?? []);
         })
         .catch((err: unknown) => {
-          // Aborts are expected on supersede/close; real failures get a hint.
           if (err instanceof DOMException && err.name === "AbortError") return;
           if (!cancelled) {
             setFtsHits([]);
@@ -225,7 +217,6 @@ export function CommandPalette({
       }
     }
 
-    // Commands contributed by enabled executable plugins.
     for (const command of pluginCommands) {
       items.push({
         id: `plugin-command-${command.plugin_id}-${command.name}`,
@@ -460,7 +451,6 @@ export function CommandPalette({
     activeEl?.scrollIntoView({ block: "nearest" });
   }, [open, selectedIndex]);
 
-  // Group filtered items preserving order
   const groups: Array<{ name: PaletteItem["group"]; items: Array<{ item: PaletteItem; flatIdx: number }> }> = [];
   filtered.forEach((item, flatIdx) => {
     let g = groups.find((entry) => entry.name === item.group);
@@ -480,7 +470,6 @@ export function CommandPalette({
       ariaLabel="命令面板"
       panelClassName="flex max-h-[70vh] w-full max-w-[540px] flex-col overflow-hidden rounded-xl"
     >
-        {/* Search Input */}
         <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
           <Search className="h-4 w-4 shrink-0 text-ink-faint" />
           <input
@@ -497,7 +486,6 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        {/* Results */}
         <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1.5">
           {groups.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-ink-faint">
@@ -565,7 +553,6 @@ export function CommandPalette({
           )}
         </div>
 
-        {/* Footer Hints */}
         <div className="flex items-center justify-between border-t border-line bg-paper/70 px-3.5 py-1.5 text-2xs text-ink-faint">
           <div className="flex min-w-0 items-center gap-3">
             {commandNotice ? (

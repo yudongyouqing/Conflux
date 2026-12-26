@@ -99,9 +99,7 @@ function notifyMessageWaiters(msg: Message): void {
   for (const resolve of listeners) {
     try {
       resolve(msg);
-    } catch {
-      // ignore waiter errors
-    }
+    } catch { /* ignore */ }
   }
 }
 
@@ -173,12 +171,7 @@ function displayNameFor(db: DB, id: string): string {
   return getThread(db, id)?.name ?? id.slice(0, 8);
 }
 
-/**
- * Autonomous cross-agent loop guardrail:
- *  - Human (`web-console`) initiates at hop 0 and is exempt from cooldown.
- *  - Agent-to-agent calls inherit upstream trace_id + hop depth + 1, capped at `max_autonomous_hops` (default 5).
- *  - Repeated calls between the exact same pair within `pair_cooldown_ms` are blocked with 429.
- */
+// Autonomous cross-agent loop guardrail:
 export function enforceAutonomousGuardrails(
   db: DB,
   fromThread: string,
@@ -363,11 +356,7 @@ async function dispatchToManagedIfApplicable(
   };
 }
 
-/**
- * Send a cross-thread question, enforce autonomous loop guardrails + target
- * incoming-call policy (auto / ask / dnd — never blocking outbound calls),
- * update the live communication graph edge, broadcast SSE, and dispatch.
- */
+// Send a cross-thread question, enforce autonomous loop guardrails + target
 export async function askThread(
   db: DB,
   input: {
@@ -396,10 +385,6 @@ export async function askThread(
     throw Object.assign(new Error("question is required"), { statusCode: 400 });
   }
 
-  // Cross-machine federation target (`remote::<nodeId>::<rawThreadId>`):
-  // enforce local loop guardrails, forward to the owning peer, and persist a
-  // local mirrored message + edge so `/graph`, `/mesh/calls`, and `ask_peer`
-  // waiters track the live cross-machine dataflow uniformly.
   if (input.to_thread.startsWith("remote::")) {
     const parsedRemote = parseRemoteThreadId(input.to_thread);
     if (!parsedRemote) {
@@ -553,7 +538,6 @@ export async function askThread(
     throw Object.assign(new Error(`target thread not found: ${input.to_thread}`), { statusCode: 404 });
   }
 
-  // Incoming-call policy governs incoming peer calls only; outbound calls are never blocked.
   if (input.from_thread !== WEB_CONSOLE_ID && target.incoming_call_mode === "dnd") {
     throw Object.assign(
       new Error(`节点「${target.name}」当前处于免打扰（DND）状态，已拒绝来电`),
@@ -652,10 +636,7 @@ export async function askThread(
   };
 }
 
-/**
- * Sync an incoming remote `peer.message` SSE update back onto the local
- * mirrored message & edge row, waking any `ask_peer(wait_seconds)` caller.
- */
+// Sync an incoming remote `peer.message` SSE update back onto the local
 export function syncMirroredRemoteMessage(
   db: DB,
   remoteNodeId: string,
@@ -731,10 +712,7 @@ export function syncMirroredRemoteMessage(
   return updated;
 }
 
-/**
- * Record an orchestrator -> remote delegated worker edge + initial message so
- * `/graph` immediately links the local caller to the remote delegated worker.
- */
+// Record an orchestrator -> remote delegated worker edge + initial message so
 export function recordRemoteDelegationEdge(
   db: DB,
   input: {
@@ -790,11 +768,6 @@ export function recordRemoteDelegationEdge(
     thread_id: input.to_thread,
     payload: { phase: "asked", message: msg },
   });
-  // The remote worker's terminal signal can win the race against this local
-  // insert (a fast remote turn settles while the create-response is still in
-  // flight): consume the aggregator's buffered verdict so the fresh edge can
-  // never strand as permanently pending. The optional call keeps older
-  // aggregator shapes (and test seams) that predate the verdict buffer.
   const verdict = getFederationAggregator(db)?.takeRemoteDelegationVerdict?.(input.to_thread);
   if (verdict) {
     terminalizeRemoteDelegationMessages(db, input.to_thread, {
@@ -805,32 +778,16 @@ export function recordRemoteDelegationEdge(
   return msg;
 }
 
-/**
- * Terminal outcome of a remote delegation edge — the contract between the
- * federation aggregator (which produces verdicts from remote lifecycle
- * signals) and `terminalizeRemoteDelegationMessages` (which persists them).
- */
 export type RemoteDelegationStatus = "replied" | "failed" | "cancelled";
 
-/** Concise fallback reply for a remote delegation edge that settles without a worker summary. */
+// Concise fallback reply for a remote delegation edge that settles without a worker summary.
 function remoteDelegationFallbackReply(status: RemoteDelegationStatus): string {
   if (status === "failed") return "远程委派任务失败：未知错误";
   if (status === "cancelled") return "远程委派任务已取消";
   return "（远程委派任务完成，无文本输出）";
 }
 
-/**
- * Terminalize the local `pending`/`seen` remote delegation edges pointing at
- * `toThread` (`remote::<node>::<worker>`) once that remote worker completed,
- * stopped, or failed. Matches ONLY message rows created by
- * `recordRemoteDelegationEdge` (`remote_node_id` set, `remote_message_id`
- * NULL, `del_*` trace), so regular cross-machine `ask_peer` mirrors — which
- * carry the peer's own message id and settle via `syncMirroredRemoteMessage`
- * — and any already-terminal row are never touched. A failed outcome persists
- * as `replied` with a failure summary, exactly like the local
- * `terminalizeDelegationMessage` flow (`failed` is not a legal MessageStatus
- * anywhere in the UI).
- */
+// Terminalize the local `pending`/`seen` remote delegation edges pointing at
 export function terminalizeRemoteDelegationMessages(
   db: DB,
   toThread: string,
@@ -955,8 +912,6 @@ export async function hangupCallAsync(
   if (existing.remote_node_id && existing.remote_message_id != null) {
     const aggregator = getFederationAggregator(db);
     if (aggregator) {
-      // Best-effort remote cancellation: even if the peer is already offline,
-      // cancel locally so the user can always clear a stuck cross-machine call.
       await aggregator
         .forwardMeshCallAction(existing.remote_node_id, existing.remote_message_id, "hangup", reason)
         .catch(() => {});
@@ -975,9 +930,6 @@ export function hangupCall(db: DB, messageId: number, reason = "已由用户手�
     `UPDATE messages SET status = 'cancelled', reply = COALESCE(reply, ?), replied_at = ? WHERE id = ?`,
   ).run(reason, nowIso(), messageId);
   const updated = getMessage(db, messageId)!;
-  // The call can never complete now: fail room tasks still linked to this
-  // message (they would otherwise hang as pending/running forever), and a
-  // later turn completion can no longer resurrect them (audit F7-06).
   failRoomTasksForMessage(db, messageId, `呼叫已挂断：${reason}`);
   notifyMessageWaiters(updated);
   const target = getThread(db, updated.to_session);
@@ -1001,9 +953,6 @@ export function replyMessage(
   if (existing.to_session !== replierThreadId && replierThreadId !== WEB_CONSOLE_ID) {
     throw Object.assign(new Error("not the addressee of this message"), { statusCode: 403 });
   }
-  // Only pending/seen calls are replyable (audit F7-02): a call parked in
-  // awaiting_approval must go through human approval first, and a cancelled or
-  // already-replied call can never be flipped back to replied by a late write.
   const res = db
     .prepare(
       `UPDATE messages SET reply = ?, status = 'replied', replied_at = ?
@@ -1024,8 +973,6 @@ export function replyMessage(
       });
     }
     if (status === "replied") {
-      // Most often a retry whose first response was lost: point the caller at
-      // verification instead of implying their reply never landed.
       throw Object.assign(
         new Error("call was already replied; fetch the message to verify before retrying"),
         { statusCode: 409 },
@@ -1055,11 +1002,7 @@ export function replyMessage(
   return updated;
 }
 
-/**
- * Mark a message-linked managed turn as replied, wake any synchronous waiters,
- * and broadcast `peer.message` so local UI and remote federation peers receive
- * the reply immediately.
- */
+// Mark a message-linked managed turn as replied, wake any synchronous waiters,
 export function completeLinkedMessageReply(
   db: DB,
   messageId: number,

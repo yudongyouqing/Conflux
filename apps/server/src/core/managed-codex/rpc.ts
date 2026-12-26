@@ -1,28 +1,15 @@
-/**
- * JSONL JSON-RPC framing and request correlation for the Codex app-server
- * stdio transport. One ManagedRpcConnection owns ONE process stream; a
- * reconnect builds a new connection (new generation, fresh id space), so
- * bytes left over on a dead stream can never settle a new connection's
- * promises. All limits are per connection: frame size, in-flight requests,
- * and the per-request timeout default.
- */
-
 export const RPC_DEFAULT_TIMEOUT_MS = 30_000;
 export const RPC_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const RPC_MAX_IN_FLIGHT = 128;
 
 export interface RpcTransport {
-  /** Send one serialized frame to the peer. */
   write(frame: string): void;
-  /** Tear the transport down (used when the connection fails hard). */
   close(): void;
 }
 
 export interface RpcHandlers {
   onNotification?(method: string, params: unknown): void;
-  /** Server-initiated request (e.g. approvals) awaiting respond(). */
   onServerRequest?(id: number | string, method: string, params: unknown): void;
-  /** Malformed line/frame; the connection stays usable unless it failed hard. */
   onProtocolError?(message: string): void;
 }
 
@@ -69,7 +56,6 @@ export class RpcInFlightLimitError extends Error {
   }
 }
 
-/** A JSON-RPC error response from the peer, surfaced as a rejected request. */
 export class RpcRemoteError extends Error {
   readonly code: number;
   readonly data: unknown;
@@ -97,7 +83,6 @@ function detachAbort(entry: PendingEntry): void {
 let generationCounter = 0;
 
 export class ManagedRpcConnection {
-  /** Monotonic per-process generation; tags callbacks to this connection. */
   readonly generation: number = ++generationCounter;
 
   private readonly transport: RpcTransport;
@@ -119,7 +104,7 @@ export class ManagedRpcConnection {
     this.maxInFlight = options.maxInFlight ?? RPC_MAX_IN_FLIGHT;
   }
 
-  /** Send a client request; resolves with the peer's `result`. */
+  // Send a client request; resolves with the peer's `result`.
   request<T = unknown>(method: string, params?: unknown, options: RequestOptions = {}): Promise<T> {
     if (this.closed) return Promise.reject(new RpcClosedError());
     if (options.signal?.aborted) {
@@ -169,7 +154,7 @@ export class ManagedRpcConnection {
     });
   }
 
-  /** Send a JSON-RPC 2.0 notification (no id, no response expected). */
+  // Send a JSON-RPC 2.0 notification (no id, no response expected).
   notify(method: string, params?: unknown): void {
     if (this.closed) return;
     this.transport.write(
@@ -177,24 +162,22 @@ export class ManagedRpcConnection {
     );
   }
 
-  /** Answer a server-initiated request with a result object. */
+  // Answer a server-initiated request with a result object.
   respond(id: number | string, result: unknown): void {
     if (this.closed) return;
     this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
   }
 
-  /** Reject a server-initiated request with a standard JSON-RPC 2.0 error frame. */
+  // Reject a server-initiated request with a standard JSON-RPC 2.0 error frame.
   respondError(id: number | string, code: number, message: string, data?: unknown): void {
     if (this.closed) return;
     const error = data !== undefined ? { code, message, data } : { code, message };
     try {
       this.transport.write(JSON.stringify({ jsonrpc: "2.0", id, error }) + "\n");
-    } catch {
-      // Peer stdin already closed while refusing an unsolicited request.
-    }
+    } catch { /* ignore */ }
   }
 
-  /** Feed raw bytes from the peer's stdout. */
+  // Feed raw bytes from the peer's stdout.
   handleChunk(chunk: string | Buffer): void {
     if (this.closed) return;
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -220,7 +203,7 @@ export class ManagedRpcConnection {
     return Buffer.byteLength(text, "utf8") > this.maxFrameBytes;
   }
 
-  /** The peer's stdout ended without more bytes. */
+  // The peer's stdout ended without more bytes.
   handleEnd(): void {
     if (this.closed) return;
     if (this.buffer.trim().length > 0) {
@@ -257,8 +240,6 @@ export class ManagedRpcConnection {
     };
     if (typeof frame.method === "string") {
       if (frame.id === undefined || frame.id === null) {
-        // Unknown notification methods are future protocol surface — record
-        // and continue rather than dying on version skew.
         this.handlers.onNotification?.(frame.method, frame.params);
       } else {
         this.handlers.onServerRequest?.(frame.id as number | string, frame.method, frame.params);
@@ -271,7 +252,7 @@ export class ManagedRpcConnection {
     }
     const id = frame.id as number;
     const entry = this.pending.get(id);
-    if (!entry) return; // late response after timeout/abort — nothing to do
+    if (!entry) return;
     this.pending.delete(id);
     if (entry.timer) clearTimeout(entry.timer);
     detachAbort(entry);
@@ -284,7 +265,7 @@ export class ManagedRpcConnection {
     }
   }
 
-  /** Close the connection, rejecting every pending request. Idempotent. */
+  // Close the connection, rejecting every pending request. Idempotent.
   close(reason?: Error): void {
     this.failAll(reason ?? new RpcClosedError());
   }
