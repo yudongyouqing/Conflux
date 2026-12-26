@@ -242,6 +242,44 @@ body {
   overflow: visible;
 }
 
+.cfx-overview-drawer {
+  width: 0;
+  opacity: 0;
+  overflow: hidden;
+  border-left: 1px solid transparent;
+  transition:
+    width 160ms var(--ease-spring),
+    opacity 120ms ease-out,
+    border-color 140ms ease-out;
+}
+.cfx-overview-drawer[data-open="true"] {
+  width: clamp(260px, 28vw, 312px);
+  opacity: 1;
+  border-left-color: rgb(var(--tk-line-strong) / 0.7);
+  transition:
+    width 220ms var(--ease-spring),
+    opacity 180ms ease-out,
+    border-color 180ms ease-out;
+}
+html[data-theme="dark"] .cfx-overview-drawer[data-open="true"] {
+  border-left-color: rgb(var(--tk-line));
+}
+.cfx-overview-drawer-inner {
+  min-width: 240px;
+  transform: translateX(12px);
+  opacity: 0;
+  transition:
+    transform 160ms var(--ease-spring),
+    opacity 120ms ease-out;
+}
+.cfx-overview-drawer[data-open="true"] > .cfx-overview-drawer-inner {
+  transform: translateX(0);
+  opacity: 1;
+  transition:
+    transform 220ms var(--ease-spring),
+    opacity 180ms ease-out;
+}
+
 .cfx-split-right {
   width: 0;
   opacity: 0;
@@ -709,6 +747,12 @@ html.cfx-theme-switching *::after {
   }
   .cfx-sidebar-inner {
     width: 100%;
+  }
+  .cfx-overview-drawer[data-open="true"] {
+    width: clamp(220px, 44vw, 296px);
+  }
+  .cfx-overview-drawer-inner {
+    min-width: 0;
   }
   .cfx-split-right[data-open="true"] {
     position: fixed;

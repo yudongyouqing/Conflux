@@ -491,6 +491,13 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
       assert.ok(view.getByTestId("overview-popover-btn"));
     });
 
+    // Split toggle is icon-only (no "分屏" text), Overview toggle has no numeric badge,
+    // and header folder/branch is visible before split opens.
+    assert.equal(view.getByTestId("split-toggle-btn").textContent?.trim(), "");
+    assert.ok(view.getByTestId("split-toggle-btn").getAttribute("aria-label"));
+    assert.equal(view.getByTestId("overview-popover-btn").textContent?.trim(), "概览");
+    assert.ok(view.getByTestId("header-branch"));
+
     // Single-row chrome: no Row-2 tool strip or per-tab split buttons; right overview panel starts closed.
     assert.equal(view.queryByTestId("workspace-tool-row"), null);
     assert.equal(view.queryByTestId("top-tab-pop-term"), null);
@@ -504,19 +511,31 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     assert.equal(view.queryByTestId("rail-home-btn"), null);
     assert.equal(view.queryByTestId("rail-history-btn"), null);
 
-    // Floating compact Overview popover (AGY Image 2): opens below top-right toggle and lists PRs + tools.
+    // Docked right-side Overview drawer: opens as a flex sibling next to chat pane (never floating over it)
+    // and omits numeric count/diff badges.
     fireEvent.click(view.getByTestId("overview-popover-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("workspace-overview-popover"));
+      assert.equal(view.getByTestId("workspace-overview-drawer").getAttribute("data-open"), "true");
       assert.match(view.getByTestId("workspace-overview-popover").textContent ?? "", /#512/);
     });
-    // Dock straight into full Overview panel (AGY Image 1) from popover header
+    assert.equal(
+      view.getByTestId("workspace-chat-pane").parentElement,
+      view.getByTestId("workspace-overview-drawer").parentElement,
+      "Overview drawer must be a flex sibling of the chat pane so it squeezes chat left instead of occluding it",
+    );
+    assert.equal(view.queryByTestId("overview-review-line-stats"), null);
+    assert.doesNotMatch(view.getByTestId("workspace-overview-popover").textContent ?? "", /\+12|-4/);
+    // Dock straight into full Overview panel (AGY Image 1) from drawer header
     fireEvent.click(view.getByTestId("overview-popover-dock-btn"));
     await waitFor(() => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "true");
       assert.ok(view.getByTestId("workspace-overview-pane"));
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "true");
+    // Opening split panel hides low-density header folder/branch and Overview workdir/branch footer.
+    assert.equal(view.queryByTestId("header-branch"), null);
+    assert.doesNotMatch(view.getByTestId("workspace-overview-pane").textContent ?? "", /\/Users\/dev\/code\/Conflux/);
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "side");
     // Dynamic browser-style tab bar: only open tabs appear + `+` button to add new Overview tabs (no fixed tool strip).
     assert.ok(view.getByTestId("split-tab-overview"));
@@ -581,6 +600,7 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
       assert.equal(view.getByTestId("workspace-split-right").getAttribute("data-open"), "false");
     });
     assert.equal(view.getByTestId("split-toggle-btn").getAttribute("aria-pressed"), "false");
+    assert.ok(view.getByTestId("header-branch"), "header folder/branch returns once split view closes");
     assert.equal(dom.window.localStorage.getItem("conflux.tool-dock-mode"), "top");
   });
 
@@ -1152,11 +1172,13 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
       assert.ok(view.getByTestId("workspace-top-tabstrip").textContent?.includes("AGY Parity Session"));
     });
 
-    // 1. Open Side Panel via Ctrl+Shift+B and check Overview +add -del stats, Customize Sections, and Stop Task
+    // 1. Open Side Panel via Ctrl+Shift+B and check Overview omits diff/count badges, supports Customize Sections, and Stop Task
     fireEvent.keyDown(window, { key: "B", ctrlKey: true, shiftKey: true });
     await waitFor(() => {
       assert.ok(view.getByTestId("workspace-overview-pane"));
-      assert.match(view.getByTestId("overview-review-line-stats").textContent ?? "", /\+12.*-4/);
+      assert.equal(view.queryByTestId("overview-review-line-stats"), null);
+      assert.doesNotMatch(view.getByTestId("workspace-overview-pane").textContent ?? "", /\+12|-4/);
+      assert.equal(view.queryByTestId("header-branch"), null);
       assert.ok(view.getByTestId("overview-section-pulls"));
       assert.ok(view.getByTestId("overview-stop-task-task-bg-1"));
     });
@@ -1475,6 +1497,8 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     assert.equal(popover.textContent?.includes("#515"), false);
     assert.equal(popover.textContent?.includes("#516"), false);
     assert.equal(popover.textContent?.includes("src/file-5.ts"), false);
+    assert.equal(view.getByTestId("overview-popover-pulls-see-all-btn").textContent?.trim(), "See all");
+    assert.equal(view.getByTestId("overview-popover-files-see-all-btn").textContent?.trim(), "See all");
     fireEvent.click(view.getByTestId("overview-popover-pulls-see-all-btn"));
     await waitFor(() => {
       assert.ok(popover.textContent?.includes("#515"));
@@ -1489,6 +1513,7 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     const pane = view.getByTestId("workspace-overview-pane");
     await waitFor(() => assert.ok(pane.textContent?.includes("#514")));
     assert.equal(pane.textContent?.includes("#515"), false);
+    assert.equal(view.getByTestId("overview-pulls-see-all-btn").textContent?.trim(), "See all");
     fireEvent.click(view.getByTestId("overview-pulls-see-all-btn"));
     await waitFor(() => {
       assert.ok(pane.textContent?.includes("#515"));
@@ -1780,5 +1805,133 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     });
     assert.equal((strip.textContent ?? "").includes("Codex"), false);
     assert.equal(view.getByTestId("header-source-tag").querySelector("svg, img"), null);
+  });
+
+  it("strips numeric counts on Overview/PR/Diff chrome, docks Overview drawer, and hides split folder/branch metadata", async () => {
+    const project = makeProject();
+    const thread = makeThread({
+      id: "thr-chrome",
+      name: "Chrome Polish Session",
+      worktree_branch: "feat/633-polish",
+      workdir: "/Users/dev/code/Conflux",
+    });
+    const tree: WorkspaceTreeResponse = {
+      projects: [project],
+      threads: [thread],
+      rooms: [],
+      workflows: [],
+      pending_approvals: [],
+      cli_probes: [],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/workspace/tree")) return jsonRes(tree);
+      if (url.includes("/system/network")) {
+        return jsonRes({
+          hostname: "mac-local",
+          addresses: ["127.0.0.1"],
+          preferred_ip: "127.0.0.1",
+          port: 9527,
+          mcp_http_url: "http://127.0.0.1:9527/mcp",
+          hub_url: "http://127.0.0.1:9527",
+        });
+      }
+      if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/git/status")) {
+        return jsonRes({
+          branch: "feat/633-polish",
+          base_branch: "dev",
+          worktree_path: null,
+          dirty: true,
+          total_additions: 42,
+          total_deletions: 7,
+          files: [{ path: "apps/web/src/App.tsx", status: "modified", staged: false, additions: 42, deletions: 7 }],
+          is_git_repo: true,
+        });
+      }
+      if (url.includes("/git/diff")) {
+        return jsonRes({
+          diff: "diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx\n--- a/apps/web/src/App.tsx\n+++ b/apps/web/src/App.tsx\n@@ -1 +1 @@\n-old\n+new\n",
+        });
+      }
+      if (url.includes("/git/pr")) {
+        return jsonRes({
+          pr: {
+            number: 633,
+            title: "Polish split chrome",
+            state: "OPEN",
+            url: "https://github.com/example/repo/pull/633",
+            is_draft: false,
+            checks: [{ name: "web-tests", status: "pass" }],
+            comments: [{ id: "c1", author: "reviewer", body: "lgtm", createdAt: "2026-12-26T00:00:00Z" }],
+          },
+        });
+      }
+      if (url.includes("/git/pulls")) {
+        return jsonRes({
+          pulls: [
+            {
+              number: 633,
+              title: "Polish split chrome",
+              state: "OPEN",
+              url: "https://github.com/example/repo/pull/633",
+            },
+          ],
+          more: false,
+        });
+      }
+      if (url.includes("/threads/thr-chrome/events")) return jsonRes({ events: [] });
+      if (url.includes("/threads/thr-chrome")) {
+        return jsonRes({ thread, runs: [], pending_approvals: [], checkpoints: [], queued_run_ids: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(withQueryClient(React.createElement(App)));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("header-open-pr"));
+      assert.ok(view.getByTestId("header-branch"));
+    });
+
+    // Header PR pill has no numeric PR ID, Overview has no count, Split toggle is icon-only.
+    assert.equal(view.getByTestId("header-open-pr").textContent?.trim(), "PR");
+    assert.equal(view.getByTestId("overview-popover-btn").textContent?.trim(), "概览");
+    assert.equal(view.getByTestId("split-toggle-btn").textContent?.trim(), "");
+
+    // Open docked Overview drawer -> Escape & close button both dismiss it.
+    fireEvent.click(view.getByTestId("overview-popover-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("workspace-overview-popover")));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => assert.equal(view.queryByTestId("workspace-overview-popover"), null));
+
+    fireEvent.click(view.getByTestId("overview-popover-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("workspace-overview-popover")));
+    fireEvent.click(view.getByTestId("overview-popover-close-btn"));
+    await waitFor(() => assert.equal(view.queryByTestId("workspace-overview-popover"), null));
+
+    // Open Review tab directly via header PR pill -> split opens, header folder/branch & PR pill hide,
+    // git tab & review toolbar omit numeric diff/PR counts.
+    fireEvent.click(view.getByTestId("header-open-pr"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("split-tab-git"));
+      assert.ok(view.getByTestId("git-pr-trigger"));
+    });
+    assert.equal(view.queryByTestId("header-branch"), null);
+    assert.equal(view.queryByTestId("header-open-pr"), null);
+    assert.doesNotMatch(view.getByTestId("split-tab-git").textContent ?? "", /\+42|-7/);
+    assert.equal(view.getByTestId("git-pr-trigger").textContent?.trim(), "PR");
+    assert.doesNotMatch(view.getByTestId("workspace-git-pane").textContent ?? "", /1 文件/);
+
+    // Switch to Terminal tab in split layout -> terminal header omits workdir path.
+    fireEvent.click(view.getByTestId("panel-new-tab-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("overview-open-term-btn")));
+    fireEvent.click(view.getByTestId("overview-open-term-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("workspace-terminal-pane")));
+    const termHeader = view.getByTestId("workspace-terminal-pane").firstElementChild;
+    assert.doesNotMatch(termHeader?.textContent ?? "", /\/Users\/dev\/code\/Conflux/);
   });
 });

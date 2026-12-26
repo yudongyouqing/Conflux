@@ -441,7 +441,6 @@ export default function App() {
     );
   }, []);
   const [maximizedPromptBusy, setMaximizedPromptBusy] = useState(false);
-  const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -917,7 +916,6 @@ export default function App() {
     [qc],
   );
 
-  const changedCount = gitStatus.data?.files.length ?? 0;
   const diffTotals = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -1571,7 +1569,7 @@ export default function App() {
             {headerSource}
           </span>
         )}
-        {activeThread && (
+        {activeThread && !panelOpen && (
           <button
             type="button"
             data-testid="header-branch"
@@ -1586,15 +1584,16 @@ export default function App() {
             <span role="status" className="shrink-0">{copyStatus}</span>
           </button>
         )}
-        {headerPr && !activeIsRemote && (
+        {headerPr && !activeIsRemote && !panelOpen && (
           <button
             type="button"
             data-testid="header-open-pr"
-            title="打开 Git & PR 面板"
+            title={`PR #${headerPr} · 打开 Git & PR 面板`}
             className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
             onClick={() => openPanelToTab("git")}
           >
-            <GitPullRequest size={14} />PR #{headerPr}
+            <GitPullRequest size={14} />
+            <span>PR</span>
           </button>
         )}
       </div>
@@ -1637,11 +1636,10 @@ export default function App() {
 
             {!panelOpen && (
               <button
-                ref={overviewBtnRef}
                 type="button"
                 data-testid="overview-popover-btn"
                 aria-expanded={overviewPopoverOpen}
-                title={`切换 Overview 浮层 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
+                title={`切换概览面板 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
                 onClick={() => setOverviewPopoverOpen((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
                   overviewPopoverOpen
@@ -1651,9 +1649,6 @@ export default function App() {
               >
                 <Compass className="h-3.5 w-3.5" />
                 <span>概览</span>
-                {changedCount > 0 && (
-                  <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
-                )}
               </button>
             )}
 
@@ -1661,20 +1656,20 @@ export default function App() {
               type="button"
               data-testid="split-toggle-btn"
               aria-pressed={panelOpen}
+              aria-label={panelOpen ? "收起右侧面板" : "展开右侧分屏面板"}
               title={
                 panelOpen
                   ? `收起右侧面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
                   : `展开右侧分屏面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
               }
               onClick={() => handleTogglePanel()}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-full border text-2xs transition-colors ${
                 panelOpen
                   ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
                   : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
               }`}
             >
               <PanelRight className="h-3.5 w-3.5" />
-              <span>分屏</span>
             </button>
           </div>
         )}
@@ -1773,6 +1768,7 @@ export default function App() {
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
                   {/* LEFT PANE: Primary Chat Canvas */}
                   <div
+                    data-testid="workspace-chat-pane"
                     className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface ${
                       panelOpen && panelExpanded ? "hidden" : ""
                     }`}
@@ -1818,6 +1814,45 @@ export default function App() {
                       hidden={panelOpen && panelExpanded}
                     />
                   </div>
+
+                  {/* DOCKED RIGHT OVERVIEW DRAWER (squeezes chat pane to the left instead of occluding it) */}
+                  {!panelOpen && (
+                    <div
+                      data-testid="workspace-overview-drawer"
+                      data-open={overviewPopoverOpen ? "true" : "false"}
+                      className="cfx-overview-drawer flex shrink-0 flex-col bg-paper"
+                    >
+                      {overviewPopoverOpen && (
+                        <WorkspaceOverviewPopover
+                          open={overviewPopoverOpen}
+                          onClose={() => setOverviewPopoverOpen(false)}
+                          onOpenFullPanel={() => openPanelToTab("overview")}
+                          thread={activeThread}
+                          branch={headerBranch}
+                          ahead={gitStatus.data?.ahead}
+                          behind={gitStatus.data?.behind}
+                          isGitRepo={gitStatus.data?.is_git_repo}
+                          gitFiles={gitStatus.data?.files ?? []}
+                          totalAdditions={gitStatus.data?.total_additions}
+                          totalDeletions={gitStatus.data?.total_deletions}
+                          pr={prDetail.data?.pr}
+                          pulls={pullsQuery.data?.pulls}
+                          subagents={overviewSubagents}
+                          backgroundTasks={overviewBackgroundTasks}
+                          previewPortLabel={previewPortLabel}
+                          sectionPrefs={overviewSectionPrefs}
+                          onToggleSection={handleToggleOverviewSection}
+                          onSelectTool={(tool) => openPanelToTab(tool)}
+                          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+                          onSelectThread={handleEnterWorkspace}
+                          onOpenGraph={() => {
+                            setOverviewPopoverOpen(false);
+                            setScreen("graph");
+                          }}
+                        />
+                      )}
+                    </div>
+                  )}
 
                   {/* DRAGGABLE RESIZE HANDLE */}
                   {panelOpen && !panelExpanded && (
@@ -1866,8 +1901,6 @@ export default function App() {
                           const Icon = meta.icon;
                           const isActive = activeTab?.id === tab.id;
                           const isFirstOfKind = openTabs.findIndex((t) => t.kind === tab.kind) === idx;
-                          const addCount = gitStatus.data?.total_additions ?? 0;
-                          const delCount = gitStatus.data?.total_deletions ?? 0;
                           return (
                             <div
                               key={tab.id}
@@ -1884,12 +1917,6 @@ export default function App() {
                             >
                               <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
                               <span>{meta.label}</span>
-                              {tab.kind === "git" && (addCount > 0 || delCount > 0) && (
-                                <span className="inline-flex items-center gap-1 font-mono text-2xs">
-                                  {addCount > 0 && <span className="text-success">+{addCount}</span>}
-                                  {delCount > 0 && <span className="text-danger">-{delCount}</span>}
-                                </span>
-                              )}
                                 <button
                                   type="button"
                                   data-testid={`panel-tab-close-${tab.id}`}
@@ -2254,37 +2281,6 @@ export default function App() {
           />
         )}
       </Suspense>
-
-      {activeThread && screen === "workspace" && !panelOpen && (
-        <WorkspaceOverviewPopover
-          open={overviewPopoverOpen}
-          onClose={() => setOverviewPopoverOpen(false)}
-          anchorRef={overviewBtnRef}
-          onOpenFullPanel={() => openPanelToTab("overview")}
-          thread={activeThread}
-          branch={headerBranch}
-          ahead={gitStatus.data?.ahead}
-          behind={gitStatus.data?.behind}
-          isGitRepo={gitStatus.data?.is_git_repo}
-          gitFiles={gitStatus.data?.files ?? []}
-          totalAdditions={gitStatus.data?.total_additions}
-          totalDeletions={gitStatus.data?.total_deletions}
-          pr={prDetail.data?.pr}
-          pulls={pullsQuery.data?.pulls}
-          subagents={overviewSubagents}
-          backgroundTasks={overviewBackgroundTasks}
-          previewPortLabel={previewPortLabel}
-          sectionPrefs={overviewSectionPrefs}
-          onToggleSection={handleToggleOverviewSection}
-          onSelectTool={(tool) => openPanelToTab(tool)}
-          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
-          onSelectThread={handleEnterWorkspace}
-          onOpenGraph={() => {
-            setOverviewPopoverOpen(false);
-            setScreen("graph");
-          }}
-        />
-      )}
     </div>
   );
 }
