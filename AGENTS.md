@@ -6,6 +6,8 @@
 - **Explicit pushes**: Announce branch and commits in conversation before any push; never route around a permission denial.
 - **Tiered merge**: `docs`/`chore` PRs (no behavior change) may auto-merge when green; `feat`/`fix` PRs stay open for manual user merge.
 - Use `gh` CLI for PR operations. Initiate `dev -> main` PRs only with user confirmation. Delete merged local branches when done.
+- **Release versioning (`v<YY>.<date>.<build>`)**: All future releases use calendar-based tags `v<YY>.<MMDD>.<build>` (e.g., `v26.1227.1`; `package.json`, `Cargo.toml`, and `tauri.conf.json` use the SemVer-valid numeric form `<YY>.<date>.<build>` without leading zeros on segments, e.g. `26.1227.1` or `26.105.1` for Jan 5). Increment `<build>` from `1` for multiple releases on the same date.
+- **Release documentation sync**: Every new version release (`dev -> main` or version bump) MUST update the official VitePress site (`docs/`, including `docs/index.md`, `docs/en/index.md`, `docs/guide/**`, `docs/en/guide/**`, `docs/public/llms.txt`), bilingual READMEs (`README.md` / `docs/README.en.md`), `CHANGELOG.md`, and any other user-facing docs so documentation never lags behind shipped features — and verify `npm run docs:build` passes cleanly.
 - Maintain `AGENTS.md` and `CLAUDE.md` in parallel (English/Chinese).
 
 ## Pull Request Standards
