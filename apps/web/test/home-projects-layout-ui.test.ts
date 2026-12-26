@@ -185,7 +185,7 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
       assert.deepEqual(created, ["/Users/dev/code/new-repo"]);
     });
 
-    fireEvent.click(view.getByText("移出"));
+    fireEvent.click(view.getByRole("button", { name: "移出 Conflux" }));
     await waitFor(() => {
       assert.deepEqual(deleted, [7]);
     });
