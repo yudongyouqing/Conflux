@@ -9,7 +9,7 @@ import { resolveConfig, type Scope } from "../config.js";
 import { APP_VERSION } from "../version.js";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
 import { createToolRegistry, getToolRegistry, type ToolRegistry } from "../core/tools.js";
-import { ensureProjectForDir, findExistingProjectForDir } from "../core/projects.js";
+import { findExistingProjectForDir } from "../core/projects.js";
 import {
   getThread,
   heartbeatThread,
@@ -135,7 +135,9 @@ export async function ensureMcpThread(
     opts.force_remote === true || host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const rawDir = opts.project_dir?.trim() || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workdir = isRemoteHost ? rawDir : resolve(rawDir);
-  const project = isRemoteHost ? null : await ensureProjectForDir(db, workdir);
+  // External MCP/hook sessions attach only to projects the user already registered;
+  // never auto-mint junk project rows for ad-hoc directories or temporary worktrees.
+  const project = isRemoteHost ? null : findExistingProjectForDir(db, workdir);
   // Pane IDs address the Mica instance on this machine. Only stdio callers
   // that omit the option may inherit their own shell's environment.
   const paneId = isRemoteHost
