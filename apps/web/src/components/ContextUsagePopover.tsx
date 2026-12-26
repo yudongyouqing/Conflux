@@ -414,7 +414,9 @@ export function ContextUsagePopover({
         ref={triggerRef}
         type="button"
         data-testid="context-usage-pill"
+        data-tone={tone}
         aria-label="上下文用量"
+        title={percent !== null ? `上下文用量 ${Math.round(percent)}%` : "上下文用量"}
         aria-haspopup="dialog"
         aria-expanded={open}
         onMouseEnter={() => scheduleHoverOpen(true)}
@@ -436,9 +438,7 @@ export function ContextUsagePopover({
             setOpen(true);
           }
         }}
-        className={`inline-flex h-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
-          percent === null ? "w-7" : "gap-1 px-1.5"
-        } ${
+        className={`inline-flex h-7 w-7 items-center justify-center rounded-full text-2xs font-medium transition-colors ${
           open ? "bg-tile-active text-ink" : "text-ink-muted hover:bg-tile-hover hover:text-ink"
         }`}
       >
@@ -464,20 +464,6 @@ export function ContextUsagePopover({
             }
           />
         </svg>
-        {percent !== null && (
-          <span
-            data-testid="context-usage-percent"
-            className={`tabular-nums ${
-              tone === "danger"
-                ? "text-danger"
-                : tone === "warning"
-                  ? "text-warning"
-                  : "text-ink"
-            }`}
-          >
-            {Math.round(percent)}%
-          </span>
-        )}
       </button>
 
       <AnchoredPopover

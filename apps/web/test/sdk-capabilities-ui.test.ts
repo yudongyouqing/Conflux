@@ -577,7 +577,8 @@ describe("context usage gauge", () => {
       React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
       makeQc(),
     );
-    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    await waitFor(() => assert.match(view.getByTestId("context-usage-pill").getAttribute("title") ?? "", /34%/));
+    assert.equal(view.queryByTestId("context-usage-percent"), null, "no inline context number next to ring");
     assert.equal(Boolean(view.queryByTestId("runtime-mcp-pill")), false, "unsupported MCP status hides its pill");
 
     fireEvent.click(view.getByTestId("context-usage-pill"));
@@ -613,7 +614,8 @@ describe("context usage gauge", () => {
       React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
       makeQc(),
     );
-    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    await waitFor(() => assert.match(view.getByTestId("context-usage-pill").getAttribute("title") ?? "", /34%/));
+    assert.equal(view.queryByTestId("context-usage-percent"), null, "no inline context number next to ring");
     fireEvent.click(view.getByTestId("context-usage-pill"));
     const btn = screen.getByTestId("claude-reinitialize-btn") as HTMLButtonElement;
     assert.equal(btn.disabled, false);
@@ -694,7 +696,8 @@ describe("context usage gauge", () => {
       React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
       makeQc(),
     );
-    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "34%"));
+    await waitFor(() => assert.match(view.getByTestId("context-usage-pill").getAttribute("title") ?? "", /34%/));
+    assert.equal(view.queryByTestId("context-usage-percent"), null, "no inline context number next to ring");
     fireEvent.click(view.getByTestId("context-usage-pill"));
     const block = await waitFor(() => screen.getByTestId("context-account-block"));
     const text = block.textContent ?? "";
@@ -741,8 +744,9 @@ describe("context usage gauge", () => {
       React.createElement(AgentWorkbench, { ...workbenchProps, threadId: TID, allThreads: [makeThread()] }),
       makeQc(),
     );
-    await waitFor(() => assert.equal(view.getByTestId("context-usage-percent").textContent, "95%"));
-    assert.ok(view.getByTestId("context-usage-percent").className.includes("text-danger"));
+    await waitFor(() => assert.match(view.getByTestId("context-usage-pill").getAttribute("title") ?? "", /95%/));
+    assert.equal(view.getByTestId("context-usage-pill").getAttribute("data-tone"), "danger");
+    assert.equal(view.queryByTestId("context-usage-percent"), null);
     fireEvent.click(view.getByTestId("context-usage-pill"));
     fireEvent.click(screen.getByTestId("context-compact-btn"));
     await waitFor(() => assert.match(screen.getByTestId("context-usage-popover").textContent ?? "", /无法压缩：当前轮次正在执行中/));

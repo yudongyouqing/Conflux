@@ -11,6 +11,7 @@ interface AnchoredPopoverProps {
   placement?: "top" | "bottom";
   align?: "left" | "right";
   width?: number;
+  flush?: boolean;
 }
 
 const EXIT_MS = 120;
@@ -35,6 +36,7 @@ export function AnchoredPopover({
   placement = "top",
   align = "left",
   width = 300,
+  flush = false,
 }: AnchoredPopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -126,7 +128,9 @@ export function AnchoredPopover({
       data-testid={testId}
       data-placement={resolvedPlacement}
       style={motionStyle}
-      className={`cfx-glass-overlay fixed z-[70] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong/80 p-3.5 shadow-overlay ${
+      className={`cfx-glass-overlay fixed z-[70] overscroll-contain rounded-2xl border border-line-strong/80 shadow-overlay ${
+        flush ? "overflow-hidden p-0" : "overflow-y-auto p-3.5"
+      } ${
         exiting ? "cfx-popover-exit" : "cfx-popover-enter"
       }`}
     >

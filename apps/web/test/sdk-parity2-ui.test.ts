@@ -1086,7 +1086,8 @@ describe("Codex C1-C8 UI surfaces: Codex config popover & Guardian approval chip
       }),
       makeQc(),
     );
-    await waitFor(() => assert.equal(screen.getByTestId("context-usage-percent").textContent, "25%"));
+    await waitFor(() => assert.match(screen.getByTestId("context-usage-pill").getAttribute("title") ?? "", /25%/));
+    assert.equal(screen.queryByTestId("context-usage-percent"), null);
     fireEvent.click(screen.getByTestId("context-usage-pill"));
     const ctxText = screen.getByTestId("context-usage-popover").textContent ?? "";
     assert.match(ctxText, /上下文已用 25%/);

@@ -511,19 +511,14 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     assert.equal(view.queryByTestId("rail-home-btn"), null);
     assert.equal(view.queryByTestId("rail-history-btn"), null);
 
-    // Docked right-side Overview drawer: opens as a flex sibling next to chat pane (never floating over it)
+    // Floating card Overview popover: opens anchored below trigger without pushing chat,
     // and omits numeric count/diff badges.
     fireEvent.click(view.getByTestId("overview-popover-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("workspace-overview-popover"));
-      assert.equal(view.getByTestId("workspace-overview-drawer").getAttribute("data-open"), "true");
+      assert.equal(view.queryByTestId("workspace-overview-drawer"), null);
       assert.match(view.getByTestId("workspace-overview-popover").textContent ?? "", /#512/);
     });
-    assert.equal(
-      view.getByTestId("workspace-chat-pane").parentElement,
-      view.getByTestId("workspace-overview-drawer").parentElement,
-      "Overview drawer must be a flex sibling of the chat pane so it squeezes chat left instead of occluding it",
-    );
     assert.equal(view.queryByTestId("overview-review-line-stats"), null);
     assert.doesNotMatch(view.getByTestId("workspace-overview-popover").textContent ?? "", /\+12|-4/);
     // Dock straight into full Overview panel (AGY Image 1) from drawer header
@@ -1893,19 +1888,18 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
 
     const view = render(withQueryClient(React.createElement(App)));
     await waitFor(() => {
-      assert.ok(view.getByTestId("header-open-pr"));
       assert.ok(view.getByTestId("header-branch"));
     });
 
-    // Header PR pill has no numeric PR ID, Overview has no count, Split toggle is icon-only.
-    assert.equal(view.getByTestId("header-open-pr").textContent?.trim(), "PR");
+    // No redundant standalone PR pill in top header; Overview has no count; Split toggle is icon-only.
+    assert.equal(view.queryByTestId("header-open-pr"), null);
     assert.equal(view.getByTestId("overview-popover-btn").textContent?.trim(), "概览");
     assert.equal(view.getByTestId("split-toggle-btn").textContent?.trim(), "");
 
-    // Open docked Overview drawer -> Escape & close button both dismiss it.
+    // Open floating card Overview popover -> Escape & close button both dismiss it.
     fireEvent.click(view.getByTestId("overview-popover-btn"));
     await waitFor(() => assert.ok(view.getByTestId("workspace-overview-popover")));
-    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => assert.equal(view.queryByTestId("workspace-overview-popover"), null));
 
     fireEvent.click(view.getByTestId("overview-popover-btn"));
@@ -1913,15 +1907,16 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     fireEvent.click(view.getByTestId("overview-popover-close-btn"));
     await waitFor(() => assert.equal(view.queryByTestId("workspace-overview-popover"), null));
 
-    // Open Review tab directly via header PR pill -> split opens, header folder/branch & PR pill hide,
+    // Open Review tab via Overview card -> split opens, header folder/branch hides,
     // git tab & review toolbar omit numeric diff/PR counts.
-    fireEvent.click(view.getByTestId("header-open-pr"));
+    fireEvent.click(view.getByTestId("overview-popover-btn"));
+    await waitFor(() => assert.ok(view.getByTestId("overview-popover-review-btn")));
+    fireEvent.click(view.getByTestId("overview-popover-review-btn"));
     await waitFor(() => {
       assert.ok(view.getByTestId("split-tab-git"));
       assert.ok(view.getByTestId("git-pr-trigger"));
     });
     assert.equal(view.queryByTestId("header-branch"), null);
-    assert.equal(view.queryByTestId("header-open-pr"), null);
     assert.doesNotMatch(view.getByTestId("split-tab-git").textContent ?? "", /\+42|-7/);
     assert.equal(view.getByTestId("git-pr-trigger").textContent?.trim(), "PR");
     assert.doesNotMatch(view.getByTestId("workspace-git-pane").textContent ?? "", /1 文件/);
