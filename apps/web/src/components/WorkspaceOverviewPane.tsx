@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type {
   AgentThread,
   GitFileChange,
@@ -611,13 +611,15 @@ export function WorkspaceOverviewPane({
 
 export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProps {
   open: boolean;
+  anchorRef: RefObject<HTMLElement | null>;
   onClose: () => void;
   onOpenFullPanel: () => void;
 }
 
-// Docked Right-Side Compact Overview Panel:
+// Floating Card Overview Popover:
 export function WorkspaceOverviewPopover({
   open,
+  anchorRef,
   onClose,
   onOpenFullPanel,
   gitFiles,
@@ -638,15 +640,6 @@ export function WorkspaceOverviewPopover({
   const [pullsExpanded, setPullsExpanded] = useState(false);
   const [filesExpanded, setFilesExpanded] = useState(false);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
   const toggleSection = (id: OverviewSectionId) => {
     saveOverviewSectionPrefs({ ...sectionPrefs, [id]: !sectionPrefs[id] });
   };
@@ -657,12 +650,18 @@ export function WorkspaceOverviewPopover({
   };
 
   return (
-    <aside
-      data-testid="workspace-overview-popover"
-      aria-label="概览面板"
-      className="cfx-overview-drawer-inner flex min-h-0 flex-1 flex-col overflow-hidden bg-paper text-xs"
+    <AnchoredPopover
+      open={open}
+      onClose={onClose}
+      anchorRef={anchorRef}
+      ariaLabel="概览卡片"
+      testId="workspace-overview-popover"
+      placement="bottom"
+      align="right"
+      width={320}
+      flush
     >
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain divide-y divide-line/60">
+      <div className="flex max-h-[min(72vh,560px)] flex-col overflow-y-auto overscroll-contain divide-y divide-line/60 text-xs">
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
             <span className="text-xs font-medium text-ink-muted">概览</span>
@@ -896,6 +895,6 @@ export function WorkspaceOverviewPopover({
           </div>
         )}
       </div>
-    </aside>
+    </AnchoredPopover>
   );
 }

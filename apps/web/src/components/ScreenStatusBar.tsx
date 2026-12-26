@@ -8,9 +8,7 @@ import type {
 } from "@conflux/shared";
 import type { MainScreen } from "./ActivityRail";
 import {
-  contextUsageTone,
   formatResetCountdown,
-  formatTokenCount,
   rateLimitLabel,
 } from "./ContextUsagePopover";
 import { useSkillsInventory, useThreadAccount, useThreadContextUsage } from "../hooks";
@@ -131,40 +129,11 @@ export function ScreenStatusBar({
       </div>
     );
 
-    const contextText = usage
-      ? `${formatTokenCount(usage.total_tokens)}${
-          usage.context_window ? ` / ${formatTokenCount(usage.context_window)}` : ""
-        }`
-      : null;
-    const contextTone = contextUsageTone(usage?.percent_used ?? null);
     const quietLimits =
       accountEnabled && !accountQuery.isPending && fiveHour === null && sevenDay === null;
 
     right = (
       <div className="hidden items-center gap-3 sm:flex">
-        {contextText && (
-          <span
-            data-testid="statusbar-context-usage"
-            title={
-              usage?.percent_used != null
-                ? `上下文已用 ${Math.round(usage.percent_used)}%`
-                : "上下文用量"
-            }
-          >
-            context{" "}
-            <span
-              className={
-                contextTone === "danger"
-                  ? "text-danger"
-                  : contextTone === "warning"
-                    ? "text-warning"
-                    : ""
-              }
-            >
-              {contextText}
-            </span>
-          </span>
-        )}
         {(fiveHour || sevenDay) && (
           <span data-testid="statusbar-rate-limits" className="inline-flex items-center gap-3">
             {fiveHour && <RateLimitChip label="5h" limit={fiveHour} />}

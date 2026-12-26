@@ -6,7 +6,6 @@ import {
   Download,
   Folder,
   GitBranch,
-  GitPullRequest,
   Globe,
   Maximize2,
   Minimize2,
@@ -88,7 +87,6 @@ import {
 } from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
-import { sessionPr } from "./components/SessionRow";
 import { sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 import type { SettingsTab } from "./components/SettingsView";
@@ -404,6 +402,7 @@ export default function App() {
     return () => window.removeEventListener("resize", onResize);
   }, [dispatchPanel]);
   const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
+  const overviewTriggerRef = useRef<HTMLButtonElement>(null);
   const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
   );
@@ -1282,7 +1281,6 @@ export default function App() {
     ? sourceVariantTag(activeThread.source_variant) ??
       (activeThread.kind === "managed" || activeThread.source_variant === "conflux" ? "SDK" : null)
     : null;
-  const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
   const [headerRenaming, setHeaderRenaming] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState("");
@@ -1483,18 +1481,6 @@ export default function App() {
             <span role="status" className="shrink-0">{copyStatus}</span>
           </button>
         )}
-        {headerPr && !activeIsRemote && !panelOpen && (
-          <button
-            type="button"
-            data-testid="header-open-pr"
-            title={`PR #${headerPr} · 打开 Git & PR 面板`}
-            className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-            onClick={() => openPanelToTab("git")}
-          >
-            <GitPullRequest size={14} />
-            <span>PR</span>
-          </button>
-        )}
       </div>
 
       <div className="cfx-titlebar-no-drag flex shrink-0 items-center gap-2">
@@ -1534,10 +1520,11 @@ export default function App() {
 
             {!panelOpen && (
               <button
+                ref={overviewTriggerRef}
                 type="button"
                 data-testid="overview-popover-btn"
                 aria-expanded={overviewPopoverOpen}
-                title={`切换概览面板 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
+                title={`切换概览卡片 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
                 onClick={() => setOverviewPopoverOpen((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
                   overviewPopoverOpen
@@ -1706,41 +1693,34 @@ export default function App() {
                   </div>
 
                   {!panelOpen && (
-                    <div
-                      data-testid="workspace-overview-drawer"
-                      data-open={overviewPopoverOpen ? "true" : "false"}
-                      className="cfx-overview-drawer flex shrink-0 flex-col bg-paper"
-                    >
-                      {overviewPopoverOpen && (
-                        <WorkspaceOverviewPopover
-                          open={overviewPopoverOpen}
-                          onClose={() => setOverviewPopoverOpen(false)}
-                          onOpenFullPanel={() => openPanelToTab("overview")}
-                          thread={activeThread}
-                          branch={headerBranch}
-                          ahead={gitStatus.data?.ahead}
-                          behind={gitStatus.data?.behind}
-                          isGitRepo={gitStatus.data?.is_git_repo}
-                          gitFiles={gitStatus.data?.files ?? []}
-                          totalAdditions={gitStatus.data?.total_additions}
-                          totalDeletions={gitStatus.data?.total_deletions}
-                          pr={prDetail.data?.pr}
-                          pulls={pullsQuery.data?.pulls}
-                          subagents={overviewSubagents}
-                          backgroundTasks={overviewBackgroundTasks}
-                          previewPortLabel={previewPortLabel}
-                          sectionPrefs={overviewSectionPrefs}
-                          onToggleSection={handleToggleOverviewSection}
-                          onSelectTool={(tool) => openPanelToTab(tool)}
-                          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
-                          onSelectThread={handleEnterWorkspace}
-                          onOpenGraph={() => {
-                            setOverviewPopoverOpen(false);
-                            setScreen("graph");
-                          }}
-                        />
-                      )}
-                    </div>
+                    <WorkspaceOverviewPopover
+                      open={overviewPopoverOpen}
+                      anchorRef={overviewTriggerRef}
+                      onClose={() => setOverviewPopoverOpen(false)}
+                      onOpenFullPanel={() => openPanelToTab("overview")}
+                      thread={activeThread}
+                      branch={headerBranch}
+                      ahead={gitStatus.data?.ahead}
+                      behind={gitStatus.data?.behind}
+                      isGitRepo={gitStatus.data?.is_git_repo}
+                      gitFiles={gitStatus.data?.files ?? []}
+                      totalAdditions={gitStatus.data?.total_additions}
+                      totalDeletions={gitStatus.data?.total_deletions}
+                      pr={prDetail.data?.pr}
+                      pulls={pullsQuery.data?.pulls}
+                      subagents={overviewSubagents}
+                      backgroundTasks={overviewBackgroundTasks}
+                      previewPortLabel={previewPortLabel}
+                      sectionPrefs={overviewSectionPrefs}
+                      onToggleSection={handleToggleOverviewSection}
+                      onSelectTool={(tool) => openPanelToTab(tool)}
+                      onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+                      onSelectThread={handleEnterWorkspace}
+                      onOpenGraph={() => {
+                        setOverviewPopoverOpen(false);
+                        setScreen("graph");
+                      }}
+                    />
                   )}
 
                   {panelOpen && !panelExpanded && (

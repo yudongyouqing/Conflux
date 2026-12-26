@@ -497,27 +497,19 @@ describe("Per-screen status bar isolation", () => {
     });
   });
 
-  it("workspace statusbar surfaces compact context usage and 5h/7d quota percentages", async () => {
+  it("workspace statusbar omits inline context numbers and keeps 5h/7d quota percentages", async () => {
     mockFetch();
     const view = render(withQueryClient(React.createElement(App)));
 
-    await waitFor(() => {
-      assert.match(
-        view.getByTestId("statusbar-context-usage").textContent ?? "",
-        /68k \/ 200k/i,
-      );
-    });
     const limits = await waitFor(() => view.getByTestId("statusbar-rate-limits"));
+    assert.equal(view.queryByTestId("statusbar-context-usage"), null);
     const limitsText = limits.textContent ?? "";
     assert.match(limitsText, /5h 42%/);
     assert.match(limitsText, /7d 85%/);
-    // Warning window carries the tone color; reset countdown rides the title.
     const sevenDayChip = limits.querySelector(".text-warning");
     assert.ok(sevenDayChip, "7d 85% (allowed_warning) must render with the warning tone");
     assert.match(sevenDayChip.getAttribute("title") ?? "", /7 天限额 85%/);
     assert.match(sevenDayChip.getAttribute("title") ?? "", /后重置/);
-    const contextChip = view.getByTestId("statusbar-context-usage");
-    assert.match(contextChip.getAttribute("title") ?? "", /上下文已用 34%/);
   });
 
   it("threads without rate limits get one quiet factual chip instead of numbers", async () => {
