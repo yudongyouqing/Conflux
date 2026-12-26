@@ -165,14 +165,6 @@ export function GitReviewPane({
   const status = gitStatus.data;
   const files = useMemo(() => status?.files ?? [], [status?.files]);
   const fileByPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
-  const totalAdd =
-    typeof status?.total_additions === "number"
-      ? status.total_additions
-      : files.reduce((s, f) => s + (f.additions ?? 0), 0);
-  const totalDel =
-    typeof status?.total_deletions === "number"
-      ? status.total_deletions
-      : files.reduce((s, f) => s + (f.deletions ?? 0), 0);
 
   const parsedFiles = useMemo(
     () =>
@@ -498,15 +490,6 @@ export function GitReviewPane({
             <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
           </button>
 
-          <span className="hidden shrink-0 text-2xs tabular-nums text-ink-faint sm:inline">
-            {files.length} 文件
-          </span>
-          {(totalAdd > 0 || totalDel > 0) && (
-            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-2xs tabular-nums">
-              {totalAdd > 0 && <span className="text-success">+{totalAdd}</span>}
-              {totalDel > 0 && <span className="text-danger">-{totalDel}</span>}
-            </span>
-          )}
           {!isUncommitted && (
             <span className="hidden rounded bg-elev px-1.5 py-0.5 text-2xs text-ink-faint sm:inline">
               只读
@@ -579,7 +562,7 @@ export function GitReviewPane({
             type="button"
             data-testid="git-pr-trigger"
             aria-expanded={prMenuOpen}
-            title="查看或管理 Pull Request"
+            title={pr ? `PR #${pr.number} · 查看或管理 Pull Request` : "查看或管理 Pull Request"}
             onClick={() => {
               setPrMenuOpen((v) => !v);
               setScopeMenuOpen(false);
@@ -592,12 +575,7 @@ export function GitReviewPane({
             }`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${prDotClass}`} aria-hidden="true" />
-            <span className="font-mono">{pr ? `#${pr.number}` : "PR"}</span>
-            {pr && pr.comments.length > 0 && (
-              <span className="rounded bg-elev px-1 font-mono text-2xs text-ink">
-                {pr.comments.length}
-              </span>
-            )}
+            <span>PR</span>
           </button>
 
           {isUncommitted && (

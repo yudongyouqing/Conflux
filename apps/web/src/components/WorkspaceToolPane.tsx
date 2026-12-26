@@ -681,8 +681,10 @@ export function WorkspaceToolPane({
         className="flex min-h-0 flex-1 flex-col overflow-hidden bg-rail font-mono text-xs text-ink"
       >
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5">
-          <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-          <span className="truncate text-2xs text-ink-faint">{thread.workdir}</span>
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" aria-hidden="true" />
+          {layout !== "split" && (
+            <span className="truncate text-2xs text-ink-faint">{thread.workdir}</span>
+          )}
           <div className="ml-auto flex shrink-0 items-center gap-1">
             {["git status -sb", "git log -n 5 --oneline", "gh pr checks"].map((preset) => (
               <button

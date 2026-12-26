@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentThread,
   GitFileChange,
@@ -9,10 +9,8 @@ import type {
 import {
   Check,
   CheckCircle2,
-  Copy,
   FileDiff,
   FileText,
-  GitBranch,
   GitMerge,
   GitPullRequest,
   Globe,
@@ -26,7 +24,6 @@ import {
   X,
 } from "lucide-react";
 import { AnchoredPopover } from "./AnchoredPopover";
-import { RuntimeGlyph, runtimeBaseLabel } from "./brand-icons";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
 
 export type OverviewSectionId = "files" | "pulls" | "subagents" | "tasks";
@@ -158,23 +155,6 @@ function mergePullItems(pr: PrDetailInfo | null | undefined, pulls: PrSummary[] 
   return out;
 }
 
-function computeLineTotals(
-  files: GitFileChange[],
-  explicitAdd?: number,
-  explicitDel?: number,
-): { add: number; del: number } {
-  if (typeof explicitAdd === "number" || typeof explicitDel === "number") {
-    return { add: explicitAdd ?? 0, del: explicitDel ?? 0 };
-  }
-  let add = 0;
-  let del = 0;
-  for (const f of files) {
-    if (typeof f.additions === "number") add += f.additions;
-    if (typeof f.deletions === "number") del += f.deletions;
-  }
-  return { add, del };
-}
-
 function PrStateIcon({ state, isDraft }: { state: string; isDraft?: boolean }) {
   const normalized = state.toUpperCase();
   if (normalized === "MERGED") {
@@ -205,38 +185,6 @@ function gitChangeGlyph(status: GitFileChange["status"]): { code: string; cls: s
     default:
       return { code: "M", cls: "text-warning" };
   }
-}
-
-function CountPill({ count }: { count: number }) {
-  return (
-    <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-elev px-1.5 py-0.5 font-mono text-2xs leading-none tabular-nums text-ink-faint">
-      {count}
-    </span>
-  );
-}
-
-function DiffStatsBadge({
-  add,
-  del,
-  fileCount,
-}: {
-  add: number;
-  del: number;
-  fileCount: number;
-}) {
-  if (add > 0 || del > 0) {
-    return (
-      <span
-        data-testid="overview-review-line-stats"
-        className="inline-flex shrink-0 items-center gap-1 font-mono text-2xs tabular-nums"
-      >
-        {add > 0 && <span className="text-success">+{add}</span>}
-        {del > 0 && <span className="text-danger">-{del}</span>}
-      </span>
-    );
-  }
-  if (fileCount > 0) return <CountPill count={fileCount} />;
-  return null;
 }
 
 function CustomizeSectionsMenu({
@@ -305,14 +253,8 @@ function CustomizeSectionsMenu({
  * sections (Changed Files, Pull Requests, Subagents, Background Tasks).
  */
 export function WorkspaceOverviewPane({
-  thread,
-  branch,
-  ahead,
-  behind,
   isGitRepo,
   gitFiles,
-  totalAdditions,
-  totalDeletions,
   pr,
   pulls,
   subagents,
@@ -329,7 +271,6 @@ export function WorkspaceOverviewPane({
   const [showAllPulls, setShowAllPulls] = useState(false);
   const [showAllTasks, setShowAllTasks] = useState(false);
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
-  const [copiedPath, setCopiedPath] = useState(false);
 
   const toggleSection = (id: OverviewSectionId) => {
     saveOverviewSectionPrefs({ ...sectionPrefs, [id]: !sectionPrefs[id] });
@@ -337,10 +278,6 @@ export function WorkspaceOverviewPane({
 
   const needle = query.trim().toLowerCase();
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
-  const totals = useMemo(
-    () => computeLineTotals(gitFiles, totalAdditions, totalDeletions),
-    [gitFiles, totalAdditions, totalDeletions],
-  );
 
   const orderedTasks = useMemo(() => {
     const running = backgroundTasks.filter((t) => t.status === "running");
@@ -444,16 +381,6 @@ export function WorkspaceOverviewPane({
   const visiblePulls = showAllPulls || needle ? filteredPulls : filteredPulls.slice(0, 4);
   const visibleTasks = showAllTasks || needle ? filteredTasks : filteredTasks.slice(0, 4);
 
-  const copyWorkdir = async () => {
-    try {
-      await navigator.clipboard.writeText(thread.workdir);
-      setCopiedPath(true);
-      window.setTimeout(() => setCopiedPath(false), 1500);
-    } catch {
-      // ignore clipboard errors in test env
-    }
-  };
-
   const handleStopTask = async (taskId: string) => {
     if (!onStopTask || stoppingTaskId) return;
     setStoppingTaskId(taskId);
@@ -516,9 +443,6 @@ export function WorkspaceOverviewPane({
                 >
                   <Icon className="h-4 w-4 shrink-0 text-ink-faint" />
                   <span className="min-w-0 flex-1 truncate">{act.label}</span>
-                  {act.id === "git" && (
-                    <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
-                  )}
                 </button>
               );
             })}
@@ -530,7 +454,6 @@ export function WorkspaceOverviewPane({
           <section data-testid="overview-section-files" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">变更文件</span>
-              {filteredFiles.length > 0 && <CountPill count={filteredFiles.length} />}
             </div>
             {visibleFiles.length > 0 ? (
               <div className="space-y-0.5">
@@ -549,13 +472,6 @@ export function WorkspaceOverviewPane({
                       <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink-muted">
                         {file.path}
                       </span>
-                      {(file.additions !== undefined || file.deletions !== undefined) && (
-                        <span className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint">
-                          {file.additions ? <span className="text-success">+{file.additions}</span> : null}
-                          {file.additions && file.deletions ? " " : null}
-                          {file.deletions ? <span className="text-danger">-{file.deletions}</span> : null}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
@@ -565,7 +481,7 @@ export function WorkspaceOverviewPane({
                     onClick={() => setShowAllFiles((v) => !v)}
                     className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                   >
-                    {showAllFiles ? "收起" : `See all (${filteredFiles.length})`}
+                    {showAllFiles ? "收起" : "See all"}
                   </button>
                 )}
               </div>
@@ -580,7 +496,6 @@ export function WorkspaceOverviewPane({
           <section data-testid="overview-section-pulls" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">Pull Requests</span>
-              <CountPill count={filteredPulls.length} />
             </div>
             <div className="space-y-0.5">
               {visiblePulls.map((item) => (
@@ -606,7 +521,7 @@ export function WorkspaceOverviewPane({
                   onClick={() => setShowAllPulls((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {showAllPulls ? "收起" : `See all (${filteredPulls.length})`}
+                  {showAllPulls ? "收起" : "See all"}
                 </button>
               )}
             </div>
@@ -617,10 +532,7 @@ export function WorkspaceOverviewPane({
         {(sectionPrefs.subagents || Boolean(needle)) && filteredSubagents.length > 0 && (
           <section data-testid="overview-section-subagents" className="space-y-1.5">
             <div className="flex items-center justify-between px-2">
-              <div className="flex items-center gap-2">
-                <span className="text-2xs font-medium text-ink-faint">子 Agent 与协作</span>
-                <CountPill count={filteredSubagents.length} />
-              </div>
+              <span className="text-2xs font-medium text-ink-faint">子 Agent 与协作</span>
               <button
                 type="button"
                 onClick={onOpenGraph}
@@ -658,7 +570,6 @@ export function WorkspaceOverviewPane({
           <section data-testid="overview-section-tasks" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
               <span className="text-2xs font-medium text-ink-faint">后台任务</span>
-              <CountPill count={filteredTasks.length} />
             </div>
             <div className="space-y-0.5">
               {visibleTasks.map((task) => (
@@ -711,35 +622,6 @@ export function WorkspaceOverviewPane({
           filteredTasks.length === 0 && (
             <div className="py-8 text-center text-2xs text-ink-faint">没有匹配项</div>
           )}
-
-        {/* Quiet environment footer */}
-        <div className="mt-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-line/60 pt-3 text-2xs text-ink-faint">
-          <span className="inline-flex items-center gap-1 text-ink-muted">
-            <RuntimeGlyph runtime={thread.runtime} size={12} />
-            <span>{runtimeBaseLabel(thread.runtime)}</span>
-          </span>
-          {branch && (
-            <span className="inline-flex items-center gap-1 font-mono">
-              <GitBranch className="h-3 w-3" />
-              <span>{branch}</span>
-              {(ahead ?? 0) > 0 && <span className="text-success">↑{ahead}</span>}
-              {(behind ?? 0) > 0 && <span className="text-warning">↓{behind}</span>}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => void copyWorkdir()}
-            title={`复制工作目录：${thread.workdir}`}
-            className="ml-auto inline-flex max-w-full items-center gap-1 truncate font-mono transition-colors hover:text-ink"
-          >
-            <span className="truncate">{thread.workdir}</span>
-            {copiedPath ? (
-              <Check className="h-3 w-3 shrink-0 text-success" />
-            ) : (
-              <Copy className="h-3 w-3 shrink-0" />
-            )}
-          </button>
-        </div>
       </div>
     </div>
   );
@@ -748,23 +630,19 @@ export function WorkspaceOverviewPane({
 export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProps {
   open: boolean;
   onClose: () => void;
-  anchorRef: RefObject<HTMLElement | null>;
   onOpenFullPanel: () => void;
 }
 
 /**
- * Image 2 (Floating Compact Toggle Overview Panel):
- * Compact frosted-glass card anchored below the top-right Overview toggle when
- * the full side panel is closed.
+ * Docked Right-Side Compact Overview Panel:
+ * Occupies the right column inside the workspace flex row so opening Overview
+ * squeezes the conversation pane to the left instead of occluding it.
  */
 export function WorkspaceOverviewPopover({
   open,
   onClose,
-  anchorRef,
   onOpenFullPanel,
   gitFiles,
-  totalAdditions,
-  totalDeletions,
   pr,
   pulls,
   subagents,
@@ -777,14 +655,19 @@ export function WorkspaceOverviewPopover({
 }: WorkspaceOverviewPopoverProps) {
   const sectionPrefs = useLiveSectionPrefs();
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
-  const totals = useMemo(
-    () => computeLineTotals(gitFiles, totalAdditions, totalDeletions),
-    [gitFiles, totalAdditions, totalDeletions],
-  );
   const [subagentsExpanded, setSubagentsExpanded] = useState(false);
   const [tasksExpanded, setTasksExpanded] = useState(false);
   const [pullsExpanded, setPullsExpanded] = useState(false);
   const [filesExpanded, setFilesExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   const toggleSection = (id: OverviewSectionId) => {
     saveOverviewSectionPrefs({ ...sectionPrefs, [id]: !sectionPrefs[id] });
@@ -796,17 +679,12 @@ export function WorkspaceOverviewPopover({
   };
 
   return (
-    <AnchoredPopover
-      open={open}
-      onClose={onClose}
-      anchorRef={anchorRef}
-      ariaLabel="Overview 浮层面板"
-      testId="workspace-overview-popover"
-      placement="bottom"
-      align="right"
-      width={296}
+    <aside
+      data-testid="workspace-overview-popover"
+      aria-label="概览面板"
+      className="cfx-overview-drawer-inner flex min-h-0 flex-1 flex-col overflow-hidden bg-paper text-xs"
     >
-      <div className="max-h-[72vh] overflow-y-auto overscroll-contain divide-y divide-line/60 text-xs">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain divide-y divide-line/60">
         {/* Top section: Overview + quick tool rows */}
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
@@ -830,6 +708,16 @@ export function WorkspaceOverviewPopover({
               >
                 <PanelRight className="h-3.5 w-3.5" />
               </button>
+              <button
+                type="button"
+                data-testid="overview-popover-close-btn"
+                aria-label="关闭概览"
+                title="关闭概览"
+                onClick={onClose}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
 
@@ -842,7 +730,6 @@ export function WorkspaceOverviewPopover({
             >
               <FileDiff className="h-4 w-4 shrink-0 text-ink-muted" />
               <span className="flex-1">变更审查</span>
-              <DiffStatsBadge add={totals.add} del={totals.del} fileCount={gitFiles.length} />
             </button>
             <button
               type="button"
@@ -882,7 +769,6 @@ export function WorkspaceOverviewPopover({
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
               <span className="text-xs font-medium text-ink-muted">Pull Requests</span>
-              <CountPill count={allPulls.length} />
             </div>
             <div className="space-y-0.5">
               {(pullsExpanded ? allPulls : allPulls.slice(0, 4)).map((item) => (
@@ -908,7 +794,7 @@ export function WorkspaceOverviewPopover({
                   onClick={() => setPullsExpanded((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {pullsExpanded ? "收起" : `See all (${allPulls.length})`}
+                  {pullsExpanded ? "收起" : "See all"}
                 </button>
               )}
             </div>
@@ -924,7 +810,6 @@ export function WorkspaceOverviewPopover({
               className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-tile-hover"
             >
               <span className="text-xs font-medium text-ink-muted">子 Agent 与协作</span>
-              <CountPill count={subagents.length} />
             </button>
             {subagentsExpanded && (
               <div className="mt-0.5 space-y-0.5">
@@ -963,7 +848,6 @@ export function WorkspaceOverviewPopover({
               className="flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-tile-hover"
             >
               <span className="text-xs font-medium text-ink-muted">后台任务</span>
-              <CountPill count={backgroundTasks.length} />
             </button>
             {(tasksExpanded || backgroundTasks.some((t) => t.status === "running")) && (
               <div className="mt-0.5 space-y-0.5">
@@ -1005,7 +889,6 @@ export function WorkspaceOverviewPopover({
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
               <span className="text-xs font-medium text-ink-muted">变更文件</span>
-              <CountPill count={gitFiles.length} />
             </div>
             <div className="space-y-0.5">
               {(filesExpanded ? gitFiles : gitFiles.slice(0, 4)).map((file) => {
@@ -1033,13 +916,13 @@ export function WorkspaceOverviewPopover({
                   onClick={() => setFilesExpanded((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {filesExpanded ? "收起" : `See all (${gitFiles.length})`}
+                  {filesExpanded ? "收起" : "See all"}
                 </button>
               )}
             </div>
           </div>
         )}
       </div>
-    </AnchoredPopover>
+    </aside>
   );
 }
