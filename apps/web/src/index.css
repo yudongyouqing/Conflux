@@ -602,6 +602,12 @@ html[data-theme="dark"] .cfx-split-right[data-open="true"] {
   animation: smooth-caret-blink 1s steps(2, start) infinite;
 }
 
+/* Soft top fade mask for 4-line live command/test tail preview */
+.cfx-live-tail-mask {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 34%, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 34%, #000 100%);
+}
+
 /* ---- 模态遮罩 / 磨砂玻璃 / 软触觉浮雕（只用于浮动 chrome）----
  * 玻璃与浮雕永远不出现在正文/代码阅读面（transcript、Git Diff、终端），
  * 那些表面保持纯色以获得最大可读性与零滚动性能损耗。 */

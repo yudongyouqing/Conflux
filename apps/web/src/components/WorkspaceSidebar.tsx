@@ -1119,13 +1119,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               <button
                 type="button"
                 data-testid="sidebar-add-project-btn"
-                aria-label="添加项目目录"
-                title="添加项目目录"
+                aria-label="添加工作区"
+                title="添加工作区"
                 onClick={onOpenAddProject}
                 className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
               >
                 <Plus className="h-3 w-3" />
-                <span>项目</span>
+                <span>工作区</span>
               </button>
             )}
           </div>
@@ -1374,9 +1374,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </div>
           ) : curatedProjectsOnly && projects.length === 0 && nodeFilter === "local" ? (
             <section className="space-y-1.5" aria-label="项目工作区">
-              <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
-                <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
-                <span className="text-2xs text-ink-faint">点击右上角「添加项目」选择要展示的目录。</span>
+              <div className="flex flex-col items-center gap-1.5 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
+                <span className="text-xs font-medium text-ink-muted">暂无工作区</span>
+                <span className="text-2xs text-ink-faint">点击「+ 工作区」添加目录</span>
               </div>
             </section>
           ) : hostTree.length === 0 ? (

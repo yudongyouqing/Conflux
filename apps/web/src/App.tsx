@@ -1486,18 +1486,25 @@ export default function App() {
     ) : (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
         <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAddProjectOpen(true)}
+            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep"
+          >
+            + 添加工作区
+          </button>
           <button
             type="button"
             onClick={() => setNewWsModal({ open: true })}
-            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink transition-colors hover:bg-tile-hover"
           >
-            + 新建工作区
+            新建会话
           </button>
           <button
             type="button"
             onClick={() => handleOpenImportSessions(null)}
-            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted transition-colors hover:text-ink"
           >
             导入会话
           </button>
@@ -2232,6 +2239,10 @@ export default function App() {
             projects={projects}
             onClose={() => setAddProjectOpen(false)}
             onChanged={handleRefreshWorkspace}
+            onOpenImportSessions={() => {
+              setAddProjectOpen(false);
+              handleOpenImportSessions(null);
+            }}
           />
         )}
 

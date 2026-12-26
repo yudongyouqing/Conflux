@@ -686,6 +686,13 @@ export function LiveActivityDock({
 
   const elapsedText = running ? formatElapsedDuration(nowMs - startedAtMs) : null;
   const hasLiveOutput = Boolean(activeOutput);
+  const activeCommand = running ? derived.activeTool?.command?.trim() || null : null;
+  const liveTailText = (() => {
+    if (!activeOutput) return "";
+    const lines = activeOutput.replace(/\r\n/g, "\n").split("\n");
+    while (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    return lines.slice(-4).join("\n");
+  })();
 
   return (
     <div
@@ -941,63 +948,19 @@ export function LiveActivityDock({
           </div>
         )}
 
-        <div className="flex items-center gap-2 px-1.5 py-0.5 text-xs text-ink-muted">
-          {running && derived.activeTool?.command ? (
-            <Terminal className="h-3.5 w-3.5 shrink-0 text-accent" />
-          ) : running ? (
-            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
-          ) : hasTasks ? (
-            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
-          ) : (
-            <CheckCircle2
-              className={`h-3.5 w-3.5 shrink-0 ${
-                allCompleted ? "text-success" : hasInProgressStep ? "text-accent" : "text-ink-faint"
-              }`}
-            />
-          )}
-
-          {hasLiveOutput && running && (
-            <button
-              type="button"
-              data-testid="live-tool-output-toggle"
-              aria-expanded={outputOpen}
-              aria-label={outputOpen ? "收起实时输出" : "展开实时输出"}
-              onClick={() => setOutputOpen((v) => !v)}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
-            >
-              <Terminal className="h-3 w-3" />
-              实时输出
-              {outputOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-            </button>
-          )}
-
-          {canBackground && running && (
-            <button
-              type="button"
-              data-testid="live-background-tasks-btn"
-              disabled={backgroundingKey !== null}
-              title="将当前轮次的前台任务转入后台（Ctrl+B 语义），轮次立即继续"
-              onClick={() => void handleBackgroundTasks()}
-              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
-            >
-              {backgroundingKey === "__all__" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <ArrowRightCircle className="h-3 w-3" />
-              )}
-              转后台
-            </button>
-          )}
-
-          {hasSteps ? (
-            <button
-              type="button"
-              data-testid="live-activity-toggle"
-              onClick={() => setUserExpanded(!checklistExpanded)}
-              title={derived.activeTool?.command ?? statusLabel}
-              className="flex min-w-0 items-center gap-2 text-left transition-colors hover:text-ink"
-            >
-              <span className="truncate">{statusLabel}</span>
+        {activeCommand ? (
+          <div
+            data-testid="live-command-card"
+            className="overflow-hidden rounded-xl border border-line/80 bg-paper/90"
+          >
+            <div className="flex items-center gap-2 px-3 py-1.5 text-xs">
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-warning" />
+              <span
+                className="min-w-0 flex-1 truncate font-mono text-2xs font-medium text-ink"
+                title={activeCommand}
+              >
+                $ {activeCommand}
+              </span>
               {elapsedText && (
                 <span
                   data-testid="live-activity-elapsed"
@@ -1006,39 +969,190 @@ export function LiveActivityDock({
                   {elapsedText}
                 </span>
               )}
-              {checklistExpanded ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-              )}
-            </button>
-          ) : (
-            <div
-              className="flex min-w-0 flex-1 items-center gap-2"
-              title={derived.activeTool?.command ?? statusLabel}
-            >
-              <span className="truncate">{statusLabel}</span>
-              {elapsedText && (
-                <span
-                  data-testid="live-activity-elapsed"
-                  className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint"
+              {hasSteps && (
+                <button
+                  type="button"
+                  data-testid="live-activity-toggle"
+                  onClick={() => setUserExpanded(!checklistExpanded)}
+                  title={statusLabel}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line px-2 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
                 >
-                  {elapsedText}
-                </span>
+                  <span>
+                    {completedCount}/{derived.steps.length}
+                  </span>
+                  {checklistExpanded ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                </button>
+              )}
+              {canBackground && (
+                <button
+                  type="button"
+                  data-testid="live-background-tasks-btn"
+                  disabled={backgroundingKey !== null}
+                  title="将当前轮次的前台任务转入后台（Ctrl+B 语义），轮次立即继续"
+                  onClick={() => void handleBackgroundTasks()}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+                >
+                  {backgroundingKey === "__all__" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ArrowRightCircle className="h-3 w-3" />
+                  )}
+                  转后台
+                </button>
+              )}
+              {hasLiveOutput && (
+                <button
+                  type="button"
+                  data-testid="live-tool-output-toggle"
+                  aria-expanded={outputOpen}
+                  aria-label={outputOpen ? "收起实时输出" : "展开实时输出"}
+                  onClick={() => setOutputOpen((v) => !v)}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  <span>{outputOpen ? "收起" : "展开"}</span>
+                  {outputOpen ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                </button>
               )}
             </div>
-          )}
-        </div>
 
-        {outputOpen && hasLiveOutput && (
-          <pre
-            ref={outputRef}
-            data-testid="live-tool-output"
-            className="max-h-40 overflow-auto rounded-xl bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink"
-          >
-            {activeOutput}
-            {derived.activeTool?.outputTruncated ? "\n… (仅显示最后 8KB)" : ""}
-          </pre>
+            {hasLiveOutput && !outputOpen && (
+              <div
+                role="button"
+                tabIndex={0}
+                data-testid="live-tool-output-tail"
+                aria-label="点击展开完整实时输出"
+                onClick={() => setOutputOpen(true)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setOutputOpen(true);
+                  }
+                }}
+                className="cfx-live-tail-mask max-h-[84px] cursor-pointer overflow-hidden border-t border-line/60 bg-tile/75 px-3 py-1.5 font-mono text-2xs leading-[1.45] whitespace-pre-wrap break-all text-ink-muted transition-colors hover:bg-tile"
+              >
+                {liveTailText}
+              </div>
+            )}
+
+            {outputOpen && hasLiveOutput && (
+              <pre
+                ref={outputRef}
+                data-testid="live-tool-output"
+                className="max-h-56 overflow-auto overscroll-contain border-t border-line/60 bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink"
+              >
+                {activeOutput}
+                {derived.activeTool?.outputTruncated ? "\n… (仅显示最后 8KB)" : ""}
+              </pre>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="flex items-center gap-2 px-1.5 py-0.5 text-xs text-ink-muted">
+              {running ? (
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+              ) : hasTasks ? (
+                <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+              ) : (
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    allCompleted ? "text-success" : hasInProgressStep ? "text-accent" : "text-ink-faint"
+                  }`}
+                />
+              )}
+
+              {hasLiveOutput && running && (
+                <button
+                  type="button"
+                  data-testid="live-tool-output-toggle"
+                  aria-expanded={outputOpen}
+                  aria-label={outputOpen ? "收起实时输出" : "展开实时输出"}
+                  onClick={() => setOutputOpen((v) => !v)}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover"
+                >
+                  <Terminal className="h-3 w-3" />
+                  实时输出
+                  {outputOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                </button>
+              )}
+
+              {canBackground && running && (
+                <button
+                  type="button"
+                  data-testid="live-background-tasks-btn"
+                  disabled={backgroundingKey !== null}
+                  title="将当前轮次的前台任务转入后台（Ctrl+B 语义），轮次立即继续"
+                  onClick={() => void handleBackgroundTasks()}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line-strong px-2 text-2xs font-medium text-ink transition-colors hover:bg-tile-hover disabled:opacity-45"
+                >
+                  {backgroundingKey === "__all__" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <ArrowRightCircle className="h-3 w-3" />
+                  )}
+                  转后台
+                </button>
+              )}
+
+              {hasSteps ? (
+                <button
+                  type="button"
+                  data-testid="live-activity-toggle"
+                  onClick={() => setUserExpanded(!checklistExpanded)}
+                  title={derived.activeTool?.command ?? statusLabel}
+                  className="flex min-w-0 items-center gap-2 text-left transition-colors hover:text-ink"
+                >
+                  <span className="truncate">{statusLabel}</span>
+                  {elapsedText && (
+                    <span
+                      data-testid="live-activity-elapsed"
+                      className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint"
+                    >
+                      {elapsedText}
+                    </span>
+                  )}
+                  {checklistExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                  )}
+                </button>
+              ) : (
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-2"
+                  title={derived.activeTool?.command ?? statusLabel}
+                >
+                  <span className="truncate">{statusLabel}</span>
+                  {elapsedText && (
+                    <span
+                      data-testid="live-activity-elapsed"
+                      className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint"
+                    >
+                      {elapsedText}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {outputOpen && hasLiveOutput && (
+              <pre
+                ref={outputRef}
+                data-testid="live-tool-output"
+                className="max-h-40 overflow-auto overscroll-contain rounded-xl bg-tile px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap break-all text-ink"
+              >
+                {activeOutput}
+                {derived.activeTool?.outputTruncated ? "\n… (仅显示最后 8KB)" : ""}
+              </pre>
+            )}
+          </>
         )}
       </div>
     </div>

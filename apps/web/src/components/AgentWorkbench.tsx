@@ -47,15 +47,20 @@ import {
   History,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
   Paperclip,
   PhoneOff,
+  Quote,
   RotateCcw,
   Shield,
   Sparkles,
   Square,
+  Terminal,
   Undo2,
   Wrench,
   X,
+  XCircle,
   Zap,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -405,7 +410,6 @@ function LiveToolOutput({ threadId, toolId }: { threadId: string; toolId: string
 
 function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | null }) {
   const inlineDiff = extractInlineDiff(item.payload);
-  const [expanded, setExpanded] = useState(Boolean(inlineDiff));
   const title =
     typeof item.payload.title === "string"
       ? item.payload.title
@@ -415,6 +419,21 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           ? item.payload.toolName
           : "工具调用";
   const status = typeof item.payload.status === "string" ? item.payload.status : null;
+  const exitCode =
+    typeof item.payload.exitCode === "number"
+      ? item.payload.exitCode
+      : typeof item.payload.exit_code === "number"
+        ? item.payload.exit_code
+        : null;
+  const isFailed =
+    status === "failed" ||
+    status === "error" ||
+    item.payload.isError === true ||
+    item.payload.is_error === true ||
+    (exitCode !== null && exitCode !== 0);
+  const isPassed =
+    !isFailed &&
+    (status === "completed" || status === "succeeded" || status === "ok" || exitCode === 0);
   const output =
     typeof item.payload.output === "string"
       ? item.payload.output
@@ -422,33 +441,99 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
         ? item.payload.result
         : null;
   const command = typeof item.payload.command === "string" ? item.payload.command : null;
+  const durationMs =
+    typeof item.payload.durationMs === "number"
+      ? item.payload.durationMs
+      : typeof item.payload.duration_ms === "number"
+        ? item.payload.duration_ms
+        : null;
+  const durationLabel =
+    durationMs !== null && Number.isFinite(durationMs)
+      ? durationMs >= 1000
+        ? `${(durationMs / 1000).toFixed(1)}s`
+        : `${Math.round(durationMs)}ms`
+      : null;
+
+  const [expanded, setExpanded] = useState(Boolean(inlineDiff) || isFailed);
+  const [copiedErr, setCopiedErr] = useState(false);
+
+  const handleCopyError = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const errText = [command ? `$ ${command}` : null, output].filter(Boolean).join("\n");
+    if (!errText) return;
+    void navigator.clipboard?.writeText(errText).then(() => {
+      setCopiedErr(true);
+      window.setTimeout(() => setCopiedErr(false), 1500);
+    });
+  };
 
   return (
-    <div data-testid="timeline-tool-card" className="border-l-2 border-line pl-3">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+    <div
+      data-testid="timeline-tool-card"
+      data-failed={isFailed ? "true" : undefined}
+      className={
+        isFailed
+          ? "rounded-lg border border-danger/45 bg-danger-soft/20 px-3 py-1.5"
+          : "border-l-2 border-line pl-3"
+      }
+    >
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+        >
+          {expanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {isFailed ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : command && isPassed ? (
+            <Check className="h-3.5 w-3.5 shrink-0 text-success" />
+          ) : command ? (
+            <Terminal className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {command ? (
+            <span
+              className={`truncate font-mono text-2xs font-medium ${isFailed ? "text-danger" : "text-ink"}`}
+              title={command}
+            >
+              $ {command}
+            </span>
+          ) : (
+            <span className={`truncate font-mono text-2xs font-medium ${isFailed ? "text-danger" : "text-ink"}`}>
+              {title}
+            </span>
+          )}
+          {durationLabel && (
+            <span className="ml-auto shrink-0 font-mono text-2xs tabular-nums text-ink-faint">
+              {durationLabel}
+            </span>
+          )}
+          {!durationLabel && status && !command && (
+            <span className="ml-auto shrink-0 font-mono text-2xs text-ink-faint">{status}</span>
+          )}
+        </button>
+        {isFailed && (output || command) && (
+          <button
+            type="button"
+            data-testid="tool-copy-error-btn"
+            onClick={handleCopyError}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-danger/35 bg-surface px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft"
+          >
+            {copiedErr ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            <span>{copiedErr ? "已复制" : "复制报错"}</span>
+          </button>
         )}
-        <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
-        <span className="truncate font-mono text-2xs font-medium text-ink">{title}</span>
-        {command && (
-          <span className="hidden truncate font-mono text-2xs text-ink-faint sm:inline">
-            {command}
-          </span>
-        )}
-        {status && (
-          <span className="ml-auto shrink-0 font-mono text-2xs text-ink-faint">{status}</span>
-        )}
-      </button>
+      </div>
       {expanded && (
         <div className="mt-1 space-y-1.5 pb-1">
-          {command && (
+          {command && !isFailed && (
             <pre className="overflow-x-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink">
               $ {command}
             </pre>
@@ -456,12 +541,16 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           {inlineDiff && <InlineToolDiff diff={inlineDiff} />}
           {threadId && <LiveToolOutput threadId={threadId} toolId={timelineToolId(item.payload)} />}
           {output && (
-            <pre className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap">
+            <pre
+              className={`max-h-48 overflow-auto overscroll-contain rounded-md px-2.5 py-1.5 font-mono text-2xs whitespace-pre-wrap ${
+                isFailed ? "bg-danger-soft/50 text-danger" : "bg-tile text-ink-muted"
+              }`}
+            >
               {output}
             </pre>
           )}
           {!command && !inlineDiff && !output && (
-            <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted">
+            <pre className="max-h-40 overflow-auto overscroll-contain rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted">
               {JSON.stringify(item.payload, null, 2)}
             </pre>
           )}
@@ -774,40 +863,66 @@ function TranscriptToolPairCard({
   result: TranscriptItem | null;
   onCopy: (text: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const errored = result?.is_error === true;
+  const [expanded, setExpanded] = useState(false);
+  const [copiedErr, setCopiedErr] = useState(false);
   return (
     <div
-      className={`border-l-2 pl-3 ${errored ? "border-danger/60" : "border-line"}`}
+      className={
+        errored
+          ? "rounded-lg border border-danger/45 bg-danger-soft/20 px-3 py-1.5"
+          : "border-l-2 border-line pl-3"
+      }
       data-testid="transcript-tool-pair-card"
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
-        )}
-        <Wrench className={`h-3 w-3 shrink-0 ${errored ? "text-danger" : "text-ink-faint"}`} />
-        <span className="truncate font-mono text-2xs font-medium text-ink">
-          {use.tool_name ?? "工具调用"}
-        </span>
-        <span
-          className={`shrink-0 rounded px-1 font-mono text-2xs ${
-            errored
-              ? "bg-danger-soft text-danger"
-              : result
-                ? "bg-success-soft text-success"
-                : "bg-tile text-ink-faint"
-          }`}
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
         >
-          {errored ? "出错" : result ? "已返回" : "执行中"}
-        </span>
-      </button>
+          {expanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {errored ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : (
+            <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          <span className={`truncate font-mono text-2xs font-medium ${errored ? "text-danger" : "text-ink"}`}>
+            {use.tool_name ?? "工具调用"}
+          </span>
+          <span
+            className={`shrink-0 rounded px-1 font-mono text-2xs ${
+              errored
+                ? "bg-danger-soft text-danger"
+                : result
+                  ? "bg-success-soft text-success"
+                  : "bg-tile text-ink-faint"
+            }`}
+          >
+            {errored ? "出错" : result ? "已返回" : "执行中"}
+          </span>
+        </button>
+        {errored && result?.text && (
+          <button
+            type="button"
+            data-testid="transcript-copy-error-btn"
+            onClick={() => {
+              onCopy(result.text);
+              setCopiedErr(true);
+              window.setTimeout(() => setCopiedErr(false), 1500);
+            }}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-danger/35 bg-surface px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft"
+          >
+            {copiedErr ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            <span>{copiedErr ? "已复制" : "复制报错"}</span>
+          </button>
+        )}
+      </div>
       {expanded && (
         <div className="mt-1 space-y-1.5 pb-1">
           {use.tool_input && (
@@ -1047,23 +1162,39 @@ function CopyableTextRow({
   text,
   children,
   onCopy,
+  onQuote,
 }: {
   text: string;
   children: React.ReactNode;
   onCopy: (text: string) => void;
+  onQuote?: (text: string) => void;
 }) {
   return (
     <div className="group/copy relative">
       {children}
-      <button
-        type="button"
-        data-testid="transcript-item-copy-btn"
-        title="复制本条"
-        onClick={() => onCopy(text)}
-        className="absolute right-0 top-0 rounded bg-elev p-1 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
-      >
-        <Copy className="h-3 w-3" />
-      </button>
+      <div className="absolute right-0 top-0 flex items-center gap-0.5 rounded-md bg-elev/95 p-0.5 opacity-0 transition-opacity group-hover/copy:opacity-100 focus-within:opacity-100">
+        {onQuote && (
+          <button
+            type="button"
+            data-testid="msg-quote-btn"
+            title="引用到输入框"
+            onClick={() => onQuote(text)}
+            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
+          >
+            <Quote className="h-3 w-3" />
+            <span>引用</span>
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="transcript-item-copy-btn"
+          title="复制本条"
+          onClick={() => onCopy(text)}
+          className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
+        >
+          <Copy className="h-3 w-3" />
+        </button>
+      </div>
     </div>
   );
 }
@@ -1079,12 +1210,14 @@ const TranscriptView = memo(function TranscriptView({
   runtime,
   filterText,
   onCopyItem,
+  onQuoteItem,
   scrollContainerRef,
 }: {
   items: TranscriptItem[];
   runtime: RuntimeId;
   filterText: string;
   onCopyItem: (text: string) => void;
+  onQuoteItem?: (text: string) => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   // Group first, then filter the grouped segments: a hit on either side of a
@@ -1217,7 +1350,7 @@ const TranscriptView = memo(function TranscriptView({
       );
     }
     return (
-      <CopyableTextRow text={item.text} onCopy={onCopyItem}>
+      <CopyableTextRow text={item.text} onCopy={onCopyItem} onQuote={onQuoteItem}>
         <div className="cfx-skin-msg-assistant space-y-1.5">
           <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
             <RuntimeGlyph runtime={runtime} size={13} />
@@ -1694,6 +1827,11 @@ export function AgentWorkbench({
   const [pastedTexts, setPastedTexts] = useState<
     Array<{ id: string; label: string; content: string; bytes: number; lines: number }>
   >([]);
+  // T3 Code-style reply quote lip + Alma-style expandable composer
+  const [quotedMessage, setQuotedMessage] = useState<{ author: string; excerpt: string } | null>(
+    null,
+  );
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [hubOpenReq, setHubOpenReq] = useState<{ tab: ComposerHubTab; seq: number } | null>(null);
   const openControlHub = useCallback((tab: ComposerHubTab) => {
     setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
@@ -1705,6 +1843,8 @@ export function AgentWorkbench({
   useEffect(() => {
     setPrompt("");
     setPastedTexts([]);
+    setQuotedMessage(null);
+    setComposerExpanded(false);
     setHubOpenReq(null);
     setActionError(null);
     const pendingNotice = pendingThreadNotices.get(threadId);
@@ -1730,6 +1870,24 @@ export function AgentWorkbench({
       setTimeout(() => setCopiedNotice(false), 1400);
     });
   }, []);
+
+  const handleQuoteMessage = useCallback((author: string, text: string) => {
+    const collapsed = text
+      .replace(/```[\s\S]*?```/g, "[代码块]")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!collapsed) return;
+    const excerpt = collapsed.length > 160 ? `${collapsed.slice(0, 160)}…` : collapsed;
+    setQuotedMessage({ author, excerpt });
+    textareaRef.current?.focus();
+  }, []);
+
+  const quoteTranscriptText = useCallback(
+    (text: string) => {
+      handleQuoteMessage("引用消息", text);
+    },
+    [handleQuoteMessage],
+  );
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const initialScrollDoneRef = useRef(false);
@@ -2210,8 +2368,12 @@ export function AgentWorkbench({
     const targetThreadId = threadId;
     const attachmentsToSend = pendingAttachments;
     const pastedToSend = pastedTexts;
+    const quoteToSend = quotedMessage;
     const rawTrimmed = prompt.trim();
-    const trimmed = [...pastedToSend.map((p) => p.content), rawTrimmed].filter(Boolean).join("\n\n");
+    const quotePrefix = quoteToSend ? `> ${quoteToSend.excerpt}` : null;
+    const trimmed = [quotePrefix, ...pastedToSend.map((p) => p.content), rawTrimmed]
+      .filter(Boolean)
+      .join("\n\n");
     if (!trimmed && attachmentsToSend.length === 0) return;
     if (attachmentsToSend.length > 0 && thread?.kind !== "managed") {
       setActionError("外部终端会话不支持图片附件");
@@ -2248,6 +2410,7 @@ export function AgentWorkbench({
         });
         if (activeThreadIdRef.current === targetThreadId) {
           setPastedTexts([]);
+          setQuotedMessage(null);
           setPrompt("");
           setDollarSkillQuery(null);
           setAtQuery(null);
@@ -2451,6 +2614,7 @@ export function AgentWorkbench({
       if (activeThreadIdRef.current === targetThreadId) {
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
         setPastedTexts([]);
+        setQuotedMessage(null);
         setPrompt("");
         setDollarSkillQuery(null);
         setAtQuery(null);
@@ -2629,6 +2793,29 @@ export function AgentWorkbench({
     selectedEffort ||
     (defaultEffort && effortLevels.includes(defaultEffort) ? defaultEffort : (effortLevels[0] ?? ""));
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
+  const runtimeModes =
+    probe?.modes && probe.modes.length > 0
+      ? probe.modes
+      : [
+          { id: "ask", name: "Ask" },
+          { id: "auto", name: "Auto" },
+        ];
+  const fallbackMode = probe?.default_mode ?? runtimeModes[0]?.id ?? "ask";
+  const currentMode = runtimeModes.some((m) => m.id === thread.approval_mode)
+    ? thread.approval_mode
+    : thread.approval_mode === "ask" && runtimeModes.some((m) => m.id === "default")
+      ? "default"
+      : fallbackMode;
+  const planModeEntry = runtimeModes.find((m) => m.id.toLowerCase() === "plan") ?? null;
+  const nonPlanDefaultMode =
+    runtimeModes.find((m) => m.id === fallbackMode && m.id.toLowerCase() !== "plan")?.id ??
+    runtimeModes.find((m) => m.id.toLowerCase() !== "plan")?.id ??
+    fallbackMode;
+  const isPlanMode = currentMode.toLowerCase() === "plan";
+  const isElevatedMode =
+    currentMode === "auto" ||
+    currentMode === "bypassPermissions" ||
+    currentMode === "full-access";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   // Only a live managed session has a runtime behind it that can report usage
   // or MCP state, and only managed sessions accept image attachments.
@@ -2683,17 +2870,6 @@ export function AgentWorkbench({
           >
             <X className="h-3.5 w-3.5" />
           </button>
-        </div>
-      )}
-
-      {/* Pinned Top Pending Approvals Strip (command / file execution approvals) */}
-      {pendingActionApprovals.length > 0 && (
-        <div className="shrink-0 border-b border-warning/30 bg-warning-soft/20 px-5 py-3">
-          <div className="mx-auto max-w-[840px] space-y-2">
-            {pendingActionApprovals.map((ap) => (
-              <ApprovalCard key={ap.id} approval={ap} onResolve={onResolveApproval} />
-            ))}
-          </div>
         </div>
       )}
 
@@ -2769,6 +2945,7 @@ export function AgentWorkbench({
                   runtime={thread.runtime}
                   filterText={transcriptFilter}
                   onCopyItem={copyTranscriptText}
+                  onQuoteItem={quoteTranscriptText}
                   scrollContainerRef={timelineRef}
                 />
               )}
@@ -2797,15 +2974,45 @@ export function AgentWorkbench({
             pendingApprovals.length === 0 &&
             relatedPeerCalls.length === 0 &&
             !showTranscript && (
-            <div className="py-20 text-center">
-              <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-elev text-ink shadow-card">
-                <RuntimeGlyph runtime={thread.runtime} size={22} />
+            <div data-testid="workbench-empty-session" className="py-16 text-center">
+              <div className="mx-auto inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-elev text-ink shadow-card">
+                <RuntimeGlyph runtime={thread.runtime} size={20} />
               </div>
-              <h2 className="mt-4 text-base font-semibold tracking-tight text-ink">{thread.name}</h2>
-              <p className="mt-1 font-mono text-2xs text-ink-faint">{thread.workdir}</p>
-              <p className="mt-2.5 text-xs text-ink-muted">
-                有什么我可以帮你的？输入 <span className="font-mono text-ink">@</span> 引用项目文件，<span className="font-mono text-ink">/</span> 调用命令。
+              <h2 className="mt-3.5 text-base font-semibold tracking-tight text-ink">{thread.name}</h2>
+              <p className="mt-1 font-mono text-2xs text-ink-faint">
+                {thread.workdir}
+                {thread.worktree_branch ? ` · ${thread.worktree_branch}` : ""}
               </p>
+              <p className="mt-2 text-2xs text-ink-faint">
+                输入 <span className="font-mono text-ink-muted">@</span> 引用文件 ·{" "}
+                <span className="font-mono text-ink-muted">/</span> 调用命令
+                {planModeEntry && (
+                  <>
+                    {" "}· <span className="font-mono text-ink-muted">Shift+Tab</span> 切换 Plan
+                  </>
+                )}
+              </p>
+              {!composerLocked && (
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  {[
+                    "梳理当前项目结构与入口",
+                    "检查最近改动并跑一遍测试",
+                    "先做方案拆解再动手修改",
+                  ].map((starter) => (
+                    <button
+                      key={starter}
+                      type="button"
+                      onClick={() => {
+                        setPrompt(starter);
+                        textareaRef.current?.focus();
+                      }}
+                      className="rounded-full border border-line bg-elev/80 px-3 py-1 text-2xs text-ink-muted transition-colors hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+                    >
+                      {starter}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -2899,14 +3106,40 @@ export function AgentWorkbench({
             }
 
             if (item.kind === "text") {
+              const msgText = item.text ?? "";
               return (
-                <div key={item.key} className="cfx-skin-msg-assistant space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-                    <RuntimeGlyph runtime={thread.runtime} size={13} />
-                    <span className="font-medium text-ink-muted">{thread.name}</span>
+                <div key={item.key} className="group/msg cfx-skin-msg-assistant relative space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-2xs text-ink-faint">
+                    <div className="flex items-center gap-1.5">
+                      <RuntimeGlyph runtime={thread.runtime} size={13} />
+                      <span className="font-medium text-ink-muted">{thread.name}</span>
+                    </div>
+                    {msgText && (
+                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                        <button
+                          type="button"
+                          data-testid="msg-quote-btn"
+                          title="引用到输入框"
+                          onClick={() => handleQuoteMessage(thread.name, msgText)}
+                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Quote className="h-3 w-3" />
+                          <span>引用</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="msg-copy-btn"
+                          title="复制回复"
+                          onClick={() => copyTranscriptText(msgText)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="text-[14.5px] leading-[1.7] text-ink">
-                    <MarkdownText>{item.text ?? ""}</MarkdownText>
+                    <MarkdownText>{msgText}</MarkdownText>
                   </div>
                 </div>
               );
@@ -3135,6 +3368,20 @@ export function AgentWorkbench({
       <div className="cfx-skin-composer-dock shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
           {composerTopSlot}
+
+          {/* Single-row docked tool/command pending approvals directly above composer */}
+          {pendingActionApprovals.length > 0 && (
+            <div data-testid="workbench-approval-dock" className="mb-2 space-y-1.5">
+              {pendingActionApprovals.map((ap) => (
+                <ApprovalCard
+                  key={ap.id}
+                  approval={ap}
+                  variant="row"
+                  onResolve={onResolveApproval}
+                />
+              ))}
+            </div>
+          )}
           {/* Predicted next prompt: one click seeds the composer */}
           {promptSuggestion && !composerLocked && (
             <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">
@@ -3409,6 +3656,8 @@ export function AgentWorkbench({
 
           <div
             data-testid="composer-card"
+            data-mode={currentMode}
+            data-expanded={composerExpanded ? "true" : "false"}
             onDragOver={(e) => {
               if (!canAttach || composerLocked || sending || !hasFileDrag(e)) return;
               e.preventDefault();
@@ -3425,10 +3674,32 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`cfx-skin-composer rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
-              dragActive ? "border-accent" : "border-line-strong/75"
+            className={`cfx-skin-composer rounded-[22px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:bg-elev focus-within:ring-2 ${
+              dragActive
+                ? "border-accent focus-within:border-accent focus-within:ring-accent/15"
+                : isPlanMode
+                  ? "border-info/55 focus-within:border-info/80 focus-within:ring-info/15"
+                  : "border-line-strong/75 focus-within:border-ink/25 focus-within:ring-ink/10"
             }`}
           >
+            {quotedMessage && (
+              <div
+                data-testid="composer-quote-lip"
+                className="flex items-center gap-2 border-b border-line/70 px-3.5 py-2 text-2xs text-ink-muted"
+              >
+                <Quote className="h-3 w-3 shrink-0 text-accent" />
+                <span className="min-w-0 flex-1 truncate">{quotedMessage.excerpt}</span>
+                <button
+                  type="button"
+                  aria-label="移除引用"
+                  data-testid="composer-quote-clear"
+                  onClick={() => setQuotedMessage(null)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
             {dragActive && (
               <div
                 data-testid="composer-drop-hint"
@@ -3530,11 +3801,12 @@ export function AgentWorkbench({
                 </div>
               </div>
             )}
+            <div className="relative">
             <textarea
               ref={textareaRef}
               aria-label="编码指令输入框"
               data-testid="workbench-composer-input"
-              rows={2}
+              rows={composerExpanded ? 8 : 2}
               value={prompt}
               disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
@@ -3641,9 +3913,22 @@ export function AgentWorkbench({
                     return;
                   }
                 }
+                if (e.key === "Tab" && e.shiftKey && supportsComposerControls && planModeEntry) {
+                  e.preventDefault();
+                  const nextMode = isPlanMode ? nonPlanDefaultMode : planModeEntry.id;
+                  void handleApprovalModeToggle(nextMode as ApprovalMode);
+                  return;
+                }
                 if (!prompt && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                   e.preventDefault();
                   scrollTimelineBy(e.key === "ArrowDown" ? 80 : -80);
+                  return;
+                }
+                if (composerExpanded) {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    void handleSend(isBusy && thread.supports_steer ? "steer" : "queue");
+                  }
                   return;
                 }
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -3653,19 +3938,38 @@ export function AgentWorkbench({
               }}
               placeholder={
                 composerLocked
-                  ? "会话运行中已锁定，等待本轮结束..."
+                  ? "会话运行中已锁定…"
                   : peerTarget
-                    ? `给 @${peerTarget.name} 发消息（直连建边，不消耗当前会话推理）...`
+                    ? `给 @${peerTarget.name} 发消息…`
                     : thread.kind === "external" && thread.origin !== "observed"
-                      ? "发送消息到外部终端 MCP 收件箱..."
+                      ? "发送到外部终端…"
                       : isBusy
-                        ? "输入 Steer 纠偏指令或排队消息..."
-                        : thread.runtime === "codex"
-                          ? "输入编码指令... ($ 调用 Skill，@ 呼叫同伴或检索文件，Enter 发送)"
-                          : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
+                        ? "输入纠偏或排队消息…"
+                        : "输入消息…"
               }
-              className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
+              className={`w-full resize-none bg-transparent pl-4 pr-10 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none ${
+                composerExpanded ? "min-h-[200px]" : ""
+              }`}
             />
+            <button
+              type="button"
+              data-testid="composer-expand-btn"
+              aria-pressed={composerExpanded}
+              aria-label={composerExpanded ? "收起输入框" : "展开输入框"}
+              title={composerExpanded ? "收起输入框（Enter 发送）" : "展开输入框（Ctrl/⌘+Enter 发送）"}
+              onClick={() => {
+                setComposerExpanded((v) => !v);
+                textareaRef.current?.focus();
+              }}
+              className="absolute right-2.5 top-2.5 inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              {composerExpanded ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+            </div>
             <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
               {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
               <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
@@ -3731,49 +4035,29 @@ export function AgentWorkbench({
                   );
                 })()}
 
-                {supportsComposerControls && (() => {
-                  const runtimeModes =
-                    probe?.modes && probe.modes.length > 0
-                      ? probe.modes
-                      : [
-                          { id: "ask", name: "Ask" },
-                          { id: "auto", name: "Auto" },
-                        ];
-                  const fallbackMode = probe?.default_mode ?? runtimeModes[0]?.id ?? "ask";
-                  const currentMode =
-                    runtimeModes.some((m) => m.id === thread.approval_mode)
-                      ? thread.approval_mode
-                      : thread.approval_mode === "ask" && runtimeModes.some((m) => m.id === "default")
-                        ? "default"
-                        : fallbackMode;
-                  const isElevatedMode =
-                    currentMode === "auto" ||
-                    currentMode === "bypassPermissions" ||
-                    currentMode === "full-access";
-                  return (
-                    <span data-testid="approval-mode-toggle" className="inline-flex">
-                      <PillSelect
-                        testId="workbench-mode-select"
-                        ariaLabel="执行权限模式"
-                        tone={isElevatedMode ? "warning" : "default"}
-                        icon={
-                          isElevatedMode ? (
-                            <Zap className="h-3.5 w-3.5" />
-                          ) : (
-                            <Shield className="h-3.5 w-3.5" />
-                          )
-                        }
-                        options={runtimeModes.map((m) => ({
-                          value: m.id,
-                          label: m.name,
-                          description: m.description,
-                        }))}
-                        value={currentMode}
-                        onChange={(nextMode) => void handleApprovalModeToggle(nextMode as ApprovalMode)}
-                      />
-                    </span>
-                  );
-                })()}
+                {supportsComposerControls && (
+                  <span data-testid="approval-mode-toggle" className="inline-flex">
+                    <PillSelect
+                      testId="workbench-mode-select"
+                      ariaLabel="执行权限模式"
+                      tone={isElevatedMode ? "warning" : "default"}
+                      icon={
+                        isElevatedMode ? (
+                          <Zap className="h-3.5 w-3.5" />
+                        ) : (
+                          <Shield className="h-3.5 w-3.5" />
+                        )
+                      }
+                      options={runtimeModes.map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                        description: m.description,
+                      }))}
+                      value={currentMode}
+                      onChange={(nextMode) => void handleApprovalModeToggle(nextMode as ApprovalMode)}
+                    />
+                  </span>
+                )}
 
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
