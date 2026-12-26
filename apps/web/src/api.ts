@@ -581,6 +581,11 @@ export const api = {
     }),
   dismissThread: (id: string) =>
     request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
+  adoptThread: (id: string, body: { project_id?: number | null } = {}) =>
+    request<{ thread: AgentThread }>(`/threads/${encodeURIComponent(id)}/adopt`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   listThreadEvents: (id: string, after = 0) =>
     request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=${THREAD_EVENTS_PAGE_SIZE}`),
   sendPrompt: (

@@ -191,8 +191,17 @@ describe("machine switch keeps the active session on the selected computer", () 
         });
       }
       if (url.includes("/mesh/calls")) return jsonRes({ calls: [] });
+      if (url.includes("/federation/nodes/node-mac/workspace")) {
+        return jsonRes({
+          node_id: "node-mac",
+          hostname: "mac-studio",
+          connected: true,
+          projects: [makeProject({ id: 2, name: "backend", root_path: "/Users/dev/backend" })],
+          cli_probes: [],
+        });
+      }
       if (url.includes("/federation/nodes/")) {
-        return jsonRes({ node_id: "node-mac", hostname: "mac-studio", connected: true, projects: [], cli_probes: [] });
+        return jsonRes({ node_id: "node-empty", hostname: "linux-box", connected: true, projects: [], cli_probes: [] });
       }
       if (url.includes("/federation/nodes")) {
         return jsonRes({

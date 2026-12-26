@@ -389,20 +389,29 @@ export class FederationAggregator {
     session.reconnectTimer.unref?.();
   }
 
+  private isPersistedRemoteThread(thread: AgentThread): boolean {
+    return thread.kind === "managed" || Boolean(thread.imported_at);
+  }
+
   private toRemoteThread(session: NodeSession, thread: AgentThread): AgentThread {
     const lock = thread.lock
       ? { ...thread.lock, ...(thread.lock.locked ? { source: "remote_federation" as const } : {}) }
       : undefined;
+    const live =
+      typeof thread.live === "boolean"
+        ? thread.live
+        : thread.state !== "stopped" && thread.state !== "error" && thread.archived !== true;
     return {
       ...thread,
       id: remoteThreadId(session.nodeId, thread.id),
       host: session.hostname,
       ...(lock ? { lock } : {}),
+      live,
       remote_node_id: session.nodeId,
       remote_thread_id: thread.id,
       mica_pane_id: null,
-      project_id: null,
-      project_name: null,
+      project_id: thread.project_id ?? null,
+      project_name: thread.project_name ?? null,
       room_ids: [],
     };
   }
@@ -784,7 +793,10 @@ export class FederationAggregator {
           }
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
-          if ((action === "offline" || action === "presence_offline") && removed.imported_at) {
+          if (
+            (action === "offline" || action === "presence_offline") &&
+            this.isPersistedRemoteThread(removed)
+          ) {
             const updated = { ...removed, live: false };
             session.threads.set(rawThreadId, updated);
             if (typeof envelope?.id === "number" && envelope.id > session.appliedSeq) {
@@ -844,7 +856,7 @@ export class FederationAggregator {
           action !== "remote_disconnected" &&
           action !== "imported" &&
           action !== "archive_imported" &&
-          (thread.archived === true || (thread.live === false && !thread.imported_at))
+          (thread.archived === true || (thread.live === false && !this.isPersistedRemoteThread(thread)))
         ) {
           if (staleVsSnapshot) return;
           if (!prev) return;

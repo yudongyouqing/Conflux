@@ -165,11 +165,12 @@ function mockFederationFetch(opts: { connected?: boolean } = {}) {
   }) as typeof fetch;
 }
 
-describe("Remote workspace curation: passive observed noise stays out, curated sessions stay in", () => {
-  it("hides unimported remote observed sessions from both zones while keeping managed/imported/attention sessions", async () => {
+describe("Remote workspace curation: 1:1 local parity, strict Zone 2 sources, and drag-from-inbox adoption", () => {
+  it("keeps unimported live observed sessions in Zone 1 only, shows managed/imported/MCP in Zone 2, and adopts via drag-and-drop", async () => {
     mockFederationFetch();
+    const adoptedCalls: Array<{ threadId: string; projectId: number }> = [];
     const threads = [
-      makeRemoteThread({ id: "remote::node-mac::m1", remote_thread_id: "m1", name: "远程托管" }),
+      makeRemoteThread({ id: "remote::node-mac::m1", remote_thread_id: "m1", name: "远程托管", live: false }),
       makeRemoteThread({
         id: "remote::node-mac::imp-1",
         remote_thread_id: "imp-1",
@@ -180,9 +181,17 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
         live: false,
       }),
       makeRemoteThread({
+        id: "remote::node-mac::mcp-1",
+        remote_thread_id: "mcp-1",
+        name: "远程 MCP 会话",
+        kind: "external",
+        origin: "hook_mcp",
+        live: false,
+      }),
+      makeRemoteThread({
         id: "remote::node-mac::obs-1",
         remote_thread_id: "obs-1",
-        name: "被动扫描噪音",
+        name: "远程活跃终端",
         kind: "external",
         origin: "observed",
         live: true,
@@ -190,7 +199,7 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
       makeRemoteThread({
         id: "remote::node-mac::obs-2",
         remote_thread_id: "obs-2",
-        name: "未整理目录噪音",
+        name: "未整理目录活跃终端",
         kind: "external",
         origin: "observed",
         live: true,
@@ -221,6 +230,9 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
           remoteProjects: REMOTE_PROJECTS,
           onSelectThread: () => {},
           onOpenNewWorkspace: () => {},
+          onAdoptThread: async (threadId, projectId) => {
+            adoptedCalls.push({ threadId, projectId });
+          },
         }),
       ),
     );
@@ -228,30 +240,44 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
     await waitFor(() => {
       assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::m1"));
     });
-    // Managed + explicitly imported sessions stay visible, grouped under the
-    // remote project directory (normalized path match, not the local registry).
+    // Zone 2: managed (even stopped!), imported, and hook_mcp appear under the remote project.
     assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::imp-1"));
+    assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::mcp-1"));
     assert.match(view.getByTestId("sidebar-dir-remote-api").textContent ?? "", /remote-api/);
-    // Passive unimported observed sessions never auto-flood Zone 1 or Zone 2…
-    assert.ok(view.queryByTestId("sidebar-thread-remote::node-mac::obs-1") === null);
-    assert.ok(view.queryByTestId("sidebar-thread-remote::node-mac::obs-2") === null);
-    // …including ones in directories outside the node's registered projects.
-    assert.ok(view.queryByTestId("sidebar-dir-uncurated-noise") === null);
-    // Attention (pending approvals) still surfaces a passive session.
-    assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::obs-approve"));
+    // Zone 2 NEVER auto-shows unimported observed sessions (local or remote).
+    assert.equal(view.queryByTestId("sidebar-thread-remote::node-mac::obs-1"), null);
+    assert.equal(view.queryByTestId("sidebar-thread-remote::node-mac::obs-2"), null);
+    assert.equal(view.queryByTestId("sidebar-thread-remote::node-mac::obs-approve"), null);
+    assert.equal(view.queryByTestId("sidebar-dir-uncurated-noise"), null);
+    // Zone 1 shows live & attention sessions (matching local machine 1:1).
+    assert.ok(view.getByTestId("inbox-thread-remote::node-mac::obs-1"));
+    assert.ok(view.getByTestId("inbox-thread-remote::node-mac::obs-approve"));
 
-    // The machine switcher count reflects curated visible threads, not the
-    // raw aggregator cache size (99).
+    // Dragging an active observed session from Zone 1 onto a Zone 2 project folder adopts it.
+    const dragData = new Map<string, string>();
+    const dataTransfer = {
+      effectAllowed: "none",
+      dropEffect: "none",
+      setData: (k: string, v: string) => dragData.set(k, v),
+      getData: (k: string) => dragData.get(k) ?? "",
+    };
+    fireEvent.dragStart(view.getByTestId("inbox-thread-remote::node-mac::obs-1"), { dataTransfer });
+    fireEvent.dragOver(view.getByTestId("sidebar-dir-remote-api"), { dataTransfer });
+    fireEvent.drop(view.getByTestId("sidebar-dir-remote-api"), { dataTransfer });
+    await waitFor(() => {
+      assert.deepEqual(adoptedCalls, [{ threadId: "remote::node-mac::obs-1", projectId: 101 }]);
+    });
+
+    // Machine switcher count reflects curated visible threads (managed + imported + mcp + attention = 4).
     fireEvent.click(view.getByTestId("sidebar-machine-switcher-btn"));
     await waitFor(() => assert.ok(view.getByTestId("sidebar-machine-switcher-popover")));
     assert.match(
       view.getByTestId("machine-option-node-node-mac").textContent ?? "",
-      /3 个会话/,
-      "visible count = managed + imported + pending-approval sessions",
+      /4 个会话/,
     );
   });
 
-  it("still shows the currently open and in-call passive remote sessions", async () => {
+  it("shows empty Zone 2 on a remote machine with zero curated projects and keeps live/in-call sessions in Zone 1", async () => {
     mockFederationFetch();
     const threads = [
       makeRemoteThread({
@@ -283,7 +309,7 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
           localHostname: "dev-win",
           curatedProjectsOnly: true,
           activeMachine: "node-mac",
-          remoteProjects: REMOTE_PROJECTS,
+          remoteProjects: [],
           onSelectThread: () => {},
           onOpenNewWorkspace: () => {},
         }),
@@ -291,9 +317,11 @@ describe("Remote workspace curation: passive observed noise stays out, curated s
     );
 
     await waitFor(() => {
-      assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::obs-open"));
+      assert.ok(view.getByTestId("inbox-thread-remote::node-mac::obs-open"));
     });
-    assert.ok(view.getByTestId("sidebar-thread-remote::node-mac::obs-call"));
+    assert.ok(view.getByTestId("inbox-thread-remote::node-mac::obs-call"));
+    assert.ok(view.getByTestId("sidebar-remote-empty"));
+    assert.equal(view.queryByTestId("sidebar-thread-remote::node-mac::obs-open"), null);
   });
 });
 

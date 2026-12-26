@@ -8,6 +8,8 @@ import { join } from "node:path";
 import type { AgentThread } from "@conflux/shared";
 import { startHttpServer } from "../http/server.js";
 import { resetLiveEventBusForTest } from "../core/event-bus.js";
+import { openDb, stopWalCheckpoint } from "../core/db.js";
+import { insertThread } from "../core/threads/store.js";
 import { initGitDir } from "./helpers.js";
 
 function getFreePort(): Promise<number> {
@@ -556,6 +558,65 @@ test("federation curation: dismiss propagates to peers; loopback archive browse 
       );
       assert.equal(proxyRes.status, 400, `proxy import must reject ${JSON.stringify(badBody)}`);
     }
+
+    // 9. Stopped managed thread parity & POST /threads/:id/adopt (local + federated):
+    const projRes = await fetch(`${baseB}/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ root_path: repoDir, name: "parity-repo" }),
+    });
+    assert.ok(projRes.status === 200 || projRes.status === 201);
+    const { project: remoteProj } = (await projRes.json()) as { project: { id: number } };
+    const dbB = openDb({ dbPath: join(dataB, "conflux-v2.db"), dataDir: dataB } as never);
+    let managedStopped: AgentThread;
+    let liveObs: AgentThread;
+    try {
+      managedStopped = insertThread(dbB, {
+        project_id: remoteProj.id,
+        name: "Stopped Managed On B",
+        kind: "managed",
+        origin: "managed",
+        runtime: "claude",
+        state: "stopped",
+        workdir: repoDir,
+      });
+      liveObs = insertThread(dbB, {
+        project_id: null,
+        name: "Active Observed On B",
+        kind: "external",
+        origin: "observed",
+        runtime: "claude",
+        state: "running",
+        workdir: repoDir,
+        external_session_id: "sess-adopt-remote",
+        heartbeat_at: new Date().toISOString(),
+      });
+    } finally {
+      stopWalCheckpoint(dbB);
+      dbB.close();
+    }
+    const exportWithStopped = ((await (
+      await fetch(`${baseB}/api/federation/threads`)
+    ).json()) as { threads: AgentThread[] }).threads;
+    const exportedManaged = exportWithStopped.find((t) => t.id === managedStopped.id);
+    assert.ok(exportedManaged, "stopped managed thread must be exported for 1:1 remote parity");
+    assert.equal(exportedManaged.project_id, remoteProj.id);
+
+    // Adopt a live observed thread on B via A's federated /threads/:id/adopt proxy.
+    const remoteAdoptId = `remote::${info.node_id}::${liveObs.id}`;
+    const adoptRes = await fetch(`${baseA}/threads/${encodeURIComponent(remoteAdoptId)}/adopt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: remoteProj.id }),
+    });
+    assert.equal(adoptRes.status, 200, "federated POST /threads/:id/adopt must succeed");
+    const { thread: adopted } = (await adoptRes.json()) as { thread: AgentThread };
+    assert.equal(adopted.id, remoteAdoptId);
+    assert.equal(adopted.project_id, remoteProj.id);
+    assert.ok(adopted.imported_at, "adopted thread must stamp imported_at");
+    const cachedAfterAdopt = (await threadsOn(baseA)).find((t) => t.id === remoteAdoptId);
+    assert.equal(cachedAfterAdopt?.project_id, remoteProj.id);
+    assert.ok(cachedAfterAdopt?.imported_at);
   } finally {
     if (prevSweepMs === undefined) delete process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS;
     else process.env.CONFLUX_FEDERATION_PRESENCE_SWEEP_MS = prevSweepMs;

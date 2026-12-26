@@ -523,9 +523,15 @@ test("presence: scanner process evidence vouches liveness; dead pids and stopped
       assert.ok(isThreadCurrentlyLive(live));
 
       const dead = findByRuntimeExternalSession(db, "claude", deadId);
-      assert.ok(dead, "dead-pid session is still promoted as browsable history");
-      assert.equal(dead.heartbeat_at ?? null, null, "a dead pid must never vouch liveness");
-      assert.equal(isThreadCurrentlyLive(dead), false);
+      assert.equal(dead, null, "dead-pid closed session must not auto-promote into workspace threads");
+      const archived = await coordinator.searchArchivedSessionsPage(deadId, "claude", 10, {
+        includeRecent: true,
+        catalog: true,
+      });
+      assert.ok(
+        archived.sessions.some((s) => s.external_session_id === deadId),
+        "dead-pid closed session stays available in archive catalog for explicit import",
+      );
 
       // An explicitly stopped session stays stopped even when a delayed scan
       // reports it locked with a live owning pid.
@@ -795,11 +801,18 @@ test("steady-state coordinator scan performs zero SQLite writes, preserves updat
     });
     await coordinator.scanOnce();
 
+    assert.equal(
+      findByRuntimeExternalSession(db, "claude", idleId),
+      null,
+      "closed offline session must not auto-promote on scan",
+    );
+    await coordinator.importArchivedSession({
+      runtime: "claude",
+      external_session_id: idleId,
+    });
     const idleBefore = findByRuntimeExternalSession(db, "claude", idleId)!;
     const activeBefore = findByRuntimeExternalSession(db, "claude", activeId)!;
     assert.ok(idleBefore && activeBefore);
-    // Startup must emit lock_changed for the locked session, NOT a bogus
-    // lock_released event for the already-idle session.
     assert.ok(lockEvents.some((e) => e.thread_id === activeBefore.id));
     assert.ok(
       !lockEvents.some((e) => e.thread_id === idleBefore.id),

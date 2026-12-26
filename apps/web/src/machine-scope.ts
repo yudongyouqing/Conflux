@@ -28,6 +28,15 @@ export function machineIdForThread(thread: AgentThread, localHostname: string): 
   return `host:${thread.host.trim().toLowerCase()}`;
 }
 
+// Three explicit sources allowed inside curated Zone 2 project folders:
+export function isCuratedWorkspaceThread(thread: AgentThread): boolean {
+  return (
+    thread.kind === "managed" ||
+    Boolean(thread.imported_at) ||
+    (thread.kind === "external" && thread.origin !== "observed" && thread.origin !== "delegated")
+  );
+}
+
 // Passive remote sessions that were merely observed on a federated machine and
 export function isRemoteUnimportedObserved(thread: AgentThread): boolean {
   return Boolean(
@@ -47,7 +56,7 @@ export function isThreadLocked(thread: AgentThread): boolean {
 }
 
 export function isThreadOnline(thread: AgentThread): boolean {
-  return thread.live === true || (thread.live !== false && Boolean(thread.remote_node_id));
+  return thread.live === true;
 }
 
 export function threadTier(thread: AgentThread): number {
@@ -80,7 +89,7 @@ export function workdirScope(thread: AgentThread): string {
   return thread.workdir;
 }
 
-// Whether a thread earns a sidebar row at all: managed workspaces, the open
+// Whether a thread earns a sidebar row (Zone 1 active/attention or Zone 2 curated).
 export function isMeaningfulSidebarThread(
   thread: AgentThread,
   opts: {
@@ -91,16 +100,15 @@ export function isMeaningfulSidebarThread(
   const active = thread.id === opts.activeThreadId;
   const demandsAttention =
     (thread.pending_approvals ?? 0) > 0 || opts.attentionThreadIds?.has(thread.id) === true;
-  const headline =
+  return (
     thread.kind === "managed" ||
+    Boolean(thread.imported_at) ||
     active ||
     isThreadOnline(thread) ||
     isThreadLocked(thread) ||
     thread.transcript_available === true ||
-    demandsAttention;
-  if (!headline) return false;
-  if (!isRemoteUnimportedObserved(thread)) return true;
-  return active || demandsAttention;
+    demandsAttention
+  );
 }
 
 function matchesCuratedProject(thread: AgentThread, projects: Project[]): boolean {
@@ -121,7 +129,7 @@ export interface MachineThreadVisibilityOptions {
   attentionThreadIds?: ReadonlySet<string>;
 }
 
-// Whether a thread is actually visible in its own machine's curated workspace:
+// Whether a thread is visible on its machine (identical rules for local & federated hosts).
 export function isVisibleInMachineWorkspace(
   thread: AgentThread,
   opts: MachineThreadVisibilityOptions,
@@ -129,35 +137,18 @@ export function isVisibleInMachineWorkspace(
   if (thread.origin === "delegated" && thread.id !== opts.activeThreadId) return false;
   const demandsAttention =
     (thread.pending_approvals ?? 0) > 0 || opts.attentionThreadIds?.has(thread.id) === true;
-  if (
-    isRemoteUnimportedObserved(thread) &&
-    thread.id !== opts.activeThreadId &&
-    !demandsAttention
-  ) {
-    return false;
-  }
   if (!opts.curatedProjectsOnly) return true;
   const machine = machineIdForThread(thread, opts.localHostname);
-  if (machine === "local") {
-    if (!matchesCuratedProject(thread, opts.localProjects ?? [])) return false;
-    if (
-      thread.kind === "external" &&
-      thread.origin === "observed" &&
-      !thread.imported_at &&
-      !isThreadLocked(thread) &&
-      !isThreadOnline(thread) &&
-      thread.id !== opts.activeThreadId
-    ) {
-      return false;
-    }
-    return true;
-  }
   if (machine.startsWith("host:")) {
     return true;
   }
-  const remoteProjects = opts.remoteProjects ?? [];
-  if (remoteProjects.length === 0) return true;
-  return matchesCuratedProject(thread, remoteProjects);
+  const hostProjects = machine === "local" ? (opts.localProjects ?? []) : opts.remoteProjects;
+  if (machine !== "local" && hostProjects === undefined) {
+    return isCuratedWorkspaceThread(thread) || demandsAttention || thread.id === opts.activeThreadId;
+  }
+  if (!matchesCuratedProject(thread, hostProjects ?? [])) return false;
+  if (isCuratedWorkspaceThread(thread)) return true;
+  return demandsAttention || thread.id === opts.activeThreadId;
 }
 
 export interface PickThreadForMachineOptions {
@@ -175,6 +166,7 @@ export function pickThreadForMachine(opts: PickThreadForMachineOptions): string 
   const candidates = opts.threads.filter((t) => {
     if (machineIdForThread(t, opts.localHostname) !== opts.machineId) return false;
     if (t.origin === "delegated") return false;
+    if (!isCuratedWorkspaceThread(t) && (t.pending_approvals ?? 0) === 0) return false;
     if (!isVisibleInMachineWorkspace(t, {
       localHostname: opts.localHostname,
       localProjects: opts.localProjects,
@@ -185,6 +177,7 @@ export function pickThreadForMachine(opts: PickThreadForMachineOptions): string 
     }
     return (
       t.kind === "managed" ||
+      Boolean(t.imported_at) ||
       isThreadOnline(t) ||
       isThreadLocked(t) ||
       t.transcript_available === true ||
