@@ -1,53 +1,80 @@
 name: Close Linked Issues on Dev
 
 # GitHub's native `Closes #123` only auto-closes issues on the default branch (`main`).
-# Because daily PRs merge into `dev`, close linked issues here when a `dev` PR merges.
+# Because daily PRs merge into `dev`, inspect merged PRs associated with commits pushed
+# to `dev` and close linked issues here. Using `push` avoids `pull_request_target` (which
+# GitHub blocks by default without an explicit Actions Event Policy) while retaining
+# `issues: write` in the trusted `dev` branch context even for merged fork PRs.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [dev]
 
 permissions:
+  contents: read
   issues: write
+  pull-requests: read
 
 jobs:
   close-linked-issues:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v9
         with:
           script: |
-            const pr = context.payload.pull_request;
-            const body = pr.body || "";
             const { owner, repo } = context.repo;
+            const commits = Array.isArray(context.payload.commits) && context.payload.commits.length > 0
+              ? context.payload.commits.map((c) => c.id).filter(Boolean)
+              : [context.sha];
+
+            const prsByNumber = new Map();
+            for (const commit_sha of commits) {
+              try {
+                const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  owner,
+                  repo,
+                  commit_sha,
+                });
+                for (const pr of prs) {
+                  if (pr.merged_at && pr.base?.ref === "dev") {
+                    prsByNumber.set(pr.number, pr);
+                  }
+                }
+              } catch (err) {
+                core.warning(`Failed to look up PRs for commit ${commit_sha}: ${err.message}`);
+              }
+            }
+
             const re = new RegExp(
               `\\b(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\\s*:?\\s*(?:${owner}\\/${repo})?#(\\d+)\\b`,
               "gi",
             );
-            const numbers = new Set();
-            for (const m of body.matchAll(re)) {
-              const num = Number(m[1]);
-              if (Number.isInteger(num) && num > 0) numbers.add(num);
-            }
-            for (const issue_number of numbers) {
-              try {
-                const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
-                if (issue.pull_request || issue.state !== "open") continue;
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number,
-                  body: `Closed automatically: merged into \`dev\` via PR #${pr.number}.`,
-                });
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number,
-                  state: "closed",
-                  state_reason: "completed",
-                });
-              } catch (err) {
-                core.warning(`Failed to close issue #${issue_number}: ${err.message}`);
+
+            for (const pr of prsByNumber.values()) {
+              const body = pr.body || "";
+              const numbers = new Set();
+              for (const m of body.matchAll(re)) {
+                const num = Number(m[1]);
+                if (Number.isInteger(num) && num > 0) numbers.add(num);
+              }
+              for (const issue_number of numbers) {
+                try {
+                  const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number });
+                  if (issue.pull_request || issue.state !== "open") continue;
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number,
+                    body: `Closed automatically: merged into \`dev\` via PR #${pr.number}.`,
+                  });
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number,
+                    state: "closed",
+                    state_reason: "completed",
+                  });
+                } catch (err) {
+                  core.warning(`Failed to close issue #${issue_number}: ${err.message}`);
+                }
               }
             }
