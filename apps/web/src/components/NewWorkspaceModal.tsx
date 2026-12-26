@@ -37,7 +37,6 @@ interface NewWorkspaceModalProps {
   defaultPrNumber?: number;
   threads?: AgentThread[];
   cliProbes: CliProbeEntry[];
-  /** When set, creates a managed session directly on the selected remote federation computer. */
   remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onCreated: (thread: AgentThread) => void;
 }
@@ -48,7 +47,7 @@ const PRIMARY_RUNTIMES: Array<{ id: RuntimeId; title: string }> = [
   { id: "antigravity", title: "Antigravity" },
 ];
 
-/** Generic ACP joins the engine picker only when its CLI is actually probed. */
+// Generic ACP joins the engine picker only when its CLI is actually probed.
 function engineChoicesFor(cliProbes: CliProbeEntry[]): Array<{ id: RuntimeId; title: string }> {
   return cliProbes.some((p) => p.runtime === "acp" && p.available)
     ? [...PRIMARY_RUNTIMES, { id: "acp" as RuntimeId, title: "ACP Agent" }]
@@ -160,9 +159,6 @@ export function NewWorkspaceModal({
     return () => { stale = true; clearTimeout(timer); };
   }, [lookupKey, number, projectId]);
   const target = lookupKey && preview?.key === lookupKey ? preview.pr : undefined;
-  // Same rules the server enforces in createWorktree: invalid custom branch
-  // names are flagged inline and block submission instead of surfacing raw
-  // git stderr after the request fails.
   const branchIssue =
     mode === "worktree" && branchName.trim() ? validateGitBranchName(branchName) : null;
   const canSubmit =
@@ -170,9 +166,6 @@ export function NewWorkspaceModal({
 
   const engineChoices = engineChoicesFor(cliProbes);
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
-  // Claude (--agent) and Antigravity (agy acp --agent) select a main agent by
-  // name; the definitions live in the runtime's own config, so this is a free
-  // entry with the known list as suggestions.
   const supportsAgentPick = runtime === "claude" || runtime === "antigravity";
 
   const handlePickNativeDir = async () => {
@@ -196,7 +189,6 @@ export function NewWorkspaceModal({
       return;
     }
     if (branchIssue) {
-      // The inline hint under the branch input already shows the reason.
       return;
     }
     if (!canSubmit || submitting) {
@@ -318,7 +310,6 @@ export function NewWorkspaceModal({
         </div>
 
         <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain px-5 pb-5 pt-2">
-          {/* Engine Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">引擎</label>
             <div className={`grid gap-2 ${engineChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}>
@@ -355,7 +346,6 @@ export function NewWorkspaceModal({
             </div>
           </div>
 
-          {/* Local Directory Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
               {remoteTarget ? "远程项目目录" : "本地项目目录"}
@@ -401,7 +391,6 @@ export function NewWorkspaceModal({
             )}
           </div>
 
-          {/* 3-Mode Workspace Selector */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
               隔离与 PR 模式
@@ -483,7 +472,6 @@ export function NewWorkspaceModal({
             </div>
           )}
 
-          {/* Progressive Disclosure: Advanced Options */}
           <div className="rounded-2xl border border-line/70 bg-elev/50">
             <button
               type="button"
@@ -637,7 +625,6 @@ export function NewWorkspaceModal({
                     />
                   </div>
 
-                  {/* Session guardrails: budget / turns / fallback / thinking display (Claude) */}
                   {runtime === "claude" && (
                   <div>
                     <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
@@ -734,7 +721,6 @@ export function NewWorkspaceModal({
                   </div>
                   )}
 
-                  {/* Multi-directory workspace & runtime sandbox */}
                   <div>
                     <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
                       <FolderOpen className="h-3 w-3" />

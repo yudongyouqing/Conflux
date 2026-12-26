@@ -60,7 +60,6 @@ export function loadOverviewSectionPrefs(): OverviewSectionPrefs {
   }
 }
 
-/** Same-tab broadcast so mounted Overview surfaces and Settings stay in sync instantly. */
 export const OVERVIEW_SECTIONS_CHANGED_EVENT = "conflux:overview-sections-changed";
 
 export function emitOverviewSectionPrefsChanged(prefs: OverviewSectionPrefs): void {
@@ -70,16 +69,11 @@ export function emitOverviewSectionPrefsChanged(prefs: OverviewSectionPrefs): vo
 export function saveOverviewSectionPrefs(prefs: OverviewSectionPrefs): void {
   try {
     window.localStorage.setItem(OVERVIEW_SECTIONS_STORAGE_KEY, JSON.stringify(prefs));
-  } catch {
-    // ignore storage quota errors
-  }
+  } catch { /* ignore */ }
   emitOverviewSectionPrefsChanged(prefs);
 }
 
-/**
- * Section visibility is owned by localStorage so Settings toggles apply on every
- * mount; the change event keeps already-mounted surfaces (pane / popover) live.
- */
+// Section visibility is owned by localStorage so Settings toggles apply on every
 function useLiveSectionPrefs(): OverviewSectionPrefs {
   const [prefs, setPrefs] = useState<OverviewSectionPrefs>(() => loadOverviewSectionPrefs());
   useEffect(() => {
@@ -126,7 +120,6 @@ export interface WorkspaceOverviewDataProps {
   subagents: OverviewSubagentItem[];
   backgroundTasks: LiveBackgroundTask[];
   previewPortLabel?: string;
-  /** Legacy prop kept for App wiring; visibility is storage-owned (see useLiveSectionPrefs). */
   sectionPrefs?: OverviewSectionPrefs;
   onToggleSection?: (id: OverviewSectionId) => void;
   onSelectTool: (tool: WorkspaceToolTab) => void;
@@ -247,11 +240,7 @@ function CustomizeSectionsMenu({
   );
 }
 
-/**
- * Image 1 (Expanded Right Panel Overview / New Tab search hub):
- * Search pill + Customize Sections menu + vertical tool actions + hairline-free
- * sections (Changed Files, Pull Requests, Subagents, Background Tasks).
- */
+// Image 1 (Expanded Right Panel Overview / New Tab search hub):
 export function WorkspaceOverviewPane({
   isGitRepo,
   gitFiles,
@@ -397,7 +386,6 @@ export function WorkspaceOverviewPane({
       className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain bg-paper px-4 py-4 text-xs"
     >
       <div className="mx-auto flex w-full max-w-[540px] flex-1 flex-col space-y-5">
-        {/* Top Search Pill + Customize Sections Menu */}
         <div className="flex items-center gap-1.5">
           <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full border border-line-strong bg-surface/80 px-3.5 text-ink-muted transition-colors focus-within:border-accent focus-within:bg-surface">
             <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
@@ -428,7 +416,6 @@ export function WorkspaceOverviewPane({
           />
         </div>
 
-        {/* Primary Vertical Action Rows */}
         {filteredActions.length > 0 && (
           <div className="space-y-0.5">
             {filteredActions.map((act) => {
@@ -449,7 +436,6 @@ export function WorkspaceOverviewPane({
           </div>
         )}
 
-        {/* Changed Files */}
         {(sectionPrefs.files || Boolean(needle)) && (filteredFiles.length > 0 || (!needle && isGitRepo !== false)) && (
           <section data-testid="overview-section-files" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
@@ -491,7 +477,6 @@ export function WorkspaceOverviewPane({
           </section>
         )}
 
-        {/* Pull Requests */}
         {(sectionPrefs.pulls || Boolean(needle)) && filteredPulls.length > 0 && (
           <section data-testid="overview-section-pulls" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
@@ -528,7 +513,6 @@ export function WorkspaceOverviewPane({
           </section>
         )}
 
-        {/* Subagents & Peer Calls */}
         {(sectionPrefs.subagents || Boolean(needle)) && filteredSubagents.length > 0 && (
           <section data-testid="overview-section-subagents" className="space-y-1.5">
             <div className="flex items-center justify-between px-2">
@@ -565,7 +549,6 @@ export function WorkspaceOverviewPane({
           </section>
         )}
 
-        {/* Background Tasks with hover Cancel Task */}
         {(sectionPrefs.tasks || Boolean(needle)) && filteredTasks.length > 0 && (
           <section data-testid="overview-section-tasks" className="space-y-1.5">
             <div className="flex items-center gap-2 px-2">
@@ -613,7 +596,6 @@ export function WorkspaceOverviewPane({
           </section>
         )}
 
-        {/* Empty search state */}
         {needle &&
           filteredActions.length === 0 &&
           filteredFiles.length === 0 &&
@@ -633,11 +615,7 @@ export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProp
   onOpenFullPanel: () => void;
 }
 
-/**
- * Docked Right-Side Compact Overview Panel:
- * Occupies the right column inside the workspace flex row so opening Overview
- * squeezes the conversation pane to the left instead of occluding it.
- */
+// Docked Right-Side Compact Overview Panel:
 export function WorkspaceOverviewPopover({
   open,
   onClose,
@@ -685,7 +663,6 @@ export function WorkspaceOverviewPopover({
       className="cfx-overview-drawer-inner flex min-h-0 flex-1 flex-col overflow-hidden bg-paper text-xs"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain divide-y divide-line/60">
-        {/* Top section: Overview + quick tool rows */}
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
             <span className="text-xs font-medium text-ink-muted">概览</span>
@@ -764,7 +741,6 @@ export function WorkspaceOverviewPopover({
           </div>
         </div>
 
-        {/* Pull Requests section */}
         {sectionPrefs.pulls && allPulls.length > 0 && (
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">
@@ -801,7 +777,6 @@ export function WorkspaceOverviewPopover({
           </div>
         )}
 
-        {/* Subagents & Peer Calls */}
         {sectionPrefs.subagents && subagents.length > 0 && (
           <div className="p-2">
             <button
@@ -839,7 +814,6 @@ export function WorkspaceOverviewPopover({
           </div>
         )}
 
-        {/* Background Tasks */}
         {sectionPrefs.tasks && backgroundTasks.length > 0 && (
           <div className="p-2">
             <button
@@ -884,7 +858,6 @@ export function WorkspaceOverviewPopover({
           </div>
         )}
 
-        {/* Changed Files preview */}
         {sectionPrefs.files && gitFiles.length > 0 && (
           <div className="p-2">
             <div className="flex items-center gap-2 px-2 pb-1 pt-0.5">

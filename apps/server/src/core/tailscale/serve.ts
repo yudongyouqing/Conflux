@@ -20,11 +20,7 @@ const defaultServeExec: TailscaleExec = (bin, args, opts) =>
     maxBuffer: 256 * 1024,
   }).then((r) => ({ stdout: r.stdout }));
 
-/**
- * Resolve the Tailscale CLI for `serve` commands the same way the detector
- * does: prefer concrete installed paths (macOS App Store binary first) over
- * the bare `tailscale` name, which fails with ENOENT on the App Store variant.
- */
+// Resolve the Tailscale CLI for `serve` commands the same way the detector
 export function resolveTailscaleBinary(candidates?: string[]): string {
   if (candidates?.length) return candidates[0];
   for (const bin of candidateBinaryPaths()) {
@@ -42,9 +38,7 @@ export interface TailscaleServeResult {
 
 export interface TailscaleServeOptions {
   exec?: TailscaleExec;
-  /** Binary override / candidate list (tests inject non-standard paths). */
   candidates?: string[];
-  /** Bypass the short-lived serve status cache. */
   force?: boolean;
 }
 
@@ -62,7 +56,6 @@ export function clearTailscaleServeCache(port?: number): void {
   }
 }
 
-/** Host-like map key: `machine.tail1234.ts.net`, `machine.tail1234.ts.net:443`, optionally scheme-prefixed. */
 const SERVE_HOST_KEY_RE = /^(?:https?:\/\/)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+)(?::\d+)?\/?$/i;
 
 function hostFromServeKey(key: string): string | null {
@@ -70,12 +63,7 @@ function hostFromServeKey(key: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-/**
- * Exact-port match for a serve backend target. Accepts the URL shapes
- * (`http://127.0.0.1:9527`) and bare `host:port` forward shapes
- * (`127.0.0.1:9527`, `localhost:9527`, `[::1]:9527`) that `tailscale serve`
- * emits; `19527` must never satisfy port `9527`.
- */
+// Exact-port match for a serve backend target. Accepts the URL shapes
 function serveTargetMatchesPort(target: unknown, port: number): boolean {
   if (typeof target !== "string" || !target.trim()) return false;
   const raw = target.trim();
@@ -91,14 +79,8 @@ function serveTargetMatchesPort(target: unknown, port: number): boolean {
             : 80;
       return targetPort === port;
     }
-    // Scheme-less "localhost:9527" parses as scheme "localhost": fall through
-    // to the bare host:port check below.
-  } catch {
-    // Not a URL at all: bare host:port forward target.
-  }
+  } catch { /* ignore */ }
   const trailing = raw.match(/^(.*):(\d+)$/);
-  // Host parts ending in ":" (unbracketed IPv6) or containing "//" (foreign
-  // scheme) are not host:port forwards.
   if (trailing && !trailing[1].endsWith(":") && !trailing[1].includes("//")) {
     return Number(trailing[2]) === port;
   }
@@ -110,13 +92,7 @@ interface ServeScanState {
   httpsUrl: string | null;
 }
 
-/**
- * Structural walk of the `serve status --json` tree. Tailscale versions vary
- * in nesting (top-level keyed by DNS name or serve port, `Web` handler maps
- * keyed by `host:port`, `TCP` forwards keyed by port), so match any
- * `Proxy` / `TCPForward` / `target` leaf whose backend port equals the
- * requested one, and remember the nearest host-like key as the public URL.
- */
+// Structural walk of the `serve status --json` tree. Tailscale versions vary
 function scanServeNode(node: unknown, port: number, hostCtx: string | null, out: ServeScanState): void {
   if (Array.isArray(node)) {
     for (const item of node) scanServeNode(item, port, hostCtx, out);
@@ -133,11 +109,9 @@ function scanServeNode(node: unknown, port: number, hostCtx: string | null, out:
   }
 }
 
-/** Boundary-safe text fallback for non-JSON `serve status` output (legacy CLIs). */
+// Boundary-safe text fallback for non-JSON `serve status` output (legacy CLIs).
 function scanServeText(text: string, port: number): ServeScanState {
   const out: ServeScanState = { enabled: false, httpsUrl: null };
-  // Port followed by end/quote/slash/whitespace only: `:19527` must never
-  // satisfy port `9527`, while `:9527/` (trailing path slash) must.
   const portRe = new RegExp(`(?::|\\/)${port}(?=$|["'\`/\\s])`);
   const hostRe = /https:\/\/([a-z0-9.-]+\.ts\.net)/i;
   let firstHost: string | null = null;
@@ -152,11 +126,7 @@ function scanServeText(text: string, port: number): ServeScanState {
   return out;
 }
 
-/**
- * Pure parser for `tailscale serve status --json` output against one local
- * backend port: structurally exact port matching (never a digit substring)
- * plus the public HTTPS URL of the site proxying THAT port, when known.
- */
+// Pure parser for `tailscale serve status --json` output against one local
 export function parseTailscaleServeStatus(
   stdout: string,
   port: number,
@@ -172,10 +142,7 @@ export function parseTailscaleServeStatus(
   }
 }
 
-/**
- * Read the current `tailscale serve` state for one local port. Any output we
- * cannot parse simply reports "not served" instead of failing the caller.
- */
+// Read the current `tailscale serve` state for one local port. Any output we
 export async function getTailscaleServeStatus(
   port: number,
   opts: TailscaleServeOptions = {},
@@ -202,9 +169,6 @@ export async function getTailscaleServeStatus(
       if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
       return value;
     } catch (err) {
-      // Exec-level failures (ENOENT after an upgrade, timeouts) are
-      // indistinguishable from "not served" for the caller, so leave a
-      // debug breadcrumb an operator can correlate.
       logger.debug({ err, port }, "tailscale serve status exec failed");
       const value = { enabled: false, https_url: null };
       if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
@@ -222,10 +186,7 @@ export async function getTailscaleServeStatus(
   return run;
 }
 
-/**
- * Explicitly enable `tailscale serve --bg <port>` (user-invoked only — never
- * triggered at startup) and report the resulting MagicDNS HTTPS URL.
- */
+// Explicitly enable `tailscale serve --bg <port>` (user-invoked only — never
 export async function enableTailscaleServe(
   port: number,
   opts: TailscaleServeOptions = {},

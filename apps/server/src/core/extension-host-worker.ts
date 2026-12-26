@@ -21,19 +21,9 @@ import type {
 } from "./extension-host-protocol.js";
 import { RpcPeer } from "./extension-host-protocol.js";
 
-/**
- * Extension Host worker entrypoint.
- *
- * Forked with `stdio: ["ignore", "pipe", "pipe", "ipc"]`; every log line goes
- * back over IPC (`sdk.log`) because this process may inherit pipes that must
- * never leak into the MCP stdout channel. Plugin ESM modules are imported with
- * a query-string cache buster so hot reloads re-evaluate the entry file.
- */
-
 const REQUEST_TIMEOUT_MS = 15_000;
 const HTTP_FETCH_TIMEOUT_MS = 60_000;
 
-/** Read-only hook events the worker accepts (mirrors the manifest allowlist). */
 const HOOK_EVENT_ALLOWLIST = new Set([
   "thread.updated",
   "workflow.run.created",
@@ -43,7 +33,6 @@ const HOOK_EVENT_ALLOWLIST = new Set([
   "plugin.updated",
 ]);
 
-/** Shape of a plugin module's default export (mirrors @conflux/plugin-sdk). */
 interface WorkerPluginTool {
   name: string;
   handler: (input: Record<string, unknown>, ctx: unknown) => unknown | Promise<unknown>;
@@ -81,11 +70,6 @@ interface ActivePluginRecord {
 
 const activePlugins = new Map<string, ActivePluginRecord>();
 
-/**
- * Native dynamic import through the global scope so TypeScript/esbuild cannot
- * rewrite it into a `require()` call — required to load ESM plugin entries
- * from this CommonJS-compiled worker.
- */
 const nativeImport = new Function("specifier", "return import(specifier);") as (
   specifier: string,
 ) => Promise<unknown>;
@@ -93,7 +77,6 @@ const nativeImport = new Function("specifier", "return import(specifier);") as (
 const peer = new RpcPeer(
   (msg) => {
     if (!process.send) {
-      // Channel closed: nothing more can be reported anywhere.
       process.exit(0);
     }
     process.send(msg);
@@ -104,9 +87,7 @@ const peer = new RpcPeer(
 function logToHost(pluginId: string, level: SdkLogParams["level"], message: string): void {
   try {
     peer.notify("sdk.log", { pluginId, level, message });
-  } catch {
-    // Host gone: nothing to do.
-  }
+  } catch { /* ignore */ }
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -115,7 +96,7 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-/** Build the host-mediated PluginContext handed to plugin code (invocation-scoped workdir). */
+// Build the host-mediated PluginContext handed to plugin code (invocation-scoped workdir).
 function buildPluginContext(pluginId: string, invocationWorkdir: string | null = null): Record<string, unknown> {
   const callHost = peer.request.bind(peer);
   return {
@@ -251,7 +232,6 @@ async function handleHostRequest(
   if (method === "plugin.activate") {
     const p = params as unknown as PluginActivateParams;
     if (!p?.pluginId || !p?.entryPath) throw new Error("plugin.activate 缺少 pluginId 或 entryPath");
-    // Replace any previous activation of the same plugin id first.
     const previous = activePlugins.get(p.pluginId);
     if (previous) {
       await runDeactivate(previous);
@@ -270,8 +250,6 @@ async function handleHostRequest(
       );
     }
     const tools = collectPluginTools(definition);
-    // Register the record BEFORE activate so ctx.commands/views/hooks
-    // registration inside activate lands on the live record.
     activePlugins.set(p.pluginId, {
       pluginId: p.pluginId,
       tools,
@@ -338,11 +316,7 @@ async function handleHostRequest(
   throw new Error(`未知方法：${method}`);
 }
 
-/**
- * Non-blocking host notifications. `hook.event` fans out to the plugin's
- * registered handlers; every handler error is isolated and logged back to the
- * host so one bad subscriber can never break the channel.
- */
+// Non-blocking host notifications. `hook.event` fans out to the plugin's
 function handleHostNotification(method: string, params: Record<string, unknown> | undefined): void {
   if (method !== "hook.event") return;
   const p = (params ?? {}) as unknown as HookEventParams;
@@ -407,7 +381,6 @@ process.on("message", (msg: unknown) => {
 });
 
 process.on("disconnect", () => {
-  // Host closed the channel (dispose): exit immediately, no cleanup needed.
   process.exit(0);
 });
 

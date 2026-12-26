@@ -12,7 +12,6 @@ interface ImportSessionsModalProps {
   initialDir?: string | null;
   projects: Project[];
   cliProbes?: CliProbeEntry[];
-  /** When set, browses & imports archived sessions on the selected remote computer. */
   remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onClose: () => void;
   onImported: (threadId: string) => void;
@@ -36,7 +35,6 @@ function directoryOptions(projects: Project[], sessions: Session[], initial?: st
     let key = pathKey(session.cwd);
     if (!paths.has(key)) paths.set(key, session.cwd);
     if (session.already_imported) continue;
-    // Count each session once for its own folder and each ancestor.
     while (true) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
       if (!key.includes("/")) break;
@@ -111,7 +109,6 @@ export function ImportSessionsModal({
     const scope = initialDir ? pathKey(initialDir) : "all";
     setDir(scope);
     resetFilters();
-    // A reopened dialog shares the in-flight batch, including partial results.
     if (task.current) return;
     let cancelled = false;
     setLoading(true);
@@ -195,8 +192,6 @@ export function ImportSessionsModal({
 
   async function runImport(items: Session[]) {
     if (task.current || !items.length) return;
-    // Keyboard Enter bypasses the disabled buttons; block the same way the
-    // NewWorkspaceModal does when the remote computer dropped mid-dialog.
     if (remoteTarget && !remoteTarget.connected) {
       setLoadError(`${remoteTarget.hostname} 已断线，恢复连接后即可导入其会话`);
       return;

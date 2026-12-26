@@ -182,7 +182,6 @@ export type TurnFinalizedListener = (info: {
   state: "completed" | "failed" | "interrupted";
   finalText: string | null;
   errorCode: string | null;
-  /** Structured output the runtime returned for the turn (JSON Schema mode); null when none. */
   structuredOutput: unknown;
 }) => void;
 
@@ -202,7 +201,6 @@ interface RawFrame {
   params: unknown;
 }
 
-/** Bounded accumulators for the text streamed by the active turn. */
 interface LiveStreamBuffers {
   text: string;
   thinking: string;
@@ -210,7 +208,6 @@ interface LiveStreamBuffers {
   thinkingTruncated: boolean;
 }
 
-/** Tail of a running tool's streamed output; dropped as soon as the tool completes. */
 interface LiveToolOutput {
   output: string;
   truncated: boolean;
@@ -229,26 +226,21 @@ interface LiveThreadProcess {
   deferred: RawFrame[];
   agentTexts: string[];
   liveApprovals: Map<number, number | string>;
-  /** Pending MCP elicitations keyed by their host-visible request id. */
   pendingElicitations: Map<
     string,
     { rpcId: number | string; elicitation: ThreadElicitation; timer: NodeJS.Timeout | null }
   >;
-  /** Structured output carried by the active turn's result frame, if any. */
   lastStructuredOutput: unknown;
   discoveredModels?: string[];
   discoveredModelOptions?: CliModelOption[];
   activeModel?: string | null;
   activeEffort?: string | null;
   projectId: number | null;
-  /** Counter for ephemeral frames; only ever surfaces as a negative, non-persistent `seq`. */
   liveSeq: number;
   stream: LiveStreamBuffers;
   toolOutputs: Map<string, LiveToolOutput>;
   contextUsage: ThreadContextUsage | null;
-  /** Background tasks (subagents, background shells) still running in this process. */
   tasks: Map<string, LiveBackgroundTask>;
-  /** Denied Guardian review payloads keyed by reviewId for one-click C2 approval. */
   guardianDeniedEvents: Map<string, Record<string, unknown>>;
   lastTextFrameAt: number;
   lastThinkingFrameAt: number;
@@ -268,57 +260,28 @@ export interface ThreadManagerOptions {
     opts?: ManagedLaunchOptions,
   ) => ManagedLaunchConfig;
   rpcOptions?: RpcOptions;
-  /** Directory holding `attachments/`; defaults to the database file's directory. */
   dataDir?: string | null;
-  /**
-   * Minimum gap between two streamed text (or thinking) frames of one turn.
-   * Deltas arriving sooner are folded into the next published frame's buffer.
-   * `0` publishes every delta.
-   */
   liveFrameIntervalMs?: number;
-  /**
-   * Loader for the Claude Agent SDK's top-level session functions
-   * (fork/rename/tag/archive/subagent transcripts). Tests inject a fake module
-   * here so no real CLI is ever spawned or scanned.
-   */
   claudeSessionLoader?: () => Promise<ClaudeSdkSessionModule>;
-  /**
-   * Override user home directory when reading offline CLI transcripts and local
-   * MCP configs. Defaults to `os.homedir()`; tests pass a temp dir to isolate
-   * from host-level CLI configs.
-   */
   homeDir?: string | null;
-  /**
-   * Reader for the Antigravity CLI's `agy usage --json` snapshot (used by
-   * stopped/local threads). Defaults to the real CLI runner behind a 30s TTL
-   * cache; tests inject a fake so no `agy` binary is ever spawned.
-   */
   agyUsageReader?: (opts?: { executable?: string; force?: boolean }) => Promise<AgyCliUsage | null>;
-  /**
-   * Runner for `agy conversations compact --yes <id>` (used by idle AND stopped
-   * Antigravity threads). Defaults to the real CLI helper; tests inject a fake
-   * so no `agy` binary is ever spawned.
-   */
   agyCompactRunner?: (
     conversationId: string,
     opts?: { executable?: string },
   ) => Promise<{ ok: boolean; message: string }>;
 }
 
-/** Longest streamed reply kept in memory for a partial-reply record. */
 const STREAM_BUFFER_MAX_CHARS = 128 * 1024;
 const DEFAULT_LIVE_FRAME_INTERVAL_MS = 50;
-/** MCP server names come from the runtime's own list; this only bounds what reaches logs and the SDK. */
 // eslint-disable-next-line no-control-regex -- rejecting control characters is the point of this check
 const MCP_SERVER_NAME_RE = /^[^\u0000-\u001f\u007f/\\%]{1,128}$/;
-/** Runtime-assigned ids are opaque tokens: no separators or control characters. */
 const RUNTIME_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 function emptyStream(): LiveStreamBuffers {
   return { text: "", thinking: "", textTruncated: false, thinkingTruncated: false };
 }
 
-/** Strip inline image bytes: timeline events carry attachment metadata only. */
+// Strip inline image bytes: timeline events carry attachment metadata only.
 function attachmentMeta(att: PromptAttachment): PromptAttachment {
   return {
     type: "image",
@@ -349,7 +312,7 @@ function errorWithStatus(message: string, statusCode: number): Error {
   return Object.assign(new Error(message), { statusCode });
 }
 
-/** Prompt sent when images are attached without any typed text. */
+// Prompt sent when images are attached without any typed text.
 function promptWithAttachments(prompt: string, attachmentCount: number): string {
   const trimmed = prompt.trim();
   if (trimmed || attachmentCount === 0) return prompt;
@@ -360,13 +323,7 @@ function errText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
 }
 
-/**
- * Strictly validate one `PUT /threads/:id/codex/model-providers` body against
- * the official `ProviderSettingsPatch` union: only known keys survive, every
- * nullable field must be string-or-null, `base_url` must be http(s) when set,
- * and Bedrock/GCP accept exactly their fixed provider ids. Key presence (not
- * value) decides what travels to the app-server: absent = preserve, null = clear.
- */
+// Strictly validate one `PUT /threads/:id/codex/model-providers` body against
 function validateCodexProviderPatch(raw: unknown): CodexModelProviderPatch {
   const body = raw as Record<string, unknown> | null | undefined;
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -377,7 +334,6 @@ function validateCodexProviderPatch(raw: unknown): CodexModelProviderPatch {
       throw errorWithStatus(`未知的模型提供商配置字段：${key}`, 400);
     }
   }
-  // `undefined` = key absent (preserve); null = explicit clear; string = value.
   const optStr = (key: string, maxLen: number): string | null | undefined => {
     const v = body[key];
     if (v === undefined) return undefined;
@@ -386,7 +342,6 @@ function validateCodexProviderPatch(raw: unknown): CodexModelProviderPatch {
     if (v.length > maxLen) throw errorWithStatus(`${key} 过长（最多 ${maxLen} 字符）`, 400);
     return v;
   };
-  // Non-nullable optional string (`name` on the official patch schema).
   const optStrNotNull = (key: string, maxLen: number): string | undefined => {
     const v = body[key];
     if (v === undefined) return undefined;
@@ -485,10 +440,7 @@ function toLaunchSpec(thread: AgentThread): ThreadLaunchSpec {
   };
 }
 
-/**
- * Resolve `@path` mentions in a prompt to safe, confined in-workdir text
- * resources for ACP runtimes advertising `promptCapabilities.embeddedContext` (D2).
- */
+// Resolve `@path` mentions in a prompt to safe, confined in-workdir text
 export function resolveSafeEmbeddedContext(workdir: string, prompt: string): TurnEmbeddedContext[] {
   if (!workdir || !prompt.includes("@")) return [];
   let rootReal: string;
@@ -518,7 +470,6 @@ export function resolveSafeEmbeddedContext(workdir: string, prompt: string): Tur
     }
     try {
       const buf = readFileSync(real);
-      // Skip binary files containing null bytes.
       if (buf.includes(0)) continue;
       seen.add(real);
       out.push({
@@ -533,15 +484,10 @@ export function resolveSafeEmbeddedContext(workdir: string, prompt: string): Tur
   return out;
 }
 
-/** Agent definition names the runtime accepts (letters, digits, dashes, dots). */
 const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_. -]{0,127}$/;
-/** Tool name / pattern allowlist for Claude `allowedTools` / `disallowedTools`. */
 const TOOL_PATTERN_RE = /^[A-Za-z0-9_.:/*() -]{1,128}$/;
-/** Skill identifier allowlist for Claude `options.skills`. */
 const SKILL_NAME_RE = /^[A-Za-z0-9_.:/@-]{1,128}$/;
-/** Allowed Claude SDK beta flags (B1). */
 const ALLOWED_CLAUDE_BETAS = new Set(["context-1m-2025-08-07"]);
-/** Write/exec tools blocked by default on read-only delegated Claude threads (B2). */
 const READ_ONLY_DISALLOWED_TOOLS = ["Edit", "Write", "NotebookEdit", "Bash"];
 
 function sanitizeSdkConfig(
@@ -652,8 +598,6 @@ function sanitizeSdkConfig(
         out.permission_profile = trimmed;
       }
     }
-    // Persisted runtime tuning: applied on the next session start/resume so
-    // edits made while the session is stopped are never lost.
     if (rec.max_thinking_tokens !== undefined && rec.max_thinking_tokens !== null) {
       if (
         typeof rec.max_thinking_tokens !== "number" ||
@@ -679,20 +623,15 @@ function sanitizeSdkConfig(
       if (trimmed) out.output_style = trimmed;
     }
   }
-  // B2: Protocol-level read-only enforcement for delegated read-only Claude threads.
   if (opts.readOnly === true && opts.runtime === "claude" && !out.allowed_tools) {
     out.disallowed_tools = [...new Set([...(out.disallowed_tools ?? []), ...READ_ONLY_DISALLOWED_TOOLS])];
   }
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/** Host-side ceiling for an unanswered elicitation; the MCP server usually times out first. */
 const ELICITATION_TIMEOUT_MS = 10 * 60 * 1000;
 
-/**
- * Validate optional session guardrails shared by Items 10/11. Throws a 400
- * error carrying the offending field; a `null`/absent value passes untouched.
- */
+// Validate optional session guardrails shared by Items 10/11. Throws a 400
 function sanitizeGuardrails(input: {
   max_budget_usd?: number | null;
   max_turns?: number | null;
@@ -759,8 +698,6 @@ function sanitizeGuardrails(input: {
       if (!isAbsolute(dir) || /^[a-zA-Z]:(?![\\/])/.test(dir)) {
         throw bad("additional_dirs", `必须为绝对路径：${dir}`);
       }
-      // Existing directories only, canonicalized via realpathSync so symlinks
-      // cannot hide the true target directory.
       const resolved = resolve(dir);
       let real: string;
       let stat: ReturnType<typeof statSync>;
@@ -794,7 +731,7 @@ function sanitizeGuardrails(input: {
 
 const MAX_OUTPUT_SCHEMA_BYTES = 32 * 1024;
 
-/** Validate an optional JSON Schema object (plain JSON, object-shaped, <= 32 KB). */
+// Validate an optional JSON Schema object (plain JSON, object-shaped, <= 32 KB).
 function sanitizeOutputSchema(raw: unknown): Record<string, unknown> | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== "object" || Array.isArray(raw)) {
@@ -805,7 +742,6 @@ function sanitizeOutputSchema(raw: unknown): Record<string, unknown> | null {
     if (Buffer.byteLength(serialized, "utf8") > MAX_OUTPUT_SCHEMA_BYTES) {
       throw errorWithStatus("无效的 output_schema：序列化体积超过 32 KB 上限", 400);
     }
-    // Round-trip guards against non-JSON values (undefined, functions, ...).
     const roundtripped = JSON.parse(serialized) as Record<string, unknown>;
     return typeof roundtripped === "object" && roundtripped !== null && !Array.isArray(roundtripped)
       ? roundtripped
@@ -816,7 +752,7 @@ function sanitizeOutputSchema(raw: unknown): Record<string, unknown> | null {
   }
 }
 
-/** Validate and cap inbound subagent definitions; returns null when none survive. */
+// Validate and cap inbound subagent definitions; returns null when none survive.
 function sanitizeAgentDefinitions(
   input: Record<string, RuntimeAgentDefinition> | null | undefined,
 ): Record<string, RuntimeAgentDefinition> | null {
@@ -877,11 +813,7 @@ export class ThreadManager {
     };
   }
 
-  /**
-   * Claude disk-level session operations. Honors the test seam first: an
-   * injected `claudeSessionLoader` wins over the adapter's default so unit
-   * tests never touch the real CLI's session store.
-   */
+  // Claude disk-level session operations. Honors the test seam first: an
   private claudeOffline(): AdapterOfflineSession | null {
     if (this.opts.claudeSessionLoader) {
       this.claudeOfflineCache ??= createClaudeOfflineSession(this.opts.claudeSessionLoader);
@@ -894,13 +826,13 @@ export class ThreadManager {
     }
   }
 
-  /** Directory holding `attachments/`; null for an in-memory database, which cannot store files. */
+  // Directory holding `attachments/`; null for an in-memory database, which cannot store files.
   private resolveDataDir(): string | null {
     if (this.opts.dataDir !== undefined) return this.opts.dataDir;
     return this.db.name && this.db.name !== ":memory:" ? dirname(this.db.name) : null;
   }
 
-  /** `seq` of the newest persisted event of a thread — the ordering anchor for live frames. */
+  // `seq` of the newest persisted event of a thread — the ordering anchor for live frames.
   private latestEventSeq(threadId: string): number {
     if (!this.latestSeqStmt) {
       this.latestSeqStmt = this.db.prepare(
@@ -972,9 +904,7 @@ export class ThreadManager {
       ...(live?.discoveredModels && live.discoveredModels.length > 0
         ? { available_models: live.discoveredModels }
         : {}),
-      // Recovered on reload so background work started earlier is still stoppable.
       ...(live && live.tasks.size > 0 ? { background_tasks: [...live.tasks.values()] } : {}),
-      // Pending MCP elicitations of the live session (in-memory only).
       ...(live && live.pendingElicitations.size > 0
         ? { pending_elicitations: [...live.pendingElicitations.values()].map((e) => e.elicitation) }
         : {}),
@@ -984,11 +914,7 @@ export class ThreadManager {
     };
   }
 
-  /**
-   * One-step zero-ceremony Agent creation: optional isolated git worktree,
-   * strict single-writer directory lock for non-worktree dirs, insert `agent_threads`,
-   * spawn native child process with Conflux MCP injected, and publish live event.
-   */
+  // One-step zero-ceremony Agent creation: optional isolated git worktree,
   async createAndStartThread(input: {
     project_id?: number | null;
     workdir?: string;
@@ -1004,28 +930,17 @@ export class ThreadManager {
     pr_number?: number | string | null;
     parent_thread_id?: string | null;
     initial_prompt?: string | null;
-    /** Provenance tag for the new thread row (defaults to `managed`). */
     origin?: ThreadOrigin;
-    /** Main agent to run the session as (Claude `--agent`, Antigravity `--agent`). */
     agent?: string | null;
-    /** Extra subagent definitions (Claude `options.agents`); transient, not persisted. */
     agents?: Record<string, RuntimeAgentDefinition> | null;
-    /**
-     * Read-only delegated workers skip the single-writer directory lock in
-     * direct mode: they cannot write, so they may share cwd with the
-     * orchestrator that spawned them.
-     */
     read_only?: boolean;
-    /** Session guardrails (Claude options / ACP flags). */
     max_budget_usd?: number | null;
     max_turns?: number | null;
     fallback_model?: string | null;
     thinking_display?: string | null;
     additional_dirs?: string[] | null;
     sandbox_enabled?: boolean;
-    /** Optional JSON Schema constraining the agent's structured output. */
     output_schema?: Record<string, unknown> | null;
-    /** Optional runtime-specific SDK configuration (betas, tool lists, task budget, etc.). */
     sdk_config?: ThreadSdkConfig | null;
   }): Promise<AgentThread> {
     if (!isValidRuntime(input.runtime)) {
@@ -1081,8 +996,6 @@ export class ThreadManager {
       worktreeBranch = wt.branch;
       baseBranch = wt.baseBranch;
     } else {
-      // Direct mode: read-only delegated audit workers may share the caller's
-      // cwd; every other writer still takes the single-writer lock.
       if (input.read_only !== true) {
         assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
       }
@@ -1115,8 +1028,6 @@ export class ThreadManager {
       output_schema: outputSchema,
       sdk_config: sdkConfig,
     });
-    // Subagent definitions travel with the launch spec only; keeping them on
-    // the in-memory row hands them to spawnAndAttach without a schema change.
     if (agents) thread.agents = agents;
 
     try {
@@ -1143,17 +1054,12 @@ export class ThreadManager {
     return this.decorateThread(getThread(this.db, thread.id)!);
   }
 
-  /**
-   * Stop a managed thread's child process while preserving full history,
-   * checkpoints, worktree, and `provider_thread_id` for one-click resume.
-   */
+  // Stop a managed thread's child process while preserving full history,
   async stopThread(threadId: string): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
     const live = this.live.get(threadId);
     if (live) {
-      // Cancel elicitations while this connection still owns the thread, so
-      // the runtime gets its response and listeners see the resolved event.
       this.clearPendingElicitations(live, "thread stopped");
       this.live.delete(threadId);
       const inFlightId = live.activeTurn?.runId ?? live.submittingRunId;
@@ -1169,15 +1075,9 @@ export class ThreadManager {
       if (live.adapter.closeSession) {
         try {
           await live.adapter.closeSession(live.proc.conn, live.providerThreadId);
-        } catch {
-          // Best-effort graceful close before SIGTERM.
-        }
+        } catch { /* ignore */ }
       }
       live.proc.kill();
-      // Flip the row to stopped synchronously right after the kill, before
-      // awaiting reaping: an `enqueuePrompt` auto-resume landing during that
-      // wait installs a fresh live entry and rewrites the row itself, so a
-      // late update here could clobber a live thread back to stopped.
       if (!this.live.has(threadId)) {
         const stoppedRow = updateThread(this.db, threadId, {
           state: "stopped",
@@ -1212,10 +1112,7 @@ export class ThreadManager {
     return updated;
   }
 
-  /**
-   * Resume a stopped managed thread on a fresh child process, rejoining its saved
-   * `provider_thread_id` while enforcing the single-writer directory lock.
-   */
+  // Resume a stopped managed thread on a fresh child process, rejoining its saved
   async resumeThread(threadId: string): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
@@ -1243,11 +1140,7 @@ export class ThreadManager {
     return updated;
   }
 
-  /**
-   * Same-engine / same-series model switch without breaking context prefixes:
-   * uses native live `setModel` when supported (ACP), otherwise transparently
-   * stops & resumes on the exact same `provider_thread_id` with the new model.
-   */
+  // Same-engine / same-series model switch without breaking context prefixes:
   async switchModel(threadId: string, model: string): Promise<{ thread: AgentThread; hotSwitched: boolean }> {
     const nextModel = model.trim();
     const thread = getThread(this.db, threadId);
@@ -1298,7 +1191,7 @@ export class ThreadManager {
     return { thread: updated, hotSwitched };
   }
 
-  /** Toggle per-agent approval mode (`ask` | `auto`) live. */
+  // Toggle per-agent approval mode (`ask` | `auto`) live.
   setApprovalMode(threadId: string, mode: ApprovalMode): AgentThread {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
@@ -1334,11 +1227,7 @@ export class ThreadManager {
     return updated;
   }
 
-  /**
-   * Best-effort rename on the provider's own session store: a live connection
-   * answers through it (Codex `thread/name/set`), Claude renames its transcript
-   * files on disk. Failures only log — the Conflux row is already renamed.
-   */
+  // Best-effort rename on the provider's own session store: a live connection
   private syncProviderSessionName(thread: AgentThread, name: string): void {
     const providerId = thread.provider_thread_id;
     if (!providerId) return;
@@ -1363,12 +1252,7 @@ export class ThreadManager {
     })();
   }
 
-  /**
-   * Deliver a user or room/workflow prompt to a managed thread with delivery mode:
-   *  - `steer`: inject into active turn if running (falls back to queue if idle)
-   *  - `interrupt`: cancel active turn then enqueue the new prompt
-   *  - `queue` (default): FIFO queue + immediate pump
-   */
+  // Deliver a user or room/workflow prompt to a managed thread with delivery mode:
   async enqueuePrompt(
     threadId: string,
     input: {
@@ -1377,9 +1261,7 @@ export class ThreadManager {
       roomId?: number | null;
       deliveryMode?: ManagedDeliveryMode;
       senderLabel?: string;
-      /** Already validated and persisted image attachments (metadata only). */
       attachments?: PromptAttachment[];
-      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex C3). */
       skills?: TurnSkillReference[];
     },
   ): Promise<{ run: ThreadRun | null; steered?: boolean }> {
@@ -1488,7 +1370,7 @@ export class ThreadManager {
     return { accepted: true };
   }
 
-  /** Query live SDK-reported slash commands when the active connection supports `commands/list`. */
+  // Query live SDK-reported slash commands when the active connection supports `commands/list`.
   async listLiveRuntimeCommands(
     threadId: string,
   ): Promise<Array<{ name: string; description?: string; argumentHint?: string }>> {
@@ -1509,11 +1391,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Execute a native runtime RPC slash command on a live managed thread
-   * (e.g. Codex `thread/compact/start` for `/compact`, `review/start` for `/review`).
-   * Returns `handled: false` when the command should instead be sent as a normal turn prompt.
-   */
+  // Execute a native runtime RPC slash command on a live managed thread
   async executeNativeSlashCommand(
     threadId: string,
     rawCommand: string,
@@ -1532,8 +1410,6 @@ export class ThreadManager {
     }
 
     if (command === "review") {
-      // `/review <args>` maps its free text onto the protocol's custom target;
-      // a bare `/review` reviews the uncommitted changes.
       const target: ThreadReviewTarget = args.trim()
         ? { type: "custom", instructions: args.trim() }
         : { type: "uncommitted" };
@@ -1548,14 +1424,7 @@ export class ThreadManager {
     return { handled: false, mode: "prompt" };
   }
 
-  /**
-   * Compact the session's context with the runtime's own mechanism.
-   * Codex exposes a control RPC; Claude compacts through its `/compact`
-   * command, which has to run as a real turn so the executor keeps exclusive
-   * control of the session for as long as the compaction works. Antigravity
-   * shrinks the conversation through its own CLI, so idle/live AND
-   * stopped/observed threads can all compact.
-   */
+  // Compact the session's context with the runtime's own mechanism.
   async compactThread(threadId: string): Promise<{ supported: boolean; message: string }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1577,10 +1446,7 @@ export class ThreadManager {
     throw errorWithStatus("当前运行时不支持原生上下文压缩", 409);
   }
 
-  /**
-   * `agy conversations compact --yes <id>` works on the CLI's own conversation
-   * store, so the thread needs no live ACP session — only its conversation id.
-   */
+  // `agy conversations compact --yes <id>` works on the CLI's own conversation
   private async compactAgyThread(
     thread: AgentThread,
     live: LiveThreadProcess | null,
@@ -1624,11 +1490,7 @@ export class ThreadManager {
     return { supported: true, message: res.message };
   }
 
-  /**
-   * Re-send the live session's initialize request (Claude `Query.reinitialize()`):
-   * the CLI re-reads its config/hooks and answers fresh init metadata. Only a
-   * live runtime that advertises the control method can answer.
-   */
+  // Re-send the live session's initialize request (Claude `Query.reinitialize()`):
   async reinitializeThread(threadId: string): Promise<ThreadReinitializeResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1649,8 +1511,6 @@ export class ThreadManager {
     }
     try {
       const res = await live.adapter.reinitialize(live.proc.conn, live.providerThreadId);
-      // The init response refreshed the connection's model/option caches; let
-      // the executor's discovery layer pick them up (context windows included).
       if (res.ok) void this.refreshDiscoveredModels(live);
       return {
         thread_id: threadId,
@@ -1681,7 +1541,7 @@ export class ThreadManager {
     return "已触发 Codex 原生上下文压缩 (/compact)";
   }
 
-  /** Latest context usage; asks the live runtime when available, else reads the local CLI transcript on disk. */
+  // Latest context usage; asks the live runtime when available, else reads the local CLI transcript o...
   async getContextUsage(threadId: string): Promise<ThreadContextUsageResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1719,11 +1579,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: false, usage: null };
   }
 
-  /**
-   * Account summary and plan rate limits. A live session asks its runtime;
-   * stopped/local threads still answer from local sources — the AGY CLI for
-   * Antigravity, the last rate limits recorded in a Claude/Codex transcript.
-   */
+  // Account summary and plan rate limits. A live session asks its runtime;
   async getThreadAccount(threadId: string): Promise<ThreadAccountResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1736,8 +1592,6 @@ export class ThreadManager {
       if (!res || this.live.get(threadId) !== live) {
         return this.getOfflineThreadAccount(thread);
       }
-      // Fold freshly reported rate limits into the live usage snapshot so the
-      // usage popover and the account panel agree.
       if (res.rate_limits.length > 0) {
         this.applyRateLimits(live, res.rate_limits);
         this.publishUsageFrame(live);
@@ -1751,7 +1605,7 @@ export class ThreadManager {
     }
   }
 
-  /** Stopped/local fallback: CLI quota snapshot (AGY) or transcript rate limits. */
+  // Stopped/local fallback: CLI quota snapshot (AGY) or transcript rate limits.
   private async getOfflineThreadAccount(thread: AgentThread): Promise<ThreadAccountResponse> {
     if (thread.runtime === "antigravity") {
       try {
@@ -1768,9 +1622,7 @@ export class ThreadManager {
             ...(cli.credits ? { credits: cli.credits } : {}),
           };
         }
-      } catch {
-        // best-effort: fall through to the unsupported answer
-      }
+      } catch { /* ignore */ }
     } else if (thread.runtime === "codex" || thread.runtime === "claude") {
       const offline = readOfflineContextUsage(thread, { homeDir: this.opts.homeDir });
       if (offline?.rate_limits && offline.rate_limits.length > 0) {
@@ -1792,7 +1644,7 @@ export class ThreadManager {
     };
   }
 
-  /** Consume one Codex rate-limit reset credit (one-click plan-limit extension). */
+  // Consume one Codex rate-limit reset credit (one-click plan-limit extension).
   async consumeThreadResetCredit(threadId: string): Promise<ThreadResetCreditResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -1819,7 +1671,7 @@ export class ThreadManager {
     }
   }
 
-  /** Start a native code review on a live Codex thread. */
+  // Start a native code review on a live Codex thread.
   async startThreadReview(
     threadId: string,
     target: ThreadReviewTarget,
@@ -1884,7 +1736,7 @@ export class ThreadManager {
     };
   }
 
-  /** Adjust thinking budget and/or display mode on a live Claude session. */
+  // Adjust thinking budget and/or display mode on a live Claude session.
   async setThreadThinking(
     threadId: string,
     opts: {
@@ -1916,8 +1768,6 @@ export class ThreadManager {
     ) {
       throw errorWithStatus("thinking_display 必须为 summarized | omitted | highlights 或 null", 400);
     }
-    // Persist the display choice so resumes and reloads keep it; the token
-    // budget rides sdk_config so tuning a stopped session applies on next start.
     const updated =
       updateThread(this.db, threadId, {
         ...(touchDisplay ? { thinking_display: opts.thinking_display ?? null } : {}),
@@ -1932,7 +1782,6 @@ export class ThreadManager {
       }) ?? thread;
     const live = this.live.get(threadId);
     if (!live) {
-      // Offline tuning: saved now, applied automatically once the session starts.
       publishLiveEvent({
         type: "thread.updated",
         project_id: updated.project_id,
@@ -1980,11 +1829,7 @@ export class ThreadManager {
     return { ok: applied, supported: true, thread: this.decorateThread(updated) };
   }
 
-  /**
-   * Merge settings into the flag-settings layer of a live Claude session.
-   * `fastMode` / `outputStyle` are also persisted onto the thread so edits made
-   * while the session is stopped apply automatically on the next start.
-   */
+  // Merge settings into the flag-settings layer of a live Claude session.
   async applyThreadFlagSettings(
     threadId: string,
     settings: Record<string, unknown>,
@@ -2023,7 +1868,6 @@ export class ThreadManager {
     }
     const live = this.live.get(threadId);
     if (!live) {
-      // Offline tuning: saved now, applied automatically once the session starts.
       return { ok: true, supported: thread.runtime === "claude", deferred: true };
     }
     if (!live.adapter.applyFlagSettings) {
@@ -2050,7 +1894,7 @@ export class ThreadManager {
     return { ok: applied, supported: true };
   }
 
-  /** Query available and active output styles on a live runtime (Claude `initializationResult`). */
+  // Query available and active output styles on a live runtime (Claude `initializationResult`).
   async getThreadOutputStyles(threadId: string): Promise<ThreadOutputStylesResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2070,7 +1914,7 @@ export class ThreadManager {
     };
   }
 
-  /** Reload output styles from disk on a live runtime and return the refreshed list. */
+  // Reload output styles from disk on a live runtime and return the refreshed list.
   async reloadThreadOutputStyles(threadId: string): Promise<ThreadOutputStylesResponse & { ok: boolean }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2083,7 +1927,7 @@ export class ThreadManager {
     return { ...refreshed, ok };
   }
 
-  /** Persist allowlisted settings to Claude's localSettings or userSettings file (B5). */
+  // Persist allowlisted settings to Claude's localSettings or userSettings file (B5).
   async updateThreadRuntimeSettings(
     threadId: string,
     source: ThreadSettingsSource,
@@ -2111,7 +1955,7 @@ export class ThreadManager {
     return { ok: applied, supported: true };
   }
 
-  /** Fetch authoritative provider-store session metadata (and optional messages) via official SDK helpers (B7/D4). */
+  // Fetch authoritative provider-store session metadata (and optional messages) via official SDK help...
   async getProviderSessionInfo(
     threadId: string,
     opts: { includeMessages?: boolean; limit?: number } = {},
@@ -2126,8 +1970,6 @@ export class ThreadManager {
         return { thread_id: threadId, supported: true, info, sessions };
       }
     }
-    // Live Codex sessions answer through thread/read (+ best-effort thread/list)
-    // instead of an offline SDK store; null means the vintage cannot answer.
     if (live && live.adapter.getProviderSessionInfo) {
       try {
         const res = await live.adapter.getProviderSessionInfo(
@@ -2143,9 +1985,7 @@ export class ThreadManager {
             ...(res.sessions ? { sessions: res.sessions } : {}),
           };
         }
-      } catch {
-        // fall through to the unsupported answer below
-      }
+      } catch { /* ignore */ }
     }
     const providerId = thread.provider_thread_id;
     if (!providerId || thread.runtime !== "claude") {
@@ -2172,7 +2012,7 @@ export class ThreadManager {
     }
   }
 
-  /** Query runtime auth methods & logout capability (ACP D1). */
+  // Query runtime auth methods & logout capability (ACP D1).
   async getThreadAuthInfo(threadId: string): Promise<ThreadAuthInfoResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2192,7 +2032,7 @@ export class ThreadManager {
     };
   }
 
-  /** Trigger runtime authentication flow (ACP `authenticate` D1 / Codex `account/login/start` C1). */
+  // Trigger runtime authentication flow (ACP `authenticate` D1 / Codex `account/login/start` C1).
   async authenticateThread(
     threadId: string,
     methodId: string,
@@ -2222,7 +2062,7 @@ export class ThreadManager {
     }
   }
 
-  /** Cancel an in-progress runtime login flow (Codex `account/login/cancel`, C1). */
+  // Cancel an in-progress runtime login flow (Codex `account/login/cancel`, C1).
   async cancelThreadAuth(threadId: string, loginId: string): Promise<{ ok: boolean; supported: boolean }> {
     const clean = loginId.trim();
     if (!clean || clean.length > 128) throw errorWithStatus("login_id 无效", 400);
@@ -2238,7 +2078,7 @@ export class ThreadManager {
     }
   }
 
-  /** Trigger runtime auth logout (ACP `auth/logout` D1 / Codex `account/logout` C1). */
+  // Trigger runtime auth logout (ACP `auth/logout` D1 / Codex `account/logout` C1).
   async logoutThreadAuth(threadId: string): Promise<{ ok: boolean; supported: boolean }> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2248,7 +2088,7 @@ export class ThreadManager {
     return { ok, supported: true };
   }
 
-  /** Approve a Guardian-denied action on a live Codex thread (C2). */
+  // Approve a Guardian-denied action on a live Codex thread (C2).
   async approveGuardianDeniedAction(
     threadId: string,
     opts: { reviewId?: string; event?: Record<string, unknown> },
@@ -2281,7 +2121,7 @@ export class ThreadManager {
     }
   }
 
-  /** List runtime-native skills (Codex `skills/list`, C3). */
+  // List runtime-native skills (Codex `skills/list`, C3).
   async listThreadRuntimeSkills(
     threadId: string,
     forceReload = false,
@@ -2304,7 +2144,7 @@ export class ThreadManager {
     };
   }
 
-  /** Enable or disable a runtime-native skill (Codex `skills/config/write`, C3). */
+  // Enable or disable a runtime-native skill (Codex `skills/config/write`, C3).
   async setThreadRuntimeSkillEnabled(
     threadId: string,
     opts: { path?: string; name?: string; enabled: boolean },
@@ -2332,7 +2172,7 @@ export class ThreadManager {
     }
   }
 
-  /** Paginated provider turns (Codex `thread/turns/list`, C4). */
+  // Paginated provider turns (Codex `thread/turns/list`, C4).
   async listThreadProviderTurns(
     threadId: string,
     opts: { cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" } = {},
@@ -2356,7 +2196,7 @@ export class ThreadManager {
     };
   }
 
-  /** Paginated provider turn items (Codex `thread/items/list`, C4). */
+  // Paginated provider turn items (Codex `thread/items/list`, C4).
   async listThreadProviderItems(
     threadId: string,
     opts: { turnId?: string | null; cursor?: string | null; limit?: number; sortDirection?: "asc" | "desc" } = {},
@@ -2380,7 +2220,7 @@ export class ThreadManager {
     };
   }
 
-  /** Read Codex config, experimental features, and permission profiles (C5). */
+  // Read Codex config, experimental features, and permission profiles (C5).
   async readThreadCodexConfig(threadId: string): Promise<ThreadCodexConfigResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2413,7 +2253,7 @@ export class ThreadManager {
     };
   }
 
-  /** Write Codex config value(s) with strict key-path validation (C5). */
+  // Write Codex config value(s) with strict key-path validation (C5).
   async writeThreadCodexConfig(
     threadId: string,
     edits: CodexConfigEdit[],
@@ -2449,7 +2289,7 @@ export class ThreadManager {
     }
   }
 
-  /** Toggle Codex experimental features (`experimentalFeature/enablement/set`, C5). */
+  // Toggle Codex experimental features (`experimentalFeature/enablement/set`, C5).
   async setThreadExperimentalFeatures(
     threadId: string,
     enablement: Record<string, boolean>,
@@ -2479,7 +2319,7 @@ export class ThreadManager {
     }
   }
 
-  /** Query Windows sandbox readiness (`windowsSandbox/readiness`, C6). */
+  // Query Windows sandbox readiness (`windowsSandbox/readiness`, C6).
   async getThreadWindowsSandbox(threadId: string): Promise<ThreadWindowsSandboxResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2491,7 +2331,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: status !== null, status };
   }
 
-  /** Trigger Windows sandbox setup (`windowsSandbox/setupStart`, C6). */
+  // Trigger Windows sandbox setup (`windowsSandbox/setupStart`, C6).
   async startThreadWindowsSandboxSetup(
     threadId: string,
     mode: "elevated" | "unelevated",
@@ -2510,7 +2350,7 @@ export class ThreadManager {
     }
   }
 
-  /** Call an MCP server tool directly on a live Codex session (`mcpServer/tool/call`, C7). */
+  // Call an MCP server tool directly on a live Codex session (`mcpServer/tool/call`, C7).
   async callThreadMcpTool(
     threadId: string,
     server: string,
@@ -2543,7 +2383,7 @@ export class ThreadManager {
     }
   }
 
-  /** List runtime hooks (`hooks/list`, C7). */
+  // List runtime hooks (`hooks/list`, C7).
   async listThreadHooks(threadId: string): Promise<ThreadHooksResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2559,7 +2399,7 @@ export class ThreadManager {
     };
   }
 
-  /** List Codex native plugins & apps (C8). */
+  // List Codex native plugins & apps (C8).
   async listThreadCodexPlugins(
     threadId: string,
     forceRefetch = false,
@@ -2587,7 +2427,7 @@ export class ThreadManager {
     };
   }
 
-  /** Install a Codex native plugin (`plugin/install`, C8). */
+  // Install a Codex native plugin (`plugin/install`, C8).
   async installThreadCodexPlugin(
     threadId: string,
     opts: { pluginName: string; marketplacePath?: string | null; remoteMarketplaceName?: string | null },
@@ -2612,7 +2452,7 @@ export class ThreadManager {
     }
   }
 
-  /** Uninstall a Codex native plugin (`plugin/uninstall`, C8). */
+  // Uninstall a Codex native plugin (`plugin/uninstall`, C8).
   async uninstallThreadCodexPlugin(
     threadId: string,
     pluginId: string,
@@ -2633,7 +2473,7 @@ export class ThreadManager {
     }
   }
 
-  /** Update additional workspace directories dynamically on a thread (ACP D5). */
+  // Update additional workspace directories dynamically on a thread (ACP D5).
   async setThreadAdditionalDirectories(
     threadId: string,
     directories: string[],
@@ -2665,7 +2505,7 @@ export class ThreadManager {
     return { ok: true, applied_live: appliedLive, thread: decorated };
   }
 
-  /** Merge & persist runtime SDK config fields (e.g. Claude 1M context beta) on a thread. */
+  // Merge & persist runtime SDK config fields (e.g. Claude 1M context beta) on a thread.
   updateThreadSdkConfig(
     threadId: string,
     patch: Partial<ThreadSdkConfig>,
@@ -2688,7 +2528,7 @@ export class ThreadManager {
     return { ok: true, thread: decorated };
   }
 
-  /** MCP server connection states of the live session, or locally configured servers when offline. Never returns secrets. */
+  // MCP server connection states of the live session, or locally configured servers when offline. Nev...
   async getRuntimeMcpServers(threadId: string): Promise<ThreadMcpServersResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2705,8 +2545,6 @@ export class ThreadManager {
         }
       } catch (err) {
         if (!isUnsupportedSdkMethod(err)) {
-          // The surface exists but the runtime could not answer: say so rather
-          // than pretending the session has no servers.
           return { thread_id: threadId, supported: true, servers: [], error: errText(err) };
         }
       }
@@ -2729,18 +2567,17 @@ export class ThreadManager {
        WHERE thread_id = ? AND type = 'user' AND payload_json LIKE ?
        LIMIT 1`,
     );
-    // File names are UUID-based, so they contain none of LIKE's wildcards.
     return (file) => Boolean(stmt.get(threadId, `%${file}%`));
   }
 
-  /** Drop uploads older than the grace period that never became part of a message. */
+  // Drop uploads older than the grace period that never became part of a message.
   pruneOrphanAttachments(threadId: string): number {
     const dataDir = this.resolveDataDir();
     if (!dataDir) return 0;
     return pruneUnreferencedAttachments(dataDir, threadId, this.attachmentReferenced(threadId));
   }
 
-  /** Remove one upload that was never sent; an image that is part of history is kept. */
+  // Remove one upload that was never sent; an image that is part of history is kept.
   deleteUnsentAttachment(threadId: string, file: string): boolean {
     const dataDir = this.resolveDataDir();
     if (!dataDir) return false;
@@ -2791,8 +2628,6 @@ export class ThreadManager {
     }
     let res: Awaited<ReturnType<NonNullable<RuntimeAdapter["reloadSkills"]>>>;
     try {
-      // Reloading plugins swaps the session's tool list, so it only happens
-      // between turns; skills are inert files and reload at any time.
       res = await live.adapter.reloadSkills(live.proc.conn, live.providerThreadId, !live.activeTurn);
     } catch (err) {
       throw errorWithStatus(`重载 Skills 失败：${errText(err)}`, 409);
@@ -2824,11 +2659,7 @@ export class ThreadManager {
     };
   }
 
-  /**
-   * Resolve one MCP server of a live session. The name is checked against the
-   * runtime's own reported list, so only servers that really exist in this
-   * session can be reconnected or toggled.
-   */
+  // Resolve one MCP server of a live session. The name is checked against the
   private async requireRuntimeMcpServer(
     threadId: string,
     serverName: string,
@@ -2861,7 +2692,7 @@ export class ThreadManager {
     });
   }
 
-  /** Stop one background task (subagent or background shell) of the live session. */
+  // Stop one background task (subagent or background shell) of the live session.
   async stopBackgroundTask(
     threadId: string,
     taskId: string,
@@ -2880,7 +2711,6 @@ export class ThreadManager {
     } catch (err) {
       throw errorWithStatus(`停止任务失败：${errText(err)}`, 409);
     }
-    // The runtime follows up with a task_notification; drop it now so it cannot be stopped twice.
     live.tasks.delete(id);
     publishLiveEvent({
       type: "thread.updated",
@@ -2891,11 +2721,7 @@ export class ThreadManager {
     return { ok: true, supported: true };
   }
 
-  /**
-   * One-click backgrounding of the live session's foreground tasks (the SDK's
-   * Ctrl+B): each blocking tool call returns immediately with a
-   * "running in the background" result and the turn continues.
-   */
+  // One-click backgrounding of the live session's foreground tasks (the SDK's
   async backgroundThreadTasks(
     threadId: string,
     toolUseId?: string,
@@ -2941,7 +2767,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, backgrounded };
   }
 
-  /** Subagent types the live session can invoke (Claude `supportedAgents`). */
+  // Subagent types the live session can invoke (Claude `supportedAgents`).
   async listThreadAgents(threadId: string): Promise<ThreadAgentsResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2960,10 +2786,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Subagents recorded for the session: live ones from the task tracker,
-   * historical ones from the CLI's own subagent transcript directory.
-   */
+  // Subagents recorded for the session: live ones from the task tracker,
   async listThreadSubagents(threadId: string): Promise<ThreadSubagentsResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -2978,14 +2801,12 @@ export class ThreadManager {
     try {
       ids = await store.listSubagents(thread.workdir, thread.provider_thread_id);
     } catch (err) {
-      // The session's transcript directory may not exist yet (no subagent ran).
       logSessionSyncFailure("listSubagents", threadId, err);
       return { thread_id: threadId, supported: true, subagents: [] };
     }
     const live = this.live.get(threadId);
     const seen = new Set<string>();
     const subagents: SubagentSummary[] = [];
-    // Include running/tracked live subagents even before their transcript hits disk.
     if (live) {
       for (const task of live.tasks.values()) {
         if (task.task_type && task.task_type !== "subagent" && task.task_type !== "agent" && !task.subagent_type) {
@@ -3024,7 +2845,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, subagents };
   }
 
-  /** One subagent's transcript, capped and projected for display. */
+  // One subagent's transcript, capped and projected for display.
   async getThreadSubagentMessages(
     threadId: string,
     agentId: string,
@@ -3058,7 +2879,7 @@ export class ThreadManager {
     return { thread_id: threadId, agent_id: id, messages };
   }
 
-  /** Replace the session's dynamically-managed MCP servers (Claude `setMcpServers`). */
+  // Replace the session's dynamically-managed MCP servers (Claude `setMcpServers`).
   async setRuntimeMcpServers(
     threadId: string,
     servers: Record<string, RuntimeMcpServerConfig>,
@@ -3107,7 +2928,7 @@ export class ThreadManager {
     };
   }
 
-  /** Pin (or clear) one server's permission-mode override on the live session. */
+  // Pin (or clear) one server's permission-mode override on the live session.
   async setRuntimeMcpPermissionMode(
     threadId: string,
     serverName: string,
@@ -3138,7 +2959,7 @@ export class ThreadManager {
     };
   }
 
-  /** Start an OAuth login flow for one server; the user finishes it in a browser. */
+  // Start an OAuth login flow for one server; the user finishes it in a browser.
   async runtimeMcpOauthLogin(
     threadId: string,
     serverName: string,
@@ -3177,7 +2998,7 @@ export class ThreadManager {
     }
   }
 
-  /** Read one MCP resource (file or UI widget) from a connected server. */
+  // Read one MCP resource (file or UI widget) from a connected server.
   async readRuntimeMcpResource(
     threadId: string,
     serverName: string,
@@ -3209,7 +3030,7 @@ export class ThreadManager {
     }
   }
 
-  /** Tag (or untag, with null) a thread; syncs best-effort to the Claude session. */
+  // Tag (or untag, with null) a thread; syncs best-effort to the Claude session.
   async tagThread(threadId: string, tag: string | null): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -3229,14 +3050,10 @@ export class ThreadManager {
     return updated;
   }
 
-  /** Archive or unarchive a thread; syncs best-effort to the provider session. */
+  // Archive or unarchive a thread; syncs best-effort to the provider session.
   async setThreadArchived(threadId: string, archived: boolean): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
-    // Sync archive/unarchive on a live provider connection BEFORE stopThread
-    // tears down the transport (Codex thread/archive requires a live RPC pipe).
-    // Boolean-returning archive methods report an unsupported vintage as `false`
-    // instead of throwing, so the Conflux DB archive below never fails on it.
     const liveBeforeStop = this.live.get(threadId);
     let syncedOnLive = false;
     if (liveBeforeStop) {
@@ -3300,10 +3117,7 @@ export class ThreadManager {
     return updated;
   }
 
-  /**
-   * Codex-native turn revert: replaces the persisted conversation with the
-   * prefix before the N newest turns. Local file changes are not reverted.
-   */
+  // Codex-native turn revert: replaces the persisted conversation with the
   async revertThreadTurns(threadId: string, numTurns: number): Promise<ThreadRevertResponse> {
     const count = Math.floor(numTurns);
     if (!Number.isFinite(count) || count < 1 || count > 100) {
@@ -3324,7 +3138,6 @@ export class ThreadManager {
     } catch (err) {
       throw errorWithStatus(`读取轮次失败：${errText(err)}`, 409);
     }
-    // Newest first; reverting N turns anchors on the oldest of the dropped ones.
     const beforeTurnId = turnIds?.[count - 1] ?? null;
     if (!beforeTurnId) {
       throw errorWithStatus("没有足够的轮次可撤回", 409);
@@ -3353,7 +3166,7 @@ export class ThreadManager {
     return { ok: true, supported: true, reverted_turns: count };
   }
 
-  /** Read the native Codex thread goal (`thread/goal/get`). */
+  // Read the native Codex thread goal (`thread/goal/get`).
   async getThreadGoal(threadId: string): Promise<ThreadGoalResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -3372,10 +3185,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Set or update the native Codex thread goal (`thread/goal/set`). The adapter
-   * stamps the mandatory `origin: "user"` provenance on the wire request.
-   */
+  // Set or update the native Codex thread goal (`thread/goal/set`). The adapter
   async setThreadGoal(
     threadId: string,
     input: { objective?: string | null; status?: CodexThreadGoalStatus | null; token_budget?: number | null },
@@ -3421,7 +3231,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, goal };
   }
 
-  /** Clear the native Codex thread goal (`thread/goal/clear`). */
+  // Clear the native Codex thread goal (`thread/goal/clear`).
   async clearThreadGoal(threadId: string): Promise<ThreadGoalClearResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -3440,11 +3250,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Inject live context text into the running Codex thread
-   * (`thread/inject_items`): the text rides the next model request without
-   * starting a turn. A persisted `inject` status event keeps the audit trail.
-   */
+  // Inject live context text into the running Codex thread
   async injectThreadContext(threadId: string, text: string): Promise<ThreadInjectResponse> {
     const clean = typeof text === "string" ? text.trim() : "";
     if (!clean) throw errorWithStatus("text is required", 400);
@@ -3483,9 +3289,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, ok: true };
   }
 
-  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
-
-  /** List Codex model providers and the active provider's capabilities. */
+  // List Codex model providers and the active provider's capabilities.
   async getCodexModelProviders(threadId: string): Promise<CodexModelProvidersResponse> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -3525,7 +3329,7 @@ export class ThreadManager {
     }
   }
 
-  /** Switch the session's default model provider (`modelProvider/default/set`). */
+  // Switch the session's default model provider (`modelProvider/default/set`).
   async setCodexDefaultModelProvider(
     threadId: string,
     providerId: string,
@@ -3560,7 +3364,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, ok: true, default_provider_id: clean };
   }
 
-  /** Create or update one model provider config (`modelProvider/config/write`). */
+  // Create or update one model provider config (`modelProvider/config/write`).
   async writeCodexModelProviderConfig(
     threadId: string,
     settings: unknown,
@@ -3595,7 +3399,7 @@ export class ThreadManager {
     return { thread_id: threadId, supported: true, provider };
   }
 
-  /** Run a shell command through the provider thread's own shell (Codex). */
+  // Run a shell command through the provider thread's own shell (Codex).
   async threadShellCommand(
     threadId: string,
     command: string,
@@ -3633,12 +3437,7 @@ export class ThreadManager {
     return { ok: true, supported: true };
   }
 
-  /**
-   * Fork a thread into a new one sharing the same workdir/worktree. With
-   * `native_fork`, the provider's own session fork carries the conversation
-   * (Claude `forkSession`, Codex `thread/fork` through the live connection);
-   * otherwise the new thread starts a fresh session.
-   */
+  // Fork a thread into a new one sharing the same workdir/worktree. With
   async forkThread(
     threadId: string,
     opts: { native_fork?: boolean; up_to_message_id?: string | null; name?: string | null } = {},
@@ -3651,20 +3450,9 @@ export class ThreadManager {
     const upTo = typeof opts.up_to_message_id === "string" ? opts.up_to_message_id.trim() : "";
     if (upTo && !RUNTIME_ID_RE.test(upTo)) throw errorWithStatus("无效的消息 ID", 400);
 
-    // The fork needs its own writable directory: copy the source's isolation
-    // mode. A worktree-backed source yields a fresh worktree for the fork; a
-    // direct-mode fork shares the project root and therefore honours the
-    // single-writer lock — the source must be stopped (or isolated) first,
-    // exactly like any other second writer of that directory. Checked BEFORE
-    // forking the provider session, so a refused fork cannot orphan one.
     const nextName =
       opts.name?.trim().slice(0, 120) || `${source.name} (fork)`.slice(0, 120);
     const liveSource = this.live.get(threadId) ?? null;
-    // A live direct-mode Codex or ACP/Antigravity source holds the single-writer
-    // lock on the shared workdir, yet its provider session can only be forked
-    // through that same live connection — "stop the source first" would make a
-    // native fork impossible. Fork while live, then park the fork stopped (no
-    // spawn): it only becomes a writer — and re-checks the lock — when resumed.
     const parkedDirectLiveFork =
       !source.worktree_path &&
       source.runtime !== "claude" &&
@@ -3688,8 +3476,6 @@ export class ThreadManager {
       assertDirectoryWritable(this.db, workdir, { liveThreadIds: this.getLiveThreadIds() });
     }
 
-    // Only with a directory to write to does the provider session get forked:
-    // Claude's own session store on disk, or Codex through the live connection.
     let forkedProviderId: string | null = null;
     if (opts.native_fork !== false && source.provider_thread_id) {
       if (source.runtime === "claude") {
@@ -3703,10 +3489,6 @@ export class ThreadManager {
           logSessionSyncFailure("fork", source.id, err);
         }
       } else if (liveSource?.adapter.forkProviderSession) {
-        // Codex `thread/fork` and ACP `session/fork` both need the live
-        // connection; the ACP fork also carries cwd + the Conflux MCP servers
-        // so the forked session keeps the same tools instead of falling back
-        // to process.cwd() with an empty server list.
         try {
           forkedProviderId = await liveSource.adapter.forkProviderSession(
             liveSource.proc.conn,
@@ -3732,8 +3514,6 @@ export class ThreadManager {
       name: nextName,
       kind: "managed",
       runtime: source.runtime,
-      // A parked direct-mode fork stays stopped: spawning it would take the
-      // very writer lock the still-live source holds.
       state: parkedDirectLiveFork ? "stopped" : "idle",
       approval_mode: source.approval_mode,
       workdir,
@@ -3757,8 +3537,6 @@ export class ThreadManager {
     });
 
     if (parkedDirectLiveFork) {
-      // Deliberately not spawned: the fork resumes (and takes the directory
-      // lock) only when the user resumes it after stopping the source.
       logger.info(
         {
           threadId: forked.id,
@@ -3770,7 +3548,6 @@ export class ThreadManager {
       );
     } else {
       try {
-        // A native fork resumes the forked provider session; a fresh thread starts one.
         await this.spawnAndAttach(forked, Boolean(forkedProviderId));
       } catch (err) {
         updateThread(this.db, forked.id, { state: "error" });
@@ -3836,7 +3613,6 @@ export class ThreadManager {
       return { ok: false, status: 409, reason: "thread connection closed" };
     }
 
-    // Redact answers to `isSecret` questions before persisting to SQLite/events.
     const secretIds = new Set<string>();
     const rawQuestions = Array.isArray(existing.payload?.questions)
       ? existing.payload.questions
@@ -3917,9 +3693,7 @@ export class ThreadManager {
     return { ok: true };
   }
 
-  // ---- MCP elicitation (server-initiated structured user input) ----
-
-  /** Register one elicitation: in-memory state + SSE broadcast + timeout guard. */
+  // Register one elicitation: in-memory state + SSE broadcast + timeout guard.
   private registerElicitation(
     live: LiveThreadProcess,
     rpcId: number | string,
@@ -3933,8 +3707,6 @@ export class ThreadManager {
       timer: null as NodeJS.Timeout | null,
     };
     const timer = setTimeout(() => {
-      // The MCP server usually times the request out first; this catches a
-      // runtime that never follows up, so state cannot leak across turns.
       this.settleElicitation(live, requestId, "cancel", undefined, "timeout");
     }, ELICITATION_TIMEOUT_MS);
     timer.unref?.();
@@ -3952,7 +3724,7 @@ export class ThreadManager {
     });
   }
 
-  /** Answer one pending elicitation from the host (user action or timeout/stop). */
+  // Answer one pending elicitation from the host (user action or timeout/stop).
   async respondElicitation(
     threadId: string,
     requestId: string,
@@ -4007,8 +3779,6 @@ export class ThreadManager {
     } catch {
       respondFailed = true;
     }
-    // Never broadcast cleartext elicitation form values (may hold API keys/PII)
-    // over the global SSE bus; always notify so the UI dismisses the card.
     publishLiveEvent({
       type: "thread.elicitation.resolved",
       project_id: live.projectId,
@@ -4025,19 +3795,14 @@ export class ThreadManager {
     return { ok: true };
   }
 
-  /** Cancel every pending elicitation (thread stop / process death / shutdown). */
+  // Cancel every pending elicitation (thread stop / process death / shutdown).
   private clearPendingElicitations(live: LiveThreadProcess, reason: string): void {
     for (const requestId of [...live.pendingElicitations.keys()]) {
       this.settleElicitation(live, requestId, "cancel", undefined, reason, true);
     }
   }
 
-  /**
-   * Restore tracked files to their state at a user message through the live
-   * runtime's own file checkpointing. Resolves to null when the session offers
-   * no file-level rewind; a rewind the runtime refuses comes back as
-   * `can_rewind: false` with its reason.
-   */
+  // Restore tracked files to their state at a user message through the live
   async rewindFiles(
     threadId: string,
     userMessageId: string,
@@ -4047,8 +3812,6 @@ export class ThreadManager {
     if (!RUNTIME_ID_RE.test(id)) throw errorWithStatus("无效的消息 ID", 400);
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
-    // Only messages that opened a turn of this thread are rewind anchors;
-    // an id belonging to any other conversation is simply not found.
     const cp = findThreadCheckpointByProviderMessage(this.db, threadId, id);
     if (!cp) throw errorWithStatus("该消息没有可回滚的检查点", 404);
     const live = this.live.get(threadId);
@@ -4078,12 +3841,7 @@ export class ThreadManager {
     return native;
   }
 
-  /**
-   * Roll a thread's working directory back to a previously captured checkpoint.
-   * A live Claude SDK session restores files through its own checkpointing
-   * (the exact per-file state at that message); every other session, and any
-   * rewind the runtime refuses, falls back to the invisible Git snapshot.
-   */
+  // Roll a thread's working directory back to a previously captured checkpoint.
   async rollbackCheckpoint(
     threadId: string,
     checkpointId: number,
@@ -4119,9 +3877,6 @@ export class ThreadManager {
         );
       }
     }
-    // Codex `thread/revert` only truncates persisted conversation history — it
-    // does NOT restore local working-tree files. Always restore files from the
-    // Git checkpoint snapshot, and also revert Codex's dialogue best-effort.
     await rollbackToCheckpoint(thread.workdir, cp.ref_name);
     let revertedDialogue = false;
     if (live?.runtime === "codex" && live.adapter.revertThread && cp.run_id !== null) {
@@ -4143,7 +3898,7 @@ export class ThreadManager {
     return { ok: true, checkpoint_id: cp.id, mode };
   }
 
-  /** Run the native rewind; null when unavailable, never throws for a refused rewind. */
+  // Run the native rewind; null when unavailable, never throws for a refused rewind.
   private async tryNativeRewind(
     live: LiveThreadProcess | null | undefined,
     userMessageId: string,
@@ -4211,12 +3966,7 @@ export class ThreadManager {
     });
   }
 
-  /**
-   * In-place Fork & Handoff: stop and archive the source thread, package its
-   * recent outputs + pinned project/room memories into a `handoff` context entry,
-   * and launch a fresh Agent Thread on the target runtime inheriting the exact
-   * same workdir / worktree so work continues without corrupting heterogeneous caches.
-   */
+  // In-place Fork & Handoff: stop and archive the source thread, package its
   async forkAndHandoff(
     sourceThreadId: string,
     input: {
@@ -4234,7 +3984,6 @@ export class ThreadManager {
     const source = getThread(this.db, sourceThreadId);
     if (!source) throw Object.assign(new Error("source thread not found"), { statusCode: 404 });
 
-    // Archive source thread first so it releases the single-writer lock on the workdir.
     if (this.live.has(sourceThreadId)) {
       await this.stopThread(sourceThreadId);
     }
@@ -4284,7 +4033,6 @@ export class ThreadManager {
       tags: ["fork-handoff", `from:${source.runtime}`, `to:${input.target_runtime}`],
     });
 
-    // Inherit workdir & worktree metadata onto the newly forked thread.
     const nextName = input.name?.trim() || `${source.name} → ${input.target_runtime}`;
     const forked = insertThread(this.db, {
       project_id: source.project_id,
@@ -4304,7 +4052,6 @@ export class ThreadManager {
       last_synced_context_id: contextEntry.id,
     });
 
-    // Detach worktree ownership from the archived source thread so cleanup belongs to the successor.
     if (source.worktree_path) {
       updateThread(this.db, source.id, {
         worktree_path: null,
@@ -4342,15 +4089,13 @@ export class ThreadManager {
     };
   }
 
-  /** Delete a thread, stop any child process, recycle invisible checkpoints, and optionally remove worktree. */
+  // Delete a thread, stop any child process, recycle invisible checkpoints, and optionally remove wor...
   async deleteThread(
     threadId: string,
     opts: { removeWorktree?: boolean } = {},
   ): Promise<boolean> {
     const thread = getThread(this.db, threadId);
     if (!thread) return false;
-    // Best-effort live provider-side deletion MUST run before stopThread tears
-    // down the live transport (Codex thread/delete requires the active RPC pipe).
     const liveBeforeDelete = this.live.get(threadId);
     let deletedOnLive = false;
     if (liveBeforeDelete && liveBeforeDelete.adapter.deleteSession) {
@@ -4390,7 +4135,7 @@ export class ThreadManager {
     return deleted;
   }
 
-  /** Provider-side session deletion; every failure is logged, never surfaced. */
+  // Provider-side session deletion; every failure is logged, never surfaced.
   private async deleteProviderSessionQuietly(thread: AgentThread): Promise<void> {
     const live = this.live.get(thread.id);
     if (live && live.adapter.deleteSession) {
@@ -4411,13 +4156,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Clean up worktree after ensuring thread is stopped. Refuses with
-   * `WorktreeDirtyError` (409 WORKTREE_DIRTY) while the worktree holds
-   * uncommitted changes and `force` was not explicitly requested; checkpoints
-   * are only deleted after the worktree removal succeeded, so a refusal or a
-   * failed cleanup always leaves both files and recovery refs intact.
-   */
+  // Clean up worktree after ensuring thread is stopped. Refuses with
   async cleanupThreadWorktree(threadId: string, opts: { force?: boolean } = {}): Promise<AgentThread> {
     const thread = getThread(this.db, threadId);
     if (!thread) throw Object.assign(new Error("thread not found"), { statusCode: 404 });
@@ -4436,9 +4175,6 @@ export class ThreadManager {
       throw Object.assign(new Error("找不到所属项目，无法清理 Worktree"), { statusCode: 400 });
     }
     await cleanupWorktree(project.root_path, thread.worktree_path, thread.worktree_branch, true);
-    // Checkpoint refs live in the repo-wide shared ref store and `thread.workdir`
-    // (the worktree itself) no longer exists here, so prune them from the
-    // project root only after the removal succeeded.
     await deleteThreadCheckpoints(project.root_path, threadId);
     const updated = this.decorateThread(
       updateThread(this.db, threadId, {
@@ -4456,7 +4192,6 @@ export class ThreadManager {
     return updated;
   }
 
-  // Patch runtime/model/workspace_mode on a prompt-less managed thread and reset any idle process.
   async updateThreadSetup(threadId: string, input: ThreadSetupUpdateRequest): Promise<AgentThread> {
     const thread = this.requireSetupEditableThread(threadId);
     if (input.runtime !== undefined && !isValidRuntime(input.runtime)) {
@@ -4526,7 +4261,6 @@ export class ThreadManager {
     return updated;
   }
 
-  // Promote a managed direct-mode thread in place into an isolated git worktree.
   async promoteThreadWorktree(
     threadId: string,
     input: ThreadPromoteWorktreeRequest,
@@ -4596,7 +4330,6 @@ export class ThreadManager {
     return updated;
   }
 
-  // Guard setup mutations: managed, prompt-less, and idle.
   private requireSetupEditableThread(threadId: string): AgentThread {
     const thread = getThread(this.db, threadId);
     if (!thread) throw errorWithStatus("thread not found", 404);
@@ -4621,7 +4354,6 @@ export class ThreadManager {
     return thread;
   }
 
-  // Stop an idle live process so the next prompt re-spawns under updated settings.
   private async stopLiveForRespawn(threadId: string): Promise<void> {
     if (this.live.has(threadId)) await this.stopThread(threadId);
   }
@@ -4636,9 +4368,7 @@ export class ThreadManager {
           if (!live.activeTurn && !live.submitting) {
             void this.pump(threadId);
           }
-        } catch {
-          // ignore transient lock
-        }
+        } catch { /* ignore */ }
       }
     }, intervalMs);
     this.pollTimer.unref?.();
@@ -4670,8 +4400,6 @@ export class ThreadManager {
     }
     await Promise.all(active.map((l) => l.proc.exited));
   }
-
-  // ---- Internal lifecycle & protocol pump ----
 
   private makeRouter(): { router: { live: LiveThreadProcess | null }; handlers: RpcHandlers } {
     const router: { live: LiveThreadProcess | null } = { live: null };
@@ -4766,10 +4494,6 @@ export class ThreadManager {
     };
 
     try {
-      // Adapters may want the CLI's own version in their initialize handshake
-      // (Antigravity reports it as clientInfo.runtimeVersion). Only the ACP
-      // family reads it, so only they pay the (cached, async) CLI probe —
-      // and never under tests, where subprocess probes would slow every spawn.
       let runtimeVersion: string | null = null;
       if (
         (thread.runtime === "antigravity" || thread.runtime === "acp") &&
@@ -4857,9 +4581,7 @@ export class ThreadManager {
         type: "project.updated",
         payload: { action: "cli_models_discovered", runtime: live.runtime },
       });
-    } catch {
-      // Best-effort discovery; never interrupt live session startup.
-    }
+    } catch { /* ignore */ }
   }
 
   private async pump(threadId: string): Promise<void> {
@@ -4871,28 +4593,16 @@ export class ThreadManager {
     const thread = getThread(this.db, threadId);
     if (!thread) return;
 
-    // Hold the submitting slot from claim time onward: the invisible Git
-    // checkpoint below awaits real subprocesses now, and a second pump, a
-    // stopThread, a child death, or a shutdown must never interleave with the
-    // claimed run. Frames arriving while awaiting defer until the turn starts
-    // (the submitting flag routes them into live.deferred), so nothing is lost.
     live.submitting = true;
     live.submittingRunId = claimed.id;
     live.agentTexts = [];
     live.lastStructuredOutput = null;
     live.deferred = [];
-    // Each turn starts with clean live-state accumulators.
     this.clearPendingStreamFlush(live);
     live.stream = emptyStream();
     live.toolOutputs.clear();
 
-    // 1. Pre-turn invisible Git checkpoint (zero pollution to staging/log/stash).
     const cpSnap = await createInvisibleCheckpoint(thread.workdir, threadId, claimed.id);
-    // A stop / child death / shutdown that fired while the checkpoint was in
-    // flight already settled this claimed run (via submittingRunId) and
-    // detached the live entry; the turn must not start on a dead connection.
-    // The defensive settle is a no-op for already-settled runs (fromStates
-    // guard) and only covers detach paths that do not settle on their own.
     if (this.live.get(threadId) !== live) {
       if (this.db.open) {
         try {
@@ -4907,9 +4617,6 @@ export class ThreadManager {
       return;
     }
 
-    // Everything from here through the turn submission is guarded: a throw in
-    // the checkpoint-row recording or pinned-memory writes must release the
-    // submitting slot and settle the claimed run, never wedge the thread.
     let checkpointId: number | null = claimed.checkpoint_id ?? null;
     try {
       if (cpSnap) {
@@ -4937,10 +4644,6 @@ export class ThreadManager {
         });
       }
 
-      // 2. Prompt-Cache-friendly incremental pinned memory append. A bare slash
-      //    command must reach the runtime verbatim (Claude only recognizes a
-      //    command when the whole message is the command), so the suffix waits
-      //    for the next ordinary turn instead of being folded in here.
       const inc = collectIncrementalPinnedMemory(this.db, {
         projectId: thread.project_id,
         roomId: claimed.room_id,
@@ -4996,9 +4699,6 @@ export class ThreadManager {
       live.deferred = [];
       const message = err instanceof Error ? err.message : String(err);
       this.settleRunAbnormally(live, claimed.id, "failed", message);
-      // A stop/child-death that raced this submission already tore the live
-      // process down and settled the thread row: only a still-owned thread
-      // goes back to idle here.
       if (this.live.get(threadId) === live) {
         updateThread(this.db, threadId, { state: "idle", active_turn_id: null });
       }
@@ -5056,8 +4756,6 @@ export class ThreadManager {
     }
 
     if (cls.kind === "tool_call") {
-      // The registry round-trip (approval waits included) is async and slow;
-      // the frame pump must never block or leak an unhandled rejection on it.
       this.handleDynamicToolCall(live, rpcId, cls.toolCall).catch((err) => {
         logger.error({ err, threadId: live.threadId }, "dynamic tool call dispatch failed");
       });
@@ -5071,8 +4769,6 @@ export class ThreadManager {
       | { room_id: number | null }
       | undefined;
 
-    // Auto-approve non-userInput requests when the session is in an auto/bypass mode,
-    // or file edits when in accept-edits / acceptEdits mode.
     const mode = thread?.approval_mode ?? "ask";
     const autoApproveAll =
       mode === "auto" || mode === "bypassPermissions" || mode === "full-access";
@@ -5172,14 +4868,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Resolve one inbound Codex `item/tool/call` ServerRequest against the
-   * Conflux ToolRegistry: policy-gated dispatch (`enabled && expose_to_mcp`),
-   * invocation through the gateway with `callerKind: "mcp"`, a strictly-shaped
-   * `DynamicToolCallResponse` reply, and a persisted `dynamic_tool_call` status
-   * event for timeline auditability. Every failure path answers the RPC with
-   * `{ errorMessage, success: false }` — the runtime must never hang on us.
-   */
+  // Resolve one inbound Codex `item/tool/call` ServerRequest against the
   private async handleDynamicToolCall(
     live: LiveThreadProcess,
     rpcId: number | string,
@@ -5205,8 +4894,6 @@ export class ThreadManager {
       if (!registry) {
         wireReply = { errorMessage: "Conflux tool registry is unavailable", success: false };
       } else {
-        // Accept the bare name, the MCP-mirrored name, and (when the runtime
-        // namespaces the call) the namespaced dotted form of either.
         const namespaced = toolCall.namespace ? `${toolCall.namespace}.${toolCall.tool}` : null;
         descriptor =
           registry
@@ -5262,7 +4949,6 @@ export class ThreadManager {
       };
     }
 
-    // Durable audit trail; a logging failure must never block the protocol reply.
     try {
       const ev = appendThreadEvent(this.db, {
         threadId: live.threadId,
@@ -5287,8 +4973,6 @@ export class ThreadManager {
       logger.warn({ err, threadId: live.threadId }, "dynamic tool call audit event failed");
     }
 
-    // The registry round-trip can outlive the session: only a still-registered
-    // live process may write to its connection.
     if (this.live.get(live.threadId) === live) {
       try {
         live.adapter.respond(live.proc.conn, rpcId, wireReply);
@@ -5299,8 +4983,6 @@ export class ThreadManager {
   }
 
   private handleNotification(live: LiveThreadProcess, method: string, params: unknown): void {
-    // C2: Cache denied Guardian review payloads server-side so the UI can approve
-    // by reviewId without round-tripping raw protocol objects through the client.
     if (
       method === "item/autoApprovalReview/completed" &&
       params &&
@@ -5319,7 +5001,6 @@ export class ThreadManager {
       }
     }
 
-    // C7: Mirror provider-side thread rename back into Conflux DB & SSE.
     if (
       method === "thread/name/updated" &&
       params &&
@@ -5347,9 +5028,6 @@ export class ThreadManager {
       }
     }
 
-    // ACP `session_info_update` titles are the same provider-side rename: the
-    // ephemeral status frame still streams to the timeline, but the title also
-    // persists to the thread row (matching Codex thread/name/updated).
     if (method === "acp/session_update" && this.db.open) {
       const update =
         params && typeof params === "object" && !Array.isArray(params)
@@ -5380,8 +5058,6 @@ export class ThreadManager {
     const normalized = live.adapter.normalizeNotification(method, params);
     if (!normalized) return;
 
-    // Usage snapshots are state, not timeline rows: fold them in and stream the
-    // merged snapshot, whichever way the notification itself is handled.
     if (normalized.usage) {
       this.applyContextUsage(live, normalized.usage);
       if (!normalized.ephemeral) this.publishUsageFrame(live);
@@ -5403,9 +5079,6 @@ export class ThreadManager {
       ...(turnId ? { turnId } : {}),
     };
 
-    // The complete block supersedes whatever was streamed for it, so its
-    // buffer must not be mistaken for an unanswered reply later on. A block
-    // that carries no text (an "item started" notice) finalizes nothing.
     if (normalized.type === "text" && typeof normalized.payload.text === "string") {
       this.clearPendingStreamFlush(live, "text");
       live.stream.text = "";
@@ -5416,14 +5089,10 @@ export class ThreadManager {
       live.stream.thinkingTruncated = false;
     }
 
-    // A turn cut short keeps what streamed so far as a partial reply, recorded
-    // before the terminal row so the reply stays above it in the timeline.
     if (normalized.turnCompleted && normalized.turnCompleted.status !== "completed") {
       this.flushPartialStream(live, runId);
     }
 
-    // A structured-output turn carries its JSON on the result frame; keep the
-    // latest for the run's finalized listeners (workflow steps persist it).
     if (normalized.turnCompleted && normalized.payload.structuredOutput !== undefined) {
       live.lastStructuredOutput = normalized.payload.structuredOutput;
     }
@@ -5468,13 +5137,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Stream a high-frequency notification to live subscribers without writing
-   * it to the event log. Text and thinking go out as deltas (throttled so a
-   * burst coalesces into the next frame); command output goes out as the
-   * bounded tail accumulated so far, which makes it safe to apply more than
-   * once and self-healing after a reconnect.
-   */
+  // Stream a high-frequency notification to live subscribers without writing
   private handleEphemeralNotification(live: LiveThreadProcess, normalized: NormalizedNotification): void {
     const payload = normalized.payload;
     const phase = typeof payload.phase === "string" ? payload.phase : "";
@@ -5494,7 +5157,6 @@ export class ThreadManager {
       return;
     }
     if (normalized.type === "status" && phase === "elicitation_complete") {
-      // Auto-clear matching pending URL elicitations when the runtime signals completion.
       const serverName = typeof payload.serverName === "string" ? payload.serverName : "";
       for (const [reqId, entry] of [...live.pendingElicitations.entries()]) {
         if (entry.elicitation.mode === "url" && (!serverName || entry.elicitation.server_name === serverName)) {
@@ -5558,11 +5220,7 @@ export class ThreadManager {
     this.publishLiveFrame(live, { type: normalized.type, payload, runId });
   }
 
-  /**
-   * Leading+trailing coalescing throttle: publish the first delta of a burst
-   * immediately, buffer deltas arriving inside `liveFrameIntervalMs`, and flush
-   * the full coalesced buffer once the window expires so zero tokens are lost.
-   */
+  // Leading+trailing coalescing throttle: publish the first delta of a burst
   private queueCoalescedStreamDelta(
     live: LiveThreadProcess,
     kind: "text" | "thinking",
@@ -5661,12 +5319,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * A tool notification that completes (or carries) streamed output. Output
-   * never enters the event log: a persisted row carrying some has it lifted
-   * into a live frame, and the per-tool accumulator is dropped once the tool
-   * is terminal so a long session cannot grow without bound.
-   */
+  // A tool notification that completes (or carries) streamed output. Output
   private settleToolOutput(
     live: LiveThreadProcess,
     payload: Record<string, unknown>,
@@ -5698,7 +5351,7 @@ export class ThreadManager {
     for (const id of ids) live.toolOutputs.delete(id);
   }
 
-  /** Shape a tool notification into the bounded output snapshot clients accumulate by tool id. */
+  // Shape a tool notification into the bounded output snapshot clients accumulate by tool id.
   private toolOutputKey(payload: Record<string, unknown>): { id: string; field: string } | null {
     for (const field of ["itemId", "toolCallId", "toolUseId"] as const) {
       const id = strField(payload, field);
@@ -5738,7 +5391,6 @@ export class ThreadManager {
         summary: null,
         usage: null,
         tool_use_id: strField(payload, "toolUseId") ?? null,
-        // A task registered in the foreground blocks the turn and ends with it.
         is_background: payload.foreground !== true,
       });
     } else if (phase === "task_completed") {
@@ -5746,11 +5398,7 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Level-triggered reconciliation from Claude's `background_tasks_changed`:
-   * preserves foreground tasks, drops stale background entries missing from the
-   * authoritative snapshot, and adds newly registered background tasks.
-   */
+  // Level-triggered reconciliation from Claude's `background_tasks_changed`:
   private reconcileBackgroundTasks(live: LiveThreadProcess, rawTasks: unknown): void {
     if (!Array.isArray(rawTasks)) return;
     const seen = new Set<string>();
@@ -5824,7 +5472,7 @@ export class ThreadManager {
     }
   }
 
-  /** Fold a usage snapshot over the previous one; fields a frame omits keep their last known value. */
+  // Fold a usage snapshot over the previous one; fields a frame omits keep their last known value.
   private applyContextUsage(live: LiveThreadProcess, next: ThreadContextUsage): void {
     const prev = live.contextUsage;
     const merged: ThreadContextUsage = { ...(prev ?? {}), ...next };
@@ -5844,9 +5492,6 @@ export class ThreadManager {
       merged.model = prev.model;
     }
     if (next.context_window == null && prev?.context_window != null) {
-      // "null" means the frame did not know the window, not that it shrank to
-      // zero: a previously known window stays so a later lone occupancy frame
-      // can still be gauged against it.
       merged.context_window = prev.context_window;
     }
     if (
@@ -5855,10 +5500,6 @@ export class ThreadManager {
       prev &&
       prev.total_tokens > 0
     ) {
-      // A partial frame with no per-request occupancy (window- or
-      // cumulative-only) reports 0 because the field is required, not because
-      // the context emptied: keep the last real occupancy and its counters so
-      // the regauge below reads prev tokens against the merged window.
       merged.total_tokens = prev.total_tokens;
       if (prev.input_tokens !== undefined) merged.input_tokens = prev.input_tokens;
       if (prev.output_tokens !== undefined) merged.output_tokens = prev.output_tokens;
@@ -5868,9 +5509,6 @@ export class ThreadManager {
       }
     }
     if (next.percent_used == null) {
-      // The window and the occupancy can arrive in separate partial updates:
-      // once the merged pair is complete the gauge is recomputed so a lone
-      // update never strands a null percentage from an incomplete pair.
       const window = merged.context_window;
       merged.percent_used =
         window && window > 0
@@ -5882,8 +5520,6 @@ export class ThreadManager {
 
   private applyRateLimits(live: LiveThreadProcess, raw: unknown): void {
     if (!Array.isArray(raw)) return;
-    // A plan limit can be reported before a single token was counted (or right
-    // after a resume): that is still usage information worth showing.
     if (!live.contextUsage) {
       live.contextUsage = {
         total_tokens: 0,
@@ -5918,11 +5554,7 @@ export class ThreadManager {
     });
   }
 
-  /**
-   * Publish one ephemeral frame. It never touches `thread_events` and is not
-   * replayed: clients treat it as a transient view over the persisted tail,
-   * anchored by `after_seq` so it can never sort ahead of an event it follows.
-   */
+  // Publish one ephemeral frame. It never touches `thread_events` and is not
   private publishLiveFrame(
     live: LiveThreadProcess,
     input: { type: ThreadEventType; payload: Record<string, unknown>; runId?: number | null },
@@ -5949,7 +5581,7 @@ export class ThreadManager {
     });
   }
 
-  /** Record what streamed before a turn was cut short; clears the buffers. */
+  // Record what streamed before a turn was cut short; clears the buffers.
   private flushPartialStream(live: LiveThreadProcess, runId: number | null): void {
     this.clearPendingStreamFlush(live);
     const { text, thinking, textTruncated, thinkingTruncated } = live.stream;
@@ -5983,7 +5615,7 @@ export class ThreadManager {
     }
   }
 
-  /** Images attached to a queued run, re-validated from disk when the turn is submitted. */
+  // Images attached to a queued run, re-validated from disk when the turn is submitted.
   private claimedAttachments(thread: AgentThread, runId: number): ReturnType<typeof toTurnAttachments> {
     const row = this.db
       .prepare(
@@ -6015,7 +5647,7 @@ export class ThreadManager {
     );
   }
 
-  /** Native skill references attached to a queued run (`UserInput { type: "skill" }`, C3). */
+  // Native skill references attached to a queued run (`UserInput { type: "skill" }`, C3).
   private claimedSkills(thread: AgentThread, runId: number): TurnSkillReference[] {
     const row = this.db
       .prepare(
@@ -6041,7 +5673,7 @@ export class ThreadManager {
     }
   }
 
-  /** Remember the runtime's user-message id for the checkpoint so files can later be rewound to it. */
+  // Remember the runtime's user-message id for the checkpoint so files can later be rewound to it.
   private recordProviderMessageId(
     live: LiveThreadProcess,
     turnId: string,
@@ -6056,7 +5688,6 @@ export class ThreadManager {
         }
       })
       .catch(() => {
-        // The anchor is optional: without it the Git snapshot remains the rollback path.
       });
   }
 
@@ -6101,8 +5732,6 @@ export class ThreadManager {
     live.liveApprovals.clear();
     live.agentTexts = [];
     live.lastStructuredOutput = null;
-    // Foreground tasks (blocking subagents, foreground shells) end with the
-    // turn that spawned them; backgrounded ones keep running across turns.
     for (const [taskId, task] of live.tasks) {
       if (task.is_background !== true) live.tasks.delete(taskId);
     }
@@ -6111,7 +5740,6 @@ export class ThreadManager {
 
     const thread = getThread(this.db, live.threadId);
     if (updatedRun) {
-      // Reply linked message if this run came from a cross-thread ask, room summon, or workflow step.
       if (updatedRun.message_id !== null) {
         const reply = replyTextFor(state, finalText, errorCode);
         completeLinkedMessageReply(this.db, updatedRun.message_id, reply);
@@ -6164,21 +5792,13 @@ export class ThreadManager {
     }
   }
 
-  /**
-   * Settle an in-flight run that ended without a provider turn result — user
-   * stop, child process death, or turn submission failure: record the partial
-   * stream, terminalize the `thread_runs` row, reply the linked cross-thread /
-   * room message, and notify finalized listeners. Idempotent: a run already in
-   * a terminal state is left untouched (returns null), so a stop followed by
-   * the child's exit can never double-settle the same run or message.
-   */
+  // Settle an in-flight run that ended without a provider turn result — user
   private settleRunAbnormally(
     live: LiveThreadProcess,
     runId: number,
     state: "interrupted" | "failed" | "unknown",
     errorCode: string,
   ): ThreadRun | null {
-    // Whatever streamed before the abnormal exit is the only record of the reply.
     this.flushPartialStream(live, runId);
     const code = errorCode.slice(0, 500);
     const updated = updateThreadRun(
@@ -6188,7 +5808,6 @@ export class ThreadManager {
       ["queued", "submitting", "running", "waiting_approval"],
     );
     if (!updated) return null;
-    // A child that died mid-turn surfaces to finalized listeners as a failure.
     const listenerState = state === "unknown" ? "failed" : state;
     if (updated.message_id !== null) {
       completeLinkedMessageReply(

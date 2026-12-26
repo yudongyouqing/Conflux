@@ -13,10 +13,6 @@ import { logger } from "../log.js";
 
 export const RESET_ALL_CONFIRM_TOKEN = "RESET_ALL" as const;
 
-/**
- * Every user-data SQLite table owned by Conflux (in child-before-parent order).
- * Keep in sync with `SCHEMA_SQL` in `apps/server/src/core/db.ts`.
- */
 export const ALL_CONFLUX_TABLES = [
   "delegations",
   "tool_invocations",
@@ -58,11 +54,6 @@ export interface ResetAllDependencies {
   extensionHostAutoSync?: boolean;
   pluginSecrets?: PluginSecretsStore | null;
   onClearCaches?: () => void;
-  /**
-   * Seam over `rmSync(target, { recursive: true, force: true })` for one
-   * dataDir entry. Injectable so tests can simulate Windows EBUSY/EPERM
-   * locks deterministically instead of racing real file handles.
-   */
   removePath?: (target: string) => void;
 }
 
@@ -70,16 +61,10 @@ export interface ResetAllResult {
   ok: true;
   cleared_tables: number;
   cleared_paths: number;
-  /** dataDir entry names whose removal failed (e.g. EBUSY/EPERM locks); empty when fully clean. */
   failed_paths: string[];
 }
 
-/**
- * Wipe all Conflux settings, database records, and non-live dataDir files
- * (attachments, backdrop media, plugin secrets key, backups, logs) without
- * touching user project repos or external CLI homes (`~/.claude`, `~/.codex`,
- * `~/.gemini`). Keeps the running HTTP server healthy and ready immediately.
- */
+// Wipe all Conflux settings, database records, and non-live dataDir files
 export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<ResetAllResult> {
   const {
     db,
@@ -97,8 +82,6 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
 
   const discoveryWasEnabled = Boolean(discovery?.opts.enabled);
 
-  // 1. Stop active background workers, managed threads, and discovery scanners
-  //    so nothing writes back into SQLite while tables are being wiped.
   if (discoveryWasEnabled && discovery) {
     await discovery.pauseForReset();
   }
@@ -111,7 +94,6 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
     await extensionHost.resetAll();
   }
 
-  // 2. Wipe every Conflux SQLite table + FTS5 index + autoincrement counters.
   let clearedTables = 0;
   const existingTables = new Set(
     (
@@ -141,13 +123,9 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
   if (dbPath !== ":memory:") {
     try {
       db.pragma("wal_checkpoint(TRUNCATE)");
-    } catch {
-      // ignore busy WAL checkpoint
-    }
+    } catch { /* ignore */ }
   }
 
-  // 3. Remove all non-live files/dirs under dataDir (attachments, backdrop
-  //    media, plugin-secrets.key, backups, wake-logs, legacy DBs, etc.).
   let clearedPaths = 0;
   const failedPaths: string[] = [];
   const removePath = deps.removePath ?? ((target: string) => rmSync(target, { recursive: true, force: true }));
@@ -168,18 +146,13 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
         removePath(target);
         clearedPaths += 1;
       } catch (err) {
-        // Table wipes already succeeded — a locked leftover file must be
-        // reported to the caller (and the UI), never silently swallowed.
         failedPaths.push(entry);
         logger.warn({ err, target }, "failed to remove dataDir entry during reset-all");
       }
     }
   }
 
-  // 4. Clear in-memory caches and key material, then resume clean loops.
   pluginSecrets?.clearCachedKey();
-  // Custom CLI paths lived in the settings rows just wiped — discovered
-  // models/modes must go with them or stale entries linger past reset.
   clearCliProbeCache({ clearModels: true });
   onClearCaches?.();
   threadManager.startQueuePolling();

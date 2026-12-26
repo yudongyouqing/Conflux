@@ -9,7 +9,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  // stderr only — never stdout (stdio MCP server must not touch stdout)
   const mapped = publicError(err);
   logger.error({ err, code: mapped.code }, "command failed");
   process.stderr.write(`${mapped.code}: ${mapped.message}\n`);

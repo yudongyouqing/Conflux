@@ -1,9 +1,3 @@
-/**
- * Shared TypeScript contracts for Conflux v2 (Project -> Agent Thread architecture).
- *
- * Single source of truth consumed by apps/server, apps/web, and MCP/CLI surfaces.
- */
-
 export const WEB_CONSOLE_ID = "web-console";
 export const WEB_CONSOLE_NAME = "Web 控制台";
 export const WEB_CONSOLE_DESCRIPTION = "Conflux 桌面 / Web 控制台";
@@ -174,103 +168,49 @@ export interface AgentThread {
   parent_thread_id: string | null;
   last_synced_context_id: number;
   last_seen_at: string;
-  /**
-   * Last time a trusted component (MCP client call, hook, message activity,
-   * executor poll, scanner-verified process) vouched this session is alive.
-   * Null on legacy rows and transcript-only observations — those stay
-   * browsable history but never count as online.
-   */
   heartbeat_at?: string | null;
-  /**
-   * Registration generation token of the connection that most recently
-   * registered this session; only that connection's close may stop it.
-   */
   presence_owner?: string | null;
   created_at: string;
   updated_at: string;
-  /** Bound external Mica terminal pane, if any. */
   mica_pane_id?: number | null;
-  /** How this thread became known to Conflux. */
   origin?: ThreadOrigin;
-  /** When the user explicitly imported this session via the archive import flow. */
   imported_at?: string | null;
-  /** Absolute path of the on-disk transcript for observed external sessions. */
   transcript_path?: string | null;
-  /** Distinguishes variants of one runtime (e.g. antigravity-cli vs antigravity-ide). */
   source_variant?: string | null;
-  /** True when a readable transcript file backs this thread. */
   transcript_available?: boolean;
-  /** Unified execution lock: input must stay read-only while locked. */
   lock?: SessionLockState;
-  /** Populated for threads aggregated from a remote federation node. */
   remote_node_id?: string | null;
   remote_thread_id?: string | null;
-  /** Derived runtime metadata populated by list/detail queries. */
   live?: boolean;
   supports_steer?: boolean;
   pending_approvals?: number;
   project_name?: string | null;
   room_ids?: number[];
-  /**
-   * Main agent the thread runs as, when the runtime supports one (Claude
-   * `options.agent`, Antigravity `agy acp --agent`). Null uses the runtime default.
-   */
   agent?: string | null;
-  /**
-   * Extra subagent definitions handed to the runtime at session creation
-   * (Claude `options.agents`). Transient: present on creation responses, not
-   * persisted per turn.
-   */
   agents?: Record<string, RuntimeAgentDefinition> | null;
-  /** Free-form user tag shown as a badge; null means untagged. */
   tag?: string | null;
-  /** Soft archive flag: archived threads stay on disk but hide from lists. */
   archived?: boolean;
-  /**
-   * Session guardrails (Claude `options.maxBudgetUsd` etc.). Null means the
-   * guardrail is off; the runtime's own defaults apply.
-   */
   max_budget_usd?: number | null;
   max_turns?: number | null;
   fallback_model?: string | null;
-  /** How the runtime renders thinking blocks; `highlights` applies mid-session only. */
   thinking_display?: ThinkingDisplayMode | null;
-  /** Extra workspace directories the runtime may access beyond `workdir`. */
   additional_dirs?: string[] | null;
-  /** Runtime-level sandboxing (Claude `options.sandbox.enabled`). */
   sandbox_enabled?: boolean;
-  /** Optional JSON Schema the runtime constrains final output to (Claude outputFormat). */
   output_schema?: Record<string, unknown> | null;
-  /** Optional runtime-specific SDK launch options (betas, tool allow/deny lists, task budget, etc.). */
   sdk_config?: ThreadSdkConfig | null;
 }
 
-/** Validated runtime SDK configuration persisted on a thread (B1/B2/B6/B8). */
 export interface ThreadSdkConfig {
-  /** Opt-in beta feature flags (e.g. `["context-1m-2025-08-07"]`). */
   betas?: string[];
-  /** Protocol-level tool allowlist (Claude `options.allowedTools`). */
   allowed_tools?: string[];
-  /** Protocol-level tool denylist (Claude `options.disallowedTools`). */
   disallowed_tools?: string[];
-  /** Per-task token budget (Claude `options.taskBudget.total`). */
   task_budget_tokens?: number | null;
-  /** Custom instructions injected in Plan mode (Claude `options.planModeInstructions`). */
   plan_mode_instructions?: string | null;
-  /** Extra local Claude CLI plugin directories (`options.plugins`). */
   plugin_dirs?: string[];
-  /** Skill names preloaded into the agent (`options.skills`). */
   skills?: string[];
-  /** Named Codex permission profile id (`permissions`, mutually exclusive with `sandbox`). */
   permission_profile?: string | null;
-  /**
-   * Persisted thinking token budget; applied on session start/resume so
-   * tuning done while the session is stopped takes effect automatically.
-   */
   max_thinking_tokens?: number | null;
-  /** Persisted Fast Mode flag applied on session start/resume. */
   fast_mode?: boolean | null;
-  /** Persisted output style id applied on session start/resume. */
   output_style?: string | null;
 }
 
@@ -299,7 +239,6 @@ export interface ThreadAuthMethodInfo {
   id: string;
   name: string;
   description?: string;
-  /** True when this method expects a pasted API key instead of a browser flow. */
   apiKey?: boolean;
 }
 
@@ -327,13 +266,11 @@ export interface ThreadGuardianApproveResponse {
   error?: string;
 }
 
-/** Explicit skill invocation reference sent on a turn (`UserInput { type: "skill" }`). */
 export interface TurnSkillReference {
   name: string;
   path: string;
 }
 
-/** Native runtime skill entry reported by Codex `skills/list`. */
 export interface RuntimeSkillInfo {
   name: string;
   description: string;
@@ -350,7 +287,6 @@ export interface ThreadRuntimeSkillsResponse {
   errors?: string[];
 }
 
-/** One paginated turn summary returned by Codex `thread/turns/list` (C4). */
 export interface ProviderTurnSummary {
   id: string;
   status: string;
@@ -472,8 +408,6 @@ export interface ThreadCodexPluginsResponse {
   apps: CodexAppSummary[];
 }
 
-// ---- Local session discovery, transcript sync & unified execution lock ----
-
 export type TakeoverMode = "resume_wait" | "worktree_fork";
 
 export type TakeoverFallbackKind = "managed_handoff";
@@ -483,14 +417,11 @@ export interface ThreadTakeoverResponse {
   mode: TakeoverMode;
   thread: AgentThread;
   pid?: number | null;
-  /** Set when in-place resume is unsupported for this variant (e.g. antigravity-ide) and Conflux fell back cleanly. */
   fallback?: TakeoverFallbackKind;
   fallback_reason?: string;
 }
 
 export type ThreadOrigin = "managed" | "observed" | "hook_mcp" | "remote" | "delegated";
-
-// ---- Native multi-agent delegation (orchestrator -> worker threads) ----
 
 export type DelegationMode = "implement" | "read_only";
 
@@ -502,7 +433,6 @@ export type DelegationStatus =
   | "failed"
   | "cancelled";
 
-/** Full outcome snapshot of one delegated run, returned by `get_delegation_result`. */
 export interface DelegationResult {
   thread_id: string;
   run_id: number | null;
@@ -566,7 +496,6 @@ export interface TranscriptItem {
   text: string;
   tool_name?: string | null;
   tool_input?: string | null;
-  /** True when the runtime flagged this tool result as an error. */
   is_error?: boolean;
   timestamp: string;
   raw_offset: number;
@@ -577,10 +506,8 @@ export interface ThreadTranscriptResponse {
   runtime: RuntimeId;
   available: boolean;
   items: TranscriptItem[];
-  /** Byte offset for incremental polling / SSE sync. */
   next_cursor: number;
   has_more_before: boolean;
-  /** Earliest byte offset among returned items (pass to `?before=` to paginate backward). */
   oldest_offset?: number;
 }
 
@@ -595,7 +522,6 @@ export type CanonicalEventKind =
   | "status"
   | "error";
 
-/** Unified event model bridging managed `ThreadEvent`s and external `TranscriptItem`s. */
 export interface CanonicalSessionEvent {
   id: string;
   source: "managed" | "transcript";
@@ -713,10 +639,6 @@ export interface ThreadCheckpoint {
   commit_sha: string;
   summary: string | null;
   created_at: string;
-  /**
-   * Runtime-assigned id of the user message that opened the checkpointed turn.
-   * Present only when the live runtime exposes one; it anchors file-level rewind.
-   */
   provider_message_id?: string | null;
 }
 
@@ -725,14 +647,10 @@ export interface CliModelOption {
   name?: string;
   efforts?: string[];
   default_effort?: string | null;
-  /** Context window the runtime itself advertised for this model; null/absent when it did not. */
   context_window?: number | null;
 }
 
-/**
- * Split a persisted `model` string (`"gemini-4-neon@high"` or `"@high"` or `"gpt-6.3-astra"`)
- * into its base model id and optional reasoning/thinking effort level.
- */
+// Split a persisted `model` string (`"gemini-4-neon@high"` or `"@high"` or `"gpt-6.3-astra"`)
 export function splitModelEffort(raw: string | null | undefined): {
   model: string;
   effort: string;
@@ -747,10 +665,7 @@ export function splitModelEffort(raw: string | null | undefined): {
   };
 }
 
-/**
- * Combine an optional base model id and optional reasoning/thinking effort into
- * the single persisted `thread.model` string (empty string means runtime default).
- */
+// Combine an optional base model id and optional reasoning/thinking effort into
 export function joinModelEffort(model: string | null | undefined, effort: string | null | undefined): string {
   const m = (model ?? "").trim();
   const e = (effort ?? "").trim();
@@ -779,76 +694,49 @@ export interface ThreadDetailResponse {
   pending_approvals: ThreadApproval[];
   checkpoints: ThreadCheckpoint[];
   queued_run_ids: number[];
-  /** Live model list reported by the runtime SDK (falls back to CLI probe catalog when absent). */
   available_models?: string[];
-  /** Per-model metadata including supported reasoning/thinking effort levels. */
   model_options?: CliModelOption[];
-  /** Active/default model reported by the runtime SDK when thread.model is unset. */
   active_model?: string | null;
-  /** Active/default reasoning/thinking effort reported by the runtime SDK. */
   active_effort?: string | null;
-  /** Background tasks (subagents, background shells) still running in the live session. */
   background_tasks?: LiveBackgroundTask[];
-  /** Pending MCP elicitations awaiting user input on the live session. */
   pending_elicitations?: ThreadElicitation[];
 }
 
-// ---- Context window usage, session cost & plan rate limits ----
-
-/** One row of the runtime's context-usage breakdown (system prompt, tools, messages, ...). */
 export interface ThreadContextUsageCategory {
-  /** Stable row id where the runtime provides one (`system_prompt`, `mcp_tools`, `messages`, `free_space`, ...). */
   id?: string;
-  /** Display label as the runtime renders it. */
   name: string;
   tokens: number;
   kind: "used" | "free" | "buffer" | "deferred";
 }
 
-/** Latest known state of one plan rate-limit window. */
 export interface ThreadRateLimitInfo {
   status: "allowed" | "allowed_warning" | "rejected";
-  /** Which meter the window belongs to (`five_hour`, `seven_day`, ...). */
   rate_limit_type: string;
-  /** Share of the window used, 0-100; null when the runtime did not report it. */
   utilization: number | null;
-  /** Epoch milliseconds when the window resets; null when unknown. */
   resets_at: number | null;
-  /** Window length in minutes when the runtime reports it (300 = 5h, 10080 = 7d). */
   window_duration_mins?: number | null;
-  /** Server-supplied display name (per-model buckets, named Codex limit ids). */
   label?: string | null;
 }
 
-/** Latest context-window occupancy, token counters and session cost for a thread. */
 export interface ThreadContextUsage {
-  /** Tokens currently occupying the context window (the last request's context). */
   total_tokens: number;
-  /** Tokens consumed across the whole session, when the runtime reports a running total. */
   cumulative_tokens?: number;
-  /** Model context window the occupancy is measured against; null when unknown. */
   context_window: number | null;
-  /** `total_tokens / context_window * 100`; null when the window is unknown. */
   percent_used: number | null;
   input_tokens?: number;
   output_tokens?: number;
   cache_read_tokens?: number;
   cache_creation_tokens?: number;
-  /** Running session cost in USD as estimated by the runtime. */
   total_cost_usd?: number;
-  /** Category breakdown, when the runtime reports one. */
   categories?: ThreadContextUsageCategory[];
-  /** Plan rate-limit windows, most recently reported. */
   rate_limits?: ThreadRateLimitInfo[];
-  /** Model the usage was computed for. */
   model?: string | null;
   updated_at: string;
 }
 
-/** Longest live tool/command output kept in memory and in event payloads (tail is kept). */
 export const LIVE_TOOL_OUTPUT_MAX_CHARS = 8 * 1024;
 
-/** Keep the last `max` characters of a streaming buffer so unbounded output stays bounded. */
+// Keep the last `max` characters of a streaming buffer so unbounded output stays bounded.
 export function clipTail(text: string, max: number): { text: string; truncated: boolean } {
   if (text.length <= max) return { text, truncated: false };
   return { text: text.slice(text.length - max), truncated: true };
@@ -856,62 +744,43 @@ export function clipTail(text: string, max: number): { text: string; truncated: 
 
 export interface ThreadContextUsageResponse {
   thread_id: string;
-  /** False when neither the live runtime nor local session transcripts report usage yet. */
   supported: boolean;
   usage: ThreadContextUsage | null;
-  /** Whether the snapshot came from a live runtime or was read offline from local transcripts. */
   source?: "live" | "local";
 }
 
-// ---- MCP elicitation, account info & native review ----
-
-/** How a runtime renders thinking blocks to the host. */
 export type ThinkingDisplayMode = "summarized" | "omitted" | "highlights";
 
-/** One pending MCP elicitation (structured user-input request) on a live session. */
 export interface ThreadElicitation {
   request_id: string;
   runtime: RuntimeId;
   server_name: string;
   message: string;
-  /** `form` asks for structured input; `url` asks the user to finish a flow in a browser. */
   mode: "form" | "url";
   url?: string | null;
-  /** JSON Schema of the requested input (form mode only). */
   requested_schema?: Record<string, unknown> | null;
   turn_id?: string | null;
   created_at: string;
 }
 
-/** Action taken on a pending elicitation. */
 export type ElicitationAction = "accept" | "decline" | "cancel";
 
-/** Authenticated account summary, normalized across runtimes. */
 export interface ThreadAccountSummary {
   email?: string | null;
   organization?: string | null;
-  /** Plan / subscription label as the runtime reports it (`pro`, `free`, ChatGPT planType, ...). */
   plan?: string | null;
-  /** How the session authenticated (`apiKey`, `chatgpt`, OAuth token source, ...). */
   auth_mode?: string | null;
-  /** Claude API backend (`firstParty`, `bedrock`, `vertex`, ...). */
   api_provider?: string | null;
-  /** Codex workspace display name, when the account reports one. */
   workspace?: string | null;
 }
 
 export interface ThreadAccountResponse {
   thread_id: string;
-  /** False when the runtime cannot report account info (stopped thread, unsupported engine). */
   supported: boolean;
   account: ThreadAccountSummary | null;
-  /** Plan rate-limit windows as the runtime last reported them. */
   rate_limits: ThreadRateLimitInfo[];
-  /** Codex token usage summary, when the runtime reports one. */
   usage?: Record<string, unknown> | null;
-  /** Credits balance (Claude credits / AGY quota credits), when reported. */
   credits?: { has_credits: boolean; unlimited: boolean; balance: string | null } | null;
-  /** Claude extra usage (pay-as-you-go beyond the plan allowance). */
   extra_usage?: {
     is_enabled: boolean;
     monthly_limit: number | null;
@@ -919,23 +788,18 @@ export interface ThreadAccountResponse {
     utilization: number | null;
     currency?: string | null;
   } | null;
-  /** Codex rate-limit reset credits available for one-click limit extension. */
   reset_credits?: { available: number; redeemable?: boolean } | null;
-  /** Session line diff counters (Claude usage_EXPERIMENTAL session totals). */
   session_diff?: { lines_added: number; lines_removed: number } | null;
 }
 
-/** Result of consuming one Codex rate-limit reset credit (`POST /threads/:id/account/reset-credit`). */
 export interface ThreadResetCreditResponse {
   thread_id: string;
   supported: boolean;
   ok: boolean;
-  /** Runtime-supplied outcome token (e.g. `reset_applied`), when reported. */
   outcome?: string | null;
   message?: string | null;
 }
 
-/** Target of a native Codex code review. */
 export type ThreadReviewTarget =
   | { type: "uncommitted" }
   | { type: "base_branch"; branch: string }
@@ -945,7 +809,6 @@ export type ThreadReviewTarget =
 export interface ThreadReviewResponse {
   thread_id: string;
   turn_id: string | null;
-  /** Provider thread that runs the review; inline reviews reuse the source thread. */
   review_thread_id: string | null;
   ok: boolean;
   supported: boolean;
@@ -960,12 +823,10 @@ export interface ThreadOutputStylesResponse {
 }
 
 export interface ThreadCompactResponse {
-  /** False when the runtime has no native compact command; `message` says why. */
   supported: boolean;
   message?: string;
 }
 
-/** Result of re-sending a live session's initialize request (`POST /threads/:id/reinitialize`). */
 export interface ThreadReinitializeResponse {
   thread_id: string;
   supported: boolean;
@@ -973,7 +834,6 @@ export interface ThreadReinitializeResponse {
   message?: string | null;
 }
 
-/** Lifecycle status of a Codex native thread goal (`ThreadGoal.status`). */
 export type CodexThreadGoalStatus =
   | "active"
   | "paused"
@@ -982,7 +842,6 @@ export type CodexThreadGoalStatus =
   | "budgetLimited"
   | "complete";
 
-/** Native Codex thread goal (`thread/goal/get|set|clear`) on the shared wire shape. */
 export interface ThreadGoalInfo {
   objective: string;
   status: CodexThreadGoalStatus;
@@ -993,21 +852,18 @@ export interface ThreadGoalInfo {
   updated_at: number;
 }
 
-/** Result of reading one thread's native goal (`GET /threads/:id/goal`). */
 export interface ThreadGoalResponse {
   thread_id: string;
   supported: boolean;
   goal: ThreadGoalInfo | null;
 }
 
-/** Result of clearing one thread's native goal (`DELETE /threads/:id/goal`). */
 export interface ThreadGoalClearResponse {
   thread_id: string;
   supported: boolean;
   cleared: boolean;
 }
 
-/** Result of injecting live context into a thread (`POST /threads/:id/inject`). */
 export interface ThreadInjectResponse {
   thread_id: string;
   supported: boolean;
@@ -1015,19 +871,11 @@ export interface ThreadInjectResponse {
   message?: string | null;
 }
 
-// ---- Codex model providers (modelProvider/list | default/set | config/write) ----
-
-/**
- * Custom gateway auth declared by a Codex provider. `env_key` is the NAME of an
- * environment variable the gateway reads its credential from — never a raw
- * secret, which Conflux refuses to accept, persist, or echo anywhere.
- */
 export type CodexGatewayAuth =
   | { mode: "none" }
   | { mode: "environmentVariable"; env_key: string }
   | { mode: "externallyConfigured"; env_key?: string | null };
 
-/** snake_case mirror of Codex `ProviderSettings` (discriminated union on `type`). */
 export type CodexProviderSettings =
   | { type: "openai" }
   | { type: "customGateway"; auth?: CodexGatewayAuth }
@@ -1039,7 +887,6 @@ export type CodexProviderSettings =
       project_id?: string | null;
     };
 
-/** One provider row of Codex `modelProvider/list`. */
 export interface CodexModelProviderSummary {
   id: string;
   name: string;
@@ -1048,13 +895,11 @@ export interface CodexModelProviderSummary {
   settings: CodexProviderSettings;
 }
 
-/** Capabilities the active default provider reports (`modelProvider/capabilities/read`). */
 export interface CodexModelProviderCapabilities {
   image_generation: boolean;
   web_search: boolean;
 }
 
-/** Result of `GET /threads/:id/codex/model-providers`. */
 export interface CodexModelProvidersResponse {
   thread_id: string;
   supported: boolean;
@@ -1064,19 +909,12 @@ export interface CodexModelProvidersResponse {
   capabilities: CodexModelProviderCapabilities | null;
 }
 
-/**
- * snake_case mirror of Codex `ProviderSettingsPatch`. The official schema is
- * `additionalProperties: false` with omitted-fields-preserve semantics: absent
- * keys are never sent, and an explicit `null` clears a nullable field.
- */
 export type CodexModelProviderPatch =
   | {
       type: "customGateway";
-      /** Omit or pass null to create a new custom provider. */
       provider_id?: string | null;
       name?: string;
       base_url?: string | null;
-      /** Environment variable NAME only — never a raw secret. */
       env_key?: string | null;
     }
   | {
@@ -1093,7 +931,6 @@ export type CodexModelProviderPatch =
       project_id?: string | null;
     };
 
-/** Result of `PUT /threads/:id/codex/model-providers/default`. */
 export interface CodexModelProviderDefaultResponse {
   thread_id: string;
   supported: boolean;
@@ -1101,32 +938,17 @@ export interface CodexModelProviderDefaultResponse {
   default_provider_id: string | null;
 }
 
-/** Result of `PUT /threads/:id/codex/model-providers`. */
 export interface CodexModelProviderWriteResponse {
   thread_id: string;
   supported: boolean;
   provider: CodexModelProviderSummary | null;
 }
 
-/**
- * High-frequency progress frame (token deltas, command output, tool ticks) that
- * travels over live SSE only and is never written to the persisted event log —
- * the complete block or result that follows it is the durable record. Carried
- * on `thread.event` envelopes as `payload.event` with `payload.ephemeral === true`.
- * Frames are not replayed after a reconnect.
- */
 export interface ThreadLiveFrame extends ThreadEvent {
   ephemeral: true;
-  /**
-   * Negative, unique and decreasing per thread: never the id of a persisted row.
-   * `seq` of the newest persisted event this frame follows is in `after_seq`.
-   */
   seq: number;
-  /** `seq` of the persisted event this frame follows (0 when it follows none). */
   after_seq: number;
 }
-
-// ---- Runtime MCP servers & hot reload ----
 
 export type RuntimeMcpServerState =
   | "connected"
@@ -1136,7 +958,6 @@ export type RuntimeMcpServerState =
   | "pending"
   | "disabled";
 
-/** Connection state of one MCP server as reported by the live runtime. Never carries its config. */
 export interface RuntimeMcpServerStatus {
   name: string;
   status: RuntimeMcpServerState;
@@ -1147,29 +968,20 @@ export interface RuntimeMcpServerStatus {
   tools?: string[];
 }
 
-/** Inbound configuration for one dynamically-managed MCP server. Secrets flow in, never back out. */
 export interface RuntimeMcpServerConfig {
   type?: "stdio" | "sse" | "http";
-  /** stdio only: executable to launch. */
   command?: string;
-  /** stdio only: arguments for the executable. */
   args?: string[];
-  /** stdio only: extra environment for the child process. */
   env?: Record<string, string>;
-  /** sse/http only: endpoint URL. */
   url?: string;
-  /** sse/http only: request headers (may carry credentials). */
   headers?: Record<string, string>;
 }
 
 export interface ThreadMcpServersResponse {
   thread_id: string;
-  /** False when neither the live runtime nor local CLI configs expose MCP servers. */
   supported: boolean;
   servers: RuntimeMcpServerStatus[];
-  /** Set when the runtime supports MCP status but could not be queried right now. */
   error?: string;
-  /** Whether server entries came from a live runtime or were read offline from local config files. */
   source?: "live" | "local";
 }
 
@@ -1178,44 +990,36 @@ export interface ThreadMcpServerActionResponse {
   supported: boolean;
 }
 
-/** Result of a dynamic `setMcpServers` call: what the runtime actually added and removed. */
 export interface ThreadMcpSetServersResponse {
   thread_id: string;
   supported: boolean;
   ok: boolean;
   added: string[];
   removed: string[];
-  /** Per-server connection errors, keyed by server name. */
   errors: Record<string, string>;
   error?: string;
 }
 
-/** Per-server permission-mode override pinned on the live session ("default" | "auto" | null = inherit). */
 export type RuntimeMcpPermissionMode = "default" | "auto" | null;
 
 export interface ThreadMcpPermissionModeResponse {
   ok: boolean;
   supported: boolean;
-  /** Informational warning, e.g. the server name matches nothing the runtime knows. */
   warning?: string;
 }
 
 export interface ThreadMcpOauthLoginResponse {
   ok: boolean;
   supported: boolean;
-  /** URL the user must open in a browser to finish the OAuth flow. */
   authorization_url?: string | null;
-  /** Identifies this login attempt across the response and its completion notification. */
   login_id?: string | null;
   error?: string;
 }
 
-/** One MCP resource content item; the blob stays base64 exactly as the server sent it. */
 export interface RuntimeMcpResourceContent {
   uri: string;
   mime_type?: string | null;
   text?: string | null;
-  /** Base64 payload for binary items. */
   blob?: string | null;
 }
 
@@ -1231,12 +1035,9 @@ export interface ThreadReloadSkillsResponse {
   ok: boolean;
   skills: string[];
   commands: Array<{ name: string; description?: string; argumentHint?: string }>;
-  /** True when the runtime also reloaded plugins in the same call. */
   plugins_reloaded?: boolean;
   error?: string;
 }
-
-// ---- Background tasks (subagents, background shells) ----
 
 export interface LiveBackgroundTask {
   task_id: string;
@@ -1244,7 +1045,6 @@ export interface LiveBackgroundTask {
   task_type?: string | null;
   subagent_type?: string | null;
   status: "running" | "completed" | "failed" | "stopped";
-  /** Epoch milliseconds when the task registered; null when unknown. */
   started_at_ms: number | null;
   last_tool_name?: string | null;
   summary?: string | null;
@@ -1255,32 +1055,21 @@ export interface LiveBackgroundTask {
 
 export interface ThreadStopTaskResponse {
   ok: boolean;
-  /** False when the runtime cannot stop individual tasks. */
   supported: boolean;
 }
 
-/** One-click backgrounding of the live session's foreground tasks (Ctrl+B semantics). */
 export interface ThreadBackgroundTasksResponse {
   thread_id: string;
   supported: boolean;
-  /** True when at least one task was backgrounded. */
   backgrounded: boolean;
 }
 
-// ---- Subagents (definitions, live progress and transcripts) ----
-
-/** A subagent type the live runtime can invoke via its Task/Agent tool. */
 export interface RuntimeAgentInfo {
   name: string;
   description?: string;
-  /** Model alias, full id, or "inherit". */
   model?: string | null;
 }
 
-/**
- * A subagent definition handed to the runtime at session creation. Mirrors the
- * subset of the Claude Agent SDK `AgentDefinition` Conflux accepts from users.
- */
 export interface RuntimeAgentDefinition {
   description: string;
   prompt: string;
@@ -1294,13 +1083,10 @@ export interface ThreadAgentsResponse {
   agents: RuntimeAgentInfo[];
 }
 
-/** One subagent run of a session, joined with what the live task tracker knows about it. */
 export interface SubagentSummary {
   agent_id: string;
-  /** Subagent type name (e.g. "general-purpose"), when known. */
   agent_type?: string | null;
   description?: string | null;
-  /** Live status when the subagent still runs in the current process; null for historical ones. */
   status?: "running" | "completed" | "failed" | "stopped" | null;
   summary?: string | null;
   last_tool_name?: string | null;
@@ -1313,11 +1099,9 @@ export interface ThreadSubagentsResponse {
   subagents: SubagentSummary[];
 }
 
-/** One user/assistant message of a subagent transcript, projected for display. */
 export interface SubagentMessage {
   type: "user" | "assistant" | "system";
   uuid: string;
-  /** The runtime's own message object; contents are capped server-side. */
   message: unknown;
 }
 
@@ -1327,13 +1111,9 @@ export interface SubagentMessagesResponse {
   messages: SubagentMessage[];
 }
 
-// ---- SDK-native session operations (tag, archive, revert, shell, native fork) ----
-
-/** Codex-native turn revert: replaces persisted history with the prefix before a turn. */
 export interface ThreadRevertResponse {
   ok: boolean;
   supported: boolean;
-  /** Number of turns the runtime actually dropped. */
   reverted_turns?: number;
   error?: string;
 }
@@ -1345,29 +1125,21 @@ export interface ThreadShellResponse {
 }
 
 export interface ThreadForkRequest {
-  /** Use the provider's native fork (Claude forkSession / Codex thread/fork) instead of a fresh session. */
   native_fork?: boolean;
-  /** Claude message uuid / Codex turn id to fork up to (inclusive); null copies everything. */
   up_to_message_id?: string | null;
   name?: string | null;
 }
 
 export interface ThreadForkResponse {
   thread: AgentThread;
-  /** True when the provider session itself was forked; false means a fresh session was started. */
   native: boolean;
 }
 
-// ---- Claude idle process prewarm ----
-
 export interface RuntimePrewarmResponse {
   ok: boolean;
-  /** True when a spare CLI process is (already) parked and ready to claim. */
   prewarmed: boolean;
   reason?: string;
 }
-
-// ---- File-level rewind to a user message ----
 
 export interface ThreadRewindFilesRequest {
   user_message_id: string;
@@ -1375,7 +1147,6 @@ export interface ThreadRewindFilesRequest {
 }
 
 export interface ThreadRewindFilesResponse {
-  /** False when the live runtime offers no file-level rewind. */
   supported: boolean;
   can_rewind: boolean;
   dry_run: boolean;
@@ -1386,9 +1157,6 @@ export interface ThreadRewindFilesResponse {
   error?: string;
 }
 
-// ---- Multimodal image attachments ----
-
-/** Image MIME types accepted as prompt attachments. */
 export const PROMPT_ATTACHMENT_MIME_TYPES = [
   "image/png",
   "image/jpeg",
@@ -1398,21 +1166,16 @@ export const PROMPT_ATTACHMENT_MIME_TYPES = [
 
 export type PromptAttachmentMimeType = (typeof PROMPT_ATTACHMENT_MIME_TYPES)[number];
 
-/** Maximum decoded size of one image attachment. */
 export const PROMPT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
 
-/** Maximum number of image attachments per prompt. */
 export const PROMPT_ATTACHMENT_MAX_COUNT = 4;
 
 export interface PromptAttachment {
   type: "image";
-  /** Server-assigned id (the UUID stem of the stored file). */
   id?: string;
   name?: string;
   mime_type: string;
-  /** Inbound only: raw base64 image bytes. Never stored in timeline events. */
   data_base64?: string;
-  /** Server-assigned URL of the stored image. */
   url?: string;
   size_bytes?: number;
 }
@@ -1580,7 +1343,6 @@ export interface WorkspaceTerminalRunResult {
   stderr: string;
   exit_code: number | null;
   duration_ms: number;
-  /** Command hit the execution timeout and its whole process tree was killed. */
   timed_out?: boolean;
 }
 
@@ -1613,7 +1375,6 @@ export interface SystemNetworkInfo {
   port: number;
   mcp_http_url: string;
   hub_url: string;
-  /** Real Tailscale state when the CLI / LocalAPI could be probed. */
   tailscale?: TailscaleStatusSnapshot;
 }
 
@@ -1653,7 +1414,6 @@ export interface FederationNodeInfo {
 export interface FederationSettings {
   manual_peers: string[];
   auto_discovery: boolean;
-  /** True when a shared secret is configured; the secret itself never echoes. */
   has_secret: boolean;
 }
 
@@ -1673,15 +1433,10 @@ export interface CliProbeEntry {
   resolved_path: string | null;
   version: string | null;
   models: string[];
-  /** Per-model metadata including display name and supported reasoning/thinking effort levels. */
   model_options?: CliModelOption[];
-  /** Actual default model reported by the runtime SDK when no explicit model is chosen. */
   default_model?: string | null;
-  /** Actual default reasoning/thinking effort reported by the runtime SDK. */
   default_effort?: string | null;
-  /** Native execution/permission modes supported by this runtime (e.g. Default / Accept Edits / Plan / Auto). */
   modes?: CliModeOption[];
-  /** Default execution/permission mode reported by the runtime SDK. */
   default_mode?: string | null;
   supports_steer: boolean;
 }
@@ -1764,18 +1519,8 @@ export interface WorkflowStepDefinition {
   target_thread_id?: string | null;
   prompt_template: string;
   include_handoff?: boolean;
-  /** Tool step only: dotted namespaced tool invoked through the ToolRegistry. */
   tool_name?: string | null;
-  /**
-   * Tool step only: JSON object template interpolated with `{{input}}` and
-   * `{{steps.<key>.output}}` before invocation. Empty string means `{}`.
-   */
   tool_input_json?: string | null;
-  /**
-   * Agent step only: plain JSON Schema the agent's final output is constrained
-   * to (Claude `options.outputFormat`, ACP `--json-schema`). Runtimes without
-   * structured-output support ignore it.
-   */
   output_schema?: Record<string, unknown> | null;
 }
 
@@ -1808,7 +1553,6 @@ export interface WorkflowStepState {
   completed_at: string | null;
   tool_name: string | null;
   tool_input_json: string | null;
-  /** JSON Schema this agent step's output is constrained to, when one was set. */
   output_schema?: Record<string, unknown> | null;
 }
 
@@ -1860,15 +1604,8 @@ export interface GraphNode {
   context_count: number;
   room_ids: number[];
   live?: boolean;
-  /**
-   * Origin federation node for remote-aggregated threads — the stable device
-   * identity (same-name hosts on different nodes stay distinct). Absent on
-   * local threads and on payloads from older versions.
-   */
   remote_node_id?: string | null;
-  /** How the thread became known to Conflux (delegated = spawned by another local thread). */
   origin?: ThreadOrigin;
-  /** Delegating orchestrator thread id; present on delegated worker threads. */
   parent_thread_id?: string | null;
 }
 
@@ -1910,14 +1647,10 @@ export interface WorkspaceTreeResponse {
   cli_probes: CliProbeEntry[];
 }
 
-// ---- Mica external terminal bridge (L1 CLI + v2 mica-mux control-plane) ----
-
 export type MicaBadgeState = "none" | "idle" | "running" | "attention";
 
-/** How `POST /threads/:id/mica/open` materializes the terminal surface. */
 export type MicaOpenMode = "tab" | "window" | "split" | "headless";
 
-/** Split anchor direction; Mica also accepts vertical/horizontal aliases. */
 export type MicaSplitDirection = "right" | "down";
 
 export type MicaPromptState = "unknown" | "idle" | "running";
@@ -2014,7 +1747,6 @@ export interface MicaPaneInfo {
   prompt_state: MicaPromptState;
   last_exit_code: number | null;
   badge: MicaPaneBadge | null;
-  /** v2 mux fields (omitted when connected via legacy v1 CLI). */
   domain_id?: string;
   domain_kind?: MicaDomainKind;
   domain_state?: MicaDomainState;
@@ -2088,8 +1820,6 @@ export interface MicaWatchEvent {
   pane?: MicaPaneInfo;
 }
 
-// ---- Local Skill Manager (Agent x Global/Project taxonomy) ----
-
 export type SkillAgent = "shared" | "claude" | "codex" | "antigravity";
 
 export type SkillScope = "global" | "project";
@@ -2157,8 +1887,6 @@ export interface ToggleSkillRequest {
   enabled: boolean;
 }
 
-// ---- Native `/` Slash Commands & Skills Autocomplete ----
-
 export type SlashCommandSource = "runtime" | "skill" | "host" | "plugin";
 
 export interface SlashCommandItem {
@@ -2167,10 +1895,8 @@ export interface SlashCommandItem {
   argument_hint?: string;
   source: SlashCommandSource;
   scope?: SkillScope | null;
-  /** Absolute SKILL.md path when backed by a local or runtime skill (used by Codex `$skill`). */
   skill_path?: string | null;
   native_rpc?: boolean;
-  /** Contributing plugin id (present when source is "plugin"). */
   plugin_id?: string | null;
 }
 
@@ -2191,13 +1917,10 @@ export interface ThreadCommandExecuteResponse {
   message?: string;
 }
 
-// ---- Plugin System: manifests, inventory & UI theme contributions ----
-
 export type PluginScope = "builtin" | "global" | "project";
 
 export type PluginKind = "declarative" | "executable";
 
-/** 8-key semantic palette, structurally identical to the web ThemeColors contract. */
 export interface PluginThemePalette {
   ink: string;
   paper: string;
@@ -2214,11 +1937,9 @@ export interface PluginThemeContribution {
   label: string;
   appearance: "dark" | "light";
   colors: PluginThemePalette;
-  /** Optional relative CSS file inside the plugin directory, e.g. "styles.css". */
   cssFile?: string;
 }
 
-/** Declared plugin setting; `type: "secret"` values are encrypted at rest. */
 export interface PluginSettingDefinition {
   key: string;
   label?: string;
@@ -2226,32 +1947,20 @@ export interface PluginSettingDefinition {
   description?: string;
   required?: boolean;
   default?: unknown;
-  /** Environment variable consulted when no stored value exists (secrets). */
   envFallback?: string;
-  /**
-   * When true, the current string value extends the plugin's allowed network
-   * prefixes (e.g. a user-configured GitHub Enterprise `apiBaseUrl`).
-   */
   extendsNetworkPermission?: boolean;
 }
 
-/** Tool contribution declared by an executable plugin manifest. */
 export interface PluginToolContribution {
-  /** Dotted namespaced identifier, e.g. "github.list_prs". */
   name: string;
   title: string;
   description: string;
   riskLevel: ToolRiskLevel;
   exposeToMcp?: boolean;
-  /** JSON Schema (object) validated by the gateway before invocation. */
   inputSchema: Record<string, unknown>;
-  /** Per-tool execution timeout override in milliseconds. */
   timeoutMs?: number;
 }
 
-// ---- Plugin System: commands, lightweight views & read-only event hooks ----
-
-/** Events executable plugins may subscribe to via `contributes.hooks.events`. */
 export const PLUGIN_HOOK_EVENT_ALLOWLIST = [
   "thread.updated",
   "workflow.run.created",
@@ -2263,48 +1972,33 @@ export const PLUGIN_HOOK_EVENT_ALLOWLIST = [
 
 export type PluginHookEvent = (typeof PLUGIN_HOOK_EVENT_ALLOWLIST)[number];
 
-/** Command contribution declared by an executable plugin manifest. */
 export interface PluginCommandContribution {
-  /** Slash/palette name without the leading slash, e.g. "github-pr". */
   name: string;
   title: string;
   description?: string;
   argumentHint?: string;
-  /** Surfaced in `/` slash commands and the palette when not false. */
   slashCommand?: boolean;
-  /**
-   * Dotted namespaced tool executed through the ToolRegistry
-   * (`callerKind: "command"`) when no registered handler exists.
-   */
   toolName?: string;
 }
 
-/** Where a contributed plugin panel is surfaced. */
 export type PluginViewLocation = "right-inspector" | "plugins-panel";
 
-/** How a contributed plugin panel renders. */
 export type PluginViewRendererKind = "declarative" | "web-component";
 
-/** Lightweight UI panel contribution declared by an executable plugin manifest. */
 export interface PluginViewContribution {
-  /** Stable id unique inside the plugin, e.g. "github.prs". */
   id: string;
   title: string;
   location: PluginViewLocation;
   renderer: PluginViewRendererKind;
-  /** web-component only: ESM file inside the plugin directory defining the element. */
   uiFile?: string;
-  /** web-component only: custom element tag, e.g. "github-prs-panel". */
   tagName?: string;
   icon?: string;
 }
 
-/** Read-only event subscriptions declared by an executable plugin manifest. */
 export interface PluginHooksContribution {
   events: PluginHookEvent[];
 }
 
-/** Declarative view model primitives rendered natively by the web console. */
 export interface PluginViewListItem {
   label: string;
   description?: string;
@@ -2350,18 +2044,14 @@ export type PluginViewSection =
   | PluginMarkdownSection
   | PluginEmptySection;
 
-/** Action button wired to a plugin command or tool invocation. */
 export interface PluginViewAction {
   id: string;
   label: string;
-  /** Plugin command to run (`POST /plugins/:id/commands/:name/run`). */
   command?: string;
-  /** Tool to invoke through the gateway instead of a command. */
   tool?: string;
   input?: Record<string, unknown>;
 }
 
-/** Zero-JS view model returned by `view.render` for declarative panels. */
 export interface PluginDeclarativeViewModel {
   title?: string;
   subtitle?: string;
@@ -2369,7 +2059,6 @@ export interface PluginDeclarativeViewModel {
   actions?: PluginViewAction[];
 }
 
-/** One enabled plugin's command as aggregated over HTTP. */
 export interface PluginCommandInfo {
   plugin_id: string;
   plugin_name: string;
@@ -2386,9 +2075,7 @@ export interface PluginCommandsResponse {
 }
 
 export interface PluginCommandRunRequest {
-  /** Raw argument text handed to the handler (or parsed as tool input JSON). */
   args?: string;
-  /** Calling thread whose workdir scopes the command execution. */
   thread_id?: string | null;
 }
 
@@ -2401,7 +2088,6 @@ export interface PluginCommandRunResponse {
   message: string | null;
 }
 
-/** One enabled plugin's view contribution as aggregated over HTTP. */
 export interface PluginViewInfo extends PluginViewContribution {
   plugin_id: string;
   plugin_name: string;
@@ -2417,27 +2103,18 @@ export interface PluginViewRenderResponse {
   model: PluginDeclarativeViewModel | null;
 }
 
-/** Marketplace grouping for a plugin; omitted manifests get an inferred category. */
 export type PluginCategory = "theme" | "tool" | "view" | "automation" | "general";
 
 export interface PluginManifest {
-  /** kebab/dot id, e.g. "conflux.theme-tokyo-night". */
   id: string;
   name: string;
   version: string;
   description?: string;
   author?: string;
   kind: PluginKind;
-  /** Explicit marketplace category; inferred from contributions when omitted. */
   category?: PluginCategory;
-  /** Pre-bundled ESM entry inside the plugin directory (executable plugins only). */
   main?: string;
-  /**
-   * Declared capabilities, e.g. "network:https://api.github.com",
-   * "secrets:read", "workspace:git-remote". Enforced by the Extension Host.
-   */
   permissions?: string[];
-  /** Reserved activation triggers, e.g. "onStartup" (metadata in this phase). */
   activationEvents?: string[];
   contributes?: {
     themes?: PluginThemeContribution[];
@@ -2449,7 +2126,6 @@ export interface PluginManifest {
   };
 }
 
-/** Non-fatal issue captured while loading a plugin (manifest or asset problems). */
 export interface PluginValidationIssue {
   code:
     | "MANIFEST_PARSE"
@@ -2474,14 +2150,11 @@ export interface PluginInventoryEntry {
   description: string | null;
   author: string | null;
   kind: PluginKind;
-  /** Resolved marketplace category (explicit manifest value or inferred). */
   category: PluginCategory;
   scope: PluginScope;
   project_id: number | null;
   project_name: string | null;
-  /** Absolute plugin directory; empty string for virtual built-in plugins. */
   dir: string;
-  /** Absolute manifest path; empty string for virtual built-in plugins. */
   manifest_path: string;
   main: string | null;
   enabled: boolean;
@@ -2492,24 +2165,14 @@ export interface PluginInventoryEntry {
   settings_count: number;
   command_count: number;
   view_count: number;
-  /** Declared manifest permissions (informational for the UI). */
   permissions: string[];
-  /**
-   * Workspace trust flag. Project-local executable plugins default to false
-   * and never activate until the user explicitly trusts them.
-   */
   trusted: boolean;
-  /** True when this plugin is gated behind the workspace trust approval. */
   trust_required: boolean;
-  /** Last Extension Host activation/crash error, cleared on success. */
   last_error: string | null;
-  /** Theme palette + styles.css editing is allowed (global/project, never builtin). */
   writable: boolean;
 }
 
-/** A theme contributed by an enabled plugin, with sanitized CSS ready to mount. */
 export interface ResolvedPluginTheme {
-  /** Globally unique: "<pluginId>:<themeId>". */
   id: string;
   theme_id: string;
   plugin_id: string;
@@ -2517,7 +2180,6 @@ export interface ResolvedPluginTheme {
   label: string;
   appearance: "dark" | "light";
   colors: PluginThemePalette;
-  /** Sanitized custom CSS content, or null when absent/blocked (see css_issues). */
   css: string | null;
   css_issues: PluginValidationIssue[];
 }
@@ -2528,10 +2190,8 @@ export interface PluginInventoryResponse {
   scanned_at: string;
 }
 
-/** Optional scope discriminator so same-id plugins across scopes never clobber each other. */
 export interface PluginScopeSelection {
   scope?: PluginScope;
-  /** Narrows a `scope: "project"` selection when several projects ship the same plugin id. */
   project_id?: number | null;
 }
 
@@ -2551,17 +2211,12 @@ export interface TrustPluginResponse {
   plugin: PluginInventoryEntry;
 }
 
-/** Hot-reload outcome: deactivate + re-import the ESM entry with a cache buster. */
 export interface ReloadPluginResponse {
   plugin: PluginInventoryEntry;
   reloaded: boolean;
   registered_tools: string[];
 }
 
-/**
- * One declared setting as shown over HTTP. Secret keys NEVER carry a value —
- * only `configured` and `source` ("stored" | "env" | "none").
- */
 export interface PluginSettingView {
   key: string;
   label: string;
@@ -2571,12 +2226,9 @@ export interface PluginSettingView {
   default?: unknown;
   env_fallback: string | null;
   extends_network_permission: boolean;
-  /** Present for non-secret settings: current persisted or default value. */
   value?: unknown;
-  /** Present for secret settings only. */
   configured?: boolean;
   source?: "stored" | "env" | "none" | "blocked";
-  /** Present when `source === "blocked"`: why the envFallback was refused by policy. */
   blocked_reason?: string | null;
 }
 
@@ -2586,7 +2238,6 @@ export interface PluginSettingsResponse {
 }
 
 export interface UpdatePluginSettingsRequest {
-  /** Secret values are encrypted before storage; null/"" clears a key. */
   values: Record<string, unknown>;
 }
 
@@ -2620,8 +2271,6 @@ export interface DeletePluginResponse {
   deleted: string;
 }
 
-// ---- Tool System: unified registry, 3-tier approval governance & MCP exposure ----
-
 export type ToolSource = "builtin" | "plugin" | "mcp_external";
 
 export type ToolRiskLevel = "read" | "write" | "destructive";
@@ -2638,18 +2287,14 @@ export type ToolInvocationStatus =
   | "denied"
   | "timed_out";
 
-/** Registry view of one tool: registration defaults merged with persisted policy overrides. */
 export interface ToolDescriptor {
-  /** Dotted namespaced name, e.g. "conflux.workspace.list_files". */
   name: string;
-  /** Namespaced MCP identifier (`conflux_tool__<sanitized>`), stable across renames of external servers. */
   mcp_name: string;
   title: string;
   description: string;
   source: ToolSource;
   plugin_id?: string | null;
   risk_level: ToolRiskLevel;
-  /** JSON Schema (object) validated by the zero-dependency gateway validator. */
   input_schema: Record<string, unknown>;
   expose_to_mcp: boolean;
   enabled: boolean;
@@ -2666,7 +2311,6 @@ export interface ToolPolicyUpdateResponse {
   tool: ToolDescriptor;
 }
 
-/** A tool invocation currently waiting for a human decision in the Approval Inbox. */
 export interface PendingToolApproval {
   invocation_id: number;
   tool_name: string;
@@ -2681,7 +2325,6 @@ export interface PendingToolApproval {
   created_at: string;
 }
 
-/** One audited `tool_invocations` row. */
 export interface ToolInvocationRecord {
   id: number;
   tool_name: string;
@@ -2716,13 +2359,10 @@ export interface ToolApprovalsResponse {
 
 export interface ToolInvokeRequest {
   input?: Record<string, unknown>;
-  /** Calling thread whose workdir backs the built-in workspace tools and scopes session approvals. */
   thread_id?: string | null;
-  /** Return immediately with the pending approval instead of blocking on the 3-tier wait. */
   async_approval?: boolean;
 }
 
-/** Final gateway result envelope: succeeded/failed/denied/timed_out, or pending_approval in async mode. */
 export interface ToolInvokeResponse {
   invocation_id: number;
   tool_name: string;
@@ -2731,7 +2371,6 @@ export interface ToolInvokeResponse {
   caller_kind: ToolCallerKind;
   thread_id: string | null;
   decision: ToolApprovalDecision | null;
-  /** Raw tool output (JSON value), or the truncated string when the 64 KB cap applied. */
   output: unknown;
   output_summary: string | null;
   truncated: boolean;
@@ -2740,7 +2379,6 @@ export interface ToolInvokeResponse {
   duration_ms: number;
   created_at: string;
   completed_at: string | null;
-  /** Present only in `async_approval` mode while waiting for a human decision. */
   approval: PendingToolApproval | null;
 }
 
@@ -2752,11 +2390,8 @@ export interface ToolApprovalDecideResponse {
   invocation_id: number;
   tool_name: string;
   decision: ToolApprovalDecision;
-  /** Current persisted status right after the decision (denied, or running→…). */
   status: ToolInvocationStatus;
 }
-
-// ---- Workspace Appearance: surface skins & local image/video backdrops ----
 
 export type BackdropMediaKind = "image" | "video";
 
@@ -2791,17 +2426,12 @@ export interface WorkspaceAppearanceConfig {
   mediaKind: BackdropMediaKind | null;
   mediaUrl: string | null;
   mediaName: string | null;
-  /** 0..90: paper-tinted veil opacity over background media for text legibility. */
   scrimOpacity: number;
-  /** 0..16 (px): optional blur on background media (0 = sharpest / lowest GPU cost). */
   mediaBlur: number;
-  /** 50..100 (%): opacity of primary panels and bubbles when a backdrop is active. */
   surfaceOpacity: number;
   fit: BackdropFit;
   skinStyle: WorkspaceSkinStyle;
   bubbleRadius: WorkspaceBubbleRadius;
-  /** Pause background video whenever the tab/window is unfocused or hidden. */
   pauseVideoOnBlur: boolean;
-  /** Keep video paused on frame 0 for minimal battery/GPU usage. */
   lowPowerStatic: boolean;
 }

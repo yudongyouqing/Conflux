@@ -135,12 +135,7 @@ export async function createProject(
   return project;
 }
 
-/**
- * Find an already-registered Project matching this directory (exact path,
- * subdir of a project root, or git linked worktree of a registered repo)
- * WITHOUT creating one. Used by passive discovery and external MCP/hook
- * registration so observed/hook sessions never mint junk project rows.
- */
+// Find an already-registered Project matching this directory (exact path,
 export function findExistingProjectForDir(db: DB, dir: string | null | undefined): Project | null {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
@@ -166,12 +161,7 @@ export function findExistingProjectForDir(db: DB, dir: string | null | undefined
   return null;
 }
 
-/**
- * Find or create a Project for an explicit user action (new thread or explicit
- * archive import). Git linked worktrees are normalized back to their main
- * repository root so temporary worktrees never mint standalone project rows.
- * Returns null when the directory does not exist on disk.
- */
+// Find or create a Project for an explicit user action (new thread or explicit
 export async function ensureProjectForDir(
   db: DB,
   dir: string | null | undefined,
@@ -190,9 +180,6 @@ export async function ensureProjectForDir(
 export function deleteProject(db: DB, id: number): boolean {
   const res = db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
   if (res.changes > 0) {
-    // The project's plugin enable/trust slots die with it; leaving orphaned
-    // rows would resurrect stale state for a future project reusing the id
-    // and block same-id plugins from ever cleaning their settings.
     db.prepare(`DELETE FROM plugin_states WHERE scope = 'project' AND project_id = ?`).run(id);
     invalidateProjectCache(db);
     publishLiveEvent({
@@ -298,7 +285,7 @@ function getIndexedProjectFiles(absRoot: string, maxScanned: number): IndexedFil
   return files;
 }
 
-/** Fast bounded file walker with short-lived pre-lowercased index for `@` autocomplete. */
+// Fast bounded file walker with short-lived pre-lowercased index for `@` autocomplete.
 export function searchProjectFiles(
   rootDir: string,
   query = "",
@@ -329,11 +316,6 @@ export function searchProjectFiles(
 
 const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
 
-// ---- Pure-filesystem git inspection for discovery hot paths ----
-// Every unregistered candidate used to cost two `git.exe` subprocesses
-// (isGitRepo + getDefaultBranch); these helpers answer both from plain fs
-// reads so scanning dozens of workdirs stays well under a millisecond each.
-
 const GIT_INSPECT_TTL_MS = 60_000;
 const GIT_INSPECT_MAX_ENTRIES = 512;
 
@@ -352,18 +334,14 @@ function readUtf8Safe(path: string): string | null {
   }
 }
 
-/** Parse the branch out of a symbolic-ref file (`ref: refs/heads/x` / `ref: refs/remotes/origin/x`). */
+// Parse the branch out of a symbolic-ref file (`ref: refs/heads/x` / `ref: refs/remotes/origin/x`).
 function parseSymbolicRefBranch(content: string | null): string | null {
   if (!content) return null;
   const m = content.match(/^ref:\s*refs\/(?:remotes\/origin|heads)\/(\S+)\s*$/m);
   return m ? m[1] : null;
 }
 
-/**
- * Resolve the `.git` entry for `dir` itself (not ancestors): a real directory
- * for plain clones, or the `gitdir:` target for worktree/submodule gitfile
- * links. Returns null when `dir` carries no `.git` entry at all.
- */
+// Resolve the `.git` entry for `dir` itself (not ancestors): a real directory
 function resolveLocalGitDir(dir: string): string | null {
   const dotGit = join(dir, ".git");
   let st;
@@ -385,7 +363,6 @@ function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
   for (;;) {
     const gitDir = resolveLocalGitDir(dir);
     if (gitDir) {
-      // Linked worktrees keep shared refs (origin/HEAD) in the common dir.
       let refDir = gitDir;
       const common = readUtf8Safe(join(gitDir, "commondir"))?.trim();
       if (common) refDir = resolve(gitDir, common);
@@ -401,12 +378,7 @@ function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
   }
 }
 
-/**
- * Fast git repo probe behind a short TTL cache: pure filesystem reads (walk up
- * to `.git`, parse symbolic refs) answer both `isGit` and `defaultBranch`
- * without spawning `git`; only an unparseable HEAD layout in a real repo falls
- * back to one bounded `getDefaultBranch` subprocess, whose result is cached too.
- */
+// Fast git repo probe behind a short TTL cache: pure filesystem reads (walk up
 export async function inspectGitRepoFast(absPath: string): Promise<GitRepoInspectResult> {
   const key = normalizePathKey(absPath);
   const now = Date.now();
@@ -435,12 +407,7 @@ function stripWorktreeSuffix(dirPath: string): string {
   return dirPath;
 }
 
-/**
- * Resolve a directory that lives inside a git linked worktree back to its main
- * repository root using pure filesystem reads (`.git` gitfile -> `commondir`),
- * falling back to stripping `.worktrees` / `.conflux-worktrees` path segments.
- * Submodules (which lack `commondir`) and regular repos are returned unchanged.
- */
+// Resolve a directory that lives inside a git linked worktree back to its main
 export function resolveCanonicalProjectRoot(dirPath: string): string {
   const trimmed = dirPath.trim();
   if (!trimmed) return trimmed;
@@ -466,7 +433,7 @@ export function resolveCanonicalProjectRoot(dirPath: string): string {
   return stripped || resolve(trimmed);
 }
 
-/** Identify non-project system / dot / temp directories to keep discovery clean. */
+// Identify non-project system / dot / temp directories to keep discovery clean.
 export function isNoiseProjectDir(dirPath: string, isGit: boolean): boolean {
   if (isGit) return false;
   const normalized = dirPath.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -511,11 +478,7 @@ export interface ProjectDiscoverySessionSource {
   last_activity_at: string;
 }
 
-/**
- * Aggregate candidate local project directories from registered projects,
- * observed/managed threads in SQLite, and scanner-discovered local sessions.
- * Noise and non-existent directories are omitted unless already registered.
- */
+// Aggregate candidate local project directories from registered projects,
 export async function discoverProjectCandidates(
   db: DB,
   discoveredSessions: ProjectDiscoverySessionSource[] = [],
@@ -595,7 +558,6 @@ export async function discoverProjectCandidates(
     await ensureEntry(project.root_path, project);
   }
 
-  // Pull existing local threads from DB for runtime + recency signals.
   const threadRows = db
     .prepare(
       `SELECT workdir, runtime, COALESCE(last_seen_at, updated_at) AS ts
@@ -615,7 +577,6 @@ export async function discoverProjectCandidates(
     }
   }
 
-  // Aggregate scanner-discovered local sessions (importable session counts).
   for (const session of discoveredSessions) {
     if (!session.cwd?.trim()) continue;
     const entry = await ensureEntry(session.cwd);

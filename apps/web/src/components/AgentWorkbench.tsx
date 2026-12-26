@@ -125,9 +125,7 @@ interface AgentWorkbenchProps {
   forkModalOpen: boolean;
   onSetForkModalOpen: (open: boolean) => void;
   onCheckpointRollback?: (checkpointId: number) => Promise<void>;
-  /** Intercepts `/btw <question>` to answer a read-only side question without interrupting the main turn. */
   onAskSideQuestion?: (question: string) => void;
-  /** Optional floating slot rendered directly above the bottom composer (e.g., `/btw` card). */
   composerTopSlot?: React.ReactNode;
   hidden?: boolean;
 }
@@ -139,14 +137,10 @@ interface TimelineItem {
   createdAt: string;
   text?: string;
   payload: Record<string, unknown>;
-  /**
-   * Assembled from streamed fragments. The complete block that follows is the
-   * authoritative copy of the same content and replaces it in place.
-   */
   streaming?: boolean;
 }
 
-/** True for a streamed fragment, false for the complete block that finalizes it. */
+// True for a streamed fragment, false for the complete block that finalizes it.
 function isStreamChunk(payload: Record<string, unknown>): boolean {
   if (payload.phase === "delta" || payload.delta === true) return true;
   return typeof payload.delta === "string" && typeof payload.text !== "string";
@@ -167,20 +161,13 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
       const last = items[items.length - 1];
       if (last && last.kind === ev.type && last.runId === ev.run_id) {
         if (streaming && last.streaming) {
-          // Fragments of one block are contiguous pieces of the same text.
           last.text = (last.text ?? "") + chunk;
         } else if (!streaming && !last.streaming) {
-          // Two complete blocks of one turn stay one bubble, but keep the block
-          // boundary: glued together they would corrupt markdown (a fence that
-          // no longer starts at a line beginning renders as plain text).
           last.text = `${last.text ?? ""}\n\n${chunk}`;
         } else if (!streaming) {
-          // Complete block after fragments: replace, never append, so the reply
-          // is shown exactly once however it was streamed.
           last.text = chunk;
           last.streaming = false;
         } else {
-          // Fragments after a complete block: a new block of the same turn.
           items.push({
             key: `ev-${ev.seq}`,
             kind: ev.type,
@@ -228,12 +215,7 @@ type TimelineSegment =
   | { type: "item"; item: TimelineItem }
   | { type: "process"; items: TimelineItem[] };
 
-/**
- * Collapse runs of intermediate reasoning/tool steps between conversational
- * turns into a single process group. A run is wrapped only when it contains at
- * least one thinking segment or >= 3 consecutive tool steps, so standalone
- * 1–2 tool-call turns keep their direct cards.
- */
+// Collapse runs of intermediate reasoning/tool steps between conversational
 function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
   const segments: TimelineSegment[] = [];
   let run: TimelineItem[] = [];
@@ -379,7 +361,7 @@ function InlineToolDiff({ diff }: { diff: NonNullable<ReturnType<typeof extractI
   );
 }
 
-/** Runtime tool id of a timeline tool event, whichever name the runtime uses. */
+// Runtime tool id of a timeline tool event, whichever name the runtime uses.
 function timelineToolId(payload: Record<string, unknown>): string | null {
   for (const field of ["itemId", "toolCallId", "toolUseId"]) {
     const v = payload[field];
@@ -388,12 +370,8 @@ function timelineToolId(payload: Record<string, unknown>): string | null {
   return null;
 }
 
-/**
- * Streamed output of one tool, read from the live layer. Mounted only while the
- * row is expanded so token deltas elsewhere never re-render collapsed rows.
- */
+// Streamed output of one tool, read from the live layer. Mounted only while the
 function LiveToolOutput({ threadId, toolId }: { threadId: string; toolId: string | null }) {
-  // Subscribed to this one tool only, so other tools' output never re-renders the row.
   const entry = useLiveOverlaySelector(threadId, (o) =>
     toolId ? o.toolOutputs.get(toolId) : undefined,
   );
@@ -561,7 +539,7 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
   );
 }
 
-/** Structured (JSON) result a completed turn reported, rendered read-only. */
+// Structured (JSON) result a completed turn reported, rendered read-only.
 function StructuredOutputCard({ value }: { value: unknown }) {
   let rendered: string;
   try {
@@ -613,7 +591,7 @@ function processGroupSummary(thinkingCount: number, toolCount: number): string {
   return `执行过程（${toolCount} 次工具调用）`;
 }
 
-/** One default-collapsed disclosure row covering a run of thinking + tool timeline steps. */
+// One default-collapsed disclosure row covering a run of thinking + tool timeline steps.
 function TimelineProcessGroup({ items, threadId }: { items: TimelineItem[]; threadId: string | null }) {
   const [open, setOpen] = useState(false);
   const thinkingCount = items.filter((i) => i.kind === "thinking").length;
@@ -774,7 +752,7 @@ function parseTranscriptQuestions(rawInput?: string | null): ParsedTranscriptQue
   return out;
 }
 
-/** Structured read-only card for interactive choice prompts inside external transcripts. */
+// Structured read-only card for interactive choice prompts inside external transcripts.
 function TranscriptChoiceCard({
   use,
   result,
@@ -854,7 +832,7 @@ function TranscriptChoiceCard({
   );
 }
 
-/** A tool_use and its trailing tool_result collapse into one paired card. */
+// A tool_use and its trailing tool_result collapse into one paired card.
 function TranscriptToolPairCard({
   use,
   result,
@@ -976,7 +954,7 @@ type TranscriptBlock =
   | { type: "item"; item: TranscriptItem }
   | { type: "tool_pair"; use: TranscriptItem; result: TranscriptItem | null };
 
-/** Merge each tool_use with the tool_result that directly follows it. */
+// Merge each tool_use with the tool_result that directly follows it.
 function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -992,7 +970,6 @@ function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
       continue;
     }
     if (item.kind === "tool_result") {
-      // Orphan result (its use scrolled out of the loaded window).
       blocks.push({ type: "item", item });
       continue;
     }
@@ -1005,26 +982,19 @@ type TranscriptSegment =
   | { type: "block"; block: TranscriptBlock }
   | { type: "process"; blocks: TranscriptBlock[] };
 
-/** True for intermediate reasoning/tool steps eligible for process grouping. */
+// True for intermediate reasoning/tool steps eligible for process grouping.
 function isTranscriptProcessStep(block: TranscriptBlock): boolean {
   if (block.type === "item") {
-    // Choice prompts, summaries, errors and conversational text stay standalone.
     return (
       block.item.kind === "thinking" ||
       block.item.kind === "tool_use" ||
       block.item.kind === "tool_result"
     );
   }
-  // Interactive choice cards must never hide behind a collapsed group.
   return !isTranscriptUserInputTool(block.use.tool_name);
 }
 
-/**
- * Collapse runs of thinking + non-choice tool steps between conversational
- * turns into one process group. Wrap only when the run has at least one
- * thinking segment or >= 3 consecutive tool steps; a standalone 1–2 tool-call
- * turn keeps its direct transcript-tool-pair-card rows.
- */
+// Collapse runs of thinking + non-choice tool steps between conversational
 function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[] {
   const segments: TranscriptSegment[] = [];
   let run: TranscriptBlock[] = [];
@@ -1053,20 +1023,14 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
   return segments;
 }
 
-/** First-frame segment budget for large transcripts before the next-frame expansion. */
 const INITIAL_VISIBLE_SEGMENTS = 24;
 
-/**
- * Off-screen transcript segments skip markdown layout/paint entirely in
- * Chromium/WebView2; the intrinsic-size hint reserves a plausible row height
- * so scrollbar geometry stays stable while content is skipped.
- */
 const SEGMENT_CONTAINMENT_STYLE = {
   contentVisibility: "auto",
   containIntrinsicSize: "auto 120px",
 } as const;
 
-/** True when any text surface of a block matches the lowercased needle. */
+// True when any text surface of a block matches the lowercased needle.
 function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean {
   if (block.type === "tool_pair") {
     return [
@@ -1083,7 +1047,7 @@ function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean
   );
 }
 
-/** A process group matches when any of its inner blocks does. */
+// A process group matches when any of its inner blocks does.
 function segmentMatchesNeedle(segment: TranscriptSegment, needle: string): boolean {
   if (segment.type === "process") {
     return segment.blocks.some((b) => transcriptBlockMatches(b, needle));
@@ -1100,7 +1064,7 @@ function transcriptSegmentKey(segment: TranscriptSegment): string {
   return block.type === "tool_pair" ? block.use.id : block.item.id;
 }
 
-/** Collapsed disclosure covering a run of transcript thinking + tool steps. */
+// Collapsed disclosure covering a run of transcript thinking + tool steps.
 function ThinkingProcessGroup({
   blocks,
   autoExpand,
@@ -1200,12 +1164,7 @@ function CopyableTextRow({
   );
 }
 
-/**
- * Read-only stream of an externally observed session's on-disk transcript.
- * Memoized with derived-state memos so composer typing never re-runs the
- * grouping/filtering pipeline, plus progressive first-frame rendering for
- * large transcripts.
- */
+// Read-only stream of an externally observed session's on-disk transcript.
 const TranscriptView = memo(function TranscriptView({
   items,
   runtime,
@@ -1221,9 +1180,6 @@ const TranscriptView = memo(function TranscriptView({
   onQuoteItem?: (text: string) => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
-  // Group first, then filter the grouped segments: a hit on either side of a
-  // tool pair keeps the whole card (with its status badge) intact, and a hit
-  // anywhere inside a process group keeps — and expands — the whole run.
   const needle = filterText.trim().toLowerCase();
   const groupedSegments = useMemo(
     () => buildTranscriptSegments(groupTranscriptBlocks(items)),
@@ -1234,10 +1190,6 @@ const TranscriptView = memo(function TranscriptView({
     [groupedSegments, needle],
   );
 
-  // Progressive chunked mounting: paint the newest slice immediately so
-  // switching sessions feels instant, then hydrate older in-memory segments in
-  // small idle batches via startTransition instead of blocking the main thread
-  // with 100+ Markdown + highlight.js parses on the very next frame.
   const totalSegments = visibleSegments.length;
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_SEGMENTS);
   const scrollAnchorRef = useRef<{ height: number; top: number } | null>(null);
@@ -1516,12 +1468,7 @@ function PeerCallCard({
   );
 }
 
-/**
- * The reply still being streamed, rendered after the persisted timeline. It
- * subscribes to the live layer itself, so token deltas re-render this tail
- * only — never the whole transcript above it. Each stream disappears on its
- * own once the complete block that replaces it reaches the event log.
- */
+// The reply still being streamed, rendered after the persisted timeline. It
 function LiveStreamTail({
   threadId,
   threadName,
@@ -1544,8 +1491,6 @@ function LiveStreamTail({
   useEffect(() => {
     if (!autoScroll || newestLength === 0) return;
     const el = scrollEndRef.current;
-    // Pin immediately on high-frequency streaming deltas: smooth scroll
-    // animations cancel each other at 50ms intervals and can trip onScroll.
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ behavior: "auto", block: "end" });
     }
@@ -1577,11 +1522,7 @@ function LiveStreamTail({
   );
 }
 
-/**
- * File-level rewind to a checkpointed user message through the runtime's own
- * file checkpointing. Always previews first: the user sees how many files and
- * lines change before anything on disk is touched.
- */
+// File-level rewind to a checkpointed user message through the runtime's own
 function RewindFilesControl({
   threadId,
   checkpointId,
@@ -1602,7 +1543,6 @@ function RewindFilesControl({
   const [error, setError] = useState<string | null>(null);
   const close = useCallback(() => setOpen(false), []);
 
-  // Every open refreshes the preview: the working tree may have changed since.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -1756,7 +1696,6 @@ function RewindFilesControl({
   );
 }
 
-/** One-shot notices carried across a takeover jump to a freshly created thread (survives remounts). */
 const pendingThreadNotices = new Map<string, string>();
 
 const PRE_TURN_RUNTIME_LABELS: Record<RuntimeId, string> = {
@@ -1766,7 +1705,6 @@ const PRE_TURN_RUNTIME_LABELS: Record<RuntimeId, string> = {
   acp: "ACP",
 };
 
-// Inline runtime/worktree switcher shown on empty pre-first-turn managed sessions.
 function PreTurnSetupSwitcher({
   thread,
   runtimeChoices,
@@ -1853,8 +1791,6 @@ export function AgentWorkbench({
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
   const commandsQuery = useThreadCommands(threadId, !hidden);
-  // Saved takeover preference (设置 → 会话与护栏): observed-session sends honour
-  // it instead of hardcoding in-place resume.
   const takeoverQuery = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
@@ -1862,7 +1798,6 @@ export function AgentWorkbench({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
-  // Image attachments waiting to be sent with the next message.
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
@@ -1871,38 +1806,31 @@ export function AgentWorkbench({
     pendingAttachmentsRef.current = pendingAttachments;
   }, [pendingAttachments]);
 
-  // @ project file + online peer Agent autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atMatches, setAtMatches] = useState<ProjectFileMatch[]>([]);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [peerTargetId, setPeerTargetId] = useState<string | null>(null);
   const [attachPeerDiff, setAttachPeerDiff] = useState(false);
 
-  // / slash command & skills autocomplete (two-step Enter: first inserts, second executes)
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
-  // $ Codex native skill autocomplete (anywhere in prompt, sends UserInput { type: "skill" })
   const [dollarSkillQuery, setDollarSkillQuery] = useState<string | null>(null);
   const [dollarSkillActiveIdx, setDollarSkillActiveIdx] = useState(0);
 
-  // Fork & Handoff modal state
   const [forkRuntime, setForkRuntime] = useState<RuntimeId>("claude");
   const [forkModel, setForkModel] = useState("");
   const [forkName, setForkName] = useState("");
   const [forkPrompt, setForkPrompt] = useState("");
   const [forkBusy, setForkBusy] = useState(false);
 
-  // Transcript keyword filter + scroll-follow state
   const [transcriptFilter, setTranscriptFilter] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
-  // Orca/T3-style long-paste folding + unified control hub jump trigger
   const [pastedTexts, setPastedTexts] = useState<
     Array<{ id: string; label: string; content: string; bytes: number; lines: number }>
   >([]);
-  // T3 Code-style reply quote lip + Alma-style expandable composer
   const [quotedMessage, setQuotedMessage] = useState<{ author: string; excerpt: string } | null>(
     null,
   );
@@ -1912,9 +1840,6 @@ export function AgentWorkbench({
     setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
-  // Switching threads starts every transient surface clean: drafts, pasted
-  // chips, banners and open autocompletes belong to the thread they were
-  // created in and must never leak into the next one.
   useEffect(() => {
     setPrompt("");
     setPastedTexts([]);
@@ -1937,8 +1862,6 @@ export function AgentWorkbench({
     setAttachPeerDiff(false);
   }, [threadId]);
 
-  // Stable identity so the memoized TranscriptView skips re-rendering on
-  // unrelated parent state changes (e.g. composer typing).
   const copyTranscriptText = useCallback((text: string) => {
     void navigator.clipboard?.writeText(text).then(() => {
       setCopiedNotice(true);
@@ -1973,9 +1896,6 @@ export function AgentWorkbench({
   const dollarSkillPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
-  // Use the already-loaded thread entry from `allThreads` immediately on switch
-  // so the workbench shell never unmounts/flashes and transcript fetching starts
-  // in parallel with detail fetching (zero request waterfall).
   const fallbackThread = useMemo(
     () => allThreads.find((t) => t.id === threadId) ?? null,
     [allThreads, threadId],
@@ -1986,7 +1906,6 @@ export function AgentWorkbench({
   const pendingActionApprovals = pendingApprovals.filter((ap) => ap.kind !== "userInput");
   const pendingChoiceApprovals = pendingApprovals.filter((ap) => ap.kind === "userInput");
   const pendingElicitations = detailQuery.data?.pending_elicitations ?? [];
-  // Latest predicted next prompt; cleared the moment the user sends their own.
   const promptSuggestion = useLiveOverlaySelector(threadId, (o) => o.promptSuggestion);
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
@@ -2010,17 +1929,12 @@ export function AgentWorkbench({
     return map;
   }, [checkpoints]);
 
-  // Switching threads must not inherit the previous thread's filter or
-  // scroll-follow decision; jump straight to the latest message on first load.
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
     initialScrollDoneRef.current = false;
   }, [threadId]);
 
-  // Attachments belong to the conversation they were added to. Leaving a thread
-  // (or unmounting) releases them together with their preview object URLs, and
-  // drops the thread's transient streaming layer.
   useEffect(() => {
     setPendingAttachments([]);
     setDragActive(false);
@@ -2048,9 +1962,6 @@ export function AgentWorkbench({
     active?.scrollIntoView?.({ block: "nearest" });
   }, [atQuery, atActiveIdx]);
 
-  // Follow the stream only while the reader is at the bottom; jump instantly on
-  // first content paint so threads open at the newest message, then smooth-scroll
-  // on subsequent live deltas.
   useEffect(() => {
     if (!autoScroll) return;
     const hasContent =
@@ -2072,10 +1983,6 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
-    // Anchor the page to the file generation it was requested from: if the
-    // transcript is rotated/re-tailed while this fetch is in flight, the cache
-    // cursor drops below this mark and prepending would splice unrelated
-    // history into the new file's items.
     const cursorAtFetch = current.next_cursor;
     const el = timelineRef.current;
     const prevScrollHeight = el?.scrollHeight ?? 0;
@@ -2291,8 +2198,6 @@ export function AgentWorkbench({
   };
 
   const insertSlashCommand = (cmd: Pick<SlashCommandItem, "name" | "source" | "skill_path">) => {
-    // First Enter/Tab/click strictly inserts `/cmd ` (or `$skill ` on Codex) and
-    // closes the popover; pressing Enter a second time executes to prevent accidental misfires.
     const prefix =
       thread?.runtime === "codex" && cmd.source === "skill" && cmd.skill_path ? "$" : "/";
     setPrompt(`${prefix}${cmd.name} `);
@@ -2455,16 +2360,11 @@ export function AgentWorkbench({
       setActionError("外部终端会话不支持图片附件");
       return;
     }
-    // Images ride on a queued turn; a steer message is text-only by design.
     const mode: ManagedDeliveryMode = attachmentsToSend.length > 0 ? "queue" : deliveryMode;
-    // The user sent their own prompt: the predicted suggestion is stale.
     clearPromptSuggestion(targetThreadId);
     setSending(true);
     setActionError(null);
     try {
-      // Way 1 Direct @Peer Edge Dispatch: route directly to the chosen peer
-      // (local or remote Tailscale) via POST /mesh/calls without burning a
-      // turn on the current thread's LLM.
       if (peerTarget) {
         let contextPayload: string | null = null;
         if (attachPeerDiff) {
@@ -2474,9 +2374,7 @@ export function AgentWorkbench({
             if (rawDiff) {
               contextPayload = rawDiff.length > 16_000 ? `${rawDiff.slice(0, 16_000)}\n... [truncated]` : rawDiff;
             }
-          } catch {
-            // Non-git or unavailable diff: proceed with the direct call text.
-          }
+          } catch { /* ignore */ }
         }
         const callRes = await api.createMeshCall({
           from_thread: targetThreadId,
@@ -2542,8 +2440,6 @@ export function AgentWorkbench({
           setSlashQuery(null);
           setPastedTexts([]);
           if (thread?.kind === "managed" && thread.runtime === "claude" && thread.live === true) {
-            // Live Claude: forward /clear so the SDK resets its conversation
-            // context instead of only emptying the local textarea.
             await api.sendPrompt(threadId, { prompt: "/clear", delivery_mode: "queue" });
             setActionNotice("已发送 /clear，运行时将重置对话上下文");
             invalidateThread();
@@ -2557,9 +2453,6 @@ export function AgentWorkbench({
           thread.runtime === "codex" &&
           (cmdName === "compact" || cmdName === "review")
         ) {
-          // These run through the live Codex RPC channel. A stopped session has
-          // none: wake it first, or the command would fall through and leak
-          // into the next prompt as literal "/compact" text.
           if (thread.live !== true) {
             await api.resumeThread(threadId);
             invalidateThread();
@@ -2576,8 +2469,6 @@ export function AgentWorkbench({
             return;
           }
         }
-        // Plugin-contributed commands execute through the Extension Host /
-        // ToolRegistry instead of being sent to the runtime as a prompt.
         const pluginCommand = (commandsQuery.data?.commands ?? []).find(
           (c) => c.source === "plugin" && c.name.toLowerCase() === cmdName,
         );
@@ -2595,18 +2486,12 @@ export function AgentWorkbench({
         }
       }
 
-      // Shared queue delivery: uploads attachments, resolves native Codex
-      // $skill references, and posts the prompt as a queued turn. The steer
-      // fallback reuses it so a rejected steer degrades to the exact same
-      // submission a plain queued send would have produced.
       const deliverQueuedTurn = async (queueMode: ManagedDeliveryMode) => {
         const turnSkills =
           thread?.runtime === "codex"
             ? collectCodexTurnSkills(trimmed, codexSkillOptions)
             : [];
         if (attachmentsToSend.length > 0) {
-          // Upload each image first; the prompt then carries only the stored
-          // references, so the image bytes are sent exactly once.
           const uploaded: PromptAttachment[] = [];
           try {
             for (const item of attachmentsToSend) {
@@ -2625,7 +2510,6 @@ export function AgentWorkbench({
               ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
             });
           } catch (err) {
-            // Nothing was sent, so the uploads are orphans on the server: release them.
             for (const att of uploaded) {
               const file = attachmentFileName(att.url);
               if (file) void api.deleteThreadAttachment(targetThreadId, file).catch(() => {});
@@ -2643,8 +2527,6 @@ export function AgentWorkbench({
 
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
-          // Locally discovered sessions follow the saved takeover preference:
-          // in-place resume (default) or an isolated worktree fork.
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
             mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
@@ -2674,9 +2556,6 @@ export function AgentWorkbench({
           setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
         }
       } else if (mode === "steer") {
-        // The active turn can end between render and this request; the server
-        // then answers { accepted: false } without consuming the text. Fall
-        // back to a queued turn so the submission is never dropped.
         const steerRes = await api.steerThread(targetThreadId, trimmed);
         if (!steerRes.accepted) {
           await deliverQueuedTurn("queue");
@@ -2729,7 +2608,6 @@ export function AgentWorkbench({
     }
   };
 
-  // Ctrl+B semantics: foreground tasks go to the background and the turn goes on.
   const handleBackgroundTasks = async (toolUseId?: string) => {
     setActionError(null);
     try {
@@ -2917,8 +2795,6 @@ export function AgentWorkbench({
     currentMode === "bypassPermissions" ||
     currentMode === "full-access";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
-  // Only a live managed session has a runtime behind it that can report usage
-  // or MCP state, and only managed sessions accept image attachments.
   const managedLive = thread.kind === "managed" && thread.live === true;
   const canAttach = thread.kind === "managed";
   const preFirstTurn =
@@ -2931,9 +2807,6 @@ export function AgentWorkbench({
   const preTurnRuntimeChoices = (["claude", "codex", "antigravity", "acp"] as RuntimeId[]).filter(
     (r) => r === thread.runtime || !cliProbes.some((p) => p.runtime === r && !p.available),
   );
-  // Only persisted events that replace or conclude a streamed block retire the
-  // live tail; unrelated events (e.g. task_started, api_retry) must not hide
-  // the already-streamed prefix mid-turn.
   let lastPersistedSeq = 0;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
@@ -2962,7 +2835,6 @@ export function AgentWorkbench({
         data-testid="agent-workbench"
         className={hidden ? "hidden" : "cfx-skin-workbench flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
       >
-      {/* Transient feedback banner (only when needed) */}
       {(actionError || actionNotice) && (
         <div
           className={`flex items-center justify-between border-b border-line px-5 py-2 text-xs ${
@@ -2983,7 +2855,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Spacious 100%-wide execution stream + bottom-right peer collaboration dock */}
       <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={timelineRef}
@@ -3185,7 +3056,6 @@ export function AgentWorkbench({
                         <RotateCcw className="h-3 w-3" />
                         回滚到此轮前
                       </button>
-                      {/* File-level rewind needs the live runtime that took the checkpoint. */}
                       {cp.provider_message_id && thread.runtime === "claude" && thread.live ? (
                         <RewindFilesControl
                           threadId={thread.id}
@@ -3298,8 +3168,6 @@ export function AgentWorkbench({
                 item.payload.phase === "plan" ||
                 item.payload.status === "completed"
               ) {
-                // A completed turn that carries a structured result surfaces it
-                // instead of vanishing (ACP structured-output turns, workflows).
                 if (
                   item.payload.status === "completed" &&
                   item.payload.structuredOutput !== undefined &&
@@ -3353,7 +3221,6 @@ export function AgentWorkbench({
           <div ref={scrollEndRef} />
         </div>
 
-        {/* Floating scroll-to-bottom circular arrow affordance (ChatGPT / AGY style) */}
         {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
           <div className="pointer-events-none sticky bottom-3 z-10 flex justify-center">
             <button
@@ -3383,7 +3250,6 @@ export function AgentWorkbench({
       />
       </div>
 
-      {/* Unified execution lock: local or remote, input freezes while running */}
       {sessionLocked && thread && (
         <div
           data-testid="session-lock-banner"
@@ -3423,7 +3289,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Bottom-Docked Native Interactive Choice Panel (AskUserQuestion / requestUserInput) */}
       {pendingChoiceApprovals.length > 0 && (
         <div
           data-testid="workbench-choice-dock"
@@ -3443,7 +3308,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Bottom-Docked MCP Elicitation Panel (server-requested structured input) */}
       {pendingElicitations.length > 0 && (
         <div
           data-testid="workbench-elicitation-dock"
@@ -3462,7 +3326,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Live Plan Checklist + Active Running Command / Timer */}
       <LiveActivityDock
         key={`dock-${thread.id}`}
         threadId={thread.id}
@@ -3482,12 +3345,10 @@ export function AgentWorkbench({
         }
       />
 
-      {/* Floating ChatGPT / Antigravity Bottom Composer */}
       <div className="cfx-skin-composer-dock shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
           {composerTopSlot}
 
-          {/* Single-row docked tool/command pending approvals directly above composer */}
           {pendingActionApprovals.length > 0 && (
             <div data-testid="workbench-approval-dock" className="mb-2 space-y-1.5">
               {pendingActionApprovals.map((ap) => (
@@ -3500,7 +3361,6 @@ export function AgentWorkbench({
               ))}
             </div>
           )}
-          {/* Predicted next prompt: one click seeds the composer */}
           {promptSuggestion && !composerLocked && (
             <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">
               <button
@@ -3694,7 +3554,6 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {/* Above-composer lightweight status strip (Orca/Paseo style: zero height when clean) */}
           {supportsComposerControls && (() => {
             const has1m = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
             const extraDirCount = thread.additional_dirs?.length ?? 0;
@@ -4089,7 +3948,6 @@ export function AgentWorkbench({
             </button>
             </div>
             <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
               <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {canAttach && (
                   <>
@@ -4182,7 +4040,6 @@ export function AgentWorkbench({
                 ) : null}
               </div>
 
-              {/* Right group: 16px hover context ring + live MCP + single unified control hub + primary action */}
               <div className="flex shrink-0 items-center gap-1">
                 {supportsComposerControls && (
                   <div className="flex items-center gap-0.5">
@@ -4317,7 +4174,6 @@ export function AgentWorkbench({
       </div>
       </div>
 
-      {/* Fork & Handoff Modal */}
       <ModalShell
         open={forkModalOpen}
         onClose={() => onSetForkModalOpen(false)}

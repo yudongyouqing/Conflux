@@ -2,15 +2,6 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cloneElement, isValidElement, memo, useEffect, useState, type ReactNode } from "react";
 
-/**
- * Markdown renderer for message bubbles. AI sessions answer in Markdown
- * (bold, lists, code fences); rendering it raw as pre-wrap text wastes that.
- *
- * Syntax highlighting loads lazily via a compact 17-language highlight.js core
- * chunk on the first fenced code block, keeping highlight grammars completely
- * out of the initial entry bundle.
- */
-
 interface MarkdownTextProps {
   children: string;
   tone?: "light" | "blue";
@@ -74,7 +65,6 @@ function HighlightedCodeBlock({
   const html = syncHtml ?? asyncHtml;
   const blockCls = `hljs bg-transparent font-mono text-xs block overflow-x-auto ${className ?? ""}`;
   if (html !== null) {
-    // highlight.js escapes all source text via escapeHTML and emits only <span class="hljs-..."> tokens.
     return <code className={blockCls} dangerouslySetInnerHTML={{ __html: html }} />;
   }
   return <code className={blockCls}>{children}</code>;
@@ -158,7 +148,6 @@ function buildComponents(onBlue: boolean): Components {
     h3: ({ children }) => <h3 className="my-1 text-sm font-semibold">{children}</h3>,
     code: Code,
     pre: ({ children, node }) => {
-      // fenced block language from the child <code>'s className
       const child = node?.children?.[0];
       const raw: unknown =
         child && "properties" in child
@@ -169,8 +158,6 @@ function buildComponents(onBlue: boolean): Components {
         (c) => typeof c === "string" && c.startsWith("language-"),
       ) as string | undefined;
       const lang = langClass ? langClass.slice("language-".length) : "code";
-      // the fence child is MarkdownCode, but an unlabeled fence has no
-      // language-/hljs marker for it to detect — force block styling here
       const body =
         isValidElement<{ className?: string }>(children) && children.type === Code
           ? cloneElement(children, {

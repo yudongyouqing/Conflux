@@ -48,7 +48,7 @@ const SCOPE_META: Record<PluginScope, { label: string; tone: string }> = {
   project: { label: "项目", tone: "border-info/35 bg-info-soft text-info" },
 };
 
-/** Same-id plugins live in several scopes: selection targets the exact slot. */
+// Same-id plugins live in several scopes: selection targets the exact slot.
 function pluginSlotKey(p: PluginInventoryEntry): string {
   return `${p.scope}:${p.project_id ?? "global"}:${p.id}`;
 }
@@ -61,7 +61,7 @@ const CATEGORY_META: Record<PluginCategory, { label: string; tone: string }> = {
   general: { label: "通用", tone: "border-line bg-elev text-ink-muted" },
 };
 
-/** Runtime-safe category read: an older server's rows degrade to "general". */
+// Runtime-safe category read: an older server's rows degrade to "general".
 function pluginCategoryOf(plugin: PluginInventoryEntry): PluginCategory {
   return CATEGORY_META[plugin.category] ? plugin.category : "general";
 }
@@ -133,16 +133,9 @@ function ThemePreviewSwatch({ colors }: ThemePreviewSwatchProps) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Settings & secrets form (masked: plaintext secret values never arrive here)
-// ---------------------------------------------------------------------------
-
 interface SettingsDraft {
-  /** Non-secret drafts keyed by setting key. */
   plain: Record<string, string>;
-  /** Secret drafts; empty string means "keep the stored value". */
   secrets: Record<string, string>;
-  /** Secret keys the user asked to clear (sends null on save). */
   cleared: Record<string, boolean>;
 }
 
@@ -162,7 +155,6 @@ function PluginSettingsForm({ pluginId }: { pluginId: string }) {
 
   const settings = useMemo(() => settingsQuery.data?.settings ?? [], [settingsQuery.data]);
 
-  // Hydrate drafts whenever fresh definitions arrive (secret inputs stay blank).
   useEffect(() => {
     const plain: Record<string, string> = {};
     const secrets: Record<string, string> = {};
@@ -380,9 +372,7 @@ function PluginSettingRow({
 
 export interface PluginsViewProps {
   onBackToWorkspace?: () => void;
-  /** Applies a plugin theme (or exits to built-in theme when null) app-wide. */
   onApplyPluginTheme: (theme: ResolvedPluginTheme | null) => void;
-  /** One-click Safe Mode Reset: unmount plugin CSS and restore default theme. */
   onResetThemeSafeMode: () => void;
   activePluginThemeId?: string | null;
 }
@@ -392,7 +382,7 @@ const VIEW_RENDERER_LABEL: Record<PluginViewInfo["renderer"], string> = {
   "web-component": "Web Component",
 };
 
-/** 面板预览：enabled executable 插件贡献的轻量 UI 面板（声明式 + Shadow DOM）。 */
+// 面板预览：enabled executable 插件贡献的轻量 UI 面板（声明式 + Shadow DOM）。
 function PluginViewsPanel() {
   const viewsQuery = usePluginViews(true);
   const views = useMemo(() => viewsQuery.data?.views ?? [], [viewsQuery.data]);
@@ -499,13 +489,11 @@ export function PluginsView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Per-plugin live editor state (palette + styles.css) for the selected theme.
   const [editThemeKey, setEditThemeKey] = useState<string | null>(null);
   const [draftColors, setDraftColors] = useState<PluginThemePalette>(DEFAULT_DRAFT_COLORS);
   const [draftCss, setDraftCss] = useState("");
   const [savingTheme, setSavingTheme] = useState(false);
 
-  // Create-form state.
   const [createId, setCreateId] = useState("");
   const [createName, setCreateName] = useState("");
   const [createLabel, setCreateLabel] = useState("");
@@ -554,11 +542,6 @@ export function PluginsView({
 
   const editableTheme = useMemo<ResolvedPluginTheme | null>(
     () =>
-      // Theme resolution is id-keyed: when several same-id deployments exist,
-      // the resolved values always come from the winning copy. Editing is
-      // only offered for that winning scope — saving into a non-winner slot
-      // would prefill the winner's values and silently overwrite the other
-      // deployment's distinct theme.
       selectedPlugin?.writable &&
       selectedPlugin.valid &&
       pluginThemes.length > 0 &&
@@ -568,7 +551,6 @@ export function PluginsView({
     [selectedPlugin, pluginThemes, editThemeKey],
   );
 
-  // Load the editable theme's current values whenever the selection changes.
   useEffect(() => {
     if (!editableTheme) {
       setEditThemeKey(null);
@@ -738,7 +720,6 @@ export function PluginsView({
     }
   };
 
-  /** Client-side mirror of server CSS sanitizer so unsafe preview CSS never fires network fetches. */
   const safePreviewCss = (css: string): string | null => {
     const stripped = css
       .replace(/\/\*[\s\S]*?\*\//g, " ")
@@ -766,7 +747,6 @@ export function PluginsView({
     return css;
   };
 
-  /** Live preview: apply the edited palette instantly without persisting. */
   const previewDraft = (next: PluginThemePalette) => {
     setDraftColors(next);
     if (!editableTheme) return;
@@ -779,7 +759,6 @@ export function PluginsView({
     applyPluginTheme(draft);
   };
 
-  /** Live preview for styles.css edits (palette stays as-is). */
   const previewDraftCss = (nextCss: string) => {
     setDraftCss(nextCss);
     if (!editableTheme) return;
@@ -797,7 +776,6 @@ export function PluginsView({
       data-testid="plugins-view"
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink"
     >
-      {/* Top section tabs: theme plugins manager | unified tool system */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-rail px-3">
         <div className="flex min-w-0 items-center gap-1">
           <button
@@ -867,7 +845,6 @@ export function PluginsView({
         <PluginViewsPanel />
       ) : (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink md:flex-row">
-      {/* Contextual Left Sidebar: scope filter + search + plugin list */}
       <aside className="cfx-sidebar-swap flex max-h-[44vh] w-full shrink-0 flex-col border-b border-line bg-paper md:max-h-none md:w-72 md:border-b-0 md:border-r lg:w-80">
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
           <div className="flex min-w-0 items-center gap-2">
@@ -891,7 +868,6 @@ export function PluginsView({
           </div>
         </div>
 
-        {/* Search + scope filter */}
         <div className="space-y-2 border-b border-line px-3 py-2">
           <div className="flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 focus-within:border-line-strong focus-within:ring-1 focus-within:ring-ink/25">
             <Search className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
@@ -964,7 +940,6 @@ export function PluginsView({
           </div>
         </div>
 
-        {/* Scrollable plugin list */}
         <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
           {inventoryQuery.isLoading ? (
             <div className="py-10 text-center text-xs text-ink-faint">正在扫描插件…</div>
@@ -1033,7 +1008,6 @@ export function PluginsView({
           )}
         </div>
 
-        {/* Footer: create new theme plugin (secondary so Save Settings stays primary CTA) */}
         <div className="shrink-0 border-t border-line px-3 py-2.5">
           <button
             type="button"
@@ -1047,7 +1021,6 @@ export function PluginsView({
         </div>
       </aside>
 
-      {/* Right Column: plugin detail, themes, live editor, danger zone */}
       <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {(error || notice) && (
           <div
@@ -1094,7 +1067,6 @@ export function PluginsView({
           </div>
         ) : (
           <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-6 py-5">
-            {/* Plugin header */}
             <div className="border-b border-line pb-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -1217,7 +1189,6 @@ export function PluginsView({
               )}
             </div>
 
-            {/* Validation issues (non-fatal) */}
             {selectedPlugin.issues.length > 0 && (
               <div
                 data-testid="plugin-issues"
@@ -1237,12 +1208,10 @@ export function PluginsView({
               </div>
             )}
 
-            {/* Settings & secrets (plugins declaring contributes.settings) */}
             {selectedPlugin.settings_count > 0 && selectedPlugin.valid && (
               <PluginSettingsForm pluginId={selectedPlugin.id} />
             )}
 
-            {/* Contributed themes (hidden when a non-theme plugin has zero themes) */}
             {(pluginThemes.length > 0 ||
               pluginCategoryOf(selectedPlugin) === "theme" ||
               selectedPlugin.theme_count > 0) && (
@@ -1310,7 +1279,6 @@ export function PluginsView({
             </div>
             )}
 
-            {/* Live palette + styles.css editor for writable theme plugins */}
             {editableTheme && (
               <div data-testid="plugin-theme-editor" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1409,7 +1377,6 @@ export function PluginsView({
               </div>
             )}
 
-            {/* Danger zone: delete user-created global plugin */}
             {selectedPlugin.scope === "global" && (
               <div data-testid="plugin-danger-zone" className="space-y-2 rounded-lg border border-danger/30 bg-danger-soft/50 px-3.5 py-3">
                 <div className="flex items-center justify-between gap-3">
@@ -1460,7 +1427,6 @@ export function PluginsView({
       </div>
       )}
 
-      {/* Create theme plugin modal */}
       <ModalShell
         open={createOpen}
         onClose={() => setCreateOpen(false)}

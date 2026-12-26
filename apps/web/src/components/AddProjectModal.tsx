@@ -164,7 +164,6 @@ export function AddProjectModal({
           </div>
         )}
 
-        {/* Block 1: Directories already detected in other local Agents */}
         <section className="space-y-2.5" aria-label="其他 Agent 已有目录">
           <div className="flex items-center justify-between gap-3">
             <span className="text-xs font-semibold text-ink">其他 Agent 已有目录</span>
@@ -239,7 +238,6 @@ export function AddProjectModal({
           </div>
         </section>
 
-        {/* Block 2: Import a local directory path */}
         <section className="space-y-2 border-t border-line pt-4" aria-label="导入目录">
           <div className="text-xs font-semibold text-ink">导入目录</div>
           <div className="flex items-center gap-2">

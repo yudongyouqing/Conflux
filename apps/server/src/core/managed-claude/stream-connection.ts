@@ -13,16 +13,6 @@ import {
   type RpcTransport,
 } from "../managed-codex/rpc.js";
 
-/**
- * Bidirectional NDJSON stream-json + SDK control-protocol connection for
- * Claude Code (`claude -p --input-format stream-json --output-format stream-json
- * --verbose --permission-prompts host`).
- *
- * Implements ManagedConnection so ManagedExecutor can drive Claude Code with
- * the exact same scheduling, approval-generation, interrupt, and recovery
- * state machine as Codex.
- */
-
 interface PendingControl {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -259,9 +249,7 @@ export class ClaudeStreamConnection implements ManagedConnection {
     this.pendingToolInputs.clear();
     try {
       this.transport.close();
-    } catch {
-      // ignore teardown errors
-    }
+    } catch { /* ignore */ }
   }
 
   private handleLine(line: string): void {
@@ -279,7 +267,6 @@ export class ClaudeStreamConnection implements ManagedConnection {
       this.observedSessionId = msg.session_id;
     }
 
-    // 1. Response to our outgoing control_request (initialize / interrupt)
     if (msg.type === "control_response" && msg.response && typeof msg.response === "object") {
       const resp = msg.response as Record<string, unknown>;
       const reqId = typeof resp.request_id === "string" ? resp.request_id : null;
@@ -296,7 +283,6 @@ export class ClaudeStreamConnection implements ManagedConnection {
       return;
     }
 
-    // 2. Incoming server-initiated control_request (e.g. can_use_tool approval)
     if (msg.type === "control_request" && msg.request && typeof msg.request === "object") {
       const reqId = typeof msg.request_id === "string" ? msg.request_id : null;
       const req = msg.request as Record<string, unknown>;
@@ -317,7 +303,6 @@ export class ClaudeStreamConnection implements ManagedConnection {
       return;
     }
 
-    // 3. Live progress frames: streaming deltas, tool ticks, rate-limit changes.
     if (msg.type === "stream_event" || msg.type === "tool_progress") {
       this.handlers.onNotification?.(`claude/${msg.type}`, {
         ...msg,
@@ -333,7 +318,6 @@ export class ClaudeStreamConnection implements ManagedConnection {
       return;
     }
 
-    // 4. Streamed turn notifications (assistant / user tool_result / result / system)
     if (msg.type === "assistant") {
       for (const frame of splitAssistantNotificationFrames(msg, this.activeTurnId)) {
         this.handlers.onNotification?.("claude/assistant", frame);

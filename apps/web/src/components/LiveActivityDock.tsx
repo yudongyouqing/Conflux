@@ -38,7 +38,6 @@ export interface LiveRunningActivity {
   label: string;
   command?: string | null;
   startedAtMs: number;
-  /** Bounded tail of the command's streamed output while it runs. */
   output?: string | null;
   outputTruncated?: boolean;
 }
@@ -48,7 +47,6 @@ export interface DerivedLiveActivity {
   activeTool: LiveRunningActivity | null;
   focusLabel: string | null;
   runStartedAtMs: number | null;
-  /** Background tasks (subagents, background shells) of the live session that have not finished. */
   tasks: LiveBackgroundTask[];
 }
 
@@ -62,7 +60,7 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   monitor: "监视器",
 };
 
-/** Runtime tool id of a tool event, whichever name the runtime uses for it. */
+// Runtime tool id of a tool event, whichever name the runtime uses for it.
 function toolEventId(payload: Record<string, unknown>): string | null {
   for (const field of ["itemId", "toolCallId", "toolUseId"]) {
     const v = payload[field];
@@ -71,7 +69,7 @@ function toolEventId(payload: Record<string, unknown>): string | null {
   return null;
 }
 
-/** Token/tool/duration totals a background task reports as it runs. */
+// Token/tool/duration totals a background task reports as it runs.
 function parseTaskUsage(raw: unknown): LiveBackgroundTask["usage"] {
   if (!raw || typeof raw !== "object") return null;
   const rec = raw as Record<string, unknown>;
@@ -83,7 +81,7 @@ function parseTaskUsage(raw: unknown): LiveBackgroundTask["usage"] {
   };
 }
 
-/** True when the turn itself has come to an end (foreground tasks end with it). */
+// True when the turn itself has come to an end (foreground tasks end with it).
 function isTurnEnd(payload: Record<string, unknown>, phase: string): boolean {
   return (
     phase === "turn_completed" ||
@@ -193,13 +191,7 @@ function summarizeToolInput(toolName: string, inputObj: Record<string, unknown> 
   return { label: `执行 ${shortName}` };
 }
 
-/**
- * Pure derivation of the live execution checklist, the currently running
- * tool/command and the active background tasks across managed ThreadEvents
- * (Antigravity ACP, Codex app-server, Claude SDK) and externally observed JSONL
- * transcripts. Streamed frames (command output, tool ticks, task progress) are
- * folded in as synthetic events at the tail of `events`.
- */
+// Pure derivation of the live execution checklist, the currently running
 export function deriveLiveActivity({
   events,
   transcriptItems,
@@ -214,9 +206,7 @@ export function deriveLiveActivity({
   isBusy: boolean;
   sessionLocked: boolean;
   runs: ThreadRun[];
-  /** False for a stopped session: nothing can still be running in it. */
   threadLive?: boolean;
-  /** Snapshot of live tasks from `GET /threads/:id` so tasks survive page reload. */
   backgroundTasks?: LiveBackgroundTask[];
 }): DerivedLiveActivity {
   let steps: LivePlanStep[] = [];
@@ -236,7 +226,6 @@ export function deriveLiveActivity({
     const evTs = parseTimestampMs(ev.created_at);
     const phase = typeof payload.phase === "string" ? payload.phase : "";
 
-    // Unified Plan entries (ACP `plan`, Codex `turn/plan/updated`, Claude `TodoWrite`)
     if (ev.type === "status" && phase === "plan") {
       const parsed = parsePlanEntries(payload.entries);
       if (parsed.length > 0) steps = parsed;
@@ -247,8 +236,6 @@ export function deriveLiveActivity({
       if (parsed.length > 0) steps = parsed;
     }
 
-    // Background tasks: start and completion are persisted bookends; progress
-    // ticks and patch notices arrive as streamed frames.
     const taskId = typeof payload.taskId === "string" ? payload.taskId : null;
     if (ev.type === "status" && taskId) {
       const task = tasks.get(taskId);
@@ -272,7 +259,6 @@ export function deriveLiveActivity({
       } else if (phase === "task_completed") {
         tasks.delete(taskId);
       } else if ((phase === "task_progress" || phase === "task_updated") && task) {
-        // The runtime's normalized payload uses `lastToolName`; `last_tool_name` is accepted for symmetry.
         const lastTool = payload.lastToolName ?? payload.last_tool_name;
         if (typeof lastTool === "string" && lastTool) task.last_tool_name = lastTool;
         if (typeof payload.summary === "string" && payload.summary) task.summary = payload.summary;
@@ -288,7 +274,6 @@ export function deriveLiveActivity({
     if (ev.type === "status" && isTurnEnd(payload, phase)) {
       openManagedTools.clear();
       latestManagedToolOrder = [];
-      // Foreground tasks end with the turn that spawned them; backgrounded ones carry on.
       for (const [id, task] of tasks) {
         if (task.is_background !== true) tasks.delete(id);
       }
@@ -296,9 +281,6 @@ export function deriveLiveActivity({
     }
 
     if (ev.type === "tool") {
-      // Streamed command output and tool progress ticks: they decorate the
-      // running tool and never open or close one. Must run before the ACP
-      // `toolCallId` check so ACP `output_delta` frames enrich instead of overwrite.
       if (phase === "output_delta" || phase === "progress") {
         const id = toolEventId(payload);
         const open = id ? openManagedTools.get(id) : undefined;
@@ -309,7 +291,6 @@ export function deriveLiveActivity({
         continue;
       }
 
-      // ACP tool_call / tool_call_update
       if (typeof payload.toolCallId === "string") {
         const id = payload.toolCallId;
         if (phase === "completed" || phase === "failed" || phase === "cancelled" || phase === "canceled") {
@@ -334,7 +315,6 @@ export function deriveLiveActivity({
         continue;
       }
 
-      // Codex item/started & item/completed (commandExecution, fileChange, mcpToolCall)
       if (typeof payload.itemId === "string") {
         const id = payload.itemId;
         if (phase === "completed") {
@@ -357,7 +337,6 @@ export function deriveLiveActivity({
         continue;
       }
 
-      // Claude SDK batched tools (`phase: "start"`, `tools: [...]`) & `phase: "result"`
       if (phase === "start" && Array.isArray(payload.tools)) {
         for (let idx = 0; idx < payload.tools.length; idx++) {
           const t = payload.tools[idx];
@@ -399,8 +378,6 @@ export function deriveLiveActivity({
     }
   }
 
-  // External observed transcripts: parse TodoWrite / update_plan / update_steps / update_focus
-  // and detect trailing unpaired tool_use when the session is actively running.
   let openTranscriptTool: LiveRunningActivity | null = null;
   if (transcriptItems.length > 0) {
     const pendingToolQueue: LiveRunningActivity[] = [];
@@ -425,8 +402,6 @@ export function deriveLiveActivity({
       } else if (item.kind === "tool_result") {
         pendingToolQueue.shift();
       } else if (item.kind === "text" && item.role === "assistant") {
-        // An assistant final text message after tool uses clears stale unpaired tool entries
-        // (some runtimes don't emit explicit tool_result lines for every tool).
         pendingToolQueue.length = 0;
       }
     }
@@ -442,7 +417,6 @@ export function deriveLiveActivity({
     activeTool = (latestId ? openManagedTools.get(latestId) : null) ?? openTranscriptTool;
   }
 
-  // Determine run start time for elapsed timer fallback
   const activeRun =
     runs.find((r) => r.state === "running" || r.state === "waiting_approval") ?? runs[runs.length - 1];
   const runStartedAtMs = running
@@ -458,7 +432,7 @@ export function deriveLiveActivity({
   };
 }
 
-/** One-line status under a task's description: what it is doing right now. */
+// One-line status under a task's description: what it is doing right now.
 export function describeTaskProgress(task: LiveBackgroundTask, nowMs: number): string {
   const parts: string[] = [];
   const typeLabel = task.task_type ? (TASK_TYPE_LABELS[task.task_type] ?? task.task_type) : null;
@@ -514,14 +488,10 @@ interface LiveActivityDockProps {
   runs: ThreadRun[];
   isBusy: boolean;
   sessionLocked: boolean;
-  /** False for a stopped session; background tasks cannot outlive their process. */
   threadLive?: boolean;
-  /** Snapshot of running background tasks from thread detail (survives reloads). */
   backgroundTasks?: LiveBackgroundTask[];
   onStopTask?: (taskId: string) => Promise<void> | void;
-  /** Runtime of the thread; only Claude supports one-click backgrounding today. */
   runtime?: RuntimeId | null;
-  /** Ctrl+B semantics: background the whole turn or one foreground task by tool id. */
   onBackgroundTasks?: (toolUseId?: string) => Promise<boolean | void>;
 }
 
@@ -538,8 +508,6 @@ export function LiveActivityDock({
   runtime,
   onBackgroundTasks,
 }: LiveActivityDockProps) {
-  // The dock reads the streamed layer itself (not the workbench), and only the
-  // slices it draws: token and thinking deltas never re-run this derivation.
   const toolOutputs = useLiveOverlaySelector(threadId, (o) => o.toolOutputs);
   const taskFrames = useLiveOverlaySelector(threadId, (o) => o.taskFrames);
   const notices = useLiveOverlaySelector(threadId, (o) => o.notices);
@@ -575,8 +543,6 @@ export function LiveActivityDock({
   const [approvingReviewId, setApprovingReviewId] = useState<string | null>(null);
   const [approvedReviewIds, setApprovedReviewIds] = useState<Record<string, boolean>>({});
   const [guardianError, setGuardianError] = useState<string | null>(null);
-  // Disclosure/approval state belongs to one thread: switching resets it even
-  // when the dock instance is reused (AgentWorkbench also keys it by thread id).
   useEffect(() => {
     setDiffOpen(false);
     setApprovingReviewId(null);
@@ -602,7 +568,6 @@ export function LiveActivityDock({
     return { lines, added, removed, fileCount: files.size };
   }, [liveDiff]);
   const outputRef = useRef<HTMLPreElement>(null);
-  // Only Claude exposes the SDK's Ctrl+B backgrounding; other runtimes hide it.
   const canBackground = runtime === "claude" && typeof onBackgroundTasks === "function";
 
   const handleBackgroundTasks = async (toolUseId?: string) => {
@@ -630,7 +595,6 @@ export function LiveActivityDock({
   const allCompleted = hasSteps && completedCount === derived.steps.length;
   const hasInProgressStep = derived.steps.some((s) => s.status === "in_progress");
 
-  // Auto-open the checklist card while actively progressing; auto-collapse once finished & idle.
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   useEffect(() => {
     setUserExpanded(null);
@@ -639,7 +603,6 @@ export function LiveActivityDock({
   const checklistExpanded =
     userExpanded !== null ? userExpanded : running || (hasSteps && !allCompleted);
 
-  // Live 1-second timer only while the session is actively running
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [fallbackStartMs, setFallbackStartMs] = useState(() => Date.now());
   useEffect(() => {
@@ -647,14 +610,12 @@ export function LiveActivityDock({
   }, [running, threadId]);
   const startedAtMs = derived.activeTool?.startedAtMs ?? derived.runStartedAtMs ?? fallbackStartMs;
 
-  // Keep a streamed preview pinned to its newest line.
   const activeOutput = derived.activeTool?.output ?? "";
   useEffect(() => {
     if (!outputOpen || !outputRef.current) return;
     outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [outputOpen, activeOutput]);
 
-  // The clock runs while the turn is active and while any background task is alive.
   const clockActive = running || hasTasks;
   useEffect(() => {
     if (!clockActive) return;
@@ -667,8 +628,6 @@ export function LiveActivityDock({
     setOutputOpen(false);
   }, [derived.activeTool?.command, derived.activeTool?.label]);
 
-  // Observability notices decay: only the last 10 minutes stay on screen, so a
-  // finished turn's retry/hook blips disappear without a manual clear.
   const freshNotices = notices.filter((n) => Date.now() - n.at < 10 * 60 * 1000).slice(-4);
 
   if (!running && !hasSteps && !hasTasks && freshNotices.length === 0 && !liveDiff && !guardianError) {
@@ -798,8 +757,6 @@ export function LiveActivityDock({
           </div>
         )}
 
-        {/* Compact observability chips: running hooks, API retries, memory
-            recall, model fallback/reroute, guardian warnings. */}
         {freshNotices.length > 0 && (
           <div
             data-testid="live-observability-chips"
@@ -873,7 +830,6 @@ export function LiveActivityDock({
           </div>
         )}
 
-        {/* Latest streamed turn-level diff (Codex turn/diff/updated / fileChange patchUpdated). */}
         {liveDiff && diffStats && (
           <div
             data-testid="live-diff-card"

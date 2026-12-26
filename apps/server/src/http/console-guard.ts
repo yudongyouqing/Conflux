@@ -12,22 +12,14 @@ function secretsMatch(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-/**
- * The explicitly presented `x-session-id`, or null when the header is absent —
- * `requireSession` folds a missing header into the web-console identity, so
- * callers that need to tell "no header" apart from "claimed console" use this.
- */
+// The explicitly presented `x-session-id`, or null when the header is absent —
 export function explicitSessionId(req: FastifyRequest): string | null {
   const header = req.headers["x-session-id"];
   const sid = Array.isArray(header) ? header[0] : header;
   return typeof sid === "string" && sid.trim() ? sid.trim() : null;
 }
 
-/**
- * An explicitly identified agent session must never escalate `from_thread` to
- * the web console: the console identity is exempt from DND, human approval,
- * hop-limit, and pair-cooldown guardrails (audit F7-01).
- */
+// An explicitly identified agent session must never escalate `from_thread` to
 export function isConsoleImpersonation(
   headerSession: string | null,
   claimedFrom: unknown,
@@ -36,13 +28,7 @@ export function isConsoleImpersonation(
   return typeof claimedFrom === "string" && claimedFrom.trim() === WEB_CONSOLE_ID;
 }
 
-/**
- * Admission for human-console-only mutations (mesh call approve/hangup,
- * incoming-call-mode, workflow & room authoring): machine-local by default;
- * remote LAN/Tailnet callers get refused unless the server has a federation
- * shared secret configured and the request carries a constant-time-valid copy
- * (audit F7-01). Returns null when admitted, otherwise the 403 message.
- */
+// Admission for human-console-only mutations (mesh call approve/hangup,
 export function consoleMutationAdmission(db: DB, req: FastifyRequest): string | null {
   if (isLoopbackAddress(req.socket.remoteAddress ?? "")) return null;
   const secret = getFederationSettings(db).federation_secret;
@@ -51,8 +37,6 @@ export function consoleMutationAdmission(db: DB, req: FastifyRequest): string | 
     const provided = Array.isArray(header) ? header[0] : header;
     if (typeof provided === "string" && secretsMatch(provided, secret)) return null;
   }
-  // Probe visibility: denials carry the requester and route so security
-  // review of LAN scanning attempts does not depend on access logs.
   logger.warn(
     { ip: req.socket.remoteAddress, method: req.method, url: req.url },
     "remote console mutation refused",

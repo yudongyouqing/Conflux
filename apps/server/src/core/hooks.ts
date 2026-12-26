@@ -19,11 +19,7 @@ function isPrivateLanIpv4(ip: string): boolean {
   return false;
 }
 
-/**
- * Auto-detect reachable IPv4 addresses on this machine, prioritizing Tailscale
- * CGNAT addresses (`100.64.0.0/10`) then RFC1918 LAN addresses, so remote devices
- * can copy-paste a single zero-token MCP URL without manual IP lookup.
- */
+// Auto-detect reachable IPv4 addresses on this machine, prioritizing Tailscale
 export function detectLocalNetworkInfo(port = DEFAULT_HTTP_PORT): SystemNetworkInfo {
   const ifaces = networkInterfaces();
   const tailscaleIps: string[] = [];
@@ -75,11 +71,7 @@ function readJsonOrEmpty(filePath: string): Record<string, unknown> {
   }
 }
 
-/**
- * Install Tier-1 native CLI hooks (idempotently preserving all user settings)
- * so live CLI sessions register 1:1 by session_id + cwd + host and check their
- * Conflux inbox without spawning orphan headless threads.
- */
+// Install Tier-1 native CLI hooks (idempotently preserving all user settings)
 export function installCliHook(
   cli: HookTargetCli,
   opts: { hubUrl: string; homeDir?: string; confluxBin?: string },
@@ -161,11 +153,7 @@ export interface OriginalDirectoryWakeSpec {
   cwd: string;
 }
 
-/**
- * Tier-2 idle wakeup plan: strictly validates and enters the EXACT original
- * working directory (`cwd`) and resumes the exact original `session_id`.
- * Never spawns an orphan headless thread in a temporary or fallback directory.
- */
+// Tier-2 idle wakeup plan: strictly validates and enters the EXACT original
 export function buildOriginalDirectoryWakePlan(input: {
   runtime: RuntimeId;
   sessionId: string;

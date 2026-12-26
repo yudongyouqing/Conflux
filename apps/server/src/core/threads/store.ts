@@ -50,7 +50,7 @@ export function isThinkingDisplayMode(v: unknown): v is ThinkingDisplayMode {
   return v === "summarized" || v === "omitted" || v === "highlights";
 }
 
-/** Decode the persisted additional-dirs list; malformed rows read as "none". */
+// Decode the persisted additional-dirs list; malformed rows read as "none".
 function parseAdditionalDirs(raw: string | null | undefined): string[] | null {
   if (!raw) return null;
   try {
@@ -63,7 +63,7 @@ function parseAdditionalDirs(raw: string | null | undefined): string[] | null {
   }
 }
 
-/** Decode the persisted JSON Schema; malformed rows read as "unset". */
+// Decode the persisted JSON Schema; malformed rows read as "unset".
 function parseOutputSchema(raw: string | null | undefined): Record<string, unknown> | null {
   if (!raw) return null;
   try {
@@ -325,10 +325,7 @@ function toThread(db: DB, row: ThreadRow): AgentThread {
   );
 }
 
-/**
- * Batch-hydrate thread rows in O(1) SQL queries (3 total instead of 1 + 2N),
- * avoiding N+1 approval-count and room-membership lookups on list endpoints.
- */
+// Batch-hydrate thread rows in O(1) SQL queries (3 total instead of 1 + 2N),
 function hydrateThreads(db: DB, rows: ThreadRow[]): AgentThread[] {
   if (rows.length === 0) return [];
   if (rows.length === 1) return [toThread(db, rows[0])];
@@ -440,10 +437,7 @@ export function listThreads(
   }
   const clauses: string[] = [];
   const params: unknown[] = [];
-  // Soft-dismissed rows stay on disk (transcript + tombstone) but never show
-  // up in list endpoints again until the user re-imports them.
   clauses.push("t.dismissed_at IS NULL");
-  // Archived rows are likewise hidden until the caller explicitly opts in.
   if (!opts.includeArchived) {
     clauses.push("t.archived = 0");
   }
@@ -468,10 +462,6 @@ export function listThreads(
   return hydrateThreads(db, rows);
 }
 
-/**
- * Lightweight snapshot of external/observed/hook threads for discovery sync
- * and lock evaluation in a single SQL query (skips approvals/rooms hydration).
- */
 export interface ExternalThreadSnapshot {
   id: string;
   project_id: number | null;
@@ -598,7 +588,6 @@ export function insertThread(
   const incomingCallMode: IncomingCallMode = isValidIncomingCallMode(input.incoming_call_mode)
     ? input.incoming_call_mode
     : "auto";
-  // Preserve remote POSIX paths verbatim instead of resolving them against a local Windows drive.
   const isRemoteHost = host.toLowerCase() !== LOCAL_HOST.toLowerCase();
   const storedWorkdir = isRemoteHost ? input.workdir.trim() : resolve(input.workdir);
   db.prepare(
@@ -712,7 +701,6 @@ export function updateThread(
   const params: unknown[] = [];
   for (const [key, val] of Object.entries(patch)) {
     if (val === undefined) continue;
-    // The two list/object-typed fields persist as JSON columns.
     if (key === "additional_dirs") {
       sets.push(`additional_dirs_json = ?`);
       params.push(
@@ -737,7 +725,6 @@ export function updateThread(
       continue;
     }
     sets.push(`${key} = ?`);
-    // SQLite has no boolean affinity; the flag columns are stored as 0/1.
     params.push(typeof val === "boolean" ? (val ? 1 : 0) : val);
   }
   if (sets.length === 0) return getThread(db, id);
@@ -749,9 +736,6 @@ export function updateThread(
 
 export function heartbeatThread(db: DB, id: string): void {
   const now = nowIso();
-  // Atomic monotonic update: ISO-8601 strings compare chronologically, so a
-  // concurrently committed observation (or a delayed heartbeat) can never
-  // rewind what a fresher write already recorded.
   db.prepare(
     `UPDATE agent_threads
      SET heartbeat_at = MAX(COALESCE(heartbeat_at, ''), ?),
@@ -761,11 +745,7 @@ export function heartbeatThread(db: DB, id: string): void {
   ).run(now, now, now, id);
 }
 
-/**
- * Bind the latest registration generation to its connection. Every
- * registration mints a fresh token, so a superseded connection's close is
- * distinguishable from the current owner's.
- */
+// Bind the latest registration generation to its connection. Every
 export function setPresenceOwner(db: DB, id: string, owner: string): void {
   db.prepare(`UPDATE agent_threads SET presence_owner = ?, updated_at = ? WHERE id = ?`).run(
     owner,
@@ -774,11 +754,7 @@ export function setPresenceOwner(db: DB, id: string, owner: string): void {
   );
 }
 
-/**
- * Conditionally mark a session stopped: succeeds only when the caller still
- * owns the latest registration generation. A late close from a superseded
- * connection (reconnect race) is an atomic no-op.
- */
+// Conditionally mark a session stopped: succeeds only when the caller still
 export function stopThreadIfPresenceOwner(db: DB, id: string, owner: string): boolean {
   const res = db
     .prepare(
@@ -789,11 +765,7 @@ export function stopThreadIfPresenceOwner(db: DB, id: string, owner: string): bo
   return res.changes > 0;
 }
 
-/**
- * Locate a thread by (runtime, external_session_id). Falls back to matching on
- * `id === external_session_id` because hook/MCP threads historically reuse the
- * CLI session id as the thread primary key.
- */
+// Locate a thread by (runtime, external_session_id). Falls back to matching on
 export function findByRuntimeExternalSession(
   db: DB,
   runtime: RuntimeId,
@@ -814,12 +786,7 @@ export function findByRuntimeExternalSession(
   return null;
 }
 
-/**
- * Merge a locally discovered external session into `agent_threads` keyed by
- * (runtime, external_session_id). Existing hook/MCP/managed threads are
- * enriched in place (transcript path, liveness, pid, variant) — a `managed`
- * origin is never demoted to `observed`, so ownership stays authoritative.
- */
+// Merge a locally discovered external session into `agent_threads` keyed by
 export function upsertObservedThread(
   db: DB,
   input: {
@@ -832,11 +799,6 @@ export function upsertObservedThread(
     pid?: number | null;
     state?: ThreadState;
     last_seen_at?: string;
-    /**
-     * True only on the explicit archive-import path: clears any dismiss
-     * tombstone and stamps `imported_at` (once). Passive scans never
-     * un-dismiss a row and never fabricate import provenance.
-     */
     explicitImport?: boolean;
   },
 ): AgentThread {
@@ -852,9 +814,6 @@ export function upsertObservedThread(
         ? { source_variant: input.source_variant }
         : {}),
       ...(input.pid !== undefined && existing.pid !== input.pid ? { pid: input.pid } : {}),
-      // An explicitly stopped session stays stopped: only a fresh registration
-      // by the session's client (or a user action) may revive it, never a
-      // delayed scan result.
       ...(input.state &&
       existing.state !== "stopped" &&
       existing.state !== input.state
@@ -870,17 +829,12 @@ export function upsertObservedThread(
         : {}),
     };
     if (!existing.project_id && resolvedWorkdir) {
-      // Passive discovery only links to already-registered projects.
       const project = findExistingProjectForDir(db, resolvedWorkdir);
       if (project?.id) patch.project_id = project.id;
     }
     const nextLastSeen = input.last_seen_at ?? nowIso();
     const lastSeenAdvances = nextLastSeen > existing.last_seen_at;
     const patchEntries = Object.entries(patch).filter(([, v]) => v !== undefined);
-    // Zero-write fast path: when neither metadata nor last_seen_at advanced,
-    // leave the row untouched so periodic scans never churn SQLite WAL or
-    // scramble `updated_at` recency ordering. Explicit imports always write
-    // so they can clear the dismiss tombstone and stamp imported_at.
     if (patchEntries.length === 0 && !lastSeenAdvances && !explicitImport) {
       return existing;
     }
@@ -894,10 +848,6 @@ export function upsertObservedThread(
       sets.push("dismissed_at = NULL", "imported_at = COALESCE(imported_at, ?)");
       params.push(nowIso());
     }
-    // Transcript activity only ever advances history ordering, atomically:
-    // it must not rewind a heartbeat that arrived first, and it never
-    // vouches liveness (that is heartbeat_at's job, written by trusted
-    // components only).
     if (lastSeenAdvances) {
       sets.push("last_seen_at = MAX(last_seen_at, ?)");
       params.push(nextLastSeen);
@@ -909,8 +859,6 @@ export function upsertObservedThread(
   }
 
   const resolvedDir = resolve(input.workdir.trim());
-  // Reuse an already-registered project when the cwd maps to one; never invent
-  // junk project rows for directories the user never registered.
   const project = findExistingProjectForDir(db, resolvedDir);
   const created = insertThread(db, {
     project_id: project?.id ?? null,
@@ -928,7 +876,6 @@ export function upsertObservedThread(
     last_seen_at: input.last_seen_at ?? nowIso(),
   });
   if (explicitImport) {
-    // Fresh row carries no tombstone; only stamp the import provenance once.
     db.prepare(`UPDATE agent_threads SET imported_at = ?, updated_at = ? WHERE id = ?`).run(
       nowIso(),
       nowIso(),
@@ -964,9 +911,6 @@ export function listMicaBoundThreads(db: DB): AgentThread[] {
 }
 
 export function deleteThreadRow(db: DB, id: string): boolean {
-  // Regular transcript tables cascade via FK, but the FTS5 virtual table
-  // cannot carry foreign keys — its mirror rows must die in the same
-  // transaction or hard deletes leave orphaned searchable text behind.
   const tx = db.transaction(() => {
     db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`).run(id);
     return db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run(id).changes > 0;
@@ -974,14 +918,7 @@ export function deleteThreadRow(db: DB, id: string): boolean {
   return tx();
 }
 
-/**
- * Non-destructive soft dismiss: hides the session from all list endpoints
- * while keeping the DB row, the on-disk `.jsonl` transcript, and any git
- * worktree fully intact. The `dismissed_at` tombstone also stops the
- * discovery coordinator's passive polls from resurrecting the session, and
- * the archive search (`searchArchivedSessionsPage`) reports it as
- * not-imported so the archive import flow can bring it back at any time.
- */
+// Non-destructive soft dismiss: hides the session from all list endpoints
 export function dismissThread(db: DB, id: string): boolean {
   const res = db
     .prepare(
@@ -998,11 +935,7 @@ export function dismissThread(db: DB, id: string): boolean {
   return true;
 }
 
-/**
- * Latest delegation row's mode for a thread (null when never delegated). Delta
- * rework can flip a worker between read_only and implement, so only the newest
- * row decides its current writer posture.
- */
+// Latest delegation row's mode for a thread (null when never delegated). Delta
 export function getLatestDelegationMode(db: DB, threadId: string): string | null {
   const row = db
     .prepare(
@@ -1012,7 +945,7 @@ export function getLatestDelegationMode(db: DB, threadId: string): string | null
   return row?.mode ?? null;
 }
 
-/** True only for delegated workers whose LATEST delegation is strictly read-only. */
+// True only for delegated workers whose LATEST delegation is strictly read-only.
 export function isReadOnlyDelegatedThread(db: DB, thread: {
   id: string;
   origin?: string | null;
@@ -1020,12 +953,7 @@ export function isReadOnlyDelegatedThread(db: DB, thread: {
   return thread.origin === "delegated" && getLatestDelegationMode(db, thread.id) === "read_only";
 }
 
-/**
- * Single-writer directory lock: when a managed thread does NOT use its own isolated
- * worktree, strictly refuse launching or activating a second live managed writer
- * targeting the exact same working directory. Read-only delegated workers never
- * hold the write lock — an orchestrator (or another writer) may share their cwd.
- */
+// Single-writer directory lock: when a managed thread does NOT use its own isolated
 export function findConflictingDirectoryWriter(
   db: DB,
   workdir: string,
@@ -1044,12 +972,9 @@ export function findConflictingDirectoryWriter(
   for (const row of rows) {
     if (opts.excludeThreadId && row.id === opts.excludeThreadId) continue;
     if (normalizePathKey(row.workdir) !== targetKey) continue;
-    // A strictly read-only delegated audit worker cannot corrupt the directory,
-    // so it must not block a real writer (the orchestrator) from the same cwd.
     if (row.origin === "delegated" && getLatestDelegationMode(db, row.id) === "read_only") {
       continue;
     }
-    // If liveThreadIds is provided, check whether it's actually held live or actively running in DB.
     if (opts.liveThreadIds && !opts.liveThreadIds.has(row.id) && row.state === "idle") {
       continue;
     }
@@ -1073,8 +998,6 @@ export function assertDirectoryWritable(
     );
   }
 }
-
-// ---- Runs ----
 
 export function createThreadRun(
   db: DB,
@@ -1176,8 +1099,6 @@ export function listQueuedRunIds(db: DB, threadId: string): number[] {
   ).map((r) => r.id);
 }
 
-// ---- Events ----
-
 export function appendThreadEvent(
   db: DB,
   input: {
@@ -1220,8 +1141,6 @@ export function listThreadEvents(
     .all(threadId, afterSeq, Math.max(1, Math.min(limit, 1000))) as EventRow[];
   return rows.map(toEvent);
 }
-
-// ---- Approvals ----
 
 export function recordThreadApproval(
   db: DB,
@@ -1335,8 +1254,6 @@ export function expireThreadApprovals(db: DB, threadId: string): number {
   return res.changes;
 }
 
-// ---- Checkpoints ----
-
 export function recordThreadCheckpoint(
   db: DB,
   input: {
@@ -1365,7 +1282,7 @@ export function recordThreadCheckpoint(
   return getThreadCheckpoint(db, Number(res.lastInsertRowid))!;
 }
 
-/** Record the runtime's user-message id for a checkpoint once its turn has been submitted. */
+// Record the runtime's user-message id for a checkpoint once its turn has been submitted.
 export function setThreadCheckpointProviderMessage(
   db: DB,
   checkpointId: number,
@@ -1377,7 +1294,7 @@ export function setThreadCheckpointProviderMessage(
   return res.changes ? getThreadCheckpoint(db, checkpointId) : null;
 }
 
-/** Latest checkpoint of a thread opened by a given runtime user message. */
+// Latest checkpoint of a thread opened by a given runtime user message.
 export function findThreadCheckpointByProviderMessage(
   db: DB,
   threadId: string,
@@ -1406,8 +1323,6 @@ export function listThreadCheckpoints(db: DB, threadId: string, limit = 50): Thr
     .all(threadId, Math.max(1, Math.min(limit, 200))) as CheckpointRow[];
   return rows.map(toCheckpoint);
 }
-
-// ---- Delegations (orchestrator -> worker task records) ----
 
 export interface DelegationRow {
   id: number;
@@ -1526,23 +1441,13 @@ export function updateDelegationRow(
   return getDelegationRow(db, id);
 }
 
-/**
- * Safely garbage-collect stale (>24h inactive) disconnected external MCP/hook
- * ghost shells that cannot be resumed in any CLI (no transcript_path and zero
- * events, runs, messages, approvals, context entries, or room memberships),
- * plus orphan non-Git auto-registered projects left with zero references.
- * Never touches real Git projects, managed threads, live/recent sessions, or
- * any session carrying real history.
- */
+// Safely garbage-collect stale (>24h inactive) disconnected external MCP/hook
 export function pruneStaleEmptyExternalShells(
   db: DB,
   olderThanMs = 24 * 3600 * 1000,
 ): { prunedThreads: number; prunedProjects: number } {
   const cutoffIso = new Date(Date.now() - Math.max(0, olderThanMs)).toISOString();
   const tx = db.transaction(() => {
-    // Resolve doomed ids inside the transaction first so the FTS mirror rows
-    // can be dropped with the thread (the FTS5 table cannot FK-cascade, and a
-    // thread indexed before its transcript_path was cleared still owns rows).
     const shellIds = (
       db
         .prepare(
@@ -1570,8 +1475,6 @@ export function pruneStaleEmptyExternalShells(
       prunedThreads += delThread.run(id).changes;
     }
 
-    // The project's plugin enable/trust slots die with it; leaving orphaned
-    // rows would resurrect stale state for a future project reusing the id.
     db.prepare(
       `DELETE FROM plugin_states
        WHERE scope = 'project'

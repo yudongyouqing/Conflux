@@ -8,7 +8,6 @@ import { APP_VERSION } from "../../version.js";
 const NODE_ID_KEY = "federation_node_id";
 const SETTINGS_KEY = "federation_settings";
 
-/** Persisted form (keeps the secret); the wire form never echoes it. */
 export interface StoredFederationSettings {
   manual_peers: string[];
   federation_secret: string;
@@ -21,7 +20,7 @@ export const DEFAULT_FEDERATION_SETTINGS: StoredFederationSettings = {
   auto_discovery: true,
 };
 
-/** Strip the secret for API responses; callers only learn whether one exists. */
+// Strip the secret for API responses; callers only learn whether one exists.
 export function toWireFederationSettings(stored: StoredFederationSettings): FederationSettings {
   return {
     manual_peers: stored.manual_peers,
@@ -36,7 +35,7 @@ export interface RemoteNodeConnection {
   info: FederationNodeInfo;
 }
 
-/** Stable per-install node identity persisted in app_settings. */
+// Stable per-install node identity persisted in app_settings.
 export function getOrCreateFederationNodeId(db: DB): string {
   const existing = getSetting(db, NODE_ID_KEY);
   if (existing?.trim()) return existing.trim();
@@ -94,13 +93,11 @@ export function buildLocalNodeInfo(
     version: APP_VERSION,
     port,
     active_threads: threads.length,
-    // Only actual execution locks count; a persisted `running` state alone is
-    // not proof that anything holds the session right now.
     locked_threads: threads.filter((t) => t.lock?.locked === true).length,
   };
 }
 
-/** Composite remote thread id: remote::<node_id>::<thread_id>. */
+// Composite remote thread id: remote::<node_id>::<thread_id>.
 export function remoteThreadId(nodeId: string, threadId: string): string {
   return `remote::${nodeId}::${threadId}`;
 }
@@ -112,13 +109,13 @@ export function parseRemoteThreadId(
   return match ? { node_id: match[1], thread_id: match[2] } : null;
 }
 
-/** Loopback check for machine-local admin routes (settings / serve toggles). */
+// Loopback check for machine-local admin routes (settings / serve toggles).
 export function isLoopbackAddress(ip: string): boolean {
   const normalized = ip.replace(/^::ffff:/, "");
   return normalized === "127.0.0.1" || normalized === "::1" || normalized === "localhost";
 }
 
-/** Peer entries must be plain http(s) URLs — anything else is rejected. */
+// Peer entries must be plain http(s) URLs — anything else is rejected.
 export function isValidPeerUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw.trim());
@@ -134,16 +131,11 @@ function isPrivateIpv4(ip: string): boolean {
   if (parts[0] === 10 || parts[0] === 127) return true;
   if (parts[0] === 192 && parts[1] === 168) return true;
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-  // Tailscale CGNAT range.
   if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   return false;
 }
 
-/**
- * SSRF guard for probe targets: only loopback, RFC1918 LAN, Tailscale CGNAT
- * addresses and MagicDNS hostnames may be fetched — never arbitrary public
- * URLs supplied by a request body.
- */
+// SSRF guard for probe targets: only loopback, RFC1918 LAN, Tailscale CGNAT
 export function assertPrivatePeerUrl(raw: string): boolean {
   if (!isValidPeerUrl(raw)) return false;
   try {

@@ -65,15 +65,6 @@ const POST_EXACT_SUBPATHS = new Set([
 
 const PUT_EXACT_SUBPATHS = new Set(["/preview"]);
 
-/**
- * Proxy operations that run a caller-supplied shell command directly on this
- * host (`/terminal/exec` is the only one; other mutations are agent-mediated
- * behind their own approval flow or Git-scoped). Served only when this peer
- * configured a non-empty `federation_secret`: the local UI reaches them
- * directly through `/threads/:id/*`, so refusing them over the federation
- * proxy closes unauthenticated remote shell execution on this path. The
- * regular local API keeps its documented trust-the-LAN model under 0.0.0.0.
- */
 const SECRET_REQUIRED_POST_SUBPATHS = new Set(["/terminal/exec"]);
 
 const SINGLE_ATTACHMENT_RE = /^\/attachments\/[A-Za-z0-9._-]+$/;
@@ -85,12 +76,7 @@ export interface RemoteProxyPolicyVerdict {
   reason?: string;
 }
 
-/**
- * Strict allowlist for proxying `/threads/remote::<node>::<id><subPath>` across
- * federation peers. Blocks path traversal, arbitrary server routes, and
- * host-local desktop actions such as popping open a GUI terminal window on the
- * remote machine.
- */
+// Strict allowlist for proxying `/threads/remote::<node>::<id><subPath>` across
 export function isAllowedRemoteThreadSubpath(
   method: string,
   rawSubPath: string,
@@ -150,12 +136,7 @@ export function isAllowedRemoteThreadSubpath(
   return { allowed: false, reason: `远程会话不支持方法 ${upper}` };
 }
 
-/**
- * Whether this proxy operation is high-risk enough to require a non-empty
- * `federation_secret` on the serving peer before it may execute. Normalized
- * exactly like the allowlist above so the two verdicts can never disagree on
- * the same request.
- */
+// Whether this proxy operation is high-risk enough to require a non-empty
 export function requiresFederationSecret(method: string, rawSubPath: string): boolean {
   if (method.toUpperCase() !== "POST") return false;
   return SECRET_REQUIRED_POST_SUBPATHS.has(rawSubPath.replace(/\/+$/, ""));
@@ -183,11 +164,7 @@ function looksLikeThreadObject(obj: Record<string, unknown>, rawThreadId: string
   );
 }
 
-/**
- * Rewrites raw remote thread IDs and attachment URLs in JSON payloads back into
- * the local `remote::<nodeId>::<rawThreadId>` namespace so the web workbench
- * routes every follow-up call cleanly through the local server proxy.
- */
+// Rewrites raw remote thread IDs and attachment URLs in JSON payloads back into
 export function rewriteRemoteThreadPayload(
   value: unknown,
   nodeId: string,

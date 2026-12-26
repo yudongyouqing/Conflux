@@ -42,11 +42,6 @@ export function registerProjectRoutes(
 ): void {
   const { db, sendHttpError, write } = ctx;
 
-  // Per-DB cached serialized payloads for heavy read endpoints (/workspace/tree, /graph).
-  // Keyed on SQLite total_changes + PRAGMA data_version (cross-process writes) +
-  // live-event sequence + remote thread state + active TTL setting so any local
-  // or external mutation invalidates instantaneously, while unchanged JSON
-  // preserves its ETag across revalidations for zero-byte 304 responses.
   const totalChangesStmt = db.prepare<[]>(`SELECT total_changes() AS n`);
   const remoteSig = (
     remoteThreads: ReturnType<
@@ -79,16 +74,9 @@ export function registerProjectRoutes(
   let treeCache: SerializedCacheEntry | null = null;
   let graphCache: SerializedCacheEntry | null = null;
 
-  // Short-TTL snapshot cache for /projects/discovered: candidate scanning
-  // probes every observed workdir, so unchanged results are served from
-  // memory while project mutations (create/delete/settings) invalidate
-  // immediately and ?refresh=1 forces a rescan.
   const DISCOVERED_CACHE_TTL_MS = 20_000;
   let discoveredProjectsCache: { at: number; projects: DiscoveredProjectCandidate[] } | null = null;
 
-  // `service` marks the listener as a Conflux server so the Tauri desktop
-  // shell can verify identity (not just TCP liveness) before reusing a port;
-  // shells older than the marker still accept via the `schema` signature.
   app.get("/healthz", async (_req, reply) =>
     reply.send({ ok: true, service: "conflux", version: APP_VERSION, schema: "v2" }),
   );
@@ -175,12 +163,9 @@ export function registerProjectRoutes(
   app.get("/settings", async (_req, reply) => reply.send({ settings: getRuntimeSettings(db) }));
 
   app.put<{ Body: Partial<RuntimeSettings> }>("/settings", async (req, reply) => {
-    // Settings rewrite CLI paths and autonomous-loop guardrails; loopback only.
     const denied = rejectNonLoopback(req, reply, "设置修改仅允许本机操作");
     if (denied) return denied;
     const settings = await write(() => saveRuntimeSettings(db, req.body ?? {}));
-    // CLI paths may have been repointed: drop discovered models/modes too so
-    // the old binary's state is never served while the new one re-probes.
     clearCliProbeCache({ clearModels: true });
     treeCache = null;
     discoveredProjectsCache = null;
@@ -188,8 +173,6 @@ export function registerProjectRoutes(
   });
 
   app.post<{ Body: { confirm?: string } }>("/settings/reset-all", async (req, reply) => {
-    // Wiping every table + dataDir artifact must never be reachable from
-    // LAN/Tailnet peers, even with the (public constant) confirm token.
     const denied = rejectNonLoopback(req, reply, "清空存储仅允许本机操作");
     if (denied) return denied;
     if (req.body?.confirm !== RESET_ALL_CONFIRM_TOKEN) {
@@ -208,8 +191,6 @@ export function registerProjectRoutes(
     discoveredProjectsCache = null;
     return reply.send(result);
   });
-
-  // ---- Projects ----
 
   app.get("/projects", async (_req, reply) => reply.send({ projects: listProjects(db) }));
 
@@ -252,8 +233,6 @@ export function registerProjectRoutes(
       return reply.send({ files: searchProjectFiles(project.root_path, req.query.q ?? "", limit) });
     },
   );
-
-  // ---- Lightweight Agent Templates ----
 
   app.get("/templates", async (_req, reply) => reply.send({ templates: listTemplates(db) }));
 

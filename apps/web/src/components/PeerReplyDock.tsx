@@ -33,9 +33,7 @@ function saveDismissedIds(ids: Set<number>): void {
   try {
     const bounded = Array.from(ids).slice(-200);
     window.sessionStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(bounded));
-  } catch {
-    // ignore storage quota failures
-  }
+  } catch { /* ignore */ }
 }
 
 export interface PeerReplyDockProps {
@@ -51,12 +49,7 @@ export interface PeerReplyDockProps {
   onHangupCall: (callId: number) => Promise<void>;
 }
 
-/**
- * Lightweight bottom-right peer collaboration dock for the active workbench.
- * Renders nothing when there are no active calls or unread replies, auto-opens
- * when a peer reply or approval gate arrives, and provides one-click injection
- * back into the current conversation without auto-burning tokens.
- */
+// Lightweight bottom-right peer collaboration dock for the active workbench.
 export function PeerReplyDock({
   threadId,
   peerCalls,
@@ -79,10 +72,6 @@ export function PeerReplyDock({
     [allThreads],
   );
 
-  // Relevant calls for this thread:
-  // 1) Pending approval calls involving this thread (incoming or outgoing)
-  // 2) Outgoing calls initiated by this thread that have replied (awaiting user decision)
-  // 3) Outgoing in-flight calls initiated by this thread
   const items = useMemo(() => {
     const relevant = peerCalls.filter((c) => {
       if (dismissedIds.has(c.id)) return false;
@@ -102,7 +91,6 @@ export function PeerReplyDock({
     return [...relevant].sort((a, b) => priority(a) - priority(b) || b.id - a.id).slice(0, 6);
   }, [peerCalls, threadId, dismissedIds]);
 
-  // Auto-open when a brand-new reply or approval gate arrives on the active thread.
   const prevAttentionSigRef = useRef("");
   const attentionSig = items
     .filter((c) => c.status === "replied" || c.status === "awaiting_approval")
@@ -188,7 +176,6 @@ export function PeerReplyDock({
       className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end sm:inset-x-auto sm:right-4 sm:max-w-[344px]"
     >
       <div className="cfx-glass-overlay pointer-events-auto w-full max-w-[332px] overflow-hidden rounded-xl border border-line-strong/80 shadow-card">
-        {/* Compact Header */}
         <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
           <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink">
             <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
@@ -221,7 +208,6 @@ export function PeerReplyDock({
           </div>
         </div>
 
-        {/* Scrollable Items */}
         <div className="max-h-[300px] divide-y divide-line overflow-y-auto overscroll-contain">
           {items.map((call) => {
             const meta = partnerMeta(call);
@@ -306,7 +292,6 @@ export function PeerReplyDock({
                   </div>
                 )}
 
-                {/* Action Row */}
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   {call.status === "replied" && (
                     <>

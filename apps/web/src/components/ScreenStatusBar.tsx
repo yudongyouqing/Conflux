@@ -18,7 +18,6 @@ import { useSkillsInventory, useThreadAccount, useThreadContextUsage } from "../
 export interface ScreenStatusBarProps {
   screen: MainScreen;
   activeThread: AgentThread | null;
-  /** Workspace git branch (falls back to the thread's worktree/base branch). */
   branch: string | null;
   diffAdded: number;
   diffDeleted: number;
@@ -38,7 +37,7 @@ function isSevenDayWindow(limit: ThreadRateLimitInfo): boolean {
   return limit.rate_limit_type.startsWith("seven_day") || limit.window_duration_mins === 10080;
 }
 
-/** Danger when rejected/full, warning when nearing the cap; otherwise inherit. */
+// Danger when rejected/full, warning when nearing the cap; otherwise inherit.
 function rateLimitToneClass(limit: ThreadRateLimitInfo): string {
   const utilization = limit.utilization ?? 0;
   if (limit.status === "rejected" || utilization >= 100) return "text-danger";
@@ -46,7 +45,7 @@ function rateLimitToneClass(limit: ThreadRateLimitInfo): string {
   return "";
 }
 
-/** One concise factual line for threads whose engine reported no windows. */
+// One concise factual line for threads whose engine reported no windows.
 function quietLimitTooltip(
   thread: AgentThread,
   account: ThreadAccountResponse | undefined,
@@ -71,10 +70,7 @@ function RateLimitChip({ label, limit }: { label: string; limit: ThreadRateLimit
   );
 }
 
-/**
- * Bottom status bar, strictly isolated per screen: workspace git/context/quota
- * facts never leak into the graph, skills, plugins or settings screens.
- */
+// Bottom status bar, strictly isolated per screen: workspace git/context/quota
 export function ScreenStatusBar({
   screen,
   activeThread,
@@ -88,8 +84,6 @@ export function ScreenStatusBar({
   cliProbes,
   pluginCounts,
 }: ScreenStatusBarProps) {
-  // Workspace-only telemetry: the usage/account queries run solely for the
-  // active workspace thread, so other screens never poll thread state.
   const usageThreadId = screen === "workspace" ? (activeThread?.id ?? null) : null;
   const usageQuery = useThreadContextUsage(usageThreadId);
   const accountEnabled = Boolean(

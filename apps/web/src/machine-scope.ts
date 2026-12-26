@@ -1,15 +1,5 @@
 import type { AgentThread, Project } from "@conflux/shared";
 
-/**
- * Machine-scope primitives shared by App.tsx and WorkspaceSidebar.tsx.
- *
- * A "machine id" is the sidebar's single-computer switcher key: `"local"` for
- * this computer, a federation `node_id` for aggregated remote machines, and
- * `host:<lowercased host>` for direct LAN/MCP hosts without a node id. Every
- * thread maps to exactly one machine so the active session can follow the
- * selected computer instead of leaking across machines.
- */
-
 export function isLocalHostLabelFor(
   host: string | null | undefined,
   localHostname: string,
@@ -38,12 +28,7 @@ export function machineIdForThread(thread: AgentThread, localHostname: string): 
   return `host:${thread.host.trim().toLowerCase()}`;
 }
 
-/**
- * Passive remote sessions that were merely observed on a federated machine and
- * never explicitly imported: they must never auto-flood the remote workspace
- * (neither the live inbox nor the directory tree) unless the user opened them
- * or they genuinely demand human attention.
- */
+// Passive remote sessions that were merely observed on a federated machine and
 export function isRemoteUnimportedObserved(thread: AgentThread): boolean {
   return Boolean(
     (thread.remote_node_id || thread.id.startsWith("remote::")) &&
@@ -72,7 +57,7 @@ export function threadTier(thread: AgentThread): number {
   return 3;
 }
 
-/** Most-recently-seen first; ties fall through to the caller's next rule. */
+// Most-recently-seen first; ties fall through to the caller's next rule.
 export function compareThreadRecency(a: AgentThread, b: AgentThread): number {
   return (
     (Date.parse(b.last_seen_at ?? b.updated_at ?? "") || 0) -
@@ -80,18 +65,13 @@ export function compareThreadRecency(a: AgentThread, b: AgentThread): number {
   );
 }
 
-/**
- * Canonical directory key for curated-project matching. Windows drive / UNC
- * paths fold case (the filesystem does too); POSIX paths stay case-sensitive
- * so `/home/Alice/app` and `/home/alice/app` on a remote Mac/Linux box never
- * collide.
- */
+// Canonical directory key for curated-project matching. Windows drive / UNC
 export function normalizeDirKey(dirPath: string): string {
   const normalized = dirPath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   return /^(?:[A-Za-z]:|\/\/)/.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
-/** Collapse `.conflux-worktrees/<slug>` back under its parent repository. */
+// Collapse `.conflux-worktrees/<slug>` back under its parent repository.
 export function workdirScope(thread: AgentThread): string {
   const wtIdx = thread.workdir.indexOf(".conflux-worktrees");
   if (wtIdx > 0) {
@@ -100,18 +80,11 @@ export function workdirScope(thread: AgentThread): string {
   return thread.workdir;
 }
 
-/**
- * Whether a thread earns a sidebar row at all: managed workspaces, the open
- * session, online/locked sessions, readable history, or anything demanding
- * human attention (pending approvals, active/awaiting mesh calls). Passive
- * unimported remote observed sessions only qualify via attention or being
- * the currently open thread.
- */
+// Whether a thread earns a sidebar row at all: managed workspaces, the open
 export function isMeaningfulSidebarThread(
   thread: AgentThread,
   opts: {
     activeThreadId?: string | null;
-    /** Threads with pending approvals or an active/awaiting mesh call. */
     attentionThreadIds?: ReadonlySet<string>;
   },
 ): boolean {
@@ -145,16 +118,10 @@ export interface MachineThreadVisibilityOptions {
   remoteProjects?: Project[];
   curatedProjectsOnly?: boolean;
   activeThreadId?: string | null;
-  /** Threads with pending approvals or an active/awaiting mesh call. */
   attentionThreadIds?: ReadonlySet<string>;
 }
 
-/**
- * Whether a thread is actually visible in its own machine's curated workspace:
- * delegated sub-workers stay in the Live Mesh Graph, unimported passive remote
- * observed sessions stay in the on-demand archive import flow, and curated mode
- * keeps local / federated-remote threads grouped under registered projects.
- */
+// Whether a thread is actually visible in its own machine's curated workspace:
 export function isVisibleInMachineWorkspace(
   thread: AgentThread,
   opts: MachineThreadVisibilityOptions,
@@ -173,8 +140,6 @@ export function isVisibleInMachineWorkspace(
   const machine = machineIdForThread(thread, opts.localHostname);
   if (machine === "local") {
     if (!matchesCuratedProject(thread, opts.localProjects ?? [])) return false;
-    // Local parity with the curated sidebar: passive offline observed CLI
-    // history stays in the archive modal until imported, created or running.
     if (
       thread.kind === "external" &&
       thread.origin === "observed" &&
@@ -188,12 +153,8 @@ export function isVisibleInMachineWorkspace(
     return true;
   }
   if (machine.startsWith("host:")) {
-    // Direct LAN/MCP hosts carry no project registry on this console.
     return true;
   }
-  // Federated remote machines curate against the projects registered on that
-  // node. Before its workspace metadata loads (empty list) keep sessions
-  // visible so a cold machine switch never blanks out real threads.
   const remoteProjects = opts.remoteProjects ?? [];
   if (remoteProjects.length === 0) return true;
   return matchesCuratedProject(thread, remoteProjects);
@@ -203,19 +164,13 @@ export interface PickThreadForMachineOptions {
   machineId: string;
   threads: AgentThread[];
   localHostname: string;
-  /** Last-opened thread remembered for that machine, when still visible. */
   preferredThreadId?: string | null;
   localProjects?: Project[];
   remoteProjects?: Project[];
   curatedProjectsOnly?: boolean;
 }
 
-/**
- * Choose which session should be open on `machineId`: the remembered thread if
- * it is still visible there, otherwise the top-ranked visible thread
- * (locked/running > online > managed > most recent), otherwise null so the
- * main pane shows that machine's clean empty workspace.
- */
+// Choose which session should be open on `machineId`: the remembered thread if
 export function pickThreadForMachine(opts: PickThreadForMachineOptions): string | null {
   const candidates = opts.threads.filter((t) => {
     if (machineIdForThread(t, opts.localHostname) !== opts.machineId) return false;
@@ -228,8 +183,6 @@ export function pickThreadForMachine(opts: PickThreadForMachineOptions): string 
     })) {
       return false;
     }
-    // Only pick threads the sidebar itself would list: managed workspaces,
-    // online/locked sessions, attention candidates or readable history.
     return (
       t.kind === "managed" ||
       isThreadOnline(t) ||

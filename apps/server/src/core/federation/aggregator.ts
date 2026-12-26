@@ -35,48 +35,20 @@ const PENDING_FRAMES_LIMIT = 1000;
 
 const DEFAULT_SSE_HANDSHAKE_MS = 10_000;
 
-/** Peer SSE frames are small event-bus envelopes; anything near this size is a broken/malicious stream (parity with the mica-mux line cap). */
 const DEFAULT_MAX_SSE_BUFFER_BYTES = 2 * 1024 * 1024;
 
-/**
- * A snapshot over a slow DERP/Tailnet link can legitimately take seconds;
- * tearing the healthy SSE stream down for it flaps protection locks, so the
- * default budget is generous and overridable.
- */
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 8_000;
 const MAX_SNAPSHOT_TIMEOUT_MS = 120_000;
 
-/** Snapshot-only refetch ladder while the SSE stream itself stays healthy. */
 const SNAPSHOT_RETRY_BACKOFF_MS = [400, 800];
-/** After this many consecutive snapshot failures the full reconnect takes over. */
 const MAX_CONSECUTIVE_SNAPSHOT_FAILURES = 3;
 
-/**
- * Terminal verdicts buffered for remote delegation edges whose completion
- * signal arrived before `recordRemoteDelegationEdge` inserted the local row
- * (a fast remote turn can settle while the create-response is still in
- * flight). Bounded and short-lived: they are consumed once at edge creation.
- */
 const REMOTE_DELEGATION_VERDICT_LIMIT = 128;
 const REMOTE_DELEGATION_VERDICT_TTL_MS = 10 * 60_000;
-/**
- * Last complete agent text streamed by each remote worker. Codex and ACP
- * terminal frames carry no summary in their payloads (the final text travels
- * as preceding `text` thread events), so the delegation reply falls back to
- * this snapshot of the worker's own closing message.
- */
 const REMOTE_AGENT_TEXT_LIMIT = 256;
-/**
- * A brand-new remote worker may legitimately sit `idle` in an authoritative
- * snapshot for a few seconds before its initial prompt is claimed; only an
- * edge that has aged past this window settles from snapshot state alone.
- */
 const SNAPSHOT_IDLE_DELEGATION_SETTLE_MS = 60_000;
 
-/**
- * Narrow a remote `thread.event` SSE payload into the executor's inner
- * `{ type, payload }` frame record; null for anything else on the wire.
- */
+// Narrow a remote `thread.event` SSE payload into the executor's inner
 function parseThreadEventFrame(
   payload: Record<string, unknown>,
 ): { type: string; payload: Record<string, unknown> } | null {
@@ -93,10 +65,7 @@ function parseThreadEventFrame(
   };
 }
 
-/**
- * Map a remote turn's terminal status onto the local delegation verdict.
- * Unmapped values (e.g. codex `in_progress`) settle nothing.
- */
+// Map a remote turn's terminal status onto the local delegation verdict.
 function mapTerminalTurnStatus(raw: string | undefined): RemoteDelegationStatus | null {
   switch (raw) {
     case "completed":
@@ -133,16 +102,12 @@ function snapshotTimeoutMs(): number {
 }
 
 function reconnectBackoffMs(idx: number): number {
-  // Test seams override the ladder so reconnect-heavy scenarios do not burn
-  // real seconds per retry under CI load.
   const raw = Number(process.env.CONFLUX_FEDERATION_RECONNECT_BACKOFF_MS);
   if (Number.isFinite(raw) && raw > 0) return raw;
   return RECONNECT_BACKOFF_MS[Math.min(idx, RECONNECT_BACKOFF_MS.length - 1)];
 }
 
 function snapshotIdleDelegationSettleMs(): number {
-  // Test seam: keeps the premature-settle guard while letting reconnect-heal
-  // scenarios run in sub-second time.
   const raw = Number(process.env.CONFLUX_FEDERATION_DELEGATION_IDLE_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : SNAPSHOT_IDLE_DELEGATION_SETTLE_MS;
 }
@@ -158,7 +123,6 @@ interface NodeSession {
   nodeId: string;
   baseUrl: string;
   hostname: string;
-  /** Manual peers can be un-configured; auto-discovered ones cannot. */
   origin: "manual" | "tailscale";
   secret: string;
   threads: Map<string, AgentThread>;
@@ -166,50 +130,16 @@ interface NodeSession {
   abort: AbortController | null;
   reconnectTimer: NodeJS.Timeout | null;
   backoffIdx: number;
-  /**
-   * Sender event-bus seq covered by the last authoritative snapshot (0 = no
-   * seq yet, e.g. an older sender). Ordering is anchored to the sender's own
-   * sequence, so cross-machine clock skew cannot reorder anything.
-   */
   appliedSeq: number;
-  /**
-   * SSE frames buffered while an authoritative snapshot is still in flight.
-   * Snapshot fetch and SSE subscription start in parallel; events that win
-   * the race must not be lost to a (possibly older) snapshot replace.
-   */
   pendingFrames: string[];
-  /** True once a snapshot has installed; frames then apply directly. */
   snapshotInstalled: boolean;
-  /** Set when the buffer overflowed; the next install triggers a resync. */
   framesDropped: boolean;
-  /**
-   * Monotonic snapshot attempt counter: only the newest in-flight attempt
-   * may install. A superseded response discards itself instead of wiping
-   * entries a newer install already replayed.
-   */
   snapshotAttempt: number;
-  /** Snapshot-only retry timer used while the SSE stream stays healthy. */
   snapshotRetryTimer: NodeJS.Timeout | null;
-  /** Consecutive snapshot failures; the full reconnect takes over at the cap. */
   snapshotFailures: number;
-  /**
-   * True while the offline announcement for this node has already been
-   * broadcast: repeated reconnect failures must not re-spam identical
-   * `remote_disconnected` / lock events. Reset on the next successful connect.
-   */
   disconnectAnnounced: boolean;
 }
 
-/**
- * Aggregates remote Conflux nodes discovered on the Tailnet / LAN:
- * - one SSE subscription per node (`/api/federation/events`) with exponential
- *   backoff reconnect;
- * - remote threads exposed under conflict-free `remote::<node>::<thread>` ids
- *   while keeping `remote_node_id` / `remote_thread_id` for transparent proxying;
- * - end-to-end lock sync: remote `session.lock_changed` flips the local UI lock
- *   immediately; a dropped SSE stream puts every thread of that node into a
- *   protective `remote_disconnected` lock until the snapshot recovers.
- */
 export class FederationAggregator {
   readonly db: DB;
   private readonly opts: FederationAggregatorOptions;
@@ -234,8 +164,6 @@ export class FederationAggregator {
     this.prober = new PeerProber({
       manualPeers: () => getFederationSettings(this.db).manual_peers,
       detector: this.opts.detector ?? null,
-      // Both flags are re-read from settings every round so config changes
-      // apply without restarting the aggregator.
       autoDiscovery: () => getFederationSettings(this.db).auto_discovery,
       authHeaders: () => this.authHeaders(),
       intervalMs: this.opts.probeIntervalMs,
@@ -258,7 +186,7 @@ export class FederationAggregator {
     this.sessions.clear();
   }
 
-  /** Restart peer probing cleanly after settings and DB state are wiped. */
+  // Restart peer probing cleanly after settings and DB state are wiped.
   restart(): void {
     this.stop();
     this.stopped = false;
@@ -270,7 +198,7 @@ export class FederationAggregator {
     this.prober?.refreshNow();
   }
 
-  /** Drop manual-peer sessions whose base URL was removed from settings. */
+  // Drop manual-peer sessions whose base URL was removed from settings.
   private pruneRemovedPeers(): void {
     const keep = new Set(getFederationSettings(this.db).manual_peers.map((p) => p.trim().replace(/\/+$/, "")));
     for (const [nodeId, session] of [...this.sessions.entries()]) {
@@ -341,15 +269,7 @@ export class FederationAggregator {
     this.attachNode(session);
   }
 
-  /**
-   * Subscribe first, snapshot second — on first connect and on every
-   * reconnect. With the SSE stream confirmed before the snapshot is read, an
-   * event newer than that snapshot is guaranteed to arrive (buffered while
-   * the fetch is in flight, or live after the install). The reverse order
-   * has an uncovered gap: an event emitted between the snapshot read and the
-   * later subscription is never delivered, and a session that stays online
-   * has no state transition left for the sweep to re-announce it.
-   */
+  // Subscribe first, snapshot second — on first connect and on every
   private attachNode(session: NodeSession): void {
     void this.consumeEvents(session, {
       onSubscribed: () => {
@@ -364,12 +284,7 @@ export class FederationAggregator {
     });
   }
 
-  /**
-   * A failed snapshot no longer tears down a healthy SSE stream: frames keep
-   * buffering and only the snapshot is refetched with backoff. The full
-   * reconnect ladder is reserved for a stream that died too, or for snapshot
-   * failures persistent enough that the cached view can no longer be trusted.
-   */
+  // A failed snapshot no longer tears down a healthy SSE stream: frames keep
   private handleSnapshotFailure(session: NodeSession): void {
     if (this.stopped) return;
     if (!session.connected || session.abort?.signal.aborted) {
@@ -398,12 +313,7 @@ export class FederationAggregator {
     session.snapshotRetryTimer.unref?.();
   }
 
-  /**
-   * One healthy peer contact resets both failure-tracking flags: the offline
-   * announcement dedup AND the snapshot-retry budget (a budget left at the
-   * escalation cap by a previous cycle would tear down every later stream on
-   * its first transient snapshot failure).
-   */
+  // One healthy peer contact resets both failure-tracking flags: the offline
   private markSessionHealthy(session: NodeSession): void {
     session.connected = true;
     session.disconnectAnnounced = false;
@@ -431,26 +341,18 @@ export class FederationAggregator {
     const session = this.sessions.get(nodeId);
     if (!session) return;
     if (!session.connected && session.threads.size === 0) {
-      // Nothing cached to protect or announce, but the node must still be
-      // retried — a stream that keeps failing before its first success
-      // would otherwise strand the session silently.
       this.scheduleReconnect(session);
       return;
     }
     logger.info({ nodeId, reason }, "federation node disconnected");
     session.connected = false;
     if (session.disconnectAnnounced) {
-      // Already offline in the UI: repeated reconnect failures must not
-      // re-broadcast identical protective locks and node events every cycle.
       this.teardownSession(session);
       this.scheduleReconnect(session);
       return;
     }
     session.disconnectAnnounced = true;
     this.teardownSession(session);
-    // The sender owns the online verdict; once its connection drops, its
-    // threads leave the online set immediately — details stay browsable and
-    // a protective lock keeps writes blocked instead of racing a ghost.
     const now = new Date().toISOString();
     for (const thread of session.threads.values()) {
       thread.live = false;
@@ -498,8 +400,6 @@ export class FederationAggregator {
       ...(lock ? { lock } : {}),
       remote_node_id: session.nodeId,
       remote_thread_id: thread.id,
-      // Remote Mica pane IDs belong to the origin machine and must never
-      // collide with or control panes on this host.
       mica_pane_id: null,
       project_id: null,
       project_name: null,
@@ -507,22 +407,13 @@ export class FederationAggregator {
     };
   }
 
-  /**
-   * Terminalize the local pending remote delegation edges of one remote
-   * worker (`remote::<node>::<thread>`), and buffer the verdict when the edge
-   * row does not exist yet — the remote turn can settle before
-   * `recordRemoteDelegationEdge` inserts it. Transient disconnects never
-   * route through here: `markNodeDisconnected` alone must not fail a
-   * still-running remote worker that will resync cleanly on reconnect.
-   */
+  // Terminalize the local pending remote delegation edges of one remote
   private terminalizeRemoteDelegation(
     namespacedThreadId: string,
     status: RemoteDelegationStatus,
     reply: string | null,
   ): void {
     if (this.stopped || !this.db.open) return;
-    // Codex/ACP terminal frames carry no summary: fall back to the worker's
-    // own closing text streamed just before the frame.
     const effectiveReply = reply ?? this.takeRemoteAgentText(namespacedThreadId);
     const settled = terminalizeRemoteDelegationMessages(this.db, namespacedThreadId, {
       status,
@@ -535,8 +426,6 @@ export class FederationAggregator {
       );
       return;
     }
-    // Keep the first verdict: the `thread.event` result frame carries the
-    // worker's summary text, the `turn_finished` echo that follows does not.
     if (this.remoteDelegationVerdicts.has(namespacedThreadId)) return;
     const now = Date.now();
     for (const [key, verdict] of this.remoteDelegationVerdicts) {
@@ -558,7 +447,7 @@ export class FederationAggregator {
     });
   }
 
-  /** Track the last complete agent text a remote worker streamed (delegation reply fallback). */
+  // Track the last complete agent text a remote worker streamed (delegation reply fallback).
   private trackRemoteAgentText(
     namespacedThreadId: string,
     payload: Record<string, unknown>,
@@ -582,13 +471,7 @@ export class FederationAggregator {
     return text;
   }
 
-  /**
-   * Consume the buffered terminal verdict for a brand-new remote delegation
-   * edge. Remote dispatch always creates a fresh worker thread, so any verdict
-   * buffered for that id belongs to this delegation's own lifecycle — even an
-   * aged one applies rather than stranding the fresh edge as pending (the TTL
-   * only prunes the buffer, never the consumed verdict).
-   */
+  // Consume the buffered terminal verdict for a brand-new remote delegation
   takeRemoteDelegationVerdict(
     namespacedThreadId: string,
   ): { status: RemoteDelegationStatus; reply: string | null } | null {
@@ -598,13 +481,7 @@ export class FederationAggregator {
     return { status: verdict.status, reply: verdict.reply };
   }
 
-  /**
-   * Terminal status frames a remote worker emits at turn end (verified against
-   * the executor's wire shapes): codex `{phase:"turn_completed", turnStatus}`,
-   * claude/ACP result frames `{status, result?, error?}` (no `phase`), and the
-   * executor's own `submit_failed` error frame. Retryable error frames carry
-   * no `status` field and never match.
-   */
+  // Terminal status frames a remote worker emits at turn end (verified against
   private maybeTerminalizeFromThreadEvent(
     namespacedThreadId: string,
     payload: Record<string, unknown>,
@@ -630,15 +507,7 @@ export class FederationAggregator {
     this.terminalizeRemoteDelegation(namespacedThreadId, status, reply);
   }
 
-  /**
-   * Settle pending remote delegation edges from a remote `thread.updated`
-   * upsert. Explicit lifecycle actions carry the authoritative outcome
-   * (`turn_finished.state`, `stopped`, `process_exited`); any other upsert
-   * only counts an active-to-terminal state transition on a thread that was
-   * really mid-turn (`active_turn_id` set), so the initial `started`/`idle`
-   * event of a brand-new remote worker — whose initial prompt has not been
-   * claimed yet — can never settle its edge prematurely.
-   */
+  // Settle pending remote delegation edges from a remote `thread.updated`
   private maybeTerminalizeFromThreadUpsert(
     namespacedThreadId: string,
     action: unknown,
@@ -659,26 +528,15 @@ export class FederationAggregator {
       return;
     }
     if (action === "process_exited") {
-      // The executor settles an in-flight run as failed when the provider
-      // process dies unexpectedly.
       this.terminalizeRemoteDelegation(namespacedThreadId, "failed", "远程会话进程意外退出");
       return;
     }
     if (action === "stopped") {
-      // A user/orchestrator stop settles the in-flight run as interrupted.
       this.terminalizeRemoteDelegation(namespacedThreadId, "cancelled", null);
       return;
     }
     const wasRunningTurn = prev?.state === "running" && prev.active_turn_id != null;
     if (!wasRunningTurn || next.active_turn_id != null) return;
-    // The create-response cache write can be NEWER than an SSE frame still in
-    // flight: `createRemoteThread` caches the post-`turn_started` row while
-    // the older `started` (idle, no active turn) frame lands afterwards.
-    // Never read an active-to-terminal "transition" out of an object that is
-    // not strictly newer than the cache already holds — both timestamps come
-    // from the same sender, so the comparison is skew-free, and a genuine
-    // turn end always also emits an explicit `turn_finished` that settles the
-    // edge even when this guard skips a same-millisecond upsert.
     const prevUpdated = Date.parse(prev!.updated_at ?? "");
     const nextUpdated = Date.parse(next.updated_at ?? "");
     if (!Number.isFinite(prevUpdated) || !Number.isFinite(nextUpdated) || nextUpdated <= prevUpdated) {
@@ -693,15 +551,7 @@ export class FederationAggregator {
     }
   }
 
-  /**
-   * Snapshot reconciliation: after installing an authoritative thread
-   * snapshot, settle pending remote delegation edges whose completion events
-   * were missed while disconnected. A target absent from the peer's online
-   * export was deleted or stopped while we were away; `stopped`/`error`
-   * states map directly; an `idle` target settles only once the edge has aged
-   * past the initial-claim window, so a freshly spawned worker is never
-   * settled before its prompt runs.
-   */
+  // Snapshot reconciliation: after installing an authoritative thread
   private reconcileRemoteDelegationSnapshot(
     session: NodeSession,
     nextThreads: Map<string, AgentThread>,
@@ -740,8 +590,6 @@ export class FederationAggregator {
   }
 
   private async syncThreadSnapshot(session: NodeSession): Promise<boolean> {
-    // A fresh authoritative snapshot is in flight: frames arriving meanwhile
-    // must buffer, never apply against a soon-to-be-replaced cache.
     const attempt = ++session.snapshotAttempt;
     session.snapshotInstalled = false;
     try {
@@ -757,15 +605,7 @@ export class FederationAggregator {
         return false;
       }
       const body = (await res.json()) as { threads?: AgentThread[]; seq?: unknown };
-      // A newer attempt started (reconnect churn can overlap fetches): this
-      // response is stale and must not install — replacing the cache now
-      // would wipe entries the newer attempt already replayed, with an
-      // already-drained buffer left to save them.
       if (attempt !== session.snapshotAttempt) return true;
-      // The stream this snapshot raced against was torn down mid-flight
-      // (overflow, eof, persistent snapshot failures): installing would flip
-      // a dead session back to "connected", strip protective locks, and reset
-      // the offline announcement. The pending reconnect owns the recovery.
       if (!session.abort || session.abort.signal.aborted) return false;
       logger.info(
         { nodeId: session.nodeId, threads: body.threads?.length ?? 0, seq: body.seq ?? 0, attempt },
@@ -775,17 +615,11 @@ export class FederationAggregator {
       for (const thread of body.threads ?? []) {
         nextThreads.set(thread.id, this.toRemoteThread(session, thread));
       }
-      // Authoritative replace: entries the peer no longer exports are gone,
-      // and the sender's event seq becomes the ordering anchor — a delayed
-      // event carrying a seq at or below this is rejected regardless of any
-      // clock skew between the two machines.
       session.threads = nextThreads;
       if (typeof body.seq === "number" && body.seq > 0) {
         session.appliedSeq = body.seq;
       }
       session.snapshotInstalled = true;
-      // The peer answered authoritatively: clear the slow-snapshot retry
-      // state so the next failure starts a fresh, bounded cycle.
       this.markSessionHealthy(session);
       publishLiveEvent({ type: "federation.updated", payload: { action: "node_synced", node_id: session.nodeId } });
       for (const thread of nextThreads.values()) {
@@ -795,22 +629,12 @@ export class FederationAggregator {
           payload: { action: "remote_synced", thread },
         });
       }
-      // Replay whatever won the race against this snapshot: frames newer
-      // than the anchor overlay it, older ones are rejected in the handler.
       const backlog = session.pendingFrames.splice(0);
       for (const frame of backlog) {
         this.handleRemoteFrame(session, frame);
       }
-      // Heal delegation edges whose completion events were missed while
-      // disconnected: the replay above already settled what it could, so only
-      // genuinely-still-pending edges settle from authoritative state.
       this.reconcileRemoteDelegationSnapshot(session, nextThreads);
       if (session.framesDropped) {
-        // The buffer overflowed while this snapshot was in flight, so the
-        // replay may have holes. Re-read the authoritative snapshot instead
-        // of trusting a lossy reorder — and a failed re-read must enter the
-        // same retry ladder, or the session would sit "connected" forever
-        // with every subsequent frame silently buffering and dropping.
         session.framesDropped = false;
         void this.syncThreadSnapshot(session).then((ok) => {
           if (!ok) this.handleSnapshotFailure(session);
@@ -838,10 +662,6 @@ export class FederationAggregator {
     session.abort?.abort();
     const abort = new AbortController();
     session.abort = abort;
-    // The handshake gets a clearable timer: it must stop counting the moment
-    // response headers arrive. An AbortSignal.timeout attached to the fetch
-    // stays armed for the whole body and would kill healthy, long-lived SSE
-    // streams (keepalive pings included) at the deadline.
     const handshake = new AbortController();
     const handshakeTimer = setTimeout(
       () => handshake.abort(new Error("federation sse handshake timeout")),
@@ -868,9 +688,6 @@ export class FederationAggregator {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         if (Buffer.byteLength(buffer, "utf8") > maxSseBufferBytes()) {
-          // A peer streaming bytes without a frame terminator must never grow
-          // the read buffer unboundedly: abort, protect, and let the reconnect
-          // ladder resync from the authoritative snapshot.
           this.markNodeDisconnected(session.nodeId, "sse frame overflow");
           return;
         }
@@ -882,7 +699,6 @@ export class FederationAggregator {
           sep = buffer.indexOf("\n\n");
         }
       }
-      // Clean EOF: treat as a disconnect and retry.
       this.markNodeDisconnected(session.nodeId, "sse eof");
     } catch (err) {
       clearTimeout(handshakeTimer);
@@ -902,10 +718,6 @@ export class FederationAggregator {
 
   private handleRemoteFrame(session: NodeSession, frame: string): void {
     if (!session.snapshotInstalled) {
-      // Snapshot fetch and SSE subscription race on connect (and on every
-      // reconnect): an event that arrives first must survive the possibly
-      // older snapshot replace, so it buffers until the snapshot installs
-      // and then replays against the anchor seq.
       session.pendingFrames.push(frame);
       if (session.pendingFrames.length > PENDING_FRAMES_LIMIT) {
         session.pendingFrames.shift();
@@ -931,16 +743,8 @@ export class FederationAggregator {
     const rawThreadId = typeof envelope.thread_id === "string" ? envelope.thread_id : null;
     switch (envelope.type) {
       case "thread.updated": {
-        // Removal actions (explicit close, deletion, dismiss, archive, TTL
-        // sweep) carry only the thread id or a dead payload; dropping an
-        // already-absent entry is a harmless no-op, so duplicates and late
-        // deliveries stay idempotent. The same seq anchor as upserts applies:
-        // a removal older than the installed snapshot must not delete an
-        // entry the snapshot still exports.
         const action = envelope.payload?.action;
         if (action === "delegation_cancelled") {
-          // The peer's cancel_delegation carries only ids (no thread object)
-          // but is an authoritative lifecycle end for a delegated worker.
           if (!rawThreadId || rawThreadId.startsWith("remote::")) return;
           if (
             typeof envelope?.id === "number" &&
@@ -972,10 +776,6 @@ export class FederationAggregator {
             return;
           }
           if (action === "deleted" || action === "dismissed" || action === "archived") {
-            // Hard removals end any delegation to that worker — keyed off the
-            // frame itself (not the local cache, which an earlier offline
-            // upsert may already have evicted) and idempotent. Presence flaps
-            // (offline/presence_offline) deliberately settle nothing.
             this.terminalizeRemoteDelegation(
               remoteThreadId(session.nodeId, rawThreadId),
               "cancelled",
@@ -985,11 +785,6 @@ export class FederationAggregator {
           const removed = session.threads.get(rawThreadId);
           if (!removed) return;
           if ((action === "offline" || action === "presence_offline") && removed.imported_at) {
-            // Explicitly imported sessions are curated content: an offline
-            // transition flips their liveness instead of evicting them (same
-            // exemption as the upsert path below and the sender's presence
-            // sweep). Dismiss / archive / delete still remove them — those
-            // actions drop the thread from the peer's export set for good.
             const updated = { ...removed, live: false };
             session.threads.set(rawThreadId, updated);
             if (typeof envelope?.id === "number" && envelope.id > session.appliedSeq) {
@@ -1012,8 +807,6 @@ export class FederationAggregator {
         }
         const thread = envelope.payload?.thread as AgentThread | undefined;
         if (!thread?.id) return;
-        // Ignore threads that already carry a remote namespace: a node must
-        // never re-broadcast another node's threads (loop prevention).
         if (thread.id.startsWith("remote::")) return;
         const prev = session.threads.get(thread.id);
         if (
@@ -1022,18 +815,9 @@ export class FederationAggregator {
           session.appliedSeq > 0 &&
           envelope.id <= session.appliedSeq
         ) {
-          // A thread missing from the last authoritative snapshot may only
-          // re-enter via an event newer than that snapshot's seq; anything
-          // older is a delayed delivery that would resurrect an entry the
-          // peer already removed.
           return;
         }
         const next = this.toRemoteThread(session, thread);
-        // Explicit lifecycle ends settle pending delegation edges even when
-        // the payload's liveness flag routes the frame into the removal path
-        // below (a stopped or exited process arrives with live=false). The
-        // same seq anchor as the removal path applies: a frame older than the
-        // installed snapshot must not settle an edge the snapshot supersedes.
         const staleVsSnapshot =
           typeof envelope?.id === "number" &&
           session.appliedSeq > 0 &&
@@ -1056,24 +840,16 @@ export class FederationAggregator {
             "terminal upsert older than the installed snapshot skipped",
           );
         }
-        // Archived or offline payloads describe a thread that left the peer's
-        // export set — cache the departure as a removal instead of retaining
-        // a ghost. Explicitly imported sessions are exempt from the offline
-        // rule: the peer keeps exporting them (curated content), and an
-        // import is usually offline yet must stay browsable remotely.
         if (
           action !== "remote_disconnected" &&
           action !== "imported" &&
           action !== "archive_imported" &&
           (thread.archived === true || (thread.live === false && !thread.imported_at))
         ) {
-          // Same staleness anchor as the terminalize branch above.
           if (staleVsSnapshot) return;
           if (!prev) return;
           session.threads.delete(thread.id);
           if (thread.archived === true) {
-            // An archived payload leaves the export set for good — same
-            // terminal treatment as the explicit `archived` action above.
             this.terminalizeRemoteDelegation(prev.id, "cancelled", null);
           }
           publishLiveEvent({
@@ -1083,8 +859,6 @@ export class FederationAggregator {
           });
           return;
         }
-        // Event ordering vs lock_changed is not guaranteed; never let a
-        // lock-less update snapshot erase a fresher lock verdict.
         if (!next.lock && prev?.lock) next.lock = prev.lock;
         session.threads.set(thread.id, next);
         publishLiveEvent({
@@ -1251,15 +1025,11 @@ export class FederationAggregator {
           ...(body.lock ? { lock: body.lock } : {}),
         };
       }
-      // The remote returns its LOCAL thread shape; rewrap it into the
-      // remote:: namespace so the frontend can route/jump to it correctly.
       const rawThread = body.thread ?? resolved.thread;
       const localId =
         body.thread?.id ?? parseRemoteThreadId(id)?.thread_id ?? rawThread.id;
       const remoteThread = this.toRemoteThread(resolved.session, { ...rawThread, id: localId });
       if (body.thread?.id) {
-        // A worktree_fork created a brand-new remote thread: cache it under
-        // its own id so it shows up in the aggregated list immediately.
         resolved.session.threads.set(body.thread.id, remoteThread);
       }
       return {
@@ -1395,7 +1165,7 @@ export class FederationAggregator {
     }
   }
 
-  /** Browse the peer's archived CLI sessions (loopback console proxy). */
+  // Browse the peer's archived CLI sessions (loopback console proxy).
   async fetchRemoteArchive(
     nodeId: string,
     queryString: string,
@@ -1422,7 +1192,6 @@ export class FederationAggregator {
       return {
         ok: true,
         sessions: Array.isArray(body.sessions) ? body.sessions : [],
-        // Peers on older builds omit the flag; treat missing as "complete".
         has_more: body.has_more === true,
       };
     } catch (err) {
@@ -1434,11 +1203,7 @@ export class FederationAggregator {
     }
   }
 
-  /**
-   * Import an archived session ON the peer, then cache the returned thread
-   * locally under the remote:: namespace (imported_at preserved) so it shows
-   * up in this console's remote workspace immediately.
-   */
+  // Import an archived session ON the peer, then cache the returned thread
   async importRemoteArchivedSession(
     nodeId: string,
     input: { runtime: RuntimeId; external_session_id: string; ensure_project?: boolean },
@@ -1480,8 +1245,6 @@ export class FederationAggregator {
         rawThread.id.length === 0 ||
         rawThread.id.startsWith("remote::")
       ) {
-        // A misbehaving peer returning an already-namespaced (or malformed) id
-        // must never poison the local cache with a double-namespaced key.
         return { ok: false, status: 502, message: "Invalid remote thread payload from peer" };
       }
       const remoteThread = this.toRemoteThread(session, rawThread);
@@ -1534,9 +1297,6 @@ export class FederationAggregator {
         isJson: true,
       };
     }
-    // Defense-in-depth: never forward path-confinement-unsafe `path` query
-    // values to the peer — its own guard should be the last line of defense,
-    // not the only one (older peer builds may lack it entirely).
     const rawQs = input.queryString ?? "";
     const forwardedPathParams = new URLSearchParams(
       rawQs.startsWith("?") ? rawQs.slice(1) : rawQs,
@@ -1561,7 +1321,6 @@ export class FederationAggregator {
     const upperMethod = input.method.toUpperCase();
     const cleanSubPath = input.subPath.replace(/\/+$/, "");
     if (!session.connected) {
-      // Disconnected remote threads stay viewable in read-only mode via cached metadata.
       if (upperMethod === "GET" && cleanSubPath === "") {
         const cached = session.threads.get(parsed.thread_id);
         if (cached) {
@@ -1631,7 +1390,6 @@ export class FederationAggregator {
           parsed.thread_id,
           session.hostname,
         );
-        // Keep local thread cache fresh after remote mutations or deletions.
         if (res.ok && upperMethod === "DELETE" && cleanSubPath === "") {
           session.threads.delete(parsed.thread_id);
           publishLiveEvent({

@@ -11,10 +11,7 @@ import type {
 import { api, THREAD_EVENTS_PAGE_SIZE } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
 
-/**
- * Warm React Query caches for a thread before the user finishes clicking it
- * (triggered on sidebar hover / pointerdown and background warm-up).
- */
+// Warm React Query caches for a thread before the user finishes clicking it
 export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
   void qc.prefetchQuery({
     queryKey: ["thread-detail", thread.id],
@@ -36,30 +33,15 @@ export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
   }
 }
 
-/** Newest-event cap for one thread's cached timeline: the REST page is 500, and
- *  incremental appends must never grow the client window without bound. */
 const MAX_CACHED_THREAD_EVENTS = 1000;
-/**
- * Pages consumed per fetch: a full page means the outage backlog may hold more,
- * so the fetch pages forward instead of leaving a silent gap; whatever still
- * remains arrives on the next invalidation or the safety-net poll.
- */
 const MAX_THREAD_EVENTS_PAGES_PER_FETCH = 4;
 
-/**
- * Monotonic incremental merge for thread event pages: appends only events the
- * cache does not already hold (seq-deduped, ascending) and trims the oldest
- * head beyond the cap, keeping a contiguous seq window exactly like the
- * server-side `after` pagination. Pure: returns the same reference when the
- * incoming page changes nothing.
- */
+// Monotonic incremental merge for thread event pages: appends only events the
 export function mergeThreadEventsPage(current: ThreadEvent[], incoming: ThreadEvent[]): ThreadEvent[] {
   if (incoming.length === 0) return current;
   const seen = new Set(current.map((e) => e.seq));
   const merged = current.slice();
   for (const ev of incoming) {
-    // Tolerate a malformed element (proxy garbage) instead of throwing from
-    // inside a setQueryData-style updater.
     if (!ev || typeof ev.seq !== "number") continue;
     if (seen.has(ev.seq)) continue;
     seen.add(ev.seq);
@@ -69,15 +51,7 @@ export function mergeThreadEventsPage(current: ThreadEvent[], incoming: ThreadEv
   return merged.length > MAX_CACHED_THREAD_EVENTS ? merged.slice(-MAX_CACHED_THREAD_EVENTS) : merged;
 }
 
-/**
- * Incremental `thread-events` query function: when the cache already holds a
- * page for the thread, fetch only `after` its newest seq and merge, instead of
- * re-reading the full window on every SSE invalidation. A cold cache (first
- * load, cleared after a delete/reset) naturally performs the full `after=0`
- * fetch; the query key scopes the lookup to exactly one thread. A full page
- * pages forward (bounded) so a long outage backlog cannot leave a silent gap
- * in the middle of the timeline.
- */
+// Incremental `thread-events` query function: when the cache already holds a
 export async function fetchThreadEvents(
   qc: QueryClient,
   threadId: string,
@@ -89,8 +63,6 @@ export async function fetchThreadEvents(
   for (let page = 0; page < MAX_THREAD_EVENTS_PAGES_PER_FETCH; page++) {
     const resp = await api.listThreadEvents(threadId, after);
     if (!resp || !Array.isArray(resp.events)) {
-      // Anomalous body: keep the established passthrough semantics for the
-      // first page; once a page has merged, keep the merged view over nulling.
       return merged ? { events } : resp;
     }
     if (resp.events.length === 0) break;
@@ -101,16 +73,10 @@ export async function fetchThreadEvents(
     after = newest;
     if (resp.events.length < THREAD_EVENTS_PAGE_SIZE) break;
   }
-  // An empty page must never wipe the visible timeline: the cached reference
-  // (or the cold empty page) passes through; merged pages return the window.
   return { events };
 }
 
-/**
- * Use slow safety-net polling while `/live/events` SSE is connected (updates
- * arrive incrementally over SSE), and automatically tighten back to fast
- * fallback intervals if SSE disconnects.
- */
+// Use slow safety-net polling while `/live/events` SSE is connected (updates
 function useAdaptiveRefetchInterval(sseConnectedMs: number, fallbackMs: number): number {
   const connected = useLiveEventsConnected();
   return connected ? sseConnectedMs : fallbackMs;
@@ -121,7 +87,6 @@ export function useWorkspaceTree() {
   return useQuery({
     queryKey: ["workspace-tree"],
     queryFn: api.getWorkspaceTree,
-    // SSE invalidations keep this fresh; remounts within the window reuse cache.
     staleTime: 5_000,
     refetchInterval,
   });
@@ -211,12 +176,7 @@ export function useThreadGitDiff(
   });
 }
 
-/**
- * Poll decision for PR detail queries: no polling without live interest
- * (`poll: false` — PR popover / review pane closed and no linked PR); stop
- * once the server reports gh is unavailable (every further round-trip would
- * just re-confirm it) and while the tab is hidden; otherwise poll each minute.
- */
+// Poll decision for PR detail queries: no polling without live interest
 export function prDetailRefetchInterval(
   data: { gh_available?: boolean } | undefined,
   docHidden: boolean,
@@ -228,15 +188,7 @@ export function prDetailRefetchInterval(
   return 60_000;
 }
 
-/**
- * PR detail (checks, comments, state) for the active thread. One fetch keeps
- * the topbar PR badge working (it also lets the server associate a
- * branch-opened PR with the thread); the 60s polling behind it only runs
- * while there is live interest — the PR popover / review pane open or the
- * thread already carrying a PR — and always stops when the server reports
- * `gh_available: false` or the tab is hidden. `enabled: false` silences the
- * query entirely.
- */
+// PR detail (checks, comments, state) for the active thread. One fetch keeps
 export function useThreadPrDetail(
   threadId: string | null,
   opts: { enabled?: boolean; poll?: boolean } = {},
@@ -290,7 +242,6 @@ export function useMicaStatus(enabled = true) {
     enabled,
     staleTime: 10_000,
     refetchInterval,
-    // A missing/uninstalled Mica is a normal state, not a query failure.
     retry: false,
   });
 }
@@ -309,11 +260,7 @@ export function useMicaDomains(enabled = true) {
 
 const MAX_LIVE_SCREEN_CHARS = 256 * 1024;
 
-/**
- * Pure frame reducer for `mica-mux` v2 screen frames:
- * - `full` replaces the visible buffer (initial frame, TUI redraw, clear screen),
- * - `append` appends line-aligned log output while bounding total display memory.
- */
+// Pure frame reducer for `mica-mux` v2 screen frames:
 export function applyMicaScreenFrame(prevText: string, frame: MicaScreenFrame): string {
   if (frame.mode === "full") {
     return frame.text.length > MAX_LIVE_SCREEN_CHARS
@@ -350,12 +297,7 @@ const INITIAL_LIVE_SCREEN: MicaLiveScreenState = {
   connected: false,
 };
 
-/**
- * Visibility-scoped SSE hook for live plain-text Mica screen streaming.
- * Opens `/threads/:id/mica/screen/stream` ONLY when the Mica peek tab is active,
- * the document is visible, and the server reports `mux_v2` transport; closing
- * the EventSource immediately triggers `pane.unsubscribe_screen` upstream.
- */
+// Visibility-scoped SSE hook for live plain-text Mica screen streaming.
 export function useMicaScreenStream(
   threadId: string | null,
   paneId: number | null,
@@ -487,7 +429,6 @@ export function useThreadTranscript(threadId: string | null, enabled: boolean) {
     queryKey: ["thread-transcript", threadId],
     queryFn: () => api.getThreadTranscript(threadId!),
     enabled: Boolean(threadId) && enabled,
-    // Deltas arrive over SSE and are merged into the cache; no blind polling.
     refetchInterval: false,
     staleTime: Infinity,
   });
@@ -550,7 +491,7 @@ export function usePluginInventory(enabled = true) {
   });
 }
 
-/** Masked settings view for one plugin (secret values never leave the server). */
+// Masked settings view for one plugin (secret values never leave the server).
 export function usePluginSettings(pluginId: string | null) {
   return useQuery({
     queryKey: ["plugin-settings", pluginId],
@@ -637,10 +578,7 @@ export function useDecideToolApproval() {
   });
 }
 
-/**
- * Context-window usage, cost and rate limits. Live updates arrive as streamed
- * frames that patch this cache directly; polling is only the SSE-outage fallback.
- */
+// Context-window usage, cost and rate limits. Live updates arrive as streamed
 export function useThreadContextUsage(threadId: string | null, enabled = true) {
   const connected = useLiveEventsConnected();
   return useQuery({
@@ -652,10 +590,7 @@ export function useThreadContextUsage(threadId: string | null, enabled = true) {
   });
 }
 
-/**
- * Account summary and plan rate limits of the live session. Polled only while
- * the account panel is open; the usage popover's own refresh button covers the rest.
- */
+// Account summary and plan rate limits of the live session. Polled only while
 export function useThreadAccount(threadId: string | null, enabled = true, active = false) {
   return useQuery({
     queryKey: ["thread-account", threadId],
@@ -667,10 +602,7 @@ export function useThreadAccount(threadId: string | null, enabled = true, active
   });
 }
 
-/**
- * Runtime MCP server states of a live session. Refreshed over SSE after a
- * reconnect/toggle, and polled only while the panel is actually open.
- */
+// Runtime MCP server states of a live session. Refreshed over SSE after a
 export function useThreadRuntimeMcp(threadId: string | null, enabled = true, active = false) {
   return useQuery({
     queryKey: ["thread-mcp-servers", threadId],
@@ -691,7 +623,7 @@ export function useThreadCommands(threadId: string | null, enabled = true) {
   });
 }
 
-/** Lightweight views contributed by enabled executable plugins. */
+// Lightweight views contributed by enabled executable plugins.
 export function usePluginViews(enabled = true) {
   return useQuery({
     queryKey: ["plugin-views"],
@@ -702,7 +634,7 @@ export function usePluginViews(enabled = true) {
   });
 }
 
-/** Declarative view model for one plugin panel (re-rendered on demand). */
+// Declarative view model for one plugin panel (re-rendered on demand).
 export function usePluginViewModel(
   key: { pluginId: string; viewId: string; workdir?: string | null } | null,
   enabled = true,
