@@ -1,6 +1,6 @@
 # Conflux
 
-> Local-first multi-agent coding workspace unifying Claude Code (Claude Agent SDK), Codex CLI (app-server), and Antigravity (ACP) sessions via MCP Peer Mesh (9 built-in tools + dynamic plugin tools), isolated Plugin & ToolRegistry system (`@conflux/plugin-sdk`), Local Skill Manager, Mica external terminal bridge, and LAN/Tailscale federation. Zero external database, message broker, or hosted control plane.
+> Local-first multi-agent coding workspace unifying Claude Code (Claude Agent SDK), Codex CLI (app-server, native `$skill`), and Antigravity (ACP, `AGY CLI`/`App`/`IDE` discovery) sessions via MCP Peer Mesh (9 built-in tools + dynamic plugin tools), disclosure-gated Plugin & ToolRegistry system (`@conflux/plugin-sdk`), pure-directory workspaces with 3-source curation, Local Skill Manager, Mica external terminal bridge, and 1:1 LAN/Tailscale federation. Zero external database, message broker, or hosted control plane.
 
 ## Website & Documentation (Chinese / Default)
 

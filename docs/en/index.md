@@ -23,15 +23,15 @@ features:
   - title: Multi-Runtime Discovery & Native SDK Parity
     details: Full native protocol parity across Claude Agent SDK, Codex app-server, and Antigravity ACP — live model discovery/switching, background tasks & subagents, dynamic MCP/OAuth, native session ops, and Codex code review.
   - title: Unified Workbench, Git & PR Review
-    details: Manage direct, Git worktree, or PR-checkout threads alongside external sessions. Queue inline diff annotations, browse repository PRs, manage local Skills, use native / slash autocomplete, and orchestrate DAG Workflows.
+    details: Pure-directory workspaces decoupled from session creation and import. Manage direct, Git worktree, or PR-checkout threads alongside external sessions with single-row approvals, masked Live Tail, read-only tool grouping, floating card overview, inline diff review, local Skills, and native / & $ autocomplete.
   - title: MCP Peer Mesh & Multi-Agent Delegation
     details: 9 built-in MCP tools (stdio + Streamable HTTP) for peer discovery, cross-session Q&A, Mica snapshots, and worktree-isolated delegation, plus dynamic conflux_tool__* exposure from ToolRegistry.
   - title: Plugin System & Unified Tool Gateway
-    details: Author plugins with zero-dependency @conflux/plugin-sdk inside an isolated Node.js Extension Host — CSS themes, declarative/Shadow DOM views, plugin commands, workspace trust gating, and 3-tier risk approval.
+    details: Author plugins with zero-dependency @conflux/plugin-sdk and an env-scrubbed Node.js Extension Host — CSS themes, declarative & Web Component views, plugin commands, disclosure-first Workspace Trust approval, and 3-tier risk gating.
   - title: Mica Terminal Bridge & LAN / Tailscale Federation
-    details: Shell-free Mica splits, live tab badges, and remote SSH peek; SSRF-guarded LAN / Tailscale peer-to-peer federation with optional federation_secret and no central server.
+    details: Shell-free Mica splits, live tab badges, and remote SSH peek; SSRF-guarded LAN / Tailscale 1:1 peer-to-peer federation with mandatory federation_secret for sensitive cross-host writes and terminal execution.
   - title: Local-First SQLite WAL & Signed Auto-Updates
-    details: Tauri v2 desktop shell (with Minisign-verified auto-updates) + Fastify local server bound to 127.0.0.1 by default. State stays in local SQLite WAL (conflux-v2.db) with AES-256-GCM encrypted plugin secrets.
+    details: Tauri v2 desktop shell (esbuild single-file server bundle, Minisign-verified auto-updates, optional portable Node resolution) + Fastify server bound to 127.0.0.1 by default. State stays in local SQLite WAL with AES-256-GCM encrypted plugin secrets.
 ---
 
 <div class="cfx-showcase">
@@ -69,7 +69,7 @@ features:
       <img class="cfx-dark-only" src="../assets/screenshots/messages-dark.png" alt="Peer Call History (Dark)" />
       <div class="cfx-shot-caption">
         <strong>Auditable Peer Call Archive</strong>
-        <span>Track cross-session questions, attached diff context, and replies with full Trace ID lineage.</span>
+        <span>Track cross-session questions, attached diff context, and replies across local and federated peers.</span>
       </div>
     </div>
   </div>
@@ -90,7 +90,7 @@ features:
     </details>
     <details class="cfx-faq-item">
       <summary>How do plugins and custom tools work safely?</summary>
-      <p>Build executable or CSS theme plugins using the zero-dependency <code>@conflux/plugin-sdk</code>. Executable plugins run inside an env-scrubbed Node.js Extension Host child process, project-local <code>.conflux/plugins/</code> require explicit Workspace Trust, and every tool call passes through <code>ToolRegistry</code> 3-tier risk approval (<code>read</code> / <code>write</code> / <code>destructive</code>) and audit logging.</p>
+      <p>Build executable or CSS theme plugins using the zero-dependency <code>@conflux/plugin-sdk</code>. Workspace Trust is the real security boundary: project-local <code>.conflux/plugins/</code> open a full disclosure modal (network prefixes, <code>envFallback</code> names, tool risk levels, and Web Component scripts) before running in an env-scrubbed Node.js Extension Host child process, and every tool call passes through <code>ToolRegistry</code> 3-tier risk approval and audit logging.</p>
     </details>
     <details class="cfx-faq-item">
       <summary>Are Mica terminal or Tailscale required?</summary>
@@ -98,7 +98,7 @@ features:
     </details>
     <details class="cfx-faq-item">
       <summary>How is cross-machine federation secured?</summary>
-      <p>Cross-machine access requires explicitly binding <code>-H 0.0.0.0</code>. Peer probing enforces an SSRF guard (allowing only loopback, private LAN, and Tailscale addresses) and supports optional shared-secret authentication via <code>federation_secret</code>.</p>
+      <p>Cross-machine access requires explicitly binding <code>-H 0.0.0.0</code> (or <code>CONFLUX_HOST=0.0.0.0</code> on desktop). Peer probing enforces an SSRF guard (allowing only loopback, private LAN, and Tailscale addresses), and remote terminal execution or sensitive cross-host proxy writes require a non-empty shared <code>federation_secret</code>.</p>
     </details>
   </div>
 </div>
