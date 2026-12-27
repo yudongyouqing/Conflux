@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { connect, createServer } from "node:net";
+import { connect } from "node:net";
 import { hostname, networkInterfaces, tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,16 +30,10 @@ const INIT_PARAMS = {
   clientInfo: { name: "mcp-boundary-test", version: "1.0.0" },
 };
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-    srv.on("error", reject);
-  });
+function boundPort(app: FastifyInstance): number {
+  const addr = app.server.address();
+  assert.ok(addr && typeof addr === "object" && addr.port > 0, "server must bind an ephemeral port");
+  return addr.port;
 }
 
 /** Second connection into the server's database for setup + verification. */
@@ -229,13 +223,17 @@ test("mcp admission: secret matching accepts both header styles and rejects mism
 
 test("/mcp probes: repeated invalid POSTs leak neither ToolRegistry listeners nor mcp-* rows", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "conflux-mcp-leak-probe-"));
-  const port = await getFreePort();
+  const app = await startHttpServer({ host: "127.0.0.1", port: 0, overrideDataDir: dataDir });
+  const port = boundPort(app);
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await startHttpServer({ host: "127.0.0.1", port, overrideDataDir: dataDir });
   const registry = getToolRegistry() as ToolRegistry;
   assert.ok(registry, "server start wires the process tool registry");
   const sideDb = openSideDb(dataDir);
   try {
+    const infoRes = await fetch(`${baseUrl}/api/federation/info`);
+    assert.equal(infoRes.status, 200);
+    const infoBody = (await infoRes.json()) as { port: number };
+    assert.equal(infoBody.port, port, "startHttpServer(port: 0) must publish the OS-assigned port on ctx.port");
     // A live victim row: a probe carrying its session id must not steal the
     // registration generation even when the body is a well-formed request.
     insertThread(sideDb, {
@@ -330,9 +328,9 @@ test("/mcp probes: repeated invalid POSTs leak neither ToolRegistry listeners no
 
 test("/mcp failed initialize rolls back its eager registration and keeps legit sessions intact", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "conflux-mcp-leak-rollback-"));
-  const port = await getFreePort();
+  const app = await startHttpServer({ host: "127.0.0.1", port: 0, overrideDataDir: dataDir });
+  const port = boundPort(app);
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await startHttpServer({ host: "127.0.0.1", port, overrideDataDir: dataDir });
   const registry = getToolRegistry() as ToolRegistry;
   const sideDb = openSideDb(dataDir);
   const rowCount = () =>
@@ -473,9 +471,9 @@ test("/mcp failed initialize rolls back its eager registration and keeps legit s
 
 test("register_peer cannot steal a live session's thread; offline re-registration still works", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "conflux-mcp-rebind-"));
-  const port = await getFreePort();
+  const app = await startHttpServer({ host: "127.0.0.1", port: 0, overrideDataDir: dataDir });
+  const port = boundPort(app);
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await startHttpServer({ host: "127.0.0.1", port, overrideDataDir: dataDir });
   const sideDb = openSideDb(dataDir);
   try {
     insertThread(sideDb, {
@@ -610,11 +608,9 @@ test("read_mica_snapshot: explicit pane_id must belong to the calling session", 
     statePath,
     JSON.stringify({ panes: [{ pane_id: 7, cwd: dataDir }], watchers: [] } satisfies ShimState),
   );
-  const port = await getFreePort();
-  const baseUrl = `http://127.0.0.1:${port}`;
   const app: FastifyInstance = await startHttpServer({
     host: "127.0.0.1",
-    port,
+    port: 0,
     overrideDataDir: dataDir,
     micaBridgeOptions: {
       createRunner: () => createShimRunner(statePath),
@@ -623,6 +619,8 @@ test("read_mica_snapshot: explicit pane_id must belong to the calling session", 
       notRunningRetryMs: 150,
     },
   });
+  const port = boundPort(app);
+  const baseUrl = `http://127.0.0.1:${port}`;
   try {
     const owner = await mcpInitialize(baseUrl, {
       "X-Conflux-Session-Id": "pane-owner",
@@ -703,13 +701,13 @@ test("/mcp network boundary: loopback zero-token, non-loopback secret-gated with
   }
   const SECRET = "boundary-secret-7f31";
   const dataDir = mkdtempSync(join(tmpdir(), "conflux-mcp-netbound-"));
-  const port = await getFreePort();
   const app = await startHttpServer({
     host: "0.0.0.0",
-    port,
+    port: 0,
     overrideDataDir: dataDir,
     federationOptions: { secret: SECRET },
   });
+  const port = boundPort(app);
   const sideDb = openSideDb(dataDir);
   const lanBase = `http://${lanIp}:${port}`;
   const loopBase = `http://127.0.0.1:${port}`;

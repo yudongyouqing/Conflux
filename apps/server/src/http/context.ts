@@ -46,7 +46,7 @@ export function createServerContext(
     toolRegistry?: ToolRegistry | null;
   },
 ): ServerContext {
-  const { dataDir, port } = opts;
+  const { dataDir } = opts;
 
   function requireSession(req: { headers: Record<string, string | string[] | undefined> }): string {
     const header = req.headers["x-session-id"];
@@ -55,7 +55,7 @@ export function createServerContext(
   }
 
   function sendError(reply: FastifyReply, err: unknown, statusOverride?: number): FastifyReply {
-    const mapped = publicError(err, { dataDir, port });
+    const mapped = publicError(err, { dataDir, port: ctx.port });
     const status = statusOverride ?? publicStatus(err, mapped.code);
     logger.error({ err, code: mapped.code, status }, "http request failed");
     return reply.code(status).send({ ...mapped, error: mapped.message });
@@ -69,10 +69,10 @@ export function createServerContext(
     return retryOnBusy(db, op, { budgetMs: BUSY_TIMEOUT_MS });
   }
 
-  return {
+  const ctx: ServerContext = {
     db,
     dataDir,
-    port,
+    port: opts.port,
     threadManager: opts.threadManager ?? null,
     toolRegistry: opts.toolRegistry ?? null,
     requireSession,
@@ -80,6 +80,7 @@ export function createServerContext(
     sendHttpError,
     write,
   };
+  return ctx;
 }
 
 function publicStatus(err: unknown, code: PublicErrorCode): number {
