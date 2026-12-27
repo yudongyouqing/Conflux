@@ -613,6 +613,7 @@ export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProp
   open: boolean;
   anchorRef: RefObject<HTMLElement | null>;
   peerCalls?: Message[];
+  onInterruptThread?: (threadId: string) => void | Promise<void>;
   onClose: () => void;
   onOpenFullPanel: () => void;
 }
@@ -622,6 +623,7 @@ export function WorkspaceOverviewPopover({
   open,
   anchorRef,
   peerCalls,
+  onInterruptThread,
   onClose,
   onOpenFullPanel,
   thread,
@@ -918,6 +920,7 @@ export function WorkspaceOverviewPopover({
         backgroundTasks={backgroundTasks}
         peerCalls={peerCalls}
         onStopTask={onStopTask}
+        onInterruptThread={onInterruptThread}
         onSelectThread={onSelectThread}
         onClose={onClose}
       />

@@ -1736,6 +1736,15 @@ export default function App() {
                       onToggleSection={handleToggleOverviewSection}
                       onSelectTool={(tool) => openPanelToTab(tool)}
                       onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+                      onInterruptThread={
+                        activeThread.kind === "managed"
+                          ? async (id) => {
+                              await api.interruptThread(id);
+                              void qc.invalidateQueries({ queryKey: ["thread-detail", id] });
+                              void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+                            }
+                          : undefined
+                      }
                       onSelectThread={handleEnterWorkspace}
                       onOpenGraph={() => {
                         setOverviewPopoverOpen(false);

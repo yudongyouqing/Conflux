@@ -2,7 +2,8 @@ import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React, { useRef } from "react";
-import type { AgentThread, LiveBackgroundTask } from "@conflux/shared";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { AgentThread, LiveBackgroundTask, ThreadEvent } from "@conflux/shared";
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
   url: "http://localhost:3120/",
@@ -22,21 +23,33 @@ g.localStorage = dom.window.localStorage;
 g.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
 g.IS_REACT_ACT_ENVIRONMENT = true;
 
-const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render } = await import("@testing-library/react");
 const {
   ParallelResearchCard,
-  computeDemoSnapshot,
+  buildRealtimeExecutionModel,
 } = await import("../src/components/ParallelResearchCard.tsx");
 const { WorkspaceOverviewPopover } = await import("../src/components/WorkspaceOverviewPane.tsx");
+const {
+  clearAllLiveOverlays,
+  dispatchLiveFrame,
+  emptyLiveOverlay,
+} = await import("../src/live-overlay.ts");
+
+function withQueryClient(node: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 0 } },
+  });
+  return React.createElement(QueryClientProvider, { client: qc }, node);
+}
 
 function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
   return {
-    id: "thr-1",
+    id: "thr-live-1",
     project_id: 1,
-    name: "Multi-agent research",
+    name: "Release Audit",
     kind: "managed",
     runtime: "claude",
-    state: "running",
+    state: "idle",
     approval_mode: "ask",
     incoming_call_mode: "auto",
     host: "local",
@@ -50,143 +63,188 @@ function makeThread(overrides: Partial<AgentThread> = {}): AgentThread {
   };
 }
 
-describe("ParallelResearchCard", () => {
+describe("ParallelResearchCard (real-time data stream only)", () => {
   afterEach(() => {
+    clearAllLiveOverlays();
     cleanup();
   });
 
-  it("models the full demo timeline including rate-limit retry, auto-collapse, and final counts", () => {
-    const planning = computeDemoSnapshot(300, false);
-    assert.equal(planning.phase, "planning");
-    assert.equal(planning.planDone, false);
-    assert.equal(planning.agents.length, 0);
-
-    const retrying = computeDemoSnapshot(3200, false);
-    assert.equal(retrying.phase, "working");
-    assert.equal(retrying.workingCount, 3);
-    const agent2DuringRetry = retrying.agents.find((a) => a.id === "agent-battery");
-    assert.ok(agent2DuringRetry);
-    assert.equal(agent2DuringRetry.status, "retrying");
-    assert.ok(
-      agent2DuringRetry.steps.some(
-        (s) => s.kind === "rate_limit" && s.label === "Rate limited, retrying",
-      ),
-    );
-
-    const recovered = computeDemoSnapshot(4100, false);
-    const agent2AfterRetry = recovered.agents.find((a) => a.id === "agent-battery");
-    assert.ok(agent2AfterRetry);
-    assert.equal(agent2AfterRetry.status, "running");
-    assert.ok(
-      agent2AfterRetry.steps.some(
-        (s) => s.kind === "retried" && s.label === "Retried after rate limit",
-      ),
-    );
-
-    const writing = computeDemoSnapshot(9500, false);
-    assert.equal(writing.phase, "writing");
-    assert.equal(writing.writingStarted, true);
-    assert.equal(writing.writingDone, false);
-    assert.ok(writing.streamedIntro.length > 0);
-
-    const done = computeDemoSnapshot(12000, false);
-    assert.equal(done.phase, "done");
-    assert.equal(done.writingDone, true);
-    assert.equal(done.sources, 15);
-    assert.equal(done.tokens, 17600);
-    assert.equal(done.streamedTakeaways.length, 3);
-    assert.ok(done.agents.every((a) => a.status === "done" && Boolean(a.summary)));
-  });
-
-  it("auto-plays to Done, auto-collapses agents, supports manual re-expand, Stop, and Reset", async () => {
+  it("renders honest Idle standby state with zero fake demo strings when no execution is active", () => {
     const view = render(
-      React.createElement(ParallelResearchCard, {
-        open: true,
-        inline: true,
-        speedMultiplier: 45,
-      }),
-    );
-
-    assert.equal(view.getByTestId("parallel-research-card").getAttribute("data-mode"), "demo");
-
-    await waitFor(
-      () => {
-        assert.equal(view.getByTestId("research-status-pill").textContent?.trim(), "Done");
-      },
-      { timeout: 3000 },
-    );
-
-    assert.equal(view.getByTestId("research-stat-sources").textContent?.trim(), "15");
-    assert.equal(view.getByTestId("research-stat-tokens").textContent?.trim(), "17.6k");
-    assert.equal(view.getByTestId("research-stat-time").textContent?.trim(), "11.9s");
-    assert.equal(view.getByTestId("research-answer-heading").textContent?.trim(), "Answer");
-    assert.equal(view.getByTestId("research-action-btn").textContent?.trim(), "Reset");
-
-    // Completed agents auto-collapse and show summary lines
-    const agent2 = view.getByTestId("research-agent-agent-battery");
-    assert.equal(agent2.getAttribute("data-open"), "false");
-    assert.ok(view.getByTestId("research-agent-summary-agent-battery"));
-
-    // User can manually re-expand a completed agent to inspect steps
-    fireEvent.click(view.getByTestId("research-agent-toggle-agent-battery"));
-    assert.equal(agent2.getAttribute("data-open"), "true");
-    assert.match(agent2.textContent ?? "", /Retried after rate limit/);
-
-    // Clicking Reset restarts and clicking Stop halts with Stopped badge
-    fireEvent.click(view.getByTestId("research-action-btn"));
-    assert.equal(view.getByTestId("research-action-btn").textContent?.trim(), "Stop");
-    fireEvent.click(view.getByTestId("research-action-btn"));
-    assert.equal(view.getByTestId("research-status-pill").textContent?.trim(), "Stopped");
-    assert.equal(view.getByTestId("research-action-btn").textContent?.trim(), "Reset");
-  });
-
-  it("renders live workspace subagents & background tasks and allows toggling to Demo", () => {
-    const stopped: string[] = [];
-    const bgTasks: LiveBackgroundTask[] = [
-      {
-        task_id: "bg-1",
-        description: "Audit API error paths",
-        status: "running",
-        started_at_ms: Date.now() - 4200,
-        last_tool_name: "grep",
-        usage: { total_tokens: 4200, tool_uses: 5, duration_ms: 4200 },
-      },
-    ];
-
-    const view = render(
-      React.createElement(ParallelResearchCard, {
-        open: true,
-        inline: true,
-        thread: makeThread({ name: "Release hardening" }),
-        subagents: [
-          {
-            id: "delegated:sub-1",
-            name: "Security reviewer",
-            status: "completed",
-            subtitle: "委派",
-            threadId: "sub-1",
-          },
-        ],
-        backgroundTasks: bgTasks,
-        onStopTask: (id) => {
-          stopped.push(id);
-        },
-      }),
+      withQueryClient(
+        React.createElement(ParallelResearchCard, {
+          open: true,
+          inline: true,
+          thread: makeThread({ state: "idle", name: "Empty Session" }),
+          eventsOverride: [],
+          contextUsageOverride: null,
+          sdkSubagentsOverride: [],
+        }),
+      ),
     );
 
     const card = view.getByTestId("parallel-research-card");
     assert.equal(card.getAttribute("data-mode"), "live");
+    assert.equal(card.getAttribute("data-phase"), "idle");
+    assert.equal(view.getByTestId("research-status-pill").textContent?.trim(), "Idle");
+    assert.ok(view.getByTestId("research-idle-hint"));
+    assert.equal(view.getByTestId("research-stat-sources").textContent?.trim(), "0");
+    assert.equal(view.getByTestId("research-stat-tokens").textContent?.trim(), "0");
+    assert.doesNotMatch(card.textContent ?? "", /e-bike|Prodigy|Aventon|Priority Current/i);
+  });
+
+  it("streams real SSE overlay frames (Planning -> working + api_retry -> Writing -> live tokens) and wires Stop", () => {
+    const stoppedTasks: string[] = [];
+    const interrupted: string[] = [];
+    const startMs = Date.now() - 3200;
+    const thread = makeThread({ id: "thr-sse-1", state: "running", name: "Parallel Audit" });
+    const bgTasks: LiveBackgroundTask[] = [
+      {
+        task_id: "bg-1",
+        description: "Audit HTTP routes",
+        status: "running",
+        started_at_ms: startMs,
+        last_tool_name: "grep_search",
+        usage: { total_tokens: 2400, tool_uses: 3, duration_ms: 0 },
+      },
+      {
+        task_id: "bg-2",
+        description: "Inspect DB migrations",
+        status: "completed",
+        started_at_ms: startMs,
+        last_tool_name: "read_file",
+        summary: "All 38 migrations verified clean",
+        usage: { total_tokens: 1800, tool_uses: 2, duration_ms: 2100 },
+      },
+    ];
+    const events: ThreadEvent[] = [
+      {
+        seq: 1,
+        thread_id: thread.id,
+        run_id: 1,
+        type: "user",
+        payload: { text: "Audit server routes and DB migrations in parallel" },
+        created_at: new Date(startMs).toISOString(),
+      },
+    ];
+
+    const view = render(
+      withQueryClient(
+        React.createElement(ParallelResearchCard, {
+          open: true,
+          inline: true,
+          thread,
+          backgroundTasks: bgTasks,
+          eventsOverride: events,
+          contextUsageOverride: null,
+          sdkSubagentsOverride: [],
+          onStopTask: (id) => {
+            stoppedTasks.push(id);
+          },
+          onInterruptThread: (id) => {
+            interrupted.push(id);
+          },
+        }),
+      ),
+    );
+
     assert.equal(view.getByTestId("research-status-pill").textContent?.trim(), "1 working");
-    assert.equal(view.getByTestId("research-stat-tokens").textContent?.trim(), "4.2k");
-    assert.equal(view.getByTestId("research-stat-sources").textContent?.trim(), "5");
+    assert.match(view.getByTestId("parallel-research-card").textContent ?? "", /Audit server routes/);
+    assert.match(view.getByTestId("parallel-research-card").textContent ?? "", /Split into 2 parallel tasks/);
 
-    // Stop button calls onStopTask for running background tasks
+    // Completed subagent auto-collapses and shows real summary; running one stays expanded
+    assert.equal(view.getByTestId("research-agent-task:bg-2").getAttribute("data-open"), "false");
+    assert.equal(view.getByTestId("research-agent-task:bg-1").getAttribute("data-open"), "true");
+    assert.match(
+      view.getByTestId("research-agent-summary-task:bg-2").textContent ?? "",
+      /All 38 migrations verified clean/,
+    );
+
+    // Push real SSE token_usage, api_retry notice, and streaming text delta frames
+    act(() => {
+      dispatchLiveFrame(thread.id, {
+        seq: 10,
+        thread_id: thread.id,
+        run_id: 1,
+        after_seq: 1,
+        type: "status",
+        payload: { phase: "token_usage", usage: { total_tokens: 9400 } },
+        created_at: new Date().toISOString(),
+      });
+      dispatchLiveFrame(thread.id, {
+        seq: 11,
+        thread_id: thread.id,
+        run_id: 1,
+        after_seq: 1,
+        type: "status",
+        payload: { phase: "api_retry", text: "Rate limited, retrying in 1s" },
+        created_at: new Date().toISOString(),
+      });
+      dispatchLiveFrame(thread.id, {
+        seq: 12,
+        thread_id: thread.id,
+        run_id: 1,
+        after_seq: 1,
+        type: "text",
+        payload: { phase: "delta", delta: "Summary of audit:\n1. Routes verified.\n2. Migrations clean." },
+        created_at: new Date().toISOString(),
+      });
+    });
+
+    assert.equal(view.getByTestId("research-stat-tokens").textContent?.trim(), "9.4k");
+    assert.equal(view.getByTestId("research-answer-heading").textContent?.trim(), "Writing answer");
+    assert.match(view.getByTestId("research-answer-section").textContent ?? "", /Routes verified/);
+
+    // Clicking Stop stops running background tasks AND interrupts the managed thread
     fireEvent.click(view.getByTestId("research-action-btn"));
-    assert.deepEqual(stopped, ["bg-1"]);
+    assert.deepEqual(stoppedTasks, ["bg-1"]);
+    assert.deepEqual(interrupted, [thread.id]);
+  });
 
-    // Mode toggle switches cleanly to Demo mode
-    fireEvent.click(view.getByTestId("research-mode-toggle"));
-    assert.equal(card.getAttribute("data-mode"), "demo");
+  it("freezes elapsed time and renders Done with Answer once turn events complete", () => {
+    const t0 = "2026-12-27T10:00:00.000Z";
+    const t1 = "2026-12-27T10:00:04.200Z";
+    const t2 = "2026-12-27T10:00:06.500Z";
+    const model = buildRealtimeExecutionModel({
+      thread: makeThread({ state: "idle" }),
+      events: [
+        { seq: 1, thread_id: "thr-live-1", run_id: 1, type: "user", payload: { text: "Check git diff" }, created_at: t0 },
+        {
+          seq: 2,
+          thread_id: "thr-live-1",
+          run_id: 1,
+          type: "tool",
+          payload: { toolCallId: "tc-1", name: "grep_search", query: "startHttpServer", status: "completed" },
+          created_at: t1,
+        },
+        {
+          seq: 3,
+          thread_id: "thr-live-1",
+          run_id: 1,
+          type: "text",
+          payload: { text: "Everything is clean.\n1. Zero stale references." },
+          created_at: t2,
+        },
+      ],
+      overlay: emptyLiveOverlay(),
+      subagents: [],
+      sdkSubagents: [],
+      backgroundTasks: [],
+      peerCalls: [],
+      contextUsage: {
+        total_tokens: 5200,
+        input_tokens: 4000,
+        output_tokens: 1200,
+      } as unknown as import("@conflux/shared").ThreadContextUsage,
+      nowMs: Date.parse("2026-12-27T10:05:00.000Z"),
+    });
+
+    assert.equal(model.phase, "done");
+    assert.equal(model.writingDone, true);
+    assert.equal(model.elapsedMs, 6500);
+    assert.equal(model.tokens, 5200);
+    assert.equal(model.sources, 1);
+    assert.deepEqual(model.answerTakeaways, ["Zero stale references."]);
   });
 
   it("expands alongside WorkspaceOverviewPopover and clicks inside it do not dismiss Overview", () => {
@@ -205,7 +263,7 @@ describe("ParallelResearchCard", () => {
             closedCount += 1;
           },
           onOpenFullPanel: () => {},
-          thread: makeThread(),
+          thread: makeThread({ kind: "external", origin: "hook_mcp" }),
           branch: "dev",
           isGitRepo: true,
           gitFiles: [],
@@ -220,11 +278,10 @@ describe("ParallelResearchCard", () => {
       );
     }
 
-    const view = render(React.createElement(Harness));
+    const view = render(withQueryClient(React.createElement(Harness)));
     assert.ok(view.getByTestId("workspace-overview-popover"));
     assert.ok(view.getByTestId("parallel-research-card"));
 
-    // Pointer-down inside the bottom-right research card must NOT close Overview
     fireEvent.mouseDown(view.getByTestId("research-action-btn"));
     fireEvent.click(view.getByTestId("research-action-btn"));
     assert.equal(closedCount, 0);
