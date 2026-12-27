@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -251,6 +252,8 @@ export function stageServerBundle({
   arch = process.arch,
   libc = detectTargetLibc(platform),
   bundle = true,
+  bundleNode = false,
+  nodeBinaryPath,
 } = {}) {
   const serverDir = join(repoRoot, "apps", "server");
   const serverDist = join(serverDir, "dist");
@@ -406,6 +409,18 @@ export function stageServerBundle({
     }
   }
 
+  let bundledNodePath = null;
+  if (bundleNode) {
+    const nodeSource = realpathSync(nodeBinaryPath ?? process.execPath);
+    const outNodeDir = join(outDir, "node");
+    mkdirSync(outNodeDir, { recursive: true });
+    bundledNodePath = join(outNodeDir, platform === "win32" ? "node.exe" : "node");
+    copyFileSync(nodeSource, bundledNodePath);
+    if (platform !== "win32") {
+      chmodSync(bundledNodePath, 0o755);
+    }
+  }
+
   return {
     outDir,
     serverEntry: join(outServerDist, "index.js"),
@@ -413,13 +428,16 @@ export function stageServerBundle({
     packageCount: copiedPackages.length,
     fileCount: countFilesRecursive(outServerDir),
     bundled: bundle,
+    bundledNodePath,
     copiedPackages,
   };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const result = stageServerBundle();
+  const bundleNode = process.argv.includes("--bundle-node") || process.env.CONFLUX_BUNDLE_NODE === "1";
+  const result = stageServerBundle({ bundleNode });
   console.log(
-    `[tauri-stage] staged server (${result.bundled ? "bundled, " : ""}${result.packageCount} external packages, ${result.fileCount} files) and web dist -> ${result.outDir}`,
+    `[tauri-stage] staged server (${result.bundled ? "bundled, " : ""}${result.packageCount} external packages, ${result.fileCount} files) and web dist -> ${result.outDir}` +
+      (result.bundledNodePath ? ` (node -> ${result.bundledNodePath})` : ""),
   );
 }

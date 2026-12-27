@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stageServerBundle } from "./stage-server-bundle.mjs";
@@ -364,6 +373,67 @@ test("stageServerBundle bundles server & worker with esbuild by default and stag
     ).trim();
     assert.equal(outMain, "BUNDLED_OK:42");
     assert.equal(outWorker, "WORKER_OK:42");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stageServerBundle stages the portable Node runtime next to the server when bundleNode is enabled", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-tauri-node-stage-"));
+  const outDir = join(root, "staged");
+  try {
+    mkdirSync(join(root, "apps/server/dist"), { recursive: true });
+    mkdirSync(join(root, "apps/web/dist"), { recursive: true });
+    writeFileSync(join(root, "apps/server/dist/index.js"), "console.log('server');");
+    writeFileSync(join(root, "apps/web/dist/index.html"), "<!doctype html>");
+    writeFileSync(
+      join(root, "apps/server/package.json"),
+      JSON.stringify({ name: "conflux", version: "0.5.4", dependencies: {} }),
+    );
+
+    const res = stageServerBundle({ repoRoot: root, outDir, bundle: false, bundleNode: true });
+    const fileName = process.platform === "win32" ? "node.exe" : "node";
+    assert.equal(res.bundledNodePath, join(outDir, "node", fileName));
+    assert.equal(existsSync(res.bundledNodePath), true);
+    assert.equal(
+      statSync(res.bundledNodePath).size,
+      statSync(realpathSync(process.execPath)).size,
+      "staged node must be a byte-identical copy of the resolved execPath",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stageServerBundle honors nodeBinaryPath and cleans a stale node dir when bundling is disabled", () => {
+  const root = mkdtempSync(join(tmpdir(), "conflux-tauri-node-opt-"));
+  const outDir = join(root, "staged");
+  const fakeNode = join(root, "fake-node");
+  try {
+    mkdirSync(join(root, "apps/server/dist"), { recursive: true });
+    mkdirSync(join(root, "apps/web/dist"), { recursive: true });
+    writeFileSync(join(root, "apps/server/dist/index.js"), "console.log('server');");
+    writeFileSync(join(root, "apps/web/dist/index.html"), "<!doctype html>");
+    writeFileSync(
+      join(root, "apps/server/package.json"),
+      JSON.stringify({ name: "conflux", version: "0.5.4", dependencies: {} }),
+    );
+    writeFileSync(fakeNode, "fake-portable-node");
+
+    const fileName = process.platform === "win32" ? "node.exe" : "node";
+    const first = stageServerBundle({
+      repoRoot: root,
+      outDir,
+      bundle: false,
+      bundleNode: true,
+      nodeBinaryPath: fakeNode,
+    });
+    assert.equal(first.bundledNodePath, join(outDir, "node", fileName));
+    assert.equal(readFileSync(first.bundledNodePath, "utf8"), "fake-portable-node");
+
+    const second = stageServerBundle({ repoRoot: root, outDir, bundle: false });
+    assert.equal(second.bundledNodePath ?? null, null);
+    assert.equal(existsSync(join(outDir, "node")), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
