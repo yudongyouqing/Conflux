@@ -975,6 +975,29 @@ pub fn resolve_web_dist_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+// Find a portable Node binary staged under app resources (installed or dev layout).
+pub fn resolve_bundled_node_from_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["node/node.exe", "resources/node/node.exe"]
+    } else {
+        &[
+            "node/bin/node",
+            "node/node",
+            "resources/node/bin/node",
+            "resources/node/node",
+        ]
+    };
+    for root in roots {
+        for rel in candidates {
+            let candidate = root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 // Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`)
 pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
@@ -1139,6 +1162,7 @@ pub enum NodeResolution {
 
 fn collect_node_candidates(
     explicit: Option<&str>,
+    bundled: &[PathBuf],
     path_env: Option<&str>,
     extra_candidates: &[PathBuf],
 ) -> Vec<PathBuf> {
@@ -1154,6 +1178,10 @@ fn collect_node_candidates(
 
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         push_unique(PathBuf::from(raw));
+    }
+
+    for candidate in bundled {
+        push_unique(candidate.clone());
     }
 
     let bin_name = if cfg!(target_os = "windows") {
@@ -1181,14 +1209,15 @@ pub fn resolve_node_executable_from_candidates(
     path_env: Option<&str>,
     extra_candidates: &[PathBuf],
 ) -> Option<PathBuf> {
-    collect_node_candidates(explicit, path_env, extra_candidates)
+    collect_node_candidates(explicit, &[], path_env, extra_candidates)
         .into_iter()
         .next()
 }
 
-// Locate a Node.js >= 22 binary across explicit override, PATH, and standard
+// Locate a Node.js >= 22 binary across explicit override, bundled portable
 pub fn resolve_node_executable_with_version<F>(
     explicit: Option<&str>,
+    bundled: &[PathBuf],
     path_env: Option<&str>,
     extra_candidates: &[PathBuf],
     probe: F,
@@ -1196,7 +1225,7 @@ pub fn resolve_node_executable_with_version<F>(
 where
     F: Fn(&Path) -> Option<(u32, String)>,
 {
-    let candidates = collect_node_candidates(explicit, path_env, extra_candidates);
+    let candidates = collect_node_candidates(explicit, bundled, path_env, extra_candidates);
     let mut best_old: Option<(u32, PathBuf, String)> = None;
     let mut unprobed_fallback: Option<PathBuf> = None;
 
@@ -1301,12 +1330,14 @@ fn default_node_candidates() -> Vec<PathBuf> {
     out
 }
 
-fn resolve_node_executable() -> NodeResolution {
+fn resolve_node_executable(bundled: Option<PathBuf>) -> NodeResolution {
     let explicit = env::var("CONFLUX_NODE_BIN").ok();
     let path_env = env::var("PATH").ok();
     let extras = default_node_candidates();
+    let bundled_candidates = bundled.into_iter().collect::<Vec<PathBuf>>();
     resolve_node_executable_with_version(
         explicit.as_deref(),
+        &bundled_candidates,
         path_env.as_deref(),
         &extras,
         probe_node_version,
@@ -1595,7 +1626,8 @@ pub fn run() {
                     app.handle().exit(1);
                     return Ok(());
                 };
-                let node_bin = match resolve_node_executable() {
+                let bundled_node = resolve_bundled_node_from_roots(&candidate_roots(handle));
+                let node_bin = match resolve_node_executable(bundled_node) {
                     NodeResolution::Found { path, .. } => path,
                     NodeResolution::TooOld { path, version } => {
                         show_startup_error_dialog(&format!(
@@ -2745,6 +2777,201 @@ mod tests {
     }
 
     #[test]
+    fn resolves_bundled_node_from_staged_resource_layouts_per_platform() {
+        let base = env::temp_dir().join(format!("conflux-tauri-bundled-node-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let (installed_rel, staged_rel) = if cfg!(target_os = "windows") {
+            ("node/node.exe", "resources/node/node.exe")
+        } else {
+            ("node/bin/node", "resources/node/bin/node")
+        };
+        let installed_root = base.join("installed");
+        let workspace_root = base.join("apps").join("desktop-tauri").join("src-tauri");
+        let installed_node = installed_root.join(installed_rel);
+        let staged_node = workspace_root.join(staged_rel);
+        fs::create_dir_all(installed_node.parent().unwrap()).unwrap();
+        fs::create_dir_all(staged_node.parent().unwrap()).unwrap();
+        fs::write(&installed_node, "stub").unwrap();
+        fs::write(&staged_node, "stub").unwrap();
+
+        assert_eq!(
+            resolve_bundled_node_from_roots(&[installed_root.clone(), workspace_root.clone()]),
+            Some(installed_node.clone())
+        );
+        assert_eq!(
+            resolve_bundled_node_from_roots(&[workspace_root.clone()]),
+            Some(staged_node.clone())
+        );
+        assert_eq!(resolve_bundled_node_from_roots(&[base.join("missing")]), None);
+        assert_eq!(resolve_bundled_node_from_roots(&[]), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_node_override_wins_over_bundled_and_path_candidates() {
+        let base = env::temp_dir().join(format!("conflux-tauri-node-prio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_name = if cfg!(target_os = "windows") {
+            "node.exe"
+        } else {
+            "node"
+        };
+        let explicit_node = base.join("explicit-node");
+        let bundled_node = base.join("bundled-node");
+        let path_node_dir = base.join("path-bin");
+        let extra_node = base.join("extra-node");
+        let path_node = path_node_dir.join(bin_name);
+        fs::create_dir_all(&path_node_dir).unwrap();
+        fs::write(&explicit_node, "stub").unwrap();
+        fs::write(&bundled_node, "stub").unwrap();
+        fs::write(&extra_node, "stub").unwrap();
+        fs::write(&path_node, "stub").unwrap();
+        let path_env = env::join_paths(std::slice::from_ref(&path_node_dir))
+            .expect("join test PATH")
+            .to_string_lossy()
+            .into_owned();
+
+        let res = resolve_node_executable_with_version(
+            Some(explicit_node.to_str().unwrap()),
+            std::slice::from_ref(&bundled_node),
+            Some(path_env.as_str()),
+            std::slice::from_ref(&extra_node),
+            |p| {
+                if p == explicit_node {
+                    Some((22, "v22.1.0".to_string()))
+                } else if p == bundled_node {
+                    Some((24, "v24.1.0".to_string()))
+                } else {
+                    Some((23, "v23.5.0".to_string()))
+                }
+            },
+        );
+        assert_eq!(
+            res,
+            NodeResolution::Found {
+                path: explicit_node.clone(),
+                version: Some("v22.1.0".to_string()),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bundled_node_outranks_path_and_extra_candidates_when_fresh_enough() {
+        let base = env::temp_dir().join(format!("conflux-tauri-node-bundled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_name = if cfg!(target_os = "windows") {
+            "node.exe"
+        } else {
+            "node"
+        };
+        let bundled_node = base.join("bundled-node");
+        let path_node_dir = base.join("path-bin");
+        let extra_node = base.join("extra-node");
+        let path_node = path_node_dir.join(bin_name);
+        fs::create_dir_all(&path_node_dir).unwrap();
+        fs::write(&bundled_node, "stub").unwrap();
+        fs::write(&extra_node, "stub").unwrap();
+        fs::write(&path_node, "stub").unwrap();
+        let path_env = env::join_paths(std::slice::from_ref(&path_node_dir))
+            .expect("join test PATH")
+            .to_string_lossy()
+            .into_owned();
+
+        let res = resolve_node_executable_with_version(
+            None,
+            std::slice::from_ref(&bundled_node),
+            Some(path_env.as_str()),
+            std::slice::from_ref(&extra_node),
+            |p| {
+                if p == bundled_node {
+                    Some((22, "v22.23.4".to_string()))
+                } else {
+                    Some((22, "v22.9.9".to_string()))
+                }
+            },
+        );
+        assert_eq!(
+            res,
+            NodeResolution::Found {
+                path: bundled_node.clone(),
+                version: Some("v22.23.4".to_string()),
+            }
+        );
+
+        let stale_bundled = resolve_node_executable_with_version(
+            None,
+            std::slice::from_ref(&bundled_node),
+            Some(path_env.as_str()),
+            std::slice::from_ref(&extra_node),
+            |p| {
+                if p == bundled_node {
+                    Some((20, "v20.11.0".to_string()))
+                } else {
+                    Some((22, "v22.9.9".to_string()))
+                }
+            },
+        );
+        assert_eq!(
+            stale_bundled,
+            NodeResolution::Found {
+                path: path_node.clone(),
+                version: Some("v22.9.9".to_string()),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_bundled_node_falls_back_cleanly_to_path_and_extra_candidates() {
+        let base = env::temp_dir().join(format!("conflux-tauri-node-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_name = if cfg!(target_os = "windows") {
+            "node.exe"
+        } else {
+            "node"
+        };
+        let path_node_dir = base.join("path-bin");
+        let extra_node = base.join("extra-node");
+        let path_node = path_node_dir.join(bin_name);
+        fs::create_dir_all(&path_node_dir).unwrap();
+        fs::write(&extra_node, "stub").unwrap();
+        fs::write(&path_node, "stub").unwrap();
+        let path_env = env::join_paths(std::slice::from_ref(&path_node_dir))
+            .expect("join test PATH")
+            .to_string_lossy()
+            .into_owned();
+        let missing_bundled = base.join("resources").join("node").join(bin_name);
+
+        let res = resolve_node_executable_with_version(
+            None,
+            std::slice::from_ref(&missing_bundled),
+            Some(path_env.as_str()),
+            std::slice::from_ref(&extra_node),
+            |p| {
+                if p == path_node {
+                    Some((22, "v22.14.0".to_string()))
+                } else {
+                    Some((23, "v23.1.0".to_string()))
+                }
+            },
+        );
+        assert_eq!(
+            res,
+            NodeResolution::Found {
+                path: path_node.clone(),
+                version: Some("v22.14.0".to_string()),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn embedded_macos_tray_template_icon_decodes_cleanly() {
         let img = Image::from_bytes(MACOS_TRAY_TEMPLATE_PNG).expect("valid PNG tray template");
         assert_eq!(img.width(), 44);
@@ -2782,6 +3009,7 @@ mod tests {
 
         let res = resolve_node_executable_with_version(
             None,
+            &[],
             None,
             &[old_node.clone(), new_node.clone()],
             |p| {
@@ -2802,6 +3030,7 @@ mod tests {
 
         let too_old = resolve_node_executable_with_version(
             None,
+            &[],
             None,
             std::slice::from_ref(&old_node),
             |_| Some((20, "v20.11.0".to_string())),

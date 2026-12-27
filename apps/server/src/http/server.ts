@@ -96,7 +96,22 @@ export function isAllowedCorsOrigin(origin: string | undefined): boolean {
   return TRUSTED_LOCAL_OR_LAN_CORS_RE.test(origin);
 }
 
+export interface BootPhaseTimings {
+  db_ms: number;
+  plugins_ms: number;
+  routes_ms: number;
+  listen_ms: number;
+  total_ms: number;
+}
+
+// Round a wall-clock phase duration into a non-negative integer millisecond value.
+function phaseMillis(startedAt: number): number {
+  return Math.max(0, Math.round(performance.now() - startedAt));
+}
+
 export async function startHttpServer(opts: HttpServerOptions = {}): Promise<FastifyInstance> {
+  const bootStartedAt = performance.now();
+  let phaseStartedAt = bootStartedAt;
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
   const db: DB = openDb(config);
   db.pragma("busy_timeout = 50");
@@ -112,6 +127,8 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   } catch (err) {
     logger.debug({ err }, "startup maintenance skipped");
   }
+  const db_ms = phaseMillis(phaseStartedAt);
+  phaseStartedAt = performance.now();
 
   const host = resolveHttpHost(opts.host);
   const port = resolveHttpPort(opts.port);
@@ -264,6 +281,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     });
   }
 
+  const plugins_ms = phaseMillis(phaseStartedAt);
+  phaseStartedAt = performance.now();
+
   const ctx = createServerContext(db, {
     dataDir: config.dataDir,
     port,
@@ -311,6 +331,8 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   });
   registerToolRoutes(app, ctx, { toolRegistry });
   registerAppearanceRoutes(app, ctx);
+  const routes_ms = phaseMillis(phaseStartedAt);
+  phaseStartedAt = performance.now();
 
   try {
     await app.listen({ host, port });
@@ -318,6 +340,16 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await closeResources();
     throw err;
   }
+  const listen_ms = phaseMillis(phaseStartedAt);
+  const bootTimings: BootPhaseTimings = {
+    db_ms,
+    plugins_ms,
+    routes_ms,
+    listen_ms,
+    total_ms: phaseMillis(bootStartedAt),
+  };
+  (app as FastifyInstance & { confluxBootTimings?: BootPhaseTimings }).confluxBootTimings =
+    bootTimings;
 
   if (discovery.opts.enabled) {
     discovery.start();
@@ -335,6 +367,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     });
   }
 
-  logger.info({ webDist, host, port, dbPath: config.dbPath }, "conflux v2 http server listening");
+  logger.info(
+    { webDist, host, port, dbPath: config.dbPath, ...bootTimings },
+    "conflux v2 http server listening",
+  );
   return app;
 }
