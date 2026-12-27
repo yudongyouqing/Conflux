@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LiveEventEnvelope } from "@conflux/shared";
-import { ensureAgySummary, makeDb } from "./helpers.js";
+import { ensureAgySummary, ensureAgySummaryMeta, makeDb } from "./helpers.js";
 import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
 import {
   DiscoveryCoordinator,
@@ -22,7 +22,7 @@ import {
   type CodexProcessInfo,
   type CodexProcessProbe,
 } from "../core/discovery/codex-process-probe.js";
-import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
+import { classifyAgySourceVariant, createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
 import {
   backfillLegacySourceVariants,
@@ -902,6 +902,129 @@ test("agy scanner probes conversation_summaries.db read-only for real workspace 
   }
 });
 
+test("classifyAgySourceVariant maps cli/app/ide metadata with root fallback", () => {
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+      appDataDir: "antigravity",
+    }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", appDataDir: "/home/dev/.gemini/antigravity-cli" }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      appDataDir: "C:\\Users\\dev\\.gemini\\antigravity-cli",
+    }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_cli" }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "CORTEX_TRAJECTORY_SOURCE_APP",
+      appDataDir: "antigravity-app",
+    }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", appDataDir: "antigravity-desktop" }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      appDataDir: "C:\\Users\\dev\\.gemini\\antigravity-app",
+    }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_desktop" }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_ide" }),
+    "antigravity-ide",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "  Cortex_Trajectory_Source_Ide  ",
+      appDataDir: "  Antigravity ",
+    }),
+    "antigravity-ide",
+  );
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-ide" }), "antigravity-ide");
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-cli" }), "antigravity-cli");
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-app" }), "antigravity-app");
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: null, appDataDir: null }),
+    "antigravity-ide",
+  );
+});
+
+test("agy scanner classifies cli/app conversations from summary source and app_data_dir metadata", async () => {
+  const ideRoot = tempDir("cfx-agy-variants-");
+  const legacyRoot = tempDir("cfx-agy-legacydb-");
+  const repo = join(ideRoot, "repo");
+  const legacyRepo = join(legacyRoot, "repo");
+  const doneLine = `${JSON.stringify({ type: "PLANNER_RESPONSE", content: "done", status: "DONE" })}\n`;
+  const convPath = (root: string, id: string): string =>
+    join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+  try {
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(legacyRepo, { recursive: true });
+    ensureFile(convPath(ideRoot, "var-cli-1"), doneLine);
+    ensureFile(convPath(ideRoot, "var-app-1"), doneLine);
+    ensureFile(convPath(ideRoot, "var-ide-1"), doneLine);
+    ensureAgySummaryMeta(ideRoot, "var-cli-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+      appDataDir: "antigravity-cli",
+    });
+    ensureAgySummaryMeta(ideRoot, "var-app-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_DESKTOP",
+      appDataDir: "antigravity-desktop",
+    });
+    ensureAgySummaryMeta(ideRoot, "var-ide-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_IDE",
+      appDataDir: "antigravity",
+    });
+
+    const scanner = createAgyScanner({ agyHomes: [{ root: ideRoot, variant: "antigravity-ide" }] });
+    const live = new Map(scanner.scan().map((s) => [s.external_session_id, s.source_variant]));
+    assert.equal(live.get("var-cli-1"), "antigravity-cli", "CLI row inside the ide root must classify as cli");
+    assert.equal(live.get("var-app-1"), "antigravity-app", "App row must classify as antigravity-app");
+    assert.equal(live.get("var-ide-1"), "antigravity-ide");
+
+    const archive = await scanner.searchArchive("", 10);
+    const archived = new Map(archive.sessions.map((s) => [s.external_session_id, s.source_variant]));
+    assert.equal(archived.get("var-cli-1"), "antigravity-cli", "archive search must keep metadata classification");
+    assert.equal(archived.get("var-app-1"), "antigravity-app");
+    assert.equal(archived.get("var-ide-1"), "antigravity-ide");
+    assert.equal(archive.has_more, false);
+
+    ensureFile(convPath(legacyRoot, "legacy-1"), doneLine);
+    ensureAgySummary(legacyRoot, "legacy-1", legacyRepo);
+    const legacyScanner = createAgyScanner({ agyHomes: [{ root: legacyRoot, variant: "antigravity-ide" }] });
+    const legacy = legacyScanner.scan().find((s) => s.external_session_id === "legacy-1");
+    assert.ok(legacy, "legacy db without source/app_data_dir columns still scans cleanly");
+    assert.equal(legacy.source_variant, "antigravity-ide");
+    const legacyArchive = await legacyScanner.searchArchive("", 10);
+    assert.equal(legacyArchive.sessions.length, 1);
+    assert.equal(legacyArchive.sessions[0].source_variant, "antigravity-ide");
+  } finally {
+    rmSync(ideRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(legacyRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
 test("codex process probe filters daemons, deduplicates node wrappers, and vouches live idle sessions", async () => {
   const filtered = filterInteractiveCodexProcesses([
     {
@@ -1699,7 +1822,7 @@ test("pruneObservedSubagentThreads cleans previously-imported observed subagent 
   }
 });
 
-test("antigravity-ide takeover falls back to in-directory managed handoff while respecting locks and keeping antigravity-cli resume", async () => {
+test("antigravity-ide/app takeover falls back to in-directory managed handoff while respecting locks and keeping antigravity-cli resume", async () => {
   const { db, cleanup } = makeDb();
   const root = tempDir("cfx-agy-takeover-");
   const workdir = join(root, "repo");
@@ -1708,6 +1831,10 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
 
   assert.equal(
     isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-ide", transcript_path: null }),
+    true,
+  );
+  assert.equal(
+    isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-app", transcript_path: null }),
     true,
   );
   assert.equal(
@@ -1742,8 +1869,20 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       cliTranscript,
       JSON.stringify({ type: "PLANNER_RESPONSE", content: "CLI ready", status: "DONE", created_at: new Date().toISOString() }) + "\n",
     );
+    const appTranscript = join(ideHome, "brain", "app-conv-1", ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      appTranscript,
+      [
+        JSON.stringify({ type: "USER_INPUT", content: "App 会话里排查样式错乱", created_at: new Date().toISOString() }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", content: "已定位主题变量泄漏", status: "DONE", created_at: new Date().toISOString() }),
+      ].join("\n") + "\n",
+    );
     ensureAgySummary(ideHome, "ide-conv-1", workdir);
     ensureAgySummary(cliHome, "cli-conv-1", workdir);
+    ensureAgySummaryMeta(ideHome, "app-conv-1", workdir, {
+      source: "CORTEX_TRAJECTORY_SOURCE_APP",
+      appDataDir: "antigravity-app",
+    });
 
     const ideThread = insertThread(db, {
       id: "t-agy-ide-1",
@@ -1755,6 +1894,17 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       external_session_id: "ide-conv-1",
       workdir,
       transcript_path: ideTranscript,
+    });
+    const appThread = insertThread(db, {
+      id: "t-agy-app-1",
+      name: "App Chat",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      source_variant: "antigravity-app",
+      external_session_id: "app-conv-1",
+      workdir,
+      transcript_path: appTranscript,
     });
     const cliThread = insertThread(db, {
       id: "t-agy-cli-1",
@@ -1774,7 +1924,7 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       createAndStartThread: async (opts: Record<string, unknown>) => {
         createdCalls.push(opts);
         return insertThread(db, {
-          id: "t-managed-handoff-1",
+          id: `t-managed-handoff-${createdCalls.length}`,
           name: String(opts.name ?? "Managed"),
           kind: "managed",
           origin: "managed",
@@ -1853,6 +2003,33 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       }
     }
     assert.equal(createdCalls.length, 1, "antigravity-cli must not create a new managed thread");
+
+    const appDiscovered = coordinator.getSessionForThread({
+      runtime: "antigravity",
+      external_session_id: "app-conv-1",
+    });
+    assert.equal(
+      appDiscovered?.source_variant,
+      "antigravity-app",
+      "app row inside the ide root must be discovered as antigravity-app",
+    );
+
+    const appRes = await coordinator.takeover(appThread.id, {
+      prompt: "继续修复样式问题",
+      mode: "resume_wait",
+    });
+    assert.equal(appRes.ok, true, "antigravity-app must hand off to a managed thread like antigravity-ide");
+    if (appRes.ok) {
+      assert.equal(appRes.mode, "resume_wait");
+      assert.equal(appRes.fallback, "managed_handoff");
+      assert.match(appRes.fallback_reason ?? "", /Antigravity App/);
+      assert.equal(appRes.thread.id, "t-managed-handoff-2");
+    }
+    assert.equal(createdCalls.length, 2);
+    assert.equal(createdCalls[1].use_worktree, false);
+    assert.equal(createdCalls[1].workdir, workdir);
+    assert.match(String(createdCalls[1].initial_prompt ?? ""), /App 会话里排查样式错乱/);
+    assert.match(String(createdCalls[1].initial_prompt ?? ""), /继续修复样式问题/);
     await coordinator.stop();
   } finally {
     cleanup();

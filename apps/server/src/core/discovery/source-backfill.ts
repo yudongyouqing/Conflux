@@ -14,6 +14,7 @@ function inferVariantFromTranscript(runtime: string, transcriptPath: string): st
   if (runtime === "antigravity") {
     const lower = transcriptPath.toLowerCase();
     if (lower.includes("antigravity-cli")) return "antigravity-cli";
+    if (lower.includes("antigravity-app") || lower.includes("antigravity-desktop")) return "antigravity-app";
     if (lower.includes("antigravity")) return "antigravity-ide";
     return null;
   }

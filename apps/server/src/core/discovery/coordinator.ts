@@ -112,12 +112,12 @@ function isRelevantWatchFilename(filename: string | Buffer | null | undefined): 
 
 type LockThreadInput = Pick<AgentThread, "id" | "kind" | "origin" | "state" | "host" | "runtime" | "external_session_id">;
 
-// True when an Antigravity thread originates from the IDE/Desktop brain root
+// True when an Antigravity thread lacks native agy CLI resume (IDE/App origins)
 export function isAntigravityIdeSession(
   thread: Pick<AgentThread, "runtime" | "source_variant" | "transcript_path">,
 ): boolean {
   if (thread.runtime !== "antigravity") return false;
-  if (thread.source_variant === "antigravity-ide") return true;
+  if (thread.source_variant === "antigravity-ide" || thread.source_variant === "antigravity-app") return true;
   if (thread.source_variant === "antigravity-cli") return false;
   const normalized = (thread.transcript_path ?? "").replace(/\\/g, "/").toLowerCase();
   return normalized.includes("/.gemini/antigravity/brain/");
@@ -1015,17 +1015,18 @@ export class DiscoveryCoordinator {
       return { ok: false, status: 409, reason: "会话正在运行中，已上锁保护；待本轮结束后重试。", lock };
     }
     if (isAntigravityIdeSession(thread)) {
+      const agyLabel = thread.source_variant === "antigravity-app" ? "Antigravity App" : "Antigravity IDE";
       const manager = this.resolveManager();
       if (!manager) {
         return {
           ok: false,
           status: 503,
-          reason: "Antigravity IDE 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用",
+          reason: `${agyLabel} 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用`,
         };
       }
       const contextSummary = this.readTakeoverContextSummary(thread);
       const handoffPrompt = contextSummary
-        ? `你正在原目录接手 Antigravity IDE 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
+        ? `你正在原目录接手 ${agyLabel} 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
         : prompt;
       try {
         const newThread = await manager.createAndStartThread({
@@ -1041,7 +1042,7 @@ export class DiscoveryCoordinator {
           ok: true,
           mode,
           fallback: "managed_handoff",
-          fallback_reason: `Antigravity IDE 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
+          fallback_reason: `${agyLabel} 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
           thread: newThread,
         };
       } catch (err) {
@@ -1049,7 +1050,7 @@ export class DiscoveryCoordinator {
         return {
           ok: false,
           status: typeof e.statusCode === "number" ? e.statusCode : 500,
-          reason: e.message ?? "Antigravity IDE 托管接管失败",
+          reason: e.message ?? `${agyLabel} 托管接管失败`,
         };
       }
     }
