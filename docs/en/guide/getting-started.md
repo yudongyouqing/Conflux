@@ -55,7 +55,7 @@ Data directory precedence: `--data-dir` → `CONFLUX_HOME` → project `.muiltch
 | `CONFLUX_HOST` | `127.0.0.1` | HTTP bind host (set `0.0.0.0` for cross-machine access) |
 | `CONFLUX_PORT` | `9527` | HTTP / SSE / `/mcp` port |
 | `CONFLUX_NODE_BIN` | Auto-detected | Explicit Node.js ≥ 22 binary override for desktop startup (precedence: explicit override → bundled `resources/node/` → `PATH`) |
-| `CONFLUX_BUNDLE_NODE` | `0` | Set to `1` (or pass `--bundle-node`) during `stage:server` to stage a portable Node binary under `resources/node/` |
+| `CONFLUX_BUNDLE_NODE` | `0` | Set to `1` (or pass `--bundle-node`) during `stage:server` to stage a portable Node binary under `resources/node/`, automatically wired into `npm run package:desktop` bundle config |
 
 ::: info Upgrading from legacy `muiltchat`?
 Since v0.3.0, the legacy `muiltchat` CLI and `MUILTCHAT_*` variables have been removed, while `~/.muiltchat` remains the default data directory. See the [Migration Guide](/MIGRATION).
