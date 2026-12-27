@@ -113,7 +113,8 @@ export type LiveEventType =
   | "tool.approval.resolved"
   | "tool.executed"
   | "thread.elicitation.requested"
-  | "thread.elicitation.resolved";
+  | "thread.elicitation.resolved"
+  | "session_lease_revoke";
 
 export interface Project {
   id: number;

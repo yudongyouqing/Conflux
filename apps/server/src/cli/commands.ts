@@ -12,6 +12,8 @@ import { parseMicaPaneId } from "../core/mica/pane-id.js";
 import { probeLocalClis } from "../core/cli-probe.js";
 import { approveHumanGate, getWorkflowRun, listWorkflows, startWorkflowRun } from "../core/workflows.js";
 import { handoffContext } from "../core/handoff.js";
+import { runAttachSession } from "./attach.js";
+import { parseWrapRuntime, runWrapSession } from "./wrap.js";
 import {
   detectLocalNetworkInfo,
   executeOriginalDirectoryWake,
@@ -37,6 +39,7 @@ function withDb<T>(opts: GlobalOpts, fn: (db: ReturnType<typeof openDb>) => Prom
 export function buildCli(_argv?: string[]): Command {
   const program = new Command();
   program
+    .enablePositionalOptions()
     .name("conflux")
     .description("Conflux v2 — Project-first multi-agent workbench & orchestration control plane")
     .version(APP_VERSION)
@@ -316,6 +319,73 @@ export function buildCli(_argv?: string[]): Command {
         if (!result.ok) process.exitCode = 1;
       },
     );
+
+  const attachCmd = program
+    .command("attach <threadId>")
+    .description("Attach a thin interactive client to a running daemon session")
+    .option("--server <url>", "Conflux daemon base URL", `http://127.0.0.1:${resolveHttpPort()}`)
+    .option("--no-history", "Skip replaying the recent event tail on connect");
+  attachCmd.action(async (threadId: string, cmdOpts: { server: string; history: boolean }) => {
+    const controller = new AbortController();
+    let sigintCount = 0;
+    const onSigint = () => {
+      sigintCount += 1;
+      if (sigintCount > 1) process.exit(130);
+      controller.abort();
+    };
+    process.on("SIGINT", onSigint);
+    try {
+      await runAttachSession({
+        threadId,
+        server: cmdOpts.server,
+        history: cmdOpts.history,
+        signal: controller.signal,
+      });
+    } finally {
+      process.off("SIGINT", onSigint);
+    }
+  });
+
+  const wrapCmd = program
+    .command("wrap <runtime> [cliArgs...]")
+    .description("Run claude/codex interactively under a Conflux terminal control lease")
+    .option("--thread <id>", "Attach the lease to an existing Conflux thread")
+    .option("--server <url>", "Conflux daemon base URL", `http://127.0.0.1:${resolveHttpPort()}`)
+    .option("--executable <path>", "Override the CLI executable path");
+  wrapCmd
+    .passThroughOptions()
+    .action(async (runtime: string, cliArgs: string[], cmdOpts: { thread?: string; server: string; executable?: string }) => {
+      const parsedRuntime = parseWrapRuntime(runtime);
+      if (!parsedRuntime) {
+        process.stderr.write(`unsupported runtime '${runtime}'. Expected: claude | codex\n`);
+        process.exitCode = 2;
+        return;
+      }
+      const controller = new AbortController();
+      const onSignal = () => controller.abort();
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+      try {
+        const result = await runWrapSession({
+          runtime: parsedRuntime,
+          cliArgs,
+          server: cmdOpts.server,
+          threadId: cmdOpts.thread,
+          executable: cmdOpts.executable,
+          signal: controller.signal,
+        });
+        if (result.handedOff) {
+          process.exitCode = 0;
+        } else if (result.aborted) {
+          process.exitCode = 130;
+        } else {
+          process.exitCode = result.exitCode ?? 1;
+        }
+      } finally {
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+      }
+    });
 
   return program;
 }
