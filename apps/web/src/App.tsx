@@ -1730,6 +1730,7 @@ export default function App() {
                       pulls={pullsQuery.data?.pulls}
                       subagents={overviewSubagents}
                       backgroundTasks={overviewBackgroundTasks}
+                      peerCalls={allCalls}
                       previewPortLabel={previewPortLabel}
                       sectionPrefs={overviewSectionPrefs}
                       onToggleSection={handleToggleOverviewSection}

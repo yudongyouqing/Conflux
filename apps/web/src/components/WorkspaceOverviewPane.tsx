@@ -3,6 +3,7 @@ import type {
   AgentThread,
   GitFileChange,
   LiveBackgroundTask,
+  Message,
   PrDetailInfo,
   PrSummary,
 } from "@conflux/shared";
@@ -24,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { AnchoredPopover } from "./AnchoredPopover";
+import { ParallelResearchCard } from "./ParallelResearchCard";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
 
 export type OverviewSectionId = "files" | "pulls" | "subagents" | "tasks";
@@ -610,16 +612,19 @@ export function WorkspaceOverviewPane({
 export interface WorkspaceOverviewPopoverProps extends WorkspaceOverviewDataProps {
   open: boolean;
   anchorRef: RefObject<HTMLElement | null>;
+  peerCalls?: Message[];
   onClose: () => void;
   onOpenFullPanel: () => void;
 }
 
-// Floating Card Overview Popover:
+// Floating Card Overview Popover paired with bottom-right Parallel Research Execution Card:
 export function WorkspaceOverviewPopover({
   open,
   anchorRef,
+  peerCalls,
   onClose,
   onOpenFullPanel,
+  thread,
   gitFiles,
   pr,
   pulls,
@@ -632,6 +637,8 @@ export function WorkspaceOverviewPopover({
   onOpenGraph,
 }: WorkspaceOverviewPopoverProps) {
   const sectionPrefs = useLiveSectionPrefs();
+  const researchCardRef = useRef<HTMLDivElement>(null);
+  const ignoreOutsideRefs = useMemo(() => [researchCardRef], []);
   const allPulls = useMemo(() => mergePullItems(pr, pulls), [pr, pulls]);
   const [subagentsExpanded, setSubagentsExpanded] = useState(false);
   const [tasksExpanded, setTasksExpanded] = useState(false);
@@ -647,19 +654,28 @@ export function WorkspaceOverviewPopover({
     onSelectTool(tool);
   };
 
+  const topMaxHeight =
+    typeof window !== "undefined"
+      ? Math.max(180, Math.min(288, Math.floor(window.innerHeight * 0.36)))
+      : 280;
+
   return (
-    <AnchoredPopover
-      open={open}
-      onClose={onClose}
-      anchorRef={anchorRef}
-      ariaLabel="概览卡片"
-      testId="workspace-overview-popover"
-      placement="bottom"
-      align="right"
-      width={320}
-      flush
-    >
-      <div className="flex max-h-[min(72vh,560px)] flex-col overflow-y-auto overscroll-contain divide-y divide-line/60 text-xs">
+    <>
+      <AnchoredPopover
+        open={open}
+        onClose={onClose}
+        anchorRef={anchorRef}
+        ignoreOutsideRefs={ignoreOutsideRefs}
+        ariaLabel="概览卡片"
+        testId="workspace-overview-popover"
+        placement="bottom"
+        align="right"
+        width={348}
+        fixedRightPx={16}
+        maxHeightPx={topMaxHeight}
+        flush
+      >
+        <div className="flex max-h-[min(36vh,288px)] flex-col overflow-y-auto overscroll-contain divide-y divide-line/60 text-xs">
         <div className="p-2">
           <div className="flex items-center justify-between px-2 pb-1.5 pt-0.5">
             <span className="text-xs font-medium text-ink-muted">概览</span>
@@ -893,6 +909,18 @@ export function WorkspaceOverviewPopover({
           </div>
         )}
       </div>
-    </AnchoredPopover>
+      </AnchoredPopover>
+      <ParallelResearchCard
+        open={open}
+        cardRef={researchCardRef}
+        thread={thread}
+        subagents={subagents}
+        backgroundTasks={backgroundTasks}
+        peerCalls={peerCalls}
+        onStopTask={onStopTask}
+        onSelectThread={onSelectThread}
+        onClose={onClose}
+      />
+    </>
   );
 }

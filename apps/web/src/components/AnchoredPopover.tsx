@@ -5,12 +5,15 @@ interface AnchoredPopoverProps {
   open: boolean;
   onClose: () => void;
   anchorRef: RefObject<HTMLElement | null>;
+  ignoreOutsideRefs?: Array<RefObject<HTMLElement | null>>;
   children: ReactNode;
   ariaLabel: string;
   testId?: string;
   placement?: "top" | "bottom";
   align?: "left" | "right";
   width?: number;
+  fixedRightPx?: number;
+  maxHeightPx?: number;
   flush?: boolean;
 }
 
@@ -30,12 +33,15 @@ export function AnchoredPopover({
   open,
   onClose,
   anchorRef,
+  ignoreOutsideRefs,
   children,
   ariaLabel,
   testId,
   placement = "top",
   align = "left",
   width = 300,
+  fixedRightPx,
+  maxHeightPx,
   flush = false,
 }: AnchoredPopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -68,11 +74,17 @@ export function AnchoredPopover({
 
   useEffect(() => {
     if (!open) return;
+    const isInsideIgnored = (target: Node | null): boolean =>
+      Boolean(
+        target &&
+          ignoreOutsideRefs?.some((ref) => ref.current && ref.current.contains(target)),
+      );
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (
         (anchorRef.current && anchorRef.current.contains(target)) ||
-        (panelRef.current && panelRef.current.contains(target))
+        (panelRef.current && panelRef.current.contains(target)) ||
+        isInsideIgnored(target)
       ) {
         return;
       }
@@ -89,6 +101,7 @@ export function AnchoredPopover({
     const onScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (panelRef.current && target && panelRef.current.contains(target)) return;
+      if (isInsideIgnored(target)) return;
       if (target instanceof Node && anchorRef.current) {
         if (target.contains(anchorRef.current)) {
           onClose();
@@ -107,11 +120,18 @@ export function AnchoredPopover({
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open, onClose, anchorRef]);
+  }, [open, onClose, anchorRef, ignoreOutsideRefs]);
 
   if ((!open && !rendered) || typeof document === "undefined") return null;
 
-  const { style, resolvedPlacement } = computePopoverLayout(rect, placement, align, width);
+  const { style, resolvedPlacement } = computePopoverLayout(
+    rect,
+    placement,
+    align,
+    width,
+    maxHeightPx,
+    fixedRightPx,
+  );
   const originY = resolvedPlacement === "top" ? "bottom" : "top";
   const originX = align === "right" ? "right" : "left";
   const motionStyle: CSSProperties & { "--cfx-pop-y"?: string } = {
@@ -145,30 +165,42 @@ function computePopoverLayout(
   placement: "top" | "bottom",
   align: "left" | "right",
   width: number,
+  maxHeightPx?: number,
+  fixedRightPx?: number,
 ): { style: CSSProperties; resolvedPlacement: "top" | "bottom" } {
   const viewportW = window.innerWidth;
   const viewportH = window.innerHeight;
   const w = Math.max(180, Math.min(width, viewportW - 20));
+  const capHeight = (available: number) =>
+    maxHeightPx !== undefined ? Math.max(140, Math.min(available, maxHeightPx)) : Math.max(160, available);
+  const horizontalStyle: CSSProperties =
+    fixedRightPx !== undefined ? { right: fixedRightPx, width: w } : { width: w };
   if (!rect || (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0)) {
     return {
-      style: { left: 12, bottom: 60, width: w },
+      style: {
+        ...(fixedRightPx !== undefined ? { right: fixedRightPx } : { left: 12 }),
+        bottom: 60,
+        width: w,
+        ...(maxHeightPx !== undefined ? { maxHeight: maxHeightPx } : {}),
+      },
       resolvedPlacement: placement,
     };
   }
   const rawLeft = align === "right" ? rect.right - w : rect.left;
   const left = Math.max(10, Math.min(rawLeft, viewportW - w - 10));
+  const horiz = fixedRightPx !== undefined ? horizontalStyle : { left, width: w };
   const spaceAbove = rect.top;
   const spaceBelow = viewportH - rect.bottom;
   const preferTop =
     placement === "top" ? spaceAbove > 180 || spaceAbove > spaceBelow : spaceBelow < 180 && spaceAbove > spaceBelow;
   if (preferTop) {
     return {
-      style: { left, bottom: viewportH - rect.top + 8, width: w, maxHeight: Math.max(160, spaceAbove - 16) },
+      style: { ...horiz, bottom: viewportH - rect.top + 8, maxHeight: capHeight(spaceAbove - 16) },
       resolvedPlacement: "top",
     };
   }
   return {
-    style: { left, top: rect.bottom + 8, width: w, maxHeight: Math.max(160, spaceBelow - 16) },
+    style: { ...horiz, top: rect.bottom + 8, maxHeight: capHeight(spaceBelow - 16) },
     resolvedPlacement: "bottom",
   };
 }
