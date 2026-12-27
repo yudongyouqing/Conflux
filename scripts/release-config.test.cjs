@@ -50,8 +50,10 @@ test("release workflow stages server resources, builds Tauri bundles, and publis
   assert.match(release, /macos-latest/);
   assert.match(release, /ubuntu-22\.04/);
   assert.match(release, /npm run stage:server -w apps\/desktop-tauri/);
+  assert.match(release, /resolve-bundle-config\.mjs/);
   assert.match(release, /@tauri-apps\/cli/);
   assert.match(release, /tauri\.bundle\.conf\.json/);
+  assert.doesNotMatch(release, /bundle\/msi\/\*\.msi/, "Windows calendar versions skip WiX MSI (minor > 255)");
   assert.ok(
     release.indexOf("npm run build") < release.indexOf("npm test -w apps/server"),
     "release workflow must build resources before server tests",
