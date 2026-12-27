@@ -13,6 +13,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import type {
   OpenSystemTerminalResponse,
+  RuntimeId,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceTerminalRunResult,
@@ -289,6 +290,235 @@ let customSystemTerminalLauncher: SystemTerminalLauncher | null = null;
 // Test hook to intercept OS terminal launches without spawning real GUI windows.
 export function setSystemTerminalLauncherForTest(launcher: SystemTerminalLauncher | null): void {
   customSystemTerminalLauncher = launcher;
+}
+
+// ---------------------------------------------------------------------------
+// Native terminal session resume (unified single-session handoff)
+// ---------------------------------------------------------------------------
+
+// Strict allowlist for provider session ids that get embedded into native
+// terminal command lines: no whitespace, quotes, shell metacharacters, or
+// control bytes can ever appear in a validated id.
+const PROVIDER_SESSION_ID_RE = /^[A-Za-z0-9._:@/-]{1,160}$/;
+
+function isSafeProviderSessionId(id: string): boolean {
+  return PROVIDER_SESSION_ID_RE.test(id);
+}
+
+export interface TerminalCommandSpec {
+  file: string;
+  args: string[];
+}
+
+export interface ResumeSessionCommand extends TerminalCommandSpec {
+  display: string;
+}
+
+// Exact native resume argv per runtime. Unsafe ids are rejected with a 400
+// error instead of being escaped into a shell context we do not control.
+export function buildResumeSessionCommand(
+  runtime: RuntimeId,
+  providerSessionId: string,
+): ResumeSessionCommand {
+  const sessionId = providerSessionId.trim();
+  if (!isSafeProviderSessionId(sessionId)) {
+    throw Object.assign(new Error("无效的会话 ID，已拒绝在终端中恢复"), { statusCode: 400 });
+  }
+  if (runtime === "codex") {
+    return { display: `codex resume ${sessionId}`, file: "codex", args: ["resume", sessionId] };
+  }
+  if (runtime === "antigravity" || runtime === "acp") {
+    return { display: `agy --resume ${sessionId}`, file: "agy", args: ["--resume", sessionId] };
+  }
+  return { display: `claude --resume ${sessionId}`, file: "claude", args: ["--resume", sessionId] };
+}
+
+// Every token that can be embedded into a terminal command line must match
+// this allowlist; anything else (spaces, quotes, metacharacters) is rejected
+// outright. This is the hard security boundary for command construction.
+const TERMINAL_COMMAND_TOKEN_RE = /^[A-Za-z0-9._:@/=+-]{1,256}$/;
+
+function assertSafeTerminalCommand(spec: TerminalCommandSpec): void {
+  for (const token of [spec.file, ...spec.args]) {
+    if (!TERMINAL_COMMAND_TOKEN_RE.test(token)) {
+      throw Object.assign(new Error("终端命令包含非法字符，已拒绝执行"), { statusCode: 400 });
+    }
+  }
+}
+
+export interface SystemTerminalLaunchPlan {
+  cmd: string;
+  args: string[];
+  label: string;
+  env?: NodeJS.ProcessEnv;
+  windowsHide?: boolean;
+}
+
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function appleScriptLiteral(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+// wt.exe runs the command in a fresh tab; the hidden PowerShell intermediate
+// via Start-Process covers hosts without Windows Terminal.
+export function buildWindowsTerminalCommandPlans(
+  absCwd: string,
+  spec: TerminalCommandSpec,
+  wtCandidates: string[] = ["wt.exe"],
+): SystemTerminalLaunchPlan[] {
+  const commandLine = [spec.file, ...spec.args].join(" ");
+  const plans: SystemTerminalLaunchPlan[] = wtCandidates.map((wtBin) => ({
+    cmd: wtBin,
+    args: ["-d", absCwd, "cmd", "/k", spec.file, ...spec.args],
+    label: "Windows Terminal",
+  }));
+  plans.push({
+    cmd: "powershell.exe",
+    args: [
+      "-NoProfile",
+      "-WindowStyle",
+      "Hidden",
+      "-Command",
+      `Start-Process -FilePath powershell.exe -WorkingDirectory $env:CONFLUX_TERM_CWD -ArgumentList '-NoExit','-Command','${commandLine}'`,
+    ],
+    label: "PowerShell",
+    env: { ...process.env, CONFLUX_TERM_CWD: absCwd },
+    windowsHide: true,
+  });
+  return plans;
+}
+
+// AppleScript `do script` opens a new Terminal.app window running the command.
+export function buildMacTerminalCommandPlans(
+  absCwd: string,
+  spec: TerminalCommandSpec,
+): SystemTerminalLaunchPlan[] {
+  const commandLine = `cd ${shSingleQuote(absCwd)} && ${[spec.file, ...spec.args].join(" ")}`;
+  return [
+    {
+      cmd: "osascript",
+      args: [
+        "-e",
+        'tell application "Terminal" to activate',
+        "-e",
+        `tell application "Terminal" to do script ${appleScriptLiteral(commandLine)}`,
+      ],
+      label: "Terminal",
+    },
+  ];
+}
+
+// Linux terminal emulators take the command after an execute flag; the child
+// also inherits `cwd` from the spawn, so `--working-directory` is a hint.
+export function buildLinuxTerminalCommandPlans(
+  absCwd: string,
+  spec: TerminalCommandSpec,
+  envTerminal = "",
+): SystemTerminalLaunchPlan[] {
+  const candidates: SystemTerminalLaunchPlan[] = [
+    { cmd: "x-terminal-emulator", args: ["-e", spec.file, ...spec.args], label: "x-terminal-emulator" },
+    {
+      cmd: "gnome-terminal",
+      args: ["--working-directory", absCwd, "--", spec.file, ...spec.args],
+      label: "GNOME Terminal",
+    },
+    { cmd: "konsole", args: ["--workdir", absCwd, "-e", spec.file, ...spec.args], label: "Konsole" },
+    {
+      cmd: "xfce4-terminal",
+      args: ["--working-directory", absCwd, "-x", spec.file, ...spec.args],
+      label: "XFCE Terminal",
+    },
+    { cmd: "alacritty", args: ["--command", spec.file, ...spec.args], label: "Alacritty" },
+    { cmd: "kitty", args: ["--directory", absCwd, spec.file, ...spec.args], label: "Kitty" },
+    { cmd: "wezterm", args: ["start", "--cwd", absCwd, spec.file, ...spec.args], label: "WezTerm" },
+    { cmd: "xterm", args: ["-e", spec.file, ...spec.args], label: "xterm" },
+  ];
+  const trimmed = envTerminal.trim();
+  if (trimmed) {
+    candidates.unshift({
+      cmd: trimmed,
+      args: ["-e", spec.file, ...spec.args],
+      label: basename(trimmed),
+    });
+  }
+  return candidates;
+}
+
+// Pure, platform-parameterized plan builder so unit tests run deterministically
+// on every OS without spawning real GUI windows.
+export function buildSystemTerminalCommandPlans(
+  platform: string,
+  absCwd: string,
+  spec: TerminalCommandSpec,
+  opts: { wtCandidates?: string[]; envTerminal?: string } = {},
+): SystemTerminalLaunchPlan[] {
+  assertSafeTerminalCommand(spec);
+  if (platform === "win32") {
+    return buildWindowsTerminalCommandPlans(absCwd, spec, opts.wtCandidates ?? ["wt.exe"]);
+  }
+  if (platform === "darwin") {
+    return buildMacTerminalCommandPlans(absCwd, spec);
+  }
+  return buildLinuxTerminalCommandPlans(absCwd, spec, opts.envTerminal ?? "");
+}
+
+type SystemTerminalCommandLauncher = (
+  absCwd: string,
+  spec: TerminalCommandSpec,
+) => Promise<OpenSystemTerminalResponse | null>;
+let customSystemTerminalCommandLauncher: SystemTerminalCommandLauncher | null = null;
+
+// Test hook to intercept command-bearing terminal launches without GUIs.
+export function setSystemTerminalCommandLauncherForTest(
+  launcher: SystemTerminalCommandLauncher | null,
+): void {
+  customSystemTerminalCommandLauncher = launcher;
+}
+
+// Open the host OS terminal and run the exact command inside `workdir`.
+// Returns null when every candidate failed (headless host) so the caller can
+// fall back to opening a bare terminal plus a copyable command.
+export async function openSystemTerminalWithCommand(
+  workdir: string,
+  spec: TerminalCommandSpec,
+): Promise<OpenSystemTerminalResponse | null> {
+  const absCwd = resolve(workdir);
+  if (!existsSync(absCwd) || !statSync(absCwd).isDirectory()) {
+    throw Object.assign(new Error(`工作目录不存在：${absCwd}`), { statusCode: 400 });
+  }
+  if (customSystemTerminalCommandLauncher) {
+    return customSystemTerminalCommandLauncher(absCwd, spec);
+  }
+  assertSafeTerminalCommand(spec);
+  const wtCandidates: string[] = [];
+  if (process.env.LOCALAPPDATA) {
+    const appPath = join(process.env.LOCALAPPDATA, "Microsoft", "WindowsApps", "wt.exe");
+    if (existsSync(appPath)) wtCandidates.push(appPath);
+  }
+  wtCandidates.push("wt.exe");
+  const plans = buildSystemTerminalCommandPlans(process.platform, absCwd, spec, {
+    wtCandidates: process.platform === "win32" ? wtCandidates : undefined,
+    envTerminal: process.env.TERMINAL ?? "",
+  });
+  for (const plan of plans) {
+    if (
+      await spawnDetachedTerminal(plan.cmd, plan.args, absCwd, {
+        env: plan.env,
+        windowsHide: plan.windowsHide,
+      })
+    ) {
+      return {
+        ok: true,
+        terminal: plan.label,
+        cwd: absCwd,
+        message: `已在系统终端 (${plan.label}) 中恢复会话`,
+      };
+    }
+  }
+  return null;
 }
 
 function spawnDetachedTerminal(

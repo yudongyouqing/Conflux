@@ -14,6 +14,7 @@ import {
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpServerConfig,
+  type TerminalResumeSessionResponse,
   type ThreadPromoteWorktreeRequest,
   type ThreadSetupUpdateRequest,
   type ThreadSdkConfig,
@@ -59,12 +60,15 @@ import {
   WorktreeDirtyError,
 } from "../../core/git-worktree.js";
 import {
+  buildResumeSessionCommand,
   detectLocalPreviewUrls,
   execWorkspaceCommand,
   listWorkspaceDirectory,
   openDefaultSystemTerminal,
+  openSystemTerminalWithCommand,
   readWorkspaceFile,
 } from "../../core/workspace-tools.js";
+import { isAntigravityIdeSession } from "../../core/discovery/coordinator.js";
 import {
   askThreadSideQuestion,
   collectThreadAgentEditedFiles,
@@ -151,7 +155,8 @@ export function registerThreadRoutes(
       subPath === "/transcript" ||
       subPath === "/takeover" ||
       subPath === "/mica" ||
-      subPath.startsWith("/mica/")
+      subPath.startsWith("/mica/") ||
+      subPath === "/terminal/resume-session"
     ) {
       return;
     }
@@ -1689,6 +1694,112 @@ export function registerThreadRoutes(
       if (!thread) return sendHttpError(reply, 404, "thread not found");
       const result = await openDefaultSystemTerminal(thread.workdir);
       return reply.send(result);
+    },
+  );
+
+  // Unified single-session terminal handoff: pause the managed runtime (if
+  // live) and resume the SAME provider session inside a native OS terminal.
+  app.post<{ Params: { id: string } }>(
+    "/threads/:id/terminal/resume-session",
+    async (req, reply) => {
+      const denied = rejectNonLoopback(req, reply, "终端恢复仅允许本机操作");
+      if (denied) return denied;
+      if (parseRemoteThreadId(req.params.id)) {
+        return sendHttpError(reply, 400, "远程会话请在所属节点的终端中恢复");
+      }
+      const thread = getThread(db, req.params.id);
+      if (!thread) return sendHttpError(reply, 404, "thread not found");
+
+      // A live managed runtime holds the provider session lock: stop it first
+      // (history is preserved, the thread is only paused) so the native
+      // terminal can resume the same session id without contention.
+      const manager = ctx.threadManager;
+      let pausedManaged = false;
+      if (thread.kind === "managed" && manager?.isLive(thread.id)) {
+        await manager.stopThread(thread.id);
+        pausedManaged = true;
+      }
+
+      const providerSessionId =
+        thread.provider_thread_id?.trim() || thread.external_session_id?.trim() || null;
+      const base = {
+        ok: true as const,
+        runtime: thread.runtime,
+        provider_session_id: providerSessionId,
+        workdir: thread.workdir,
+      };
+
+      let resumeCommand: { display: string; file: string; args: string[] } | null = null;
+      let skipReason = "会话还没有可恢复的 CLI 会话 ID";
+      if (providerSessionId) {
+        if (thread.runtime === "antigravity" && isAntigravityIdeSession(thread)) {
+          skipReason = "Antigravity IDE 会话不支持 CLI 原地恢复";
+        } else {
+          try {
+            resumeCommand = buildResumeSessionCommand(thread.runtime, providerSessionId);
+          } catch (err) {
+            return ctx.sendError(reply, err);
+          }
+        }
+      }
+
+      if (resumeCommand) {
+        const launched = await openSystemTerminalWithCommand(thread.workdir, resumeCommand).catch(
+          () => null,
+        );
+        if (launched) {
+          if (pausedManaged) {
+            const refreshed = manager ? getThread(db, thread.id) : null;
+            if (refreshed) {
+              publishLiveEvent({
+                type: "thread.updated",
+                project_id: refreshed.project_id,
+                thread_id: refreshed.id,
+                payload: {
+                  action: "terminal_handoff",
+                  thread: manager ? manager.decorateThread(refreshed) : refreshed,
+                },
+              });
+            }
+          }
+          return reply.send({
+            ...base,
+            launched: true,
+            terminal: launched.terminal,
+            command: resumeCommand.display,
+            handed_off_to_terminal: true,
+            fallback_reason: null,
+          } satisfies TerminalResumeSessionResponse);
+        }
+      }
+
+      // The resume command could not run (headless host) or does not exist:
+      // still open the workspace terminal so the user can paste the exact
+      // command manually, and always return the copyable command.
+      try {
+        const bare = await openDefaultSystemTerminal(thread.workdir);
+        return reply.send({
+          ...base,
+          launched: bare.ok,
+          terminal: bare.terminal,
+          command: resumeCommand?.display ?? "",
+          handed_off_to_terminal: false,
+          fallback_reason: resumeCommand
+            ? `无法自动执行恢复命令，请在终端中粘贴执行：${resumeCommand.display}`
+            : skipReason,
+        } satisfies TerminalResumeSessionResponse);
+      } catch (err) {
+        return reply.send({
+          ...base,
+          launched: false,
+          terminal: "",
+          command: resumeCommand?.display ?? "",
+          handed_off_to_terminal: false,
+          fallback_reason:
+            (err instanceof Error ? err.message : String(err)) ||
+            (resumeCommand ? "无法启动系统终端" : skipReason),
+        } satisfies TerminalResumeSessionResponse);
+      }
     },
   );
 

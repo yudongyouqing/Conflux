@@ -47,6 +47,7 @@ import {
   FileSearch,
   GitBranch,
   History,
+  Import,
   Loader2,
   Lock,
   Maximize2,
@@ -2726,7 +2727,10 @@ export function AgentWorkbench({
       };
 
       if (thread?.kind === "external") {
-        if (thread.origin === "observed") {
+        const shouldAutoTakeover =
+          thread.origin === "observed" ||
+          (thread.origin === "hook_mcp" && thread.live !== true);
+        if (shouldAutoTakeover) {
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
             mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
@@ -2796,6 +2800,30 @@ export function AgentWorkbench({
       onSelectThread(res.thread.id);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // One-click structured takeover of a busy external terminal session: no
+  // prompt needed, the handoff carries recent context into a managed session.
+  const handleTakeoverExternal = async () => {
+    if (!thread || sending) return;
+    setActionError(null);
+    setSending(true);
+    try {
+      const res = await api.takeoverThread(thread.id, { prompt: "" });
+      const notice = res.fallback_reason ?? `已接管为托管会话「${res.thread.name}」`;
+      pendingThreadNotices.set(res.thread.id, notice);
+      qc.setQueryData<WorkspaceTreeResponse>(["workspace-tree"], (prev) => {
+        if (!prev) return prev;
+        if (prev.threads.some((t) => t.id === res.thread.id)) return prev;
+        return { ...prev, threads: [res.thread, ...prev.threads] };
+      });
+      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
+      onSelectThread(res.thread.id);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
     }
   };
 
@@ -2997,6 +3025,12 @@ export function AgentWorkbench({
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   const managedLive = thread.kind === "managed" && thread.live === true;
   const canAttach = thread.kind === "managed";
+  // A hook_mcp external session that is currently alive/running in an external
+  // terminal shows a quiet status + one-click takeover while keeping live delivery.
+  const externalTerminalBusy =
+    thread.kind === "external" &&
+    thread.origin === "hook_mcp" &&
+    (thread.live === true || thread.state === "running" || thread.lock?.locked === true);
   const preFirstTurn =
     Boolean(detailQuery.data) &&
     thread.kind === "managed" &&
@@ -4130,11 +4164,9 @@ export function AgentWorkbench({
                   ? "会话运行中已锁定…"
                   : peerTarget
                     ? `给 @${peerTarget.name} 发消息…`
-                    : thread.kind === "external" && thread.origin !== "observed"
-                      ? "发送到外部终端…"
-                      : isBusy
-                        ? "输入纠偏或排队消息…"
-                        : "输入消息…"
+                    : isBusy
+                      ? "输入纠偏或排队消息…"
+                      : "输入消息…"
               }
               className={`w-full resize-none bg-transparent pl-4 pr-10 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none ${
                 composerExpanded ? "min-h-[200px]" : ""
@@ -4247,7 +4279,30 @@ export function AgentWorkbench({
                   </span>
                 )}
 
-                {thread.kind === "external" && thread.origin !== "observed" ? (
+                {externalTerminalBusy ? (
+                  <>
+                    <span
+                      data-testid="workbench-external-running"
+                      className="shrink-0 text-2xs text-ink-faint"
+                    >
+                      外部终端运行中
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="workbench-takeover-external-btn"
+                      aria-label="接管到 Conflux"
+                      title="把该会话接管为 Conflux 托管会话继续"
+                      disabled={sending}
+                      onClick={() => void handleTakeoverExternal()}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-line/70 bg-elev/80 px-2 text-2xs font-medium text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink disabled:opacity-50"
+                    >
+                      <Import className="h-3 w-3" />
+                      接管到 Conflux
+                    </button>
+                  </>
+                ) : thread.kind === "external" &&
+                  thread.origin !== "observed" &&
+                  thread.origin !== "hook_mcp" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
               </div>

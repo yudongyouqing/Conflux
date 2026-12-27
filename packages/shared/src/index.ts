@@ -1354,6 +1354,20 @@ export interface OpenSystemTerminalResponse {
   message: string;
 }
 
+// Unified single-session terminal handoff: the same provider session resumes
+// in a native OS terminal (claude --resume / codex resume / agy --resume).
+export interface TerminalResumeSessionResponse {
+  ok: boolean;
+  launched: boolean;
+  terminal: string;
+  command: string;
+  runtime: RuntimeId;
+  provider_session_id: string | null;
+  workdir: string;
+  handed_off_to_terminal: boolean;
+  fallback_reason?: string | null;
+}
+
 export interface WorkspaceFileEntry {
   name: string;
   path: string;

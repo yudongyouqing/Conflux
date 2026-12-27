@@ -77,6 +77,7 @@ import {
   type SkillInventoryResponse,
   type SystemNetworkInfo,
   type TakeoverMode,
+  type TerminalResumeSessionResponse,
   type ThreadTakeoverResponse,
   type ToolApprovalDecision,
   type ToolApprovalDecideResponse,
@@ -853,6 +854,11 @@ export const api = {
     request<OpenSystemTerminalResponse>(`/threads/${threadId}/terminal/open-system`, {
       method: "POST",
     }),
+  resumeThreadInTerminal: (threadId: string) =>
+    request<TerminalResumeSessionResponse>(
+      `/threads/${encodeURIComponent(threadId)}/terminal/resume-session`,
+      { method: "POST" },
+    ),
   listWorkspaceFiles: (threadId: string, path = "") =>
     request<{ entries: WorkspaceFileEntry[] }>(
       `/threads/${threadId}/fs/tree${path ? `?path=${encodeURIComponent(path)}` : ""}`,
