@@ -10,6 +10,7 @@ import type {
 import {
   Check,
   CheckCircle2,
+  ExternalLink,
   FileDiff,
   FileText,
   GitMerge,
@@ -24,6 +25,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { ParallelResearchCard } from "./ParallelResearchCard";
 import type { WorkspaceToolTab } from "./WorkspaceToolPane";
@@ -240,8 +242,110 @@ function CustomizeSectionsMenu({
   );
 }
 
+interface TerminalResumeNoticeState {
+  text: string;
+  command: string | null;
+  copied: boolean;
+}
+
+// Unified single-session handoff action: hands the SAME provider session id to
+// a native OS terminal. When the host cannot spawn a terminal (headless), the
+// notice surfaces the exact copyable resume command instead.
+function ResumeTerminalAction({ thread, testId }: { thread: AgentThread; testId: string }) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<TerminalResumeNoticeState | null>(null);
+
+  const handleResume = async () => {
+    if (busy) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.resumeThreadInTerminal(thread.id);
+      if (res.handed_off_to_terminal) {
+        setNotice({ text: "已在系统终端恢复会话", command: null, copied: false });
+      } else if (res.launched) {
+        setNotice({
+          text: res.fallback_reason ?? "已打开系统终端，可粘贴命令恢复会话",
+          command: res.command || null,
+          copied: false,
+        });
+      } else {
+        setNotice({
+          text: res.fallback_reason ?? "无法启动系统终端，可手动执行恢复命令",
+          command: res.command || null,
+          copied: false,
+        });
+      }
+    } catch (err) {
+      setNotice({ text: err instanceof Error ? err.message : String(err), command: null, copied: false });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyCommand = async () => {
+    if (!notice?.command) return;
+    try {
+      await navigator.clipboard.writeText(notice.command);
+      setNotice({ ...notice, copied: true });
+    } catch {
+      // Clipboard unavailable (permissions/headless): the command stays selectable.
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        data-testid={testId}
+        aria-label="在终端恢复会话"
+        title="把当前会话交给系统终端继续（沿用同一会话 ID）"
+        disabled={busy}
+        onClick={() => void handleResume()}
+        className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] text-ink transition-colors hover:bg-tile-hover focus-visible:bg-tile-hover focus-visible:outline-none disabled:opacity-50"
+      >
+        {busy ? (
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin text-ink-muted" />
+        ) : (
+          <ExternalLink className="h-4 w-4 shrink-0 text-ink-muted" />
+        )}
+        <span className="flex-1">在终端恢复会话</span>
+      </button>
+      {notice && (
+        <div
+          data-testid="overview-resume-terminal-notice"
+          className="mx-1 mt-0.5 rounded-lg bg-tile/70 px-2 py-1.5 text-2xs text-ink-muted"
+        >
+          <div className="flex items-start gap-1.5">
+            <span className="min-w-0 flex-1 break-words">{notice.text}</span>
+            {notice.command && (
+              <button
+                type="button"
+                data-testid="overview-resume-terminal-copy-btn"
+                onClick={() => void copyCommand()}
+                className="shrink-0 rounded px-1 py-0.5 text-2xs text-accent transition-colors hover:bg-tile-hover"
+              >
+                {notice.copied ? "已复制" : "复制"}
+              </button>
+            )}
+          </div>
+          {notice.command && (
+            <code
+              data-testid="overview-resume-terminal-command"
+              className="mt-1 block break-all font-mono text-2xs text-ink"
+            >
+              {notice.command}
+            </code>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 // Image 1 (Expanded Right Panel Overview / New Tab search hub):
 export function WorkspaceOverviewPane({
+  thread,
   isGitRepo,
   gitFiles,
   pr,
@@ -299,6 +403,14 @@ export function WorkspaceOverviewPane({
         keywords: "terminal shell 终端 命令",
         icon: Terminal,
         kind: "tool" as const,
+      },
+      {
+        id: "term-resume" as const,
+        testId: "overview-open-resume-terminal-btn",
+        label: "在终端恢复会话",
+        keywords: "terminal resume 恢复 终端 会话 handoff",
+        icon: ExternalLink,
+        kind: "resume" as const,
       },
       {
         id: "preview" as const,
@@ -419,6 +531,15 @@ export function WorkspaceOverviewPane({
         {filteredActions.length > 0 && (
           <div className="space-y-0.5">
             {filteredActions.map((act) => {
+              if (act.kind === "resume") {
+                return (
+                  <ResumeTerminalAction
+                    key={`resume-terminal-${thread.id}`}
+                    thread={thread}
+                    testId={act.testId}
+                  />
+                );
+              }
               const Icon = act.icon;
               return (
                 <button
@@ -741,6 +862,11 @@ export function WorkspaceOverviewPopover({
               <Terminal className="h-4 w-4 shrink-0 text-ink-muted" />
               <span className="flex-1">终端</span>
             </button>
+            <ResumeTerminalAction
+              key={`resume-terminal-${thread.id}`}
+              thread={thread}
+              testId="overview-popover-resume-terminal-btn"
+            />
             <button
               type="button"
               data-testid="overview-popover-preview-btn"

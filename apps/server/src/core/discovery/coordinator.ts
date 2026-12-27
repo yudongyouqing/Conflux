@@ -950,6 +950,67 @@ export class DiscoveryCoordinator {
     return tail ? `\n--- 原会话最近上下文 ---\n${tail}` : "";
   }
 
+  // Structured takeover fallback: hand the external session's unfinished work
+  // to a fresh managed Conflux session in the same directory (or an isolated
+  // worktree when the original is still busy), carrying recent context.
+  private async takeoverViaManagedHandoff(
+    thread: AgentThread,
+    opts: {
+      prompt: string;
+      mode: "resume_wait" | "worktree_fork";
+      label: string;
+      useWorktree: boolean;
+      reasonHead: string;
+      reasonTail: string;
+      unavailableReason: string;
+    },
+  ): Promise<
+    | {
+        ok: true;
+        mode: "resume_wait" | "worktree_fork";
+        thread: AgentThread;
+        fallback?: TakeoverFallbackKind;
+        fallback_reason?: string;
+      }
+    | { ok: false; status: number; reason: string; lock?: SessionLockState }
+  > {
+    const manager = this.resolveManager();
+    if (!manager) return { ok: false, status: 503, reason: opts.unavailableReason };
+    const contextSummary = this.readTakeoverContextSummary(thread);
+    const handoffPrompt = opts.prompt
+      ? contextSummary
+        ? `你正在原目录接手 ${opts.label} 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${opts.prompt}`
+        : opts.prompt
+      : contextSummary
+        ? `你正在${opts.useWorktree ? "独立 Worktree 中" : "原目录"}接手 ${opts.label} 会话「${thread.name}」的未竟工作。${contextSummary}`
+        : "";
+    try {
+      const newThread = await manager.createAndStartThread({
+        workdir: thread.workdir,
+        name: `${thread.name} · 接管`,
+        runtime: thread.runtime,
+        model: thread.model ?? undefined,
+        approval_mode: thread.approval_mode,
+        use_worktree: opts.useWorktree,
+        ...(handoffPrompt ? { initial_prompt: handoffPrompt } : {}),
+      });
+      return {
+        ok: true,
+        mode: opts.mode,
+        fallback: "managed_handoff",
+        fallback_reason: `${opts.reasonHead}「${newThread.name}」${opts.reasonTail}`,
+        thread: newThread,
+      };
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      return {
+        ok: false,
+        status: typeof e.statusCode === "number" ? e.statusCode : 500,
+        reason: e.message ?? "托管接管失败",
+      };
+    }
+  }
+
   // Take over an external session: `worktree_fork` always succeeds (isolated
   async takeover(
     threadId: string,
@@ -969,6 +1030,7 @@ export class DiscoveryCoordinator {
     if (!thread) return { ok: false, status: 404, reason: "thread not found" };
     const mode = input.mode ?? this.getTakeoverMode();
     const prompt = input.prompt.trim();
+    const hookMcpExternal = thread.kind === "external" && thread.origin === "hook_mcp";
 
     if (mode === "worktree_fork") {
       if (!(await isGitRepo(thread.workdir))) {
@@ -1007,52 +1069,60 @@ export class DiscoveryCoordinator {
       }
     }
 
-    if (!prompt) {
+    // One-click takeover of an MCP-registered external session carries no
+    // prompt and never touches the running CLI, so it may bypass the lock.
+    if (!prompt && !hookMcpExternal) {
       return { ok: false, status: 400, reason: "prompt is required for resume_wait takeover" };
     }
     const lock = this.computeEffectiveLock(thread);
-    if (lock.locked) {
-      return { ok: false, status: 409, reason: "会话正在运行中，已上锁保护；待本轮结束后重试。", lock };
+    const lockRefusal = {
+      ok: false as const,
+      status: 409,
+      reason: "会话正在运行中，已上锁保护；待本轮结束后重试。",
+      lock,
+    };
+    if (lock.locked && !(hookMcpExternal && !prompt)) {
+      return lockRefusal;
     }
     if (isAntigravityIdeSession(thread)) {
       const agyLabel = thread.source_variant === "antigravity-app" ? "Antigravity App" : "Antigravity IDE";
-      const manager = this.resolveManager();
-      if (!manager) {
-        return {
-          ok: false,
-          status: 503,
-          reason: `${agyLabel} 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用`,
-        };
+      return this.takeoverViaManagedHandoff(thread, {
+        prompt,
+        mode,
+        label: agyLabel,
+        useWorktree: false,
+        reasonHead: `${agyLabel} 会话不支持 CLI 原地恢复，已携上下文切换为托管会话`,
+        reasonTail: "继续执行",
+        unavailableReason: `${agyLabel} 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用`,
+      });
+    }
+    const externalSessionId = thread.external_session_id?.trim() || "";
+    const hasResumableSessionId = externalSessionId.length > 0 && externalSessionId !== thread.id;
+    if (hookMcpExternal && (!prompt || !hasResumableSessionId)) {
+      // No resumable CLI session id (or a prompt-less one-click takeover):
+      // hand the session over to structured Conflux control instead of a
+      // CLI resume. While the external terminal is still busy, isolate the
+      // handoff in a Worktree so the running session stays untouched.
+      if (lock.locked && !(await isGitRepo(thread.workdir))) {
+        return lockRefusal;
       }
-      const contextSummary = this.readTakeoverContextSummary(thread);
-      const handoffPrompt = contextSummary
-        ? `你正在原目录接手 ${agyLabel} 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
-        : prompt;
-      try {
-        const newThread = await manager.createAndStartThread({
-          workdir: thread.workdir,
-          name: `${thread.name} · 接管`,
-          runtime: thread.runtime,
-          model: thread.model ?? undefined,
-          approval_mode: thread.approval_mode,
-          use_worktree: false,
-          initial_prompt: handoffPrompt,
-        });
-        return {
-          ok: true,
-          mode,
-          fallback: "managed_handoff",
-          fallback_reason: `${agyLabel} 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
-          thread: newThread,
-        };
-      } catch (err) {
-        const e = err as { statusCode?: number; message?: string };
-        return {
-          ok: false,
-          status: typeof e.statusCode === "number" ? e.statusCode : 500,
-          reason: e.message ?? `${agyLabel} 托管接管失败`,
-        };
-      }
+      return this.takeoverViaManagedHandoff(thread, {
+        prompt,
+        mode,
+        label: "外部终端",
+        useWorktree: lock.locked,
+        reasonHead: lock.locked
+          ? "外部终端运行中，已在独立 Worktree 接管为托管会话"
+          : hasResumableSessionId
+            ? "已接管为托管会话"
+            : "外部终端会话没有可恢复的 CLI 会话 ID，已切换为托管会话",
+        reasonTail: lock.locked
+          ? "（原会话不受干扰）"
+          : !prompt
+            ? "，输入消息即可继续"
+            : "",
+        unavailableReason: "接管外部终端会话需要托管执行器，当前暂不可用",
+      });
     }
     const sessionId = thread.external_session_id?.trim() || thread.id;
     const { model: baseModel, effort } = splitModelEffort(thread.model);
