@@ -393,7 +393,7 @@ export class ExtensionHost {
     };
   }
 
-  // Fork an isolated worker for `slotKey` (lazily) and handshake with `host.ping`.
+  // Fork a per-plugin worker for crash/env mediation — not an OS sandbox; Workspace Trust gates activation before this.
   private async ensureWorkerFor(slotKey: string): Promise<WorkerSlot> {
     if (this.disposed) throw makeErr("EXTENSION_HOST_DISPOSED: 扩展宿主已关闭");
     let slot = this.workers.get(slotKey);
@@ -789,7 +789,7 @@ export class ExtensionHost {
     }
   }
 
-  // Execute one plugin tool inside its isolated worker; throws on plugin errors.
+  // Execute one plugin tool in its worker process; the worker mediates env/secrets/network but is not a sandbox.
   async invokeTool(
     pluginId: string,
     toolName: string,

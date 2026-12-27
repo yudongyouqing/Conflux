@@ -2,7 +2,7 @@
 
 Conflux 提供两套互补的扩展与运行时基础设施：
 
-1. **插件系统、Extension Host 与统一工具网关（`ToolRegistry`）**：通过零依赖的 `@conflux/plugin-sdk` 扩展主题、工具、命令、视图与事件钩子，并以隔离进程 + 三级风险审批保障安全。
+1. **插件系统、Extension Host 与统一工具网关（`ToolRegistry`）**：通过零依赖的 `@conflux/plugin-sdk` 扩展主题、工具、命令、视图与事件钩子，并以工作区信任审批、进程级隔离与三级风险审批协同约束风险。
 2. **原生 SDK 全能力对齐**：在统一的 `RuntimeAdapter` 契约下，深度对接 Claude Agent SDK、Codex app-server 与 Antigravity ACP（`agy acp`）。
 
 ---
@@ -61,8 +61,11 @@ export default definePlugin({
 });
 ```
 
-### Extension Host 安全边界
+### 安全与信任边界
 
+- **工作区信任是真正的安全边界**：项目级可执行插件默认不信任，也不会运行。首次点击「信任并启用」时会弹出披露弹窗，完整列出其声明的权限（含 `network:` URL 前缀与 `secrets:read`）、可回退读取的环境变量名、贡献的工具与风险等级、以及自定义界面脚本；确认后插件代码才会在本机运行。
+- **进程隔离不等于沙箱**：每个可执行插件运行在独立的 Node.js 子进程中，用于崩溃隔离、环境变量净化与密钥/网络访问中介，但这不是操作系统级沙箱——受信任的插件代码会以你当前用户的权限运行。
+- **Web Component 界面脚本**：Shadow DOM 只隔离样式，不隔离脚本；插件的 `uiFile` 脚本会加载进 Conflux 窗口并与页面同源，可完整访问当前窗口，因此在信任审批中被单独披露。
 - **环境变量净化**：子进程仅继承 `PATH`、`HOME`、`TMP` 等最小系统白名单，宿主机上的 `ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 等凭据绝不透传；插件密钥只能通过 `ctx.secrets.get` 按 manifest 声明读取（以 AES-256-GCM 加密存储于 SQLite，密钥文件权限 `0600`）。
 - **网络权限与 SSRF 防护**：`ctx.http.fetch` 强制校验 manifest 声明的 `network:<origin-prefix>`，拦截回环/链路本地/元数据地址与越权重定向。
 - **内置参考实现**：Conflux 自带 `conflux.github` 可执行插件，提供 `github.list_prs`（`read`）、`github.comment_pr`（`write`，触发三级审批）、`/github-pr` 命令与 PR 视图。

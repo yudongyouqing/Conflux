@@ -521,6 +521,7 @@ interface WebComponentPluginViewProps {
   loadModule?: (url: string) => Promise<unknown>;
 }
 
+// Shadow DOM below isolates styling only: the uiFile module is imported same-origin into this window with full JS access.
 function WebComponentPluginView({
   pluginId,
   view,

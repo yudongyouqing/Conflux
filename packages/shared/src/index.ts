@@ -2143,6 +2143,19 @@ export interface PluginValidationIssue {
   message: string;
 }
 
+export interface PluginTrustToolSummary {
+  name: string;
+  title: string;
+  risk_level: ToolRiskLevel;
+}
+
+export interface PluginTrustViewSummary {
+  id: string;
+  title: string;
+  renderer: PluginViewRendererKind;
+  ui_file: string | null;
+}
+
 export interface PluginInventoryEntry {
   id: string;
   name: string;
@@ -2166,6 +2179,9 @@ export interface PluginInventoryEntry {
   command_count: number;
   view_count: number;
   permissions: string[];
+  env_fallbacks: string[];
+  tools: PluginTrustToolSummary[];
+  views: PluginTrustViewSummary[];
   trusted: boolean;
   trust_required: boolean;
   last_error: string | null;
