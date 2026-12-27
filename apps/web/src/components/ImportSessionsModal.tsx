@@ -249,11 +249,11 @@ export function ImportSessionsModal({
       onClose={onClose}
       testId="import-sessions-modal"
       ariaLabel="导入会话"
-      panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
+      panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-        <div className="flex items-center justify-between rounded-t-xl border-b border-line bg-paper/70 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line bg-elev/95 px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2">
-            <h2 className="text-sm font-semibold text-ink">导入会话</h2>
+            <h2 className="text-sm font-semibold tracking-tight text-ink">导入会话</h2>
             {remoteTarget && (
               <span
                 data-testid="import-sessions-remote-badge"
@@ -281,8 +281,9 @@ export function ImportSessionsModal({
             <X size={16} />
           </button>
         </div>
-        <div className="px-4 pt-4">
-          <PickerFilters
+        <div className="flex min-h-0 flex-1 flex-col bg-surface/95 px-5 pb-5 pt-4">
+          <div className="shrink-0">
+            <PickerFilters
             autoFocus
             placeholder="搜索标题、目录或会话 ID"
             query={query}
@@ -325,11 +326,11 @@ export function ImportSessionsModal({
               </button>
             </div>
           )}
-        </div>
-        <div
-          ref={list}
-          className="mx-4 mb-4 mt-3 min-h-0 overflow-y-auto overscroll-contain rounded-lg border border-line bg-paper"
-        >
+          </div>
+          <div
+            ref={list}
+            className="mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-xl border border-line bg-paper"
+          >
           {loading ? (
             <div className="p-6 text-center text-xs">正在查找会话…</div>
           ) : loadError ? (
@@ -443,8 +444,9 @@ export function ImportSessionsModal({
               历史会话较多，仅显示最近的记录
             </div>
           )}
+          </div>
         </div>
-        <div className="flex items-center gap-2 rounded-b-xl border-t border-line px-4 py-2.5 text-xs">
+        <div className="flex items-center gap-2 border-t border-line bg-elev/95 px-5 py-3 text-xs">
           <div className="mr-auto text-ink-muted">
             {picked.length > 0 && (
               <>

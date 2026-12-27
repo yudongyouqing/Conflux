@@ -44,6 +44,7 @@ import {
   Copy,
   Cpu,
   FileCode2,
+  FileSearch,
   GitBranch,
   History,
   Loader2,
@@ -211,22 +212,98 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
   return items;
 }
 
+const READONLY_TOOL_NAMES = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "search",
+  "find",
+  "listdir",
+  "viewfile",
+  "read_file",
+  "grep_search",
+  "find_by_name",
+  "list_dir",
+]);
+
+// Base name of a tool call, ignoring runtime prefixes like "server:tool".
+function toolBaseName(raw: string): string {
+  const trimmed = raw.trim();
+  const base = trimmed.includes(":") ? trimmed.slice(trimmed.lastIndexOf(":") + 1) : trimmed;
+  return base.trim().toLowerCase();
+}
+
+// True for read-only exploration tools that never mutate the workspace.
+function isReadonlyExplorationName(name?: string | null): boolean {
+  if (!name || !name.trim()) return false;
+  return READONLY_TOOL_NAMES.has(toolBaseName(name));
+}
+
+// True when a tool step ended in failure (errored status or non-zero exit).
+function isFailedToolPayload(payload: Record<string, unknown>): boolean {
+  const status = typeof payload.status === "string" ? payload.status : null;
+  const exitCode =
+    typeof payload.exitCode === "number"
+      ? payload.exitCode
+      : typeof payload.exit_code === "number"
+        ? payload.exit_code
+        : null;
+  return (
+    status === "failed" ||
+    status === "error" ||
+    payload.isError === true ||
+    payload.is_error === true ||
+    (exitCode !== null && exitCode !== 0)
+  );
+}
+
+// Eligible for quiet grouping: a read-only exploration tool that succeeded.
+function isQuietReadonlyTool(payload: Record<string, unknown>): boolean {
+  if (typeof payload.command === "string" && payload.command.trim()) return false;
+  if (isFailedToolPayload(payload)) return false;
+  for (const field of ["name", "toolName", "title"]) {
+    const v = payload[field];
+    if (typeof v === "string" && v.trim()) return isReadonlyExplorationName(v);
+  }
+  return false;
+}
+
 type TimelineSegment =
   | { type: "item"; item: TimelineItem }
-  | { type: "process"; items: TimelineItem[] };
+  | { type: "process"; items: TimelineItem[] }
+  | { type: "readonly"; items: TimelineItem[] };
 
 // Collapse runs of intermediate reasoning/tool steps between conversational
 function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
   const segments: TimelineSegment[] = [];
   let run: TimelineItem[] = [];
-  const flush = () => {
+  const flushRun = () => {
     if (run.length === 0) return;
     const thinkingCount = run.filter((i) => i.kind === "thinking").length;
     const toolCount = run.length - thinkingCount;
     if (thinkingCount >= 1 || toolCount >= 3) {
       segments.push({ type: "process", items: run });
     } else {
-      for (const item of run) segments.push({ type: "item", item });
+      let streak: TimelineItem[] = [];
+      const flushStreak = () => {
+        if (streak.length === 0) return;
+        if (streak.length >= 2) {
+          segments.push({ type: "readonly", items: streak });
+        } else {
+          for (const item of streak) segments.push({ type: "item", item });
+        }
+        streak = [];
+      };
+      for (const item of run) {
+        if (item.kind === "tool" && isQuietReadonlyTool(item.payload)) {
+          streak.push(item);
+        } else {
+          flushStreak();
+          segments.push({ type: "item", item });
+        }
+      }
+      flushStreak();
     }
     run = [];
   };
@@ -234,11 +311,11 @@ function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
     if (item.kind === "thinking" || item.kind === "tool") {
       run.push(item);
     } else {
-      flush();
+      flushRun();
       segments.push({ type: "item", item });
     }
   }
-  flush();
+  flushRun();
   return segments;
 }
 
@@ -404,12 +481,7 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
       : typeof item.payload.exit_code === "number"
         ? item.payload.exit_code
         : null;
-  const isFailed =
-    status === "failed" ||
-    status === "error" ||
-    item.payload.isError === true ||
-    item.payload.is_error === true ||
-    (exitCode !== null && exitCode !== 0);
+  const isFailed = isFailedToolPayload(item.payload);
   const isPassed =
     !isFailed &&
     (status === "completed" || status === "succeeded" || status === "ok" || exitCode === 0);
@@ -617,17 +689,94 @@ function TimelineProcessGroup({ items, threadId }: { items: TimelineItem[]; thre
       </button>
       {open && (
         <div className="space-y-1.5 border-t border-line px-3 py-2">
-          {items.map((item) =>
-            item.kind === "thinking" ? (
-              <ThinkingRow key={item.key} text={item.text ?? ""} />
-            ) : (
-              <ToolRow key={item.key} item={item} threadId={threadId} />
-            ),
+          {renderWithReadonlyGroups(
+            items,
+            (item) => item.kind === "tool" && isQuietReadonlyTool(item.payload),
+            (item) => item.key,
+            (item) =>
+              item.kind === "thinking" ? (
+                <ThinkingRow key={item.key} text={item.text ?? ""} />
+              ) : (
+                <ToolRow key={item.key} item={item} threadId={threadId} />
+              ),
           )}
         </div>
       )}
     </div>
   );
+}
+
+// Quiet, default-collapsed summary covering a run of consecutive read-only exploration steps.
+function ReadonlyToolGroup({
+  count,
+  autoExpand = false,
+  children,
+}: {
+  count: number;
+  autoExpand?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const expanded = open || autoExpand;
+  return (
+    <div
+      data-testid="readonly-tool-group"
+      data-open={expanded ? "true" : "false"}
+      className="cfx-acc-group border-l-2 border-line pl-3"
+    >
+      <button
+        type="button"
+        data-testid="readonly-tool-group-toggle"
+        aria-expanded={expanded}
+        onClick={() => setOpen((v) => !v)}
+        className="cfx-acc-head flex items-center gap-1 py-0.5 text-2xs text-ink-faint transition-colors hover:text-ink"
+      >
+        <ChevronDown className="cfx-acc-chevron h-3 w-3 shrink-0" aria-hidden="true" />
+        <FileSearch className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="font-medium">已查阅 {count} 步</span>
+      </button>
+      <div className="cfx-acc-body" aria-hidden={!expanded}>
+        <div className="cfx-acc-inner">
+          <div className="space-y-1.5 py-1">{children}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Chunks consecutive quiet read-only entries into nested expandable summaries.
+function renderWithReadonlyGroups<T>(
+  entries: T[],
+  isQuiet: (entry: T) => boolean,
+  keyOf: (entry: T) => string,
+  render: (entry: T) => React.ReactNode,
+  autoExpand = false,
+): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  let streak: T[] = [];
+  const flushStreak = () => {
+    if (streak.length === 0) return;
+    if (streak.length >= 2) {
+      out.push(
+        <ReadonlyToolGroup key={`ro-${keyOf(streak[0])}`} count={streak.length} autoExpand={autoExpand}>
+          {streak.map(render)}
+        </ReadonlyToolGroup>,
+      );
+    } else {
+      for (const entry of streak) out.push(render(entry));
+    }
+    streak = [];
+  };
+  for (const entry of entries) {
+    if (isQuiet(entry)) {
+      streak.push(entry);
+    } else {
+      flushStreak();
+      out.push(render(entry));
+    }
+  }
+  flushStreak();
+  return out;
 }
 
 const LOCK_SOURCE_LABELS: Record<string, string> = {
@@ -980,7 +1129,8 @@ function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 
 type TranscriptSegment =
   | { type: "block"; block: TranscriptBlock }
-  | { type: "process"; blocks: TranscriptBlock[] };
+  | { type: "process"; blocks: TranscriptBlock[] }
+  | { type: "readonly"; blocks: TranscriptBlock[] };
 
 // True for intermediate reasoning/tool steps eligible for process grouping.
 function isTranscriptProcessStep(block: TranscriptBlock): boolean {
@@ -994,11 +1144,21 @@ function isTranscriptProcessStep(block: TranscriptBlock): boolean {
   return !isTranscriptUserInputTool(block.use.tool_name);
 }
 
+// Paired read-only exploration tool step whose result did not error.
+function isReadonlyToolPairBlock(block: TranscriptBlock): boolean {
+  return (
+    block.type === "tool_pair" &&
+    block.result?.is_error !== true &&
+    !isTranscriptUserInputTool(block.use.tool_name) &&
+    isReadonlyExplorationName(block.use.tool_name)
+  );
+}
+
 // Collapse runs of thinking + non-choice tool steps between conversational
 function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[] {
   const segments: TranscriptSegment[] = [];
   let run: TranscriptBlock[] = [];
-  const flush = () => {
+  const flushRun = () => {
     if (run.length === 0) return;
     const thinkingCount = run.filter(
       (b) => b.type === "item" && b.item.kind === "thinking",
@@ -1007,7 +1167,25 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
     if (thinkingCount >= 1 || toolCount >= 3) {
       segments.push({ type: "process", blocks: run });
     } else {
-      for (const block of run) segments.push({ type: "block", block });
+      let streak: TranscriptBlock[] = [];
+      const flushStreak = () => {
+        if (streak.length === 0) return;
+        if (streak.length >= 2) {
+          segments.push({ type: "readonly", blocks: streak });
+        } else {
+          for (const block of streak) segments.push({ type: "block", block });
+        }
+        streak = [];
+      };
+      for (const block of run) {
+        if (isReadonlyToolPairBlock(block)) {
+          streak.push(block);
+        } else {
+          flushStreak();
+          segments.push({ type: "block", block });
+        }
+      }
+      flushStreak();
     }
     run = [];
   };
@@ -1015,11 +1193,11 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
     if (isTranscriptProcessStep(block)) {
       run.push(block);
     } else {
-      flush();
+      flushRun();
       segments.push({ type: "block", block });
     }
   }
-  flush();
+  flushRun();
   return segments;
 }
 
@@ -1047,18 +1225,18 @@ function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean
   );
 }
 
-// A process group matches when any of its inner blocks does.
+// A process or read-only group matches when any of its inner blocks does.
 function segmentMatchesNeedle(segment: TranscriptSegment, needle: string): boolean {
-  if (segment.type === "process") {
+  if (segment.type === "process" || segment.type === "readonly") {
     return segment.blocks.some((b) => transcriptBlockMatches(b, needle));
   }
   return transcriptBlockMatches(segment.block, needle);
 }
 
 function transcriptSegmentKey(segment: TranscriptSegment): string {
-  if (segment.type === "process") {
+  if (segment.type === "process" || segment.type === "readonly") {
     const first = segment.blocks[0];
-    return `process-${first.type === "item" ? first.item.id : first.use.id}`;
+    return `${segment.type}-${first.type === "item" ? first.item.id : first.use.id}`;
   }
   const block = segment.block;
   return block.type === "tool_pair" ? block.use.id : block.item.id;
@@ -1101,22 +1279,28 @@ function ThinkingProcessGroup({
       </button>
       {expanded && (
         <div className="space-y-1.5 border-t border-line px-3 py-2">
-          {blocks.map((block) => {
-            if (block.type === "tool_pair") {
-              return (
-                <TranscriptToolPairCard
-                  key={block.use.id}
-                  use={block.use}
-                  result={block.result}
-                  onCopy={onCopyItem}
-                />
-              );
-            }
-            if (block.item.kind === "thinking") {
-              return <ThinkingRow key={block.item.id} text={block.item.text} />;
-            }
-            return <TranscriptToolRow key={block.item.id} item={block.item} />;
-          })}
+          {renderWithReadonlyGroups(
+            blocks,
+            (block) => isReadonlyToolPairBlock(block),
+            (block) => (block.type === "tool_pair" ? block.use.id : block.item.id),
+            (block) => {
+              if (block.type === "tool_pair") {
+                return (
+                  <TranscriptToolPairCard
+                    key={block.use.id}
+                    use={block.use}
+                    result={block.result}
+                    onCopy={onCopyItem}
+                  />
+                );
+              }
+              if (block.item.kind === "thinking") {
+                return <ThinkingRow key={block.item.id} text={block.item.text} />;
+              }
+              return <TranscriptToolRow key={block.item.id} item={block.item} />;
+            },
+            autoExpand,
+          )}
         </div>
       )}
     </div>
@@ -1260,6 +1444,22 @@ const TranscriptView = memo(function TranscriptView({
           autoExpand={Boolean(needle)}
           onCopyItem={onCopyItem}
         />
+      );
+    }
+    if (segment.type === "readonly") {
+      return (
+        <ReadonlyToolGroup count={segment.blocks.length} autoExpand={Boolean(needle)}>
+          {segment.blocks.map((block) =>
+            block.type === "tool_pair" ? (
+              <TranscriptToolPairCard
+                key={block.use.id}
+                use={block.use}
+                result={block.result}
+                onCopy={onCopyItem}
+              />
+            ) : null,
+          )}
+        </ReadonlyToolGroup>
       );
     }
     const block = segment.block;
@@ -3032,6 +3232,18 @@ export function AgentWorkbench({
                   items={segment.items}
                   threadId={thread.id}
                 />
+              );
+            }
+            if (segment.type === "readonly") {
+              return (
+                <ReadonlyToolGroup
+                  key={`readonly-${segment.items[0].key}`}
+                  count={segment.items.length}
+                >
+                  {segment.items.map((item) => (
+                    <ToolRow key={item.key} item={item} threadId={thread.id} />
+                  ))}
+                </ReadonlyToolGroup>
               );
             }
             const item = segment.item;

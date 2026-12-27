@@ -45,9 +45,9 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
       onClose={onClose}
       testId="connect-remote-modal"
       ariaLabel="接入远程 Agent"
-      panelClassName="flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-xl"
+      panelClassName="flex max-h-[88vh] w-full max-w-[560px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line bg-elev/95 px-5 py-3.5">
           <div>
             <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
               <Link2 className="h-4 w-4 text-ink-muted" />
@@ -67,7 +67,7 @@ export function ConnectRemoteModal({ open, onClose, network }: ConnectRemoteModa
           </button>
         </div>
 
-        <div className="space-y-4 overflow-y-auto overscroll-contain p-4">
+        <div className="space-y-4 overflow-y-auto overscroll-contain bg-surface/95 p-5">
           <div className="flex gap-1.5">
             {(
               [
@@ -198,9 +198,9 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
       onClose={onClose}
       testId="call-history-modal"
       ariaLabel="历史通话"
-      panelClassName="flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-xl"
+      panelClassName="flex max-h-[85vh] w-full max-w-[600px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line bg-elev/95 px-5 py-3.5">
           <h2 className="flex items-center gap-2 text-[13.5px] font-semibold text-ink">
             <History className="h-4 w-4 text-ink-muted" />
             <span>历史通话</span>
@@ -215,7 +215,7 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
           </button>
         </div>
 
-        <div className="space-y-2.5 overflow-y-auto overscroll-contain p-4">
+        <div className="space-y-2.5 overflow-y-auto overscroll-contain bg-surface/95 p-5">
           {calls.length === 0 && (
             <div className="py-10 text-center text-xs text-ink-faint">
               暂无历史通话
@@ -230,7 +230,6 @@ export function CallHistoryModal({ open, onClose, calls }: CallHistoryModalProps
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-2xs text-ink-faint">
                 <span>
                   {c.from_name || c.from_session} → {c.to_name || c.to_session}
-                  {c.trace_id ? ` · ${c.trace_id}` : ""}
                 </span>
                 <span
                   className={
