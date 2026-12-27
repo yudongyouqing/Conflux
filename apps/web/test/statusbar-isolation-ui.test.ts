@@ -434,9 +434,7 @@ describe("Per-screen status bar isolation", () => {
     await waitFor(() => {
       const bar = view.getByTestId("workspace-statusbar");
       assert.match(bar.textContent ?? "", /⎇ feat\/524-statusbar/);
-      assert.match(bar.textContent ?? "", /\+12/);
-      assert.match(bar.textContent ?? "", /-4/);
-      assert.match(bar.textContent ?? "", /PR #512 · 1\/2 checks/);
+      assert.doesNotMatch(bar.textContent ?? "", /\+12|-4|checks/);
       assert.match(bar.textContent ?? "", /MCP 已就绪/);
     });
     for (const other of ["graph", "skills", "plugins", "settings"]) {
@@ -493,7 +491,7 @@ describe("Per-screen status bar isolation", () => {
     await waitFor(() => {
       const bar = view.getByTestId("workspace-statusbar");
       assert.match(bar.textContent ?? "", /⎇ feat\/524-statusbar/);
-      assert.match(bar.textContent ?? "", /PR #512 · 1\/2 checks/);
+      assert.doesNotMatch(bar.textContent ?? "", /\+12|-4|checks/);
     });
   });
 
