@@ -846,6 +846,32 @@ interface LoadedPlugin {
   cssByTheme: Map<string, { css: string | null; issues: PluginValidationIssue[] }>;
 }
 
+// Trust-review metadata derived from the manifest: names and risk levels only, never secret values.
+function trustReviewSummaries(manifest: PluginManifest | null): {
+  envFallbacks: string[];
+  tools: PluginInventoryEntry["tools"];
+  views: PluginInventoryEntry["views"];
+} {
+  const settings = manifest?.contributes?.settings ?? [];
+  const envFallbacks = settings
+    .map((s) => s.envFallback)
+    .filter((name): name is string => typeof name === "string" && name !== "");
+  return {
+    envFallbacks,
+    tools: (manifest?.contributes?.tools ?? []).map((t) => ({
+      name: t.name,
+      title: t.title,
+      risk_level: t.riskLevel,
+    })),
+    views: (manifest?.contributes?.views ?? []).map((v) => ({
+      id: v.id,
+      title: v.title,
+      renderer: v.renderer,
+      ui_file: v.uiFile ?? null,
+    })),
+  };
+}
+
 export interface DiscoveredPlugin {
   entry: PluginInventoryEntry;
   manifest: PluginManifest | null;
@@ -950,6 +976,9 @@ function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
         command_count: 0,
         view_count: 0,
         permissions: def.manifest.permissions ?? [],
+        env_fallbacks: [],
+        tools: [],
+        views: [],
         trusted: general?.trusted ?? defaultTrusted("builtin"),
         trust_required: false,
         last_error: general?.lastError ?? null,
@@ -1031,6 +1060,7 @@ function scanDirectory(
       const kind = manifest?.kind ?? "declarative";
       const trustRequired = kind === "executable" && scope === "project";
       const { exact, general } = lookupPluginState(states, id, scope, projectId);
+      const trustReview = trustReviewSummaries(manifest);
       out.push({
         entry: {
           id,
@@ -1055,6 +1085,9 @@ function scanDirectory(
           command_count: manifest?.contributes?.commands?.length ?? 0,
           view_count: manifest?.contributes?.views?.length ?? 0,
           permissions: manifest?.permissions ?? [],
+          env_fallbacks: trustReview.envFallbacks,
+          tools: trustReview.tools,
+          views: trustReview.views,
           trusted: exact ? exact.trusted : defaultTrusted(scope),
           trust_required: trustRequired,
           last_error: general ? general.lastError : null,

@@ -2,7 +2,7 @@
 
 Conflux ships two complementary extensibility and runtime pillars:
 
-1. **Plugin System, Extension Host & Unified Tool Gateway (`ToolRegistry`)**: Extend themes, tools, slash commands, views, and event hooks with the zero-dependency `@conflux/plugin-sdk`, isolated in a dedicated worker process behind 3-tier risk approval.
+1. **Plugin System, Extension Host & Unified Tool Gateway (`ToolRegistry`)**: Extend themes, tools, slash commands, views, and event hooks with the zero-dependency `@conflux/plugin-sdk`, guarded by Workspace Trust approval, per-process isolation, and 3-tier risk approval working together.
 2. **Full Native SDK Parity**: Drive Claude Agent SDK, Codex app-server, and Antigravity ACP (`agy acp`) through one unified `RuntimeAdapter` contract.
 
 ---
@@ -61,8 +61,11 @@ export default definePlugin({
 });
 ```
 
-### Extension Host Security Model
+### Security & Trust Boundary
 
+- **Workspace Trust is the real security boundary**: Project-scoped executable plugins are untrusted and never run by default. Clicking "Trust & Enable" first opens a disclosure modal listing the plugin's declared permissions (including `network:` URL prefixes and `secrets:read`), environment variable fallback names, contributed tools with their risk levels, and any custom UI scripts; only after confirmation does the plugin's code run on your machine.
+- **Process isolation is not a sandbox**: Each executable plugin runs in its own Node.js child process for crash isolation, environment scrubbing, and secrets/network mediation — but this is not an OS-level sandbox: trusted plugin code runs with your user privileges.
+- **Web Component UI scripts**: Shadow DOM isolates styling only, never script; a plugin's `uiFile` script is loaded into the Conflux window same-origin with full access to that window, which is why it is disclosed separately during trust approval.
 - **Scrubbed worker environment**: Workers inherit only a minimal OS allowlist (`PATH`, `HOME`, `TMP`, etc.); host credentials (`ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, etc.) are never exposed. Secrets flow solely through `ctx.secrets.get`, encrypted at rest in SQLite with AES-256-GCM (`0600` key file).
 - **Network permission & SSRF guards**: `ctx.http.fetch` enforces manifest `network:<origin-prefix>` rules and blocks loopback, link-local, metadata endpoints, and unauthorized redirects.
 - **Built-in reference plugin**: Conflux bundles `conflux.github`, providing `github.list_prs` (`read`), `github.comment_pr` (`write`, gated by 3-tier approval), `/github-pr`, and a declarative PR panel view.

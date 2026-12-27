@@ -9,12 +9,14 @@ import type {
   PluginThemePalette,
   PluginViewInfo,
   ResolvedPluginTheme,
+  ToolRiskLevel,
 } from "@conflux/shared";
 import {
   AlertTriangle,
   ArrowLeft,
   Check,
   Folder,
+  Globe,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -465,6 +467,174 @@ function PluginViewsPanel() {
   );
 }
 
+const TRUST_RISK_META: Record<ToolRiskLevel, { label: string; tone: string }> = {
+  read: { label: "只读", tone: "border-info/35 bg-info-soft text-info" },
+  write: { label: "写入", tone: "border-warning/40 bg-warning-soft text-warning" },
+  destructive: { label: "高危", tone: "border-danger/40 bg-danger-soft text-danger" },
+};
+
+// 信任审批弹窗：先完整披露权限、环境变量、工具风险与界面脚本，确认后才真正信任。
+function PluginTrustModal({
+  plugin,
+  busy,
+  error,
+  onCancel,
+  onConfirm,
+}: {
+  plugin: PluginInventoryEntry;
+  busy: boolean;
+  error: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const permissions = plugin.permissions ?? [];
+  const envFallbacks = plugin.env_fallbacks ?? [];
+  const tools = plugin.tools ?? [];
+  const scriptViews = (plugin.views ?? []).filter((v) => v.renderer === "web-component");
+  return (
+    <ModalShell
+      open
+      onClose={onCancel}
+      testId="plugin-trust-modal"
+      ariaLabel="信任项目插件"
+      panelClassName="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-xl"
+    >
+      <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+        <ShieldAlert className="h-4 w-4 shrink-0 text-warning" />
+        <span className="text-xs font-semibold text-ink">信任并启用项目插件</span>
+      </div>
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-3.5">
+        <div>
+          <div className="text-sm font-semibold text-ink">{plugin.name}</div>
+          <div className="mt-0.5 font-mono text-2xs text-ink-faint">
+            {plugin.id} · v{plugin.version}
+          </div>
+          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-2xs text-ink-muted">
+            <Folder className="h-2.5 w-2.5 shrink-0" />
+            <span className="shrink-0">{plugin.project_name ?? "项目插件"}</span>
+            <span className="min-w-0 truncate font-mono text-ink-faint" title={plugin.dir}>
+              {plugin.dir}
+            </span>
+          </div>
+        </div>
+
+        <div
+          data-testid="plugin-trust-notice"
+          className="rounded-lg border border-warning/40 bg-warning-soft/60 px-3 py-2.5 text-2xs leading-relaxed text-ink-muted"
+        >
+          <span className="font-semibold text-warning">信任后会在本机运行它的代码。</span>
+          若包含自定义界面脚本，脚本可完全访问当前 Conflux 窗口；请只信任来源可靠的插件。
+        </div>
+
+        {permissions.length > 0 && (
+          <div data-testid="plugin-trust-permissions" className="space-y-1.5">
+            <div className="text-2xs font-semibold text-ink-faint">声明的权限</div>
+            <div className="flex flex-wrap gap-1">
+              {permissions.map((permission) => {
+                const sensitive =
+                  permission.startsWith("network:") || permission === "secrets:read";
+                return (
+                  <span
+                    key={permission}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.2 font-mono text-2xs ${
+                      sensitive
+                        ? "border border-warning/40 bg-warning-soft text-warning"
+                        : "bg-tile text-ink-muted"
+                    }`}
+                  >
+                    {permission.startsWith("network:") && <Globe className="h-2.5 w-2.5 shrink-0" />}
+                    {permission === "secrets:read" && <KeyRound className="h-2.5 w-2.5 shrink-0" />}
+                    {permission}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {envFallbacks.length > 0 && (
+          <div data-testid="plugin-trust-env-fallbacks" className="space-y-1.5">
+            <div className="text-2xs font-semibold text-ink-faint">可读取的环境变量（密钥未配置时的回退）</div>
+            <div className="flex flex-wrap gap-1">
+              {envFallbacks.map((name) => (
+                <span
+                  key={name}
+                  className="rounded bg-tile px-1.5 py-0.2 font-mono text-2xs text-ink-muted"
+                >
+                  {name}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {tools.length > 0 && (
+          <div data-testid="plugin-trust-tools" className="space-y-1.5">
+            <div className="text-2xs font-semibold text-ink-faint">提供的工具</div>
+            <div className="space-y-1">
+              {tools.map((tool) => {
+                const meta = TRUST_RISK_META[tool.risk_level] ?? TRUST_RISK_META.read;
+                return (
+                  <div
+                    key={tool.name}
+                    className="flex items-center justify-between gap-2 rounded bg-tile px-2.5 py-1.5"
+                  >
+                    <span className="min-w-0 truncate font-mono text-2xs text-ink">{tool.name}</span>
+                    <span className={`shrink-0 rounded border px-1.5 py-0.2 text-2xs ${meta.tone}`}>
+                      {meta.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {scriptViews.length > 0 && (
+          <div data-testid="plugin-trust-views" className="space-y-1.5">
+            <div className="text-2xs font-semibold text-ink-faint">自定义界面脚本（Web Component）</div>
+            {scriptViews.map((view) => (
+              <div
+                key={view.id}
+                className="flex min-w-0 items-center justify-between gap-2 rounded bg-tile px-2.5 py-1.5"
+              >
+                <span className="min-w-0 truncate text-2xs text-ink">{view.title}</span>
+                <span className="shrink-0 truncate font-mono text-2xs text-ink-faint">
+                  {view.ui_file}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-line bg-paper/70 px-4 py-2.5">
+        {error && (
+          <span className="mr-auto min-w-0 truncate font-mono text-2xs text-danger">{error}</span>
+        )}
+        <button
+          type="button"
+          data-testid="plugin-trust-cancel"
+          disabled={busy}
+          onClick={onCancel}
+          className="h-7 rounded-md border border-line-strong bg-elev px-3 text-2xs font-medium text-ink-muted hover:text-ink disabled:opacity-45"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          data-testid="plugin-trust-confirm"
+          disabled={busy}
+          onClick={onConfirm}
+          className="cfx-tactile-primary inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-45"
+        >
+          {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
+          {busy ? "正在信任…" : "信任并启用"}
+        </button>
+      </div>
+    </ModalShell>
+  );
+}
+
 export function PluginsView({
   onBackToWorkspace,
   onApplyPluginTheme,
@@ -485,6 +655,7 @@ export function PluginsView({
   const [selectedPluginSlot, setSelectedPluginSlot] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [trustTarget, setTrustTarget] = useState<PluginInventoryEntry | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -603,7 +774,7 @@ export function PluginsView({
     }
   };
 
-  const handleTrust = async (plugin: PluginInventoryEntry) => {
+  const handleTrust = async (plugin: PluginInventoryEntry): Promise<boolean> => {
     setBusyAction(`trust:${plugin.id}`);
     setError(null);
     setNotice(null);
@@ -615,11 +786,19 @@ export function PluginsView({
       });
       await refreshInventory();
       setNotice(`已信任并启用 ${plugin.name}（其工具已注册到工具网关）`);
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleConfirmTrust = async () => {
+    if (!trustTarget) return;
+    const ok = await handleTrust(trustTarget);
+    if (ok) setTrustTarget(null);
   };
 
   const handleReload = async (plugin: PluginInventoryEntry) => {
@@ -1168,7 +1347,7 @@ export function PluginsView({
                     type="button"
                     data-testid="plugin-trust-btn"
                     disabled={busyAction !== null}
-                    onClick={() => void handleTrust(selectedPlugin)}
+                    onClick={() => setTrustTarget(selectedPlugin)}
                     className="cfx-tactile-primary inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
                   >
                     <ShieldCheck className="h-3 w-3" />
@@ -1425,6 +1604,16 @@ export function PluginsView({
         )}
       </section>
       </div>
+      )}
+
+      {trustTarget && (
+        <PluginTrustModal
+          plugin={trustTarget}
+          busy={busyAction !== null}
+          error={error}
+          onCancel={() => setTrustTarget(null)}
+          onConfirm={() => void handleConfirmTrust()}
+        />
       )}
 
       <ModalShell

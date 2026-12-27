@@ -572,6 +572,12 @@ describe("Plugins Manager UI", () => {
           tool_count: 2,
           settings_count: 0,
           permissions: ["network:https://api.github.com"],
+          env_fallbacks: [],
+          tools: [
+            { name: "team.toolbelt.echo", title: "Echo", risk_level: "read" },
+            { name: "team.toolbelt.deploy", title: "Deploy", risk_level: "write" },
+          ],
+          views: [],
           trusted: false,
           trust_required: true,
           last_error: null,
@@ -638,12 +644,19 @@ describe("Plugins Manager UI", () => {
     // Reload is blocked while the plugin is untrusted.
     assert.equal((view.getByTestId("plugin-reload-btn") as HTMLButtonElement).disabled, true);
 
-    // Trusting posts to /trust with { trusted: true }.
+    // Trusting opens the disclosure modal; confirming posts to /trust with { trusted: true }.
     fireEvent.click(view.getByTestId("plugin-trust-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-trust-modal"));
+    });
+    fireEvent.click(view.getByTestId("plugin-trust-confirm"));
     await waitFor(() => {
       const trust = calls.find((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/trust"));
       assert.ok(trust);
       assert.deepEqual((trust.body as { trusted?: boolean }).trusted, true);
+    });
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("plugin-trust-modal"), null);
     });
 
     // Hot reload button posts to /reload for executable plugins (enabled
@@ -655,6 +668,146 @@ describe("Plugins Manager UI", () => {
     await waitFor(() => {
       const reload = calls.find((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/reload"));
       assert.ok(reload);
+    });
+  });
+
+  it("trust modal discloses permissions, env fallbacks, tool risks and web-component scripts; cancel never trusts", async () => {
+    const inventory: PluginInventoryResponse = {
+      scanned_at: "2026-12-15T00:00:00Z",
+      plugins: [
+        {
+          id: "team.toolbelt",
+          name: "团队工具集",
+          version: "1.2.0",
+          description: "项目本地可执行插件",
+          author: null,
+          kind: "executable",
+          category: "tool",
+          scope: "project",
+          project_id: 3,
+          project_name: "demo-repo",
+          dir: "C:\\code\\demo\\.conflux\\plugins\\team.toolbelt",
+          manifest_path: "C:\\code\\demo\\.conflux\\plugins\\team.toolbelt\\conflux-plugin.json",
+          main: "index.mjs",
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          tool_count: 2,
+          settings_count: 0,
+          permissions: ["network:https://api.github.com", "secrets:read", "workspace:git-remote"],
+          env_fallbacks: ["GITHUB_TOKEN"],
+          tools: [
+            { name: "team.toolbelt.echo", title: "Echo", risk_level: "read" },
+            { name: "team.toolbelt.wipe", title: "Wipe", risk_level: "destructive" },
+          ],
+          views: [
+            { id: "board", title: "看板", renderer: "web-component", ui_file: "ui.js" },
+            { id: "summary", title: "摘要", renderer: "declarative", ui_file: null },
+          ],
+          trusted: false,
+          trust_required: true,
+          last_error: null,
+          writable: false,
+        },
+      ],
+      themes: [],
+    };
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    let trusted = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith("/plugins") && method === "GET") {
+        return jsonRes({
+          ...inventory,
+          plugins: inventory.plugins.map((p) => ({ ...p, trusted })),
+        });
+      }
+      if (url.includes("/trust") && method === "POST") {
+        trusted = body.trusted === true;
+        return jsonRes({ plugin: { ...inventory.plugins[0], trusted } });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginsView, {
+          onApplyPluginTheme: () => {},
+          onResetThemeSafeMode: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-row-team.toolbelt"));
+    });
+    fireEvent.click(view.getByTestId("plugin-row-team.toolbelt"));
+
+    // The trust button opens the disclosure modal instead of trusting directly.
+    fireEvent.click(view.getByTestId("plugin-trust-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-trust-modal"));
+    });
+
+    // Identity + plain-language boundary notice.
+    assert.match(view.getByTestId("plugin-trust-modal").textContent ?? "", /团队工具集/);
+    assert.match(view.getByTestId("plugin-trust-modal").textContent ?? "", /demo-repo/);
+    assert.match(view.getByTestId("plugin-trust-notice").textContent ?? "", /本机/);
+    assert.match(view.getByTestId("plugin-trust-notice").textContent ?? "", /完全访问/);
+
+    // Declared permissions incl. network: prefixes and secrets:read.
+    const permText = view.getByTestId("plugin-trust-permissions").textContent ?? "";
+    assert.match(permText, /network:https:\/\/api\.github\.com/);
+    assert.match(permText, /secrets:read/);
+    assert.match(permText, /workspace:git-remote/);
+
+    // Environment variable fallback names.
+    assert.match(view.getByTestId("plugin-trust-env-fallbacks").textContent ?? "", /GITHUB_TOKEN/);
+
+    // Contributed tools with risk levels.
+    const toolsText = view.getByTestId("plugin-trust-tools").textContent ?? "";
+    assert.match(toolsText, /team\.toolbelt\.echo/);
+    assert.match(toolsText, /team\.toolbelt\.wipe/);
+    assert.match(toolsText, /高危/);
+
+    // Web Component view disclosure shows only scripted views.
+    const viewsText = view.getByTestId("plugin-trust-views").textContent ?? "";
+    assert.match(viewsText, /Web Component/);
+    assert.match(viewsText, /ui\.js/);
+    assert.doesNotMatch(viewsText, /摘要/);
+
+    // Cancelling closes the modal without any trust request.
+    fireEvent.click(view.getByTestId("plugin-trust-cancel"));
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("plugin-trust-modal"), null);
+    });
+    assert.equal(
+      calls.some((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/trust")),
+      false,
+    );
+
+    // Reopening and confirming performs the trust request exactly once.
+    fireEvent.click(view.getByTestId("plugin-trust-btn"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-trust-confirm"));
+    });
+    fireEvent.click(view.getByTestId("plugin-trust-confirm"));
+    await waitFor(() => {
+      const trust = calls.find((c) => c.method === "POST" && c.url.endsWith("/team.toolbelt/trust"));
+      assert.ok(trust);
+      assert.deepEqual(trust.body as { trusted?: boolean; scope?: string; project_id?: number }, {
+        trusted: true,
+        scope: "project",
+        project_id: 3,
+      });
+    });
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("plugin-trust-modal"), null);
     });
   });
 
