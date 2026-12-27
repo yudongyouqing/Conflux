@@ -1,6 +1,6 @@
 {
   "name": "@conflux/plugin-sdk",
-  "version": "26.1227.1",
+  "version": "26.1227.2",
   "description": "Lightweight zero-dependency SDK for authoring executable Conflux plugins (loaded inside the Node.js Extension Host)",
   "type": "module",
   "main": "dist/index.js",
