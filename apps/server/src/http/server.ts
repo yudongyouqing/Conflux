@@ -11,6 +11,8 @@ import { logger } from "../log.js";
 import { createServerContext, httpError } from "./context.js";
 import { registerProjectRoutes } from "./routes/projects.js";
 import { registerThreadRoutes } from "./routes/threads.js";
+import { registerSessionLeaseRoutes } from "./routes/session-lease.js";
+import { SessionLeaseRegistry } from "../core/session-lease.js";
 import { registerRoomAndMemoryRoutes } from "./routes/rooms.js";
 import { registerWorkflowRoutes } from "./routes/workflows.js";
 import { registerLiveEventsRoutes } from "./routes/live-events.js";
@@ -220,9 +222,11 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     federation;
 
   let resourcesClosed = false;
+  const sessionLeases = new SessionLeaseRegistry();
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
+    sessionLeases.dispose();
     await extensionHost.dispose();
     federation.stop();
     setFederationAggregator(db, null);
@@ -314,6 +318,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       }),
   });
   registerThreadRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
+  registerSessionLeaseRoutes(app, ctx, sessionLeases);
   registerRoomAndMemoryRoutes(app, ctx);
   registerWorkflowRoutes(app, ctx);
   registerLiveEventsRoutes(app);
