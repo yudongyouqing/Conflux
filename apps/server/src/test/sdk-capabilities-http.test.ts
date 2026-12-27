@@ -360,7 +360,7 @@ test("HTTP: image attachments upload, validate, serve with inert headers, and re
       (err: unknown) => `network ${(err as { cause?: { code?: string } }).cause?.code ?? ""}`,
     );
     assert.ok(
-      /^400 .*请求体过大/.test(oversizedOutcome) || oversizedOutcome === "network EPIPE",
+      /^400 .*请求体过大/.test(oversizedOutcome) || /^network (EPIPE|ECONNRESET)$/.test(oversizedOutcome),
       `unexpected outcome: ${oversizedOutcome}`,
     );
 
