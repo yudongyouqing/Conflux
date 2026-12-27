@@ -66,3 +66,37 @@ export function ensureAgySummary(root: string, id: string, cwd: string, title = 
     db.close();
   }
 }
+
+// Seed a summary row on the newer schema carrying source/app_data_dir metadata.
+export function ensureAgySummaryMeta(
+  root: string,
+  id: string,
+  cwd: string,
+  meta: { title?: string; source?: string | null; appDataDir?: string | null },
+): void {
+  const db = new Database(join(root, "conversation_summaries.db"));
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]'
+      );
+    `);
+    const cols = new Set(
+      (db.prepare(`PRAGMA table_info(conversation_summaries)`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!cols.has("source")) db.exec(`ALTER TABLE conversation_summaries ADD COLUMN source TEXT`);
+    if (!cols.has("app_data_dir")) {
+      db.exec(`ALTER TABLE conversation_summaries ADD COLUMN app_data_dir TEXT`);
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO conversation_summaries
+       (conversation_id, title, workspace_uris, source, app_data_dir) VALUES (?, ?, ?, ?, ?)`,
+    ).run(id, meta.title ?? "", JSON.stringify([pathToFileURL(cwd).href]), meta.source ?? null, meta.appDataDir ?? null);
+  } finally {
+    db.close();
+  }
+}

@@ -45,6 +45,8 @@ interface SummaryMeta {
   cwd: string | null;
   title: string | null;
   isSubagent: boolean;
+  source: string | null;
+  appDataDir: string | null;
 }
 
 interface CachedSummaryDb {
@@ -72,6 +74,37 @@ interface AgyTranscriptFile {
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+// Resolve a conversation variant from summary metadata, falling back to the scanned root leaf
+export function classifyAgySourceVariant(input: {
+  rootVariant: string;
+  source?: string | null;
+  appDataDir?: string | null;
+}): "antigravity-cli" | "antigravity-app" | "antigravity-ide" {
+  const source = typeof input.source === "string" ? input.source.trim().toLowerCase() : "";
+  const dir = (typeof input.appDataDir === "string" ? input.appDataDir.trim().toLowerCase() : "").replace(
+    /\\/g,
+    "/",
+  );
+  if (dir === "antigravity-cli" || dir.endsWith("/antigravity-cli") || source.includes("cli")) {
+    return "antigravity-cli";
+  }
+  if (
+    dir === "antigravity-app" ||
+    dir.endsWith("/antigravity-app") ||
+    dir === "antigravity-desktop" ||
+    dir.endsWith("/antigravity-desktop") ||
+    source.includes("desktop") ||
+    source.includes("_app") ||
+    source.endsWith("app")
+  ) {
+    return "antigravity-app";
+  }
+  if (source.includes("ide")) return "antigravity-ide";
+  if (input.rootVariant === "antigravity-cli") return "antigravity-cli";
+  if (input.rootVariant === "antigravity-app") return "antigravity-app";
+  return "antigravity-ide";
 }
 
 // Decode an Antigravity `file://` workspace URI (e.g. `file:///C:/Project%20folder/...`
@@ -328,6 +361,8 @@ export function createAgyScanner(
       const hasParentCol = cols.has("parent_conversation_id");
       const hasDepthCol = cols.has("nesting_depth");
       const hasAgentNameCol = cols.has("agent_name");
+      const hasSourceCol = cols.has("source");
+      const hasAppDataDirCol = cols.has("app_data_dir");
       const selectCols = [
         "conversation_id",
         "title",
@@ -335,6 +370,8 @@ export function createAgyScanner(
         ...(hasParentCol ? ["parent_conversation_id"] : []),
         ...(hasDepthCol ? ["nesting_depth"] : []),
         ...(hasAgentNameCol ? ["agent_name"] : []),
+        ...(hasSourceCol ? ["source"] : []),
+        ...(hasAppDataDirCol ? ["app_data_dir"] : []),
       ];
       const rows = db
         .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
@@ -345,6 +382,8 @@ export function createAgyScanner(
         parent_conversation_id?: string | null;
         nesting_depth?: number | null;
         agent_name?: string | null;
+        source?: string | null;
+        app_data_dir?: string | null;
       }>;
 
       const childIds = new Set<string>();
@@ -376,11 +415,17 @@ export function createAgyScanner(
           Number(row.nesting_depth ?? 0) > 0 ||
           (typeof row.agent_name === "string" && row.agent_name.trim().length > 0) ||
           childIds.has(row.conversation_id);
-        byId.set(row.conversation_id, { cwd, title, isSubagent });
+        byId.set(row.conversation_id, {
+          cwd,
+          title,
+          isSubagent,
+          source: typeof row.source === "string" ? row.source : null,
+          appDataDir: typeof row.app_data_dir === "string" ? row.app_data_dir : null,
+        });
       }
       for (const childId of childIds) {
         if (!byId.has(childId)) {
-          byId.set(childId, { cwd: null, title: null, isSubagent: true });
+          byId.set(childId, { cwd: null, title: null, isSubagent: true, source: null, appDataDir: null });
         }
       }
       summaryDbCache.set(root, {
@@ -531,7 +576,7 @@ export function createAgyScanner(
 
   function buildConversationSession(
     file: AgyTranscriptFile,
-    variant: string,
+    rootVariant: string,
     presenceInfo: PresenceEntry | undefined,
     summary: SummaryMeta | undefined,
     now: number,
@@ -563,7 +608,11 @@ export function createAgyScanner(
       cwd: summary?.cwd ?? "",
       title: facts.title ?? summary?.title ?? null,
       transcript_path: file.path,
-      source_variant: variant,
+      source_variant: classifyAgySourceVariant({
+        rootVariant,
+        source: summary?.source ?? null,
+        appDataDir: summary?.appDataDir ?? null,
+      }),
       pid: presencePid,
       presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
       lock: makeLock({ locked, reason, host: HOST }),

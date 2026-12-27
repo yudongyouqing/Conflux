@@ -81,6 +81,7 @@ export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | nu
   if (runtime === "antigravity") {
     if (sourceVariant === "antigravity-ide") return "AGY IDE";
     if (sourceVariant === "antigravity-cli") return "AGY CLI";
+    if (sourceVariant === "antigravity-app") return "AGY App";
     return "Antigravity";
   }
   if (runtime === "acp") return "自定义 ACP";
