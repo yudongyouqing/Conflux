@@ -247,9 +247,9 @@ export function CommandPalette({
       {
         id: "action-new-workspace",
         group: "快捷操作",
-        title: "新建工作区",
-        subtitle: "直连目录、Worktree 新分支或检出 PR",
-        keywords: "new workspace 新建 工作区 worktree pr",
+        title: "新建会话",
+        subtitle: "选引擎与项目目录，直连、Worktree 或检出 PR",
+        keywords: "new session workspace 新建 会话 工作区 worktree pr",
         icon: Plus,
         onRun: () => {
           onOpenNewWorkspace();
