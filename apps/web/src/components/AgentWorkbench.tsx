@@ -2727,7 +2727,10 @@ export function AgentWorkbench({
       };
 
       if (thread?.kind === "external") {
-        if (thread.origin === "observed" || thread.origin === "hook_mcp") {
+        const shouldAutoTakeover =
+          thread.origin === "observed" ||
+          (thread.origin === "hook_mcp" && thread.live !== true);
+        if (shouldAutoTakeover) {
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
             mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
@@ -3022,12 +3025,12 @@ export function AgentWorkbench({
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
   const managedLive = thread.kind === "managed" && thread.live === true;
   const canAttach = thread.kind === "managed";
-  // A hook_mcp external session is "busy" while its native terminal still runs
-  // a turn; it can still be taken over via a safe structured handoff.
+  // A hook_mcp external session that is currently alive/running in an external
+  // terminal shows a quiet status + one-click takeover while keeping live delivery.
   const externalTerminalBusy =
     thread.kind === "external" &&
     thread.origin === "hook_mcp" &&
-    (thread.state === "running" || thread.lock?.locked === true);
+    (thread.live === true || thread.state === "running" || thread.lock?.locked === true);
   const preFirstTurn =
     Boolean(detailQuery.data) &&
     thread.kind === "managed" &&

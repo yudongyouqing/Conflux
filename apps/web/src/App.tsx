@@ -1210,10 +1210,12 @@ export default function App() {
   ) => {
     if (!activeThread || !promptText.trim()) return;
     if (activeThread.kind === "external") {
-      if (activeThread.origin === "observed" || activeThread.origin === "hook_mcp") {
-        // Unified single-session flow: the first message takes the external
-        // session over into structured Conflux control, exactly like the
-        // workbench composer does.
+      if (
+        activeThread.origin === "observed" ||
+        (activeThread.origin === "hook_mcp" && activeThread.live !== true)
+      ) {
+        // Unified single-session flow: the first message takes an idle/offline
+        // external session over into structured Conflux control.
         const res = await api.takeoverThread(activeThread.id, { prompt: promptText.trim() });
         if (res.thread.id !== activeThread.id) {
           void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
