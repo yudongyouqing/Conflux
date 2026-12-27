@@ -113,8 +113,6 @@ export interface WorkspaceOverviewDataProps {
   behind?: number;
   isGitRepo?: boolean;
   gitFiles: GitFileChange[];
-  totalAdditions?: number;
-  totalDeletions?: number;
   pr?: PrDetailInfo | null;
   pulls?: PrSummary[];
   subagents: OverviewSubagentItem[];
@@ -467,7 +465,7 @@ export function WorkspaceOverviewPane({
                     onClick={() => setShowAllFiles((v) => !v)}
                     className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                   >
-                    {showAllFiles ? "收起" : "See all"}
+                    {showAllFiles ? "收起" : "展开全部"}
                   </button>
                 )}
               </div>
@@ -506,7 +504,7 @@ export function WorkspaceOverviewPane({
                   onClick={() => setShowAllPulls((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {showAllPulls ? "收起" : "See all"}
+                  {showAllPulls ? "收起" : "展开全部"}
                 </button>
               )}
             </div>
@@ -589,7 +587,7 @@ export function WorkspaceOverviewPane({
                   onClick={() => setShowAllTasks((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {showAllTasks ? "收起" : "See all"}
+                  {showAllTasks ? "收起" : "展开全部"}
                 </button>
               )}
             </div>
@@ -769,7 +767,7 @@ export function WorkspaceOverviewPopover({
                   onClick={() => setPullsExpanded((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {pullsExpanded ? "收起" : "See all"}
+                  {pullsExpanded ? "收起" : "展开全部"}
                 </button>
               )}
             </div>
@@ -888,7 +886,7 @@ export function WorkspaceOverviewPopover({
                   onClick={() => setFilesExpanded((v) => !v)}
                   className="px-2 py-1 text-2xs text-ink-faint transition-colors hover:text-ink"
                 >
-                  {filesExpanded ? "收起" : "See all"}
+                  {filesExpanded ? "收起" : "展开全部"}
                 </button>
               )}
             </div>

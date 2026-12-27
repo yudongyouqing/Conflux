@@ -1492,8 +1492,9 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     assert.equal(popover.textContent?.includes("#515"), false);
     assert.equal(popover.textContent?.includes("#516"), false);
     assert.equal(popover.textContent?.includes("src/file-5.ts"), false);
-    assert.equal(view.getByTestId("overview-popover-pulls-see-all-btn").textContent?.trim(), "See all");
-    assert.equal(view.getByTestId("overview-popover-files-see-all-btn").textContent?.trim(), "See all");
+    assert.equal(view.getByTestId("overview-popover-pulls-see-all-btn").textContent?.trim(), "展开全部");
+    assert.equal(view.getByTestId("overview-popover-files-see-all-btn").textContent?.trim(), "展开全部");
+    assert.equal(view.getByTestId("workspace-chat-pane").getAttribute("data-overview-clearance"), "true");
     fireEvent.click(view.getByTestId("overview-popover-pulls-see-all-btn"));
     await waitFor(() => {
       assert.ok(popover.textContent?.includes("#515"));
@@ -1508,7 +1509,7 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
     const pane = view.getByTestId("workspace-overview-pane");
     await waitFor(() => assert.ok(pane.textContent?.includes("#514")));
     assert.equal(pane.textContent?.includes("#515"), false);
-    assert.equal(view.getByTestId("overview-pulls-see-all-btn").textContent?.trim(), "See all");
+    assert.equal(view.getByTestId("overview-pulls-see-all-btn").textContent?.trim(), "展开全部");
     fireEvent.click(view.getByTestId("overview-pulls-see-all-btn"));
     await waitFor(() => {
       assert.ok(pane.textContent?.includes("#515"));
