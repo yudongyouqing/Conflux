@@ -2,6 +2,14 @@
 
 所有重要变化都会记录在这里。自 `v26.1227.1` 起采用日历版本号 `v<YY>.<MMDD>.<build>`。
 
+## [26.1227.2] - 2026-12-27
+
+### 发布闭环、概览避让与桌面端打包修复 / Release Closure, Overview Clearance & Packaging Fixes
+
+- **Windows 日历版本号 NSIS 打包与便携 Node 闭环**：新增 `resolve-bundle-config.mjs` 平台打包配置叠加器——Windows 正式发布仅构建签名 **NSIS** 安装包（规避 WiX `.msi` `minor <= 255` 限制，使 `26.MMDD.build` 三端发布全绿），并在启用 `CONFLUX_BUNDLE_NODE=1` 时自动将 `resources/node` 写入 Tauri bundler 配置，彻底打通 `staging → bundle → runtime` 链路。
+- **概览卡片零遮挡避让与状态栏极简收口**：打开右上角卡片式概览浮层时，主对话区平滑预留右侧安全避让空间，确保卡片不压住 `导出 MD`、消息气泡与输入框；移除底部状态栏残留的 diff 行数（`+N -M`）与 PR 检查数，并将概览内 `"See all"` 统一中文化为「展开全部」。
+- **CI 稳定性与治理规范**：修复 macOS CI 超大请求体 413 提前断连（`ECONNRESET`）偶发抖动，并在双语 `AGENTS.md` / `CLAUDE.md` 中正式补齐「需求防退化」「打包交付」「发版后流水线与资产核验」三条全链路闭环铁律。
+
 ## [26.1227.1] - 2026-12-27
 
 ### 工作区、会话体验与远端联邦对齐 / Workspace UX, Session Curation & Remote Parity

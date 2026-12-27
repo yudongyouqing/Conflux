@@ -1663,8 +1663,13 @@ export default function App() {
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
                   <div
                     data-testid="workspace-chat-pane"
-                    className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface ${
-                      panelOpen && panelExpanded ? "hidden" : ""
+                    data-overview-clearance={overviewPopoverOpen && !panelOpen ? "true" : "false"}
+                    className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface transition-[padding-right] duration-200 ease-out ${
+                      panelOpen && panelExpanded
+                        ? "hidden"
+                        : overviewPopoverOpen && !panelOpen
+                          ? "lg:pr-[380px]"
+                          : ""
                     }`}
                   >
                     <AgentWorkbench
@@ -1721,8 +1726,6 @@ export default function App() {
                       behind={gitStatus.data?.behind}
                       isGitRepo={gitStatus.data?.is_git_repo}
                       gitFiles={gitStatus.data?.files ?? []}
-                      totalAdditions={gitStatus.data?.total_additions}
-                      totalDeletions={gitStatus.data?.total_deletions}
                       pr={prDetail.data?.pr}
                       pulls={pullsQuery.data?.pulls}
                       subagents={overviewSubagents}
@@ -1868,8 +1871,6 @@ export default function App() {
                         behind={gitStatus.data?.behind}
                         isGitRepo={gitStatus.data?.is_git_repo}
                         gitFiles={gitStatus.data?.files ?? []}
-                        totalAdditions={gitStatus.data?.total_additions}
-                        totalDeletions={gitStatus.data?.total_deletions}
                         pr={prDetail.data?.pr}
                         pulls={pullsQuery.data?.pulls}
                         subagents={overviewSubagents}

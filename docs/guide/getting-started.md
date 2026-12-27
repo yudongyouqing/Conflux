@@ -55,7 +55,7 @@ npm run dev:desktop
 | `CONFLUX_HOST` | `127.0.0.1` | HTTP 监听地址（跨机接入需设为 `0.0.0.0`） |
 | `CONFLUX_PORT` | `9527` | HTTP / SSE / `/mcp` 端口 |
 | `CONFLUX_NODE_BIN` | 自动探测 | 显式指定桌面端启动后端的 Node.js ≥ 22 可执行路径（优先级：显式指定 → 内嵌便携 `resources/node/` → `PATH`） |
-| `CONFLUX_BUNDLE_NODE` | `0` | 设为 `1`（或传 `--bundle-node`）在 `stage:server` 时将当前 Node 二进制一并打入 `resources/node/` |
+| `CONFLUX_BUNDLE_NODE` | `0` | 设为 `1`（或传 `--bundle-node`）在 `stage:server` 时将当前 Node 二进制打入 `resources/node/`，执行 `npm run package:desktop` 时自动并入 Tauri 安装包配置 |
 
 ::: info 从旧版 `muiltchat` 升级？
 v0.3.0 起已移除旧版 `muiltchat` CLI 与 `MUILTCHAT_*` 环境变量，但默认数据目录仍兼容 `~/.muiltchat`。完整迁移步骤请参见 [迁移指南](/MIGRATION)。

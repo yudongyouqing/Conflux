@@ -73,9 +73,6 @@ export function ScreenStatusBar({
   screen,
   activeThread,
   branch,
-  diffAdded,
-  diffDeleted,
-  prChecks,
   graph,
   activeCallCount,
   network,
@@ -115,17 +112,6 @@ export function ScreenStatusBar({
     left = (
       <div className="flex items-center gap-3 overflow-hidden">
         <span className="truncate">⎇ {branch ?? "—"}</span>
-        {(diffAdded > 0 || diffDeleted > 0) && (
-          <span>
-            <span className="text-success">+{diffAdded}</span>{" "}
-            <span className="text-danger">-{diffDeleted}</span>
-          </span>
-        )}
-        {prChecks && prChecks.total > 0 && (
-          <span className={prChecks.passed < prChecks.total ? "text-warning" : "text-success"}>
-            PR #{prChecks.number} · {prChecks.passed}/{prChecks.total} checks
-          </span>
-        )}
       </div>
     );
 

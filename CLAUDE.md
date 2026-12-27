@@ -34,6 +34,9 @@
 - **全栈纵向闭环**：必须完整打通「底层协议 / 核心逻辑 → HTTP/SSE 路由 → `apps/web/src/api.ts` → 前端可发现的交互入口 → 自动化测试」。只要 `api.*` 在 `apps/web/src/` 中调用数为 0，就**不算完成**。
 - **前后端与桌面端 ACL 闭环**：新增 HTTP 接口必须有对应前端真实消费；在 `apps/desktop-tauri/src-tauri/src/lib.rs` 注册的每一个 `#[tauri::command]`，必须同步加入 `permissions/conflux-commands.json` 并在 `capabilities/default.json` 对 `http://127.0.0.1:*` / `http://localhost:*` 放行（Tauri v2.13+ Release 包会直接 ACL 拦截未授权的本地服务远程源命令）。
 - **逻辑与真实运行态闭环**：不只测 happy path——必须覆盖未连接/已停止的 `managed` 会话、`observed` 外部发现会话、首轮无数据空态、报错重试与真实桌面包运行验证，避免「单测 mock 全绿、真实打开用不了」。
+- **需求与防退化闭环**：每次修改或重构已有交互形态时（如将停靠侧栏改为卡片式浮层），必须显式回查用户之前对该界面的全部硬约束（如不遮挡会话区、不展示多余数字、工作区与会话边界分离），并用单测或 Playwright 几何断言锁定，严禁改了新形态却把旧约束悄悄改丢。
+- **打包与交付链路闭环**：任何涉及桌面资源、环境变量开关或运行时的新能力，必须完整打通「staging 脚本 → Tauri 打包配置（`tauri.bundle.conf.json`）→ 运行时解析 → 真实打包验证」全链路，严禁只写脚本与运行时读取却漏接 bundler 映射。
+- **发版与部署结果闭环**：合并发版 PR 或推送 Tag 绝不等于「已发版」——必须跟踪 GitHub Actions（`Release` 与 `Deploy GitHub Pages`）直至三端构建与 `Publish GitHub Release` 全部变绿，并用 `gh release view <tag>` 实证 `Latest`、三端签名安装包与 `latest.json` 真实上线，同时核对 `main` / `dev` 同步状态后，才允许向用户报告发版完成。
 - **界面克制收口**：新增 SDK/高级能力优先采用纯图标 + 悬停详情卡，或收纳进已有弹窗/抽屉，禁止在对话框主栏无序堆叠文字胶囊和多余说明小字。
 
 ## 产品设计、动效与文案红线
