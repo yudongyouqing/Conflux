@@ -49,19 +49,19 @@ AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in 
     </td>
     <td width="50%">
       <img src="assets/screenshots/messages-dark.png" alt="Peer call history archive" />
-      <p align="center"><sub><b>Peer Call History</b>: auditable cross-session questions and replies with trace IDs</sub></p>
+      <p align="center"><sub><b>Peer Call History</b>: auditable cross-session questions and replies across local and remote peers</sub></p>
     </td>
   </tr>
 </table>
 
 ## Key Features
 
-- **Local discovery & Full Native SDK Parity**: Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners plus native managed protocol adapters (Claude Agent SDK, Codex app-server, Antigravity `agy acp`) with live model discovery & tuning (Output Styles / Fast Mode / thinking budget / 1M beta), background tasks & subagents, dynamic MCP & OAuth, built-in auth login/logout, Guardian review approval, native session ops (rename/fork/rewind/revert/lazy pagination), MCP elicitation cards, account/rate-limit monitoring, Codex native code review, structured JSON Schema output, and Minisign-verified Tauri v2 desktop auto-updates.
-- **Unified workbench, Git & PR review**: Manage direct, Git worktree, or PR-checkout threads alongside observed external sessions; queue inline diff annotations back to agents; browse repository PRs; coordinate via global Approvals, Rooms, and DAG Workflows.
+- **Local discovery & Full Native SDK Parity**: Built-in Claude Code, Codex CLI, and Antigravity (AGY — classifying `AGY CLI`, `AGY App`, and `AGY IDE` from `conversation_summaries.db` with safe non-CLI handoff) scanners plus native managed protocol adapters (Claude Agent SDK, Codex app-server, Antigravity `agy acp`) with live model discovery & tuning, Codex native `$skill` autocomplete & injection, background tasks & subagents, dynamic MCP & OAuth, built-in auth login/logout, Guardian review approval, native session ops, MCP elicitation cards, account/rate-limit monitoring, Codex native code review, and structured JSON Schema output; Tauri v2 desktop ships with esbuild single-file server bundling, `NODE_COMPILE_CACHE`, optional portable Node resolution, and Minisign-verified auto-updates.
+- **Unified workbench, pure-directory workspaces & Git / PR review**: Pure-directory `+ Workspace` decoupled from `+ New` (New Session) and Import Sessions; strict 3-source workspace curation (managed, imported, MCP/Hook) with drag-from-Inbox adoption; single-row docked approvals, 4-line masked Live Tail, collapsed consecutive read-only exploration steps, floating card Overview popover, inline diff annotations, repository PR browser, and scrollable single-page Settings.
 - **MCP Peer Mesh & Multi-Agent Delegation (stdio + Streamable HTTP)**: **9 built-in tools** covering peer registration, liveness discovery, sync/async cross-session Q&A, read-only Mica snapshots, and guardrailed worker delegation (`delegate_task`, `get_delegation_result`, `cancel_delegation` with optional isolated Git worktrees), plus dynamic `conflux_tool__*` mirroring of enabled `ToolRegistry` plugin tools.
-- **Plugin System & Unified Tool Gateway (`@conflux/plugin-sdk`)**: Multi-scope plugin discovery (`builtin`, global, project `.conflux/plugins/` with workspace trust gating), isolated Node.js Extension Host (JSON-RPC 2.0), CSS theme plugins, declarative & Shadow DOM Web Component views, plugin `/` slash commands, read-only event hooks, and `ToolRegistry` 3-tier risk approval & audit log (ships with built-in reference `conflux.github` plugin).
-- **Local Skill Manager & native `/` autocomplete**: Inspect and deploy skills across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/skills` (global and project scopes) with native `/` slash-command autocomplete in the composer.
-- **Mica external-terminal bridge & LAN / Tailscale federation**: Shell-free Mica control channel (splits, live tab badges, remote SSH peek) and SSRF-guarded LAN / Tailscale peer-to-peer federation (`remote::<node>::<id>`) with optional `federation_secret` and zero central server.
+- **Plugin System & Unified Tool Gateway (`@conflux/plugin-sdk`)**: Multi-scope plugin discovery (`builtin`, global, project `.conflux/plugins/` gated by a full-disclosure Workspace Trust modal listing permissions, `envFallback` names, tool risks, and UI scripts), env-scrubbed Node.js Extension Host (JSON-RPC 2.0), CSS theme plugins, declarative & Web Component views, plugin `/` slash commands, read-only event hooks, and `ToolRegistry` 3-tier risk approval & audit log (ships with built-in reference `conflux.github` plugin).
+- **Local Skill Manager & native `/` & `$skill` autocomplete**: Inspect and deploy skills across `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.gemini/skills` (global and project scopes) with native `/` and Codex `$` autocomplete in the composer.
+- **Mica external-terminal bridge & 1:1 LAN / Tailscale federation**: Shell-free Mica control channel (splits, live tab badges, remote SSH peek) and SSRF-guarded 1:1 LAN / Tailscale peer-to-peer federation (`remote::<node>::<id>`) with mandatory `federation_secret` for sensitive cross-host writes and remote terminal execution.
 
 ## Quick Start
 
@@ -100,7 +100,7 @@ npm run dev:desktop
 flowchart LR
     subgraph client["Clients"]
         desktop["Tauri v2 shell<br/>apps/desktop-tauri"]
-        web["React workspace<br/>apps/web · React Flow"]
+        web["React workspace<br/>apps/web · Graph-as-Swarm"]
     end
     subgraph server["apps/server · Fastify"]
         api["HTTP API + SSE + OpenAPI"]
@@ -123,7 +123,7 @@ flowchart LR
 apps/
   desktop-tauri/  Tauri v2 desktop shell (Rust), tray, external-link boundary, and server staging
   server/         Fastify API, SQLite core, native SDK adapters, Plugins & Extension Host, ToolRegistry, Skill Manager, discovery, Mica, federation, MCP, and CLI
-  web/            Vite + React + Tailwind + React Flow workspace (with Plugins Manager, Skills, PR browser)
+  web/            Vite + React + Tailwind workspace (with Workbench, Graph-as-Swarm, Plugins Manager, Skills, PR browser)
 packages/
   shared/         Shared TypeScript contracts for server and web
   plugin-sdk/     Zero-dependency executable plugin authoring SDK (@conflux/plugin-sdk)
