@@ -1,6 +1,6 @@
 {
   "name": "@conflux/shared",
-  "version": "0.5.4",
+  "version": "26.1227.1",
   "description": "Shared TypeScript types for Conflux (single source of truth)",
   "type": "commonjs",
   "main": "dist/index.js",
@@ -12,6 +12,6 @@
     "build": "tsc -p tsconfig.json"
   },
   "devDependencies": {
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

@@ -99,9 +99,7 @@ function notifyMessageWaiters(msg: Message): void {
   for (const resolve of listeners) {
     try {
       resolve(msg);
-    } catch {
-      // ignore waiter errors
-    }
+    } catch { /* ignore */ }
   }
 }
 
@@ -173,12 +171,7 @@ function displayNameFor(db: DB, id: string): string {
   return getThread(db, id)?.name ?? id.slice(0, 8);
 }
 
-/**
- * Autonomous cross-agent loop guardrail:
- *  - Human (`web-console`) initiates at hop 0 and is exempt from cooldown.
- *  - Agent-to-agent calls inherit upstream trace_id + hop depth + 1, capped at `max_autonomous_hops` (default 5).
- *  - Repeated calls between the exact same pair within `pair_cooldown_ms` are blocked with 429.
- */
+// Autonomous cross-agent loop guardrail:
 export function enforceAutonomousGuardrails(
   db: DB,
   fromThread: string,
@@ -363,11 +356,7 @@ async function dispatchToManagedIfApplicable(
   };
 }
 
-/**
- * Send a cross-thread question, enforce autonomous loop guardrails + target
- * incoming-call policy (auto / ask / dnd — never blocking outbound calls),
- * update the live communication graph edge, broadcast SSE, and dispatch.
- */
+// Send a cross-thread question, enforce autonomous loop guardrails + target
 export async function askThread(
   db: DB,
   input: {
@@ -396,10 +385,6 @@ export async function askThread(
     throw Object.assign(new Error("question is required"), { statusCode: 400 });
   }
 
-  // Cross-machine federation target (`remote::<nodeId>::<rawThreadId>`):
-  // enforce local loop guardrails, forward to the owning peer, and persist a
-  // local mirrored message + edge so `/graph`, `/mesh/calls`, and `ask_peer`
-  // waiters track the live cross-machine dataflow uniformly.
   if (input.to_thread.startsWith("remote::")) {
     const parsedRemote = parseRemoteThreadId(input.to_thread);
     if (!parsedRemote) {
@@ -553,7 +538,6 @@ export async function askThread(
     throw Object.assign(new Error(`target thread not found: ${input.to_thread}`), { statusCode: 404 });
   }
 
-  // Incoming-call policy governs incoming peer calls only; outbound calls are never blocked.
   if (input.from_thread !== WEB_CONSOLE_ID && target.incoming_call_mode === "dnd") {
     throw Object.assign(
       new Error(`节点「${target.name}」当前处于免打扰（DND）状态，已拒绝来电`),
@@ -652,10 +636,7 @@ export async function askThread(
   };
 }
 
-/**
- * Sync an incoming remote `peer.message` SSE update back onto the local
- * mirrored message & edge row, waking any `ask_peer(wait_seconds)` caller.
- */
+// Sync an incoming remote `peer.message` SSE update back onto the local
 export function syncMirroredRemoteMessage(
   db: DB,
   remoteNodeId: string,
@@ -731,10 +712,7 @@ export function syncMirroredRemoteMessage(
   return updated;
 }
 
-/**
- * Record an orchestrator -> remote delegated worker edge + initial message so
- * `/graph` immediately links the local caller to the remote delegated worker.
- */
+// Record an orchestrator -> remote delegated worker edge + initial message so
 export function recordRemoteDelegationEdge(
   db: DB,
   input: {
@@ -790,7 +768,75 @@ export function recordRemoteDelegationEdge(
     thread_id: input.to_thread,
     payload: { phase: "asked", message: msg },
   });
+  const verdict = getFederationAggregator(db)?.takeRemoteDelegationVerdict?.(input.to_thread);
+  if (verdict) {
+    terminalizeRemoteDelegationMessages(db, input.to_thread, {
+      status: verdict.status,
+      reply: verdict.reply,
+    });
+  }
   return msg;
+}
+
+export type RemoteDelegationStatus = "replied" | "failed" | "cancelled";
+
+// Concise fallback reply for a remote delegation edge that settles without a worker summary.
+function remoteDelegationFallbackReply(status: RemoteDelegationStatus): string {
+  if (status === "failed") return "远程委派任务失败：未知错误";
+  if (status === "cancelled") return "远程委派任务已取消";
+  return "（远程委派任务完成，无文本输出）";
+}
+
+// Terminalize the local `pending`/`seen` remote delegation edges pointing at
+export function terminalizeRemoteDelegationMessages(
+  db: DB,
+  toThread: string,
+  input: { status: RemoteDelegationStatus; reply?: string | null },
+): Message[] {
+  const trimmedReply = typeof input.reply === "string" ? input.reply.trim() : "";
+  const reply = trimmedReply ? trimmedReply.slice(0, 2000) : remoteDelegationFallbackReply(input.status);
+  const msgStatus: Message["status"] = input.status === "cancelled" ? "cancelled" : "replied";
+  const now = nowIso();
+  const rows = db
+    .prepare(
+      `SELECT id, edge_id FROM messages
+       WHERE to_thread = ? AND remote_node_id IS NOT NULL AND remote_message_id IS NULL
+         AND trace_id LIKE 'del\\_%' ESCAPE '\\'
+         AND status IN ('pending', 'seen')`,
+    )
+    .all(toThread) as Array<{ id: number; edge_id: number | null }>;
+  if (rows.length === 0) return [];
+
+  const settled: Message[] = [];
+  db.transaction(() => {
+    const settle = db.prepare(
+      `UPDATE messages SET status = ?, reply = ?, replied_at = ?
+       WHERE id = ? AND status IN ('pending', 'seen')`,
+    );
+    const touchEdge = db.prepare(`UPDATE edges SET last_interact_at = ? WHERE rowid = ?`);
+    for (const row of rows) {
+      const res = settle.run(msgStatus, reply, now, row.id);
+      if (res.changes === 0) continue;
+      const updated = getMessage(db, row.id);
+      if (!updated) continue;
+      if (row.edge_id != null) touchEdge.run(now, row.edge_id);
+      settled.push(updated);
+    }
+  }).immediate();
+
+  for (const updated of settled) {
+    notifyMessageWaiters(updated);
+    const sender =
+      updated.from_session === WEB_CONSOLE_ID ? null : getThread(db, updated.from_session);
+    publishLiveEvent({
+      type: "peer.message",
+      project_id: sender?.project_id ?? null,
+      thread_id: toThread,
+      room_id: updated.room_id,
+      payload: { phase: msgStatus, message: updated },
+    });
+  }
+  return settled;
 }
 
 export async function approvePendingCall(
@@ -866,8 +912,6 @@ export async function hangupCallAsync(
   if (existing.remote_node_id && existing.remote_message_id != null) {
     const aggregator = getFederationAggregator(db);
     if (aggregator) {
-      // Best-effort remote cancellation: even if the peer is already offline,
-      // cancel locally so the user can always clear a stuck cross-machine call.
       await aggregator
         .forwardMeshCallAction(existing.remote_node_id, existing.remote_message_id, "hangup", reason)
         .catch(() => {});
@@ -886,9 +930,6 @@ export function hangupCall(db: DB, messageId: number, reason = "已由用户手�
     `UPDATE messages SET status = 'cancelled', reply = COALESCE(reply, ?), replied_at = ? WHERE id = ?`,
   ).run(reason, nowIso(), messageId);
   const updated = getMessage(db, messageId)!;
-  // The call can never complete now: fail room tasks still linked to this
-  // message (they would otherwise hang as pending/running forever), and a
-  // later turn completion can no longer resurrect them (audit F7-06).
   failRoomTasksForMessage(db, messageId, `呼叫已挂断：${reason}`);
   notifyMessageWaiters(updated);
   const target = getThread(db, updated.to_session);
@@ -912,9 +953,6 @@ export function replyMessage(
   if (existing.to_session !== replierThreadId && replierThreadId !== WEB_CONSOLE_ID) {
     throw Object.assign(new Error("not the addressee of this message"), { statusCode: 403 });
   }
-  // Only pending/seen calls are replyable (audit F7-02): a call parked in
-  // awaiting_approval must go through human approval first, and a cancelled or
-  // already-replied call can never be flipped back to replied by a late write.
   const res = db
     .prepare(
       `UPDATE messages SET reply = ?, status = 'replied', replied_at = ?
@@ -935,8 +973,6 @@ export function replyMessage(
       });
     }
     if (status === "replied") {
-      // Most often a retry whose first response was lost: point the caller at
-      // verification instead of implying their reply never landed.
       throw Object.assign(
         new Error("call was already replied; fetch the message to verify before retrying"),
         { statusCode: 409 },
@@ -966,11 +1002,7 @@ export function replyMessage(
   return updated;
 }
 
-/**
- * Mark a message-linked managed turn as replied, wake any synchronous waiters,
- * and broadcast `peer.message` so local UI and remote federation peers receive
- * the reply immediately.
- */
+// Mark a message-linked managed turn as replied, wake any synchronous waiters,
 export function completeLinkedMessageReply(
   db: DB,
   messageId: number,

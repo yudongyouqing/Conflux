@@ -56,7 +56,7 @@ function formatDuration(ms: number | null): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 }
 
-/** Small switch styled like the Plugins Manager toggles. */
+// Small switch styled like the Plugins Manager toggles.
 function ToolSwitch({
   testId,
   checked,
@@ -93,7 +93,6 @@ function ToolSwitch({
 }
 
 export interface ToolsSystemViewProps {
-  /** Jump straight to the approvals inbox (e.g. from the top bar indicator). */
   initialTab?: ToolsSectionTab;
 }
 
@@ -115,8 +114,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  // -- Policy toggles ----------------------------------------------------------
-
   const updatePolicy = useUpdateToolPolicy();
   const togglePolicy = async (
     tool: ToolDescriptor,
@@ -136,8 +133,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
       setBusyTool(null);
     }
   };
-
-  // -- Quick test runner ---------------------------------------------------------
 
   const [testOpenTool, setTestOpenTool] = useState<string | null>(null);
   const [testInput, setTestInput] = useState("{}");
@@ -170,8 +165,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
     }
   };
 
-  // -- Approval inbox (3-tier decisions) ----------------------------------------
-
   const decideApproval = useDecideToolApproval();
   const decide = async (approval: PendingToolApproval, decision: ToolApprovalDecision) => {
     setBusyTool(`approval:${approval.invocation_id}`);
@@ -185,8 +178,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
       setBusyTool(null);
     }
   };
-
-  // -- Audit log --------------------------------------------------------------------
 
   const [auditLimit] = useState(50);
   const invocationsQuery = useToolInvocations({ limit: auditLimit }, tab === "audit");
@@ -214,7 +205,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
       data-testid="tools-system-view"
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface text-ink"
     >
-      {/* Header: section title + sub-tabs + refresh */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line bg-paper px-3">
         <div className="flex min-w-0 items-center gap-1.5">
           <Wrench className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
@@ -283,7 +273,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
         </div>
       )}
 
-      {/* ---- Sub-tab: registered tools ---- */}
       {tab === "tools" && (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
           {inventoryQuery.isLoading ? (
@@ -376,7 +365,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
                       </div>
                     )}
 
-                    {/* Quick test runner */}
                     <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-2">
                       <button
                         type="button"
@@ -473,7 +461,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
         </div>
       )}
 
-      {/* ---- Sub-tab: pending approvals (3-tier decisions) ---- */}
       {tab === "approvals" && (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
           {approvals.length === 0 ? (
@@ -525,7 +512,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
                       {approval.input_summary ?? "（无输入摘要）"}
                     </div>
 
-                    {/* 3-tier decision buttons */}
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
@@ -576,7 +562,6 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
         </div>
       )}
 
-      {/* ---- Sub-tab: audit log ---- */}
       {tab === "audit" && (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3">
           {invocationsQuery.isLoading ? (

@@ -56,10 +56,8 @@ export function buildCli(_argv?: string[]): Command {
         port: resolveHttpPort(port),
         scope: g.scope,
         overrideDataDir: g.dataDir,
-        // Real CLI homes are only scanned by the user-facing serve entry.
         discoveryOptions: { enabled: true, enableMicaAutoMatch: true, enableProcessProbe: true },
         federationOptions: { enabled: true, useTailscaleDetector: true },
-        // Activate eligible executable plugins inside the Extension Host.
         extensionHostOptions: { autoSync: true },
       });
       const shutdown = async () => {
@@ -109,8 +107,8 @@ export function buildCli(_argv?: string[]): Command {
     .description("Register a local project directory")
     .action(async (rootPath: string, cmdOpts: { name?: string }) => {
       const g = program.opts<GlobalOpts>();
-      await withDb(g, (db) => {
-        const project = createProject(db, { root_path: rootPath, name: cmdOpts.name });
+      await withDb(g, async (db) => {
+        const project = await createProject(db, { root_path: rootPath, name: cmdOpts.name });
         process.stdout.write(`${JSON.stringify({ project }, null, 2)}\n`);
       });
     });
@@ -198,8 +196,6 @@ export function buildCli(_argv?: string[]): Command {
       });
     });
 
-  // ---- Original-Directory Hook & Idle Wakeup CLI ----
-
   const hookCmd = program.command("hook").description("Install or run original-directory CLI hooks");
   hookCmd
     .command("install <cli>")
@@ -236,9 +232,7 @@ export function buildCli(_argv?: string[]): Command {
           try {
             const raw = readFileSync(0, "utf8").trim();
             if (raw) stdinPayload = JSON.parse(raw) as Record<string, unknown>;
-          } catch {
-            // non-JSON or empty stdin
-          }
+          } catch { /* ignore */ }
         }
         const sessionId =
           cmdOpts.sessionId?.trim() ||
@@ -296,9 +290,7 @@ export function buildCli(_argv?: string[]): Command {
               })}\n`,
             );
           }
-        } catch {
-          // Hub unreachable — fail silently so user CLI stays snappy
-        }
+        } catch { /* ignore */ }
       },
     );
 

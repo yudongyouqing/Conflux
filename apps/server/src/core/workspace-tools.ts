@@ -1,17 +1,65 @@
-import { exec, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { spawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import type { Readable } from "node:stream";
 import type {
   OpenSystemTerminalResponse,
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceTerminalRunResult,
 } from "@conflux/shared";
+import { comspecExecutable, killWindowsProcessTree } from "./cli-launch.js";
 import { isRelativeEscape } from "./path-confine.js";
 
 const MAX_FILE_READ_BYTES = 256 * 1024;
 const MAX_TERM_OUTPUT_CHARS = 64_000;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+const TREE_KILL_GRACE_MS = 2_000;
+const MIN_TERM_TIMEOUT_MS = 100;
+const MAX_TERM_TIMEOUT_MS = 600_000;
+
+// Clamp a caller-supplied timeout into a safe execution window: junk
+export function clampTimeoutMs(raw: number | undefined): number {
+  if (raw === undefined || !Number.isFinite(raw)) return 30_000;
+  return Math.min(Math.max(Math.floor(raw), MIN_TERM_TIMEOUT_MS), MAX_TERM_TIMEOUT_MS);
+}
+
+// Collect pipe output up to `cap` bytes. Once the cap is exceeded the
+function createBoundedOutputCollector(cap: number) {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let overflowed = false;
+  return {
+    push(chunk: Buffer): void {
+      if (overflowed) return;
+      const room = cap - total;
+      if (chunk.length > room) {
+        if (room > 0) chunks.push(chunk.subarray(0, room));
+        total = cap;
+        overflowed = true;
+        return;
+      }
+      chunks.push(chunk);
+      total += chunk.length;
+    },
+    text(): string {
+      const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      return buf.toString("utf8").slice(0, MAX_TERM_OUTPUT_CHARS);
+    },
+    get overflowed(): boolean {
+      return overflowed;
+    },
+  };
+}
 const SKIP_TREE_DIRS = new Set([
   ".git",
   "node_modules",
@@ -35,8 +83,6 @@ function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   if (isRelativeEscape(rel)) {
     throw Object.assign(new Error("path escapes workspace directory"), { statusCode: 400 });
   }
-  // Realpath confinement: prevent symlinks inside the workspace from escaping
-  // to arbitrary host files (e.g. /etc/passwd or ~/.muiltchat/plugin-secrets.key).
   if (existsSync(absRoot)) {
     let realRoot: string;
     try {
@@ -65,10 +111,7 @@ function resolveInsideWorkspace(workdir: string, subPath = ""): string {
   return target;
 }
 
-/**
- * Execute a shell command inside a workspace's exact `workdir` for the
- * embedded terminal panel. Uses a bounded timeout and output cap.
- */
+// Execute a shell command inside a workspace's exact `workdir` for the
 export function execWorkspaceCommand(
   workdir: string,
   command: string,
@@ -82,10 +125,13 @@ export function execWorkspaceCommand(
   if (!existsSync(absCwd) || !statSync(absCwd).isDirectory()) {
     throw Object.assign(new Error(`工作目录不存在：${absCwd}`), { statusCode: 400 });
   }
+  const timeoutMs = clampTimeoutMs(opts.timeoutMs);
 
   const startedAt = Date.now();
   const env: NodeJS.ProcessEnv = { ...process.env };
-  let shellCmd = cmd;
+  let file: string;
+  let shellArgs: string[];
+  let verbatimArgs = false;
   if (process.platform === "win32") {
     const extraDirs = ["C:\\Program Files\\Git\\cmd", "C:\\Program Files\\GitHub CLI"].filter((d) =>
       existsSync(d),
@@ -97,47 +143,150 @@ export function execWorkspaceCommand(
       env.Path = merged;
       env.PATH = merged;
     }
-    shellCmd = `chcp 65001 >nul && ${cmd}`;
+    file = comspecExecutable();
+    shellArgs = ["/d", "/s", "/c", `"chcp 65001 >nul && ${cmd}"`];
+    verbatimArgs = true;
+  } else {
+    file = "/bin/sh";
+    shellArgs = ["-c", cmd];
   }
 
   return new Promise((resolvePromise) => {
-    exec(
-      shellCmd,
-      {
+    const stdoutSink = createBoundedOutputCollector(MAX_OUTPUT_BYTES);
+    const stderrSink = createBoundedOutputCollector(MAX_OUTPUT_BYTES);
+    let killReason: "timeout" | "output" | null = null;
+    let killAction: "signaled" | "detached" | null = null;
+    let watchdogFired = false;
+    let killInitiated = false;
+    let settled = false;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    let escalationTimer: NodeJS.Timeout | null = null;
+    let watchdogTimer: NodeJS.Timeout | null = null;
+
+    const child = spawn(file, shellArgs, {
+      cwd: absCwd,
+      env,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: verbatimArgs,
+    });
+
+    const finish = (spawnError: Error | null) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (escalationTimer) clearTimeout(escalationTimer);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      const outStr = stdoutSink.text();
+      const errStr = stderrSink.text();
+      let stderr = errStr;
+      if (spawnError) {
+        stderr = errStr || spawnError.message;
+      } else if (killReason) {
+        const base =
+          killReason === "timeout"
+            ? `命令超过 ${timeoutMs} ms 未结束`
+            : `输出超过 ${MAX_OUTPUT_BYTES} 字节上限，已截断`;
+        const tail = watchdogFired
+          ? "，未能确认进程已终止，其可能仍在运行"
+          : killAction === "detached"
+            ? "，已断开输出（后台进程可能仍在运行）"
+            : "，已终止全部子进程";
+        stderr = `${base}${tail}${errStr ? `\n${errStr}` : ""}`;
+      }
+      resolvePromise({
+        ok: !spawnError && !killReason && child.exitCode === 0,
+        command: cmd,
         cwd: absCwd,
-        env,
-        timeout: opts.timeoutMs ?? 30_000,
-        maxBuffer: 4 * 1024 * 1024,
-        windowsHide: true,
-        shell: process.platform === "win32" ? "cmd.exe" : "/bin/sh",
-      },
-      (err, stdout, stderr) => {
-        const outStr = String(stdout ?? "").slice(0, MAX_TERM_OUTPUT_CHARS);
-        const errStr = String(stderr ?? "").slice(0, MAX_TERM_OUTPUT_CHARS);
-        const exitCode =
-          err && typeof (err as { code?: unknown }).code === "number"
-            ? Number((err as { code: number }).code)
-            : err
-              ? 1
-              : 0;
-        resolvePromise({
-          ok: !err,
-          command: cmd,
-          cwd: absCwd,
-          stdout: outStr,
-          stderr: errStr || (err && !outStr ? err.message : ""),
-          exit_code: exitCode,
-          duration_ms: Date.now() - startedAt,
-        });
-      },
-    );
+        stdout: outStr,
+        stderr,
+        exit_code: spawnError ? null : child.exitCode,
+        duration_ms: Date.now() - startedAt,
+        ...(killReason === "timeout" ? { timed_out: true } : {}),
+      });
+    };
+
+    const releaseHeldPipes = (): boolean => {
+      const heldPipes: Readable[] = [];
+      if (child.stdout && !child.stdout.destroyed) heldPipes.push(child.stdout);
+      if (child.stderr && !child.stderr.destroyed) heldPipes.push(child.stderr);
+      if (heldPipes.length === 0) return false;
+      for (const stream of heldPipes) stream.destroy();
+      return true;
+    };
+
+    const stopProcessTree = (reason: "timeout" | "output") => {
+      if (settled || killInitiated) return;
+      killInitiated = true;
+      watchdogTimer = setTimeout(() => {
+        if (settled) return;
+        releaseHeldPipes();
+        watchdogFired = true;
+        finish(null);
+      }, TREE_KILL_GRACE_MS * 2);
+      if (process.platform === "win32") {
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+          killReason = reason;
+          killAction = "signaled";
+          killWindowsProcessTree(child.pid);
+          child.kill();
+          return;
+        }
+      } else if (child.pid) {
+        let groupGone = false;
+        try {
+          process.kill(-child.pid, 0);
+        } catch (err) {
+          groupGone = (err as NodeJS.ErrnoException).code !== "EPERM";
+        }
+        if (!groupGone) {
+          killReason = reason;
+          killAction = "signaled";
+          const pid = child.pid;
+          try {
+            process.kill(-pid, "SIGTERM");
+          } catch {
+            try {
+              child.kill("SIGTERM");
+            } catch { /* ignore */ }
+          }
+          escalationTimer = setTimeout(() => {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch { /* ignore */ }
+            try {
+              child.kill("SIGKILL");
+            } catch { /* ignore */ }
+          }, TREE_KILL_GRACE_MS);
+          return;
+        }
+      }
+      if (releaseHeldPipes()) {
+        killReason = reason;
+        killAction = "detached";
+      }
+    };
+
+    timeoutTimer = setTimeout(() => stopProcessTree("timeout"), timeoutMs);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutSink.push(chunk);
+      if (stdoutSink.overflowed) stopProcessTree("output");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrSink.push(chunk);
+      if (stderrSink.overflowed) stopProcessTree("output");
+    });
+    child.once("error", (err: Error) => finish(err));
+    child.once("close", () => finish(null));
   });
 }
 
 type SystemTerminalLauncher = (absCwd: string) => Promise<OpenSystemTerminalResponse>;
 let customSystemTerminalLauncher: SystemTerminalLauncher | null = null;
 
-/** Test hook to intercept OS terminal launches without spawning real GUI windows. */
+// Test hook to intercept OS terminal launches without spawning real GUI windows.
 export function setSystemTerminalLauncherForTest(launcher: SystemTerminalLauncher | null): void {
   customSystemTerminalLauncher = launcher;
 }
@@ -194,10 +343,7 @@ function detectMacTerminalApp(): string {
   return "Terminal";
 }
 
-/**
- * Open the host OS's default system terminal directly in the thread's `workdir`.
- * Uses argv arrays (no shell string interpolation) to avoid command injection.
- */
+// Open the host OS's default system terminal directly in the thread's `workdir`.
 export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSystemTerminalResponse> {
   const absCwd = resolve(workdir);
   if (!existsSync(absCwd) || !statSync(absCwd).isDirectory()) {
@@ -248,8 +394,6 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
       }
     }
 
-    // Fallback when Windows Terminal isn't installed: spawn a visible PowerShell
-    // window via Start-Process, passing the path via env to avoid any escaping issues.
     const psOk = await spawnDetachedTerminal(
       "powershell.exe",
       [
@@ -276,7 +420,6 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
     throw Object.assign(new Error("无法启动 Windows 系统终端"), { statusCode: 500 });
   }
 
-  // Linux / BSD: honour $TERMINAL first, then probe common desktop terminals.
   const linuxCandidates: Array<{ cmd: string; args: string[]; label: string }> = [];
   const envTerminal = (process.env.TERMINAL ?? "").trim();
   if (envTerminal) {
@@ -305,7 +448,7 @@ export async function openDefaultSystemTerminal(workdir: string): Promise<OpenSy
   throw Object.assign(new Error("未找到可用的系统终端应用"), { statusCode: 500 });
 }
 
-/** List immediate children inside a workspace directory for the File Explorer. */
+// List immediate children inside a workspace directory for the File Explorer.
 export function listWorkspaceDirectory(workdir: string, subPath = ""): WorkspaceFileEntry[] {
   const absRoot = resolve(workdir);
   const targetDir = resolveInsideWorkspace(absRoot, subPath);
@@ -337,7 +480,7 @@ export function listWorkspaceDirectory(workdir: string, subPath = ""): Workspace
   return results;
 }
 
-/** Read a single file inside the workspace with size cap and binary detection. */
+// Read a single file inside the workspace with size cap and binary
 export function readWorkspaceFile(workdir: string, relPath: string): WorkspaceFileContent {
   const absRoot = resolve(workdir);
   const target = resolveInsideWorkspace(absRoot, relPath);
@@ -345,17 +488,29 @@ export function readWorkspaceFile(workdir: string, relPath: string): WorkspaceFi
     throw Object.assign(new Error(`文件不存在：${relPath}`), { statusCode: 404 });
   }
   const st = statSync(target);
-  const raw = readFileSync(target);
-  const truncated = raw.length > MAX_FILE_READ_BYTES;
-  const slice = truncated ? raw.subarray(0, MAX_FILE_READ_BYTES) : raw;
-  const binary = slice.includes(0);
-  return {
-    path: relative(absRoot, target).replace(/\\/g, "/"),
-    content: binary ? "" : slice.toString("utf8"),
-    size: st.size,
-    truncated,
-    binary,
-  };
+  let fd: number | undefined;
+  try {
+    fd = openSync(realpathSync(target), "r");
+    const buf = Buffer.alloc(MAX_FILE_READ_BYTES + 1);
+    let filled = 0;
+    while (filled < buf.length) {
+      const n = readSync(fd, buf, filled, buf.length - filled, null);
+      if (n === 0) break;
+      filled += n;
+    }
+    const truncated = filled > MAX_FILE_READ_BYTES;
+    const slice = truncated ? buf.subarray(0, MAX_FILE_READ_BYTES) : buf.subarray(0, filled);
+    const binary = slice.includes(0);
+    return {
+      path: relative(absRoot, target).replace(/\\/g, "/"),
+      content: binary ? "" : slice.toString("utf8"),
+      size: st.size,
+      truncated,
+      binary,
+    };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 function probeTcpPort(port: number, timeoutMs = 180): Promise<boolean> {
@@ -377,7 +532,7 @@ function probeTcpPort(port: number, timeoutMs = 180): Promise<boolean> {
 
 const DEFAULT_PREVIEW_PORTS = [5173, 3000, 4173, 5174, 3001, 8080, 8000];
 
-/** Probe common local dev server ports in parallel so the Live Preview pane auto-discovers active apps. */
+// Probe common local dev server ports in parallel so the Live Preview pane auto-discovers active apps.
 export async function detectLocalPreviewUrls(
   ports: number[] = DEFAULT_PREVIEW_PORTS,
 ): Promise<Array<{ port: number; url: string }>> {

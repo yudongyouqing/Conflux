@@ -1,7 +1,6 @@
 import type { DB } from "../db.js";
 import type { FederationAggregator } from "./aggregator.js";
 
-// Keyed per-DB so isolated test servers never see each other's aggregators.
 const byDb = new WeakMap<DB, FederationAggregator>();
 
 export function setFederationAggregator(db: DB, aggregator: FederationAggregator | null): void {

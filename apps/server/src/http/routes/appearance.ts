@@ -70,8 +70,6 @@ export function registerAppearanceRoutes(app: FastifyInstance, ctx: ServerContex
   });
 
   app.delete<{ Params: { id: string } }>("/appearance/media/:id", async (req, reply) => {
-    // Deleting the user's backdrop library is a local-console-only action;
-    // reads above stay reachable so remote browser UIs keep rendering.
     const denied = rejectNonLoopback(req, reply, "背景媒体删除仅允许本机操作");
     if (denied) return denied;
     const id = req.params.id ?? "";
@@ -82,8 +80,6 @@ export function registerAppearanceRoutes(app: FastifyInstance, ctx: ServerContex
     return { deleted: id };
   });
 
-  // Encapsulated upload scope so large binary media (up to 80 MB) never widens
-  // the default JSON bodyLimit on any other API route.
   app.register(async (uploadScope) => {
     uploadScope.addContentTypeParser(
       RAW_MEDIA_CONTENT_TYPES,
@@ -97,9 +93,6 @@ export function registerAppearanceRoutes(app: FastifyInstance, ctx: ServerContex
       "/appearance/media",
       { bodyLimit: MAX_BACKDROP_VIDEO_BYTES },
       async (req, reply) => {
-        // 80 MB binary writes to the user's dataDir: local console only.
-        // Accepted trade-off: Fastify buffers the (bodyLimit-capped) body
-        // before the handler runs, but rejected callers never touch disk.
         const denied = rejectNonLoopback(req, reply, "背景媒体上传仅允许本机操作");
         if (denied) return denied;
         const raw = req.body;

@@ -6,7 +6,6 @@ import {
   Download,
   Folder,
   GitBranch,
-  GitPullRequest,
   Globe,
   Maximize2,
   Minimize2,
@@ -88,7 +87,6 @@ import {
 } from "./components/WorkspaceOverviewPane";
 import { WorkspaceToolPane, type WorkspaceToolTab } from "./components/WorkspaceToolPane";
 import { incomingModeClass, incomingModeLabel } from "./components/call-mode";
-import { sessionPr } from "./components/SessionRow";
 import { sourceVariantTag } from "./components/brand-icons";
 import { isMacDesktopShell, MacOsTitlebar } from "./components/MacOsTitlebar";
 import type { SettingsTab } from "./components/SettingsView";
@@ -129,7 +127,6 @@ const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
 const MAX_SPLIT_PCT = 72;
 
-/** Stable empty array so `remoteProjects ?? EMPTY_PROJECTS` keeps one identity. */
 const EMPTY_PROJECTS: Project[] = [];
 
 type SidePanelTab = "overview" | WorkspaceToolTab;
@@ -313,9 +310,7 @@ function panelReducer(state: PanelState, action: PanelAction): PanelState {
 function loadInitialPanelOpen(): boolean {
   try {
     return window.localStorage.getItem(TOOL_DOCK_MODE_STORAGE_KEY) === "side";
-  } catch {
-    // ignore storage errors
-  }
+  } catch { /* ignore */ }
   return false;
 }
 
@@ -393,8 +388,6 @@ export default function App() {
   );
   const panelOpenRef = useRef(panelOpen);
   panelOpenRef.current = panelOpen;
-  // Automatically exit side-by-side split pane when viewport narrows below 768px
-  // (also covers 200% browser zoom where effective CSS width drops to ~720px).
   useEffect(() => {
     if (typeof window === "undefined") return;
     let wasNarrow = window.innerWidth < 768;
@@ -409,6 +402,7 @@ export default function App() {
     return () => window.removeEventListener("resize", onResize);
   }, [dispatchPanel]);
   const [overviewPopoverOpen, setOverviewPopoverOpen] = useState(false);
+  const overviewTriggerRef = useRef<HTMLButtonElement>(null);
   const [overviewSectionPrefs, setOverviewSectionPrefs] = useState<OverviewSectionPrefs>(() =>
     loadOverviewSectionPrefs(),
   );
@@ -441,7 +435,6 @@ export default function App() {
     );
   }, []);
   const [maximizedPromptBusy, setMaximizedPromptBusy] = useState(false);
-  const overviewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [splitPct, setSplitPct] = useState<number>(() => loadInitialSplitPct());
   const [isResizingSplit, setIsResizingSplit] = useState(false);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -472,10 +465,6 @@ export default function App() {
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
   const cliProbes = treeQuery.data?.cli_probes ?? [];
-  // Cold start: the first `/workspace/tree` fetch runs CLI probes and can take
-  // seconds — hold a quiet skeleton instead of flashing the empty-workspace
-  // CTA. `isPending` is only true before the FIRST load settles, so background
-  // refetches of an already-loaded tree never flash the skeleton either.
   const treeInitialLoad = treeQuery.isPending;
   const treeLoadFailed = treeQuery.isError && !treeQuery.data;
   const federationNodes = federationNodesQuery.data?.nodes ?? [];
@@ -489,8 +478,6 @@ export default function App() {
     typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
   );
 
-  // Plugin theme state: id persisted via the theme engine, reconciled against
-  // the live inventory so a disabled/removed plugin gracefully falls back.
   const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
     typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
@@ -520,21 +507,10 @@ export default function App() {
     return () => window.removeEventListener(APPEARANCE_CHANGED_EVENT, onAppearanceChanged);
   }, []);
 
-  // Remember the last-opened thread per machine so switching computers returns
-  // to that machine's previous conversation instead of pinning a foreign one.
   const lastThreadByMachineRef = useRef<Record<string, string>>({});
-  // Thread id explicitly requested via handleEnterWorkspace (e.g. fresh import or
-  // remote create) before workspace-tree refetch includes it — must not be wiped
-  // by the auto-pick effect while the refetch is in flight. `setAtDataUpdatedAt`
-  // anchors the wait to the tree snapshot seen at request time, so a settled
-  // refetch that still lacks the thread can self-heal the stale request.
   const pendingEnterThreadIdRef = useRef<{ threadId: string; setAtDataUpdatedAt: number } | null>(
     null,
   );
-  // Whether the active thread was chosen by the user ("explicit": sidebar row,
-  // graph, palette, import) or automatically ("auto": machine switch, empty
-  // machine pick). Only auto selections get reconciled when a remote machine's
-  // curated project registry finishes loading.
   const selectionSourceRef = useRef<"auto" | "explicit">("auto");
   useEffect(() => {
     if (!activeThreadId) return;
@@ -546,10 +522,6 @@ export default function App() {
     lastThreadByMachineRef.current[machineIdForThread(active, localHostname)] = activeThreadId;
   }, [activeThreadId, threads, localHostname]);
 
-  // Self-heal a stale explicit navigation: once a settled workspace-tree fetch
-  // newer than the request still does not contain the thread (dismissed FTS
-  // hit, vanished remote session), drop the pending marker so the auto-pick
-  // below can recover that machine's session instead of stranding an empty pane.
   useEffect(() => {
     const pending = pendingEnterThreadIdRef.current;
     if (!pending) return;
@@ -559,8 +531,6 @@ export default function App() {
     pendingEnterThreadIdRef.current = null;
   }, [treeQuery.isFetching, treeQuery.dataUpdatedAt, threads]);
 
-  // Hydrate initial dock preference once for the first active thread only;
-  // every other thread starts isolated with its own closed panel until opened.
   useEffect(() => {
     if (!activeThreadId) return;
     dispatchPanelStore({
@@ -570,8 +540,6 @@ export default function App() {
     });
   }, [activeThreadId]);
 
-  // Dismiss transient popovers / modals / pending triggers when switching threads
-  // (skip initial null -> thread selection so passive effects cannot overwrite an immediate click).
   const prevDismissThreadIdRef = useRef<string | null>(null);
   useEffect(() => {
     const prev = prevDismissThreadIdRef.current;
@@ -582,8 +550,6 @@ export default function App() {
     setForkModalOpen(false);
   }, [activeThreadId]);
 
-  // Persist panel dock state only when the user toggles open/close on the same
-  // thread (never merely from switching between threads with different layouts).
   const prevPanelStateRef = useRef<{ threadId: string | null; open: boolean } | null>(null);
   useEffect(() => {
     if (panelOpen) setOverviewPopoverOpen(false);
@@ -594,20 +560,9 @@ export default function App() {
     }
     try {
       window.localStorage.setItem(TOOL_DOCK_MODE_STORAGE_KEY, panelOpen ? "side" : "top");
-    } catch {
-      // ignore storage quota failures
-    }
+    } catch { /* ignore */ }
   }, [activeThreadId, panelOpen]);
 
-  // Global AGY-aligned shortcuts:
-  // - ⌘B / Ctrl+B: toggle left sidebar
-  // - ⌘⇧B / Ctrl+Shift+B or ⌘\ / Ctrl+\: toggle right side panel (workspace only)
-  // - ⌘⌥O / Ctrl+Alt+O: toggle Overview popover (or focus Overview tab) (workspace only)
-  // - ⌘⇧M / Ctrl+Shift+M: maximize/restore right side panel (workspace only)
-  // - ⌘E / Ctrl+E: toggle composer Side Question (/btw)
-  // - ⌘K / Ctrl+K: command palette
-  // Side-panel shortcuts never fire outside the workspace screen, so a hidden
-  // workspace panel cannot be mutated from graph/skills/plugins/settings.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -651,8 +606,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [dispatchPanel, setBtwOpenForThread, setScreen]);
 
-  // Keep the Overview section toggles in sync when Settings (or any other
-  // surface) persists new prefs and announces them on window.
   useEffect(() => {
     const syncSections = () => setOverviewSectionPrefs(loadOverviewSectionPrefs());
     window.addEventListener("conflux:overview-sections-changed", syncSections);
@@ -671,8 +624,6 @@ export default function App() {
       const rightPx = rect.right - ev.clientX;
       const pct = clampSplitPct((rightPx / rect.width) * 100);
       splitPctRef.current = pct;
-      // Mutate the CSS custom property directly during drag so resizing runs
-      // with zero React re-renders; commit final percentage on pointerup.
       if (splitRightRef.current) {
         splitRightRef.current.style.setProperty("--split-w", `${pct}%`);
       } else {
@@ -685,9 +636,7 @@ export default function App() {
       setSplitPct(splitPctRef.current);
       try {
         window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, String(splitPctRef.current));
-      } catch {
-        // ignore storage quota failures
-      }
+      } catch { /* ignore */ }
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
     };
@@ -700,9 +649,7 @@ export default function App() {
     setSplitPct(50);
     try {
       window.localStorage.setItem(SPLIT_RATIO_STORAGE_KEY, "50");
-    } catch {
-      // ignore storage quota failures
-    }
+    } catch { /* ignore */ }
   }, []);
 
   const [activeMachine, setActiveMachine] = useState<string>(() => loadSavedMachineFilter());
@@ -725,23 +672,20 @@ export default function App() {
         : null,
     [activeFederationNode],
   );
+  const remoteProjectsLoaded = remoteWorkspaceQuery.isSuccess;
   const remoteProjects = remoteWorkspaceQuery.data?.projects ?? EMPTY_PROJECTS;
   const remoteCliProbes = remoteWorkspaceQuery.data?.cli_probes;
 
-  // Project registry for any machine: the active federated node reads the
-  // live query data; other federated nodes fall back to their cached remote
-  // workspace, so a machine switch curates against the last known registry
-  // instead of an always-empty guess.
   const projectsForMachine = useCallback(
-    (machineId: string): Project[] => {
-      if (machineId === "local" || machineId.startsWith("host:")) return EMPTY_PROJECTS;
-      if (machineId === activeFederationNode?.node_id) return remoteProjects;
-      return (
-        qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
-          ?.projects ?? EMPTY_PROJECTS
-      );
+    (machineId: string): Project[] | undefined => {
+      if (machineId === "local" || machineId.startsWith("host:")) return undefined;
+      if (machineId === activeFederationNode?.node_id) {
+        return remoteProjectsLoaded ? remoteProjects : undefined;
+      }
+      return qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machineId])
+        ?.projects;
     },
-    [activeFederationNode?.node_id, remoteProjects, qc],
+    [activeFederationNode?.node_id, remoteProjectsLoaded, remoteProjects, qc],
   );
   const pickForMachine = useCallback(
     (machineId: string, preferredThreadId: string | null): string | null =>
@@ -757,10 +701,6 @@ export default function App() {
     [threads, localHostname, projects, projectsForMachine],
   );
 
-  // Auto-select the selected machine's session: remembered thread when still
-  // visible, otherwise its top live/managed/readable session, otherwise none.
-  // A machine with an empty workspace keeps the clean empty state instead of
-  // silently reopening another computer's conversation.
   useEffect(() => {
     if (activeThreadId && threads.some((t) => t.id === activeThreadId)) return;
     if (activeThreadId && pendingEnterThreadIdRef.current?.threadId === activeThreadId) return;
@@ -773,16 +713,8 @@ export default function App() {
       activeThreadIdRef.current = picked;
       setActiveThreadId(picked);
     }
-    // `treeQuery.dataUpdatedAt` matters: a settled refetch with structurally
-    // shared (identical) data keeps the old `threads` identity, and the
-    // self-healed pending navigation above still needs this re-pick.
   }, [activeThreadId, threads, activeMachine, pickForMachine, treeQuery.dataUpdatedAt]);
 
-  // Reconcile after startup with a persisted machine filter, or when the
-  // sidebar recovers from a vanished remote node back to "local": the open
-  // session must follow the selected computer. Explicit jumps (handleEnterWorkspace
-  // from graph / palette / reply dock / imports) set both ids atomically, so
-  // they never fight this reconciliation.
   useEffect(() => {
     if (!activeThreadId) return;
     const current = threads.find((t) => t.id === activeThreadId);
@@ -794,12 +726,6 @@ export default function App() {
     setActiveThreadId(picked);
   }, [activeThreadId, threads, activeMachine, localHostname, pickForMachine]);
 
-  // A cold machine switch picks the remote machine's session before its
-  // curated project registry loads (empty registry keeps everything visible).
-  // Once the registry arrives, an auto-picked session that is not visible in
-  // that machine's curated workspace is swapped for the curated pick — or a
-  // clean empty state. Explicitly opened sessions are exempt: the user asked
-  // for that exact thread.
   useEffect(() => {
     if (selectionSourceRef.current !== "auto") return;
     if (!activeThreadId || pendingEnterThreadIdRef.current) return;
@@ -846,8 +772,6 @@ export default function App() {
   );
   const micaDomainsQuery = useMicaDomains(screen === "workspace" && activeIsRemote);
 
-  // Debounce secondary Git/PR subprocess queries when rapidly switching chats
-  // with the Overview / Git panel closed so they never contend with first-frame paint.
   const overviewVisible = overviewPopoverOpen || (panelOpen && activeTab?.kind === "overview");
   const gitPaneVisible = overviewVisible || (panelOpen && activeTab?.kind === "git");
   const [deferredMetaThreadId, setDeferredMetaThreadId] = useState<string | null>(
@@ -863,11 +787,11 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [activeThread?.id, gitPaneVisible, deferredMetaThreadId]);
 
-  // Workspace-only metadata: git/PR subprocess polling goes quiet on other
-  // screens so graph/skills/plugins/settings never query workspace git state.
   const workspaceMetaThreadId = screen === "workspace" ? deferredMetaThreadId : null;
   const gitStatus = useThreadGitStatus(workspaceMetaThreadId);
-  const prDetail = useThreadPrDetail(workspaceMetaThreadId);
+  const prDetail = useThreadPrDetail(workspaceMetaThreadId, {
+    poll: overviewVisible || Boolean(activeThread?.pr_url),
+  });
   const activeThreadDetail = useThreadDetail(screen === "workspace" ? (activeThread?.id ?? null) : null);
   const pullsThreadId = screen === "workspace" ? (activeThread?.id ?? null) : null;
   const pullsQuery = useQuery({
@@ -878,8 +802,6 @@ export default function App() {
     retry: false,
   });
 
-  // Background-warm the top 3 live/recent threads once workspace-tree lands so
-  // the user's first clicks open from memory with 0ms wait.
   const prewarmedRef = useRef(false);
   useEffect(() => {
     if (prewarmedRef.current || threads.length <= 1) return;
@@ -912,7 +834,6 @@ export default function App() {
     [qc],
   );
 
-  const changedCount = gitStatus.data?.files.length ?? 0;
   const diffTotals = useMemo(() => {
     let add = 0;
     let del = 0;
@@ -961,8 +882,6 @@ export default function App() {
     [suppressThemeTransitionFrame],
   );
 
-  // Plugin theme reconcile-once: re-apply the persisted plugin theme id when the
-  // inventory arrives, or gracefully clear it if the plugin no longer contributes.
   const hasReconciledRef = useRef(false);
   useEffect(() => {
     if (hasReconciledRef.current) return;
@@ -992,9 +911,6 @@ export default function App() {
     setIsDark(true);
   }, [suppressThemeTransitionFrame]);
 
-  // Desktop auto-updater: non-blocking background check 5s after mount (when
-  // enabled), then a subtle dismissible badge while a non-skipped update is
-  // available. All Rust-side; browser mode simply never subscribes.
   const [updateBadgeVersion, setUpdateBadgeVersion] = useState<string | null>(null);
   const dismissedUpdateRef = useRef<string | null>(null);
   const startupCheckDoneRef = useRef(false);
@@ -1025,7 +941,6 @@ export default function App() {
     });
   }, []);
 
-  // Update badge → jump straight into Settings → 软件更新.
   const [settingsFocusTab, setSettingsFocusTab] = useState<SettingsTab | null>(null);
   const handleOpenUpdaterSettings = useCallback(() => {
     const version = updateBadgeVersion;
@@ -1087,11 +1002,6 @@ export default function App() {
     [setScreen, threads, localHostname, treeQuery.dataUpdatedAt],
   );
 
-  // Machine switcher: follow the selected computer with its own remembered or
-  // top-ranked session; machines with an empty workspace fall back to a clean
-  // null selection instead of keeping another machine's chat open. Federated
-  // machines curate against their cached project registry so the pick is
-  // curated even before the workspace query refetches.
   const handleSelectMachine = useCallback(
     (nextMachine: string) => {
       pendingEnterThreadIdRef.current = null;
@@ -1099,8 +1009,6 @@ export default function App() {
       setActiveMachine(nextMachine);
       const currentId = activeThreadIdRef.current;
       const current = currentId ? threads.find((t) => t.id === currentId) : null;
-      // Re-clicking the machine that already owns the open session keeps it:
-      // an explicitly opened thread must not become reconcilable from this.
       if (current && machineIdForThread(current, localHostname) === nextMachine) return;
       selectionSourceRef.current = "auto";
       const picked = pickForMachine(nextMachine, lastThreadByMachineRef.current[nextMachine]);
@@ -1114,10 +1022,6 @@ export default function App() {
     setNewWsModal({ open: true, prefillDir: dir, prNumber: number });
   };
 
-  // One shared invalidation for every flow that creates or imports sessions:
-  // the workspace tree plus — for remote targets — the machine's node list and
-  // curated project registry, so a freshly used remote directory shows up in
-  // Zone 2 right away instead of waiting out the 15s staleTime.
   const invalidateWorkspaceQueries = useCallback(
     async (remoteNodeId?: string | null) => {
       await Promise.all([
@@ -1151,8 +1055,6 @@ export default function App() {
   const handleDismissThread = useCallback(
     async (threadId: string) => {
       await api.dismissThread(threadId);
-      // Forget the dismissed thread as any machine's remembered session so the
-      // SSE removal cannot transiently resurrect it via lastThreadByMachine.
       for (const [machine, rememberedId] of Object.entries(lastThreadByMachineRef.current)) {
         if (rememberedId === threadId) delete lastThreadByMachineRef.current[machine];
       }
@@ -1177,10 +1079,7 @@ export default function App() {
         delete next[threadId];
         return next;
       });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
-        qc.invalidateQueries({ queryKey: ["archive-sessions"] }),
-      ]);
+      await qc.invalidateQueries({ queryKey: ["workspace-tree"] });
     },
     [qc],
   );
@@ -1191,6 +1090,21 @@ export default function App() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
         qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+      ]);
+    },
+    [qc],
+  );
+
+  const handleAdoptThread = useCallback(
+    async (threadId: string, projectId: number) => {
+      await api.adoptThread(threadId, { project_id: projectId });
+      const remoteNodeId = threadId.startsWith("remote::") ? threadId.split("::")[1] : null;
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace-tree"] }),
+        qc.invalidateQueries({ queryKey: ["thread-detail", threadId] }),
+        ...(remoteNodeId
+          ? [qc.invalidateQueries({ queryKey: ["remote-node-workspace", remoteNodeId] })]
+          : []),
       ]);
     },
     [qc],
@@ -1383,14 +1297,15 @@ export default function App() {
     ? sourceVariantTag(activeThread.source_variant) ??
       (activeThread.kind === "managed" || activeThread.source_variant === "conflux" ? "SDK" : null)
     : null;
-  const headerPr = activeThread && (prChecksSummary?.number ?? sessionPr(activeThread));
   const [copyStatus, setCopyStatus] = useState("");
   const [headerRenaming, setHeaderRenaming] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState("");
+  const [headerRenameError, setHeaderRenameError] = useState<string | null>(null);
   const headerRenameInputRef = useRef<HTMLInputElement | null>(null);
   const headerRenameCommittedRef = useRef(false);
   useEffect(() => {
     setHeaderRenaming(false);
+    setHeaderRenameError(null);
   }, [activeThreadId]);
   useEffect(() => {
     if (!headerRenaming) return;
@@ -1401,6 +1316,7 @@ export default function App() {
     if (!activeThread || activeIsRemote) return;
     headerRenameCommittedRef.current = false;
     setHeaderNameDraft(activeThread.name);
+    setHeaderRenameError(null);
     setHeaderRenaming(true);
   };
   const commitHeaderRename = () => {
@@ -1409,13 +1325,23 @@ export default function App() {
     setHeaderRenaming(false);
     const trimmed = headerNameDraft.trim();
     if (activeThread && trimmed && trimmed !== activeThread.name) {
-      void handleRenameThread(activeThread.id, trimmed);
+      const renamedId = activeThread.id;
+      handleRenameThread(renamedId, trimmed).catch((err: unknown) => {
+        if (activeThreadIdRef.current !== renamedId) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setHeaderRenameError(`重命名失败：${msg || "请稍后重试"}`);
+      });
     }
   };
   const cancelHeaderRename = () => {
     headerRenameCommittedRef.current = true;
     setHeaderRenaming(false);
   };
+  useEffect(() => {
+    if (!headerRenameError) return;
+    const timer = window.setTimeout(() => setHeaderRenameError(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [headerRenameError]);
   useEffect(() => {
     if (!copyStatus) return;
     const timer = window.setTimeout(() => setCopyStatus(""), 1800);
@@ -1435,9 +1361,6 @@ export default function App() {
   const isMacDesktop = isMacDesktopShell();
   const workspaceSidebarCollapsed = sidebarCollapsed || screen !== "workspace";
 
-  // What the main canvas shows with no open thread: a quiet cold-start
-  // skeleton while the first tree fetch runs, a crisp retry state when that
-  // fetch failed, and only then the real empty-workspace CTA.
   const workspaceEmptyCanvas =
     treeInitialLoad ? (
       <div
@@ -1469,18 +1392,25 @@ export default function App() {
     ) : (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
         <div className="text-sm font-semibold text-ink">还没有打开的工作区</div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAddProjectOpen(true)}
+            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent transition-colors hover:bg-accent-deep"
+          >
+            + 添加工作区
+          </button>
           <button
             type="button"
             onClick={() => setNewWsModal({ open: true })}
-            className="h-8 rounded-md bg-accent px-4 text-xs font-semibold text-on-accent hover:bg-accent-deep"
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink transition-colors hover:bg-tile-hover"
           >
-            + 新建工作区
+            新建会话
           </button>
           <button
             type="button"
             onClick={() => handleOpenImportSessions(null)}
-            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted hover:text-ink"
+            className="h-8 rounded-md border border-line-strong bg-elev px-3 text-xs text-ink-muted transition-colors hover:text-ink"
           >
             导入会话
           </button>
@@ -1534,6 +1464,16 @@ export default function App() {
             {activeThread ? activeThread.name : "未选择工作区"}
           </h1>
         )}
+        {headerRenameError && (
+          <span
+            role="alert"
+            data-testid="header-rename-error"
+            title={headerRenameError}
+            className="min-w-0 shrink-0 truncate text-2xs font-medium text-danger"
+          >
+            {headerRenameError}
+          </span>
+        )}
         {headerSource && (
           <span
             data-testid="header-source-tag"
@@ -1542,7 +1482,7 @@ export default function App() {
             {headerSource}
           </span>
         )}
-        {activeThread && (
+        {activeThread && !panelOpen && (
           <button
             type="button"
             data-testid="header-branch"
@@ -1557,20 +1497,8 @@ export default function App() {
             <span role="status" className="shrink-0">{copyStatus}</span>
           </button>
         )}
-        {headerPr && !activeIsRemote && (
-          <button
-            type="button"
-            data-testid="header-open-pr"
-            title="打开 Git & PR 面板"
-            className="cfx-titlebar-no-drag session-pr inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-xs font-medium text-success hover:bg-tile-hover"
-            onClick={() => openPanelToTab("git")}
-          >
-            <GitPullRequest size={14} />PR #{headerPr}
-          </button>
-        )}
       </div>
 
-      {/* Right Controls: Tool approvals + Incoming Call Mode (when mesh/calls active) + Single Split Toggle */}
       <div className="cfx-titlebar-no-drag flex shrink-0 items-center gap-2">
         {pendingToolApprovals.length > 0 && (
           <button
@@ -1608,11 +1536,11 @@ export default function App() {
 
             {!panelOpen && (
               <button
-                ref={overviewBtnRef}
+                ref={overviewTriggerRef}
                 type="button"
                 data-testid="overview-popover-btn"
                 aria-expanded={overviewPopoverOpen}
-                title={`切换 Overview 浮层 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
+                title={`切换概览卡片 (${isMacDesktop ? "⌘⌥O" : "Ctrl+Alt+O"})`}
                 onClick={() => setOverviewPopoverOpen((v) => !v)}
                 className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
                   overviewPopoverOpen
@@ -1622,9 +1550,6 @@ export default function App() {
               >
                 <Compass className="h-3.5 w-3.5" />
                 <span>概览</span>
-                {changedCount > 0 && (
-                  <span className="font-mono text-2xs tabular-nums text-ink-faint">{changedCount}</span>
-                )}
               </button>
             )}
 
@@ -1632,20 +1557,20 @@ export default function App() {
               type="button"
               data-testid="split-toggle-btn"
               aria-pressed={panelOpen}
+              aria-label={panelOpen ? "收起右侧面板" : "展开右侧分屏面板"}
               title={
                 panelOpen
                   ? `收起右侧面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
                   : `展开右侧分屏面板 (${isMacDesktop ? "⌘⇧B" : "Ctrl+Shift+B"})`
               }
               onClick={() => handleTogglePanel()}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-2xs transition-colors ${
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-full border text-2xs transition-colors ${
                 panelOpen
                   ? "border-line-strong bg-elev font-semibold text-ink shadow-card"
                   : "border-transparent bg-elev/70 text-ink-muted hover:bg-tile-hover hover:text-ink"
               }`}
             >
               <PanelRight className="h-3.5 w-3.5" />
-              <span>分屏</span>
             </button>
           </div>
         )}
@@ -1667,7 +1592,6 @@ export default function App() {
         </div>
       )}
       <div className="relative z-10 flex min-h-0 flex-1 overflow-hidden">
-        {/* 1. Far-Left 48px Activity Rail */}
         <ActivityRail
           screen={screen}
           activeCallCount={activeCalls.length}
@@ -1679,8 +1603,6 @@ export default function App() {
           onToggleSidebar={handleToggleSidebar}
         />
 
-        {/* 2. Contextual Left Sidebar: Workspace tree stays active on Workspace screen;
-            Settings / Skills / Graph take over the full left-to-right canvas cleanly. */}
         <WorkspaceSidebar
           collapsed={workspaceSidebarCollapsed}
           projects={projects}
@@ -1695,21 +1617,21 @@ export default function App() {
           cliProbes={cliProbes}
           activeMachine={activeMachine}
           onSelectMachine={handleSelectMachine}
-          remoteProjects={remoteProjects}
+          remoteProjects={remoteProjectsLoaded ? remoteProjects : undefined}
           remoteCliProbes={remoteCliProbes}
           onSelectThread={handleEnterWorkspace}
           onOpenNewWorkspace={handleOpenNewWorkspace}
           onOpenAddProject={handleOpenAddProject}
-          onRemoveProject={(id) => void handleRemoveProject(id)}
+          onRemoveProject={handleRemoveProject}
           onOpenImportSessions={handleOpenImportSessions}
-          onDismissThread={(id) => void handleDismissThread(id)}
+          onDismissThread={handleDismissThread}
           onRenameThread={handleRenameThread}
+          onAdoptThread={handleAdoptThread}
           onPrefetchThread={handlePrefetchThread}
           onQuickCreateSession={handleQuickCreateSession}
           onOpenNetworkSettings={handleOpenNetworkSettings}
         />
 
-        {/* Mobile slide-over backdrop scrim so narrow viewports never leave the sidebar stuck over chat */}
         {!workspaceSidebarCollapsed && (
           <button
             type="button"
@@ -1720,7 +1642,6 @@ export default function App() {
           />
         )}
 
-        {/* 3. Main Area (keyed transition on screen switches; skips initial mount) */}
         <main className="cfx-skin-main flex min-w-0 flex-1 flex-col overflow-hidden bg-surface">
           <div
             key={screen}
@@ -1728,7 +1649,6 @@ export default function App() {
               hasSwitchedScreenRef.current ? "cfx-screen-enter" : ""
             }`}
           >
-          {/* SCREEN A: WORKSPACE (SINGLE TOP HEADER + AGY-STYLE TOGGLE OVERVIEW PANEL) */}
           {screen === "workspace" && (
             <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
               {!isMacDesktop && (
@@ -1737,13 +1657,12 @@ export default function App() {
                 </header>
               )}
 
-              {/* Workspace Split Container */}
               {!activeThread ? (
                 workspaceEmptyCanvas
               ) : (
                 <div ref={splitContainerRef} className="flex min-h-0 flex-1 overflow-hidden">
-                  {/* LEFT PANE: Primary Chat Canvas */}
                   <div
+                    data-testid="workspace-chat-pane"
                     className={`flex min-w-0 flex-1 flex-col overflow-hidden bg-surface ${
                       panelOpen && panelExpanded ? "hidden" : ""
                     }`}
@@ -1790,7 +1709,37 @@ export default function App() {
                     />
                   </div>
 
-                  {/* DRAGGABLE RESIZE HANDLE */}
+                  {!panelOpen && (
+                    <WorkspaceOverviewPopover
+                      open={overviewPopoverOpen}
+                      anchorRef={overviewTriggerRef}
+                      onClose={() => setOverviewPopoverOpen(false)}
+                      onOpenFullPanel={() => openPanelToTab("overview")}
+                      thread={activeThread}
+                      branch={headerBranch}
+                      ahead={gitStatus.data?.ahead}
+                      behind={gitStatus.data?.behind}
+                      isGitRepo={gitStatus.data?.is_git_repo}
+                      gitFiles={gitStatus.data?.files ?? []}
+                      totalAdditions={gitStatus.data?.total_additions}
+                      totalDeletions={gitStatus.data?.total_deletions}
+                      pr={prDetail.data?.pr}
+                      pulls={pullsQuery.data?.pulls}
+                      subagents={overviewSubagents}
+                      backgroundTasks={overviewBackgroundTasks}
+                      previewPortLabel={previewPortLabel}
+                      sectionPrefs={overviewSectionPrefs}
+                      onToggleSection={handleToggleOverviewSection}
+                      onSelectTool={(tool) => openPanelToTab(tool)}
+                      onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
+                      onSelectThread={handleEnterWorkspace}
+                      onOpenGraph={() => {
+                        setOverviewPopoverOpen(false);
+                        setScreen("graph");
+                      }}
+                    />
+                  )}
+
                   {panelOpen && !panelExpanded && (
                     <div
                       role="separator"
@@ -1814,7 +1763,6 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* RIGHT TOGGLE OVERVIEW & TOOLS PANEL */}
                   <div
                     ref={splitRightRef}
                     data-testid="workspace-split-right"
@@ -1826,7 +1774,6 @@ export default function App() {
                     }`}
                   >
                     <div className="cfx-split-right-inner relative flex min-h-0 flex-1 flex-col">
-                    {/* Browser-style dynamic tab bar: only open tabs + `+` to open a new Overview tab */}
                     <div
                       data-testid="panel-dynamic-tabbar"
                       className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-line bg-rail px-2"
@@ -1837,8 +1784,6 @@ export default function App() {
                           const Icon = meta.icon;
                           const isActive = activeTab?.id === tab.id;
                           const isFirstOfKind = openTabs.findIndex((t) => t.kind === tab.kind) === idx;
-                          const addCount = gitStatus.data?.total_additions ?? 0;
-                          const delCount = gitStatus.data?.total_deletions ?? 0;
                           return (
                             <div
                               key={tab.id}
@@ -1855,12 +1800,6 @@ export default function App() {
                             >
                               <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" />
                               <span>{meta.label}</span>
-                              {tab.kind === "git" && (addCount > 0 || delCount > 0) && (
-                                <span className="inline-flex items-center gap-1 font-mono text-2xs">
-                                  {addCount > 0 && <span className="text-success">+{addCount}</span>}
-                                  {delCount > 0 && <span className="text-danger">-{delCount}</span>}
-                                </span>
-                              )}
                                 <button
                                   type="button"
                                   data-testid={`panel-tab-close-${tab.id}`}
@@ -1958,7 +1897,6 @@ export default function App() {
                       />
                     )}
 
-                    {/* AGY-style floating composer & status pill when the side panel is maximized */}
                     {panelOpen && panelExpanded && (
                       <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-4">
                         <form
@@ -2035,7 +1973,6 @@ export default function App() {
             </section>
           )}
 
-          {/* SCREEN B: CONFLUX LIVE MCP TOPOLOGY GRAPH */}
           {screen === "graph" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载实时拓扑...</div>}>
               <LiveMeshGraph
@@ -2048,14 +1985,12 @@ export default function App() {
             </Suspense>
           )}
 
-          {/* SCREEN B2: LOCAL SKILL MANAGER */}
           {screen === "skills" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载 Skills 管理台...</div>}>
               <SkillsView onBackToWorkspace={() => setScreen("workspace")} />
             </Suspense>
           )}
 
-          {/* SCREEN B3: PLUGIN & THEME MANAGER */}
           {screen === "plugins" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载插件管理台...</div>}>
               <PluginsView
@@ -2067,7 +2002,6 @@ export default function App() {
             </Suspense>
           )}
 
-          {/* SCREEN C: SETTINGS (incl. project directory curation) */}
           {screen === "settings" && (
             <Suspense fallback={<div className="flex flex-1 items-center justify-center text-xs text-ink-faint">正在加载设置...</div>}>
               <SettingsView
@@ -2091,8 +2025,6 @@ export default function App() {
         </main>
       </div>
 
-      {/* Non-intrusive update badge: appears only when a non-skipped desktop
-          update is available; click opens Settings → 软件更新. */}
       {updateBadgeVersion && (
         <div
           data-testid="updater-badge"
@@ -2122,8 +2054,6 @@ export default function App() {
         </div>
       )}
 
-      {/* 4. Bottom 24px Status Bar — isolated per screen: workspace git/context/
-          quota facts never leak into graph, skills, plugins or settings. */}
       <ScreenStatusBar
         screen={screen}
         activeThread={activeThread}
@@ -2151,7 +2081,6 @@ export default function App() {
         }
       />
 
-      {/* Modals (lazy-loaded on first open so they never bloat initial startup) */}
       <Suspense fallback={null}>
         {newWsModal.open && (
           <NewWorkspaceModal
@@ -2176,10 +2105,13 @@ export default function App() {
             projects={projects}
             onClose={() => setAddProjectOpen(false)}
             onChanged={handleRefreshWorkspace}
+            onOpenImportSessions={() => {
+              setAddProjectOpen(false);
+              handleOpenImportSessions(null);
+            }}
           />
         )}
 
-        {/* Keep the lazy dialog mounted after first use so closing it preserves active imports. */}
         {importModal && (
           <ImportSessionsModal
             open={importModal.open}
@@ -2225,37 +2157,6 @@ export default function App() {
           />
         )}
       </Suspense>
-
-      {activeThread && screen === "workspace" && !panelOpen && (
-        <WorkspaceOverviewPopover
-          open={overviewPopoverOpen}
-          onClose={() => setOverviewPopoverOpen(false)}
-          anchorRef={overviewBtnRef}
-          onOpenFullPanel={() => openPanelToTab("overview")}
-          thread={activeThread}
-          branch={headerBranch}
-          ahead={gitStatus.data?.ahead}
-          behind={gitStatus.data?.behind}
-          isGitRepo={gitStatus.data?.is_git_repo}
-          gitFiles={gitStatus.data?.files ?? []}
-          totalAdditions={gitStatus.data?.total_additions}
-          totalDeletions={gitStatus.data?.total_deletions}
-          pr={prDetail.data?.pr}
-          pulls={pullsQuery.data?.pulls}
-          subagents={overviewSubagents}
-          backgroundTasks={overviewBackgroundTasks}
-          previewPortLabel={previewPortLabel}
-          sectionPrefs={overviewSectionPrefs}
-          onToggleSection={handleToggleOverviewSection}
-          onSelectTool={(tool) => openPanelToTab(tool)}
-          onStopTask={activeThread.kind === "managed" ? handleStopOverviewTask : undefined}
-          onSelectThread={handleEnterWorkspace}
-          onOpenGraph={() => {
-            setOverviewPopoverOpen(false);
-            setScreen("graph");
-          }}
-        />
-      )}
     </div>
   );
 }

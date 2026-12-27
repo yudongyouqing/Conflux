@@ -6,9 +6,6 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   srcExclude: [
-    'issue-drafts/**',
-    'intent/**',
-    'performance/**',
     'README.en.md',
   ],
 

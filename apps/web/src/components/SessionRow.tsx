@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
 import type { AgentThread } from "@conflux/shared";
 import { X } from "lucide-react";
@@ -15,9 +15,12 @@ interface SessionRowProps {
   pending: number;
   call?: { partnerName: string; hop: number };
   onSelect: (id: string) => void;
-  onDismiss?: (id: string) => void;
+  onDismiss?: (id: string) => Promise<void> | void;
   onRename?: (id: string, name: string) => Promise<void> | void;
   onPrefetch?: (thread: AgentThread) => void;
+  draggable?: boolean;
+  onDragStart?: (e: DragEvent<HTMLButtonElement>) => void;
+  onDragEnd?: () => void;
 }
 
 export function sessionPr(thread: AgentThread) {
@@ -40,6 +43,9 @@ export function SessionRow({
   onDismiss,
   onRename,
   onPrefetch,
+  draggable = false,
+  onDragStart,
+  onDragEnd,
 }: SessionRowProps) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [editing, setEditing] = useState(false);
@@ -132,8 +138,6 @@ export function SessionRow({
         : online || locked
           ? "bg-success"
           : "";
-  // Hop depth only — the configured cap lives in the mesh drawer header,
-  // so this tooltip never disagrees with max_autonomous_hops.
   const activeCall = call && "⇄ " + call.partnerName + " · hop " + call.hop;
   return (
     <div className="group/row relative min-w-0">
@@ -181,6 +185,12 @@ export function SessionRow({
       ) : (
       <button
         type="button"
+        draggable={draggable || undefined}
+        onDragStart={(e) => {
+          hide();
+          onDragStart?.(e);
+        }}
+        onDragEnd={onDragEnd}
         aria-current={active ? "true" : undefined}
         aria-label={[
           thread.name,
@@ -216,6 +226,7 @@ export function SessionRow({
           startRename();
         }}
         className={`flex min-h-[36px] w-full items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition-colors
+          ${draggable ? "cursor-grab active:cursor-grabbing" : ""}
           ${onDismiss ? "group-hover/row:pr-7 group-focus-within/row:pr-7" : ""}
           ${
             active

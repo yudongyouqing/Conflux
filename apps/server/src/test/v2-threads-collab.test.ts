@@ -95,7 +95,7 @@ test("ThreadManager enforces single-writer dir lock, supports worktree concurren
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "MainProj" });
+    const proj = await createProject(db, { root_path: dir, name: "MainProj" });
     const t1 = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-primary",
@@ -196,7 +196,7 @@ test("incremental pinned memory preserves prompt prefix, optimistic locking catc
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "MemProj" });
+    const proj = await createProject(db, { root_path: dir, name: "MemProj" });
     const tAgy = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-planner",
@@ -267,7 +267,7 @@ test("two-way Room sync, autonomous hop/cooldown guardrails, DAG Workflow w/ hum
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "OrchProj" });
+    const proj = await createProject(db, { root_path: dir, name: "OrchProj" });
     const tAgy = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-room-worker",
@@ -275,7 +275,7 @@ test("two-way Room sync, autonomous hop/cooldown guardrails, DAG Workflow w/ hum
       approval_mode: "auto",
     });
     // External terminal MCP thread auto-linked to same project.
-    const extId = ensureMcpThread(db, {
+    const extId = await ensureMcpThread(db, {
       id: "ext-claude-term",
       name: "External Claude",
       project_dir: dir,

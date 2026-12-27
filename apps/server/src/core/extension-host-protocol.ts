@@ -1,9 +1,3 @@
-/**
- * Bidirectional JSON-RPC 2.0 contract between the Extension Host parent and
- * its forked worker. Pure logic — no Node APIs — so both sides import it
- * freely without dragging heavy core modules into the worker.
- */
-
 export const EXTENSION_HOST_PROTOCOL_VERSION = 1;
 
 export interface RpcRequest {
@@ -40,7 +34,6 @@ export const RPC_ERROR_CODES = {
   peerClosed: -32001,
 } as const;
 
-/** Host → Worker methods. */
 export type HostRequestMethod =
   | "host.ping"
   | "plugin.activate"
@@ -49,20 +42,15 @@ export type HostRequestMethod =
   | "command.invoke"
   | "view.render";
 
-/** Host → Worker notifications (fire-and-forget). */
 export type HostNotificationMethod = "hook.event";
 
-/** Worker → Host methods. */
 export type SdkRequestMethod =
   | "sdk.secrets.get"
   | "sdk.settings.get"
   | "sdk.workspace.getGitRemoteRepo"
   | "sdk.http.fetch";
 
-/** Worker → Host notifications (fire-and-forget). */
 export type SdkNotificationMethod = "sdk.log";
-
-// -- params & results ---------------------------------------------------------
 
 export interface HostPingResult {
   ok: true;
@@ -71,9 +59,7 @@ export interface HostPingResult {
 
 export interface PluginActivateParams {
   pluginId: string;
-  /** Absolute, host-validated ESM entry file path. */
   entryPath: string;
-  /** Query-string cache buster so hot reloads bypass the ESM module cache. */
   cacheBuster: string;
   manifest: Record<string, unknown>;
 }
@@ -105,7 +91,6 @@ export interface ToolInvokeResult {
 export interface CommandInvokeParams {
   pluginId: string;
   commandName: string;
-  /** Raw argument text typed after the command name. */
   args: string;
   context: {
     workdir: string | null;
@@ -132,7 +117,6 @@ export interface ViewRenderResult {
   error?: string;
 }
 
-/** Non-blocking event delivery to plugins with matching hook subscriptions. */
 export interface HookEventParams {
   pluginId: string;
   event: string;
@@ -187,8 +171,6 @@ export interface SdkLogParams {
   message: string;
 }
 
-// -- minimal peer -------------------------------------------------------------
-
 type PendingEntry = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -203,10 +185,6 @@ export interface RpcPeerHandlers {
   onNotification?: (method: string, params: Record<string, unknown> | undefined) => void;
 }
 
-/**
- * Minimal JSON-RPC 2.0 peer over any message channel (Node IPC objects).
- * Requests carry an optional timeout; peer teardown fails all pending calls.
- */
 export class RpcPeer {
   private nextId = 1;
   private readonly pending = new Map<number, PendingEntry>();
@@ -240,7 +218,7 @@ export class RpcPeer {
     this.send({ jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) });
   }
 
-  /** Feed one inbound channel message; unknown shapes are ignored. */
+  // Feed one inbound channel message; unknown shapes are ignored.
   handleMessage(raw: unknown): void {
     if (typeof raw !== "object" || raw === null) return;
     const msg = raw as Record<string, unknown>;
@@ -276,9 +254,7 @@ export class RpcPeer {
             ? (msg.params as Record<string, unknown>)
             : undefined,
         );
-      } catch {
-        // Notifications must never break the channel.
-      }
+      } catch { /* ignore */ }
     }
   }
 
@@ -304,7 +280,7 @@ export class RpcPeer {
     }
   }
 
-  /** Fail every pending request (channel closed / worker died). */
+  // Fail every pending request (channel closed / worker died).
   failAll(prefix: string): void {
     for (const [, entry] of this.pending) {
       clearTimeout(entry.timer);

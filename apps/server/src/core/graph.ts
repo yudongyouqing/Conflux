@@ -30,8 +30,6 @@ function getGraphStmts(db: DB): GraphStatements {
       ctxCounts: db.prepare<[]>(
         `SELECT thread_id, COUNT(*) AS n FROM context_entries GROUP BY thread_id`,
       ),
-      // O(1) PK join via edges.last_message_id; falls back to single indexed MAX(id)
-      // lookup via idx_messages_pair_id only if a row was inserted without last_message_id.
       edgesWithLastMessage: db.prepare<[]>(
         `SELECT e.rowid AS id, e.from_thread AS "from", e.to_thread AS "to",
                 e.weight, e.last_interact_at,
@@ -95,9 +93,6 @@ export function buildGraph(
   const liveIds = new Set(
     allThreads.filter((t) => isLocalLive(t)).map((t) => t.id),
   );
-  // Delegated workers stay inspectable in the graph while live OR while their
-  // orchestrator parent is live, so completed delegations remain visible right
-  // next to the thread that spawned them.
   const threads = opts.includeOffline
     ? allThreads
     : allThreads.filter(
@@ -133,10 +128,6 @@ export function buildGraph(
     parent_thread_id: t.parent_thread_id ?? null,
   }));
 
-  // Remote federation nodes join the topology BEFORE edge filtering so
-  // cross-machine edges (`local -> remote::<node>::<id>`) stay attached to
-  // their live remote vertices. Offline/stopped/disconnected remote threads
-  // are omitted unless includeOffline is explicitly requested.
   for (const thread of opts.remoteThreads ?? []) {
     const isLive = thread.live ?? computeThreadLive(thread, { nowMs });
     if (!opts.includeOffline && !isLive) continue;

@@ -2,11 +2,17 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
+  ARCHIVE_SCAN_YIELD_EVERY,
   CODEX_RECENT_ACTIVITY_MS,
   isUserInputToolName,
   makeLock,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
   TAIL_READ_BYTES,
   WAITING_INPUT_NO_PID_TIMEOUT_MS,
+  yieldEventLoop,
+  type ArchiveSearchOptions,
+  type ArchiveSearchResult,
   type DiscoveredSession,
   type RuntimeSessionScanner,
   type ScanOptions,
@@ -94,9 +100,7 @@ function listRollouts(dayDirs: string[]): RolloutFile[] {
       try {
         const st = statSync(fullPath);
         files.push({ path: fullPath, mtimeMs: st.mtimeMs, size: st.size });
-      } catch {
-        // unreadable entries are skipped
-      }
+      } catch { /* ignore */ }
     }
   }
   return files;
@@ -108,9 +112,7 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
     try {
       const parsed = JSON.parse(line);
       if (isRecord(parsed)) out.push(parsed);
-    } catch {
-      // ignore malformed lines
-    }
+    } catch { /* ignore */ }
   }
   return out;
 }
@@ -128,7 +130,8 @@ export function isCodexSubagentSource(source: unknown): boolean {
   return false;
 }
 
-function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
+// Classify a Codex rollout's client flavor from `session_meta` originator /
+export function normalizeCodexVariant(originator: unknown, source: unknown): string | null {
   const orig = typeof originator === "string" ? originator.trim().toLowerCase() : "";
   const src = typeof source === "string" ? source.trim().toLowerCase() : "";
   if (orig === "conflux") return "conflux";
@@ -166,21 +169,12 @@ function parseSessionMetaFromLines(lines: string[]): CodexSessionMeta | null {
   return null;
 }
 
-/**
- * `session_meta` (the only record carrying the real cwd + session id) lives on
- * line 1 of a rollout file; long sessions push it far outside any tail window,
- * so it must be read from the head explicitly.
- */
+// `session_meta` (the only record carrying the real cwd + session id) lives on
 function readHeadSessionMeta(path: string): CodexSessionMeta | null {
   return parseSessionMetaFromLines(readHeadLines(path, TAIL_READ_BYTES, 20));
 }
 
-/**
- * A Codex turn is open when the tail contains `turn_context` / `user_message` /
- * tool call records after the last `task_complete` / `turn_aborted` /
- * final `agent_message`. Interactive user-input tool calls (`request_user_input`)
- * are tracked separately so the lock stays engaged while waiting on user choice.
- */
+// A Codex turn is open when the tail contains `turn_context` / `user_message` /
 function inspectCodexTailTurn(records: Record<string, unknown>[]): {
   unclosedTurn: boolean;
   waitingUserInput: boolean;
@@ -278,9 +272,7 @@ export function createCodexScanner(
         if (typeof parsed.id === "string" && typeof parsed.thread_name === "string") {
           map.set(parsed.id, parsed.thread_name);
         }
-      } catch {
-        // skip malformed index lines
-      }
+      } catch { /* ignore */ }
     }
     indexCache = { mtimeMs: st.mtimeMs, size: st.size, map };
     return map;
@@ -293,8 +285,6 @@ export function createCodexScanner(
     }
     const tail = readTailLines(file.path, TAIL_READ_BYTES, 80);
     const records = parseJsonRecords(tail.lines);
-    // `session_meta` lives on line 1 and never changes after creation; reuse it
-    // once parsed so growing rollouts never re-open the head.
     const meta =
       cached?.meta ??
       (tail.fullFile ? parseSessionMetaFromLines(tail.lines) : null) ??
@@ -314,7 +304,6 @@ export function createCodexScanner(
 
   function sessionIdFromFilename(path: string): string {
     const base = path.split(/[\\/]/).pop() ?? "";
-    // rollout-<timestamp>-<uuid>.jsonl — match standard UUID before greedy fallback.
     const uuid = base.match(
       /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$/,
     );
@@ -331,8 +320,6 @@ export function createCodexScanner(
     now: number,
   ) {
     if (facts.waitingUserInput) {
-      // Live matched CLI process waiting for choice never times out; desktop/app
-      // sessions without a CLI PID use an extended waiting-input grace window.
       const keepLocked =
         pid !== null || now - mtimeMs < WAITING_INPUT_NO_PID_TIMEOUT_MS;
       return makeLock({
@@ -356,15 +343,11 @@ export function createCodexScanner(
   ): { session: DiscoveredSession; facts: FileProbeFacts } | null {
     const facts = probeFacts(file);
     if (facts.meta?.isSubagent) {
-      // Spawned Codex subagent rollouts belong to their parent conversation,
-      // not as top-level workspace threads.
       return null;
     }
     const sessionId = facts.meta?.sessionId ?? sessionIdFromFilename(file.path);
     const cwd = facts.meta?.cwd;
     if (!cwd) {
-      // Without the real cwd a resume is impossible; keep the session only in
-      // archive search results.
       return null;
     }
     return {
@@ -415,10 +398,6 @@ export function createCodexScanner(
         now - lastFullListAt < FULL_REFRESH_INTERVAL_MS &&
         hotPaths.size > 0;
 
-      // Rollout files live under their creation-date bucket `YYYY/MM/DD/`, so
-      // resumed sessions created days ago still update files in older buckets.
-      // Walking all date dirs (stat-only, zero file opens for cold rollouts)
-      // guarantees resumed sessions are never missed.
       let files: RolloutFile[];
       if (useHotOnly) {
         files = statHotRollouts();
@@ -479,13 +458,25 @@ export function createCodexScanner(
       }
       return built.map((b) => b.session);
     },
-    searchArchive(q: string, limit: number): DiscoveredSession[] {
+    async searchArchive(
+      q: string,
+      limit: number,
+      opts: ArchiveSearchOptions = {},
+    ): Promise<ArchiveSearchResult> {
       const needle = q.trim().toLowerCase();
+      const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
       const threadNames = readThreadNames();
       const now = Date.now();
       const out: DiscoveredSession[] = [];
+      let probed = 0;
+      let has_more = false;
       for (const file of listRollouts(allDayDirs(sessionsRoot)).sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-        if (out.length >= limit) break;
+        if (out.length >= limit || probed >= probeCap) {
+          has_more = true;
+          break;
+        }
+        probed++;
+        if (probed % ARCHIVE_SCAN_YIELD_EVERY === 0) await yieldEventLoop();
         const entry = buildSession(file, threadNames, now);
         if (!entry) continue;
         const { session } = entry;
@@ -493,7 +484,7 @@ export function createCodexScanner(
         if (needle && !hay.includes(needle)) continue;
         out.push(session);
       }
-      return out;
+      return { sessions: out, has_more };
     },
   };
 }

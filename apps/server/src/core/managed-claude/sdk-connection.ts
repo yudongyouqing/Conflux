@@ -47,16 +47,6 @@ import {
 } from "./usage.js";
 import { readAttachmentBase64 } from "../threads/attachments.js";
 
-/**
- * Official `@anthropic-ai/claude-agent-sdk` bridge implementing Conflux's
- * ManagedConnection & ManagedProcessLike contracts.
- *
- * Reuses the user's local Claude CLI authentication (via `settingSources` and
- * `pathToClaudeCodeExecutable`) with zero separate API key requirement, while
- * exposing native `canUseTool` (for `AskUserQuestion` & tool approvals),
- * `interrupt()`, `setModel()`, and `supportedCommands()`.
- */
-
 export type ClaudeSdkQueryFn = (params: {
   prompt: string | AsyncIterable<SDKUserMessage>;
   options?: ClaudeSdkOptions;
@@ -64,11 +54,8 @@ export type ClaudeSdkQueryFn = (params: {
 
 type ClaudeContentBlock = Exclude<SDKUserMessage["message"]["content"], string>[number];
 
-/** Upper bound for control calls that should answer promptly; a hung CLI must not wedge a route. */
 const SDK_CALL_TIMEOUT_MS = 8_000;
-/** Reconnecting an MCP server spawns its process, so it legitimately takes longer. */
 const MCP_RECONNECT_TIMEOUT_MS = 30_000;
-/** Rewind anchors kept per session; the checkpoint list shown to users is far shorter. */
 const TURN_ID_CACHE_LIMIT = 500;
 
 const MCP_SERVER_STATES: ReadonlySet<string> = new Set([
@@ -87,11 +74,7 @@ function cappedText(v: unknown, cap: number): string | undefined {
   return typeof v === "string" && v.trim() ? v.slice(0, cap) : undefined;
 }
 
-/**
- * Project the SDK's MCP status onto the shared wire shape. The SDK entry also
- * carries the server `config`, which can embed env vars with credentials, so
- * only connection facts are copied out — never the configuration itself.
- */
+// Project the SDK's MCP status onto the shared wire shape. The SDK entry also
 export function normalizeMcpStatus(list: unknown): RuntimeMcpServerStatus[] {
   if (!Array.isArray(list)) return [];
   const out: RuntimeMcpServerStatus[] = [];
@@ -138,7 +121,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-/** Project the SDK's `supportedAgents()` list onto the shared wire shape. */
+// Project the SDK's `supportedAgents()` list onto the shared wire shape.
 export function normalizeAgentInfo(list: unknown): RuntimeAgentInfo[] {
   if (!Array.isArray(list)) return [];
   const out: RuntimeAgentInfo[] = [];
@@ -155,11 +138,10 @@ export function normalizeAgentInfo(list: unknown): RuntimeAgentInfo[] {
   return out;
 }
 
-/** Longest resource text/blob carried per item: resources are display payloads, not file transfers. */
 const MCP_RESOURCE_TEXT_CAP = 64 * 1024;
 const MCP_RESOURCE_BLOB_CAP = 256 * 1024;
 
-/** Project a resource-read response, dropping credentials-shaped metadata and capping payloads. */
+// Project a resource-read response, dropping credentials-shaped metadata and capping payloads.
 export function normalizeMcpResource(res: unknown): RuntimeMcpResourceContent[] {
   const rec = isRecord(res) ? res : {};
   const rawContents = Array.isArray(rec.contents) ? rec.contents : [];
@@ -174,7 +156,6 @@ export function normalizeMcpResource(res: unknown): RuntimeMcpResourceContent[] 
       uri,
       ...(cappedText(item.mimeType, 128) ? { mime_type: cappedText(item.mimeType, 128) } : {}),
       ...(text ? { text } : {}),
-      // An empty string is a legitimate empty resource; only absent stays absent.
       ...(typeof item.text === "string" && !text ? { text: "" } : {}),
       ...(blob ? { blob } : {}),
     });
@@ -182,12 +163,6 @@ export function normalizeMcpResource(res: unknown): RuntimeMcpResourceContent[] 
   return out;
 }
 
-/**
- * Validate an inbound dynamic MCP server config and project it onto the SDK's
- * `McpServerConfig` shape. Unknown keys are dropped so a request can never
- * smuggle arbitrary options into the CLI's server launcher.
- */
-/** Explicit allowlist of non-privileged session settings accepted by `applyFlagSettings`. */
 export const SAFE_FLAG_SETTINGS_KEYS = new Set([
   "outputStyle",
   "effortLevel",
@@ -200,11 +175,7 @@ export const SAFE_FLAG_SETTINGS_KEYS = new Set([
   "spinnerTipsEnabled",
 ]);
 
-/**
- * Filter/validate flag settings against the safe allowlist so a caller can
- * never smuggle executable helpers (`apiKeyHelper`, `processWrapper`), `hooks`,
- * `permissions`, `sandbox`, or `env` overrides into a live Claude session.
- */
+// Filter/validate flag settings against the safe allowlist so a caller can
 export function sanitizeFlagSettings(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -234,7 +205,7 @@ export function sanitizeFlagSettings(
 
 const DANGEROUS_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** Sanitize MCP elicitation content into a clean primitive/string[] record. */
+// Sanitize MCP elicitation content into a clean primitive/string[] record.
 export function sanitizeElicitationContent(
   raw: Record<string, unknown>,
 ): Record<string, string | number | boolean | string[]> {
@@ -291,10 +262,7 @@ export function toSdkMcpServerConfig(
   return { type, url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
 }
 
-/**
- * Multi-block user content: validated images first, then the text. A text-only
- * turn keeps the plain string form so existing transcripts stay byte-identical.
- */
+// Multi-block user content: validated images first, then the text. A text-only
 export function buildClaudeUserContent(
   text: string,
   attachments: TurnAttachment[],
@@ -319,11 +287,6 @@ interface PendingToolApproval {
   resolve: (result: PermissionResult) => void;
 }
 
-/**
- * One MCP elicitation suspended on a host-managed promise. The SDK's
- * `onElicitation` callback stays pending until the host answers through
- * `respond()` (or the abort signal / session teardown cancels it).
- */
 interface PendingElicitation {
   resolve: (result: ElicitationResult) => void;
 }
@@ -383,13 +346,7 @@ export function normalizeClaudeAnswers(
   return out;
 }
 
-/**
- * Split a mixed-block `assistant` message (e.g. `[thinking, text, tool_use]`)
- * into ordered per-category frames so `claudeAdapter.normalizeNotification`
- * preserves every thinking, text, and tool block instead of dropping trailing
- * categories when text is present. Single-category and subagent messages stay
- * untouched as a single frame.
- */
+// Split a mixed-block `assistant` message (e.g. `[thinking, text, tool_use]`)
 export function splitAssistantNotificationFrames(
   rec: Record<string, unknown>,
   turnId: string | null,
@@ -466,13 +423,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
     string,
     { dialogKind: string; resolve: (result: UserDialogResult) => void }
   >();
-  /** Latest context usage seen on result / stream frames; answers `session/contextUsage` when the CLI cannot. */
   private contextUsage: ThreadContextUsage | null = null;
-  /** True once this turn's main loop streamed per-request usage (message_start / message_delta). */
   private sawStreamUsageInTurn = false;
-  /** Runtime-assigned user message uuid per turn, the anchor `rewindFiles` needs. */
   private userMessageByTurn = new Map<string, string>();
-  /** Teardown callback of the in-process SDK MCP tool bridge, when attached. */
   private disposeSdkToolBridge: (() => void) | null = null;
 
   private resolveExited!: (res: { code: number | null; signal: NodeJS.Signals | null }) => void;
@@ -502,13 +455,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     return this.stderrChunks.join("");
   }
 
-  /**
-   * Merge the in-process Conflux ToolRegistry bridge (`conflux_sdk_tools`,
-   * created via `createSdkMcpServer`) into the session's MCP server map so
-   * `enabled && expose_to_mcp` tools are callable without an external MCP hop.
-   * A user-defined server of the same name always wins, and any bridge failure
-   * only logs a warning — session startup must never break on the bridge.
-   */
+  // Merge the in-process Conflux ToolRegistry bridge (`conflux_sdk_tools`,
   private async mergeInProcessToolBridge(
     mcpServers: ClaudeSdkOptions["mcpServers"],
   ): Promise<ClaudeSdkOptions["mcpServers"]> {
@@ -535,15 +482,13 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
   }
 
-  /** Detach the in-process tool bridge's registry listeners (idempotent). */
+  // Detach the in-process tool bridge's registry listeners (idempotent).
   private teardownToolBridge(): void {
     const dispose = this.disposeSdkToolBridge;
     this.disposeSdkToolBridge = null;
     try {
       dispose?.();
-    } catch {
-      // ignore teardown errors
-    }
+    } catch { /* ignore */ }
   }
 
   private async ensureQueryStarted(): Promise<ClaudeSdkQuery> {
@@ -552,9 +497,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     const mcpServers = await this.mergeInProcessToolBridge(
       readMcpServersFromConfig(this.launch.sdkOptions?.mcpConfigPath),
     );
-    // Persisted tuning edited while the session was stopped: the thinking
-    // budget seeds the SDK option; fast mode / output style ride the initial
-    // flag-settings overlay so they are in force before the first prompt.
     const tuning = this.launch.sdkOptions as TunableClaudeSdkOptions | undefined;
     const initialSettings: Record<string, unknown> = {
       ...(tuning?.fastMode != null ? { fastMode: tuning.fastMode } : {}),
@@ -565,10 +507,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
       cwd: this.launch.cwd,
       env: this.launch.env,
       settingSources: ["user", "project", "local"],
-      // Token-level text/thinking deltas for live streaming; the complete
-      // assistant message still follows and stays the durable record.
       includePartialMessages: true,
-      // Lets `rewindFiles` restore files to the state at a user message.
       enableFileCheckpointing: true,
       ...(this.launch.executable ? { pathToClaudeCodeExecutable: this.launch.executable } : {}),
       ...(this.launch.sdkOptions?.model ? { model: this.launch.sdkOptions.model } : {}),
@@ -599,16 +538,10 @@ export class ClaudeSdkConnection implements ManagedConnection {
             ) as ClaudeSdkOptions["agents"],
           }
         : {}),
-      // One-line present-tense digests for running subagents (task_progress summaries).
       agentProgressSummaries: true,
-      // Forward subagent assistant messages so Conflux can surface live subagent digests (B4).
       forwardSubagentText: true,
-      // Conflux renders per-task stop controls wired to stopTask, so interrupting
-      // the main turn should spare running background agents (B4).
       perTaskStopAffordance: true,
-      // Predicted next prompt after each turn; surfaces as an ephemeral frame.
       promptSuggestions: true,
-      // Hook lifecycle / observability frames (hook_started, hook_response, ...).
       includeHookEvents: true,
       ...(this.launch.sdkOptions?.betas && this.launch.sdkOptions.betas.length > 0
         ? { betas: this.launch.sdkOptions.betas as SdkBeta[] }
@@ -672,7 +605,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
           });
         });
       },
-      // Session guardrails from the thread's persisted launch configuration.
       ...(this.launch.sdkOptions?.maxBudgetUsd !== null &&
       this.launch.sdkOptions?.maxBudgetUsd !== undefined
         ? { maxBudgetUsd: this.launch.sdkOptions.maxBudgetUsd }
@@ -690,8 +622,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
         : {}),
       ...(this.launch.sdkOptions?.thinkingDisplay
         ? {
-            // 'highlights' is only honored mid-session (setMaxThinkingTokens);
-            // at launch the SDK accepts 'summarized' | 'omitted'.
             thinking: {
               type: "adaptive",
               display:
@@ -776,7 +706,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
         const serverName = typeof request.serverName === "string" ? request.serverName.slice(0, 128) : "";
         const message = typeof request.message === "string" ? request.message.slice(0, 2000) : "";
         const mode = request.mode === "url" ? "url" : "form";
-        // A URL notice must never smuggle a non-http(s) scheme into the host UI.
         const url =
           mode === "url" && typeof request.url === "string" && /^https?:\/\//i.test(request.url)
             ? request.url.slice(0, 2048)
@@ -855,10 +784,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (rec.type === "stream_event") {
-      // message_start / message_delta carry the request's token counters: the
-      // earliest accurate read on context occupancy, published while streaming.
-      // Ignore subagent stream events (`parent_tool_use_id != null`) so a
-      // subagent's smaller fresh context never overwrites the main session's gauge.
       if (!rec.parent_tool_use_id) {
         const usage = contextUsageFromStreamEvent(rec.event, this.contextUsage, nowIso());
         if (usage) {
@@ -889,8 +814,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (rec.type === "prompt_suggestion") {
-      // Ephemeral by design: the suggestion belongs to the composer's next
-      // prompt, never to the persisted timeline.
       const suggestion = typeof rec.suggestion === "string" ? rec.suggestion : "";
       if (suggestion) {
         this.handlers.onNotification?.("claude/prompt_suggestion", {
@@ -987,9 +910,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
       const interrupted = this.interruptRequested;
       this.activeTurnId = null;
       this.interruptRequested = false;
-      // A multi-call result's `usage` is the SUM across the turn's tool loop,
-      // not window occupancy: preserve the per-request figures this turn
-      // streamed (or a prior real snapshot) instead of spiking the gauge.
       const preserveRequestOccupancy =
         this.sawStreamUsageInTurn ||
         (typeof rec.num_turns === "number" &&
@@ -1009,11 +929,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
   }
 
-  /**
-   * Invoke a control method on the live query. Older CLIs and early SDK builds
-   * lack some of them: a missing method rejects with `SDK_UNSUPPORTED` instead
-   * of throwing a TypeError, so callers can degrade to their fallback.
-   */
+  // Invoke a control method on the live query. Older CLIs and early SDK builds
   private callSdk<T>(
     name: string,
     fn: (query: ClaudeSdkQuery) => Promise<T>,
@@ -1062,9 +978,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
         if (typeof q.supportedCommands === "function") {
           this.cachedCommands = await q.supportedCommands();
         }
-      } catch {
-        // Non-fatal: system/init frame also supplies slash_commands.
-      }
+      } catch { /* ignore */ }
       return {
         session_id: this.observedSessionId,
         commands: this.cachedCommands,
@@ -1090,12 +1004,8 @@ export class ClaudeSdkConnection implements ManagedConnection {
       await this.ensureQueryStarted();
       const text = typeof p.text === "string" ? p.text : "";
       const attachments = Array.isArray(p.attachments) ? (p.attachments as TurnAttachment[]) : [];
-      // Read and validate attachments BEFORE mutating turn state so a missing file
-      // never strands `this.activeTurnId` on a turn that never started.
       const content = buildClaudeUserContent(text, attachments);
       const turnId = `claude-sdk-turn-${++this.seq}-${randomUUID().slice(0, 8)}`;
-      // The client-chosen uuid is what `rewindFiles` later identifies the
-      // message by, so it is minted here and handed back to the executor.
       const userMessageId = randomUUID();
       this.activeTurnId = turnId;
       this.interruptRequested = false;
@@ -1143,8 +1053,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     if (method === "session/setModel") {
       const raw = typeof p.model === "string" ? p.model : "";
       const { model, effort } = splitModelEffort(raw);
-      // Effort changes require restarting the SDK query with the new `effort`
-      // option — including clearing it back to the default ("").
       if (effort !== (this.launch.sdkOptions?.effort ?? "")) {
         return { ok: false };
       }
@@ -1189,9 +1097,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
               this.observedModel = parsed.defaultModel;
             }
           }
-        } catch {
-          // non-fatal: fall back to cached models
-        }
+        } catch { /* ignore */ }
       }
       return {
         models: this.cachedModels,
@@ -1201,10 +1107,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (method === "session/reinitialize") {
-      // A fresh initialize request (`Query.reinitialize()`): the CLI re-reads
-      // its config/hooks and answers with a fresh init payload whose model and
-      // command lists refresh the caches. The agent list is always fetched
-      // live through `session/agents`, so it needs no cache update here.
       const init = await this.callSdk("reinitialize", (q) => q.reinitialize());
       if (Array.isArray(init?.models)) {
         const parsed = parseClaudeSdkModelList(init.models);
@@ -1227,9 +1129,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
       if (this.sdkQuery && typeof this.sdkQuery.supportedCommands === "function") {
         try {
           this.cachedCommands = await this.sdkQuery.supportedCommands();
-        } catch {
-          // fall back to cached commands
-        }
+        } catch { /* ignore */ }
       }
       return { commands: this.cachedCommands };
     }
@@ -1248,9 +1148,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
         const next = contextUsageFromSdkQuery(res, this.contextUsage, nowIso());
         if (next) this.contextUsage = next;
         supported = true;
-      } catch {
-        // Older CLIs reject or ignore the request: answer from the last result frame.
-      }
+      } catch { /* ignore */ }
       return { supported, usage: this.contextUsage };
     }
 
@@ -1302,10 +1200,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
     }
 
     if (method === "session/usage") {
-      // Experimental CLI surface: feature-detect instead of callSdk so an older
-      // build answers `{ usage: null }` instead of an SDK_UNSUPPORTED rejection,
-      // and a rejected/timeout call degrades the same way. Never breaks the
-      // account-info answer that follows it.
       try {
         const q = this.sdkQuery as unknown as Record<string, unknown> | null;
         const usageFn = q?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
@@ -1354,10 +1248,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
           : p.thinkingDisplay === null
             ? null
             : undefined;
-      // Omitted params stay untouched server-side: only include what the
-      // request actually carries (touchTokens / touchDisplay). `undefined`
-      // drops out of the serialized control request, which the CLI reads as
-      // "keep the current value" — the typed signature just cannot say so.
       await this.callSdk("setMaxThinkingTokens", (q) =>
         q.setMaxThinkingTokens(
           (p.touchTokens === false ? undefined : maxTokens) as number | null,
@@ -1448,8 +1338,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
         commands: this.cachedCommands,
         pluginsReloaded: false,
       };
-      // Plugin reload is best-effort: older CLIs expose no `reloadPlugins`, and
-      // it is skipped while a turn runs (some CLIs ignore `refuseIfBusy`).
       if (p.idle !== false && typeof this.sdkQuery?.reloadPlugins === "function") {
         try {
           const res = await this.callSdk("reloadPlugins", (q) =>
@@ -1464,9 +1352,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
             }));
             result.commands = this.cachedCommands;
           }
-        } catch {
-          // Skills still reloaded; report plugins as untouched.
-        }
+        } catch { /* ignore */ }
       }
       return result;
     }
@@ -1482,7 +1368,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
         Array.isArray(v)
           ? v.filter((f): f is string => typeof f === "string").slice(0, 500)
           : undefined;
-      // Mirrors the SDK's own result shape; the adapter maps it onto the shared contract.
       return {
         supported: true,
         canRewind: res?.canRewind === true,
@@ -1601,7 +1486,6 @@ export class ClaudeSdkConnection implements ManagedConnection {
   }
 
   handleChunk(_chunk: string): void {
-    // SDK manages its own child transport stream.
   }
 
   handleEnd(): void {
@@ -1627,9 +1511,7 @@ export class ClaudeSdkConnection implements ManagedConnection {
     this.pendingDialogs.clear();
     try {
       this.sdkQuery?.close();
-    } catch {
-      // ignore teardown errors
-    }
+    } catch { /* ignore */ }
     this.resolveExited({ code: 0, signal: "SIGTERM" });
   }
 }

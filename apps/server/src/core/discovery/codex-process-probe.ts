@@ -12,18 +12,13 @@ export interface CodexProcessInfo {
   ppid: number;
   startedAtMs: number;
   cmdline: string;
-  /** Explicit session UUID found in command-line arguments (e.g. `codex resume <uuid>`). */
   sessionId: string | null;
-  /** Explicit working directory (`-C` / `--cd` flag or Linux `/proc/<pid>/cwd`). */
   cwd: string | null;
 }
 
 export interface CodexProcessProbe {
-  /** Non-blocking read of the latest cached interactive Codex process snapshot. */
   getSnapshot(): CodexProcessInfo[];
-  /** Trigger an async background refresh when the cached snapshot is stale. */
   refreshIfStale(): void;
-  /** Stop background refresh activity on shutdown. */
   stop?(): void;
 }
 
@@ -35,7 +30,7 @@ interface RawProcessRow {
   startedAtMs: number;
 }
 
-/** Extract `-C <dir>`, `--cd <dir>`, or `--cd=<dir>` from a command line. */
+// Extract `-C <dir>`, `--cd <dir>`, or `--cd=<dir>` from a command line.
 export function parseCodexCwdFlag(cmdline: string): string | null {
   const m =
     cmdline.match(/(?:^|\s)(?:-C|--cd)(?:\s+|=)"([^"]+)"/) ??
@@ -63,10 +58,7 @@ export function isInteractiveCodexProcess(name: string, cmdline: string): boolea
   return isNativeCodex || isNodeCodexWrapper;
 }
 
-/**
- * Filter raw OS process rows to interactive Codex sessions and deduplicate
- * `node .../codex.js` wrapper processes when their native `codex` child is present.
- */
+// Filter raw OS process rows to interactive Codex sessions and deduplicate
 export function filterInteractiveCodexProcesses(rows: RawProcessRow[]): CodexProcessInfo[] {
   const interactive = rows.filter((r) => isInteractiveCodexProcess(r.name, r.cmdline));
   const nativeParents = new Set<number>();
@@ -86,9 +78,7 @@ export function filterInteractiveCodexProcesses(rows: RawProcessRow[]): CodexPro
     if (!cwd && process.platform === "linux") {
       try {
         cwd = readlinkSync(`/proc/${r.pid}/cwd`);
-      } catch {
-        // permission denied or process exited
-      }
+      } catch { /* ignore */ }
     }
     out.push({
       pid: r.pid,
@@ -102,15 +92,7 @@ export function filterInteractiveCodexProcesses(rows: RawProcessRow[]): CodexPro
   return out;
 }
 
-/**
- * Conservatively map live interactive Codex processes to discovered rollouts (1:1).
- *
- * Priority:
- * 1. Exact session UUID on command line (`codex resume <uuid>`).
- * 2. Matching normalized `cwd` + rollout touched after process start.
- * 3. Bare interactive process (no UUID/cwd) -> newest unclaimed rollout touched
- *    after process start (a bare process never vouches for older historical files).
- */
+// Conservatively map live interactive Codex processes to discovered rollouts (1:1).
 export function matchCodexProcessesToRollouts(
   candidates: Array<{ sessionId: string; cwd: string; mtimeMs: number }>,
   processes: CodexProcessInfo[],
@@ -124,7 +106,6 @@ export function matchCodexProcessesToRollouts(
   const sortedNewest = [...candidates].sort((a, b) => b.mtimeMs - a.mtimeMs);
   const CLOCK_SLACK_MS = 5_000;
 
-  // 1. Exact session UUID match in CLI arguments.
   for (const proc of processes) {
     if (!proc.sessionId) continue;
     const hit = byId.get(proc.sessionId.toLowerCase());
@@ -134,7 +115,6 @@ export function matchCodexProcessesToRollouts(
     claimedPids.add(proc.pid);
   }
 
-  // 2. Explicit cwd + rollout updated after the process started.
   for (const proc of processes) {
     if (claimedPids.has(proc.pid) || !proc.cwd) continue;
     const procCwd = normalizeCwd(proc.cwd);
@@ -150,8 +130,6 @@ export function matchCodexProcessesToRollouts(
     claimedPids.add(proc.pid);
   }
 
-  // 3. Bare interactive process (no UUID or cwd available): bind 1:1 only to
-  //    a rollout actively modified after this process launched.
   const bareProcs = processes
     .filter((p) => !claimedPids.has(p.pid) && !p.sessionId && !p.cwd)
     .sort((a, b) => b.startedAtMs - a.startedAtMs);
@@ -243,10 +221,7 @@ function fetchPosixCodexProcesses(): Promise<CodexProcessInfo[]> {
   });
 }
 
-/**
- * Non-blocking OS process probe for interactive Codex CLI instances.
- * Opt-in only (wired by `conflux serve`) so unit tests never inspect host processes.
- */
+// Non-blocking OS process probe for interactive Codex CLI instances.
 export function createCodexProcessProbe(opts: { ttlMs?: number } = {}): CodexProcessProbe {
   const ttlMs = opts.ttlMs ?? DEFAULT_PROBE_TTL_MS;
   let snapshot: CodexProcessInfo[] = [];
@@ -267,7 +242,6 @@ export function createCodexProcessProbe(opts: { ttlMs?: number } = {}): CodexPro
         }
       })
       .catch(() => {
-        // Non-fatal: keep previous snapshot or empty list.
       })
       .finally(() => {
         inFlight = false;

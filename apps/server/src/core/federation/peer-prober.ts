@@ -5,7 +5,6 @@ import type { TailscaleDetector } from "../tailscale/detector.js";
 const DEFAULT_PROBE_INTERVAL_MS = 15_000;
 const PROBE_TIMEOUT_MS = 1500;
 const MAX_CONCURRENCY = 6;
-/** A node must fail this many consecutive probes before being reported lost. */
 const LOSS_THRESHOLD = 2;
 
 export interface DiscoveredFederationNode {
@@ -14,18 +13,13 @@ export interface DiscoveredFederationNode {
 }
 
 export interface PeerProberOptions {
-  /** Extra user-configured peer base URLs (http://host:port or https://...). */
   manualPeers: () => string[];
-  /** Tailscale detector supplying same-tailnet online peers (optional). */
   detector?: TailscaleDetector | null;
-  /** Whether Tailnet auto-discovery is enabled (dynamic per settings). */
   autoDiscovery?: () => boolean;
   intervalMs?: number;
-  /** Auth headers (e.g. federation secret) attached to every probe request. */
   authHeaders?: () => Record<string, string>;
   onNodeFound: (node: DiscoveredFederationNode) => void;
   onNodeLost: (nodeId: string) => void;
-  /** Injectable fetch for tests. */
   fetchImpl?: typeof fetch;
   selfNodeId: () => string;
   ownPort: () => number;
@@ -37,11 +31,6 @@ interface ProbeState {
   info: FederationNodeInfo | null;
 }
 
-/**
- * Low-overhead Same-Tailnet / manual-peer prober: periodically GETs
- * `/api/federation/info` with a tight timeout and bounded concurrency, then
- * reports node up/down transitions to the aggregator.
- */
 export class PeerProber {
   private readonly opts: PeerProberOptions;
   private readonly fetchImpl: typeof fetch;
@@ -82,21 +71,16 @@ export class PeerProber {
       const trimmed = peer.trim().replace(/\/+$/, "");
       if (trimmed) urls.add(trimmed);
     }
-    // Tailnet auto-discovery is re-read from settings each round so toggling
-    // it takes effect without a restart.
     if (this.opts.detector && this.opts.autoDiscovery?.() !== false) {
       try {
         const snapshot = await this.opts.detector.status();
         if (snapshot.running) {
           for (const peer of snapshot.peers) {
             if (!peer.online) continue;
-            // Both plain HTTP and a served HTTPS URL are worth one cheap probe.
             urls.add(`http://${peer.tailscale_ip}:${this.opts.ownPort()}`);
           }
         }
-      } catch {
-        // Tailscale state unavailable: manual peers still work.
-      }
+      } catch { /* ignore */ }
     }
     return [...urls];
   }
@@ -110,7 +94,6 @@ export class PeerProber {
       if (!res.ok) return null;
       const info = (await res.json()) as FederationNodeInfo;
       if (typeof info?.node_id !== "string" || !info.node_id) return null;
-      // Never connect back to ourselves (loopback probes, shared IPs).
       if (info.node_id === this.opts.selfNodeId()) return null;
       return info;
     } catch {
@@ -152,7 +135,6 @@ export class PeerProber {
       } else {
         state.failures += 1;
         if (state.info && state.failures >= LOSS_THRESHOLD) {
-          // The node was reported up before and has now gone silent.
           const lostId = state.info.node_id;
           state.info = null;
           this.states.set(url, state);
@@ -164,7 +146,7 @@ export class PeerProber {
     }
   }
 
-  /** Direct mutation hook for aggregators tracking per-node connections. */
+  // Direct mutation hook for aggregators tracking per-node connections.
   knownNodes(): DiscoveredFederationNode[] {
     const out: DiscoveredFederationNode[] = [];
     for (const state of this.states.values()) {

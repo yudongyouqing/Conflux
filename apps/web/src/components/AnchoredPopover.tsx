@@ -8,10 +8,10 @@ interface AnchoredPopoverProps {
   children: ReactNode;
   ariaLabel: string;
   testId?: string;
-  /** Which side of the anchor to prefer when both fit. */
   placement?: "top" | "bottom";
   align?: "left" | "right";
   width?: number;
+  flush?: boolean;
 }
 
 const EXIT_MS = 120;
@@ -25,12 +25,7 @@ function shouldAnimateExit(): boolean {
   return true;
 }
 
-/**
- * Frosted-glass panel anchored to a trigger button. Renders through a portal
- * so it never clips inside the composer or an overflow container, scales out
- * from the trigger's edge with spatial continuity, closes on outside press /
- * Escape / viewport change, and hands focus back to its trigger.
- */
+// Frosted-glass panel anchored to a trigger button. Renders through a portal
 export function AnchoredPopover({
   open,
   onClose,
@@ -41,13 +36,13 @@ export function AnchoredPopover({
   placement = "top",
   align = "left",
   width = 300,
+  flush = false,
 }: AnchoredPopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [rendered, setRendered] = useState(open);
   const [exiting, setExiting] = useState(false);
 
-  // Measure on open, before paint, so the panel never flashes at the wrong spot.
   useLayoutEffect(() => {
     if (!open) return;
     setRect(anchorRef.current?.getBoundingClientRect() ?? null);
@@ -94,16 +89,12 @@ export function AnchoredPopover({
     const onScroll = (e: Event) => {
       const target = e.target as Node | null;
       if (panelRef.current && target && panelRef.current.contains(target)) return;
-      // Only a container that actually scrolls THIS popover's anchor moves it:
-      // an unrelated sibling (e.g. the message timeline auto-scrolling during
-      // streaming) must never slam the popover shut.
       if (target instanceof Node && anchorRef.current) {
         if (target.contains(anchorRef.current)) {
           onClose();
         }
         return;
       }
-      // document / window scrolls affect every anchored position.
       onClose();
     };
     document.addEventListener("mousedown", onPointerDown);
@@ -137,7 +128,9 @@ export function AnchoredPopover({
       data-testid={testId}
       data-placement={resolvedPlacement}
       style={motionStyle}
-      className={`cfx-glass-overlay fixed z-[70] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong/80 p-3.5 shadow-overlay ${
+      className={`cfx-glass-overlay fixed z-[70] overscroll-contain rounded-2xl border border-line-strong/80 shadow-overlay ${
+        flush ? "overflow-hidden p-0" : "overflow-y-auto p-3.5"
+      } ${
         exiting ? "cfx-popover-exit" : "cfx-popover-enter"
       }`}
     >
@@ -156,7 +149,6 @@ function computePopoverLayout(
   const viewportW = window.innerWidth;
   const viewportH = window.innerHeight;
   const w = Math.max(180, Math.min(width, viewportW - 20));
-  // No layout engine (unit tests): park it off-screen-free at a harmless spot.
   if (!rect || (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0)) {
     return {
       style: { left: 12, bottom: 60, width: w },

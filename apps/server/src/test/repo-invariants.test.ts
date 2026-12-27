@@ -37,12 +37,12 @@ test("repo invariant: federation peer URL SSRF guard rejects public targets and 
   assert.equal(assertPrivatePeerUrl("http://8.8.8.8:9527"), false);
 });
 
-test("repo invariant: remote MCP host never inherits local MICA_PANE_ID env", () => {
+test("repo invariant: remote MCP host never inherits local MICA_PANE_ID env", async () => {
   const { db, dataDir, cleanup } = makeDb();
   const prevPane = process.env.MICA_PANE_ID;
   process.env.MICA_PANE_ID = "99";
   try {
-    const id = ensureMcpThread(db, {
+    const id = await ensureMcpThread(db, {
       id: "remote-host-invariant",
       host: "remote-macbook-pro",
       project_dir: "/Users/dev/project",

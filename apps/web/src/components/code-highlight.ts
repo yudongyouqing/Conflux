@@ -49,11 +49,7 @@ hljs.registerAliases(["cc", "cxx", "hpp", "hxx"], { languageName: "cpp" });
 const MAX_HIGHLIGHT_CACHE = 256;
 const highlightCache = new Map<string, string>();
 
-/**
- * Highlight a fenced code block with the curated coding-language grammar set.
- * Returns null for unsupported languages or oversized payloads so callers fall
- * back cleanly to plain monospace text.
- */
+// Highlight a fenced code block with the curated coding-language grammar set.
 export function highlightCodeBlock(code: string, lang: string): string | null {
   const normalized = lang.trim().toLowerCase();
   if (!normalized || code.length > 64_000 || !hljs.getLanguage(normalized)) {

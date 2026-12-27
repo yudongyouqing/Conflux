@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
+import Database from "better-sqlite3";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WEB_CONSOLE_ID } from "@conflux/shared";
 import { startHttpServer } from "../http/server.js";
-import { RESET_ALL_CONFIRM_TOKEN } from "../core/reset-storage.js";
+import { RESET_ALL_CONFIRM_TOKEN, resetAllLocalStorage } from "../core/reset-storage.js";
+import type { ThreadManager } from "../core/threads/executor.js";
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -82,10 +84,12 @@ test("POST /settings/reset-all requires explicit confirmation, wipes DB & dataDi
       ok: boolean;
       cleared_tables: number;
       cleared_paths: number;
+      failed_paths: string[];
     };
     assert.equal(body.ok, true);
     assert.ok(body.cleared_tables >= 20, `expected >= 20 tables cleared, got ${body.cleared_tables}`);
     assert.ok(body.cleared_paths >= 3, `expected >= 3 paths cleared, got ${body.cleared_paths}`);
+    assert.deepEqual(body.failed_paths, [], "clean reset must report zero failed paths");
 
     // Verify files removed, while active DB and log remain intact.
     assert.equal(existsSync(join(dataDir, "attachments")), false);
@@ -117,5 +121,59 @@ test("POST /settings/reset-all requires explicit confirmation, wipes DB & dataDi
     await app.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("resetAllLocalStorage reports locked dataDir entries in failed_paths while tables and other paths still wipe", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "conflux-reset-all-locked-"));
+  const db = new Database(":memory:");
+  db.exec("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT)");
+  db.exec("INSERT INTO projects (name) VALUES ('demo')");
+
+  // Seed removable + locked entries plus one keep-list entry (the live log).
+  mkdirSync(join(dataDir, "attachments", "thr-demo"), { recursive: true });
+  writeFileSync(join(dataDir, "attachments", "thr-demo", "sample.png"), "png-bytes");
+  mkdirSync(join(dataDir, "appearance-media"), { recursive: true });
+  writeFileSync(join(dataDir, "appearance-media", "bg.webp"), "webp-bytes");
+  writeFileSync(join(dataDir, "plugin-secrets.key"), Buffer.alloc(32, 7));
+  writeFileSync(join(dataDir, "desktop-server.log"), "keep-live-log\n", "utf8");
+
+  const threadManager = {
+    shutdown: async () => {},
+    startQueuePolling: () => {},
+  } as unknown as ThreadManager;
+
+  try {
+    const result = await resetAllLocalStorage({
+      db,
+      dbPath: ":memory:",
+      dataDir,
+      threadManager,
+      // Simulate a Windows EBUSY lock held by antivirus/another handle on
+      // exactly one entry; every other removal goes through real rmSync.
+      removePath: (target) => {
+        if (target === join(dataDir, "appearance-media")) {
+          throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        }
+        rmSync(target, { recursive: true, force: true });
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.failed_paths, ["appearance-media"]);
+    assert.ok(result.cleared_paths >= 2, `expected >= 2 paths cleared, got ${result.cleared_paths}`);
+
+    // Tables still wiped cleanly despite the locked file.
+    const rows = db.prepare("SELECT COUNT(*) AS c FROM projects").get() as { c: number };
+    assert.equal(rows.c, 0);
+
+    // Unlocked siblings removed; the locked dir and the live log survive.
+    assert.equal(existsSync(join(dataDir, "attachments")), false);
+    assert.equal(existsSync(join(dataDir, "plugin-secrets.key")), false);
+    assert.equal(existsSync(join(dataDir, "appearance-media")), true);
+    assert.equal(existsSync(join(dataDir, "desktop-server.log")), true);
+  } finally {
+    db.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

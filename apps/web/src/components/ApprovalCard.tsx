@@ -41,7 +41,7 @@ interface ApprovalCardProps {
   onResolve: (params: ResolveApprovalParams) => Promise<unknown> | void;
   onJumpToThread?: (threadId: string) => void;
   compact?: boolean;
-  variant?: "banner" | "dock";
+  variant?: "banner" | "dock" | "row";
   enableShortcuts?: boolean;
 }
 
@@ -306,6 +306,103 @@ export function ApprovalCard({
         <span>
           审批 #{approval.id} 已处理（{approval.decision ?? approval.state}）
         </span>
+      </div>
+    );
+  }
+
+  if (variant === "row" && approval.kind !== "userInput") {
+    const commandText = detail ?? title;
+    const showToolTag = Boolean(detail && title && title !== detail);
+    return (
+      <div
+        data-testid={`approval-card-${approval.id}`}
+        data-variant="row"
+        className="cfx-glass rounded-xl border border-warning/40 bg-warning-soft/20 px-3 py-2"
+      >
+        <div className="flex items-center gap-2.5">
+          <div
+            className="flex min-w-0 flex-1 items-center gap-2"
+            title={detail ? `${title}: ${detail}` : title}
+          >
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-warning" />
+            {showToolTag && (
+              <span className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 font-mono text-2xs font-semibold text-warning">
+                {title}
+              </span>
+            )}
+            <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink">
+              {commandText}
+            </span>
+          </div>
+
+          {onJumpToThread && (
+            <button
+              type="button"
+              title="前往工作台"
+              onClick={() => onJumpToThread(approval.thread_id)}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              <ExternalLink className="h-3 w-3" />
+            </button>
+          )}
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {options.length > 0 ? (
+              options.map((opt) => {
+                const isReject =
+                  opt.kind?.toLowerCase().includes("reject") ||
+                  opt.optionId.toLowerCase().includes("reject");
+                return (
+                  <button
+                    key={opt.optionId}
+                    type="button"
+                    disabled={submitting}
+                    data-testid={`approval-option-${opt.optionId}`}
+                    onClick={() =>
+                      void handleAction(isReject ? "decline" : "accept", { option_id: opt.optionId })
+                    }
+                    className={`inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-2xs font-medium transition-colors disabled:opacity-50 ${
+                      isReject
+                        ? "border border-line-strong bg-surface text-danger hover:bg-danger-soft"
+                        : "bg-accent font-semibold text-on-accent hover:bg-accent-deep"
+                    }`}
+                  >
+                    {opt.name}
+                  </button>
+                );
+              })
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid={`approval-decline-${approval.id}`}
+                  onClick={() => void handleAction("decline")}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-line-strong bg-surface px-2.5 text-2xs font-medium text-ink-muted transition-colors hover:border-danger/40 hover:bg-danger-soft hover:text-danger disabled:opacity-50"
+                >
+                  <X className="h-3 w-3" />
+                  拒绝
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid={`approval-accept-${approval.id}`}
+                  onClick={() => void handleAction("accept")}
+                  className="cfx-tactile-primary inline-flex h-7 items-center gap-1 rounded-lg bg-accent px-2.5 text-2xs font-semibold text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-50"
+                >
+                  <Check className="h-3 w-3" />
+                  允许
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        {error && (
+          <div className="mt-1.5 flex items-center gap-1.5 text-2xs text-danger">
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span className="truncate">{error}</span>
+          </div>
+        )}
       </div>
     );
   }

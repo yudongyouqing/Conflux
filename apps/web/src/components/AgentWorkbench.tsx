@@ -26,6 +26,7 @@ import {
   type ThreadCheckpoint,
   type ThreadEvent,
   type ThreadRewindFilesResponse,
+  type ThreadWorkspaceMode,
   type ThreadTranscriptResponse,
   type TranscriptItem,
   type WorkspaceTreeResponse,
@@ -43,19 +44,25 @@ import {
   Copy,
   Cpu,
   FileCode2,
+  FileSearch,
   GitBranch,
   History,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
   Paperclip,
   PhoneOff,
+  Quote,
   RotateCcw,
   Shield,
   Sparkles,
   Square,
+  Terminal,
   Undo2,
   Wrench,
   X,
+  XCircle,
   Zap,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -119,9 +126,7 @@ interface AgentWorkbenchProps {
   forkModalOpen: boolean;
   onSetForkModalOpen: (open: boolean) => void;
   onCheckpointRollback?: (checkpointId: number) => Promise<void>;
-  /** Intercepts `/btw <question>` to answer a read-only side question without interrupting the main turn. */
   onAskSideQuestion?: (question: string) => void;
-  /** Optional floating slot rendered directly above the bottom composer (e.g., `/btw` card). */
   composerTopSlot?: React.ReactNode;
   hidden?: boolean;
 }
@@ -133,14 +138,10 @@ interface TimelineItem {
   createdAt: string;
   text?: string;
   payload: Record<string, unknown>;
-  /**
-   * Assembled from streamed fragments. The complete block that follows is the
-   * authoritative copy of the same content and replaces it in place.
-   */
   streaming?: boolean;
 }
 
-/** True for a streamed fragment, false for the complete block that finalizes it. */
+// True for a streamed fragment, false for the complete block that finalizes it.
 function isStreamChunk(payload: Record<string, unknown>): boolean {
   if (payload.phase === "delta" || payload.delta === true) return true;
   return typeof payload.delta === "string" && typeof payload.text !== "string";
@@ -161,20 +162,13 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
       const last = items[items.length - 1];
       if (last && last.kind === ev.type && last.runId === ev.run_id) {
         if (streaming && last.streaming) {
-          // Fragments of one block are contiguous pieces of the same text.
           last.text = (last.text ?? "") + chunk;
         } else if (!streaming && !last.streaming) {
-          // Two complete blocks of one turn stay one bubble, but keep the block
-          // boundary: glued together they would corrupt markdown (a fence that
-          // no longer starts at a line beginning renders as plain text).
           last.text = `${last.text ?? ""}\n\n${chunk}`;
         } else if (!streaming) {
-          // Complete block after fragments: replace, never append, so the reply
-          // is shown exactly once however it was streamed.
           last.text = chunk;
           last.streaming = false;
         } else {
-          // Fragments after a complete block: a new block of the same turn.
           items.push({
             key: `ev-${ev.seq}`,
             kind: ev.type,
@@ -218,27 +212,98 @@ function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
   return items;
 }
 
+const READONLY_TOOL_NAMES = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "search",
+  "find",
+  "listdir",
+  "viewfile",
+  "read_file",
+  "grep_search",
+  "find_by_name",
+  "list_dir",
+]);
+
+// Base name of a tool call, ignoring runtime prefixes like "server:tool".
+function toolBaseName(raw: string): string {
+  const trimmed = raw.trim();
+  const base = trimmed.includes(":") ? trimmed.slice(trimmed.lastIndexOf(":") + 1) : trimmed;
+  return base.trim().toLowerCase();
+}
+
+// True for read-only exploration tools that never mutate the workspace.
+function isReadonlyExplorationName(name?: string | null): boolean {
+  if (!name || !name.trim()) return false;
+  return READONLY_TOOL_NAMES.has(toolBaseName(name));
+}
+
+// True when a tool step ended in failure (errored status or non-zero exit).
+function isFailedToolPayload(payload: Record<string, unknown>): boolean {
+  const status = typeof payload.status === "string" ? payload.status : null;
+  const exitCode =
+    typeof payload.exitCode === "number"
+      ? payload.exitCode
+      : typeof payload.exit_code === "number"
+        ? payload.exit_code
+        : null;
+  return (
+    status === "failed" ||
+    status === "error" ||
+    payload.isError === true ||
+    payload.is_error === true ||
+    (exitCode !== null && exitCode !== 0)
+  );
+}
+
+// Eligible for quiet grouping: a read-only exploration tool that succeeded.
+function isQuietReadonlyTool(payload: Record<string, unknown>): boolean {
+  if (typeof payload.command === "string" && payload.command.trim()) return false;
+  if (isFailedToolPayload(payload)) return false;
+  for (const field of ["name", "toolName", "title"]) {
+    const v = payload[field];
+    if (typeof v === "string" && v.trim()) return isReadonlyExplorationName(v);
+  }
+  return false;
+}
+
 type TimelineSegment =
   | { type: "item"; item: TimelineItem }
-  | { type: "process"; items: TimelineItem[] };
+  | { type: "process"; items: TimelineItem[] }
+  | { type: "readonly"; items: TimelineItem[] };
 
-/**
- * Collapse runs of intermediate reasoning/tool steps between conversational
- * turns into a single process group. A run is wrapped only when it contains at
- * least one thinking segment or >= 3 consecutive tool steps, so standalone
- * 1–2 tool-call turns keep their direct cards.
- */
+// Collapse runs of intermediate reasoning/tool steps between conversational
 function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
   const segments: TimelineSegment[] = [];
   let run: TimelineItem[] = [];
-  const flush = () => {
+  const flushRun = () => {
     if (run.length === 0) return;
     const thinkingCount = run.filter((i) => i.kind === "thinking").length;
     const toolCount = run.length - thinkingCount;
     if (thinkingCount >= 1 || toolCount >= 3) {
       segments.push({ type: "process", items: run });
     } else {
-      for (const item of run) segments.push({ type: "item", item });
+      let streak: TimelineItem[] = [];
+      const flushStreak = () => {
+        if (streak.length === 0) return;
+        if (streak.length >= 2) {
+          segments.push({ type: "readonly", items: streak });
+        } else {
+          for (const item of streak) segments.push({ type: "item", item });
+        }
+        streak = [];
+      };
+      for (const item of run) {
+        if (item.kind === "tool" && isQuietReadonlyTool(item.payload)) {
+          streak.push(item);
+        } else {
+          flushStreak();
+          segments.push({ type: "item", item });
+        }
+      }
+      flushStreak();
     }
     run = [];
   };
@@ -246,11 +311,11 @@ function buildTimelineSegments(items: TimelineItem[]): TimelineSegment[] {
     if (item.kind === "thinking" || item.kind === "tool") {
       run.push(item);
     } else {
-      flush();
+      flushRun();
       segments.push({ type: "item", item });
     }
   }
-  flush();
+  flushRun();
   return segments;
 }
 
@@ -373,7 +438,7 @@ function InlineToolDiff({ diff }: { diff: NonNullable<ReturnType<typeof extractI
   );
 }
 
-/** Runtime tool id of a timeline tool event, whichever name the runtime uses. */
+// Runtime tool id of a timeline tool event, whichever name the runtime uses.
 function timelineToolId(payload: Record<string, unknown>): string | null {
   for (const field of ["itemId", "toolCallId", "toolUseId"]) {
     const v = payload[field];
@@ -382,12 +447,8 @@ function timelineToolId(payload: Record<string, unknown>): string | null {
   return null;
 }
 
-/**
- * Streamed output of one tool, read from the live layer. Mounted only while the
- * row is expanded so token deltas elsewhere never re-render collapsed rows.
- */
+// Streamed output of one tool, read from the live layer. Mounted only while the
 function LiveToolOutput({ threadId, toolId }: { threadId: string; toolId: string | null }) {
-  // Subscribed to this one tool only, so other tools' output never re-renders the row.
   const entry = useLiveOverlaySelector(threadId, (o) =>
     toolId ? o.toolOutputs.get(toolId) : undefined,
   );
@@ -405,7 +466,6 @@ function LiveToolOutput({ threadId, toolId }: { threadId: string; toolId: string
 
 function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | null }) {
   const inlineDiff = extractInlineDiff(item.payload);
-  const [expanded, setExpanded] = useState(Boolean(inlineDiff));
   const title =
     typeof item.payload.title === "string"
       ? item.payload.title
@@ -415,6 +475,16 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           ? item.payload.toolName
           : "工具调用";
   const status = typeof item.payload.status === "string" ? item.payload.status : null;
+  const exitCode =
+    typeof item.payload.exitCode === "number"
+      ? item.payload.exitCode
+      : typeof item.payload.exit_code === "number"
+        ? item.payload.exit_code
+        : null;
+  const isFailed = isFailedToolPayload(item.payload);
+  const isPassed =
+    !isFailed &&
+    (status === "completed" || status === "succeeded" || status === "ok" || exitCode === 0);
   const output =
     typeof item.payload.output === "string"
       ? item.payload.output
@@ -422,33 +492,99 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
         ? item.payload.result
         : null;
   const command = typeof item.payload.command === "string" ? item.payload.command : null;
+  const durationMs =
+    typeof item.payload.durationMs === "number"
+      ? item.payload.durationMs
+      : typeof item.payload.duration_ms === "number"
+        ? item.payload.duration_ms
+        : null;
+  const durationLabel =
+    durationMs !== null && Number.isFinite(durationMs)
+      ? durationMs >= 1000
+        ? `${(durationMs / 1000).toFixed(1)}s`
+        : `${Math.round(durationMs)}ms`
+      : null;
+
+  const [expanded, setExpanded] = useState(Boolean(inlineDiff) || isFailed);
+  const [copiedErr, setCopiedErr] = useState(false);
+
+  const handleCopyError = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const errText = [command ? `$ ${command}` : null, output].filter(Boolean).join("\n");
+    if (!errText) return;
+    void navigator.clipboard?.writeText(errText).then(() => {
+      setCopiedErr(true);
+      window.setTimeout(() => setCopiedErr(false), 1500);
+    });
+  };
 
   return (
-    <div data-testid="timeline-tool-card" className="border-l-2 border-line pl-3">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+    <div
+      data-testid="timeline-tool-card"
+      data-failed={isFailed ? "true" : undefined}
+      className={
+        isFailed
+          ? "rounded-lg border border-danger/45 bg-danger-soft/20 px-3 py-1.5"
+          : "border-l-2 border-line pl-3"
+      }
+    >
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
+        >
+          {expanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {isFailed ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : command && isPassed ? (
+            <Check className="h-3.5 w-3.5 shrink-0 text-success" />
+          ) : command ? (
+            <Terminal className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {command ? (
+            <span
+              className={`truncate font-mono text-2xs font-medium ${isFailed ? "text-danger" : "text-ink"}`}
+              title={command}
+            >
+              $ {command}
+            </span>
+          ) : (
+            <span className={`truncate font-mono text-2xs font-medium ${isFailed ? "text-danger" : "text-ink"}`}>
+              {title}
+            </span>
+          )}
+          {durationLabel && (
+            <span className="ml-auto shrink-0 font-mono text-2xs tabular-nums text-ink-faint">
+              {durationLabel}
+            </span>
+          )}
+          {!durationLabel && status && !command && (
+            <span className="ml-auto shrink-0 font-mono text-2xs text-ink-faint">{status}</span>
+          )}
+        </button>
+        {isFailed && (output || command) && (
+          <button
+            type="button"
+            data-testid="tool-copy-error-btn"
+            onClick={handleCopyError}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-danger/35 bg-surface px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft"
+          >
+            {copiedErr ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            <span>{copiedErr ? "已复制" : "复制报错"}</span>
+          </button>
         )}
-        <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
-        <span className="truncate font-mono text-2xs font-medium text-ink">{title}</span>
-        {command && (
-          <span className="hidden truncate font-mono text-2xs text-ink-faint sm:inline">
-            {command}
-          </span>
-        )}
-        {status && (
-          <span className="ml-auto shrink-0 font-mono text-2xs text-ink-faint">{status}</span>
-        )}
-      </button>
+      </div>
       {expanded && (
         <div className="mt-1 space-y-1.5 pb-1">
-          {command && (
+          {command && !isFailed && (
             <pre className="overflow-x-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink">
               $ {command}
             </pre>
@@ -456,12 +592,16 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
           {inlineDiff && <InlineToolDiff diff={inlineDiff} />}
           {threadId && <LiveToolOutput threadId={threadId} toolId={timelineToolId(item.payload)} />}
           {output && (
-            <pre className="max-h-48 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted whitespace-pre-wrap">
+            <pre
+              className={`max-h-48 overflow-auto overscroll-contain rounded-md px-2.5 py-1.5 font-mono text-2xs whitespace-pre-wrap ${
+                isFailed ? "bg-danger-soft/50 text-danger" : "bg-tile text-ink-muted"
+              }`}
+            >
               {output}
             </pre>
           )}
           {!command && !inlineDiff && !output && (
-            <pre className="max-h-40 overflow-auto rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted">
+            <pre className="max-h-40 overflow-auto overscroll-contain rounded-md bg-tile px-2.5 py-1.5 font-mono text-2xs text-ink-muted">
               {JSON.stringify(item.payload, null, 2)}
             </pre>
           )}
@@ -471,7 +611,7 @@ function ToolRow({ item, threadId }: { item: TimelineItem; threadId: string | nu
   );
 }
 
-/** Structured (JSON) result a completed turn reported, rendered read-only. */
+// Structured (JSON) result a completed turn reported, rendered read-only.
 function StructuredOutputCard({ value }: { value: unknown }) {
   let rendered: string;
   try {
@@ -523,7 +663,7 @@ function processGroupSummary(thinkingCount: number, toolCount: number): string {
   return `执行过程（${toolCount} 次工具调用）`;
 }
 
-/** One default-collapsed disclosure row covering a run of thinking + tool timeline steps. */
+// One default-collapsed disclosure row covering a run of thinking + tool timeline steps.
 function TimelineProcessGroup({ items, threadId }: { items: TimelineItem[]; threadId: string | null }) {
   const [open, setOpen] = useState(false);
   const thinkingCount = items.filter((i) => i.kind === "thinking").length;
@@ -549,17 +689,94 @@ function TimelineProcessGroup({ items, threadId }: { items: TimelineItem[]; thre
       </button>
       {open && (
         <div className="space-y-1.5 border-t border-line px-3 py-2">
-          {items.map((item) =>
-            item.kind === "thinking" ? (
-              <ThinkingRow key={item.key} text={item.text ?? ""} />
-            ) : (
-              <ToolRow key={item.key} item={item} threadId={threadId} />
-            ),
+          {renderWithReadonlyGroups(
+            items,
+            (item) => item.kind === "tool" && isQuietReadonlyTool(item.payload),
+            (item) => item.key,
+            (item) =>
+              item.kind === "thinking" ? (
+                <ThinkingRow key={item.key} text={item.text ?? ""} />
+              ) : (
+                <ToolRow key={item.key} item={item} threadId={threadId} />
+              ),
           )}
         </div>
       )}
     </div>
   );
+}
+
+// Quiet, default-collapsed summary covering a run of consecutive read-only exploration steps.
+function ReadonlyToolGroup({
+  count,
+  autoExpand = false,
+  children,
+}: {
+  count: number;
+  autoExpand?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const expanded = open || autoExpand;
+  return (
+    <div
+      data-testid="readonly-tool-group"
+      data-open={expanded ? "true" : "false"}
+      className="cfx-acc-group border-l-2 border-line pl-3"
+    >
+      <button
+        type="button"
+        data-testid="readonly-tool-group-toggle"
+        aria-expanded={expanded}
+        onClick={() => setOpen((v) => !v)}
+        className="cfx-acc-head flex items-center gap-1 py-0.5 text-2xs text-ink-faint transition-colors hover:text-ink"
+      >
+        <ChevronDown className="cfx-acc-chevron h-3 w-3 shrink-0" aria-hidden="true" />
+        <FileSearch className="h-3 w-3 shrink-0" aria-hidden="true" />
+        <span className="font-medium">已查阅 {count} 步</span>
+      </button>
+      <div className="cfx-acc-body" aria-hidden={!expanded}>
+        <div className="cfx-acc-inner">
+          <div className="space-y-1.5 py-1">{children}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Chunks consecutive quiet read-only entries into nested expandable summaries.
+function renderWithReadonlyGroups<T>(
+  entries: T[],
+  isQuiet: (entry: T) => boolean,
+  keyOf: (entry: T) => string,
+  render: (entry: T) => React.ReactNode,
+  autoExpand = false,
+): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  let streak: T[] = [];
+  const flushStreak = () => {
+    if (streak.length === 0) return;
+    if (streak.length >= 2) {
+      out.push(
+        <ReadonlyToolGroup key={`ro-${keyOf(streak[0])}`} count={streak.length} autoExpand={autoExpand}>
+          {streak.map(render)}
+        </ReadonlyToolGroup>,
+      );
+    } else {
+      for (const entry of streak) out.push(render(entry));
+    }
+    streak = [];
+  };
+  for (const entry of entries) {
+    if (isQuiet(entry)) {
+      streak.push(entry);
+    } else {
+      flushStreak();
+      out.push(render(entry));
+    }
+  }
+  flushStreak();
+  return out;
 }
 
 const LOCK_SOURCE_LABELS: Record<string, string> = {
@@ -684,7 +901,7 @@ function parseTranscriptQuestions(rawInput?: string | null): ParsedTranscriptQue
   return out;
 }
 
-/** Structured read-only card for interactive choice prompts inside external transcripts. */
+// Structured read-only card for interactive choice prompts inside external transcripts.
 function TranscriptChoiceCard({
   use,
   result,
@@ -764,7 +981,7 @@ function TranscriptChoiceCard({
   );
 }
 
-/** A tool_use and its trailing tool_result collapse into one paired card. */
+// A tool_use and its trailing tool_result collapse into one paired card.
 function TranscriptToolPairCard({
   use,
   result,
@@ -774,40 +991,66 @@ function TranscriptToolPairCard({
   result: TranscriptItem | null;
   onCopy: (text: string) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const errored = result?.is_error === true;
+  const [expanded, setExpanded] = useState(false);
+  const [copiedErr, setCopiedErr] = useState(false);
   return (
     <div
-      className={`border-l-2 pl-3 ${errored ? "border-danger/60" : "border-line"}`}
+      className={
+        errored
+          ? "rounded-lg border border-danger/45 bg-danger-soft/20 px-3 py-1.5"
+          : "border-l-2 border-line pl-3"
+      }
       data-testid="transcript-tool-pair-card"
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
-        )}
-        <Wrench className={`h-3 w-3 shrink-0 ${errored ? "text-danger" : "text-ink-faint"}`} />
-        <span className="truncate font-mono text-2xs font-medium text-ink">
-          {use.tool_name ?? "工具调用"}
-        </span>
-        <span
-          className={`shrink-0 rounded px-1 font-mono text-2xs ${
-            errored
-              ? "bg-danger-soft text-danger"
-              : result
-                ? "bg-success-soft text-success"
-                : "bg-tile text-ink-faint"
-          }`}
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 text-left text-xs text-ink-muted hover:text-ink transition-colors"
         >
-          {errored ? "出错" : result ? "已返回" : "执行中"}
-        </span>
-      </button>
+          {expanded ? (
+            <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          {errored ? (
+            <XCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : (
+            <Wrench className="h-3 w-3 shrink-0 text-ink-faint" />
+          )}
+          <span className={`truncate font-mono text-2xs font-medium ${errored ? "text-danger" : "text-ink"}`}>
+            {use.tool_name ?? "工具调用"}
+          </span>
+          <span
+            className={`shrink-0 rounded px-1 font-mono text-2xs ${
+              errored
+                ? "bg-danger-soft text-danger"
+                : result
+                  ? "bg-success-soft text-success"
+                  : "bg-tile text-ink-faint"
+            }`}
+          >
+            {errored ? "出错" : result ? "已返回" : "执行中"}
+          </span>
+        </button>
+        {errored && result?.text && (
+          <button
+            type="button"
+            data-testid="transcript-copy-error-btn"
+            onClick={() => {
+              onCopy(result.text);
+              setCopiedErr(true);
+              window.setTimeout(() => setCopiedErr(false), 1500);
+            }}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-danger/35 bg-surface px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger-soft"
+          >
+            {copiedErr ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            <span>{copiedErr ? "已复制" : "复制报错"}</span>
+          </button>
+        )}
+      </div>
       {expanded && (
         <div className="mt-1 space-y-1.5 pb-1">
           {use.tool_input && (
@@ -860,7 +1103,7 @@ type TranscriptBlock =
   | { type: "item"; item: TranscriptItem }
   | { type: "tool_pair"; use: TranscriptItem; result: TranscriptItem | null };
 
-/** Merge each tool_use with the tool_result that directly follows it. */
+// Merge each tool_use with the tool_result that directly follows it.
 function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   for (let i = 0; i < items.length; i++) {
@@ -876,7 +1119,6 @@ function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
       continue;
     }
     if (item.kind === "tool_result") {
-      // Orphan result (its use scrolled out of the loaded window).
       blocks.push({ type: "item", item });
       continue;
     }
@@ -887,32 +1129,36 @@ function groupTranscriptBlocks(items: TranscriptItem[]): TranscriptBlock[] {
 
 type TranscriptSegment =
   | { type: "block"; block: TranscriptBlock }
-  | { type: "process"; blocks: TranscriptBlock[] };
+  | { type: "process"; blocks: TranscriptBlock[] }
+  | { type: "readonly"; blocks: TranscriptBlock[] };
 
-/** True for intermediate reasoning/tool steps eligible for process grouping. */
+// True for intermediate reasoning/tool steps eligible for process grouping.
 function isTranscriptProcessStep(block: TranscriptBlock): boolean {
   if (block.type === "item") {
-    // Choice prompts, summaries, errors and conversational text stay standalone.
     return (
       block.item.kind === "thinking" ||
       block.item.kind === "tool_use" ||
       block.item.kind === "tool_result"
     );
   }
-  // Interactive choice cards must never hide behind a collapsed group.
   return !isTranscriptUserInputTool(block.use.tool_name);
 }
 
-/**
- * Collapse runs of thinking + non-choice tool steps between conversational
- * turns into one process group. Wrap only when the run has at least one
- * thinking segment or >= 3 consecutive tool steps; a standalone 1–2 tool-call
- * turn keeps its direct transcript-tool-pair-card rows.
- */
+// Paired read-only exploration tool step whose result did not error.
+function isReadonlyToolPairBlock(block: TranscriptBlock): boolean {
+  return (
+    block.type === "tool_pair" &&
+    block.result?.is_error !== true &&
+    !isTranscriptUserInputTool(block.use.tool_name) &&
+    isReadonlyExplorationName(block.use.tool_name)
+  );
+}
+
+// Collapse runs of thinking + non-choice tool steps between conversational
 function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[] {
   const segments: TranscriptSegment[] = [];
   let run: TranscriptBlock[] = [];
-  const flush = () => {
+  const flushRun = () => {
     if (run.length === 0) return;
     const thinkingCount = run.filter(
       (b) => b.type === "item" && b.item.kind === "thinking",
@@ -921,7 +1167,25 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
     if (thinkingCount >= 1 || toolCount >= 3) {
       segments.push({ type: "process", blocks: run });
     } else {
-      for (const block of run) segments.push({ type: "block", block });
+      let streak: TranscriptBlock[] = [];
+      const flushStreak = () => {
+        if (streak.length === 0) return;
+        if (streak.length >= 2) {
+          segments.push({ type: "readonly", blocks: streak });
+        } else {
+          for (const block of streak) segments.push({ type: "block", block });
+        }
+        streak = [];
+      };
+      for (const block of run) {
+        if (isReadonlyToolPairBlock(block)) {
+          streak.push(block);
+        } else {
+          flushStreak();
+          segments.push({ type: "block", block });
+        }
+      }
+      flushStreak();
     }
     run = [];
   };
@@ -929,28 +1193,22 @@ function buildTranscriptSegments(blocks: TranscriptBlock[]): TranscriptSegment[]
     if (isTranscriptProcessStep(block)) {
       run.push(block);
     } else {
-      flush();
+      flushRun();
       segments.push({ type: "block", block });
     }
   }
-  flush();
+  flushRun();
   return segments;
 }
 
-/** First-frame segment budget for large transcripts before the next-frame expansion. */
 const INITIAL_VISIBLE_SEGMENTS = 24;
 
-/**
- * Off-screen transcript segments skip markdown layout/paint entirely in
- * Chromium/WebView2; the intrinsic-size hint reserves a plausible row height
- * so scrollbar geometry stays stable while content is skipped.
- */
 const SEGMENT_CONTAINMENT_STYLE = {
   contentVisibility: "auto",
   containIntrinsicSize: "auto 120px",
 } as const;
 
-/** True when any text surface of a block matches the lowercased needle. */
+// True when any text surface of a block matches the lowercased needle.
 function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean {
   if (block.type === "tool_pair") {
     return [
@@ -967,24 +1225,24 @@ function transcriptBlockMatches(block: TranscriptBlock, needle: string): boolean
   );
 }
 
-/** A process group matches when any of its inner blocks does. */
+// A process or read-only group matches when any of its inner blocks does.
 function segmentMatchesNeedle(segment: TranscriptSegment, needle: string): boolean {
-  if (segment.type === "process") {
+  if (segment.type === "process" || segment.type === "readonly") {
     return segment.blocks.some((b) => transcriptBlockMatches(b, needle));
   }
   return transcriptBlockMatches(segment.block, needle);
 }
 
 function transcriptSegmentKey(segment: TranscriptSegment): string {
-  if (segment.type === "process") {
+  if (segment.type === "process" || segment.type === "readonly") {
     const first = segment.blocks[0];
-    return `process-${first.type === "item" ? first.item.id : first.use.id}`;
+    return `${segment.type}-${first.type === "item" ? first.item.id : first.use.id}`;
   }
   const block = segment.block;
   return block.type === "tool_pair" ? block.use.id : block.item.id;
 }
 
-/** Collapsed disclosure covering a run of transcript thinking + tool steps. */
+// Collapsed disclosure covering a run of transcript thinking + tool steps.
 function ThinkingProcessGroup({
   blocks,
   autoExpand,
@@ -1021,22 +1279,28 @@ function ThinkingProcessGroup({
       </button>
       {expanded && (
         <div className="space-y-1.5 border-t border-line px-3 py-2">
-          {blocks.map((block) => {
-            if (block.type === "tool_pair") {
-              return (
-                <TranscriptToolPairCard
-                  key={block.use.id}
-                  use={block.use}
-                  result={block.result}
-                  onCopy={onCopyItem}
-                />
-              );
-            }
-            if (block.item.kind === "thinking") {
-              return <ThinkingRow key={block.item.id} text={block.item.text} />;
-            }
-            return <TranscriptToolRow key={block.item.id} item={block.item} />;
-          })}
+          {renderWithReadonlyGroups(
+            blocks,
+            (block) => isReadonlyToolPairBlock(block),
+            (block) => (block.type === "tool_pair" ? block.use.id : block.item.id),
+            (block) => {
+              if (block.type === "tool_pair") {
+                return (
+                  <TranscriptToolPairCard
+                    key={block.use.id}
+                    use={block.use}
+                    result={block.result}
+                    onCopy={onCopyItem}
+                  />
+                );
+              }
+              if (block.item.kind === "thinking") {
+                return <ThinkingRow key={block.item.id} text={block.item.text} />;
+              }
+              return <TranscriptToolRow key={block.item.id} item={block.item} />;
+            },
+            autoExpand,
+          )}
         </div>
       )}
     </div>
@@ -1047,49 +1311,59 @@ function CopyableTextRow({
   text,
   children,
   onCopy,
+  onQuote,
 }: {
   text: string;
   children: React.ReactNode;
   onCopy: (text: string) => void;
+  onQuote?: (text: string) => void;
 }) {
   return (
     <div className="group/copy relative">
       {children}
-      <button
-        type="button"
-        data-testid="transcript-item-copy-btn"
-        title="复制本条"
-        onClick={() => onCopy(text)}
-        className="absolute right-0 top-0 rounded bg-elev p-1 text-ink-faint opacity-0 transition-opacity hover:text-ink group-hover/copy:opacity-100"
-      >
-        <Copy className="h-3 w-3" />
-      </button>
+      <div className="absolute right-0 top-0 flex items-center gap-0.5 rounded-md bg-elev/95 p-0.5 opacity-0 transition-opacity group-hover/copy:opacity-100 focus-within:opacity-100">
+        {onQuote && (
+          <button
+            type="button"
+            data-testid="msg-quote-btn"
+            title="引用到输入框"
+            onClick={() => onQuote(text)}
+            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-ink-muted hover:bg-tile-hover hover:text-ink"
+          >
+            <Quote className="h-3 w-3" />
+            <span>引用</span>
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="transcript-item-copy-btn"
+          title="复制本条"
+          onClick={() => onCopy(text)}
+          className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint hover:bg-tile-hover hover:text-ink"
+        >
+          <Copy className="h-3 w-3" />
+        </button>
+      </div>
     </div>
   );
 }
 
-/**
- * Read-only stream of an externally observed session's on-disk transcript.
- * Memoized with derived-state memos so composer typing never re-runs the
- * grouping/filtering pipeline, plus progressive first-frame rendering for
- * large transcripts.
- */
+// Read-only stream of an externally observed session's on-disk transcript.
 const TranscriptView = memo(function TranscriptView({
   items,
   runtime,
   filterText,
   onCopyItem,
+  onQuoteItem,
   scrollContainerRef,
 }: {
   items: TranscriptItem[];
   runtime: RuntimeId;
   filterText: string;
   onCopyItem: (text: string) => void;
+  onQuoteItem?: (text: string) => void;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
-  // Group first, then filter the grouped segments: a hit on either side of a
-  // tool pair keeps the whole card (with its status badge) intact, and a hit
-  // anywhere inside a process group keeps — and expands — the whole run.
   const needle = filterText.trim().toLowerCase();
   const groupedSegments = useMemo(
     () => buildTranscriptSegments(groupTranscriptBlocks(items)),
@@ -1100,10 +1374,6 @@ const TranscriptView = memo(function TranscriptView({
     [groupedSegments, needle],
   );
 
-  // Progressive chunked mounting: paint the newest slice immediately so
-  // switching sessions feels instant, then hydrate older in-memory segments in
-  // small idle batches via startTransition instead of blocking the main thread
-  // with 100+ Markdown + highlight.js parses on the very next frame.
   const totalSegments = visibleSegments.length;
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_SEGMENTS);
   const scrollAnchorRef = useRef<{ height: number; top: number } | null>(null);
@@ -1176,6 +1446,22 @@ const TranscriptView = memo(function TranscriptView({
         />
       );
     }
+    if (segment.type === "readonly") {
+      return (
+        <ReadonlyToolGroup count={segment.blocks.length} autoExpand={Boolean(needle)}>
+          {segment.blocks.map((block) =>
+            block.type === "tool_pair" ? (
+              <TranscriptToolPairCard
+                key={block.use.id}
+                use={block.use}
+                result={block.result}
+                onCopy={onCopyItem}
+              />
+            ) : null,
+          )}
+        </ReadonlyToolGroup>
+      );
+    }
     const block = segment.block;
     if (block.type === "tool_pair") {
       if (isTranscriptUserInputTool(block.use.tool_name)) {
@@ -1217,7 +1503,7 @@ const TranscriptView = memo(function TranscriptView({
       );
     }
     return (
-      <CopyableTextRow text={item.text} onCopy={onCopyItem}>
+      <CopyableTextRow text={item.text} onCopy={onCopyItem} onQuote={onQuoteItem}>
         <div className="cfx-skin-msg-assistant space-y-1.5">
           <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
             <RuntimeGlyph runtime={runtime} size={13} />
@@ -1382,12 +1668,7 @@ function PeerCallCard({
   );
 }
 
-/**
- * The reply still being streamed, rendered after the persisted timeline. It
- * subscribes to the live layer itself, so token deltas re-render this tail
- * only — never the whole transcript above it. Each stream disappears on its
- * own once the complete block that replaces it reaches the event log.
- */
+// The reply still being streamed, rendered after the persisted timeline. It
 function LiveStreamTail({
   threadId,
   threadName,
@@ -1410,8 +1691,6 @@ function LiveStreamTail({
   useEffect(() => {
     if (!autoScroll || newestLength === 0) return;
     const el = scrollEndRef.current;
-    // Pin immediately on high-frequency streaming deltas: smooth scroll
-    // animations cancel each other at 50ms intervals and can trip onScroll.
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ behavior: "auto", block: "end" });
     }
@@ -1443,11 +1722,7 @@ function LiveStreamTail({
   );
 }
 
-/**
- * File-level rewind to a checkpointed user message through the runtime's own
- * file checkpointing. Always previews first: the user sees how many files and
- * lines change before anything on disk is touched.
- */
+// File-level rewind to a checkpointed user message through the runtime's own
 function RewindFilesControl({
   threadId,
   checkpointId,
@@ -1468,7 +1743,6 @@ function RewindFilesControl({
   const [error, setError] = useState<string | null>(null);
   const close = useCallback(() => setOpen(false), []);
 
-  // Every open refreshes the preview: the working tree may have changed since.
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -1622,8 +1896,80 @@ function RewindFilesControl({
   );
 }
 
-/** One-shot notices carried across a takeover jump to a freshly created thread (survives remounts). */
 const pendingThreadNotices = new Map<string, string>();
+
+const PRE_TURN_RUNTIME_LABELS: Record<RuntimeId, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  acp: "ACP",
+};
+
+function PreTurnSetupSwitcher({
+  thread,
+  runtimeChoices,
+  busy,
+  onApply,
+}: {
+  thread: AgentThread;
+  runtimeChoices: RuntimeId[];
+  busy: boolean;
+  onApply: (patch: { runtime?: RuntimeId; workspace_mode?: ThreadWorkspaceMode }) => void;
+}) {
+  const currentMode: ThreadWorkspaceMode = thread.worktree_path ? "worktree" : "direct";
+  return (
+    <div
+      data-testid="pre-turn-setup"
+      className="mt-5 flex flex-wrap items-center justify-center gap-2.5"
+    >
+      <div className="inline-flex items-center gap-0.5 rounded-full border border-line bg-elev p-0.5">
+        {runtimeChoices.map((runtime) => {
+          const active = runtime === thread.runtime;
+          return (
+            <button
+              key={runtime}
+              type="button"
+              data-testid={`pre-turn-runtime-${runtime}`}
+              disabled={busy || active}
+              aria-pressed={active}
+              onClick={() => onApply({ runtime })}
+              className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+                active
+                  ? "bg-tile-active font-semibold text-ink"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+              }`}
+            >
+              {PRE_TURN_RUNTIME_LABELS[runtime]}
+            </button>
+          );
+        })}
+      </div>
+      <span className="h-4 w-px bg-line" />
+      <div className="inline-flex items-center gap-0.5 rounded-full border border-line bg-elev p-0.5">
+        {(["direct", "worktree"] as const).map((mode) => {
+          const active = mode === currentMode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              data-testid={`pre-turn-mode-${mode}`}
+              disabled={busy || active}
+              aria-pressed={active}
+              onClick={() => onApply({ workspace_mode: mode })}
+              className={`h-6 rounded-full px-2.5 text-2xs font-medium transition-colors ${
+                active
+                  ? "bg-tile-active font-semibold text-ink"
+                  : "text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-45"
+              }`}
+            >
+              {mode === "direct" ? "本地目录" : "Worktree"}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 const PRIMARY_FORK_RUNTIMES: RuntimeId[] = ["antigravity", "claude", "codex"];
 
@@ -1645,8 +1991,6 @@ export function AgentWorkbench({
   const detailQuery = useThreadDetail(threadId);
   const eventsQuery = useThreadEvents(threadId);
   const commandsQuery = useThreadCommands(threadId, !hidden);
-  // Saved takeover preference (设置 → 会话与护栏): observed-session sends honour
-  // it instead of hardcoding in-place resume.
   const takeoverQuery = useTakeoverSettings();
 
   const [prompt, setPrompt] = useState("");
@@ -1654,7 +1998,6 @@ export function AgentWorkbench({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
-  // Image attachments waiting to be sent with the next message.
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
@@ -1663,48 +2006,45 @@ export function AgentWorkbench({
     pendingAttachmentsRef.current = pendingAttachments;
   }, [pendingAttachments]);
 
-  // @ project file + online peer Agent autocomplete
   const [atQuery, setAtQuery] = useState<string | null>(null);
   const [atMatches, setAtMatches] = useState<ProjectFileMatch[]>([]);
   const [atActiveIdx, setAtActiveIdx] = useState(0);
   const [peerTargetId, setPeerTargetId] = useState<string | null>(null);
   const [attachPeerDiff, setAttachPeerDiff] = useState(false);
 
-  // / slash command & skills autocomplete (two-step Enter: first inserts, second executes)
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
-  // $ Codex native skill autocomplete (anywhere in prompt, sends UserInput { type: "skill" })
   const [dollarSkillQuery, setDollarSkillQuery] = useState<string | null>(null);
   const [dollarSkillActiveIdx, setDollarSkillActiveIdx] = useState(0);
 
-  // Fork & Handoff modal state
   const [forkRuntime, setForkRuntime] = useState<RuntimeId>("claude");
   const [forkModel, setForkModel] = useState("");
   const [forkName, setForkName] = useState("");
   const [forkPrompt, setForkPrompt] = useState("");
   const [forkBusy, setForkBusy] = useState(false);
 
-  // Transcript keyword filter + scroll-follow state
   const [transcriptFilter, setTranscriptFilter] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
 
-  // Orca/T3-style long-paste folding + unified control hub jump trigger
   const [pastedTexts, setPastedTexts] = useState<
     Array<{ id: string; label: string; content: string; bytes: number; lines: number }>
   >([]);
+  const [quotedMessage, setQuotedMessage] = useState<{ author: string; excerpt: string } | null>(
+    null,
+  );
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [hubOpenReq, setHubOpenReq] = useState<{ tab: ComposerHubTab; seq: number } | null>(null);
   const openControlHub = useCallback((tab: ComposerHubTab) => {
     setHubOpenReq((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
 
-  // Switching threads starts every transient surface clean: drafts, pasted
-  // chips, banners and open autocompletes belong to the thread they were
-  // created in and must never leak into the next one.
   useEffect(() => {
     setPrompt("");
     setPastedTexts([]);
+    setQuotedMessage(null);
+    setComposerExpanded(false);
     setHubOpenReq(null);
     setActionError(null);
     const pendingNotice = pendingThreadNotices.get(threadId);
@@ -1722,14 +2062,30 @@ export function AgentWorkbench({
     setAttachPeerDiff(false);
   }, [threadId]);
 
-  // Stable identity so the memoized TranscriptView skips re-rendering on
-  // unrelated parent state changes (e.g. composer typing).
   const copyTranscriptText = useCallback((text: string) => {
     void navigator.clipboard?.writeText(text).then(() => {
       setCopiedNotice(true);
       setTimeout(() => setCopiedNotice(false), 1400);
     });
   }, []);
+
+  const handleQuoteMessage = useCallback((author: string, text: string) => {
+    const collapsed = text
+      .replace(/```[\s\S]*?```/g, "[代码块]")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!collapsed) return;
+    const excerpt = collapsed.length > 160 ? `${collapsed.slice(0, 160)}…` : collapsed;
+    setQuotedMessage({ author, excerpt });
+    textareaRef.current?.focus();
+  }, []);
+
+  const quoteTranscriptText = useCallback(
+    (text: string) => {
+      handleQuoteMessage("引用消息", text);
+    },
+    [handleQuoteMessage],
+  );
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const initialScrollDoneRef = useRef(false);
@@ -1740,9 +2096,6 @@ export function AgentWorkbench({
   const dollarSkillPopoverRef = useRef<HTMLDivElement>(null);
   const atPopoverRef = useRef<HTMLDivElement>(null);
 
-  // Use the already-loaded thread entry from `allThreads` immediately on switch
-  // so the workbench shell never unmounts/flashes and transcript fetching starts
-  // in parallel with detail fetching (zero request waterfall).
   const fallbackThread = useMemo(
     () => allThreads.find((t) => t.id === threadId) ?? null,
     [allThreads, threadId],
@@ -1753,7 +2106,6 @@ export function AgentWorkbench({
   const pendingActionApprovals = pendingApprovals.filter((ap) => ap.kind !== "userInput");
   const pendingChoiceApprovals = pendingApprovals.filter((ap) => ap.kind === "userInput");
   const pendingElicitations = detailQuery.data?.pending_elicitations ?? [];
-  // Latest predicted next prompt; cleared the moment the user sends their own.
   const promptSuggestion = useLiveOverlaySelector(threadId, (o) => o.promptSuggestion);
   const checkpoints: ThreadCheckpoint[] = detailQuery.data?.checkpoints ?? [];
   const events = eventsQuery.data?.events ?? [];
@@ -1777,17 +2129,12 @@ export function AgentWorkbench({
     return map;
   }, [checkpoints]);
 
-  // Switching threads must not inherit the previous thread's filter or
-  // scroll-follow decision; jump straight to the latest message on first load.
   useEffect(() => {
     setTranscriptFilter("");
     setAutoScroll(true);
     initialScrollDoneRef.current = false;
   }, [threadId]);
 
-  // Attachments belong to the conversation they were added to. Leaving a thread
-  // (or unmounting) releases them together with their preview object URLs, and
-  // drops the thread's transient streaming layer.
   useEffect(() => {
     setPendingAttachments([]);
     setDragActive(false);
@@ -1815,9 +2162,6 @@ export function AgentWorkbench({
     active?.scrollIntoView?.({ block: "nearest" });
   }, [atQuery, atActiveIdx]);
 
-  // Follow the stream only while the reader is at the bottom; jump instantly on
-  // first content paint so threads open at the newest message, then smooth-scroll
-  // on subsequent live deltas.
   useEffect(() => {
     if (!autoScroll) return;
     const hasContent =
@@ -1830,6 +2174,7 @@ export function AgentWorkbench({
 
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [exportingMd, setExportingMd] = useState(false);
+  const [setupBusy, setSetupBusy] = useState(false);
 
   const handleLoadOlderTranscript = async () => {
     const current = transcriptQuery.data;
@@ -1838,10 +2183,6 @@ export function AgentWorkbench({
       current.oldest_offset ??
       (current.items.length > 0 ? current.items[0].raw_offset : 0);
     if (!before || before <= 0) return;
-    // Anchor the page to the file generation it was requested from: if the
-    // transcript is rotated/re-tailed while this fetch is in flight, the cache
-    // cursor drops below this mark and prepending would splice unrelated
-    // history into the new file's items.
     const cursorAtFetch = current.next_cursor;
     const el = timelineRef.current;
     const prevScrollHeight = el?.scrollHeight ?? 0;
@@ -2057,8 +2398,6 @@ export function AgentWorkbench({
   };
 
   const insertSlashCommand = (cmd: Pick<SlashCommandItem, "name" | "source" | "skill_path">) => {
-    // First Enter/Tab/click strictly inserts `/cmd ` (or `$skill ` on Codex) and
-    // closes the popover; pressing Enter a second time executes to prevent accidental misfires.
     const prefix =
       thread?.runtime === "codex" && cmd.source === "skill" && cmd.skill_path ? "$" : "/";
     setPrompt(`${prefix}${cmd.name} `);
@@ -2210,23 +2549,22 @@ export function AgentWorkbench({
     const targetThreadId = threadId;
     const attachmentsToSend = pendingAttachments;
     const pastedToSend = pastedTexts;
+    const quoteToSend = quotedMessage;
     const rawTrimmed = prompt.trim();
-    const trimmed = [...pastedToSend.map((p) => p.content), rawTrimmed].filter(Boolean).join("\n\n");
+    const quotePrefix = quoteToSend ? `> ${quoteToSend.excerpt}` : null;
+    const trimmed = [quotePrefix, ...pastedToSend.map((p) => p.content), rawTrimmed]
+      .filter(Boolean)
+      .join("\n\n");
     if (!trimmed && attachmentsToSend.length === 0) return;
     if (attachmentsToSend.length > 0 && thread?.kind !== "managed") {
       setActionError("外部终端会话不支持图片附件");
       return;
     }
-    // Images ride on a queued turn; a steer message is text-only by design.
     const mode: ManagedDeliveryMode = attachmentsToSend.length > 0 ? "queue" : deliveryMode;
-    // The user sent their own prompt: the predicted suggestion is stale.
     clearPromptSuggestion(targetThreadId);
     setSending(true);
     setActionError(null);
     try {
-      // Way 1 Direct @Peer Edge Dispatch: route directly to the chosen peer
-      // (local or remote Tailscale) via POST /mesh/calls without burning a
-      // turn on the current thread's LLM.
       if (peerTarget) {
         let contextPayload: string | null = null;
         if (attachPeerDiff) {
@@ -2236,9 +2574,7 @@ export function AgentWorkbench({
             if (rawDiff) {
               contextPayload = rawDiff.length > 16_000 ? `${rawDiff.slice(0, 16_000)}\n... [truncated]` : rawDiff;
             }
-          } catch {
-            // Non-git or unavailable diff: proceed with the direct call text.
-          }
+          } catch { /* ignore */ }
         }
         const callRes = await api.createMeshCall({
           from_thread: targetThreadId,
@@ -2248,6 +2584,7 @@ export function AgentWorkbench({
         });
         if (activeThreadIdRef.current === targetThreadId) {
           setPastedTexts([]);
+          setQuotedMessage(null);
           setPrompt("");
           setDollarSkillQuery(null);
           setAtQuery(null);
@@ -2303,8 +2640,6 @@ export function AgentWorkbench({
           setSlashQuery(null);
           setPastedTexts([]);
           if (thread?.kind === "managed" && thread.runtime === "claude" && thread.live === true) {
-            // Live Claude: forward /clear so the SDK resets its conversation
-            // context instead of only emptying the local textarea.
             await api.sendPrompt(threadId, { prompt: "/clear", delivery_mode: "queue" });
             setActionNotice("已发送 /clear，运行时将重置对话上下文");
             invalidateThread();
@@ -2318,9 +2653,6 @@ export function AgentWorkbench({
           thread.runtime === "codex" &&
           (cmdName === "compact" || cmdName === "review")
         ) {
-          // These run through the live Codex RPC channel. A stopped session has
-          // none: wake it first, or the command would fall through and leak
-          // into the next prompt as literal "/compact" text.
           if (thread.live !== true) {
             await api.resumeThread(threadId);
             invalidateThread();
@@ -2337,8 +2669,6 @@ export function AgentWorkbench({
             return;
           }
         }
-        // Plugin-contributed commands execute through the Extension Host /
-        // ToolRegistry instead of being sent to the runtime as a prompt.
         const pluginCommand = (commandsQuery.data?.commands ?? []).find(
           (c) => c.source === "plugin" && c.name.toLowerCase() === cmdName,
         );
@@ -2356,18 +2686,12 @@ export function AgentWorkbench({
         }
       }
 
-      // Shared queue delivery: uploads attachments, resolves native Codex
-      // $skill references, and posts the prompt as a queued turn. The steer
-      // fallback reuses it so a rejected steer degrades to the exact same
-      // submission a plain queued send would have produced.
       const deliverQueuedTurn = async (queueMode: ManagedDeliveryMode) => {
         const turnSkills =
           thread?.runtime === "codex"
             ? collectCodexTurnSkills(trimmed, codexSkillOptions)
             : [];
         if (attachmentsToSend.length > 0) {
-          // Upload each image first; the prompt then carries only the stored
-          // references, so the image bytes are sent exactly once.
           const uploaded: PromptAttachment[] = [];
           try {
             for (const item of attachmentsToSend) {
@@ -2386,7 +2710,6 @@ export function AgentWorkbench({
               ...(turnSkills.length > 0 ? { skills: turnSkills } : {}),
             });
           } catch (err) {
-            // Nothing was sent, so the uploads are orphans on the server: release them.
             for (const att of uploaded) {
               const file = attachmentFileName(att.url);
               if (file) void api.deleteThreadAttachment(targetThreadId, file).catch(() => {});
@@ -2404,8 +2727,6 @@ export function AgentWorkbench({
 
       if (thread?.kind === "external") {
         if (thread.origin === "observed") {
-          // Locally discovered sessions follow the saved takeover preference:
-          // in-place resume (default) or an isolated worktree fork.
           const res = await api.takeoverThread(threadId, {
             prompt: trimmed,
             mode: takeoverQuery.data?.takeover_mode ?? "resume_wait",
@@ -2435,9 +2756,6 @@ export function AgentWorkbench({
           setActionNotice("已发送到外部终端 MCP 收件箱（将在原目录 Hook 唤醒回复）");
         }
       } else if (mode === "steer") {
-        // The active turn can end between render and this request; the server
-        // then answers { accepted: false } without consuming the text. Fall
-        // back to a queued turn so the submission is never dropped.
         const steerRes = await api.steerThread(targetThreadId, trimmed);
         if (!steerRes.accepted) {
           await deliverQueuedTurn("queue");
@@ -2451,6 +2769,7 @@ export function AgentWorkbench({
       if (activeThreadIdRef.current === targetThreadId) {
         setPendingAttachments((prev) => prev.filter((item) => !sentIds.has(item.localId)));
         setPastedTexts([]);
+        setQuotedMessage(null);
         setPrompt("");
         setDollarSkillQuery(null);
         setAtQuery(null);
@@ -2489,7 +2808,6 @@ export function AgentWorkbench({
     }
   };
 
-  // Ctrl+B semantics: foreground tasks go to the background and the turn goes on.
   const handleBackgroundTasks = async (toolUseId?: string) => {
     setActionError(null);
     try {
@@ -2543,6 +2861,30 @@ export function AgentWorkbench({
       invalidateThread();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePreTurnSetup = async (patch: {
+    runtime?: RuntimeId;
+    workspace_mode?: ThreadWorkspaceMode;
+  }) => {
+    if (!thread || setupBusy) return;
+    setSetupBusy(true);
+    setActionError(null);
+    try {
+      const res = await api.updateThreadSetup(thread.id, patch);
+      setActionNotice(
+        patch.workspace_mode === "worktree"
+          ? `已切换为 Worktree（分支 ${res.thread.worktree_branch ?? "自动生成"}）`
+          : patch.workspace_mode === "direct"
+            ? "已切换为本地目录模式"
+            : `已切换运行时为 ${PRE_TURN_RUNTIME_LABELS[patch.runtime ?? thread.runtime]}`,
+      );
+      invalidateThread();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSetupBusy(false);
     }
   };
 
@@ -2629,14 +2971,42 @@ export function AgentWorkbench({
     selectedEffort ||
     (defaultEffort && effortLevels.includes(defaultEffort) ? defaultEffort : (effortLevels[0] ?? ""));
   const supportsComposerControls = thread.kind === "managed" || thread.origin === "observed";
+  const runtimeModes =
+    probe?.modes && probe.modes.length > 0
+      ? probe.modes
+      : [
+          { id: "ask", name: "Ask" },
+          { id: "auto", name: "Auto" },
+        ];
+  const fallbackMode = probe?.default_mode ?? runtimeModes[0]?.id ?? "ask";
+  const currentMode = runtimeModes.some((m) => m.id === thread.approval_mode)
+    ? thread.approval_mode
+    : thread.approval_mode === "ask" && runtimeModes.some((m) => m.id === "default")
+      ? "default"
+      : fallbackMode;
+  const planModeEntry = runtimeModes.find((m) => m.id.toLowerCase() === "plan") ?? null;
+  const nonPlanDefaultMode =
+    runtimeModes.find((m) => m.id === fallbackMode && m.id.toLowerCase() !== "plan")?.id ??
+    runtimeModes.find((m) => m.id.toLowerCase() !== "plan")?.id ??
+    fallbackMode;
+  const isPlanMode = currentMode.toLowerCase() === "plan";
+  const isElevatedMode =
+    currentMode === "auto" ||
+    currentMode === "bypassPermissions" ||
+    currentMode === "full-access";
   const isBusy = thread.state === "running" || thread.state === "waiting_approval";
-  // Only a live managed session has a runtime behind it that can report usage
-  // or MCP state, and only managed sessions accept image attachments.
   const managedLive = thread.kind === "managed" && thread.live === true;
   const canAttach = thread.kind === "managed";
-  // Only persisted events that replace or conclude a streamed block retire the
-  // live tail; unrelated events (e.g. task_started, api_retry) must not hide
-  // the already-streamed prefix mid-turn.
+  const preFirstTurn =
+    Boolean(detailQuery.data) &&
+    thread.kind === "managed" &&
+    runs.length === 0 &&
+    timeline.length === 0 &&
+    !isBusy &&
+    thread.archived !== true;
+  const preTurnRuntimeChoices = (["claude", "codex", "antigravity", "acp"] as RuntimeId[]).filter(
+    (r) => r === thread.runtime || !cliProbes.some((p) => p.runtime === r && !p.available),
+  );
   let lastPersistedSeq = 0;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
@@ -2665,7 +3035,6 @@ export function AgentWorkbench({
         data-testid="agent-workbench"
         className={hidden ? "hidden" : "cfx-skin-workbench flex min-h-0 min-w-0 flex-1 flex-col bg-surface"}
       >
-      {/* Transient feedback banner (only when needed) */}
       {(actionError || actionNotice) && (
         <div
           className={`flex items-center justify-between border-b border-line px-5 py-2 text-xs ${
@@ -2686,18 +3055,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Pinned Top Pending Approvals Strip (command / file execution approvals) */}
-      {pendingActionApprovals.length > 0 && (
-        <div className="shrink-0 border-b border-warning/30 bg-warning-soft/20 px-5 py-3">
-          <div className="mx-auto max-w-[840px] space-y-2">
-            {pendingActionApprovals.map((ap) => (
-              <ApprovalCard key={ap.id} approval={ap} onResolve={onResolveApproval} />
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Spacious 100%-wide execution stream + bottom-right peer collaboration dock */}
       <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={timelineRef}
@@ -2769,6 +3126,7 @@ export function AgentWorkbench({
                   runtime={thread.runtime}
                   filterText={transcriptFilter}
                   onCopyItem={copyTranscriptText}
+                  onQuoteItem={quoteTranscriptText}
                   scrollContainerRef={timelineRef}
                 />
               )}
@@ -2797,15 +3155,53 @@ export function AgentWorkbench({
             pendingApprovals.length === 0 &&
             relatedPeerCalls.length === 0 &&
             !showTranscript && (
-            <div className="py-20 text-center">
-              <div className="mx-auto inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-elev text-ink shadow-card">
-                <RuntimeGlyph runtime={thread.runtime} size={22} />
+            <div data-testid="workbench-empty-session" className="py-16 text-center">
+              <div className="mx-auto inline-flex h-11 w-11 items-center justify-center rounded-2xl bg-elev text-ink shadow-card">
+                <RuntimeGlyph runtime={thread.runtime} size={20} />
               </div>
-              <h2 className="mt-4 text-base font-semibold tracking-tight text-ink">{thread.name}</h2>
-              <p className="mt-1 font-mono text-2xs text-ink-faint">{thread.workdir}</p>
-              <p className="mt-2.5 text-xs text-ink-muted">
-                有什么我可以帮你的？输入 <span className="font-mono text-ink">@</span> 引用项目文件，<span className="font-mono text-ink">/</span> 调用命令。
+              <h2 className="mt-3.5 text-base font-semibold tracking-tight text-ink">{thread.name}</h2>
+              <p className="mt-1 font-mono text-2xs text-ink-faint">
+                {thread.workdir}
+                {thread.worktree_branch ? ` · ${thread.worktree_branch}` : ""}
               </p>
+              <p className="mt-2 text-2xs text-ink-faint">
+                输入 <span className="font-mono text-ink-muted">@</span> 引用文件 ·{" "}
+                <span className="font-mono text-ink-muted">/</span> 调用命令
+                {planModeEntry && (
+                  <>
+                    {" "}· <span className="font-mono text-ink-muted">Shift+Tab</span> 切换 Plan
+                  </>
+                )}
+              </p>
+              {preFirstTurn && (
+                <PreTurnSetupSwitcher
+                  thread={thread}
+                  runtimeChoices={preTurnRuntimeChoices}
+                  busy={setupBusy}
+                  onApply={(patch) => void handlePreTurnSetup(patch)}
+                />
+              )}
+              {!composerLocked && (
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {[
+                    "梳理当前项目结构与入口",
+                    "检查最近改动并跑一遍测试",
+                    "先做方案拆解再动手修改",
+                  ].map((starter) => (
+                    <button
+                      key={starter}
+                      type="button"
+                      onClick={() => {
+                        setPrompt(starter);
+                        textareaRef.current?.focus();
+                      }}
+                      className="rounded-full border border-line bg-elev/80 px-3 py-1 text-2xs text-ink-muted transition-colors hover:border-line-strong hover:bg-tile-hover hover:text-ink"
+                    >
+                      {starter}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -2838,6 +3234,18 @@ export function AgentWorkbench({
                 />
               );
             }
+            if (segment.type === "readonly") {
+              return (
+                <ReadonlyToolGroup
+                  key={`readonly-${segment.items[0].key}`}
+                  count={segment.items.length}
+                >
+                  {segment.items.map((item) => (
+                    <ToolRow key={item.key} item={item} threadId={thread.id} />
+                  ))}
+                </ReadonlyToolGroup>
+              );
+            }
             const item = segment.item;
             if (item.kind === "user") {
               const cp = item.runId !== null ? checkpointByRun.get(item.runId) : undefined;
@@ -2860,7 +3268,6 @@ export function AgentWorkbench({
                         <RotateCcw className="h-3 w-3" />
                         回滚到此轮前
                       </button>
-                      {/* File-level rewind needs the live runtime that took the checkpoint. */}
                       {cp.provider_message_id && thread.runtime === "claude" && thread.live ? (
                         <RewindFilesControl
                           threadId={thread.id}
@@ -2899,14 +3306,40 @@ export function AgentWorkbench({
             }
 
             if (item.kind === "text") {
+              const msgText = item.text ?? "";
               return (
-                <div key={item.key} className="cfx-skin-msg-assistant space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-2xs text-ink-faint">
-                    <RuntimeGlyph runtime={thread.runtime} size={13} />
-                    <span className="font-medium text-ink-muted">{thread.name}</span>
+                <div key={item.key} className="group/msg cfx-skin-msg-assistant relative space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-2xs text-ink-faint">
+                    <div className="flex items-center gap-1.5">
+                      <RuntimeGlyph runtime={thread.runtime} size={13} />
+                      <span className="font-medium text-ink-muted">{thread.name}</span>
+                    </div>
+                    {msgText && (
+                      <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                        <button
+                          type="button"
+                          data-testid="msg-quote-btn"
+                          title="引用到输入框"
+                          onClick={() => handleQuoteMessage(thread.name, msgText)}
+                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-2xs text-ink-muted transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Quote className="h-3 w-3" />
+                          <span>引用</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="msg-copy-btn"
+                          title="复制回复"
+                          onClick={() => copyTranscriptText(msgText)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="text-[14.5px] leading-[1.7] text-ink">
-                    <MarkdownText>{item.text ?? ""}</MarkdownText>
+                    <MarkdownText>{msgText}</MarkdownText>
                   </div>
                 </div>
               );
@@ -2947,8 +3380,6 @@ export function AgentWorkbench({
                 item.payload.phase === "plan" ||
                 item.payload.status === "completed"
               ) {
-                // A completed turn that carries a structured result surfaces it
-                // instead of vanishing (ACP structured-output turns, workflows).
                 if (
                   item.payload.status === "completed" &&
                   item.payload.structuredOutput !== undefined &&
@@ -3002,7 +3433,6 @@ export function AgentWorkbench({
           <div ref={scrollEndRef} />
         </div>
 
-        {/* Floating scroll-to-bottom circular arrow affordance (ChatGPT / AGY style) */}
         {!autoScroll && (timeline.length > 0 || transcriptItems.length > 0) && (
           <div className="pointer-events-none sticky bottom-3 z-10 flex justify-center">
             <button
@@ -3032,7 +3462,6 @@ export function AgentWorkbench({
       />
       </div>
 
-      {/* Unified execution lock: local or remote, input freezes while running */}
       {sessionLocked && thread && (
         <div
           data-testid="session-lock-banner"
@@ -3072,7 +3501,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Bottom-Docked Native Interactive Choice Panel (AskUserQuestion / requestUserInput) */}
       {pendingChoiceApprovals.length > 0 && (
         <div
           data-testid="workbench-choice-dock"
@@ -3092,7 +3520,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Bottom-Docked MCP Elicitation Panel (server-requested structured input) */}
       {pendingElicitations.length > 0 && (
         <div
           data-testid="workbench-elicitation-dock"
@@ -3111,7 +3538,6 @@ export function AgentWorkbench({
         </div>
       )}
 
-      {/* Live Plan Checklist + Active Running Command / Timer */}
       <LiveActivityDock
         key={`dock-${thread.id}`}
         threadId={thread.id}
@@ -3131,11 +3557,22 @@ export function AgentWorkbench({
         }
       />
 
-      {/* Floating ChatGPT / Antigravity Bottom Composer */}
       <div className="cfx-skin-composer-dock shrink-0 bg-surface px-4 pb-4 pt-2 lg:px-8">
         <div className="mx-auto max-w-[760px]">
           {composerTopSlot}
-          {/* Predicted next prompt: one click seeds the composer */}
+
+          {pendingActionApprovals.length > 0 && (
+            <div data-testid="workbench-approval-dock" className="mb-2 space-y-1.5">
+              {pendingActionApprovals.map((ap) => (
+                <ApprovalCard
+                  key={ap.id}
+                  approval={ap}
+                  variant="row"
+                  onResolve={onResolveApproval}
+                />
+              ))}
+            </div>
+          )}
           {promptSuggestion && !composerLocked && (
             <div className="mb-1.5 flex items-center gap-1.5" data-testid="prompt-suggestion-row">
               <button
@@ -3329,7 +3766,6 @@ export function AgentWorkbench({
             </div>
           )}
 
-          {/* Above-composer lightweight status strip (Orca/Paseo style: zero height when clean) */}
           {supportsComposerControls && (() => {
             const has1m = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
             const extraDirCount = thread.additional_dirs?.length ?? 0;
@@ -3409,6 +3845,8 @@ export function AgentWorkbench({
 
           <div
             data-testid="composer-card"
+            data-mode={currentMode}
+            data-expanded={composerExpanded ? "true" : "false"}
             onDragOver={(e) => {
               if (!canAttach || composerLocked || sending || !hasFileDrag(e)) return;
               e.preventDefault();
@@ -3425,10 +3863,32 @@ export function AgentWorkbench({
               setDragActive(false);
               addAttachmentFiles(Array.from(e.dataTransfer?.files ?? []));
             }}
-            className={`cfx-skin-composer rounded-[24px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:border-ink/25 focus-within:bg-elev focus-within:ring-2 focus-within:ring-ink/10 ${
-              dragActive ? "border-accent" : "border-line-strong/75"
+            className={`cfx-skin-composer rounded-[22px] border bg-elev/90 shadow-raised transition-[border-color,background-color,box-shadow] duration-150 ease-out focus-within:bg-elev focus-within:ring-2 ${
+              dragActive
+                ? "border-accent focus-within:border-accent focus-within:ring-accent/15"
+                : isPlanMode
+                  ? "border-info/55 focus-within:border-info/80 focus-within:ring-info/15"
+                  : "border-line-strong/75 focus-within:border-ink/25 focus-within:ring-ink/10"
             }`}
           >
+            {quotedMessage && (
+              <div
+                data-testid="composer-quote-lip"
+                className="flex items-center gap-2 border-b border-line/70 px-3.5 py-2 text-2xs text-ink-muted"
+              >
+                <Quote className="h-3 w-3 shrink-0 text-accent" />
+                <span className="min-w-0 flex-1 truncate">{quotedMessage.excerpt}</span>
+                <button
+                  type="button"
+                  aria-label="移除引用"
+                  data-testid="composer-quote-clear"
+                  onClick={() => setQuotedMessage(null)}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
             {dragActive && (
               <div
                 data-testid="composer-drop-hint"
@@ -3530,11 +3990,12 @@ export function AgentWorkbench({
                 </div>
               </div>
             )}
+            <div className="relative">
             <textarea
               ref={textareaRef}
               aria-label="编码指令输入框"
               data-testid="workbench-composer-input"
-              rows={2}
+              rows={composerExpanded ? 8 : 2}
               value={prompt}
               disabled={composerLocked}
               onChange={(e) => handlePromptChange(e.target.value)}
@@ -3641,9 +4102,22 @@ export function AgentWorkbench({
                     return;
                   }
                 }
+                if (e.key === "Tab" && e.shiftKey && supportsComposerControls && planModeEntry) {
+                  e.preventDefault();
+                  const nextMode = isPlanMode ? nonPlanDefaultMode : planModeEntry.id;
+                  void handleApprovalModeToggle(nextMode as ApprovalMode);
+                  return;
+                }
                 if (!prompt && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                   e.preventDefault();
                   scrollTimelineBy(e.key === "ArrowDown" ? 80 : -80);
+                  return;
+                }
+                if (composerExpanded) {
+                  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    void handleSend(isBusy && thread.supports_steer ? "steer" : "queue");
+                  }
                   return;
                 }
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -3653,21 +4127,39 @@ export function AgentWorkbench({
               }}
               placeholder={
                 composerLocked
-                  ? "会话运行中已锁定，等待本轮结束..."
+                  ? "会话运行中已锁定…"
                   : peerTarget
-                    ? `给 @${peerTarget.name} 发消息（直连建边，不消耗当前会话推理）...`
+                    ? `给 @${peerTarget.name} 发消息…`
                     : thread.kind === "external" && thread.origin !== "observed"
-                      ? "发送消息到外部终端 MCP 收件箱..."
+                      ? "发送到外部终端…"
                       : isBusy
-                        ? "输入 Steer 纠偏指令或排队消息..."
-                        : thread.runtime === "codex"
-                          ? "输入编码指令... ($ 调用 Skill，@ 呼叫同伴或检索文件，Enter 发送)"
-                          : "输入编码指令... (@ 呼叫同伴或检索文件，Enter 发送)"
+                        ? "输入纠偏或排队消息…"
+                        : "输入消息…"
               }
-              className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none"
+              className={`w-full resize-none bg-transparent pl-4 pr-10 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-ink placeholder:text-ink-faint focus:outline-none ${
+                composerExpanded ? "min-h-[200px]" : ""
+              }`}
             />
+            <button
+              type="button"
+              data-testid="composer-expand-btn"
+              aria-pressed={composerExpanded}
+              aria-label={composerExpanded ? "收起输入框" : "展开输入框"}
+              title={composerExpanded ? "收起输入框（Enter 发送）" : "展开输入框（Ctrl/⌘+Enter 发送）"}
+              onClick={() => {
+                setComposerExpanded((v) => !v);
+                textareaRef.current?.focus();
+              }}
+              className="absolute right-2.5 top-2.5 inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition-colors hover:bg-tile-hover hover:text-ink"
+            >
+              {composerExpanded ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+            </div>
             <div className="flex flex-nowrap items-center justify-between gap-2 px-3 pb-2.5 pt-1">
-              {/* Left group: attach + model + thinking effort + mode (strictly single-row) */}
               <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {canAttach && (
                   <>
@@ -3731,56 +4223,35 @@ export function AgentWorkbench({
                   );
                 })()}
 
-                {supportsComposerControls && (() => {
-                  const runtimeModes =
-                    probe?.modes && probe.modes.length > 0
-                      ? probe.modes
-                      : [
-                          { id: "ask", name: "Ask" },
-                          { id: "auto", name: "Auto" },
-                        ];
-                  const fallbackMode = probe?.default_mode ?? runtimeModes[0]?.id ?? "ask";
-                  const currentMode =
-                    runtimeModes.some((m) => m.id === thread.approval_mode)
-                      ? thread.approval_mode
-                      : thread.approval_mode === "ask" && runtimeModes.some((m) => m.id === "default")
-                        ? "default"
-                        : fallbackMode;
-                  const isElevatedMode =
-                    currentMode === "auto" ||
-                    currentMode === "bypassPermissions" ||
-                    currentMode === "full-access";
-                  return (
-                    <span data-testid="approval-mode-toggle" className="inline-flex">
-                      <PillSelect
-                        testId="workbench-mode-select"
-                        ariaLabel="执行权限模式"
-                        tone={isElevatedMode ? "warning" : "default"}
-                        icon={
-                          isElevatedMode ? (
-                            <Zap className="h-3.5 w-3.5" />
-                          ) : (
-                            <Shield className="h-3.5 w-3.5" />
-                          )
-                        }
-                        options={runtimeModes.map((m) => ({
-                          value: m.id,
-                          label: m.name,
-                          description: m.description,
-                        }))}
-                        value={currentMode}
-                        onChange={(nextMode) => void handleApprovalModeToggle(nextMode as ApprovalMode)}
-                      />
-                    </span>
-                  );
-                })()}
+                {supportsComposerControls && (
+                  <span data-testid="approval-mode-toggle" className="inline-flex">
+                    <PillSelect
+                      testId="workbench-mode-select"
+                      ariaLabel="执行权限模式"
+                      tone={isElevatedMode ? "warning" : "default"}
+                      icon={
+                        isElevatedMode ? (
+                          <Zap className="h-3.5 w-3.5" />
+                        ) : (
+                          <Shield className="h-3.5 w-3.5" />
+                        )
+                      }
+                      options={runtimeModes.map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                        description: m.description,
+                      }))}
+                      value={currentMode}
+                      onChange={(nextMode) => void handleApprovalModeToggle(nextMode as ApprovalMode)}
+                    />
+                  </span>
+                )}
 
                 {thread.kind === "external" && thread.origin !== "observed" ? (
                   <span className="text-2xs text-ink-faint">外部终端（审批在本地终端完成）</span>
                 ) : null}
               </div>
 
-              {/* Right group: 16px hover context ring + live MCP + single unified control hub + primary action */}
               <div className="flex shrink-0 items-center gap-1">
                 {supportsComposerControls && (
                   <div className="flex items-center gap-0.5">
@@ -3915,7 +4386,6 @@ export function AgentWorkbench({
       </div>
       </div>
 
-      {/* Fork & Handoff Modal */}
       <ModalShell
         open={forkModalOpen}
         onClose={() => onSetForkModalOpen(false)}

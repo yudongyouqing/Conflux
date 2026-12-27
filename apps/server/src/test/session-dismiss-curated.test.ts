@@ -33,6 +33,12 @@ test("soft-dismiss hides observed sessions without touching disk jsonl, resists 
   mkdirSync(join(claudeHome, "sessions"), { recursive: true });
 
   const sessionId = "claude-dismiss-test-1";
+  const sessionMetaPath = join(claudeHome, "sessions", `${sessionId}.json`);
+  writeFileSync(
+    sessionMetaPath,
+    JSON.stringify({ pid: process.pid, sessionId, cwd: repoDir }),
+    "utf8",
+  );
   const transcriptPath = join(projDir, `${sessionId}.jsonl`);
   const originalContent =
     `${JSON.stringify({
@@ -108,7 +114,8 @@ test("soft-dismiss hides observed sessions without touching disk jsonl, resists 
       "dismiss must broadcast thread.updated(action=dismissed)",
     );
 
-    // 3. Subsequent passive scan MUST NOT resurrect the dismissed session.
+    // 3. Once the live process exits, subsequent passive scan MUST NOT resurrect the dismissed session.
+    rmSync(sessionMetaPath, { force: true });
     await discovery.scanOnce();
     const afterRescan = (await (await fetch(`${baseUrl}/threads`)).json()) as {
       threads: Array<{ id: string }>;

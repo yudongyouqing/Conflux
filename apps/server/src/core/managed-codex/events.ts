@@ -2,28 +2,13 @@ import { clipTail, type ThreadGoalInfo, type ThreadRateLimitInfo } from "@conflu
 import type { ManagedEventType } from "../managed/adapter.js";
 import { normalizeCodexRateLimitSnapshot } from "./rate-limits.js";
 
-/** Upper bound for one streamed command-output chunk carried in a live frame. */
 const OUTPUT_DELTA_MAX_CHARS = 16 * 1024;
-/** Upper bound for one streamed turn-level diff snapshot. */
 const DIFF_MAX_CHARS = 64 * 1024;
-/** Upper bound for one streamed plan delta. */
 const PLAN_DELTA_MAX_CHARS = 16 * 1024;
-
-/**
- * Normalize official app-server notifications into Conflux's replayable
- * event vocabulary. Pure functions — the manager owns state and effects.
- *
- * Terminal semantics: only `turn/completed` is terminal for a run. The
- * final text is the LAST completed agentMessage ITEM by item id — deltas are
- * progress display only and never concatenated onto the final text (the
- * completed item already contains the whole message; concatenating both
- * would duplicate it).
- */
 
 type EventBody = {
   type: ManagedEventType;
   payload: Record<string, unknown>;
-  /** High-frequency progress: published live only, never persisted. */
   ephemeral?: true;
 };
 
@@ -44,10 +29,7 @@ const GOAL_STATUSES = new Set([
   "complete",
 ]);
 
-/**
- * Project the app-server's `ThreadGoal` onto the shared wire shape. An
- * unreadable or goal-less payload yields null (callers render "no goal set").
- */
+// Project the app-server's `ThreadGoal` onto the shared wire shape. An
 export function normalizeCodexThreadGoal(raw: unknown): ThreadGoalInfo | null {
   if (!isRecord(raw)) return null;
   const objective = typeof raw.objective === "string" ? raw.objective.trim().slice(0, 2000) : "";
@@ -68,13 +50,7 @@ export function normalizeCodexThreadGoal(raw: unknown): ThreadGoalInfo | null {
   };
 }
 
-/**
- * Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
- * two windows (primary/secondary) become separate entries keyed by the limit
- * id (or, when the window length is known, the semantic 5h/7d bucket name) so
- * the UI can label them; a snapshot reporting `rateLimitReachedType` reads as
- * rejected, a high utilization as allowed_warning.
- */
+// Map one `RateLimitSnapshot` onto the shared rate-limit rows. The snapshot's
 function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   const p = (params ?? {}) as {
     rateLimits?: unknown;
@@ -85,7 +61,7 @@ function rateLimitsFromSnapshot(params: unknown): ThreadRateLimitInfo[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** One `HookRunSummary` projected onto the canonical hook frame payload. */
+// One `HookRunSummary` projected onto the canonical hook frame payload.
 function hookEvent(params: unknown, phase: "started" | "completed"): EventBody | null {
   const p = (params ?? {}) as { run?: unknown; threadId?: unknown; turnId?: unknown };
   const run = isRecord(p.run) ? p.run : null;
@@ -109,15 +85,7 @@ function hookEvent(params: unknown, phase: "started" | "completed"): EventBody |
   return { type: "status", payload, ephemeral: true };
 }
 
-/**
- * `thread/tokenUsage/updated` → token usage snapshot. App-Server v2 nests the
- * per-request breakdown in `usage.last` and the running session total in
- * `usage.total.totalTokens`; older builds use flat `lastTokenUsage` /
- * `totalTokens`. `last` is the context of the most recent request (what the
- * window gauge measures). OpenAI semantics: `inputTokens` already contains
- * `cachedInputTokens`, so a missing per-request total falls back to
- * input+output and never adds the cached share on top.
- */
+// `thread/tokenUsage/updated` → token usage snapshot. App-Server v2 nests the
 function tokenUsageEvent(params: unknown): EventBody | null {
   const p = (params ?? {}) as { tokenUsage?: unknown; token_usage?: unknown };
   const usage = isRecord(p.tokenUsage)
@@ -175,8 +143,7 @@ function tokenUsageEvent(params: unknown): EventBody | null {
   };
 }
 
-
-/** Return the normalized event for a notification, or null to ignore. */
+// Return the normalized event for a notification, or null to ignore.
 export function normalizeNotification(method: string, params: unknown): EventBody | null {
   switch (method) {
     case "thread/started":
@@ -251,7 +218,6 @@ export function normalizeNotification(method: string, params: unknown): EventBod
       const p = params as { delta?: unknown } | null;
       const delta = typeof p?.delta === "string" ? p.delta : "";
       if (!delta) return null;
-      // Display-only: `item/completed` carries the whole message and is persisted.
       return { type: "text", payload: { phase: "delta", delta }, ephemeral: true };
     }
     case "item/commandExecution/outputDelta": {
@@ -672,8 +638,6 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     case "account/rateLimits/updated": {
       const limits = rateLimitsFromSnapshot(params);
       if (!limits) return null;
-      // The executor folds this into the live usage snapshot like Claude's
-      // rate_limit_event frames.
       return {
         type: "status",
         payload: { phase: "rate_limit", rate_limits: limits },
@@ -682,9 +646,6 @@ export function normalizeNotification(method: string, params: unknown): EventBod
     }
     case "item/reasoning/summaryTextDelta":
     case "item/reasoning/textDelta":
-      // Reasoning stream is deliberately NOT persisted (privacy + replay
-      // size); the acknowledgement is live-only too, so a long reasoning pass
-      // cannot flood the event log with empty blips.
       return { type: "status", payload: { phase: "reasoning_delta" }, ephemeral: true };
     case "error": {
       const p = params as { error?: { message?: unknown }; willRetry?: unknown } | null;
@@ -743,11 +704,7 @@ function itemOf(params: unknown): ItemShape | null {
   };
 }
 
-/**
- * Final text for a turn: the LAST completed agentMessage item wins; deltas
- * are display-only and never concatenated (the completed item already holds
- * the full message — merging both would duplicate it).
- */
+// Final text for a turn: the LAST completed agentMessage item wins; deltas
 export function mergeFinalText(completedAgentTexts: string[]): string | null {
   for (let i = completedAgentTexts.length - 1; i >= 0; i--) {
     if (completedAgentTexts[i].length > 0) return completedAgentTexts[i];

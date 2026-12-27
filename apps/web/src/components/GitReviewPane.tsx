@@ -52,8 +52,6 @@ const SCOPE_OPTIONS: Array<{ id: GitReviewScope; label: string; desc: string }> 
   { id: "agent", label: "Agent Edits", desc: "仅本会话 Agent 修改的文件" },
 ];
 
-// View state persists across tab switches and session switches so an explicit
-// user choice (e.g. Split) never snaps back to the layout-derived default.
 const REVIEW_VIEW_MODE_KEY = "conflux.review-view-mode";
 const REVIEW_TREE_OPEN_KEY = "conflux.review-tree-open";
 const REVIEW_SCOPE_KEY = "conflux.review-scope";
@@ -69,9 +67,7 @@ function loadStoredString(key: string): string | null {
 function saveStoredString(key: string, value: string): void {
   try {
     window.localStorage.setItem(key, value);
-  } catch {
-    // ignore storage quota errors
-  }
+  } catch { /* ignore */ }
 }
 
 export function GitReviewPane({
@@ -103,7 +99,6 @@ export function GitReviewPane({
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
 
-  // Toolbar popovers
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [commitMenuOpen, setCommitMenuOpen] = useState(false);
   const [prMenuOpen, setPrMenuOpen] = useState(false);
@@ -111,13 +106,10 @@ export function GitReviewPane({
   const commitBtnRef = useRef<HTMLButtonElement | null>(null);
   const prBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  // Git action & inline annotation state
   const [commitMsg, setCommitMsg] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
   const [gitNotice, setGitNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmRevertFile, setConfirmRevertFile] = useState<string | null>(null);
-  // Set when the server refused merge/cleanup with 409 WORKTREE_DIRTY; count
-  // is null when dirtiness could not be verified (crashed git state).
   const [dirtyGuard, setDirtyGuard] = useState<{
     kind: "mergePr" | "cleanup";
     count: number | null;
@@ -126,7 +118,6 @@ export function GitReviewPane({
   const [noteDraft, setNoteDraft] = useState("");
   const [queuedNotes, setQueuedNotes] = useState<InlineDiffNote[]>([]);
 
-  // Lazy syntax highlighter
   const [highlighter, setHighlighter] = useState<HighlightFn | null>(() => getLoadedHighlighter());
   useEffect(() => {
     if (highlighter) return;
@@ -139,8 +130,6 @@ export function GitReviewPane({
     };
   }, [highlighter]);
 
-  // Layout-driven default only applies while neither an explicit toggle nor a
-  // stored preference exists.
   useEffect(() => {
     if (!userToggledTreeRef.current && !hasStoredTreePrefRef.current) {
       setTreeOpen(layout === "full");
@@ -165,14 +154,6 @@ export function GitReviewPane({
   const status = gitStatus.data;
   const files = useMemo(() => status?.files ?? [], [status?.files]);
   const fileByPath = useMemo(() => new Map(files.map((f) => [f.path, f])), [files]);
-  const totalAdd =
-    typeof status?.total_additions === "number"
-      ? status.total_additions
-      : files.reduce((s, f) => s + (f.additions ?? 0), 0);
-  const totalDel =
-    typeof status?.total_deletions === "number"
-      ? status.total_deletions
-      : files.reduce((s, f) => s + (f.deletions ?? 0), 0);
 
   const parsedFiles = useMemo(
     () =>
@@ -180,7 +161,6 @@ export function GitReviewPane({
     [gitDiff.data?.diff, selectedGitFile, files],
   );
 
-  // Memoize highlighted HTML per diff line so large multi-file diffs never thrash LRU cache on re-renders.
   const highlightedLines = useMemo(
     () => buildHighlightedLineMap(parsedFiles, highlighter),
     [parsedFiles, highlighter],
@@ -245,8 +225,6 @@ export function GitReviewPane({
     }
   };
 
-  // Each guarded action is defined once with a `force` param so the dirty-guard
-  // retry can never drift from the normal (non-forced) request shape.
   const runMergePr = (force = false) =>
     runGitAction(
       () =>
@@ -478,7 +456,6 @@ export function GitReviewPane({
       data-testid="workspace-git-pane"
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface text-xs"
     >
-      {/* 1. Single-Line 40px Review Toolbar */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line/70 bg-paper px-3">
         <div className="flex min-w-0 items-center gap-2">
           <button
@@ -498,15 +475,6 @@ export function GitReviewPane({
             <ChevronDown className="h-3 w-3 shrink-0 text-ink-faint" />
           </button>
 
-          <span className="hidden shrink-0 text-2xs tabular-nums text-ink-faint sm:inline">
-            {files.length} 文件
-          </span>
-          {(totalAdd > 0 || totalDel > 0) && (
-            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-2xs tabular-nums">
-              {totalAdd > 0 && <span className="text-success">+{totalAdd}</span>}
-              {totalDel > 0 && <span className="text-danger">-{totalDel}</span>}
-            </span>
-          )}
           {!isUncommitted && (
             <span className="hidden rounded bg-elev px-1.5 py-0.5 text-2xs text-ink-faint sm:inline">
               只读
@@ -579,7 +547,7 @@ export function GitReviewPane({
             type="button"
             data-testid="git-pr-trigger"
             aria-expanded={prMenuOpen}
-            title="查看或管理 Pull Request"
+            title={pr ? `PR #${pr.number} · 查看或管理 Pull Request` : "查看或管理 Pull Request"}
             onClick={() => {
               setPrMenuOpen((v) => !v);
               setScopeMenuOpen(false);
@@ -592,12 +560,7 @@ export function GitReviewPane({
             }`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${prDotClass}`} aria-hidden="true" />
-            <span className="font-mono">{pr ? `#${pr.number}` : "PR"}</span>
-            {pr && pr.comments.length > 0 && (
-              <span className="rounded bg-elev px-1 font-mono text-2xs text-ink">
-                {pr.comments.length}
-              </span>
-            )}
+            <span>PR</span>
           </button>
 
           {isUncommitted && (
@@ -620,7 +583,6 @@ export function GitReviewPane({
         </div>
       </div>
 
-      {/* Scope Dropdown Popover */}
       <AnchoredPopover
         open={scopeMenuOpen}
         onClose={() => setScopeMenuOpen(false)}
@@ -661,7 +623,6 @@ export function GitReviewPane({
         </div>
       </AnchoredPopover>
 
-      {/* Commit & Push Popover */}
       {isUncommitted && (
         <AnchoredPopover
           open={commitMenuOpen}
@@ -720,7 +681,6 @@ export function GitReviewPane({
         </AnchoredPopover>
       )}
 
-      {/* PR Details, Checks, Comments & Picker Popover */}
       <GitPrPopover
         open={prMenuOpen}
         onClose={() => setPrMenuOpen(false)}
@@ -828,7 +788,6 @@ export function GitReviewPane({
         </div>
       )}
 
-      {/* 2. Master-Detail Body */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {treeOpen && (
           <aside
@@ -932,7 +891,6 @@ export function GitReviewPane({
           </aside>
         )}
 
-        {/* Continuous Multi-File Diff Stream */}
         <div
           data-testid="git-diff-viewer"
           className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain bg-surface"

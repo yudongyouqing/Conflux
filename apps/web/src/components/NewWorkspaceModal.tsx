@@ -37,7 +37,6 @@ interface NewWorkspaceModalProps {
   defaultPrNumber?: number;
   threads?: AgentThread[];
   cliProbes: CliProbeEntry[];
-  /** When set, creates a managed session directly on the selected remote federation computer. */
   remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onCreated: (thread: AgentThread) => void;
 }
@@ -48,7 +47,7 @@ const PRIMARY_RUNTIMES: Array<{ id: RuntimeId; title: string }> = [
   { id: "antigravity", title: "Antigravity" },
 ];
 
-/** Generic ACP joins the engine picker only when its CLI is actually probed. */
+// Generic ACP joins the engine picker only when its CLI is actually probed.
 function engineChoicesFor(cliProbes: CliProbeEntry[]): Array<{ id: RuntimeId; title: string }> {
   return cliProbes.some((p) => p.runtime === "acp" && p.available)
     ? [...PRIMARY_RUNTIMES, { id: "acp" as RuntimeId, title: "ACP Agent" }]
@@ -160,9 +159,6 @@ export function NewWorkspaceModal({
     return () => { stale = true; clearTimeout(timer); };
   }, [lookupKey, number, projectId]);
   const target = lookupKey && preview?.key === lookupKey ? preview.pr : undefined;
-  // Same rules the server enforces in createWorktree: invalid custom branch
-  // names are flagged inline and block submission instead of surfacing raw
-  // git stderr after the request fails.
   const branchIssue =
     mode === "worktree" && branchName.trim() ? validateGitBranchName(branchName) : null;
   const canSubmit =
@@ -170,9 +166,6 @@ export function NewWorkspaceModal({
 
   const engineChoices = engineChoicesFor(cliProbes);
   const activeProbe = cliProbes.find((p) => p.runtime === runtime);
-  // Claude (--agent) and Antigravity (agy acp --agent) select a main agent by
-  // name; the definitions live in the runtime's own config, so this is a free
-  // entry with the known list as suggestions.
   const supportsAgentPick = runtime === "claude" || runtime === "antigravity";
 
   const handlePickNativeDir = async () => {
@@ -196,7 +189,6 @@ export function NewWorkspaceModal({
       return;
     }
     if (branchIssue) {
-      // The inline hint under the branch input already shows the reason.
       return;
     }
     if (!canSubmit || submitting) {
@@ -281,13 +273,13 @@ export function NewWorkspaceModal({
       open={open}
       onClose={onClose}
       testId="new-workspace-modal"
-      ariaLabel={remoteTarget ? `新建远程工作区 · ${remoteTarget.hostname}` : "新建工作区"}
+      ariaLabel={remoteTarget ? `新建远程会话 · ${remoteTarget.hostname}` : "新建会话"}
       panelClassName="flex max-h-[88vh] w-full max-w-[540px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-        <div className="flex items-center justify-between px-5 pt-4 pb-2">
+        <div className="flex items-center justify-between border-b border-line px-5 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight text-ink">
-              {remoteTarget ? "新建远程工作区" : "新建工作区"}
+            <h2 className="text-sm font-semibold tracking-tight text-ink">
+              {remoteTarget ? "新建远程会话" : "新建会话"}
             </h2>
             {remoteTarget && (
               <span
@@ -317,45 +309,50 @@ export function NewWorkspaceModal({
           </button>
         </div>
 
-        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain px-5 pb-5 pt-2">
-          {/* Engine Picker */}
+        <form ref={formRef} onSubmit={(e) => void handleSubmit(e)} className="space-y-4 overflow-y-auto overscroll-contain px-5 pb-5 pt-4">
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">引擎</label>
-            <div className={`grid gap-2 ${engineChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"}`}>
+            <div
+              className={`grid gap-1 rounded-lg border border-line bg-rail p-1 ${
+                engineChoices.length === 4 ? "grid-cols-4" : "grid-cols-3"
+              }`}
+            >
               {engineChoices.map((item) => {
                 const probe = cliProbes.find((p) => p.runtime === item.id);
                 const selected = runtime === item.id;
+                const ready = Boolean(probe?.available);
                 return (
                   <button
                     key={item.id}
                     type="button"
                     data-testid={`engine-card-${item.id}`}
+                    title={ready ? probe?.version || "已就绪" : "未检测到"}
                     onClick={() => {
                       setRuntime(item.id);
                       setModel("");
                       setEffort("");
                       setApprovalMode((probe?.default_mode as ApprovalMode | undefined) ?? "ask");
                     }}
-                    className={`flex flex-col items-center justify-center gap-1 rounded-2xl border py-2.5 text-xs transition-[background-color,border-color,color,box-shadow] duration-150 ${
+                    className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs transition-colors ${
                       selected
-                        ? "border-line-strong bg-tile-active font-semibold text-ink shadow-card"
-                        : "border-transparent bg-elev/80 text-ink-muted hover:bg-tile-hover hover:text-ink"
+                        ? "bg-elev font-semibold text-ink shadow-card"
+                        : "text-ink-faint hover:text-ink"
                     }`}
                   >
-                    <span className="inline-flex items-center gap-1.5">
-                      <RuntimeGlyph runtime={item.id} size={13} />
-                      <span>{item.title}</span>
-                    </span>
-                    <span className="font-mono text-2xs text-ink-faint">
-                      {probe?.available ? probe.version || "已就绪" : "未检测到"}
-                    </span>
+                    <RuntimeGlyph runtime={item.id} size={13} className="shrink-0" />
+                    <span className="truncate">{item.title}</span>
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        ready ? "bg-success" : "bg-line-strong/70"
+                      }`}
+                    />
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Local Directory Picker */}
           <div>
             <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
               {remoteTarget ? "远程项目目录" : "本地项目目录"}
@@ -367,7 +364,7 @@ export function NewWorkspaceModal({
                 data-testid="new-workspace-dir-input"
                 value={workdir}
                 onChange={(e) => setWorkdir(e.target.value)}
-                placeholder="例如 C:\Projects\my-app 或 /Users/you/dev/repo"
+                placeholder="项目目录绝对路径"
                 className="h-8 flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
               />
               {hasNativePicker && (
@@ -401,11 +398,8 @@ export function NewWorkspaceModal({
             )}
           </div>
 
-          {/* 3-Mode Workspace Selector */}
           <div>
-            <label className="mb-1.5 block text-2xs font-medium text-ink-muted">
-              隔离与 PR 模式
-            </label>
+            <label className="mb-1.5 block text-2xs font-medium text-ink-muted">隔离模式</label>
             <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-rail p-1">
               {(
                 [
@@ -442,7 +436,7 @@ export function NewWorkspaceModal({
                   data-testid="new-workspace-branch-input"
                   value={branchName}
                   onChange={(e) => setBranchName(e.target.value)}
-                  placeholder="新分支名（留空自动生成，如 feat/login）"
+                  placeholder="新分支名，留空自动生成"
                   aria-invalid={branchIssue ? true : undefined}
                   aria-describedby={branchIssue ? "new-workspace-branch-error" : undefined}
                   className={`mt-2 h-8 w-full rounded-md border bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink ${
@@ -468,7 +462,7 @@ export function NewWorkspaceModal({
                 data-testid="new-workspace-pr-input"
                 value={prNumber}
                 onChange={(e) => setPrNumber(e.target.value)}
-                placeholder="输入已有 PR 编号（如 42），通过 gh 检出到独立 Worktree"
+                placeholder="PR 编号（如 42）"
                 className="mt-2 h-8 w-full rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink focus:border-ink"
               />
             )}
@@ -483,16 +477,15 @@ export function NewWorkspaceModal({
             </div>
           )}
 
-          {/* Progressive Disclosure: Advanced Options */}
-          <div className="rounded-2xl border border-line/70 bg-elev/50">
+          <div className="cfx-acc-group border-t border-line" data-open={showAdvanced ? "true" : "false"}>
             <button
               type="button"
               data-testid="new-workspace-advanced-toggle"
               aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
-              className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-2xs font-medium text-ink-muted transition-colors hover:text-ink"
+              className="cfx-acc-head flex w-full items-center justify-between gap-2 py-2.5 text-left text-2xs font-medium text-ink-muted transition-colors hover:text-ink"
             >
-              <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex shrink-0 items-center gap-1.5">
                 <ChevronRight
                   className={`h-3.5 w-3.5 transition-transform duration-150 ${
                     showAdvanced ? "rotate-90" : ""
@@ -519,9 +512,9 @@ export function NewWorkspaceModal({
               </span>
             </button>
 
-            <div className="cfx-acc-group" data-open={showAdvanced ? "true" : "false"}>
+            <div className="cfx-acc-body" aria-hidden={!showAdvanced}>
               <div className="cfx-acc-inner">
-                <div className="space-y-3 border-t border-line/60 px-3.5 pb-3.5 pt-3">
+                <div className="space-y-3 border-t border-line/60 pb-1 pt-3">
                   <div>
                     <label className="mb-1 block text-2xs font-medium text-ink-muted">
                       名称（可选）
@@ -637,7 +630,6 @@ export function NewWorkspaceModal({
                     />
                   </div>
 
-                  {/* Session guardrails: budget / turns / fallback / thinking display (Claude) */}
                   {runtime === "claude" && (
                   <div>
                     <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
@@ -734,7 +726,6 @@ export function NewWorkspaceModal({
                   </div>
                   )}
 
-                  {/* Multi-directory workspace & runtime sandbox */}
                   <div>
                     <label className="mb-1 flex items-center gap-1 text-2xs font-medium text-ink-muted">
                       <FolderOpen className="h-3 w-3" />
@@ -763,7 +754,7 @@ export function NewWorkspaceModal({
                         type="button"
                         data-testid="new-workspace-sandbox-toggle"
                         aria-pressed={sandboxEnabled}
-                        title="启用运行时沙箱：文件与网络访问隔离（Claude sandbox / Codex workspace-write / ACP --sandbox）"
+                        title="文件与网络访问隔离"
                         onClick={() => setSandboxEnabled((v) => !v)}
                         className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors ${
                           sandboxEnabled
@@ -791,11 +782,6 @@ export function NewWorkspaceModal({
                         ))}
                       </div>
                     )}
-                    <p className="mt-1 text-2xs text-ink-faint">
-                      {runtime === "codex"
-                        ? "附加目录会作为 Codex 沙箱的可写根传入；开启沙箱后以 workspace-write 隔离模式运行。"
-                        : "目录必须已存在且会在创建时校验；最多 16 个。"}
-                    </p>
                   </div>
                 </div>
               </div>

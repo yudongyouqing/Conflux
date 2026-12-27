@@ -6,20 +6,8 @@ import type {
 } from "@conflux/shared";
 import { isTestRun } from "../managed-claude/prewarm.js";
 
-/**
- * Antigravity CLI usage snapshot (`agy usage --json`).
- *
- * Best-effort quota/account surface for threads that have no live ACP session
- * (and a supplement for ones that do): one bounded execFile, a short TTL cache
- * so popover polling never re-spawns the CLI, and a null answer for every
- * uninteresting outcome (signed out, missing binary, non-JSON output).
- */
-
-/** A wedged `agy` must never hang the account route. */
 const AGY_USAGE_TIMEOUT_MS = 5_000;
-/** Snapshot TTL: the CLI is not re-run more than once per window. */
 const AGY_USAGE_CACHE_TTL_MS = 30_000;
-/** The JSON payload is a usage summary, not a file transfer. */
 const AGY_USAGE_MAX_BUFFER = 256 * 1024;
 
 export interface AgyUsageRunResult {
@@ -28,7 +16,6 @@ export interface AgyUsageRunResult {
   code: number | null;
 }
 
-/** Injectable exec seam; `null` means the CLI could not be run at all. */
 export interface AgyUsageRunner {
   exec(
     executable: string,
@@ -56,8 +43,6 @@ export function createDefaultAgyUsageRunner(): AgyUsageRunner {
               resolve({ stdout: stdout ?? "", stderr: stderr ?? "", code: 0 });
               return;
             }
-            // Timeouts and spawn-level failures (missing binary) cannot produce
-            // a usage answer; a non-zero exit still hands its output over.
             const killed = (err as { killed?: boolean }).killed === true;
             const spawnLevel = typeof (err as NodeJS.ErrnoException).code === "string";
             if (killed || spawnLevel) {
@@ -77,12 +62,11 @@ export function createDefaultAgyUsageRunner(): AgyUsageRunner {
   };
 }
 
-/** Executable used when the caller cannot resolve one from runtime settings. */
+// Executable used when the caller cannot resolve one from runtime settings.
 export function defaultAgyExecutable(): string {
   return process.env.ANTIGRAVITY_PATH?.trim() || "agy";
 }
 
-/** Normalized `agy usage --json` snapshot; the CLI's raw JSON rides in `usage`. */
 export interface AgyCliUsage {
   account: ThreadAccountSummary | null;
   rate_limits: ThreadRateLimitInfo[];
@@ -119,7 +103,7 @@ function slug(v: string): string {
   return v.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 }
 
-/** True when the payload explicitly reports no signed-in account. */
+// True when the payload explicitly reports no signed-in account.
 function looksSignedOut(root: Rec): boolean {
   return (
     root.signed_in === false ||
@@ -130,7 +114,7 @@ function looksSignedOut(root: Rec): boolean {
   );
 }
 
-/** Map one quota window record onto a shared rate-limit row; null when empty. */
+// Map one quota window record onto a shared rate-limit row; null when empty.
 function agyRateLimitRow(entry: Rec, index: number): ThreadRateLimitInfo | null {
   const usedPercent = num(entry.used_percent ?? entry.usedPercent ?? entry.utilization);
   const resetsAt = parseResetMs(entry.resets_at ?? entry.resetsAt ?? entry.reset_at ?? entry.resetAt);
@@ -165,11 +149,7 @@ function agyRateLimitRow(entry: Rec, index: number): ThreadRateLimitInfo | null 
   };
 }
 
-/**
- * Pure projection of one `agy usage --json` payload. Tolerant to field naming
- * (snake/camel) because the CLI's JSON shape is not a stable contract; null
- * when the output is not JSON or reports no signed-in account.
- */
+// Pure projection of one `agy usage --json` payload. Tolerant to field naming
 export function parseAgyCliUsageJson(stdout: string): AgyCliUsage | null {
   const trimmed = stdout.trim();
   if (!trimmed) return null;
@@ -222,8 +202,6 @@ export function parseAgyCliUsageJson(stdout: string): AgyCliUsage | null {
     }
   }
 
-  // A payload with no recognizable usage fact (an error banner that happened
-  // to parse as JSON, an unrelated CLI dump) is not a usage snapshot.
   if (!account && rateLimits.length === 0 && !credits) return null;
 
   return {
@@ -239,31 +217,23 @@ interface AgyUsageCacheEntry {
   value: AgyCliUsage | null;
 }
 
-/** Snapshot cache keyed by executable so configured and default paths coexist. */
 const cache = new Map<string, AgyUsageCacheEntry>();
 
-/** Test seam: swapped-in runner (bypasses the cache); null falls back to the real one. */
 let activeRunner: AgyUsageRunner | null = null;
 
-/** Test seam: swap the exec runner and drop the cached snapshot. */
+// Test seam: swap the exec runner and drop the cached snapshot.
 export function setAgyUsageRunnerForTest(runner: AgyUsageRunner | null): void {
   activeRunner = runner;
   cache.clear();
 }
 
-/** One shared default runner instance; created lazily so import is side-effect free. */
 let defaultRunnerInstance: AgyUsageRunner | null = null;
 
-/**
- * Read the Antigravity CLI usage snapshot. Never throws: a missing binary, a
- * signed-out account, a timeout or non-JSON output all answer `null`.
- */
+// Read the Antigravity CLI usage snapshot. Never throws: a missing binary, a
 export async function readAgyCliUsage(
   opts: { executable?: string; runner?: AgyUsageRunner; force?: boolean } = {},
 ): Promise<AgyCliUsage | null> {
   const executable = opts.executable?.trim() || defaultAgyExecutable();
-  // The real runner never spawns under tests (a live `agy` on the host would
-  // make suites machine-dependent); injected runners still run.
   const runner = opts.runner ?? activeRunner ?? (isTestRun() ? null : (defaultRunnerInstance ??= createDefaultAgyUsageRunner()));
   if (!runner) return null;
 
@@ -277,21 +247,10 @@ export async function readAgyCliUsage(
   return value;
 }
 
-/** `agy conversations compact` legitimately takes longer than a usage read. */
 const AGY_COMPACT_TIMEOUT_MS = 30_000;
-/**
- * Conversation ids are opaque tokens. The leading `[a-zA-Z0-9]` plus this
- * character class mean a crafted id can never start with `-` and inject CLI
- * flags into the compact invocation.
- */
 const AGY_CONVERSATION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
-/**
- * Shrink one Antigravity conversation through `agy conversations compact
- * --yes <id>` (the original survives as a backup). `--yes` skips the CLI's
- * interactive confirmation so a headless call can never hang on a prompt.
- * Never throws: every failure answers `{ ok: false, message }`.
- */
+// Shrink one Antigravity conversation through `agy conversations compact
 export async function compactAgyConversation(
   conversationId: string,
   opts: { executable?: string; runner?: AgyUsageRunner } = {},
@@ -301,8 +260,6 @@ export async function compactAgyConversation(
     return { ok: false, message: "无效的 Antigravity 会话 ID，已拒绝压缩" };
   }
   const executable = opts.executable?.trim() || defaultAgyExecutable();
-  // Same test guard as `readAgyCliUsage`: the real runner never spawns under
-  // tests; injected runners still run.
   const runner = opts.runner ?? (isTestRun() ? null : (defaultRunnerInstance ??= createDefaultAgyUsageRunner()));
   if (!runner) {
     return { ok: false, message: "当前环境不执行 Antigravity CLI，无法压缩会话" };

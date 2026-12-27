@@ -304,15 +304,15 @@ test("Workspace Git stage/commit, gh PR detail with checks/comments, terminal ex
     writeFileSync(join(repoDir, "src", "extra.ts"), "export const x = 1;\n", "utf8");
 
     // Stage single file, verify staged flag, commit it
-    const st1 = stageGitFiles(repoDir, ["src/auth.ts"], true);
+    const st1 = await stageGitFiles(repoDir, ["src/auth.ts"], true);
     assert.equal(st1.files.find((f) => f.path === "src/auth.ts")?.staged, true);
     assert.equal(st1.files.find((f) => f.path === "src/extra.ts")?.staged, false);
 
-    const committed = commitGitChanges(repoDir, "feat(auth): add 30s leeway");
+    const committed = await commitGitChanges(repoDir, "feat(auth): add 30s leeway");
     assert.equal(committed.ok, true);
     assert.ok(committed.commit_sha);
     assert.equal(
-      getGitStatus(repoDir).files.some((f) => f.path === "src/auth.ts"),
+      (await getGitStatus(repoDir)).files.some((f) => f.path === "src/auth.ts"),
       false,
     );
 
@@ -346,7 +346,7 @@ if (args[0] === "pr" && args[1] === "view") {
       "utf8",
     );
 
-    const prRes = getPrDetail(repoDir, "feat/auth", ghShim);
+    const prRes = await getPrDetail(repoDir, "feat/auth", ghShim);
     assert.equal(prRes.gh_available, true);
     assert.equal(prRes.pr?.number, 42);
     assert.equal(prRes.pr?.checks.length, 2);
@@ -495,10 +495,10 @@ test("Streamable HTTP /mcp exposes 4 golden tools and mesh HTTP routes manage pe
   }
 });
 
-test("presence: stale transcript observation must not rewind a fresh heartbeat", () => {
+test("presence: stale transcript observation must not rewind a fresh heartbeat", async () => {
   const { db, dataDir, cleanup } = makeDb();
   try {
-    const id = ensureMcpThread(db, {
+    const id = await ensureMcpThread(db, {
       id: "heartbeat-before-scan",
       external_session_id: "heartbeat-before-scan",
       runtime: "claude",
@@ -665,7 +665,7 @@ test("presence acceptance: idle session with a valid heartbeat stays online and 
       incoming_call_mode: "auto",
       heartbeat_at: new Date().toISOString(),
     });
-    const callee = ensureMcpThread(db, {
+    const callee = await ensureMcpThread(db, {
       id: "accept-callee",
       external_session_id: "accept-callee",
       runtime: "claude",
@@ -702,7 +702,7 @@ test("presence acceptance: expired heartbeat goes offline, keeps history and id,
     else process.env.CONFLUX_PEER_TTL_MS = prevTtl;
   };
   try {
-    const id = ensureMcpThread(db, {
+    const id = await ensureMcpThread(db, {
       id: "accept-expiring",
       external_session_id: "accept-expiring",
       runtime: "claude",
@@ -731,12 +731,12 @@ test("presence acceptance: expired heartbeat goes offline, keeps history and id,
   }
 });
 
-test("presence: registration generation tokens gate who may stop a session", () => {
+test("presence: registration generation tokens gate who may stop a session", async () => {
   const { db, dataDir, cleanup } = makeDb();
   try {
     const ownerA = "gen-token-a";
     const ownerB = "gen-token-b";
-    ensureMcpThread(db, {
+    await ensureMcpThread(db, {
       id: "gen-peer",
       external_session_id: "gen-peer",
       runtime: "claude",
@@ -744,7 +744,7 @@ test("presence: registration generation tokens gate who may stop a session", () 
       presence_owner: ownerA,
     });
     // A reconnect mints the newer generation.
-    ensureMcpThread(db, {
+    await ensureMcpThread(db, {
       id: "gen-peer",
       external_session_id: "gen-peer",
       runtime: "claude",
@@ -762,7 +762,7 @@ test("presence: registration generation tokens gate who may stop a session", () 
   }
 });
 
-test("presence: a stop committed mid-takeover never strands the new owner offline", () => {
+test("presence: a stop committed mid-takeover never strands the new owner offline", async () => {
   const { db, dataDir, cleanup } = makeDb();
   // A second connection stands in for the previous owner's process: its
   // close commits between the new connection's outer read and its
@@ -770,7 +770,7 @@ test("presence: a stop committed mid-takeover never strands the new owner offlin
   // must observe and heal atomically.
   const db2 = new Database(join(dataDir, "conflux-v2.db"));
   try {
-    ensureMcpThread(db, {
+    await ensureMcpThread(db, {
       id: "takeover-peer",
       external_session_id: "takeover-peer",
       runtime: "claude",
@@ -784,7 +784,7 @@ test("presence: a stop committed mid-takeover never strands the new owner offlin
 
     // The new connection registers: ownership switch and state restoration
     // land in one transaction — never owner=new with state=stopped.
-    ensureMcpThread(db, {
+    await ensureMcpThread(db, {
       id: "takeover-peer",
       external_session_id: "takeover-peer",
       runtime: "claude",

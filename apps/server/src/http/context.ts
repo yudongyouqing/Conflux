@@ -17,13 +17,7 @@ export interface ServerContext {
   db: DB;
   dataDir: string;
   port: number;
-  /**
-   * The owning server's thread manager. Route files must prefer this over the
-   * module-global slot: two servers can live in one process (tests, tooling)
-   * and the global only remembers the most recent one.
-   */
   threadManager: ThreadManager | null;
-  /** The owning server's tool registry (same multi-server reasoning as above). */
   toolRegistry: ToolRegistry | null;
   requireSession(req: { headers: Record<string, string | string[] | undefined> }): string;
   sendError(reply: FastifyReply, err: unknown, statusOverride?: number): FastifyReply;
@@ -71,7 +65,7 @@ export function createServerContext(
     return sendError(reply, httpError(status, message), status);
   }
 
-  function write<T>(op: () => T): Promise<T> {
+  function write<T>(op: () => T | Promise<T>): Promise<T> {
     return retryOnBusy(db, op, { budgetMs: BUSY_TIMEOUT_MS });
   }
 

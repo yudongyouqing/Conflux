@@ -33,16 +33,13 @@ export class AppearanceMediaError extends Error {
   }
 }
 
-/**
- * Sniff binary magic bytes so uploads cannot disguise SVG/HTML/JS as media.
- */
+// Sniff binary magic bytes so uploads cannot disguise SVG/HTML/JS as media.
 export function detectBackdropMediaType(
   bytes: Buffer,
   declaredMime?: string | null,
 ): DetectedBackdropMedia | null {
   if (bytes.length < 12) return null;
 
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
     bytes[0] === 0x89 &&
     bytes[1] === 0x50 &&
@@ -56,18 +53,15 @@ export function detectBackdropMediaType(
     return { kind: "image", mime: "image/png", ext: "png" };
   }
 
-  // JPEG: FF D8 FF
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return { kind: "image", mime: "image/jpeg", ext: "jpg" };
   }
 
-  // GIF87a / GIF89a
   const head6 = bytes.subarray(0, 6).toString("ascii");
   if (head6 === "GIF87a" || head6 === "GIF89a") {
     return { kind: "image", mime: "image/gif", ext: "gif" };
   }
 
-  // WebP: RIFF....WEBP
   if (
     bytes.subarray(0, 4).toString("ascii") === "RIFF" &&
     bytes.subarray(8, 12).toString("ascii") === "WEBP"
@@ -75,7 +69,6 @@ export function detectBackdropMediaType(
     return { kind: "image", mime: "image/webp", ext: "webp" };
   }
 
-  // ISO BMFF (AVIF or MP4): ....ftyp
   if (bytes.subarray(4, 8).toString("ascii") === "ftyp") {
     const brandWindow = bytes.subarray(8, Math.min(bytes.length, 32)).toString("ascii");
     const majorBrand = brandWindow.slice(0, 4);
@@ -89,7 +82,6 @@ export function detectBackdropMediaType(
     return { kind: "video", mime: "video/mp4", ext: "mp4" };
   }
 
-  // WebM / EBML: 1A 45 DF A3
   if (
     bytes[0] === 0x1a &&
     bytes[1] === 0x45 &&
@@ -268,10 +260,7 @@ export interface ParsedByteRange {
   end: number;
 }
 
-/**
- * Parse a single RFC 7233 `bytes=start-end` header.
- * Returns null if no Range header was provided, `"invalid"` when unsatisfiable.
- */
+// Parse a single RFC 7233 `bytes=start-end` header.
 export function parseByteRange(
   rangeHeader: string | undefined,
   totalSize: number,

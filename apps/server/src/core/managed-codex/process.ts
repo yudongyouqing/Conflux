@@ -5,15 +5,6 @@ import { resolveLaunchPlan } from "../cli-launch.js";
 import type { ManagedConnection } from "../managed/adapter.js";
 import { ManagedRpcConnection, RpcClosedError, type RpcHandlers, type RpcOptions, type RpcTransport } from "./rpc.js";
 
-/**
- * Process adapter for the managed Codex executor: run the app-server with
- * stdio pipes and wire its stdout into a ManagedRpcConnection. Nothing here
- * knows about threads/turns — lifecycle and protocol only.
- */
-
-// Launch planning (npm cmd shims → node, PATHEXT-aware PATH lookup, comspec
-// wrapping) lives in the shared cli-launch module; re-exported here so
-// existing importers of the codex process adapter keep working.
 export { resolveLaunchPlan } from "../cli-launch.js";
 export type { LaunchPlan } from "../cli-launch.js";
 
@@ -34,20 +25,12 @@ export interface SpawnAppServerOptions {
 export interface AppServerProcess {
   child: ChildProcess;
   conn: ManagedConnection;
-  /** Resolves when the child exits; rejects nothing — check code/signal. */
   exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-  /** Stderr tail (bounded) for diagnostics. */
   stderrTail: () => string;
-  /** Terminate the child and fail all pending RPC. */
   kill: () => void;
 }
 
-/**
- * Spawn the app-server and connect its stdio to a fresh RPC connection.
- * Environment and cwd are inherited EXPLICITLY (no implicit process.env
- * spread here) — callers pass a built env so CONFLUX_HOME and credentials
- * never leak in by accident.
- */
+// Spawn the app-server and connect its stdio to a fresh RPC connection.
 export function spawnAppServer(opts: SpawnAppServerOptions): AppServerProcess {
   const plan = resolveLaunchPlan(opts.executable, opts.args ?? []);
   const child = spawn(plan.command, plan.args, {
@@ -62,8 +45,6 @@ export function spawnAppServer(opts: SpawnAppServerOptions): AppServerProcess {
   const STDERR_CAP = 16 * 1024;
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => {
-    // Keep the newest bytes within the cap; diagnostics only, never logged
-    // verbatim (app-server stderr may contain environment details).
     stderrChunks.push(chunk);
     stderrLen += chunk.length;
     while (stderrLen > STDERR_CAP && stderrChunks.length > 1) {
@@ -88,13 +69,9 @@ export function spawnAppServer(opts: SpawnAppServerOptions): AppServerProcess {
       child.stdin.write(frame);
     },
     close: () => {
-      // Fail-safe teardown of the pipes; the child gets a chance to exit
-      // on its own, then the close handler finalizes.
       try {
         child.stdin?.end();
-      } catch {
-        // already gone
-      }
+      } catch { /* ignore */ }
     },
   };
   const conn: ManagedConnection = opts.createConnection
@@ -106,7 +83,6 @@ export function spawnAppServer(opts: SpawnAppServerOptions): AppServerProcess {
   child.stdout?.on("end", () => conn.handleEnd());
   child.stdout?.on("error", () => conn.handleEnd());
   child.stdin?.on("error", () => {
-    /* EPIPE when the child died first — close handler takes over */
   });
 
   let finalized = false;
@@ -124,8 +100,6 @@ export function spawnAppServer(opts: SpawnAppServerOptions): AppServerProcess {
       "managed codex app-server process exited",
     );
   };
-  // Use "close" (not "exit") so any buffered stdout frames flush through
-  // conn.handleChunk / conn.handleEnd before conn.close tears down RPC.
   child.once("close", finalize);
   child.once("error", (err) => {
     logger.warn({ err: err.message }, "managed codex app-server spawn error");

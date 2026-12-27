@@ -43,15 +43,7 @@ const FEDERATION_EVENT_TYPES = new Set([
   "peer.message",
 ]);
 
-/**
- * Local threads only — remote aggregates are never re-broadcast (no loops).
- * Default export is the ONLINE set (the same verdict every other surface
- * uses), plus explicitly imported sessions: those are curated user content
- * that must survive on peers even while offline (parity with the local
- * curated sidebar). Passive unimported `observed` rows that fail live /
- * scanner verification are never exported. `include_offline` returns full
- * history for browsing endpoints.
- */
+// Local threads only — remote aggregates are never re-broadcast (no loops).
 function localFederationThreads(
   ctx: ServerContext,
   manager: ThreadManager | null,
@@ -60,17 +52,18 @@ function localFederationThreads(
   return listThreads(ctx.db)
     .filter((t) => !t.id.startsWith("remote::"))
     .map((t) => (manager ? manager.decorateThread(t) : t))
-    .filter((t) => opts.includeOffline || computeThreadLive(t, { manager }) || Boolean(t.imported_at));
+    .filter(
+      (t) =>
+        opts.includeOffline ||
+        t.kind === "managed" ||
+        computeThreadLive(t, { manager }) ||
+        Boolean(t.imported_at),
+    );
 }
 
-/**
- * Peer-side cap for `catalog=1` archive browsing: a remote console may list
- * every CLI session on this disk, but the response stays bounded so a huge
- * archive cannot stall the peer (local browsing keeps its own limits).
- */
 const FEDERATION_ARCHIVE_PEER_LIMIT = 500;
 
-/** Strict import-body validation shared by both federation archive-import routes. */
+// Strict import-body validation shared by both federation archive-import routes.
 function validateArchiveImportBody(
   body: { external_session_id?: unknown; runtime?: unknown } | undefined,
 ): { ok: true; runtime: RuntimeId; externalSessionId: string } | { ok: false; message: string } {
@@ -100,16 +93,10 @@ export function registerFederationRoutes(
     if (rejected) return rejected;
   });
 
-  // Derived liveness means "went offline" is only observable after the TTL:
-  // this sweep publishes online/offline transitions on the serving side so
-  // connected peers converge without waiting for their own reconnect.
   const stopPresenceSweep = startPresenceSweep(db, manager);
   app.addHook("onClose", async () => stopPresenceSweep());
 
   app.get("/api/federation/info", async (_req, reply) => {
-    // The node card advertises the live verdict only: explicitly imported
-    // sessions stay exported via /api/federation/threads for browsing, but an
-    // offline import must not inflate this machine's live-session count.
     const liveThreads = localFederationThreads(ctx, manager).filter((t) =>
       computeThreadLive(t, { manager }),
     );
@@ -159,10 +146,6 @@ export function registerFederationRoutes(
     if (!verdict.allowed) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: verdict.reason ?? "远程操作不被允许" });
     }
-    // Remote command execution is gated behind the shared secret even from
-    // loopback: the local UI calls /threads/:id/terminal/exec directly, so
-    // anything arriving here crossed a host boundary. Enforced on the serving
-    // peer, so older consoles cannot bypass it either.
     if (
       requiresFederationSecret(req.method, rest) &&
       !getFederationSettings(db).federation_secret.trim()
@@ -212,9 +195,6 @@ export function registerFederationRoutes(
   app.get<{ Querystring: { include_offline?: string } }>(
     "/api/federation/threads",
     async (req, reply) => {
-      // Seq is read BEFORE the thread list: any event landing in between
-      // carries a higher id and safely overlays this snapshot on the
-      // receiving side.
       const seq = getLiveEventSeq();
       return reply.send({
         seq,
@@ -242,9 +222,6 @@ export function registerFederationRoutes(
     },
   );
 
-  // Peer-side archive browsing & import: same contract as the local
-  // /threads/archive endpoints, exposed to admitted federation peers so a
-  // remote console can curate sessions that live on this machine.
   app.get<{
     Querystring: {
       q?: string;
@@ -257,11 +234,11 @@ export function registerFederationRoutes(
     };
   }>("/api/federation/archive", async (req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    if (!coordinator) return reply.send({ sessions: [] });
+    if (!coordinator) return reply.send({ sessions: [], has_more: false });
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const days = req.query.days ? Number(req.query.days) : undefined;
     const includeRecent = req.query.include_recent === "1" || req.query.include_recent === "true";
-    const sessions = coordinator.searchArchivedSessions(
+    const result = await coordinator.searchArchivedSessionsPage(
       req.query.q ?? "",
       req.query.runtime,
       Number.isFinite(limit) ? limit : 50,
@@ -272,7 +249,11 @@ export function registerFederationRoutes(
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
-    return reply.send({ sessions: sessions.slice(0, FEDERATION_ARCHIVE_PEER_LIMIT) });
+    const sessions = result.sessions.slice(0, FEDERATION_ARCHIVE_PEER_LIMIT);
+    return reply.send({
+      sessions,
+      has_more: result.has_more || result.sessions.length > sessions.length,
+    });
   });
 
   app.post<{
@@ -286,7 +267,7 @@ export function registerFederationRoutes(
     if (!validated.ok) {
       return reply.code(400).send({ code: "BAD_REQUEST", message: validated.message });
     }
-    const thread = coordinator.importArchivedSession({
+    const thread = await coordinator.importArchivedSession({
       runtime: validated.runtime,
       external_session_id: validated.externalSessionId,
       ensure_project: Boolean(req.body?.ensure_project),
@@ -327,8 +308,6 @@ export function registerFederationRoutes(
     };
     const writeEvent = (ev: { id: number; type: string; thread_id?: string | null }) => {
       if (closed || reply.raw.writableEnded) return;
-      // Only local-thread events leave this node; aggregated remote threads
-      // would otherwise bounce between peers forever.
       if (!FEDERATION_EVENT_TYPES.has(ev.type)) return;
       if (ev.thread_id && ev.thread_id.startsWith("remote::")) return;
       try {
@@ -443,13 +422,6 @@ export function registerFederationRoutes(
     },
   );
 
-  // ---- Local-side federation settings & discovery controls ----
-  // These mutate machine-local config / drive the local aggregator, so they
-  // are restricted to loopback callers (the desktop UI on this machine).
-
-  // Topology disclosure: node base URLs / hostnames / connection states /
-  // secret existence are local-console-only, matching the sibling workspace
-  // route below so the whole /federation/* console API stays loopback-only.
   app.get("/federation/nodes", async (req, reply) => {
     const denied = rejectNonLoopback(req, reply, "仅允许本机查看联邦节点");
     if (denied) return denied;
@@ -474,8 +446,6 @@ export function registerFederationRoutes(
     return reply.send(workspace);
   });
 
-  // Loopback console proxies onto the peer's archive endpoints: browsing and
-  // importing sessions that live on the selected remote computer.
   app.get<{ Params: { nodeId: string } }>("/federation/nodes/:nodeId/archive", async (req, reply) => {
     if (!isLoopbackAddress(req.socket.remoteAddress ?? "")) {
       return reply.code(403).send({ code: "FORBIDDEN", message: "仅允许本机读取远程节点会话归档" });
@@ -490,7 +460,7 @@ export function registerFederationRoutes(
     if (!res.ok) {
       return reply.code(res.status).send({ code: "REMOTE_ARCHIVE_FAILED", message: res.message });
     }
-    return reply.send({ sessions: res.sessions });
+    return reply.send({ sessions: res.sessions, has_more: res.has_more });
   });
 
   app.post<{
@@ -533,8 +503,6 @@ export function registerFederationRoutes(
         message: "manual_peers 仅允许合法的 http:// 或 https:// 地址",
       });
     }
-    // Header values are ASCII-only; a non-ASCII secret would fail every probe
-    // with a cryptic transport error, so reject it up front.
     if (
       req.body?.federation_secret !== undefined &&
       !/^[\x21-\x7e]{0,128}$/.test(req.body.federation_secret)
@@ -546,14 +514,11 @@ export function registerFederationRoutes(
     }
     const settings = saveFederationSettings(db, {
       ...(req.body?.manual_peers !== undefined ? { manual_peers: req.body.manual_peers } : {}),
-      // undefined keeps the stored secret; "" clears it.
       ...(req.body?.federation_secret !== undefined
         ? { federation_secret: req.body.federation_secret }
         : {}),
       ...(req.body?.auto_discovery !== undefined ? { auto_discovery: req.body.auto_discovery } : {}),
     });
-    // Peer list changes take effect immediately: re-probe and drop removed
-    // manual peers instead of waiting for the next polling round.
     getFederationAggregator(db)?.refreshDiscovery();
     return reply.send({ settings: toWireFederationSettings(settings) });
   });
@@ -569,16 +534,12 @@ export function registerFederationRoutes(
     const denied = rejectNonLoopback(req, reply, "仅允许本机测试联邦连通性");
     if (denied) return denied;
     const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "");
-    // SSRF guard: probe targets are restricted to loopback / LAN / Tailnet
-    // addresses so a crafted body can never make us fetch public URLs.
     if (!baseUrl || !assertPrivatePeerUrl(baseUrl)) {
       return reply.code(400).send({
         code: "BAD_REQUEST",
         message: "base_url 仅允许本机 / 内网 / Tailscale 网段的 http(s) 地址",
       });
     }
-    // Measure an authenticated round-trip against the peer's info endpoint; a
-    // 403 here means the shared secret mismatched, anything else is transport.
     const startedAt = performance.now();
     try {
       const secret = getFederationSettings(db).federation_secret;

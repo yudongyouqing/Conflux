@@ -18,17 +18,10 @@ import { logger } from "../../log.js";
 import { isValidRuntime, listThreadEvents } from "../threads/store.js";
 import { parserForRuntime, readTranscript } from "./transcript-reader.js";
 
-/** Cap bytes indexed per single sync call so gigantic legacy transcripts never block the loop. */
 const MAX_SYNC_BYTES_PER_PASS = 4 * 1024 * 1024;
-/** Cap stored text per entry so giant base64/log dumps never bloat SQLite. */
 const MAX_INDEXED_TEXT_CHARS = 8_000;
 const MAX_INDEXED_TOOL_INPUT_CHARS = 2_000;
-/** Max unindexed external threads lazily warmed on a cold cross-session search. */
 const MAX_LAZY_WARM_THREADS = 24;
-/**
- * Dismissed/archived threads stay hidden from cross-session search exactly like
- * list endpoints; searching their text must never resurrect a hidden session.
- */
 const VISIBLE_THREAD_SQL = "t.dismissed_at IS NULL AND t.archived = 0";
 
 interface IndexStateRow {
@@ -145,8 +138,6 @@ function readRangeLines(
       }
       lineStart = i + 1;
     }
-    // If we reached EOF and there is no trailing newline, keep cursor before partial line
-    // unless the whole file fit in one complete record without newline.
     const nextOffset = start + lineStart;
     return { lines, nextOffset, fileSize };
   } finally {
@@ -154,12 +145,7 @@ function readRangeLines(
   }
 }
 
-/**
- * Incrementally index an external JSONL transcript into SQLite (`transcript_entries`
- * + `transcript_entries_fts`). Unchanged files cost one `statSync` + PK lookup.
- * Rotated/truncated files reset cleanly; oversized files advance from their recent
- * tail window up to `MAX_SYNC_BYTES_PER_PASS`.
- */
+// Incrementally index an external JSONL transcript into SQLite (`transcript_entries`
 export function syncThreadTranscriptIndex(
   db: DB,
   input: { thread_id: string; runtime: RuntimeId; transcript_path: string | null },
@@ -195,8 +181,6 @@ export function syncThreadTranscriptIndex(
   const maxBytes = opts.maxBytes ?? MAX_SYNC_BYTES_PER_PASS;
   let startOffset = needsReset ? 0 : existing.indexed_offset;
   if (needsReset && st.size > maxBytes) {
-    // For huge pre-existing files, align cleanly to the first newline inside the
-    // most recent `maxBytes` window so indexing stays bounded and responsive.
     startOffset = st.size - maxBytes;
     const probe = readRangeLines(input.transcript_path, startOffset, 64 * 1024);
     if (probe.lines.length > 0) {
@@ -282,10 +266,7 @@ function hasCjk(s: string): boolean {
   return /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(s);
 }
 
-/**
- * Cross-session full-text search spanning both indexed external JSONL
- * transcripts (SQLite FTS5 + CJK substring fallback) and managed `thread_events`.
- */
+// Cross-session full-text search spanning both indexed external JSONL
 export function searchTranscripts(
   db: DB,
   rawQuery: string,
@@ -295,7 +276,6 @@ export function searchTranscripts(
   const limit = Math.max(1, Math.min(opts.limit ?? 30, 100));
   if (!query) return { query: "", hits: [] };
 
-  // Lazily index recently active external threads that have not been indexed yet.
   if (opts.warmUnindexed !== false) {
     if (opts.threadId) {
       const target = getIndexStmts(db).getVisibleWarmTarget.get(opts.threadId) as
@@ -309,7 +289,6 @@ export function searchTranscripts(
             transcript_path: target.transcript_path,
           });
         } catch (err) {
-          // One unreadable/locked transcript must never 500 the whole search.
           logger.warn({ err, threadId: target.id }, "transcript lazy warm skipped");
         }
       }
@@ -356,7 +335,6 @@ export function searchTranscripts(
     raw_offset: number;
   }
 
-  // 1. Primary path: SQLite FTS5 prefix/token search (millisecond lookup).
   const ftsExpr = buildFtsQuery(query);
   if (ftsExpr && !hasCjk(query)) {
     try {
@@ -392,15 +370,12 @@ export function searchTranscripts(
         });
       }
     } catch (err) {
-      // Malformed FTS syntax falls through cleanly to LIKE fallback below;
-      // anything that does not look like an FTS syntax problem gets logged.
       if (!(err instanceof SqliteError) || !/fts5|syntax|match/i.test(err.message)) {
         logger.warn({ err, query }, "transcript FTS search failed; falling back to LIKE");
       }
     }
   }
 
-  // 2. Substring fallback for CJK queries or remaining slots.
   if (hits.length < limit) {
     const remaining = limit - hits.length;
     const likePattern = `%${query.replace(/[%_\\]/g, "\\$&")}%`;
@@ -436,7 +411,6 @@ export function searchTranscripts(
     }
   }
 
-  // 3. Also search managed `thread_events` so managed threads are first-class in search.
   if (hits.length < limit) {
     const remaining = limit - hits.length;
     const likePattern = `%${query.replace(/[%_\\]/g, "\\$&")}%`;
@@ -506,7 +480,7 @@ export function searchTranscripts(
   return { query, hits };
 }
 
-/** Convert managed `ThreadEvent`s into the shared `CanonicalSessionEvent` shape. */
+// Convert managed `ThreadEvent`s into the shared `CanonicalSessionEvent` shape.
 export function managedEventsToCanonical(events: ThreadEvent[]): CanonicalSessionEvent[] {
   const out: CanonicalSessionEvent[] = [];
   for (const ev of events) {
@@ -598,7 +572,7 @@ export function managedEventsToCanonical(events: ThreadEvent[]): CanonicalSessio
   return out;
 }
 
-/** Convert external `TranscriptItem`s into the shared `CanonicalSessionEvent` shape. */
+// Convert external `TranscriptItem`s into the shared `CanonicalSessionEvent` shape.
 export function transcriptItemsToCanonical(items: TranscriptItem[]): CanonicalSessionEvent[] {
   return items.map((it) => ({
     id: it.id,
@@ -614,10 +588,7 @@ export function transcriptItemsToCanonical(items: TranscriptItem[]): CanonicalSe
   }));
 }
 
-/**
- * Render any managed or external thread into clean, token-efficient Markdown
- * suitable for cross-agent handoff, PR notes, or archiving.
- */
+// Render any managed or external thread into clean, token-efficient Markdown
 export function exportThreadAsMarkdown(
   db: DB,
   thread: AgentThread,

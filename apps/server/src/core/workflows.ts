@@ -63,7 +63,7 @@ interface WorkflowStepRow {
   completed_at: string | null;
 }
 
-/** Validate DAG step definitions and reject cycles via Kahn's topological sort. */
+// Validate DAG step definitions and reject cycles via Kahn's topological sort.
 export function validateWorkflowSteps(rawSteps: WorkflowStepDefinition[]): WorkflowStepDefinition[] {
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
     throw Object.assign(new Error("workflow must define at least one step"), { statusCode: 400 });
@@ -192,7 +192,7 @@ function toStepState(row: WorkflowStepRow): WorkflowStepState {
   };
 }
 
-/** Decode a step's persisted JSON Schema; malformed rows read as "unset". */
+// Decode a step's persisted JSON Schema; malformed rows read as "unset".
 function parseStepOutputSchema(raw: string | null | undefined): Record<string, unknown> | null {
   if (!raw) return null;
   try {
@@ -205,10 +205,7 @@ function parseStepOutputSchema(raw: string | null | undefined): Record<string, u
   }
 }
 
-/**
- * Validate an agent step's optional structured-output schema: a plain JSON
- * object bounded to 32 KB serialized. Non-agent steps never carry one.
- */
+// Validate an agent step's optional structured-output schema: a plain JSON
 function sanitizeStepOutputSchema(
   stepKey: string,
   kind: WorkflowStepKind,
@@ -460,10 +457,6 @@ function renderStepPrompt(
   return parts.join("\n");
 }
 
-/**
- * Temporary per-step snapshot of a target thread's prior `output_schema_json`
- * so a structured-output workflow step never permanently poisons that thread.
- */
 const savedStepOutputSchemas = new Map<
   number,
   { threadId: string; prevSchemaJson: string | null }
@@ -479,9 +472,7 @@ function restoreStepOutputSchema(db: DB, stepId: number): void {
       nowIso(),
       saved.threadId,
     );
-  } catch {
-    // target thread may have been deleted
-  }
+  } catch { /* ignore */ }
 }
 
 export async function advanceWorkflowRun(db: DB, runId: number): Promise<WorkflowRun | null> {
@@ -532,15 +523,11 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
   }).immediate();
 
   for (const step of toDispatch) {
-    // A tool step's recursive advance may already have dispatched sibling
-    // steps captured in this batch; only steps still `ready` get dispatched.
     const current = db
       .prepare(`SELECT status FROM workflow_steps WHERE id = ?`)
       .get(step.id) as { status: string } | undefined;
     if (!current || current.status !== "ready") continue;
     if (step.kind === "tool") {
-      // Deterministic tool steps run inline and recursively advance the DAG
-      // once their output/error lands, so downstream steps unblock immediately.
       await runWorkflowToolStep(db, run, step, run.steps);
       continue;
     }
@@ -552,8 +539,6 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
     }
     const prompt = renderStepPrompt(db, run, step, run.steps);
     try {
-      // A structured-output step temporarily pins its schema on the target
-      // thread and restores the previous schema once the step finishes/fails.
       if (step.output_schema && step.kind === "agent") {
         const prevRow = db
           .prepare(`SELECT output_schema_json FROM agent_threads WHERE id = ?`)
@@ -653,17 +638,12 @@ function publishStepEvent(run: WorkflowRun, step: WorkflowStepState, status: str
   });
 }
 
-/** Escape a raw string for safe embedding inside a JSON template literal. */
+// Escape a raw string for safe embedding inside a JSON template literal.
 function escapeJsonText(value: string): string {
   return JSON.stringify(value).slice(1, -1);
 }
 
-/**
- * Interpolate `{{input}}` and `{{steps.<key>.output}}` inside one tool step's
- * JSON input template. Substituted text is JSON-escaped so quoted placeholders
- * always stay parseable; whole-value placeholders must be numeric/boolean text
- * to embed unquoted.
- */
+// Interpolate `{{input}}` and `{{steps.<key>.output}}` inside one tool step's
 export function interpolateToolInputJson(
   template: string,
   run: Pick<WorkflowRun, "input">,
@@ -677,14 +657,14 @@ export function interpolateToolInputJson(
   return out;
 }
 
-/** Resolve the workdir tool steps execute against (project root of the run). */
+// Resolve the workdir tool steps execute against (project root of the run).
 function resolveWorkflowWorkdir(db: DB, run: Pick<WorkflowRun, "project_id">): string | null {
   if (run.project_id === null) return null;
   const project = getProject(db, run.project_id);
   return project?.root_path ?? null;
 }
 
-/** Execute one deterministic tool step through the ToolRegistry gateway. */
+// Execute one deterministic tool step through the ToolRegistry gateway.
 async function runWorkflowToolStep(
   db: DB,
   run: WorkflowRun,
@@ -744,7 +724,6 @@ async function runWorkflowToolStep(
     `UPDATE workflow_steps SET status = ?, output = ?, error = ?, completed_at = ? WHERE id = ?`,
   ).run(error === null ? "done" : "failed", output, error, nowIso(), step.id);
   publishStepEvent(run, step, error === null ? "done" : "failed");
-  // Downstream steps unblock immediately after the tool outcome lands.
   await advanceWorkflowRun(db, run.id);
 }
 
@@ -791,15 +770,11 @@ export async function completeWorkflowStep(
     | WorkflowStepRow
     | undefined;
   if (!row) throw Object.assign(new Error("workflow step not found"), { statusCode: 404 });
-  // Terminal steps are immutable: a late/duplicate completion must never
-  // rewrite an already-settled outcome or corrupt the run state.
   if (row.status === "done" || row.status === "failed" || row.status === "skipped") {
     throw Object.assign(new Error(`step is already terminal (status=${row.status})`), {
       statusCode: 409,
     });
   }
-  // human_gate outcomes are human decisions only: completing one through the
-  // agent-facing completion endpoint would bypass the approval flow (audit F7-05).
   if (row.kind === "human_gate" || row.status === "waiting_human") {
     throw Object.assign(
       new Error(
@@ -866,8 +841,6 @@ export function installWorkflowHooks(): void {
   workflowHookInstalled = true;
   onThreadTurnFinalized(({ db, messageId, state, finalText, errorCode, structuredOutput }) => {
     if (!db.open || !messageId) return;
-    // A turn that returned structured output (JSON Schema mode) is the step's
-    // authoritative result: the schema-conformant object, not the prose.
     let output: string | null = finalText;
     if (state === "completed" && structuredOutput !== null && structuredOutput !== undefined) {
       try {

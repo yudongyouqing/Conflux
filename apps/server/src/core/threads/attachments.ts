@@ -23,26 +23,11 @@ import {
 } from "@conflux/shared";
 import type { TurnAttachment } from "../managed/adapter.js";
 
-/**
- * Prompt image attachments: strict validation, on-disk persistence and safe
- * path resolution. Files live under `<dataDir>/attachments/<threadId>/` with
- * random UUID names, so nothing a client sends ever reaches the filesystem
- * as a path. Every read re-confines the resolved real path to that directory.
- */
-
-/** One maximum-size image as base64 plus JSON overhead; the upload route's body limit. */
 export const ATTACHMENT_UPLOAD_BODY_LIMIT =
   Math.ceil(PROMPT_ATTACHMENT_MAX_BYTES / 3) * 4 + 64 * 1024;
-/**
- * How long an upload that never became part of a message is kept before it is
- * garbage-collected. Generous enough for a user who attaches an image and
- * keeps editing for a while, short enough that abandoned uploads cannot pile up.
- */
 export const ATTACHMENT_UNREFERENCED_TTL_MS = 24 * 3600 * 1000;
-/** Refuse to follow a symlink at the last path component (0 where the platform lacks the flag). */
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
-/** Accepted image types with the on-disk extension each one is stored under. */
 const IMAGE_TYPES: ReadonlyArray<readonly [ext: string, mime: PromptAttachmentMimeType]> = [
   ["png", "image/png"],
   ["jpg", "image/jpeg"],
@@ -54,7 +39,6 @@ const MIME_BY_EXT = new Map(IMAGE_TYPES);
 
 const FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Thread ids become a single directory name: no separators, no `.`/`..`, bounded length. */
 const THREAD_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,/;
 const MAX_NAME_LENGTH = 120;
@@ -67,12 +51,10 @@ export function isPromptAttachmentMimeType(v: unknown): v is PromptAttachmentMim
   return typeof v === "string" && EXT_BY_MIME.has(v as PromptAttachmentMimeType);
 }
 
-/** Display name only: control characters and path separators are dropped, never used on disk. */
+// Display name only: control characters and path separators are dropped, never used on disk.
 export function sanitizeAttachmentName(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const cleaned = raw
-    // Control characters, bidi overrides and zero-width marks can all disguise
-    // a file name in the UI; separators keep the name from looking like a path.
     // eslint-disable-next-line no-control-regex -- stripping control characters is the point of this sanitize
     .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\\/]/g, "_")
     .replace(/\s+/g, " ")
@@ -82,7 +64,7 @@ export function sanitizeAttachmentName(raw: unknown): string {
   return cleaned;
 }
 
-/** Identify an image by its magic bytes; anything else (HTML, SVG, polyglots) is rejected. */
+// Identify an image by its magic bytes; anything else (HTML, SVG, polyglots) is rejected.
 export function detectImageMime(buf: Buffer): PromptAttachmentMimeType | null {
   if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
     return "image/png";
@@ -99,11 +81,7 @@ export function detectImageMime(buf: Buffer): PromptAttachmentMimeType | null {
   return null;
 }
 
-/**
- * Strict base64 decode. Node's decoder silently skips invalid characters, so
- * the alphabet and padding are verified by linear scans first (no backtracking
- * regex over multi-megabyte input).
- */
+// Strict base64 decode. Node's decoder silently skips invalid characters, so
 export function decodeBase64Strict(raw: string): Buffer | null {
   if (raw.length === 0 || raw.length % 4 !== 0) return null;
   if (/[^A-Za-z0-9+/=]/.test(raw)) return null;
@@ -115,7 +93,6 @@ export function decodeBase64Strict(raw: string): Buffer | null {
   return Buffer.from(raw, "base64");
 }
 
-/** An attachment as stored on disk: the type is authoritative because it was read from the file. */
 export interface StoredAttachment {
   type: "image";
   id: string;
@@ -135,7 +112,7 @@ function assertThreadId(threadId: string): void {
   }
 }
 
-/** True when `child` is a direct, real child of `parent` (both already resolved). */
+// True when `child` is a direct, real child of `parent` (both already resolved).
 function isDirectChild(parentReal: string, childReal: string): boolean {
   const rel = relative(parentReal, childReal);
   return rel.length > 0 && !rel.startsWith("..") && !rel.includes("/") && !rel.includes("\\") && !/^[A-Za-z]:/.test(rel);
@@ -150,11 +127,7 @@ export function attachmentUrl(threadId: string, file: string): string {
   return `/threads/${encodeURIComponent(threadId)}/attachments/${file}`;
 }
 
-/**
- * Validate one inbound attachment and write it to disk. Throws an Error with
- * `statusCode` 400/413 on any violation; nothing is written unless the bytes
- * decode to an image of exactly the declared type within the size limit.
- */
+// Validate one inbound attachment and write it to disk. Throws an Error with
 export function persistAttachment(
   dataDir: string,
   threadId: string,
@@ -174,7 +147,6 @@ export function persistAttachment(
     if (dataUrl[1] !== raw.mime_type) throw badRequest("图片数据与声明类型不一致");
     data = data.slice(dataUrl[0].length);
   }
-  // Length of the base64 form of a maximum-size image (4 characters per 3 bytes).
   const maxEncoded = Math.ceil(PROMPT_ATTACHMENT_MAX_BYTES / 3) * 4;
   if (data.length > maxEncoded) {
     throw badRequest("单张图片不能超过 10MB");
@@ -184,7 +156,6 @@ export function persistAttachment(
   if (bytes.length > PROMPT_ATTACHMENT_MAX_BYTES) {
     throw badRequest("单张图片不能超过 10MB");
   }
-  // Trust the bytes, not the label: a file must actually be the image type it claims.
   const detected = detectImageMime(bytes);
   if (detected !== raw.mime_type) throw badRequest("图片内容与声明类型不符");
 
@@ -208,11 +179,7 @@ export function persistAttachment(
   };
 }
 
-/**
- * Validate the `attachments` array of a prompt and persist every inline image.
- * Entries without inline data must reference an image already stored for this
- * thread (an earlier upload); the type is read back from disk, not the client.
- */
+// Validate the `attachments` array of a prompt and persist every inline image.
 export function persistPromptAttachments(
   dataDir: string,
   threadId: string,
@@ -224,8 +191,6 @@ export function persistPromptAttachments(
     throw badRequest(`每条消息最多附带 ${PROMPT_ATTACHMENT_MAX_COUNT} 张图片`);
   }
   const out: PromptAttachment[] = [];
-  // Images written by this call are unreferenced until the run's user event
-  // exists; if a later entry is rejected they are removed again right away.
   const writtenHere: string[] = [];
   try {
     for (const raw of input) {
@@ -250,7 +215,7 @@ export function persistPromptAttachments(
   return out;
 }
 
-/** Remove one stored image by its generated file name. Never follows or resolves anything else. */
+// Remove one stored image by its generated file name. Never follows or resolves anything else.
 function deleteStoredFile(dataDir: string, threadId: string, file: string): boolean {
   if (!THREAD_ID_RE.test(threadId) || !FILE_RE.test(file)) return false;
   try {
@@ -261,7 +226,6 @@ function deleteStoredFile(dataDir: string, threadId: string, file: string): bool
     if (!isDirectChild(rootReal, dirReal)) return false;
     const full = join(dirReal, file);
     const stat = lstatSync(full);
-    // Only a regular file that really lives in this directory is ever removed.
     if (!stat.isFile() || !isDirectChild(dirReal, realpathSync(full))) return false;
     rmSync(full, { force: true });
     return true;
@@ -270,11 +234,7 @@ function deleteStoredFile(dataDir: string, threadId: string, file: string): bool
   }
 }
 
-/**
- * Delete an upload that never became part of a message. `isReferenced` decides
- * whether a file name is cited by a timeline event; a referenced image is
- * history and is kept.
- */
+// Delete an upload that never became part of a message. `isReferenced` decides
 export function deleteUnreferencedAttachment(
   dataDir: string,
   threadId: string,
@@ -285,11 +245,7 @@ export function deleteUnreferencedAttachment(
   return deleteStoredFile(dataDir, threadId, file);
 }
 
-/**
- * Garbage-collect uploads that never became part of a message once they are
- * older than the grace period. Only UUID-named regular files directly inside
- * the thread's directory are considered, so nothing else on disk is touched.
- */
+// Garbage-collect uploads that never became part of a message once they are
 export function pruneUnreferencedAttachments(
   dataDir: string,
   threadId: string,
@@ -321,18 +277,12 @@ export function pruneUnreferencedAttachments(
       if (isReferenced(entry)) continue;
       rmSync(full, { force: true });
       removed += 1;
-    } catch {
-      // unreadable entry: leave it alone
-    }
+    } catch { /* ignore */ }
   }
   return removed;
 }
 
-/**
- * Resolve a reference to an already-stored image. The UUID stem comes from the
- * client but the extension, type and size all come from disk, and the file
- * must be a regular (non-symlink) file directly inside the thread's directory.
- */
+// Resolve a reference to an already-stored image. The UUID stem comes from the
 export function resolveStoredAttachment(
   dataDir: string,
   threadId: string,
@@ -358,7 +308,6 @@ export function resolveStoredAttachment(
     try {
       const stat = lstatSync(candidate);
       if (!stat.isFile() || stat.size > PROMPT_ATTACHMENT_MAX_BYTES || stat.size === 0) continue;
-      // Belt and braces: the real path must still be the direct child checked above.
       if (!isDirectChild(dirReal, realpathSync(candidate))) continue;
       return {
         type: "image",
@@ -368,18 +317,12 @@ export function resolveStoredAttachment(
         url: attachmentUrl(threadId, file),
         size_bytes: stat.size,
       };
-    } catch {
-      // missing candidate extension: try the next one
-    }
+    } catch { /* ignore */ }
   }
   return null;
 }
 
-/**
- * Turn stored attachment metadata into runtime inputs with trusted absolute
- * paths. Re-validates each file so a deleted or tampered image fails the turn
- * up front instead of leaking into a runtime prompt.
- */
+// Turn stored attachment metadata into runtime inputs with trusted absolute
 export function toTurnAttachments(
   dataDir: string,
   threadId: string,
@@ -399,11 +342,10 @@ export function toTurnAttachments(
   });
 }
 
-/** Read a validated attachment for delivery to a runtime (re-checking the size cap on the open fd, never following a symlink). */
+// Read a validated attachment for delivery to a runtime (re-checking the size cap on the open fd, n...
 export function readAttachmentBase64(att: TurnAttachment): string {
   let fd: number | null = null;
   try {
-    // O_NOFOLLOW is 0 on Windows, so explicitly reject symlinks via lstatSync first.
     const lstat = lstatSync(att.path);
     if (lstat.isSymbolicLink() || !lstat.isFile()) {
       throw badRequest("附件不存在或已失效，请重新上传");
@@ -421,18 +363,12 @@ export function readAttachmentBase64(att: TurnAttachment): string {
     if (fd !== null) {
       try {
         closeSync(fd);
-      } catch {
-        // ignore close errors
-      }
+      } catch { /* ignore */ }
     }
   }
 }
 
-/**
- * Resolve a request's `:file` segment to a readable image inside the thread's
- * directory. Returns null for anything that is not a UUID-named image directly
- * under `<dataDir>/attachments/<threadId>/` (traversal, symlinks, other types).
- */
+// Resolve a request's `:file` segment to a readable image inside the thread's
 export function resolveAttachmentFile(
   dataDir: string,
   threadId: string,
@@ -461,7 +397,7 @@ export function resolveAttachmentFile(
   }
 }
 
-/** Remove every stored image of a thread. Unknown ids are ignored, never resolved. */
+// Remove every stored image of a thread. Unknown ids are ignored, never resolved.
 export function deleteThreadAttachments(dataDir: string | null, threadId: string): void {
   if (!dataDir || !THREAD_ID_RE.test(threadId)) return;
   try {
@@ -469,7 +405,5 @@ export function deleteThreadAttachments(dataDir: string | null, threadId: string
     const rootReal = realpathSync(attachmentsRoot(dataDir));
     if (!isDirectChild(rootReal, realpathSync(dir))) return;
     rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // nothing stored for this thread
-  }
+  } catch { /* ignore */ }
 }

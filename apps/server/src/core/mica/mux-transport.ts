@@ -110,10 +110,7 @@ function filterMuxEnv(env?: Record<string, string>): Record<string, string> {
   return out;
 }
 
-/**
- * Lightweight socket reachability probe used when an explicit mux socket path
- * is configured via options or environment variable.
- */
+// Lightweight socket reachability probe used when an explicit mux socket path
 export function probeMuxSocketReachable(
   endpoint: string,
   timeoutMs = PROBE_CONNECT_TIMEOUT_MS,
@@ -136,11 +133,7 @@ export function probeMuxSocketReachable(
   });
 }
 
-/**
- * Read-only control-plane endpoint discovery (`mica mux endpoint --json`).
- * Never spawns `mica-mux`. Returns null when the installed binary does not
- * speak the v2 mux protocol so callers can fall back to the legacy CLI.
- */
+// Read-only control-plane endpoint discovery (`mica mux endpoint --json`).
 export async function probeMicaMuxEndpoint(
   runner: MicaRunner,
   opts: { endpointOverride?: string | null } = {},
@@ -184,10 +177,7 @@ export async function probeMicaMuxEndpoint(
   };
 }
 
-/**
- * Explicit write-path daemon launcher (`mica mux start --daemon`).
- * Waits until the control socket becomes reachable or the deadline expires.
- */
+// Explicit write-path daemon launcher (`mica mux start --daemon`).
 export async function ensureMicaMuxDaemon(
   runner: MicaRunner,
   endpoint: string,
@@ -224,7 +214,7 @@ const KNOWN_WATCH_EVENTS = new Set<MicaWatchEventType>([
   "resync_required",
 ]);
 
-/** Normalize a v2 push frame (`{ event, seq, ts, data }`) to `MicaWatchEvent`. */
+// Normalize a v2 push frame (`{ event, seq, ts, data }`) to `MicaWatchEvent`.
 export function normalizeMuxEventFrame(frame: MicaMuxPushFrame): MicaWatchEvent | null {
   if (!KNOWN_WATCH_EVENTS.has(frame.event as MicaWatchEventType)) return null;
   const data = frame.data ?? {};
@@ -292,10 +282,6 @@ export interface MicaMuxConnectionOptions {
   onClose?: (err?: Error) => void;
 }
 
-/**
- * Full-duplex persistent NDJSON JSON-RPC connection to `mica-mux`.
- * Owns request/response multiplexing, handshake metadata, and async event routing.
- */
 export class MicaMuxConnection {
   readonly endpoint: string;
   private readonly socket: Socket;
@@ -425,8 +411,6 @@ export class MicaMuxConnection {
       }
     });
   }
-
-  // ---- Typed RPC helpers matching mica-mux protocol ----
 
   listDomains(): Promise<MicaDomainInfo[]> {
     return this.request<MicaDomainInfo[]>("domain.list", {}, MICA_TIMEOUTS.list);
@@ -592,7 +576,6 @@ export class MicaMuxConnection {
       return;
     }
 
-    // Response frame carries `id`.
     if (typeof parsed.id === "number") {
       const pending = this.pending.get(parsed.id);
       if (!pending) return;
@@ -613,7 +596,6 @@ export class MicaMuxConnection {
       return;
     }
 
-    // Async push event frame carries `event` + `seq`.
     if (typeof parsed.event === "string") {
       const seq = typeof parsed.seq === "number" ? parsed.seq : 0;
       const ts = typeof parsed.ts === "number" ? parsed.ts : Date.now();

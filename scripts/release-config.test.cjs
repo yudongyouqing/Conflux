@@ -100,12 +100,15 @@ test("desktop updater plugin is configured with pubkey, endpoint, and passive Wi
   assert.match(conf.app.security.csp, /media-src 'self' blob: http:\/\/127\.0\.0\.1:\* http:\/\/localhost:\*/);
 });
 
-test("updater artifacts are signed at bundle time and capabilities grant updater + process", () => {
+test("updater artifacts are signed at bundle time and capabilities stay minimal", () => {
   const bundle = JSON.parse(read("apps/desktop-tauri/src-tauri/tauri.bundle.conf.json"));
   assert.equal(bundle.bundle.createUpdaterArtifacts, true);
   const caps = JSON.parse(read("apps/desktop-tauri/src-tauri/capabilities/default.json"));
-  assert.ok(caps.permissions.includes("updater:default"), "updater:default permission");
-  assert.ok(caps.permissions.includes("process:default"), "process:default permission");
+  // The webview never imports @tauri-apps/plugin-process / plugin-updater
+  // (everything goes through the Rust-mediated confluxDesktop commands), so
+  // their default permissions must NOT be granted to remote origins.
+  assert.ok(!caps.permissions.includes("updater:default"), "updater:default must stay ungranted");
+  assert.ok(!caps.permissions.includes("process:default"), "process:default must stay ungranted");
   assert.ok(caps.permissions.includes("allow-conflux-commands"), "allow-conflux-commands app ACL permission");
   const appPerms = JSON.parse(read("apps/desktop-tauri/src-tauri/permissions/conflux-commands.json"));
   const allowed = appPerms.permission?.find((p) => p.identifier === "allow-conflux-commands")?.commands?.allow ?? [];

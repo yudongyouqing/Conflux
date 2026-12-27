@@ -1,14 +1,9 @@
 import pino from "pino";
 
-/**
- * MCP stdio servers MUST NOT write to stdout (stdout is the protocol channel).
- * Everything goes to stderr through pino. CLI/HTTP modes inherit the same sink
- * by default for consistency, but HTTP/CLI may swap in a different destination.
- */
 const dest =
   process.env.CONFLUX_LOG_FILE && process.env.CONFLUX_LOG_FILE.length > 0
     ? pino.destination(process.env.CONFLUX_LOG_FILE)
-    : pino.destination(2); // fd 2 = stderr
+    : pino.destination(2);
 
 export const logger = pino(
   {
@@ -20,7 +15,7 @@ export const logger = pino(
   dest,
 );
 
-/** Reconfigure level at runtime (used by CLI flags). */
+// Reconfigure level at runtime (used by CLI flags).
 export function setLogLevel(level: string): void {
   logger.level = level;
 }

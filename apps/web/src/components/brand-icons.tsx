@@ -1,7 +1,3 @@
-/**
- * Brand and runtime glyphs. Antigravity uses its full-color brand mark.
- */
-
 export function ConfluxLogo({ size = 18, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -39,7 +35,6 @@ export function OpenAIIcon({ size = 14, className }: { size?: number; className?
 }
 
 export function AntigravityIcon({ size = 14, className }: { size?: number; className?: string }) {
-  // Source: https://antigravity.google/assets/image/antigravity-logo.png
   return <img src="/antigravity.png" width={size} height={size} className={className} alt="" />;
 }
 
@@ -86,6 +81,7 @@ export function runtimeDisplayLabel(runtime: string, sourceVariant?: string | nu
   if (runtime === "antigravity") {
     if (sourceVariant === "antigravity-ide") return "AGY IDE";
     if (sourceVariant === "antigravity-cli") return "AGY CLI";
+    if (sourceVariant === "antigravity-app") return "AGY App";
     return "Antigravity";
   }
   if (runtime === "acp") return "自定义 ACP";

@@ -94,7 +94,7 @@ test("stopThread settles the linked message and room task instead of leaving the
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "StopProj" });
+    const proj = await createProject(db, { root_path: dir, name: "StopProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-stoppable",
@@ -154,7 +154,7 @@ test("handleChildDeath settles the linked message and room task on unexpected pr
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "CrashProj" });
+    const proj = await createProject(db, { root_path: dir, name: "CrashProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-crashy",
@@ -216,7 +216,7 @@ test("pump submission failure settles the linked message and room task (#592 F2-
     },
   });
   try {
-    const proj = createProject(db, { root_path: dir, name: "SubmitFailProj" });
+    const proj = await createProject(db, { root_path: dir, name: "SubmitFailProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-submit-fail",
@@ -264,7 +264,7 @@ test("summonRoomAgent rejects blank prompts (400) and fails the room task when d
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "GuardProj" });
+    const proj = await createProject(db, { root_path: dir, name: "GuardProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-guarded",
@@ -329,7 +329,7 @@ test("hangupCall fails linked room tasks and a later turn completion cannot flip
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "HangupProj" });
+    const proj = await createProject(db, { root_path: dir, name: "HangupProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-hangup",
@@ -381,7 +381,7 @@ test("summonRoomAgent fails the task and cancels the orphaned message when dispa
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db, { failResumeSpawn: true });
   try {
-    const proj = createProject(db, { root_path: dir, name: "OrphanProj" });
+    const proj = await createProject(db, { root_path: dir, name: "OrphanProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-orphan",
@@ -422,7 +422,7 @@ test("broadcastRoom isolates failing members and reports dispatched + failed (#5
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "BroadcastProj" });
+    const proj = await createProject(db, { root_path: dir, name: "BroadcastProj" });
     const healthy = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-healthy",
@@ -495,7 +495,7 @@ test("shutdown settles in-flight linked messages and room tasks (#592 F2-01)", a
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "ShutdownProj" });
+    const proj = await createProject(db, { root_path: dir, name: "ShutdownProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-shutdown",
@@ -542,7 +542,7 @@ test("a late submit failure cannot double-settle a run already interrupted by st
       }),
   });
   try {
-    const proj = createProject(db, { root_path: dir, name: "RaceSettleProj" });
+    const proj = await createProject(db, { root_path: dir, name: "RaceSettleProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-race-settle",
@@ -562,6 +562,11 @@ test("a late submit failure cannot double-settle a run already interrupted by st
       "run parked in submitting",
     );
     assert.ok(gatedRun.message_id !== null, "dispatch links the message before submission");
+    // The pre-turn Git checkpoint now awaits real subprocesses while the run
+    // already shows as 'submitting': wait until the gated startTurn is armed
+    // so the stop below races the parked submission, not the checkpoint (the
+    // mid-checkpoint stop path has its own dedicated regression test).
+    await waitFor(() => (rejectStartTurn ? true : undefined), "startTurn gate armed");
 
     // The stop settles the run as interrupted; the still-pending startTurn
     // then rejects and its pump-catch settlement must be a guarded no-op
@@ -593,7 +598,7 @@ test("stopThread settles a run parked in waiting_approval (#592 F2-01)", async (
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "ApprovalProj" });
+    const proj = await createProject(db, { root_path: dir, name: "ApprovalProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-approval",
@@ -638,7 +643,7 @@ test("stopThread does not clobber a thread auto-resumed by enqueuePrompt during 
   const { dir, cleanup: cleanupGit } = makeGitProject();
   const manager = makeTestManager(db);
   try {
-    const proj = createProject(db, { root_path: dir, name: "RaceProj" });
+    const proj = await createProject(db, { root_path: dir, name: "RaceProj" });
     const t = await manager.createAndStartThread({
       project_id: proj.id,
       name: "agy-racey",

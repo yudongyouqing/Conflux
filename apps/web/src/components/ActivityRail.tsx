@@ -20,10 +20,8 @@ interface ActivityRailProps {
   sidebarCollapsed: boolean;
   onSelectScreen: (screen: MainScreen) => void;
   onOpenCommandPalette?: () => void;
-  /** Legacy call-history launcher kept optional for older embedders; the rail no longer renders it. */
   onOpenHistory?: () => void;
   onOpenConnect: () => void;
-  /** Theme switching moved into Settings -> 外观; prop kept optional for backwards compatibility. */
   onToggleTheme?: () => void;
   onToggleSidebar: () => void;
 }
@@ -75,7 +73,6 @@ export const ActivityRail = memo(function ActivityRail({
         <ConfluxLogo size={18} />
       </button>
 
-      {/* Merged Workspace + Sidebar Toggle with contextual icon cross-fade */}
       <button
         type="button"
         data-testid="rail-workspace-btn"

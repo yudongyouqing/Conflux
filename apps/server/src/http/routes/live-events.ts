@@ -5,10 +5,7 @@ import {
   type LiveEventFilter,
 } from "../../core/event-bus.js";
 
-/**
- * Unified SSE live event stream (`/live/events`) with Last-Event-ID replay and
- * immediate header flush so browsers and fetch clients connect without stalling.
- */
+// Unified SSE live event stream (`/live/events`) with Last-Event-ID replay and
 export function registerLiveEventsRoutes(app: FastifyInstance): void {
   app.get<{
     Querystring: {

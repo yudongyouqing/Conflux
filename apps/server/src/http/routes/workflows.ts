@@ -52,8 +52,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
       steps: WorkflowStepDefinition[];
     };
   }>("/workflows", async (req, reply) => {
-    // Authoring workflows is a human console action: loopback only, or a
-    // remote caller holding the federation shared secret (audit F7-01).
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
     const workflow = await write(() => createWorkflow(db, req.body));
@@ -61,7 +59,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
   });
 
   app.delete<{ Params: { id: string } }>("/workflows/:id", async (req, reply) => {
-    // Deleting a definition carries the same authoring authority as creating it.
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
     const ok = await write(() => deleteWorkflow(db, resourceId(req.params.id)));
@@ -73,8 +70,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
     Params: { id: string };
     Body: { input?: string; project_id?: number | null; room_id?: number | null };
   }>("/workflows/:id/runs", async (req, reply) => {
-    // Kicking off a run drives agent prompts with human authority: same
-    // console-only admission as authoring the workflow itself.
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
     const run = await startWorkflowRun(db, resourceId(req.params.id), {
@@ -105,7 +100,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
   });
 
   app.post<{ Params: { runId: string } }>("/workflow-runs/:runId/cancel", async (req, reply) => {
-    // Cancelling a run settles steps sitting on human gates: a console decision.
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
     const run = await write(() => cancelWorkflowRun(db, resourceId(req.params.runId)));
@@ -120,8 +114,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
     if (requireSession(req) !== WEB_CONSOLE_ID) {
       return sendHttpError(reply, 403, "human_gate approvals are answered by the user console only");
     }
-    // A spoofed console header must not answer gates either: the decision is
-    // machine-local, or a remote caller holding the federation shared secret.
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
     const run = await approveHumanGate(db, resourceId(req.params.stepId), {
@@ -162,8 +154,6 @@ export function registerWorkflowRoutes(app: FastifyInstance, ctx: ServerContext)
     if (!req.body?.to_thread) {
       return sendHttpError(reply, 400, "to_thread is required");
     }
-    // A console-initiated handoff delivers its prompt with human authority
-    // (guardrail-exempt): same admission rules as console-placed calls.
     if (isConsoleImpersonation(explicitSessionId(req), req.body?.from_thread)) {
       return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 发起交接");
     }

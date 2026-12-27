@@ -6,36 +6,29 @@ import type {
   WorkspaceSkinStyle,
 } from "@conflux/shared";
 
-/** 可注入的主题根：真实 HTMLElement 或测试用的结构化替身 */
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
-/** 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
- *  纸面底色供桌面端同步原生窗口 Frame-0 底色；纯浏览器环境没有该桥，静默跳过 */
+// 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
 function syncNativeChrome(mode: "dark" | "light", bgHex?: string): void {
   const bridge = (globalThis as { confluxDesktop?: { setNativeTheme?: (mode: string, bg?: string | null) => void } })
     .confluxDesktop;
   bridge?.setNativeTheme?.(mode, bgHex);
 }
 
-/** 启动外观缓存键：首帧预载脚本（public/theme-preload.js）在页面解析前读取 */
 export const BOOT_THEME_KEY = "conflux.boot-theme";
 
-/** 把「明暗 + 纸面底色」落到 localStorage，供下次启动的首帧预载同步取用 */
+// 把「明暗 + 纸面底色」落到 localStorage，供下次启动的首帧预载同步取用
 function persistBootTheme(storage: Storage, mode: "dark" | "light", bg: string): void {
   try {
     storage.setItem(BOOT_THEME_KEY, JSON.stringify({ mode, bg }));
-  } catch {
-    /* storage unavailable */
-  }
+  } catch { /* ignore */ }
 }
 
-/** 启动即按激活色板与外观配置落令牌（幂等）。 */
+// 启动即按激活色板与外观配置落令牌（幂等）。
 export function installTheme(win: Window = window): () => void {
   refreshTokenApplication(win.localStorage, win.document.documentElement);
   applyWorkspaceAppearance(loadWorkspaceAppearance(win.localStorage), win.document.documentElement);
   return () => {};
 }
-
-// ---- 自定义主题：令牌色板可导入/可切换 -------------------------------------
 
 export interface ThemeColors {
   ink: string;
@@ -54,14 +47,12 @@ const COLOR_KEYS = [
 ] as const;
 type ColorKey = (typeof COLOR_KEYS)[number];
 
-/** CSS 变量名映射（:root 里以 rgb 通道三元组存放，支持 α 修饰符） */
 const CSS_VAR: Record<ColorKey, string> = {
   ink: "--tk-ink",
   paper: "--tk-paper", surface: "--tk-surface",
   line: "--tk-line", lineStrong: "--tk-line-strong",
   accent: "--tk-accent", accentDeep: "--tk-accent-deep", accentSoft: "--tk-accent-soft",
 };
-
 
 export function hexToChannels(hex: string): string | null {
   const m = HEX.exec(hex.trim());
@@ -79,8 +70,7 @@ function relativeLuminance(hex: string): number {
   return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
 }
 
-/** Use one legible foreground through both the normal and hover button states.
- * Derived at application time so imported palettes keep their eight-key format. */
+// Use one legible foreground through both the normal and hover button states.
 function accentForeground(colors: ThemeColors): string {
   const backgrounds = [colors.accent, colors.accentDeep].map(relativeLuminance);
   const score = (foreground: string) => {
@@ -93,7 +83,7 @@ function accentForeground(colors: ThemeColors): string {
   return score("#ffffff") >= score("#0d121c") ? "255 255 255" : "13 18 28";
 }
 
-/** 全部 8 个必需键都是合法 hex 才通过；legacy 键忽略，多退少补不猜默认值 */
+// 全部 8 个必需键都是合法 hex 才通过；legacy 键忽略，多退少补不猜默认值
 export function normalizeThemeColors(value: unknown): ThemeColors | null {
   if (!value || typeof value !== "object") return null;
   const src = value as Record<string, unknown>;
@@ -119,7 +109,7 @@ function mixHexToChannels(hexA: string, hexB: string, weightB: number): string |
   return `${r} ${g} ${bl}`;
 }
 
-/** 把色板写入 CSS 变量；null = 清除覆盖，回到 :root 默认 */
+// 把色板写入 CSS 变量；null = 清除覆盖，回到 :root 默认
 export function applyThemeColors(root: StyleTarget = document.documentElement, colors: ThemeColors | null): void {
   for (const key of COLOR_KEYS) {
     const varName = CSS_VAR[key];
@@ -132,9 +122,6 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
   }
   if (colors) {
     const dark = isDarkPaper(colors);
-    // Derive rail & elevated surface directly from the active palette so custom
-    // themes (e.g. 森林树冠, 海洋深处, 终端蓝黑) tint the rail, floating composer,
-    // user bubbles, and pill controls coherently instead of falling back to neutral gray.
     const rail = dark
       ? mixHexToChannels(colors.paper, "#000000", 0.18)
       : mixHexToChannels(colors.paper, colors.line, 0.38);
@@ -151,11 +138,9 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
     root.style.removeProperty("--tk-elev");
     root.style.removeProperty("--tk-on-accent");
   }
-  // Clear the temporary Frame-0 preload inline background once full CSS tokens are active.
   root.style.removeProperty("background-color");
 }
 
-// 内置预设：默认采用暖炭黑深色与浅色黑白单色主操作体系
 export const BUILTIN_THEMES: CustomTheme[] = [
   { name: "暗黑（默认）", colors: { ink: "#eeeef2", paper: "#17171b", surface: "#1f1f24", line: "#2e2e36", lineStrong: "#40404c", accent: "#f4f4f8", accentDeep: "#ffffff", accentSoft: "#2f2f38" } },
   { name: "浅色", colors: { ink: "#121216", paper: "#f9f9fb", surface: "#ffffff", line: "#eaebf0", lineStrong: "#d6d8e0", accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2" } },
@@ -166,7 +151,7 @@ export const BUILTIN_THEMES: CustomTheme[] = [
   { name: "终端蓝黑", colors: { ink: "#eceff5", paper: "#0b0d12", surface: "#12151e", line: "#1f2432", lineStrong: "#2f374a", accent: "#7e8cff", accentDeep: "#6978ff", accentSoft: "#1b203a" } },
 ];
 
-/** 纸面色亮度判定：paper 偏暗即视为深色主题（决定 data-theme 联动） */
+// 纸面色亮度判定：paper 偏暗即视为深色主题（决定 data-theme 联动）
 function isDarkPaper(colors: ThemeColors): boolean {
   const channels = hexToChannels(colors.paper);
   if (!channels) return false;
@@ -197,17 +182,13 @@ export function saveCustomTheme(theme: CustomTheme, storage: Storage = window.lo
   const rest = listCustomThemes(storage).filter((t) => t.name !== theme.name);
   try {
     storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify([...rest, theme]));
-  } catch {
-    /* quota exceeded or private mode */
-  }
+  } catch { /* ignore */ }
 }
 
 export function deleteCustomTheme(name: string, storage: Storage = window.localStorage): void {
   try {
     storage.setItem(CUSTOM_THEMES_KEY, JSON.stringify(listCustomThemes(storage).filter((t) => t.name !== name)));
-  } catch {
-    /* storage unavailable */
-  }
+  } catch { /* ignore */ }
 }
 
 export function getActiveCustomThemeName(storage: Storage = window.localStorage): string | null {
@@ -218,12 +199,11 @@ export function getActiveCustomThemeName(storage: Storage = window.localStorage)
   }
 }
 
-/** Temporarily suppress CSS transitions during a theme swap so colors change cleanly in 1 frame. */
+// Temporarily suppress CSS transitions during a theme swap so colors change cleanly in 1 frame.
 function suppressThemeTransitions(root: StyleTarget): void {
   const el = root as unknown as { classList?: DOMTokenList };
   if (!el.classList || typeof window === "undefined") return;
   el.classList.add("cfx-theme-switching");
-  // Force a style flush before restoring transitions on the next animation frame.
   void (typeof document !== "undefined" && document.documentElement?.offsetHeight);
   if (typeof window.requestAnimationFrame === "function") {
     window.requestAnimationFrame(() => {
@@ -236,9 +216,7 @@ function suppressThemeTransitions(root: StyleTarget): void {
   }
 }
 
-/** 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
- *  深色色板会联动 data-theme（原生控件 color-scheme 跟随）。
- *  显式选择内置/自定义主题会同时退出插件主题（卸载插件 CSS）。 */
+// 激活某个主题（写偏好并立即应用）；null 回到默认汇流蓝。
 export function setActiveCustomTheme(name: string | null, storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
   suppressThemeTransitions(root);
   clearActivePluginTheme(storage);
@@ -247,9 +225,7 @@ export function setActiveCustomTheme(name: string | null, storage: Storage = win
     if (!theme) return;
     try {
       storage.setItem(ACTIVE_CUSTOM_THEME_KEY, name);
-    } catch {
-      /* still apply in-memory for this session */
-    }
+    } catch { /* ignore */ }
     const mode = isDarkPaper(theme.colors) ? "dark" : "light";
     root.dataset.theme = mode;
     persistBootTheme(storage, mode, theme.colors.paper);
@@ -259,24 +235,16 @@ export function setActiveCustomTheme(name: string | null, storage: Storage = win
   }
   try {
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
-  } catch {
-    /* ignore */
-  }
+  } catch { /* ignore */ }
   refreshTokenApplication(storage, root);
 }
 
-/** 启动时恢复上次激活的自定义主题（无则保持 :root 默认） */
+// 启动时恢复上次激活的自定义主题（无则保持 :root 默认）
 export function applySavedCustomTheme(storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
   refreshTokenApplication(storage, root);
 }
 
-/**
- * 令牌应用的唯一入口：色板是明暗的唯一真相源。
- * - 激活深色色板 → 内联令牌 + data-theme=dark（原生控件跟随）
- * - 激活浅色色板 → 内联令牌 + data-theme=light
- * - 无激活色板 → 清内联走默认深色（暗黑（默认））；旧 conflux.theme 偏好不再读取
- * 同时把启动外观（明暗 + 纸面底色）写入 conflux.boot-theme，供下次启动首帧预载取用。
- */
+// 令牌应用的唯一入口：色板是明暗的唯一真相源。
 export function refreshTokenApplication(storage: Storage = window.localStorage, root: StyleTarget = document.documentElement): void {
   const name = getActiveCustomThemeName(storage);
   const theme = name === null || name === BUILTIN_THEMES[0].name
@@ -296,15 +264,10 @@ export function refreshTokenApplication(storage: Storage = window.localStorage, 
   applyThemeColors(root, null);
 }
 
-// ---- 插件主题：8 键色板 + 可选 styles.css 挂载 / 安全模式恢复 ----------------
-
-/** 插件自定义 CSS 的唯一挂载点（data-conflux-plugin-theme 记录来源主题） */
 export const PLUGIN_THEME_CSS_ID = "conflux-plugin-theme-css";
 
-/** 当前激活的插件主题 id 持久化键（仅存 id，主题数据每次从服务端拉取校验） */
 export const ACTIVE_PLUGIN_THEME_KEY = "conflux.active-plugin-theme";
 
-/** 与服务端 ResolvedPluginTheme 结构兼容的输入（不引入反向依赖） */
 export interface PluginThemeInput {
   id: string;
   label?: string;
@@ -313,14 +276,13 @@ export interface PluginThemeInput {
   css?: string | null;
 }
 
-/** 可注入的 DOM 文档（测试用 JSDOM 替身） */
 type PluginDoc = { createElement: (tag: string) => HTMLElement; getElementById: (id: string) => HTMLElement | null; head: HTMLElement };
 
 function pluginDoc(): PluginDoc {
   return document;
 }
 
-/** 立即卸载插件主题 CSS（若挂载过）；不改动色板与偏好 */
+// 立即卸载插件主题 CSS（若挂载过）；不改动色板与偏好
 export function clearPluginThemeCss(doc: PluginDoc = pluginDoc()): void {
   const el = doc.getElementById(PLUGIN_THEME_CSS_ID);
   if (el) el.remove();
@@ -335,7 +297,7 @@ function mountPluginThemeCss(themeId: string, css: string, doc: PluginDoc): void
   doc.head.appendChild(style);
 }
 
-/** 读取持久化的激活插件主题 id（无则 null） */
+// 读取持久化的激活插件主题 id（无则 null）
 export function getActivePluginThemeId(storage: Storage = window.localStorage): string | null {
   try {
     return storage.getItem(ACTIVE_PLUGIN_THEME_KEY);
@@ -344,7 +306,7 @@ export function getActivePluginThemeId(storage: Storage = window.localStorage): 
   }
 }
 
-/** 应用一个插件主题：8 键色板 + 挂载安全 CSS；保留 Frame-0 预载与原生 chrome 同步 */
+// 应用一个插件主题：8 键色板 + 挂载安全 CSS；保留 Frame-0 预载与原生 chrome 同步
 export function applyPluginTheme(
   theme: PluginThemeInput,
   storage: Storage = window.localStorage,
@@ -355,9 +317,7 @@ export function applyPluginTheme(
   try {
     storage.setItem(ACTIVE_PLUGIN_THEME_KEY, theme.id);
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
-  } catch {
-    /* still apply in-memory for this session */
-  }
+  } catch { /* ignore */ }
   const mode = theme.appearance === "light" ? "light" : "dark";
   root.dataset.theme = mode;
   persistBootTheme(storage, mode, theme.colors.paper);
@@ -370,7 +330,7 @@ export function applyPluginTheme(
   }
 }
 
-/** 退出插件主题（卸载 CSS、清除持久化 id），回到内置主题应用逻辑 */
+// 退出插件主题（卸载 CSS、清除持久化 id），回到内置主题应用逻辑
 export function setActivePluginTheme(
   theme: PluginThemeInput | null,
   storage: Storage = window.localStorage,
@@ -388,18 +348,13 @@ export function setActivePluginTheme(
 function clearActivePluginTheme(storage: Storage, doc?: PluginDoc): void {
   try {
     storage.removeItem(ACTIVE_PLUGIN_THEME_KEY);
-  } catch {
-    /* ignore */
-  }
+  } catch { /* ignore */ }
   if (doc || typeof document !== "undefined") {
     clearPluginThemeCss(doc ?? document);
   }
 }
 
-/**
- * 安全模式：一键卸载插件 CSS 并恢复内置默认主题（暗黑）。
- * 同时清空插件主题与自定义主题偏好，保证回到已知可用状态。
- */
+// 安全模式：一键卸载插件 CSS 并恢复内置默认主题（暗黑）。
 export function resetThemeSafeMode(
   storage: Storage = window.localStorage,
   root: StyleTarget = document.documentElement,
@@ -410,18 +365,13 @@ export function resetThemeSafeMode(
     storage.removeItem(ACTIVE_PLUGIN_THEME_KEY);
     storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
     storage.removeItem(WORKSPACE_APPEARANCE_KEY);
-  } catch {
-    /* ignore */
-  }
+  } catch { /* ignore */ }
   refreshTokenApplication(storage, root);
   applyWorkspaceAppearance(DEFAULT_WORKSPACE_APPEARANCE, root);
   emitWorkspaceAppearanceChanged(DEFAULT_WORKSPACE_APPEARANCE);
 }
 
-/**
- * 启动/刷新时对账：持久化的插件主题 id 若仍存在于（且来自启用插件的）
- * 服务端主题列表则重新应用，否则优雅回退并清除残留偏好。
- */
+// 启动/刷新时对账：持久化的插件主题 id 若仍存在于（且来自启用插件的）
 export function reconcilePersistedPluginTheme(
   themes: PluginThemeInput[],
   storage: Storage = window.localStorage,
@@ -438,8 +388,6 @@ export function reconcilePersistedPluginTheme(
   applyPluginTheme(found, storage, root, doc);
   return found;
 }
-
-// ---- 工作区表层皮肤与媒体背景配置（仅存轻量偏好，二进制媒体由服务端托管） ----
 
 export const WORKSPACE_APPEARANCE_KEY = "conflux.workspace-appearance";
 export const APPEARANCE_CHANGED_EVENT = "conflux:appearance-changed";
@@ -554,9 +502,7 @@ export function saveWorkspaceAppearance(
   const normalized = normalizeWorkspaceAppearance(config);
   try {
     storage.setItem(WORKSPACE_APPEARANCE_KEY, JSON.stringify(normalized));
-  } catch {
-    /* storage unavailable */
-  }
+  } catch { /* ignore */ }
   applyWorkspaceAppearance(normalized, root);
   emitWorkspaceAppearanceChanged(normalized);
   return normalized;

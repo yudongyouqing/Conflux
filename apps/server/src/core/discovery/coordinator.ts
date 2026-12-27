@@ -16,7 +16,7 @@ import { logger } from "../../log.js";
 import { getSetting, resolveRuntimeExecutable, setSetting } from "../runtime-env.js";
 import { buildOriginalDirectoryWakePlan } from "../hooks.js";
 import { isGitRepo, normalizePathKey } from "../git-worktree.js";
-import { ensureProjectForDir, listProjects } from "../projects.js";
+import { ensureProjectForDir, inspectGitRepoFast, isNoiseProjectDir, listProjects } from "../projects.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { getThreadManager, type ThreadManager } from "../threads/executor.js";
 import {
@@ -37,17 +37,22 @@ import { createCodexScanner } from "./codex-scanner.js";
 import { createCodexProcessProbe, type CodexProcessProbe } from "./codex-process-probe.js";
 import { createAgyScanner } from "./agy-scanner.js";
 import { readTranscript } from "./transcript-reader.js";
-import { isPidAlive, type DiscoveredSession, type RuntimeSessionScanner } from "./types.js";
+import {
+  isPidAlive,
+  MAX_CATALOG_RESULTS,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
+  yieldEventLoop,
+  type DiscoveredSession,
+  type RuntimeSessionScanner,
+} from "./types.js";
 
 const HOST = hostname() || "localhost";
 const DEFAULT_POLL_INTERVAL_MS = 3000;
 const WATCH_DEBOUNCE_MS = 400;
 const ARCHIVE_WINDOW_MS = 24 * 3600 * 1000;
-/** How long a thread stays "subscribed" for transcript tailing after last access. */
 const ACTIVE_THREAD_TTL_MS = 5 * 60 * 1000;
-/** Per-thread cooldown so unbound sessions running outside Mica do not spin OS queries. */
 const PANE_MATCH_COOLDOWN_MS = 60_000;
-/** Short TTL for negative/archived transcript existence checks during thread decoration. */
 const TRANSCRIPT_EXISTS_TTL_MS = 10_000;
 const TRANSCRIPT_EXISTS_MAX_ENTRIES = 2000;
 const DEFAULT_EXTERNAL_LIVE_TTL_MS = 120_000;
@@ -55,36 +60,17 @@ const MAX_HEARTBEAT_THROTTLE_MS = 30_000;
 const TAKEOVER_SETTING_KEY = "takeover_mode";
 
 export interface DiscoveryOptions {
-  /**
-   * Discovery reads the user's real CLI home directories, so it stays opt-in:
-   * the CLI `serve` entry enables it explicitly while unit tests (which must
-   * never touch the developer's live `~/.claude` etc.) keep it disabled.
-   */
   enabled: boolean;
   pollIntervalMs: number;
   claudeHome: string;
   codexHome: string;
   agyHomes: Array<{ root: string; variant: string }>;
   archiveWindowMs: number;
-  /** Test hook: pin the resume executable per runtime instead of resolving settings. */
   execOverrides?: Partial<Record<RuntimeId, string>>;
-  /** Owning ThreadManager for this server instance (avoids global singleton clobbering). */
   threadManager?: ThreadManager | null;
-  /**
-   * Opt-in hook-free Mica pane auto-matching for discovered local sessions.
-   * Disabled by default so unit tests never shell out to the host Mica binary
-   * or OS process table unless `paneMatcherDeps` is injected explicitly.
-   */
   enableMicaAutoMatch?: boolean;
-  /** Injectable deps for hook-free Mica pane auto-matching (used by tests). */
   paneMatcherDeps?: PaneMatcherDeps | null;
-  /**
-   * Opt-in OS process probing for runtimes without PID files (Codex CLI).
-   * Disabled by default so unit tests never inspect host processes unless
-   * `codexProcessProbe` is injected explicitly.
-   */
   enableProcessProbe?: boolean;
-  /** Injectable Codex process probe (used by tests). */
   codexProcessProbe?: CodexProcessProbe | null;
 }
 
@@ -119,29 +105,19 @@ function heartbeatThrottleMs(): number {
 function isRelevantWatchFilename(filename: string | Buffer | null | undefined): boolean {
   if (!filename) return true;
   const name = String(filename).replace(/\\/g, "/");
-  // Ignore noisy subagent sidechains, temp/log files, and SQLite journals.
   if (name.includes("/subagents/")) return false;
   if (/\.(log|tmp|bak|swp|wal|shm|db-wal|db-shm|pb|pbtxt)$/i.test(name)) return false;
   return true;
 }
 
-function yieldEventLoop(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
 type LockThreadInput = Pick<AgentThread, "id" | "kind" | "origin" | "state" | "host" | "runtime" | "external_session_id">;
 
-/**
- * True when an Antigravity thread originates from the IDE/Desktop brain root
- * (`~/.gemini/antigravity`) rather than `~/.gemini/antigravity-cli`.
- * Top-level `agy --resume` only indexes `antigravity-cli` conversations, so
- * in-place CLI resume cannot open IDE sessions directly.
- */
+// True when an Antigravity thread lacks native agy CLI resume (IDE/App origins)
 export function isAntigravityIdeSession(
   thread: Pick<AgentThread, "runtime" | "source_variant" | "transcript_path">,
 ): boolean {
   if (thread.runtime !== "antigravity") return false;
-  if (thread.source_variant === "antigravity-ide") return true;
+  if (thread.source_variant === "antigravity-ide" || thread.source_variant === "antigravity-app") return true;
   if (thread.source_variant === "antigravity-cli") return false;
   const normalized = (thread.transcript_path ?? "").replace(/\\/g, "/").toLowerCase();
   return normalized.includes("/.gemini/antigravity/brain/");
@@ -200,8 +176,6 @@ export class DiscoveryCoordinator {
         let target = root;
         let recursive = true;
         if (!existsSync(target)) {
-          // Watch the immediate parent non-recursively so creating the target
-          // subdir later invalidates this scanner without watching noisy logs.
           const parent = dirname(root);
           if (!existsSync(parent)) continue;
           target = parent;
@@ -223,15 +197,11 @@ export class DiscoveryCoordinator {
           this.scheduleScan();
         };
         try {
-          // Recursive watching covers nested project/date trees on Windows and
-          // macOS; on platforms without it the periodic poll is the fallback.
           this.watchers.push(watch(target, { recursive }, onChange));
         } catch {
           try {
             this.watchers.push(watch(target, onChange));
-          } catch {
-            // Directory disappeared or watcher unsupported: poll still covers it.
-          }
+          } catch { /* ignore */ }
         }
       }
     }
@@ -246,9 +216,7 @@ export class DiscoveryCoordinator {
     for (const w of this.watchers) {
       try {
         w.close();
-      } catch {
-        // already closed
-      }
+      } catch { /* ignore */ }
     }
     this.watchers = [];
     if (this.pollTimer) {
@@ -271,15 +239,13 @@ export class DiscoveryCoordinator {
     this.transcriptExistsCache.clear();
   }
 
-  /** Stop watchers/timers, await any in-flight scan, and clear cached snapshots before a full DB reset. */
+  // Stop watchers/timers, await any in-flight scan, and clear cached snapshots before a full DB reset.
   async pauseForReset(): Promise<void> {
     this.stop();
     if (this.activeScanPromise) {
       try {
         await this.activeScanPromise;
-      } catch {
-        // ignore in-flight scan error during reset
-      }
+      } catch { /* ignore */ }
     }
     this.sessionsByKey.clear();
     this.threadIdBySessionKey.clear();
@@ -293,7 +259,7 @@ export class DiscoveryCoordinator {
     this.started = false;
   }
 
-  /** Resume discovery on a freshly wiped database. */
+  // Resume discovery on a freshly wiped database.
   resumeAfterReset(): void {
     this.stopped = false;
     this.started = false;
@@ -321,8 +287,6 @@ export class DiscoveryCoordinator {
     this.scanning = true;
     const run = (async () => {
       try {
-      // Watcher-triggered scans only re-run the scanner(s) whose roots changed,
-      // preserving cached sessions for untouched runtimes.
       const dirtySubset =
         trigger.fromWatch && this.dirtyScanners.size > 0
           ? new Set(this.dirtyScanners)
@@ -346,24 +310,16 @@ export class DiscoveryCoordinator {
         } catch (err) {
           logger.warn({ err, runtime: scanner.runtime }, "discovery scan failed");
         }
-        // Yield between runtimes so HTTP/SSE requests are never blocked behind
-        // multi-scanner filesystem bursts.
         if (i + 1 < targetScanners.length) {
           await yieldEventLoop();
         }
       }
       if (this.stopped || !this.db.open) return;
 
-      // Snapshot + reconcile + lock-sync in ONE SQLite transaction so a cold
-      // startup promoting dozens of sessions pays 1 commit instead of 100+.
-      // Live events and pane-match tasks are buffered and dispatched after
-      // commit so subscribers always observe committed DB state.
       const pendingEvents: Array<Parameters<typeof publishLiveEvent>[0]> = [];
       const pendingPaneMatches: Array<{ threadId: string; pid: number | null; cwd: string }> = [];
 
       const reconcileTx = this.db.transaction(() => {
-        // Snapshot all existing external/observed threads in ONE lightweight SQL
-        // query so unchanged sessions incur zero writes and zero N+1 lookups.
         const existingList = listExternalThreadSnapshots(this.db);
         const byId = new Map<string, ExternalThreadSnapshot>();
         const byRuntimeExt = new Map<string, ExternalThreadSnapshot>();
@@ -376,8 +332,6 @@ export class DiscoveryCoordinator {
           byRuntimeId.set(sessionKey(row.runtime, row.id), row);
         }
 
-        // Lazily load registered project roots at most once per scan if any
-        // matched thread lacks a project_id.
         let projectRoots: Array<{ id: number; key: string }> | null = null;
         const matchesRegisteredProject = (workdir: string): boolean => {
           if (!workdir.trim()) return false;
@@ -407,17 +361,9 @@ export class DiscoveryCoordinator {
           if (session.transcript_path) {
             this.transcriptExistsCache.set(session.transcript_path, { exists: true, at: now });
           }
-          // Verified live process or OS-held presence lock is checked BEFORE
-          // the archive window: an idle-but-running session stays online (and
-          // unlocked!) even when its transcript is older than the window.
           const pidVerifiedAlive = isPidAlive(session.pid) || session.presence_live === true;
-          const recent = now - Date.parse(session.last_activity_at) < this.opts.archiveWindowMs;
-          if (!session.lock.locked && !pidVerifiedAlive && !recent) continue;
-
           const existing = byRuntimeExt.get(key) ?? byRuntimeId.get(key) ?? null;
-          // Soft-dismissed sessions stay hidden: passive polling must never
-          // resurrect them. A session that is genuinely running again (lock
-          // held or scanner-verified live process) still refreshes normally.
+          if (!session.lock.locked && !pidVerifiedAlive && !existing?.imported_at) continue;
           if (existing?.dismissed_at && !session.lock.locked && !pidVerifiedAlive) continue;
           this.promoteSession(
             session,
@@ -428,9 +374,6 @@ export class DiscoveryCoordinator {
           );
         }
 
-        // Drop records the scan no longer reports — including locked ones: a
-        // vanished transcript must never hold a stale lock forever. Also clear
-        // stale PIDs on observed rows that no longer report a live owner.
         for (const [key, session] of [...this.sessionsByKey.entries()]) {
           if (scannedRuntimes.has(session.runtime) && !seenKeys.has(key)) {
             this.sessionsByKey.delete(key);
@@ -523,8 +466,6 @@ export class DiscoveryCoordinator {
           workdir: fullThread.workdir,
           external_session_id: fullThread.external_session_id ?? null,
           origin: fullThread.origin ?? "observed",
-          // Passive upserts never touch the tombstone; carry it through from
-          // the pre-scan row so an active dismissed session stays marked.
           dismissed_at: existing?.dismissed_at ?? null,
           imported_at: fullThread.imported_at ?? null,
           transcript_path: fullThread.transcript_path ?? null,
@@ -542,10 +483,6 @@ export class DiscoveryCoordinator {
         snapshot = existing;
       }
 
-      // Scanner-verified process evidence vouches liveness: a locked session
-      // implies a live owning PID, and a bare live PID keeps even long-idle
-      // sessions online. Throttle steady-state refreshes within the heartbeat
-      // TTL so SQLite does not take a write transaction every 3 seconds.
       if (session.lock.locked || ctx.pidVerifiedAlive) {
         const lastHbMs = snapshot.heartbeat_at ? Date.parse(snapshot.heartbeat_at) : NaN;
         if (!Number.isFinite(lastHbMs) || ctx.now - lastHbMs >= ctx.hbThrottle) {
@@ -608,7 +545,7 @@ export class DiscoveryCoordinator {
     this.paneMatchPromises.add(task);
   }
 
-  /** Wait for any in-flight Mica auto-match tasks (used by tests). */
+  // Wait for any in-flight Mica auto-match tasks (used by tests).
   async flushPaneMatches(): Promise<void> {
     if (this.paneMatchPromises.size === 0) return;
     await Promise.allSettled([...this.paneMatchPromises]);
@@ -625,10 +562,7 @@ export class DiscoveryCoordinator {
     return this.sessionsByKey.get(sessionKey(thread.runtime, thread.external_session_id)) ?? null;
   }
 
-  /**
-   * Priority: managed executor turn > local takeover in flight > live scanner
-   * verdict. Pure function over current state — safe to call from decorate.
-   */
+  // Priority: managed executor turn > local takeover in flight > live scanner
   computeEffectiveLock(thread: LockThreadInput): SessionLockState {
     if (
       thread.kind === "managed" &&
@@ -669,7 +603,7 @@ export class DiscoveryCoordinator {
     };
   }
 
-  /** Recompute locks for every known external-ish thread and publish changes. */
+  // Recompute locks for every known external-ish thread and publish changes.
   private syncLockStates(
     preloaded?: Map<string, ExternalThreadSnapshot>,
     pendingEvents?: Array<Parameters<typeof publishLiveEvent>[0]>,
@@ -696,9 +630,6 @@ export class DiscoveryCoordinator {
       const lock = this.computeEffectiveLock(thread);
       const prev = this.lockByThreadId.get(thread.id);
       this.lockByThreadId.set(thread.id, lock);
-      // On first sighting of an already-unlocked, non-running historical thread,
-      // seed the cache silently instead of firing a bogus `lock_released` storm
-      // across hundreds of idle/stopped rows at startup.
       if (!prev && !lock.locked && thread.state !== "running") continue;
       const changed = !prev || prev.locked !== lock.locked || prev.reason !== lock.reason;
       if (!changed) continue;
@@ -734,7 +665,7 @@ export class DiscoveryCoordinator {
     }
   }
 
-  /** Register interest in a thread's transcript tail (HTTP read or takeover). */
+  // Register interest in a thread's transcript tail (HTTP read or takeover).
   markThreadActive(threadId: string, cursor?: number): void {
     this.activeThreadIds.set(threadId, Date.now());
     if (typeof cursor === "number" && Number.isFinite(cursor) && cursor >= 0) {
@@ -748,7 +679,6 @@ export class DiscoveryCoordinator {
   isTranscriptAvailable(thread: AgentThread): boolean {
     const path = thread.transcript_path;
     if (!path) return false;
-    // Live scanner already confirmed the transcript exists on disk.
     const session = this.getSessionForThread(thread);
     if (session?.transcript_path === path) return true;
     const now = Date.now();
@@ -775,8 +705,6 @@ export class DiscoveryCoordinator {
     const now = Date.now();
     for (const [threadId, lastActive] of [...this.activeThreadIds.entries()]) {
       if (now - lastActive > ACTIVE_THREAD_TTL_MS) {
-        // Keep live external CLI sessions subscribed while their process is
-        // still running so open tabs never silently freeze after 5 minutes.
         const thread = this.db.open ? getThread(this.db, threadId) : null;
         const stillLive = Boolean(thread && this.getSessionForThread(thread));
         if (stillLive) {
@@ -803,8 +731,6 @@ export class DiscoveryCoordinator {
     }
     const cursor = this.transcriptCursors.get(threadId);
     if (cursor === undefined || cursor > size) {
-      // First observation (or rotated file): start from the current end so only
-      // future growth streams; history was already served via HTTP.
       this.transcriptCursors.set(threadId, size);
       return;
     }
@@ -829,13 +755,23 @@ export class DiscoveryCoordinator {
     }
   }
 
-  searchArchivedSessions(
+  // Archive search returning the page plus an honest `has_more` flag for
+  async searchArchivedSessionsPage(
     q: string,
     runtime?: string,
     limit = 50,
-    opts: { dir?: string; includeRecent?: boolean; days?: number; catalog?: boolean } = {},
-  ): ArchivedSessionSummary[] {
-    const capped = opts.catalog ? Infinity : Math.max(1, Math.min(limit, 200));
+    opts: {
+      dir?: string;
+      includeRecent?: boolean;
+      days?: number;
+      catalog?: boolean;
+      probeCap?: number;
+      resultCap?: number;
+    } = {},
+  ): Promise<{ sessions: ArchivedSessionSummary[]; has_more: boolean }> {
+    const capped = opts.catalog
+      ? Math.min(sanitizeArchiveCap(opts.resultCap, MAX_CATALOG_RESULTS), MAX_CATALOG_RESULTS)
+      : Math.min(sanitizeArchiveCap(limit, 200), 200);
     const needle = q.trim().toLowerCase();
     const dirFilter = opts.dir?.trim() ? normalizePathKey(resolve(opts.dir.trim())) : null;
     const includeRecent = Boolean(opts.includeRecent);
@@ -846,8 +782,6 @@ export class DiscoveryCoordinator {
     const now = Date.now();
     const existingKeys = new Set<string>();
     for (const snap of listExternalThreadSnapshots(this.db)) {
-      // Soft-dismissed sessions count as not-imported so the archive modal
-      // offers them again — dismissal only hides, it never destroys.
       if (snap.dismissed_at || (snap.origin === "observed" && !snap.imported_at)) continue;
       if (snap.external_session_id) {
         existingKeys.add(sessionKey(snap.runtime, snap.external_session_id));
@@ -877,7 +811,6 @@ export class DiscoveryCoordinator {
     const out: ArchivedSessionSummary[] = [];
     const seen = new Set<string>();
     const consider = (session: DiscoveredSession): void => {
-      // Encoded Claude project directory names are not usable working directories.
       if (opts.catalog && !isAbsolute(session.cwd)) return;
       if (runtime && session.runtime !== runtime) return;
       const ageMs = now - Date.parse(session.last_activity_at);
@@ -892,28 +825,32 @@ export class DiscoveryCoordinator {
       out.push(summarize(session));
     };
 
+    const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
+    const scanLimit = opts.catalog || dirFilter ? Math.max(capped, probeCap) : capped * 2;
+
     for (const session of this.sessionsByKey.values()) consider(session);
+    let scanIncomplete = false;
     for (const scanner of this.scanners) {
       if (runtime && scanner.runtime !== runtime) continue;
       try {
-        // Apply scope, de-duplication and global ordering before taking a page.
-        const scanLimit = opts.catalog || dirFilter ? Infinity : capped * 2;
-        for (const session of scanner.searchArchive(needle, scanLimit)) consider(session);
+        const res = await scanner.searchArchive(needle, scanLimit, { probeCap });
+        if (res.has_more) scanIncomplete = true;
+        for (const session of res.sessions) consider(session);
       } catch (err) {
+        scanIncomplete = true;
         logger.warn({ err, runtime: scanner.runtime }, "archive search failed");
       }
+      await yieldEventLoop();
     }
     out.sort(
       (a, b) => (Date.parse(b.last_activity_at) || 0) - (Date.parse(a.last_activity_at) || 0),
     );
-    return out.slice(0, capped);
+    const sessions = out.slice(0, capped);
+    return { sessions, has_more: out.length > capped || scanIncomplete };
   }
 
-  /**
-   * Collect known local sessions across live memory and scanner archives so
-   * project-directory discovery can surface real candidate repositories.
-   */
-  listKnownLocalSessions(limit = 300): DiscoveredSession[] {
+  // Collect known local sessions across live memory and scanner archives so
+  async listKnownLocalSessions(limit = 300): Promise<DiscoveredSession[]> {
     const out: DiscoveredSession[] = [];
     const seen = new Set<string>();
     const push = (session: DiscoveredSession): void => {
@@ -925,27 +862,32 @@ export class DiscoveryCoordinator {
     for (const session of this.sessionsByKey.values()) push(session);
     for (const scanner of this.scanners) {
       try {
-        for (const session of scanner.searchArchive("", limit)) push(session);
+        const res = await scanner.searchArchive("", limit, {
+          probeCap: Number.POSITIVE_INFINITY,
+        });
+        for (const session of res.sessions) push(session);
       } catch (err) {
         logger.warn({ err, runtime: scanner.runtime }, "candidate session archive scan failed");
       }
+      await yieldEventLoop();
     }
     return out;
   }
 
-  importArchivedSession(input: {
+  async importArchivedSession(input: {
     runtime: RuntimeId;
     external_session_id: string;
     ensure_project?: boolean;
-  }): AgentThread | null {
+  }): Promise<AgentThread | null> {
     const key = sessionKey(input.runtime, input.external_session_id);
     let session = this.sessionsByKey.get(key) ?? null;
     if (!session) {
       for (const scanner of this.scanners) {
         if (scanner.runtime !== input.runtime) continue;
-        const found = scanner
-          .searchArchive(input.external_session_id, 5)
-          .find((s) => s.external_session_id === input.external_session_id);
+        const res = await scanner.searchArchive(input.external_session_id, 5, {
+          probeCap: Number.POSITIVE_INFINITY,
+        });
+        const found = res.sessions.find((s) => s.external_session_id === input.external_session_id);
         if (found) {
           session = found;
           break;
@@ -954,8 +896,11 @@ export class DiscoveryCoordinator {
     }
     if (!session) return null;
     this.sessionsByKey.set(key, session);
-    if (input.ensure_project) {
-      ensureProjectForDir(this.db, session.cwd);
+    if (
+      input.ensure_project &&
+      !isNoiseProjectDir(session.cwd, (await inspectGitRepoFast(session.cwd)).isGit)
+    ) {
+      await ensureProjectForDir(this.db, session.cwd);
     }
     const imported = upsertObservedThread(this.db, {
       runtime: session.runtime,
@@ -966,12 +911,8 @@ export class DiscoveryCoordinator {
       source_variant: session.source_variant,
       pid: session.pid,
       last_seen_at: session.last_activity_at,
-      // Explicit user import: clears any dismiss tombstone and stamps
-      // imported_at so the curated sidebar keeps showing this session.
       explicitImport: true,
     });
-    // Sidebar refresh signal: the curated tree only lists imported sessions,
-    // so the import must echo back to every open console immediately.
     const manager = this.resolveManager();
     publishLiveEvent({
       type: "thread.updated",
@@ -1009,13 +950,7 @@ export class DiscoveryCoordinator {
     return tail ? `\n--- 原会话最近上下文 ---\n${tail}` : "";
   }
 
-  /**
-   * Take over an external session: `worktree_fork` always succeeds (isolated
-   * branch); `resume_wait` refuses with 409 while the unified lock is held and
-   * otherwise resumes the exact original session in its original cwd (or falls
-   * back to an in-directory managed handoff when the variant cannot be resumed
-   * by the CLI, such as `antigravity-ide`).
-   */
+  // Take over an external session: `worktree_fork` always succeeds (isolated
   async takeover(
     threadId: string,
     input: { prompt: string; mode?: "resume_wait" | "worktree_fork" },
@@ -1036,7 +971,7 @@ export class DiscoveryCoordinator {
     const prompt = input.prompt.trim();
 
     if (mode === "worktree_fork") {
-      if (!isGitRepo(thread.workdir)) {
+      if (!(await isGitRepo(thread.workdir))) {
         return {
           ok: false,
           status: 400,
@@ -1072,7 +1007,6 @@ export class DiscoveryCoordinator {
       }
     }
 
-    // resume_wait: never preempt a running turn.
     if (!prompt) {
       return { ok: false, status: 400, reason: "prompt is required for resume_wait takeover" };
     }
@@ -1081,17 +1015,18 @@ export class DiscoveryCoordinator {
       return { ok: false, status: 409, reason: "会话正在运行中，已上锁保护；待本轮结束后重试。", lock };
     }
     if (isAntigravityIdeSession(thread)) {
+      const agyLabel = thread.source_variant === "antigravity-app" ? "Antigravity App" : "Antigravity IDE";
       const manager = this.resolveManager();
       if (!manager) {
         return {
           ok: false,
           status: 503,
-          reason: "Antigravity IDE 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用",
+          reason: `${agyLabel} 会话不支持 agy CLI 原地恢复，且托管执行器暂不可用`,
         };
       }
       const contextSummary = this.readTakeoverContextSummary(thread);
       const handoffPrompt = contextSummary
-        ? `你正在原目录接手 Antigravity IDE 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
+        ? `你正在原目录接手 ${agyLabel} 会话「${thread.name}」的后续任务。${contextSummary}\n\n--- 用户新指令 ---\n${prompt}`
         : prompt;
       try {
         const newThread = await manager.createAndStartThread({
@@ -1107,7 +1042,7 @@ export class DiscoveryCoordinator {
           ok: true,
           mode,
           fallback: "managed_handoff",
-          fallback_reason: `Antigravity IDE 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
+          fallback_reason: `${agyLabel} 会话不支持 CLI 原地恢复，已携上下文切换为托管会话「${newThread.name}」继续执行`,
           thread: newThread,
         };
       } catch (err) {
@@ -1115,7 +1050,7 @@ export class DiscoveryCoordinator {
         return {
           ok: false,
           status: typeof e.statusCode === "number" ? e.statusCode : 500,
-          reason: e.message ?? "Antigravity IDE 托管接管失败",
+          reason: e.message ?? `${agyLabel} 托管接管失败`,
         };
       }
     }
@@ -1157,7 +1092,6 @@ export class DiscoveryCoordinator {
       if (this.stopped || !this.db.open) return;
       this.markThreadActive(threadId);
       this.syncLockStates();
-      // Give the CLI a moment to flush its final transcript records, then push.
       const timer = setTimeout(() => {
         this.pendingTimers.delete(timer);
         this.tailThreadTranscript(threadId);

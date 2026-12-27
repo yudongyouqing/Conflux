@@ -33,11 +33,6 @@ export function publishLiveEvent(input: {
   room_id?: number | null;
   workflow_run_id?: number | null;
   payload: Record<string, unknown>;
-  /**
-   * Transient envelopes (streamed progress frames) reach live subscribers but
-   * skip the replay ring: they are superseded by the next frame or by the
-   * persisted event that follows, and would otherwise evict replayable state.
-   */
   transient?: boolean;
 }): LiveEventEnvelope {
   const envelope: LiveEventEnvelope = {
@@ -62,9 +57,7 @@ export function publishLiveEvent(input: {
     if (!matchesFilter(envelope, entry.filter)) continue;
     try {
       entry.fn(envelope);
-    } catch {
-      // isolate listener failures
-    }
+    } catch { /* ignore */ }
   }
   return envelope;
 }
@@ -76,11 +69,7 @@ export function replayLiveEventsAfter(
   return ringBuffer.filter((ev) => ev.id > afterId && matchesFilter(ev, filter));
 }
 
-/**
- * Latest assigned event id — the process-local ordering anchor. Federation
- * snapshots carry it so receivers can reject events older than the snapshot
- * by sequence, immune to cross-machine clock skew.
- */
+// Latest assigned event id — the process-local ordering anchor. Federation
 export function getLiveEventSeq(): number {
   return nextEventId;
 }

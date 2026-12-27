@@ -174,12 +174,7 @@ export function getRoomTask(db: DB, id: number): RoomTask | null {
   return row ? toRoomTask(row) : null;
 }
 
-/**
- * Two-way Room <-> Workbench summon:
- * Dispatches directly into the executor's full native Agent Thread (preserving all
- * project context & KV prompt cache prefix), creates a linked `room_tasks` row for
- * live status tracking in the room, and posts the final summary back on completion.
- */
+// Two-way Room <-> Workbench summon:
 export async function summonRoomAgent(
   db: DB,
   input: {
@@ -198,7 +193,6 @@ export async function summonRoomAgent(
   const prompt = input.prompt?.trim();
   if (!prompt) throw Object.assign(new Error("prompt is required"), { statusCode: 400 });
 
-  // Ensure executor is a member of this room.
   if (!room.members.includes(executor.id)) {
     joinRoom(db, room.id, executor.id);
   }
@@ -215,8 +209,6 @@ export async function summonRoomAgent(
   );
 
   const framedPrompt = `[房间「${room.name}」任务 #${taskId}]\n${prompt}`;
-  // Watermark so a dispatch that fails after inserting the message can find
-  // exactly its own orphaned row (never an older pending sibling).
   const messageWatermark = (
     db.prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM messages`).get() as {
       max_id: number;
@@ -232,9 +224,6 @@ export async function summonRoomAgent(
       delivery_mode: input.delivery_mode,
     });
   } catch (err) {
-    // The dispatch was refused (DND / cooldown / hop guardrail) or failed
-    // after the message row existed: the task must not linger as pending
-    // forever — fail it with the reason, cancel the orphaned message, rethrow.
     const reason = `任务派发失败：${err instanceof Error ? err.message : String(err)}`;
     reportRoomTaskDone(db, taskId, reason.slice(0, 500), "failed");
     const orphan = db
@@ -257,9 +246,6 @@ export async function summonRoomAgent(
     nowIso(),
     taskId,
   );
-  // A turn that already terminated inside the dispatch await (e.g. an instant
-  // submit failure) finalized before this row was linked to its message, so
-  // the turn-finalized listener missed it: mirror the terminal run state now.
   const finishedRun = db
     .prepare(
       `SELECT state, final_text, error_code FROM thread_runs
@@ -312,8 +298,6 @@ export async function broadcastRoom(
   const dispatched: Array<{ thread_id: string; task_id: number; delivered: boolean }> = [];
   const failed: Array<{ thread_id: string; error: string }> = [];
   for (const tid of targets) {
-    // One DND/offline/cooldown member must not abort the whole broadcast:
-    // its room task already carries the failure — keep dispatching to the rest.
     try {
       const res = await summonRoomAgent(db, {
         room_id: room.id,
@@ -323,8 +307,6 @@ export async function broadcastRoom(
       });
       dispatched.push({ thread_id: tid, task_id: res.task.id, delivered: res.delivered });
     } catch (err) {
-      // Guardrail refusals (DND/cooldown/hop) are expected outcomes; anything
-      // without a statusCode is a real defect and must leave a server log.
       if (typeof (err as { statusCode?: unknown })?.statusCode !== "number") {
         logger.warn({ err, roomId: room.id, threadId: tid }, "broadcast dispatch failed unexpectedly");
       }
@@ -342,8 +324,6 @@ export function reportRoomTaskDone(
 ): RoomTask | null {
   const existing = getRoomTask(db, taskId);
   if (!existing) return null;
-  // Terminal tasks are immutable: a late duplicate completion (or one racing
-  // a manual hangup) must never flip a failed task back to done.
   const res = db
     .prepare(
       `UPDATE room_tasks SET status = ?, summary = ?, updated_at = ?
@@ -369,10 +349,7 @@ export function reportRoomTaskDone(
   return updated;
 }
 
-/**
- * A hung-up call can never complete: fail every non-terminal room task linked
- * to the message so rooms stop showing it as pending/running (audit F7-06).
- */
+// A hung-up call can never complete: fail every non-terminal room task linked
 export function failRoomTasksForMessage(db: DB, messageId: number, summary: string): void {
   const rows = db
     .prepare(`SELECT id FROM room_tasks WHERE message_id = ? AND status IN ('pending', 'running')`)
@@ -384,7 +361,7 @@ export function failRoomTasksForMessage(db: DB, messageId: number, summary: stri
 
 let roomHookInstalled = false;
 
-/** Map a finalized managed run's outcome onto the room task summary & status. */
+// Map a finalized managed run's outcome onto the room task summary & status.
 function summarizeRunOutcome(
   state: string,
   finalText: string | null,
@@ -399,10 +376,7 @@ function summarizeRunOutcome(
   return { summary: `任务失败：${errorCode ?? "unknown"}`, status: "failed" };
 }
 
-/**
- * Connect ThreadManager turn completion back to Room tasks & Room chat stream
- * (two-way Room <-> Workbench synchronization).
- */
+// Connect ThreadManager turn completion back to Room tasks & Room chat stream
 export function installRoomOrchestrationHooks(): void {
   if (roomHookInstalled) return;
   roomHookInstalled = true;

@@ -69,7 +69,7 @@ Verified local runtime metadata mappings:
 ```
 
 Locking contract:
-- **Claude & Antigravity**: When `waitingUserInput === true` and `pidAlive` (or live presence lock) is true, lock stays engaged with `reason: "waiting_user_input"` regardless of `STALE_LOCK_TIMEOUT_MS`. When the user answers (`tool_result` + closed turn) or the process exits (`pidAlive === false`), lock releases immediately.
+- **Claude & Antigravity**: When `waitingUserInput === true` and `pidAlive` (or live presence lock) is true, lock stays engaged with `reason: "waiting_user_input"` regardless of `STALE_LOCK_TIMEOUT_MS`, capped at `WAITING_INPUT_PID_TIMEOUT_MS` (12h) — PID liveness is not identity, and after a CLI crash the OS may reuse the PID for an unrelated long-lived process. Antigravity opaque presence locks (no PID, no exclusive OS handle) use the shorter `WAITING_INPUT_NO_PID_TIMEOUT_MS` (60 min) cap, while an exclusively OS-locked file (EBUSY) is self-expiring hard liveness proof and never ages out. When the user answers (`tool_result` + closed turn) or the process exits (`pidAlive === false`), lock releases immediately.
 - **Codex**:
   - Live matched CLI process (`pid !== null`) + `waitingUserInput`: stays locked indefinitely with `reason: "waiting_user_input"`.
   - Desktop App / IDE without a matched CLI PID (`pid === null`) + `waitingUserInput`: stays locked up to `WAITING_INPUT_NO_PID_TIMEOUT_MS` (60 min) instead of expiring after `CODEX_RECENT_ACTIVITY_MS` (2 min).

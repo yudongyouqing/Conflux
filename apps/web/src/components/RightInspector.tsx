@@ -38,7 +38,6 @@ interface RightInspectorProps {
   onRollbackCheckpoint: (checkpointId: number) => Promise<void>;
   onOpenForkModal: () => void;
   onSelectThread: (threadId: string) => void;
-  /** "stage" renders 100%-wide Conductor stage panes; "sidebar" keeps compact drawer layout. */
   mode?: "stage" | "sidebar";
   activeTab?: InspectorTab;
   onTabChange?: (tab: InspectorTab) => void;
@@ -124,24 +123,19 @@ export function RightInspector({
   const [prResult, setPrResult] = useState<GitCreatePrResult | null>(null);
   const [gitBusy, setGitBusy] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
-  // Two-step confirm for the destructive cleanup; dirty guard set on 409
-  // (count null = dirtiness could not be verified).
   const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [dirtyGuard, setDirtyGuard] = useState<{ count: number | null } | null>(null);
-  // Never carry an armed confirm across a thread switch.
   useEffect(() => {
     setConfirmCleanup(false);
     setDirtyGuard(null);
   }, [thread.id]);
 
-  // Memory composer
   const [memTitle, setMemTitle] = useState("");
   const [memContent, setMemContent] = useState("");
   const [memKind, setMemKind] = useState<ContextKind>("decision");
   const [memPinned, setMemPinned] = useState(true);
   const [memBusy, setMemBusy] = useState(false);
 
-  // Cross-thread handoff form
   const otherThreads = allThreads.filter((t) => t.id !== thread.id);
   const [targetThreadId, setTargetThreadId] = useState(otherThreads[0]?.id ?? "");
   const [handoffTitle, setHandoffTitle] = useState("");
@@ -209,8 +203,6 @@ export function RightInspector({
   };
 
   const handleCleanupWorktree = async (force = false) => {
-    // Disarm the two-step confirm as soon as the action starts; a 409 refusal
-    // re-arms through the dirty-worktree warning instead.
     setConfirmCleanup(false);
     setGitBusy(true);
     setGitError(null);
@@ -232,7 +224,6 @@ export function RightInspector({
     }
   };
 
-  // Destructive worktree cleanup needs a second explicit click (Escape cancels).
   const renderCleanupButton = (idleCls: string, cancelCls: string, confirmCls: string) =>
     confirmCleanup ? (
       <InlineConfirmActions
@@ -738,7 +729,6 @@ export function RightInspector({
     </div>
   );
 
-  // 100%-wide Conductor Stage Mode
   if (isStage) {
     return (
       <div
@@ -747,7 +737,6 @@ export function RightInspector({
       >
         {tab === "git" && (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* Stage Git Toolbar */}
             <div className="shrink-0 space-y-2.5 border-b border-line bg-paper/40 px-5 py-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -818,7 +807,6 @@ export function RightInspector({
               {gitActionBanners}
             </div>
 
-            {/* Wide 2-Column Diff Review Body */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
               <div className="shrink-0 overflow-y-auto overscroll-contain border-b border-line p-4 lg:w-[280px] lg:border-b-0 lg:border-r">
                 {fileAndCheckpointSidebar}
@@ -836,7 +824,6 @@ export function RightInspector({
     );
   }
 
-  // Compact Sidebar Mode (preserved for direct component usage & tests)
   return (
     <aside
       data-testid="right-inspector"

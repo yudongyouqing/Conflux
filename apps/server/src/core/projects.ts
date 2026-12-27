@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
   DiscoveredProjectCandidate,
@@ -57,11 +57,19 @@ export function invalidateProjectCache(db: DB): void {
   projectIndexCache.delete(db);
 }
 
+function safeRealpath(p: string): string {
+  try {
+    return typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 function getNormalizedProjects(db: DB): NormalizedProjectEntry[] {
   let entries = projectIndexCache.get(db);
   if (!entries) {
     entries = listProjects(db).map((project) => {
-      const normRoot = normalizePathKey(project.root_path);
+      const normRoot = normalizePathKey(safeRealpath(project.root_path));
       return {
         project,
         normRoot,
@@ -75,17 +83,17 @@ function getNormalizedProjects(db: DB): NormalizedProjectEntry[] {
 }
 
 export function findProjectByPath(db: DB, rootPath: string): Project | null {
-  const target = normalizePathKey(rootPath);
+  const target = normalizePathKey(safeRealpath(rootPath));
   for (const entry of getNormalizedProjects(db)) {
     if (entry.normRoot === target) return entry.project;
   }
   return null;
 }
 
-export function createProject(
+export async function createProject(
   db: DB,
   input: { root_path: string; name?: string },
-): Project {
+): Promise<Project> {
   const trimmed = input.root_path?.trim();
   if (!trimmed) {
     throw Object.assign(new Error("root_path is required"), { statusCode: 400 });
@@ -97,8 +105,8 @@ export function createProject(
 
   const existing = findProjectByPath(db, absPath);
   if (existing) {
-    const isGit = isGitRepo(absPath);
-    const defaultBranch = isGit ? getDefaultBranch(absPath) : null;
+    const isGit = await isGitRepo(absPath);
+    const defaultBranch = isGit ? await getDefaultBranch(absPath) : null;
     const nextName = input.name?.trim() || existing.name;
     db.prepare(
       `UPDATE projects SET name = ?, default_branch = ?, is_git_repo = ?, updated_at = ? WHERE id = ?`,
@@ -107,8 +115,8 @@ export function createProject(
     return getProject(db, existing.id)!;
   }
 
-  const isGit = isGitRepo(absPath);
-  const defaultBranch = isGit ? getDefaultBranch(absPath) : null;
+  const isGit = await isGitRepo(absPath);
+  const defaultBranch = isGit ? await getDefaultBranch(absPath) : null;
   const name = input.name?.trim() || basename(absPath) || absPath;
   const now = nowIso();
   const res = db
@@ -127,46 +135,51 @@ export function createProject(
   return project;
 }
 
-/**
- * Find an already-registered Project matching this directory (exact path or a
- * subdir of a project root) WITHOUT creating one. Used by passive discovery:
- * observed external sessions must never mint junk project rows.
- */
+// Find an already-registered Project matching this directory (exact path,
 export function findExistingProjectForDir(db: DB, dir: string | null | undefined): Project | null {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
-  const norm = normalizePathKey(abs);
   const entries = getNormalizedProjects(db);
-  for (const entry of entries) {
-    if (entry.normRoot === norm) return entry.project;
-  }
-  for (const entry of entries) {
-    if (norm.startsWith(entry.normPrefixSlash) || norm.startsWith(entry.normPrefixBackslash)) {
-      return entry.project;
+  const matchNormalized = (candidate: string): Project | null => {
+    const norm = normalizePathKey(safeRealpath(candidate));
+    for (const entry of entries) {
+      if (entry.normRoot === norm) return entry.project;
     }
+    for (const entry of entries) {
+      if (norm.startsWith(entry.normPrefixSlash) || norm.startsWith(entry.normPrefixBackslash)) {
+        return entry.project;
+      }
+    }
+    return null;
+  };
+  const direct = matchNormalized(abs);
+  if (direct) return direct;
+  const canonical = resolveCanonicalProjectRoot(abs);
+  if (canonical !== abs) {
+    return matchNormalized(canonical);
   }
   return null;
 }
 
-/**
- * Find or automatically create a Project for an external MCP session's project_dir.
- * Returns null when the directory does not exist on disk.
- */
-export function ensureProjectForDir(db: DB, dir: string | null | undefined): Project | null {
+// Find or create a Project for an explicit user action (new thread or explicit
+export async function ensureProjectForDir(
+  db: DB,
+  dir: string | null | undefined,
+): Promise<Project | null> {
   if (!dir?.trim()) return null;
   const abs = resolve(dir.trim());
   const existing = findExistingProjectForDir(db, abs);
   if (existing) return existing;
-  if (!existsSync(abs) || !statSync(abs).isDirectory()) return null;
-  return createProject(db, { root_path: abs });
+  const canonical = resolveCanonicalProjectRoot(abs);
+  const target =
+    existsSync(canonical) && statSync(canonical).isDirectory() ? canonical : abs;
+  if (!existsSync(target) || !statSync(target).isDirectory()) return null;
+  return createProject(db, { root_path: target });
 }
 
 export function deleteProject(db: DB, id: number): boolean {
   const res = db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
   if (res.changes > 0) {
-    // The project's plugin enable/trust slots die with it; leaving orphaned
-    // rows would resurrect stale state for a future project reusing the id
-    // and block same-id plugins from ever cleaning their settings.
     db.prepare(`DELETE FROM plugin_states WHERE scope = 'project' AND project_id = ?`).run(id);
     invalidateProjectCache(db);
     publishLiveEvent({
@@ -272,7 +285,7 @@ function getIndexedProjectFiles(absRoot: string, maxScanned: number): IndexedFil
   return files;
 }
 
-/** Fast bounded file walker with short-lived pre-lowercased index for `@` autocomplete. */
+// Fast bounded file walker with short-lived pre-lowercased index for `@` autocomplete.
 export function searchProjectFiles(
   rootDir: string,
   query = "",
@@ -303,11 +316,6 @@ export function searchProjectFiles(
 
 const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
 
-// ---- Pure-filesystem git inspection for discovery hot paths ----
-// Every unregistered candidate used to cost two `git.exe` subprocesses
-// (isGitRepo + getDefaultBranch); these helpers answer both from plain fs
-// reads so scanning dozens of workdirs stays well under a millisecond each.
-
 const GIT_INSPECT_TTL_MS = 60_000;
 const GIT_INSPECT_MAX_ENTRIES = 512;
 
@@ -326,18 +334,14 @@ function readUtf8Safe(path: string): string | null {
   }
 }
 
-/** Parse the branch out of a symbolic-ref file (`ref: refs/heads/x` / `ref: refs/remotes/origin/x`). */
+// Parse the branch out of a symbolic-ref file (`ref: refs/heads/x` / `ref: refs/remotes/origin/x`).
 function parseSymbolicRefBranch(content: string | null): string | null {
   if (!content) return null;
   const m = content.match(/^ref:\s*refs\/(?:remotes\/origin|heads)\/(\S+)\s*$/m);
   return m ? m[1] : null;
 }
 
-/**
- * Resolve the `.git` entry for `dir` itself (not ancestors): a real directory
- * for plain clones, or the `gitdir:` target for worktree/submodule gitfile
- * links. Returns null when `dir` carries no `.git` entry at all.
- */
+// Resolve the `.git` entry for `dir` itself (not ancestors): a real directory
 function resolveLocalGitDir(dir: string): string | null {
   const dotGit = join(dir, ".git");
   let st;
@@ -359,7 +363,6 @@ function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
   for (;;) {
     const gitDir = resolveLocalGitDir(dir);
     if (gitDir) {
-      // Linked worktrees keep shared refs (origin/HEAD) in the common dir.
       let refDir = gitDir;
       const common = readUtf8Safe(join(gitDir, "commondir"))?.trim();
       if (common) refDir = resolve(gitDir, common);
@@ -375,13 +378,8 @@ function inspectGitRepoFs(absPath: string): GitRepoInspectResult {
   }
 }
 
-/**
- * Fast git repo probe behind a short TTL cache: pure filesystem reads (walk up
- * to `.git`, parse symbolic refs) answer both `isGit` and `defaultBranch`
- * without spawning `git`; only an unparseable HEAD layout in a real repo falls
- * back to one bounded `getDefaultBranch` subprocess, whose result is cached too.
- */
-export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
+// Fast git repo probe behind a short TTL cache: pure filesystem reads (walk up
+export async function inspectGitRepoFast(absPath: string): Promise<GitRepoInspectResult> {
   const key = normalizePathKey(absPath);
   const now = Date.now();
   const cached = gitInspectCache.get(key);
@@ -390,7 +388,7 @@ export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
   }
   let result = inspectGitRepoFs(absPath);
   if (result.isGit && result.defaultBranch === null) {
-    const fallback = getDefaultBranch(absPath);
+    const fallback = await getDefaultBranch(absPath);
     if (fallback) result = { isGit: true, defaultBranch: fallback };
   }
   if (gitInspectCache.size >= GIT_INSPECT_MAX_ENTRIES && !gitInspectCache.has(key)) {
@@ -401,15 +399,41 @@ export function inspectGitRepoFast(absPath: string): GitRepoInspectResult {
   return result;
 }
 
-function stripConfluxWorktreeSuffix(dirPath: string): string {
-  const idx = dirPath.indexOf(".conflux-worktrees");
-  if (idx > 0) {
-    return dirPath.slice(0, idx).replace(/[\\/]+$/, "");
+function stripWorktreeSuffix(dirPath: string): string {
+  const match = dirPath.match(/[\\/]\.(?:conflux-worktrees|worktrees)(?:[\\/]|$)/i);
+  if (match && typeof match.index === "number" && match.index > 0) {
+    return dirPath.slice(0, match.index).replace(/[\\/]+$/, "");
   }
   return dirPath;
 }
 
-/** Identify non-project system / dot / temp directories to keep discovery clean. */
+// Resolve a directory that lives inside a git linked worktree back to its main
+export function resolveCanonicalProjectRoot(dirPath: string): string {
+  const trimmed = dirPath.trim();
+  if (!trimmed) return trimmed;
+  let dir = resolve(trimmed);
+  for (;;) {
+    const gitDir = resolveLocalGitDir(dir);
+    if (gitDir) {
+      const common = readUtf8Safe(join(gitDir, "commondir"))?.trim();
+      if (common) {
+        const commonGitDir = resolve(gitDir, common);
+        if (basename(commonGitDir).toLowerCase() === ".git") {
+          const mainRoot = dirname(commonGitDir);
+          if (mainRoot && mainRoot !== commonGitDir) return mainRoot;
+        }
+      }
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const stripped = stripWorktreeSuffix(resolve(trimmed));
+  return stripped || resolve(trimmed);
+}
+
+// Identify non-project system / dot / temp directories to keep discovery clean.
 export function isNoiseProjectDir(dirPath: string, isGit: boolean): boolean {
   if (isGit) return false;
   const normalized = dirPath.replace(/\\/g, "/").replace(/\/+$/, "");
@@ -454,15 +478,11 @@ export interface ProjectDiscoverySessionSource {
   last_activity_at: string;
 }
 
-/**
- * Aggregate candidate local project directories from registered projects,
- * observed/managed threads in SQLite, and scanner-discovered local sessions.
- * Noise and non-existent directories are omitted unless already registered.
- */
-export function discoverProjectCandidates(
+// Aggregate candidate local project directories from registered projects,
+export async function discoverProjectCandidates(
   db: DB,
   discoveredSessions: ProjectDiscoverySessionSource[] = [],
-): DiscoveredProjectCandidate[] {
+): Promise<DiscoveredProjectCandidate[]> {
   const now = Date.now();
   const byKey = new Map<
     string,
@@ -480,11 +500,11 @@ export function discoverProjectCandidates(
     }
   >();
 
-  const ensureEntry = (
+  const ensureEntry = async (
     rawPath: string,
     registered?: Project | null,
-  ): ReturnType<typeof byKey.get> => {
-    const cleaned = stripConfluxWorktreeSuffix(rawPath.trim());
+  ): Promise<ReturnType<typeof byKey.get>> => {
+    const cleaned = resolveCanonicalProjectRoot(rawPath.trim());
     if (!cleaned) return undefined;
     const absPath = resolve(cleaned);
     const key = normalizePathKey(absPath);
@@ -511,7 +531,7 @@ export function discoverProjectCandidates(
       isGit = registered.is_git_repo;
       defaultBranch = registered.default_branch;
     } else {
-      const inspected = inspectGitRepoFast(absPath);
+      const inspected = await inspectGitRepoFast(absPath);
       isGit = inspected.isGit;
       defaultBranch = inspected.defaultBranch;
     }
@@ -535,10 +555,9 @@ export function discoverProjectCandidates(
   };
 
   for (const project of listProjects(db)) {
-    ensureEntry(project.root_path, project);
+    await ensureEntry(project.root_path, project);
   }
 
-  // Pull existing local threads from DB for runtime + recency signals.
   const threadRows = db
     .prepare(
       `SELECT workdir, runtime, COALESCE(last_seen_at, updated_at) AS ts
@@ -548,7 +567,7 @@ export function discoverProjectCandidates(
     .all() as Array<{ workdir: string; runtime: RuntimeId; ts: string }>;
 
   for (const row of threadRows) {
-    const entry = ensureEntry(row.workdir);
+    const entry = await ensureEntry(row.workdir);
     if (!entry) continue;
     entry.runtimes.add(row.runtime);
     const ts = Date.parse(row.ts) || 0;
@@ -558,10 +577,9 @@ export function discoverProjectCandidates(
     }
   }
 
-  // Aggregate scanner-discovered local sessions (importable session counts).
   for (const session of discoveredSessions) {
     if (!session.cwd?.trim()) continue;
-    const entry = ensureEntry(session.cwd);
+    const entry = await ensureEntry(session.cwd);
     if (!entry) continue;
     entry.runtimes.add(session.runtime);
     entry.session_count += 1;

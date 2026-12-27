@@ -7,19 +7,12 @@ import {
 import { X } from "lucide-react";
 import { apiUrl } from "../api";
 
-/**
- * Image attachments for the composer: client-side validation, preview chips
- * and the thumbnails shown on sent messages. File bytes only travel to the
- * server on upload; the timeline stores and renders the server's URL.
- */
-
 export interface PendingAttachment {
   localId: string;
   file: File;
   name: string;
   mimeType: PromptAttachmentMimeType;
   sizeBytes: number;
-  /** Object URL for the chip preview; empty when the platform has no Object URL support. */
   previewUrl: string;
 }
 
@@ -38,7 +31,7 @@ const ACCEPTED_MIME_TYPES = new Set<string>([
   "image/gif",
 ]);
 
-/** Image type of a picked file: the browser's MIME, else the extension (some pickers report an empty type). */
+// Image type of a picked file: the browser's MIME, else the extension (some pickers report an empty...
 export function imageMimeForFile(file: File): PromptAttachmentMimeType | null {
   const declared = file.type.split(";")[0].trim().toLowerCase();
   if (ACCEPTED_MIME_TYPES.has(declared)) return declared as PromptAttachmentMimeType;
@@ -46,7 +39,7 @@ export function imageMimeForFile(file: File): PromptAttachmentMimeType | null {
   return MIME_BY_EXTENSION[ext] ?? null;
 }
 
-/** Display name: the file name without its extension, path separators removed, bounded. */
+// Display name: the file name without its extension, path separators removed, bounded.
 export function attachmentDisplayName(fileName: string): string {
   const base = fileName.split(/[\\/]/).pop() ?? fileName;
   const withoutExt = base.replace(/\.[^.]+$/, "").trim();
@@ -66,18 +59,12 @@ export function revokePreviewUrl(url: string): void {
   if (!url || typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
   try {
     URL.revokeObjectURL(url);
-  } catch {
-    // already released
-  }
+  } catch { /* ignore */ }
 }
 
 let localAttachmentSeq = 0;
 
-/**
- * Filter dropped / pasted / picked files down to the images the server will
- * accept. The limits mirror the server's checks so a user learns about a
- * problem before uploading megabytes that would be rejected.
- */
+// Filter dropped / pasted / picked files down to the images the server will
 export function acceptAttachmentFiles(
   files: File[],
   existingCount: number,
@@ -113,7 +100,7 @@ export function acceptAttachmentFiles(
   return { accepted, errors };
 }
 
-/** Read a file as the raw base64 payload the upload route expects. */
+// Read a file as the raw base64 payload the upload route expects.
 export function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const FileReaderCtor = typeof window !== "undefined" ? window.FileReader : undefined;
@@ -136,11 +123,10 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
-/** Only our own attachment route may be used as an image source from event data. */
 const ATTACHMENT_URL_RE =
   /^\/threads\/[A-Za-z0-9._~-]+\/attachments\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp|gif)$/i;
 
-/** Generated file name of one of our own attachment URLs; null for anything else. */
+// Generated file name of one of our own attachment URLs; null for anything else.
 export function attachmentFileName(url: unknown): string | null {
   const src = safeAttachmentSrc(url);
   return src ? (src.split("/").pop() ?? null) : null;
@@ -150,7 +136,6 @@ export function safeAttachmentSrc(url: unknown): string | null {
   return typeof url === "string" && ATTACHMENT_URL_RE.test(url) ? apiUrl(url) : null;
 }
 
-/** Image metadata recorded on a user timeline event. */
 export interface SentAttachment {
   url?: string;
   name?: string;
@@ -167,7 +152,7 @@ export function sentAttachments(payload: Record<string, unknown>): SentAttachmen
     .map((att) => ({ url: att.url as string | undefined, name: att.name as string | undefined }));
 }
 
-/** Removable thumbnail chips shown above the composer while images wait to be sent. */
+// Removable thumbnail chips shown above the composer while images wait to be sent.
 export function AttachmentStrip({
   items,
   onRemove,
@@ -210,7 +195,7 @@ export function AttachmentStrip({
   );
 }
 
-/** Thumbnails rendered inside a sent user message. */
+// Thumbnails rendered inside a sent user message.
 export function UserAttachmentThumbs({ attachments }: { attachments: SentAttachment[] }) {
   const sources = attachments
     .map((att) => ({ src: safeAttachmentSrc(att.url), name: att.name ?? "图片" }))

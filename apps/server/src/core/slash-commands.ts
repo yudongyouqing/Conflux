@@ -127,11 +127,7 @@ function runtimeToSkillAgent(runtime: RuntimeId): SkillAgent | null {
   return null;
 }
 
-/**
- * Aggregate runtime-native commands, enabled local skills matching the thread's
- * runtime and project (reusing Skill Manager's inventory), commands contributed
- * by enabled executable plugins, and Conflux host commands.
- */
+// Aggregate runtime-native commands, enabled local skills matching the thread's
 export function listThreadSlashCommands(
   db: DB,
   thread: Pick<AgentThread, "id" | "runtime" | "project_id" | "workdir">,
@@ -147,7 +143,6 @@ export function listThreadSlashCommands(
     }
   };
 
-  // 1. Live SDK-reported commands take highest priority for runtime parity.
   for (const live of opts.liveRuntimeCommands ?? []) {
     if (!live.name?.trim()) continue;
     addCommand({
@@ -158,13 +153,10 @@ export function listThreadSlashCommands(
     });
   }
 
-  // 2. Runtime built-ins
   for (const builtin of runtimeBuiltins(thread.runtime)) {
     addCommand(builtin);
   }
 
-  // 3. Enabled local skills scoped to this thread's runtime + project (plus shared/global),
-  // supplemented with live runtime-reported skills (e.g. Codex `skills/list`).
   const attachSkill = (item: {
     name: string;
     description: string;
@@ -236,7 +228,6 @@ export function listThreadSlashCommands(
     });
   }
 
-  // 4. Commands contributed by enabled executable plugins (`slashCommand !== false`).
   for (const pluginCommand of listPluginCommands(db, { homeDir: opts.homeDir })) {
     if (!pluginCommand.slash_command) continue;
     addCommand({
@@ -250,7 +241,6 @@ export function listThreadSlashCommands(
     });
   }
 
-  // 5. Conflux host commands
   for (const hostCmd of HOST_COMMANDS) {
     addCommand(hostCmd);
   }

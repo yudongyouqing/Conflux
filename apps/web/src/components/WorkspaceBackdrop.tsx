@@ -11,16 +11,7 @@ function readReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-/**
- * Isolated GPU-composited background media layer for image & video backdrops.
- *
- * Performance guards:
- * - Zero DOM overhead when no backdrop media is configured.
- * - Rendered in its own `contain: strict` / `isolation: isolate` layer so long
- *   message timeline scrolling never triggers repaints of the backdrop.
- * - Videos pause automatically when the tab is hidden, the window loses focus
- *   (configurable), the OS requests reduced motion, or Low-Power Static is on.
- */
+// Isolated GPU-composited background media layer for image & video backdrops.
 export function WorkspaceBackdrop({ config }: WorkspaceBackdropProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [mediaFailed, setMediaFailed] = useState(false);
@@ -85,7 +76,6 @@ export function WorkspaceBackdrop({ config }: WorkspaceBackdropProps) {
       const p = video.play?.();
       if (p && typeof p.catch === "function") {
         p.catch(() => {
-          /* autoplay blocked in headless/restricted environment */
         });
       }
     } else {

@@ -17,7 +17,6 @@ interface ModelEffortSelectProps {
   onChange: (nextModel: string, nextEffort: string) => void;
   icon?: ReactNode;
   ariaLabel: string;
-  /** Kept for API compatibility; no native `title` tooltip renders (double-tooltip with hover cards). */
   title?: string;
   testId?: string;
   placement?: "top" | "bottom";
@@ -34,11 +33,7 @@ export function formatEffortLabel(lvl: string): string {
   return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
-/**
- * Compact 3-bar reasoning depth glyph rendered beside each effort option in the
- * level-2 flyout submenu. Uses pure theme `currentColor` so it adapts to every
- * Conflux theme automatically.
- */
+// Compact 3-bar reasoning depth glyph rendered beside each effort option in the
 function EffortBarsGlyph({ level, index, total }: { level: string; index: number; total: number }) {
   const normalized = level.trim().toLowerCase();
   let activeBars = 2;
@@ -76,18 +71,7 @@ function EffortBarsGlyph({ level, index, total }: { level: string; index: number
 
 const SUBMENU_CLOSE_DELAY_MS = 140;
 
-/**
- * Antigravity-style two-level cascading compound dropdown for selecting
- * `Model ▸ Thinking Effort` from a single compact trigger pill.
- *
- * - Level 1 lists available models. Models with effort levels show a trailing
- *   chevron (plus the active effort pill on the selected model) and fly out a
- *   Level 2 submenu to the right (or left when near the viewport edge) on hover,
- *   click, or `ArrowRight`.
- * - Clicking a Level 2 effort option commits `(model, effort)` in one action
- *   and closes both popovers.
- * - Clicking a model without efforts immediately commits `(model, "")`.
- */
+// Antigravity-style two-level cascading compound dropdown for selecting
 export function ModelEffortSelect({
   options,
   modelValue,
@@ -219,7 +203,6 @@ export function ModelEffortSelect({
     return () => clearSubTimer();
   }, [clearSubTimer]);
 
-  // Measure Level 1 menu once the portal mounts so Level 2 knows exact bounds.
   useEffect(() => {
     if (!open || !menuRef.current) return;
     setMenuRect(menuRef.current.getBoundingClientRect());
@@ -247,8 +230,6 @@ export function ModelEffortSelect({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        // Consume Escape here: dismissing this menu must not also close an
-        // ancestor modal (e.g. NewWorkspaceModal) that listens for Escape.
         e.stopPropagation();
         if (subFocused && openSubModel) {
           setSubFocused(false);
@@ -468,7 +449,6 @@ export function ModelEffortSelect({
         typeof document !== "undefined" &&
         createPortal(
           <>
-            {/* Level 1: Model picker */}
             <div
               ref={menuRef}
               role="menu"
@@ -516,10 +496,6 @@ export function ModelEffortSelect({
                     }}
                     onClick={() => {
                       if (hasEfforts) {
-                        // Clicking a model row with efforts only pins its effort
-                        // submenu open — the commit happens on a Level 2 effort
-                        // click, so a click right after hovering never commits a
-                        // surprising default effort and closes the menu.
                         setActiveIdx(idx);
                         openSubmenuFor(opt, true);
                       } else {
@@ -576,7 +552,6 @@ export function ModelEffortSelect({
               })}
             </div>
 
-            {/* Level 2: Cascading thinking-effort submenu */}
             {activeSubOption && activeSubEfforts.length > 0 && subLayout && (
               <div
                 ref={subMenuRef}
@@ -588,7 +563,6 @@ export function ModelEffortSelect({
                 onMouseLeave={scheduleSubmenuClose}
                 className="cfx-glass-overlay fixed z-[75] rounded-xl border border-line-strong/80 p-1.5 shadow-overlay"
               >
-                {/* Invisible hover bridge between Level 1 and Level 2 to prevent diagonal gap flicker */}
                 <div
                   aria-hidden="true"
                   className={`pointer-events-auto absolute top-0 bottom-0 w-2.5 ${

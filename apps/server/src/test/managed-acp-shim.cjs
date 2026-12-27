@@ -129,6 +129,90 @@ rl.on("line", (line) => {
       return;
     }
 
+    // 20 chunks, a tool call boundary, then 15 more chunks: the durable
+    // timeline must end up with exactly two completed text segments.
+    if (text === "multi-segment") {
+      for (let i = 0; i < 20; i++) {
+        sendUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `s1.${i} ` },
+        });
+      }
+      sendUpdate(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-multi",
+        title: "List files",
+        kind: "execute",
+      });
+      for (let i = 0; i < 15; i++) {
+        sendUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `s2.${i} ` },
+        });
+      }
+      sendResult(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    // Thought chunks (never terminated by a full agent_thought) followed by
+    // answer chunks: one thinking segment + one text segment must persist.
+    if (text === "thought-stream") {
+      for (let i = 0; i < 6; i++) {
+        sendUpdate(sessionId, {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: `th.${i} ` },
+        });
+      }
+      for (let i = 0; i < 4; i++) {
+        sendUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `an.${i} ` },
+        });
+      }
+      sendResult(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    // A full agent_message frame with no chunks at all: persists once.
+    if (text === "full-message") {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message",
+        content: { type: "text", text: "the complete answer" },
+      });
+      sendResult(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    // Chunks followed by a redundant full agent_message: the full frame wins,
+    // the streamed prefix must not duplicate into the timeline or final text.
+    if (text === "chunks-then-full") {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "partial prefix " },
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message",
+        content: { type: "text", text: "final complete answer" },
+      });
+      sendResult(msg.id, { stopReason: "end_turn" });
+      return;
+    }
+
+    // Stream some text, then fail the prompt with a JSON-RPC error: the
+    // executor's partial-stream record is the only durable copy of the reply.
+    if (text === "reject:boom") {
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "exploding answer part " },
+      });
+      sendUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "two" },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "boom" } });
+      return;
+    }
+
     if (/(?:^|\n)approve:/.test(text)) {
       const reqId = ++nextServerReqId;
       sendUpdate(sessionId, {

@@ -202,7 +202,7 @@ describe("Cold-start loading skeleton (F1-01)", () => {
     const skeleton = view.getByTestId("sidebar-loading-skeleton");
     assert.equal(skeleton.getAttribute("role"), "status");
     assert.equal(skeleton.getAttribute("aria-busy"), "true");
-    assert.equal(view.queryByText("未选择项目目录"), null, "cold start must not claim no projects");
+    assert.equal(view.queryByText("暂无工作区"), null, "cold start must not claim no projects");
     assert.equal(view.queryByText(/暂无匹配的工作区/), null);
     assert.ok(
       skeleton.querySelector(".animate-pulse") !== null,
@@ -230,7 +230,7 @@ describe("Cold-start loading skeleton (F1-01)", () => {
     );
 
     assert.equal(view.queryByTestId("sidebar-loading-skeleton"), null);
-    assert.ok(view.getByText("未选择项目目录"));
+    assert.ok(view.getByText("暂无工作区"));
   });
 
   it("App cold start holds a skeleton until /workspace/tree settles, then shows the real empty state", async () => {

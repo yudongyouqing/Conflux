@@ -79,11 +79,11 @@ function makeBranchGitRepo(): { repoDir: string; cleanup: () => void } {
   };
 }
 
-test("3-scope Git Review returns accurate uncommitted, branch, and agent file lists and diffs", () => {
+test("3-scope Git Review returns accurate uncommitted, branch, and agent file lists and diffs", async () => {
   const { repoDir, cleanup } = makeBranchGitRepo();
   try {
     // 1. Uncommitted scope: includes modified src/other.ts + untracked src/new.ts with real line totals
-    const uncommitted = getGitStatus(repoDir, "main", { scope: "uncommitted" });
+    const uncommitted = await getGitStatus(repoDir, "main", { scope: "uncommitted" });
     assert.equal(uncommitted.is_git_repo, true);
     assert.equal(uncommitted.scope, "uncommitted");
     const uncommittedPaths = uncommitted.files.map((f) => f.path).sort();
@@ -94,17 +94,17 @@ test("3-scope Git Review returns accurate uncommitted, branch, and agent file li
     assert.equal(uncommitted.total_deletions, 1, "total deletions = 1 (other.ts)");
 
     // 2. Branch scope: includes committed src/base.ts + uncommitted src/other.ts + untracked src/new.ts
-    const branchStatus = getGitStatus(repoDir, "main", { scope: "branch" });
+    const branchStatus = await getGitStatus(repoDir, "main", { scope: "branch" });
     assert.equal(branchStatus.scope, "branch");
     assert.equal(branchStatus.compare_base, "main");
     const branchPaths = branchStatus.files.map((f) => f.path).sort();
     assert.deepEqual(branchPaths, ["src/base.ts", "src/new.ts", "src/other.ts"]);
-    const branchDiff = getGitDiff(repoDir, "src/base.ts", { scope: "branch", baseBranch: "main" });
+    const branchDiff = await getGitDiff(repoDir, "src/base.ts", { scope: "branch", baseBranch: "main" });
     assert.equal(branchDiff.scope, "branch");
     assert.match(branchDiff.diff, /export const c = 3;/);
 
     // 3. Agent scope: restricts files and diff strictly to agent-edited paths
-    const agentStatus = getGitStatus(repoDir, "main", {
+    const agentStatus = await getGitStatus(repoDir, "main", {
       scope: "agent",
       agentFiles: ["src/base.ts", "src/new.ts"],
     });
@@ -113,7 +113,7 @@ test("3-scope Git Review returns accurate uncommitted, branch, and agent file li
       agentStatus.files.map((f) => f.path).sort(),
       ["src/base.ts", "src/new.ts"],
     );
-    const agentDiff = getGitDiff(repoDir, undefined, {
+    const agentDiff = await getGitDiff(repoDir, undefined, {
       scope: "agent",
       baseBranch: "main",
       agentFiles: ["src/base.ts"],
@@ -342,15 +342,15 @@ test("HTTP 3-scope Git Review routes and /btw Side Question never pollute thread
   }
 });
 
-test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single hunks and files", () => {
+test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single hunks and files", async () => {
   const { repoDir, cleanup } = makeBranchGitRepo();
   try {
     // Malformed, traversal, and oversized patches are rejected at boundary with 400
-    assert.throws(
+    await assert.rejects(
       () => stageGitHunk(repoDir, "diff --git a/x b/x\n--- a/x\n+++ b/x\nno hunk header"),
       (err: { statusCode?: number }) => err.statusCode === 400,
     );
-    assert.throws(
+    await assert.rejects(
       () =>
         revertGitHunk(
           repoDir,
@@ -358,7 +358,7 @@ test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single 
         ),
       (err: { statusCode?: number }) => err.statusCode === 400,
     );
-    assert.throws(
+    await assert.rejects(
       () => stageGitHunk(repoDir, `@@ -1 +1 @@\n+${"x".repeat(260 * 1024)}\n`),
       (err: { statusCode?: number }) => err.statusCode === 400,
     );
@@ -368,28 +368,28 @@ test("stageGitHunk, revertGitHunk, and revertGitFile operate directly on single 
     git(repoDir, ["add", "src/中文配置.ts"]);
     git(repoDir, ["commit", "-m", "add unicode file"]);
     writeFileSync(join(repoDir, "src", "中文配置.ts"), "export const v = 2;\n", "utf8");
-    const unicodeStatus = getGitStatus(repoDir, "main", { scope: "uncommitted" });
+    const unicodeStatus = await getGitStatus(repoDir, "main", { scope: "uncommitted" });
     assert.ok(
       unicodeStatus.files.some((f) => f.path === "src/中文配置.ts"),
       `expected unquoted Chinese path in status: ${unicodeStatus.files.map((f) => f.path).join(", ")}`,
     );
-    const unicodeDiff = getGitDiff(repoDir, "src/中文配置.ts", { scope: "uncommitted" });
+    const unicodeDiff = await getGitDiff(repoDir, "src/中文配置.ts", { scope: "uncommitted" });
     assert.match(unicodeDiff.diff, /diff --git a\/src\/中文配置\.ts b\/src\/中文配置\.ts/);
 
-    const diff = getGitDiff(repoDir, "src/other.ts", { scope: "uncommitted" }).diff;
-    const staged = stageGitHunk(repoDir, diff, false);
+    const diff = (await getGitDiff(repoDir, "src/other.ts", { scope: "uncommitted" })).diff;
+    const staged = await stageGitHunk(repoDir, diff, false);
     assert.equal(staged.ok, true);
     assert.equal(staged.status?.files.find((f) => f.path === "src/other.ts")?.staged, true);
 
-    const unstaged = stageGitHunk(repoDir, diff, true);
+    const unstaged = await stageGitHunk(repoDir, diff, true);
     assert.equal(unstaged.ok, true);
     assert.equal(unstaged.status?.files.find((f) => f.path === "src/other.ts")?.staged, false);
 
-    const reverted = revertGitHunk(repoDir, diff);
+    const reverted = await revertGitHunk(repoDir, diff);
     assert.equal(reverted.ok, true);
     assert.equal(reverted.status?.files.some((f) => f.path === "src/other.ts"), false);
 
-    const removedUntracked = revertGitFile(repoDir, "src/new.ts");
+    const removedUntracked = await revertGitFile(repoDir, "src/new.ts");
     assert.equal(removedUntracked.ok, true);
     assert.equal(removedUntracked.status?.files.some((f) => f.path === "src/new.ts"), false);
   } finally {

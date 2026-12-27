@@ -33,23 +33,10 @@ import {
   type DelegationRow,
 } from "./threads/store.js";
 
-/** Hard cap on synchronous wait inside `delegate_task` (5 minutes). */
 export const MAX_DELEGATION_WAIT_SECONDS = 300;
-/** Unified diff payload cap returned by `get_delegation_result`. */
 export const MAX_DELEGATION_DIFF_CHARS = 64 * 1024;
-/**
- * Hard cap on delegation recursion depth (audit F7-03). A user/root thread
- * sits at depth 0, its delegated workers at depth 1, and one nested level of
- * sub-workers at depth 2 (lead worker -> specialist). Deeper attempts are
- * refused with 429 BEFORE any worker process, worktree, or delegation row is
- * created: `use_worktree` bypasses the single-writer directory lock, so an
- * uncapped worker whose brief tells it to delegate could otherwise fan out
- * unbounded processes and LLM token spend.
- */
 export const MAX_DELEGATION_DEPTH = 2;
-/** Graph message question cap (the full guarded prompt lives in the run). */
 const BRIEF_MESSAGE_CAP = 4000;
-/** Baseline marker for a path that was already deleted before the audit. */
 const DELETED_MARKER = "<deleted>";
 
 export interface DelegateTaskInput {
@@ -59,7 +46,6 @@ export interface DelegateTaskInput {
   mode?: DelegationMode;
   use_worktree?: boolean;
   approval_mode?: ApprovalMode;
-  /** Reuse an existing delegated worker thread for a delta rework turn. */
   thread_id?: string;
   name?: string;
   model?: string | null;
@@ -104,18 +90,11 @@ interface BaselineSnapshot {
   files: Record<string, string>;
 }
 
-/**
- * Capture a working-tree baseline so read-only audits can distinguish worker
- * mutations from pre-existing dirt:
- *  - Git repos: `git status --porcelain` + SHA-256 of each already-dirty file
- *    (a pre-existing dirty file whose bytes stay identical is NOT a violation).
- *  - Plain directories: recursive mtime+size manifest skipping `.git` /
- *    `node_modules`.
- */
-function captureBaseline(cwd: string): { snapshot: BaselineSnapshot; fingerprint: string } {
-  if (isGitRepo(cwd)) {
+// Capture a working-tree baseline so read-only audits can distinguish worker
+async function captureBaseline(cwd: string): Promise<{ snapshot: BaselineSnapshot; fingerprint: string }> {
+  if (await isGitRepo(cwd)) {
     const files: Record<string, string> = {};
-    for (const f of getGitStatus(cwd).files) {
+    for (const f of (await getGitStatus(cwd)).files) {
       files[f.path] = hashFileBytes(resolve(cwd, f.path)) ?? DELETED_MARKER;
     }
     const snapshot: BaselineSnapshot = { kind: "git", files };
@@ -173,19 +152,15 @@ function parseBaseline(row: DelegationRow): BaselineSnapshot | null {
   }
 }
 
-/**
- * Diff the current tree against the baseline. Any file that is newly dirty,
- * further edited, restored, staged away, committed, or deleted counts as an
- * unexpected mutation by the read-only worker.
- */
-function computeReadOnlyViolations(
+// Diff the current tree against the baseline. Any file that is newly dirty,
+async function computeReadOnlyViolations(
   cwd: string,
   baseline: BaselineSnapshot,
-): { violation: boolean; unexpected: string[] } {
+): Promise<{ violation: boolean; unexpected: string[] }> {
   if (baseline.kind === "git") {
-    if (!isGitRepo(cwd)) return { violation: false, unexpected: [] };
+    if (!(await isGitRepo(cwd))) return { violation: false, unexpected: [] };
     const current: Record<string, string> = {};
-    for (const f of getGitStatus(cwd).files) {
+    for (const f of (await getGitStatus(cwd)).files) {
       current[f.path] = hashFileBytes(resolve(cwd, f.path)) ?? DELETED_MARKER;
     }
     const unexpected: string[] = [];
@@ -199,7 +174,6 @@ function computeReadOnlyViolations(
     return { violation: unexpected.length > 0, unexpected: [...new Set(unexpected)].sort() };
   }
 
-  // Non-git manifest: walk again and compare mtime+size entries.
   const current: Record<string, string> = {};
   const walk = (dir: string, depth: number) => {
     if (depth > 12) return;
@@ -238,11 +212,7 @@ function computeReadOnlyViolations(
   return { violation: unexpected.length > 0, unexpected: [...new Set(unexpected)].sort() };
 }
 
-/**
- * Guarded prompt wrapping the caller's brief. Workers must never land work:
- * no commit / push / reset / branch switching, edits stay uncommitted for the
- * orchestrator's review; read-only audits additionally forbid any mutation.
- */
+// Guarded prompt wrapping the caller's brief. Workers must never land work:
 export function buildDelegatedPrompt(
   brief: string,
   mode: DelegationMode,
@@ -264,12 +234,7 @@ export function buildDelegatedPrompt(
   return lines.join("\n");
 }
 
-/**
- * Persist the orchestrator -> worker dataflow as a graph edge + message so
- * `buildGraph` and LiveMeshGraph visualize the delegation immediately. Bypasses
- * ask_peer's autonomous hop/cooldown guardrails on purpose: delegation is an
- * explicit orchestrator action, not autonomous agent-to-agent chatter.
- */
+// Persist the orchestrator -> worker dataflow as a graph edge + message so
 function recordDelegationMessage(
   db: DB,
   fromThread: string,
@@ -384,23 +349,21 @@ function extractFinalMessage(db: DB, run: ThreadRun | null): string | null {
     try {
       const payload = JSON.parse(r.payload_json) as { text?: unknown };
       if (typeof payload?.text === "string" && payload.text.trim()) texts.push(payload.text);
-    } catch {
-      // skip malformed payloads
-    }
+    } catch { /* ignore */ }
   }
   return texts.length > 0 ? texts.join("\n\n") : null;
 }
 
-function collectWorktreeSummary(
+async function collectWorktreeSummary(
   workdir: string,
   includeDiff: boolean,
-): {
+): Promise<{
   touched_files: string[];
   diff_stat: string | null;
   diff: string | null;
   diff_truncated: boolean;
-} {
-  const status = getGitStatus(workdir);
+}> {
+  const status = await getGitStatus(workdir);
   if (!status.is_git_repo) {
     return { touched_files: [], diff_stat: null, diff: null, diff_truncated: false };
   }
@@ -416,7 +379,7 @@ function collectWorktreeSummary(
   if (!includeDiff) {
     return { touched_files: touched, diff_stat: diffStat, diff: null, diff_truncated: false };
   }
-  const raw = getGitDiff(workdir);
+  const raw = await getGitDiff(workdir);
   const truncated = raw.truncated || raw.diff.length > MAX_DELEGATION_DIFF_CHARS;
   return {
     touched_files: touched,
@@ -430,20 +393,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Delegation depth of `threadId` (0 = user/root thread). Follows delegation
- * edges only, and the `delegations` ledger is authoritative: its parent link
- * carries no FK and survives parent-row deletion, while `agent_threads`
- * parent links count only when `origin === "delegated"` — fork / handoff
- * lineage (origin stays "managed") is user-driven and must not consume
- * delegation depth. Unresolvable lineage never lowers depth: a delegated
- * worker whose parent link is gone (parent row deleted with the ledger
- * cascade, or a remote-federation worker that never had a local parent)
- * still counts as at least depth 1, and a dangling ancestor mid-walk counts
- * one conservative extra hop, so deleting rows can never reset a chain toward
- * 0. The walk is bounded by the cap itself and a visited set; cyclic /
- * malformed lineage reports over-cap.
- */
+// Delegation depth of `threadId` (0 = user/root thread). Follows delegation
 export function getDelegationDepth(db: DB, threadId: string): number {
   const threadStmt = db.prepare(
     `SELECT parent_thread_id, origin FROM agent_threads WHERE id = ?`,
@@ -453,7 +403,6 @@ export function getDelegationDepth(db: DB, threadId: string): number {
   let current: string | null = threadId;
   while (current !== null && depth <= MAX_DELEGATION_DEPTH) {
     if (visited.has(current)) {
-      // Cyclic lineage cannot prove a bounded depth: refuse conservatively.
       return MAX_DELEGATION_DEPTH + 1;
     }
     visited.add(current);
@@ -466,12 +415,8 @@ export function getDelegationDepth(db: DB, threadId: string): number {
       (thread?.origin === "delegated" ? thread.parent_thread_id : null);
     if (parent === null) {
       if (thread?.origin === "delegated") {
-        // Delegated worker with no resolvable parent link — still one hop deep.
         depth += 1;
       } else if (thread === undefined && current !== threadId) {
-        // Dangling ancestor: its row is gone, so whether it was itself a
-        // delegated worker is unknowable — count that hop conservatively so a
-        // deleted parent can never silently lower the measured depth.
         depth += 1;
       }
       break;
@@ -482,12 +427,7 @@ export function getDelegationDepth(db: DB, threadId: string): number {
   return depth;
 }
 
-/**
- * Refuse (429) delegation from a thread already at the depth cap. Used by the
- * local `delegateTask` path and by the MCP layer (against the connection's
- * original identity); remote-node dispatch additionally uses the stricter
- * root-only `assertRemoteDelegationAllowed`.
- */
+// Refuse (429) delegation from a thread already at the depth cap. Used by the
 export function assertDelegationDepthAllowed(db: DB, threadId: string): void {
   const depth = getDelegationDepth(db, threadId);
   if (depth < MAX_DELEGATION_DEPTH) return;
@@ -500,14 +440,7 @@ export function assertDelegationDepthAllowed(db: DB, threadId: string): void {
   );
 }
 
-/**
- * Cross-node dispatch is root-only (F7-03). Delegation depth cannot propagate
- * across federation nodes — the peer holds no ledger for this machine's
- * chain, so a remote-dispatched worker lands there as a fresh depth-1 orphan.
- * Allowing already-delegated workers to dispatch remotely would therefore
- * permit unbounded ping-pong fan-out across two peers; a remote worker may
- * still nest locally up to MAX_DELEGATION_DEPTH on its own node.
- */
+// Cross-node dispatch is root-only (F7-03). Delegation depth cannot propagate
 export function assertRemoteDelegationAllowed(db: DB, threadId: string): void {
   const depth = getDelegationDepth(db, threadId);
   if (depth === 0) return;
@@ -520,12 +453,7 @@ export function assertRemoteDelegationAllowed(db: DB, threadId: string): void {
   );
 }
 
-/**
- * Delegate a bounded task to a managed worker thread (optionally reusing an
- * existing delegated worker for delta rework). Creates the child thread, wraps
- * the brief in delegation guardrails, records the graph dataflow, and
- * optionally waits synchronously for a settled outcome.
- */
+// Delegate a bounded task to a managed worker thread (optionally reusing an
 export async function delegateTask(
   db: DB,
   manager: ThreadManager,
@@ -543,8 +471,6 @@ export async function delegateTask(
   if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
     throw Object.assign(new Error(`工作目录不存在或不是目录：${cwd}`), { statusCode: 400 });
   }
-  // F7-03: refuse recursion before ANY side effect (worker spawn, worktree,
-  // delegation row, graph edge) once the caller already sits at the depth cap.
   assertDelegationDepthAllowed(db, callerThreadId);
   const mode: DelegationMode = input.mode === "read_only" ? "read_only" : "implement";
   const useWorktree = input.use_worktree === true;
@@ -562,7 +488,6 @@ export async function delegateTask(
   let baselineFilesJson: string | null = null;
 
   if (input.thread_id?.trim()) {
-    // Delta rework on an existing worker thread.
     threadId = input.thread_id.trim();
     const thread = getThread(db, threadId);
     if (!thread) {
@@ -576,16 +501,10 @@ export async function delegateTask(
       );
     }
     if (!existingRow && thread.origin !== "delegated") {
-      // F7-N8: without a delegation ledger row the target must at least be a
-      // delegated worker — otherwise an orchestrator could hijack an
-      // unrelated user primary thread by injecting a guarded prompt into it.
       throw Object.assign(new Error("增量返工只能复用 delegate_task 创建的委派 Worker 线程"), {
         statusCode: 400,
       });
     }
-    // Switching a direct-mode worker (e.g. a prior read_only audit) into
-    // `implement` mode must enforce the single-writer directory lock BEFORE
-    // resuming or enqueuing work, so two live writers can never share cwd.
     if (mode === "implement" && !thread.worktree_path) {
       assertDirectoryWritable(db, thread.workdir, {
         excludeThreadId: thread.id,
@@ -599,13 +518,11 @@ export async function delegateTask(
       await manager.resumeThread(threadId);
     }
     if (mode === "read_only") {
-      const baseline = captureBaseline(thread.workdir);
+      const baseline = await captureBaseline(thread.workdir);
       baselineFingerprint = baseline.fingerprint;
       baselineFilesJson = JSON.stringify(baseline.snapshot);
     }
   } else {
-    // Fresh delegated worker. Read-only workers may share the caller's cwd;
-    // implement workers either take the single-writer lock or an isolated worktree.
     const created = await manager.createAndStartThread({
       runtime: input.runtime,
       workdir: cwd,
@@ -620,9 +537,7 @@ export async function delegateTask(
     threadId = created.id;
     isFreshWorker = true;
     if (mode === "read_only") {
-      // Baseline AFTER worktree materialization but BEFORE the audit run
-      // starts, so the snapshot matches the directory the worker will read.
-      const baseline = captureBaseline(created.workdir);
+      const baseline = await captureBaseline(created.workdir);
       baselineFingerprint = baseline.fingerprint;
       baselineFilesJson = JSON.stringify(baseline.snapshot);
     }
@@ -646,14 +561,11 @@ export async function delegateTask(
     });
     runId = run?.id ?? null;
   } catch (err) {
-    // Never strand a pending graph edge: the worker cannot answer this turn.
     terminalizeDelegationMessage(db, messageId, "cancelled", null, null);
     if (isFreshWorker) {
       try {
         await manager.stopThread(threadId);
-      } catch {
-        // worker already gone
-      }
+      } catch { /* ignore */ }
     }
     throw err;
   }
@@ -705,7 +617,7 @@ export async function delegateTask(
   }
 
   const freshRow = getDelegationRow(db, delegationRow.id) ?? delegationRow;
-  const result = getDelegationResultInternal(db, threadId, runId, true, freshRow);
+  const result = await getDelegationResultInternal(db, threadId, runId, true, freshRow);
   const waitResult: DelegateTaskWaitResult = {
     ...result,
     message_id: messageId,
@@ -718,13 +630,13 @@ export async function delegateTask(
   return waitResult;
 }
 
-function getDelegationResultInternal(
+async function getDelegationResultInternal(
   db: DB,
   threadId: string,
   runId: number | null,
   includeDiff: boolean,
   preloadedRow?: DelegationRow | null,
-): DelegationResult {
+): Promise<DelegationResult> {
   const thread = getThread(db, threadId);
   if (!thread) {
     throw Object.assign(new Error(`thread not found: ${threadId}`), { statusCode: 404 });
@@ -740,7 +652,7 @@ function getDelegationResultInternal(
   const status = deriveDelegationStatus(run, pendingApprovals, row);
   const finalMessage = extractFinalMessage(db, run);
   const workdir = thread.workdir;
-  const summary = collectWorktreeSummary(workdir, includeDiff);
+  const summary = await collectWorktreeSummary(workdir, includeDiff);
 
   const mode: DelegationMode = row?.mode === "read_only" ? "read_only" : "implement";
   let readOnlyViolation = false;
@@ -748,13 +660,12 @@ function getDelegationResultInternal(
   if (mode === "read_only") {
     const baseline = row ? parseBaseline(row) : null;
     const verdict = baseline
-      ? computeReadOnlyViolations(workdir, baseline)
+      ? await computeReadOnlyViolations(workdir, baseline)
       : { violation: false, unexpected: [] };
     readOnlyViolation = verdict.violation;
     unexpectedFiles = verdict.unexpected;
   }
 
-  // Persist terminal outcomes on the delegation row + linked graph message.
   if (row && isTerminalDelegationStatus(status)) {
     updateDelegationRow(db, row.id, {
       status,
@@ -792,12 +703,12 @@ function getDelegationResultInternal(
   };
 }
 
-/** Inspect a delegation's live outcome: status, final message, diff, violations. */
-export function getDelegationResult(
+// Inspect a delegation's live outcome: status, final message, diff, violations.
+export async function getDelegationResult(
   db: DB,
   _manager: ThreadManager | null,
   input: { thread_id: string; run_id?: number | null; include_diff?: boolean },
-): DelegationResult {
+): Promise<DelegationResult> {
   return getDelegationResultInternal(
     db,
     input.thread_id,
@@ -806,10 +717,7 @@ export function getDelegationResult(
   );
 }
 
-/**
- * Abort an active delegated run. Never deletes files or reverts the git
- * working tree — the orchestrator (or the user) reviews whatever landed.
- */
+// Abort an active delegated run. Never deletes files or reverts the git
 export async function cancelDelegation(
   db: DB,
   manager: ThreadManager,
@@ -835,9 +743,6 @@ export async function cancelDelegation(
       : listThreadRuns(db, thread.id, 1)[0] ?? null;
   const runTerminal =
     run !== null && ["completed", "failed", "interrupted", "unknown"].includes(run.state);
-  // Only submitting/running/waiting_approval runs are the thread's single
-  // in-flight turn. A queued target must NOT interrupt the live process —
-  // that would kill an unrelated sibling run currently executing.
   const targetIsActiveRun =
     run !== null && ["submitting", "running", "waiting_approval"].includes(run.state);
 
@@ -847,19 +752,13 @@ export async function cancelDelegation(
       try {
         const res = await manager.interrupt(thread.id);
         interrupted = res.accepted;
-      } catch {
-        // interrupt unavailable (thread torn down mid-cancel): fall through to stop
-      }
+      } catch { /* ignore */ }
       if (!interrupted) {
         await manager.stopThread(thread.id);
       }
     }
-    // Live approvals belong to the aborted active turn; expire them so the
-    // worker never lingers in waiting_approval after cancellation.
     expireThreadApprovals(db, thread.id);
   }
-  // Guarantee the target run reflects cancellation even when it was still
-  // queued / awaiting approval when the process was torn down.
   if (run && !runTerminal && ["queued", "submitting", "running", "waiting_approval"].includes(run.state)) {
     updateThreadRun(db, run.id, {
       state: "interrupted",

@@ -6,26 +6,10 @@ import { getThread, listMicaBoundThreads, updateThread } from "../threads/store.
 import { resolveMicaExecutable } from "../runtime-env.js";
 import { createDefaultMicaRunner, createMicaClient, type MicaRunner } from "./client.js";
 
-/**
- * Hook-free discovery of which Mica pane an externally observed session lives
- * in (a Claude/Codex/AGY process started directly inside a Mica terminal).
- *
- * Matching is deliberately conservative — a wrong binding sends keystrokes to
- * the wrong terminal, so ambiguity never resolves to a guess:
- * 1. PID ancestry: if any ancestor of the session pid is a pane's shell pid,
- *    that pane owns the session (exact match).
- * 2. Unique cwd: if exactly one pane that no other thread claims shares the
- *    session's working directory, bind it. Multiple same-directory panes stay
- *    unbound for the user to resolve manually.
- * An existing binding is never overwritten, and remote federated sessions are
- * never bound to the local Mica instance.
- */
-
 export interface ObservedSession {
   threadId: string;
   pid?: number | null;
   cwd?: string | null;
-  /** Remote federated sessions must never touch the local Mica instance. */
   remote?: boolean;
 }
 
@@ -40,24 +24,15 @@ export interface PaneCandidate {
 
 export interface PaneMatcherDeps {
   listPanes(): Promise<PaneCandidate[]>;
-  /** Full parent chain of a pid (ancestors only, self excluded). */
   ancestorPids(pid: number): Promise<number[]>;
 }
 
-/**
- * Remote federated threads live in memory under `remote::<node>::<id>` rather
- * than the local SQLite table, so route handlers check the ID prefix before
- * looking up local rows.
- */
+// Remote federated threads live in memory under `remote::<node>::<id>` rather
 export function isRemoteThreadId(threadId: string): boolean {
   return threadId.startsWith("remote::");
 }
 
-/**
- * Threads federated from a remote node carry federation markers once the
- * federation layer attaches them; read them defensively so this module keeps
- * compiling before that layer lands.
- */
+// Threads federated from a remote node carry federation markers once the
 export function isRemoteThread(
   thread: AgentThread,
 ): boolean {
@@ -65,7 +40,7 @@ export function isRemoteThread(
   return extra.remote_node_id != null || extra.origin === "remote" || isRemoteThreadId(thread.id);
 }
 
-/** Case-insensitive on Windows; separators, duplicates and tails unified. */
+// Case-insensitive on Windows; separators, duplicates and tails unified.
 export function normalizeCwd(cwd: string): string {
   const trimmed = cwd.replace(/[\\/]+$/, "");
   if (process.platform === "win32") {
@@ -74,11 +49,7 @@ export function normalizeCwd(cwd: string): string {
   return trimmed.replace(/\/{2,}/g, "/");
 }
 
-/**
- * Resolve and persist the pane binding for an observed session.
- * Returns the bound pane id, or null when no safe match exists. Threads that
- * already carry a valid binding keep it untouched.
- */
+// Resolve and persist the pane binding for an observed session.
 export async function matchPaneForObservedThread(
   db: DB,
   observed: ObservedSession,
@@ -86,14 +57,12 @@ export async function matchPaneForObservedThread(
 ): Promise<number | null> {
   const thread = getThread(db, observed.threadId);
   if (!thread) return null;
-  // Never overwrite an existing binding from a passive discovery scan.
   if (thread.mica_pane_id != null) return thread.mica_pane_id;
   if (observed.remote || isRemoteThread(thread)) return null;
 
   const panes = await deps.listPanes();
   if (panes.length === 0) return null;
 
-  // 0. Exact mux metadata binding: zero guesswork, skips OS process table queries.
   const byMeta = panes.filter((p) => p.metadata?.["conflux.thread_id"] === thread.id);
   if (byMeta.length === 1) return bindPane(db, thread, byMeta[0].pane_id, "metadata");
   if (byMeta.length > 1) return null;
@@ -102,7 +71,6 @@ export async function matchPaneForObservedThread(
   const localPanes = panes.filter((p) => !p.domain_id || p.domain_id === "local");
   if (localPanes.length === 0) return null;
 
-  // 1. PID ancestry (strictly local PID namespace): the session process descends from a pane's shell.
   if (typeof observed.pid === "number" && Number.isSafeInteger(observed.pid) && observed.pid > 0) {
     let ancestors: number[];
     try {
@@ -112,13 +80,10 @@ export async function matchPaneForObservedThread(
     }
     const family = new Set<number>([observed.pid, ...ancestors]);
     const byPid = localPanes.filter((p) => p.pid != null && family.has(p.pid));
-    // One process has exactly one ancestry; more than one hit means the pane
-    // list is lying, which is a "do not guess" situation.
     if (byPid.length === 1) return bindPane(db, thread, byPid[0].pane_id, "pid_ancestry");
     if (byPid.length > 1) return null;
   }
 
-  // 2. Unique unclaimed cwd (same path style only): multiple same-directory panes stay unbound.
   const cwd = observed.cwd ?? thread.workdir;
   if (cwd) {
     const wanted = normalizeCwd(cwd);
@@ -177,7 +142,7 @@ function walkParentMap(snapshot: Map<number, number> | null, pid: number): numbe
   return chain;
 }
 
-/** Single-call POSIX process table snapshot (replaces up to 16 sequential `ps` calls). */
+// Single-call POSIX process table snapshot (replaces up to 16 sequential `ps` calls).
 function fetchPosixProcessMap(): Promise<Map<number, number> | null> {
   return new Promise((resolve) => {
     execFile(
@@ -202,7 +167,7 @@ function fetchPosixProcessMap(): Promise<Map<number, number> | null> {
   });
 }
 
-/** One read-only CIM snapshot of pid -> ppid on Windows. */
+// One read-only CIM snapshot of pid -> ppid on Windows.
 function fetchWindowsProcessMap(): Promise<Map<number, number> | null> {
   return new Promise((resolve) => {
     execFile(
@@ -231,10 +196,7 @@ function fetchWindowsProcessMap(): Promise<Map<number, number> | null> {
   });
 }
 
-/**
- * Singleflight + short-TTL process table snapshot so bursts of unbound observed
- * threads on startup share one OS query instead of spawning N shells at once.
- */
+// Singleflight + short-TTL process table snapshot so bursts of unbound observed
 async function getCachedProcessMap(): Promise<Map<number, number> | null> {
   const now = Date.now();
   if (cachedProcMap && now - cachedProcMap.at < PROCESS_SNAPSHOT_TTL_MS) {
@@ -262,7 +224,7 @@ export function createProcessAncestorResolver(): (pid: number) => Promise<number
   return cachedAncestorPids;
 }
 
-/** Production deps: real Mica pane list plus the platform process resolver. */
+// Production deps: real Mica pane list plus the platform process resolver.
 export function createDefaultPaneMatcherDeps(db: DB, runner?: MicaRunner): PaneMatcherDeps {
   const resolve = () => runner ?? createDefaultMicaRunner(resolveMicaExecutable(db));
   let cachedPanes: { at: number; panes: PaneCandidate[] } | null = null;

@@ -29,7 +29,7 @@ import type {
   RuntimeAdapter,
   ServerRequestClassification,
 } from "../managed/adapter.js";
-import { AcpStreamConnection, type AcpPermissionOption } from "./connection.js";
+import { AcpStreamConnection, extractUpdateText, type AcpPermissionOption } from "./connection.js";
 
 const TEXT_CAP = 2000;
 
@@ -55,8 +55,6 @@ function buildAcpMcpServers(
       env: Array<{ name: string; value: string }>;
     }
 > {
-  // D3: When the ACP agent advertises `mcpCapabilities.http: true` and Conflux
-  // knows its own HTTP base URL, prefer native Streamable HTTP MCP mounting.
   if (opts.preferHttp && ctx?.httpBaseUrl) {
     const base = ctx.httpBaseUrl.replace(/\/+$/, "");
     const headers: Array<{ name: string; value: string }> = ctx.threadId
@@ -96,21 +94,7 @@ function buildAcpMcpServers(
   }
 }
 
-function extractUpdateText(update: Record<string, unknown>): string | null {
-  const content = update.content;
-  if (typeof content === "string" && content.length > 0) return content;
-  if (content && typeof content === "object" && !Array.isArray(content)) {
-    const c = content as Record<string, unknown>;
-    if (c.type === "text" && typeof c.text === "string" && c.text.length > 0) return c.text;
-  }
-  if (typeof update.text === "string" && update.text.length > 0) return update.text;
-  return null;
-}
-
-/**
- * Text and terminal output attached to a tool call (ACP `content` blocks plus
- * the terminal blocks Antigravity emits), bounded to the tail.
- */
+// Text and terminal output attached to a tool call (ACP `content` blocks plus
 export function extractToolOutput(contentBlocks: unknown): { text: string; truncated: boolean } | null {
   if (!Array.isArray(contentBlocks)) return null;
   const parts: string[] = [];
@@ -136,10 +120,7 @@ function finiteCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-/**
- * Normalize ACP `usage_update` or Antigravity `_meta.antigravity.turnUsage`
- * onto Conflux's shared `ThreadContextUsage` shape.
- */
+// Normalize ACP `usage_update` or Antigravity `_meta.antigravity.turnUsage`
 export function normalizeAcpUsage(raw: unknown, updatedAt = new Date().toISOString()): ThreadContextUsage | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -193,13 +174,10 @@ export function defaultAcpLaunch(
       args = env.ACP_ARGS.split(/\s+/).filter(Boolean);
     }
   }
-  // Antigravity selects its main agent with a CLI flag; enforce identifier safety
-  // so a leading `-` can never inject arbitrary CLI flags.
   const agent = spec.agent?.trim();
   if (agent && /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/.test(agent)) {
     args = [...args, "--agent", agent];
   }
-  // Extra workspace directories: repeatable flag pairs, bounded and deduped.
   const extraDirs = [...new Set((spec.additional_directories ?? []).map((d) => d.trim()).filter(Boolean))].slice(0, 16);
   for (const dir of extraDirs) {
     args = [...args, "--add-dir", dir.slice(0, 1024)];
@@ -207,8 +185,6 @@ export function defaultAcpLaunch(
   if (spec.sandbox_enabled === true) {
     args = [...args, "--sandbox"];
   }
-  // Note: `agy acp` does not accept `--json-schema` (root `agy` print-mode only);
-  // passing it makes `agy acp` reject the flag and exit immediately.
 
   return {
     executable,
@@ -239,8 +215,6 @@ export function createAcpAdapter(opts: {
 
     async initialize(conn, initCtx) {
       const info = (await conn.request("acp/initialize", {
-        // The CLI's own version rides along for Antigravity's clientInfo so the
-        // agent can adapt to the CLI it is talking to.
         ...(initCtx?.runtimeVersion ? { runtimeVersion: initCtx.runtimeVersion } : {}),
       })) as {
         agentInfo?: { name?: string; version?: string };
@@ -260,9 +234,7 @@ export function createAcpAdapter(opts: {
       try {
         const caps = (await conn.request("acp/capabilities")) as { httpMcp?: boolean } | null;
         preferHttp = caps?.httpMcp === true;
-      } catch {
-        // older ACP shim without capabilities query; fall back to stdio MCP
-      }
+      } catch { /* ignore */ }
       const params = {
         cwd,
         model: agent.model ?? undefined,
@@ -299,9 +271,7 @@ export function createAcpAdapter(opts: {
       try {
         const caps = (await conn.request("acp/capabilities")) as { httpMcp?: boolean } | null;
         preferHttp = caps?.httpMcp === true;
-      } catch {
-        // older ACP shim without capabilities query; fall back to stdio MCP
-      }
+      } catch { /* ignore */ }
       const resumed = (await conn.request("acp/session_load", {
         sessionId: threadId,
         cwd: agent.workdir || process.cwd(),
@@ -393,9 +363,6 @@ export function createAcpAdapter(opts: {
       try {
         const res = (await conn.request("acp/session_fork", {
           sessionId: threadId,
-          // An explicit cwd keeps the fork in the thread's workspace instead of
-          // whatever directory the server process happened to start in; the
-          // Conflux MCP server list travels with the fork.
           cwd: forkOpts?.cwd || process.cwd(),
           mcpServers: buildAcpMcpServers(forkOpts?.ctx),
         })) as {
@@ -435,9 +402,6 @@ export function createAcpAdapter(opts: {
             : {}),
         };
 
-        // Antigravity only: the CLI's own `agy usage --json` carries the quota
-        // windows the ACP capabilities handshake does not. Best-effort — a
-        // signed-out or missing CLI keeps the capabilities answer intact.
         let rateLimits: ThreadRateLimitInfo[] = [];
         let usage: Record<string, unknown> | null = null;
         let credits: ThreadAccountResponse["credits"] = null;
@@ -454,9 +418,7 @@ export function createAcpAdapter(opts: {
                 ...(account.email ? {} : cli.account?.email ? { email: cli.account.email } : {}),
               };
             }
-          } catch {
-            // best-effort
-          }
+          } catch { /* ignore */ }
         }
         return {
           supported: true,
@@ -565,7 +527,6 @@ export function createAcpAdapter(opts: {
       const toolKind = typeof toolCall.kind === "string" ? toolCall.kind : "";
       const title = trimCap(toolCall.title, 400);
       const allowCount = options.filter((o) => o.kind?.startsWith("allow")).length;
-      // Multiple allow options represent an explicit single-choice question card.
       const approvalKind: CanonicalApprovalKind =
         allowCount > 1
           ? "userInput"
@@ -620,13 +581,24 @@ export function createAcpAdapter(opts: {
         if (kind === "agent_message_chunk" || kind === "agent_message") {
           const text = extractUpdateText(update);
           if (!text) return null;
+          if (kind === "agent_message_chunk") {
+            return {
+              type: "text",
+              payload: { phase: "delta", delta: text },
+              turnId,
+              agentText: null,
+              turnCompleted: null,
+              ephemeral: true,
+            };
+          }
           return {
             type: "text",
-            payload: { text, delta: kind === "agent_message_chunk" },
+            payload: {
+              text,
+              ...(update.truncated === true ? { truncated: true } : {}),
+            },
             turnId,
-            // Streaming chunks are assembled by AcpConnection and delivered as a single
-            // complete agentText on acp/turn_completed; full agent_message frames pass directly.
-            agentText: kind === "agent_message" ? text : null,
+            agentText: text,
             turnCompleted: null,
           };
         }
@@ -634,9 +606,22 @@ export function createAcpAdapter(opts: {
         if (kind === "agent_thought_chunk" || kind === "agent_thought") {
           const text = extractUpdateText(update);
           if (!text) return null;
+          if (kind === "agent_thought_chunk") {
+            return {
+              type: "thinking",
+              payload: { text, delta: true },
+              turnId,
+              agentText: null,
+              turnCompleted: null,
+              ephemeral: true,
+            };
+          }
           return {
             type: "thinking",
-            payload: { text, delta: kind === "agent_thought_chunk" },
+            payload: {
+              text,
+              ...(update.truncated === true ? { truncated: true } : {}),
+            },
             turnId,
             agentText: null,
             turnCompleted: null,
@@ -658,8 +643,6 @@ export function createAcpAdapter(opts: {
             rawStatus === "canceled";
           return {
             type: "tool",
-            // Output streamed on a still-running tool is progress: publish it
-            // live only. The terminal update carries the final output and persists.
             ...(kind === "tool_call_update" && !terminal && output ? { ephemeral: true } : {}),
             payload: {
               phase: kind === "tool_call" ? "start" : String(update.status ?? "update"),

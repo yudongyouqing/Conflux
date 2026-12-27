@@ -30,15 +30,12 @@ export type SideQuestionRunner = (
 
 let testRunnerOverride: SideQuestionRunner | null = null;
 
-/** Test seam: replace the ephemeral CLI invocation with a deterministic stub. */
+// Test seam: replace the ephemeral CLI invocation with a deterministic stub.
 export function setSideQuestionRunnerForTest(runner: SideQuestionRunner | null): void {
   testRunnerOverride = runner;
 }
 
-/**
- * Extract relative file paths edited by the agent in this thread's event log,
- * powering the `Agent Edits` Git Review scope.
- */
+// Extract relative file paths edited by the agent in this thread's event log,
 export function collectThreadAgentEditedFiles(db: DB, thread: AgentThread): string[] {
   const events = listThreadEvents(db, thread.id, 0, 400);
   const root = resolve(thread.workdir);
@@ -55,8 +52,6 @@ export function collectThreadAgentEditedFiles(db: DB, thread: AgentThread): stri
       rel = trimmed.replace(/^\.\//, "");
     }
     rel = rel.replace(/\\/g, "/");
-    // Win32-style absolute paths (e.g. D:/secret.txt after separator
-    // normalization) must be dropped on every host, not only on Windows.
     if (!rel || isRelativeEscape(rel)) return;
     found.add(rel);
   };
@@ -178,9 +173,7 @@ function extractClaudeJsonResult(stdout: string): string {
     const parsed = JSON.parse(trimmed) as { result?: unknown; text?: unknown };
     if (typeof parsed.result === "string" && parsed.result.trim()) return parsed.result.trim();
     if (typeof parsed.text === "string" && parsed.text.trim()) return parsed.text.trim();
-  } catch {
-    // Fallback to raw stdout if CLI emitted plain text
-  }
+  } catch { /* ignore */ }
   return trimmed;
 }
 
@@ -215,16 +208,12 @@ async function runSideQuestionWithCli(input: SideQuestionRunnerInput): Promise<S
     const { stdout } = await execOneShot(executable, args, thread.workdir);
     return { answer: stdout.trim() || "（无输出）", model };
   }
-  // Antigravity / generic ACP fallback: one-shot headless prompt without touching live session.
   const args = ["-p", prompt];
   const { stdout } = await execOneShot(executable, args, thread.workdir);
   return { answer: stdout.trim() || "（无输出）", model };
 }
 
-/**
- * Answer an ephemeral read-only Side Question (`/btw`) without interrupting
- * any active turn or writing anything to `thread_events`.
- */
+// Answer an ephemeral read-only Side Question (`/btw`) without interrupting
 export async function askThreadSideQuestion(
   db: DB,
   thread: AgentThread,

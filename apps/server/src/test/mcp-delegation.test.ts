@@ -150,7 +150,7 @@ async function openMcpSession(
   threadId: string,
   clientName: string,
 ): Promise<{ client: Client; close: () => Promise<void> }> {
-  const server = createMcpServer(db, threadId, {}, {});
+  const server = await createMcpServer(db, threadId, {}, {});
   const client = new Client({ name: clientName, version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -330,14 +330,14 @@ test("delta rework via thread_id reuses the worker thread and mints a new run_id
     assert.equal(second.thread_id, first.thread_id, "same worker thread reused");
     assert.notEqual(second.run_id, first.run_id, "delta rework mints a new run");
     assert.equal(second.status, "completed");
-    const detail = getDelegationResult(db, manager, {
+    const detail = await getDelegationResult(db, manager, {
       thread_id: second.thread_id,
       run_id: second.run_id!,
     });
     assert.equal(detail.status, "completed");
     assert.deepEqual(detail.touched_files.slice().sort(), ["src/one.ts", "src/two.ts"]);
     // include_diff: false keeps the payload light while files still list.
-    const noDiff = getDelegationResult(db, manager, {
+    const noDiff = await getDelegationResult(db, manager, {
       thread_id: second.thread_id,
       run_id: second.run_id!,
       include_diff: false,
@@ -433,7 +433,7 @@ test("non-git cwd works gracefully for implement (no diff) and read_only (fs-man
       () => (runStateOf(db, dirty.run_id) === "completed" ? true : undefined),
       "plain-dir worker finished",
     );
-    const verdict = getDelegationResult(db, manager, {
+    const verdict = await getDelegationResult(db, manager, {
       thread_id: dirty.thread_id,
       run_id: dirty.run_id!,
     });
@@ -561,7 +561,7 @@ test("read_only delegation shares cwd with a live orchestrator, stays clean, and
       "read-only worker finished",
     );
 
-    const verdict = getDelegationResult(db, manager, {
+    const verdict = await getDelegationResult(db, manager, {
       thread_id: dirty.thread_id,
       run_id: dirty.run_id!,
     });
@@ -611,7 +611,7 @@ test("cancel_delegation aborts an active run, reports cancelled, preserves the w
       "run marked interrupted",
     );
 
-    const after = getDelegationResult(db, manager, {
+    const after = await getDelegationResult(db, manager, {
       thread_id: started.thread_id,
       run_id: started.run_id!,
     });
@@ -637,7 +637,7 @@ test("direct createMcpServer (in-memory transport) registers and executes all 3 
   const manager = makeTestManager(db);
   try {
     const caller = insertCaller(db, "orch-direct-mcp", repoDir);
-    const server = createMcpServer(db, caller.id, {}, { threadManager: manager });
+    const server = await createMcpServer(db, caller.id, {}, { threadManager: manager });
     const client = new Client({ name: "delegation-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -960,7 +960,7 @@ test("reusing a direct-mode read_only worker as implement enforces single-writer
     })) as { run_id: number; approval_mode: string };
     assert.equal(ro2.approval_mode, "auto");
 
-    const oldRunResult = getDelegationResult(db, manager, {
+    const oldRunResult = await getDelegationResult(db, manager, {
       thread_id: ro.thread_id,
       run_id: ro.run_id,
       include_diff: false,

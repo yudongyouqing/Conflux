@@ -50,7 +50,7 @@ interface DiscoveredBody {
   projects: Array<{ name: string; project_id: number | null }>;
 }
 
-test("inspectGitRepoFast answers from the filesystem: real repos, nested dirs, non-repos", () => {
+test("inspectGitRepoFast answers from the filesystem: real repos, nested dirs, non-repos", async () => {
   const root = makeTempDir("cfx-perf-git-");
   const repo = join(root, "fast-repo");
   const plain = join(root, "plain-dir");
@@ -59,19 +59,19 @@ test("inspectGitRepoFast answers from the filesystem: real repos, nested dirs, n
   mkdirSync(plain, { recursive: true });
   const { db, cleanup } = makeDb();
   try {
-    assert.deepEqual(inspectGitRepoFast(repo), { isGit: true, defaultBranch: "trunk" });
+    assert.deepEqual(await inspectGitRepoFast(repo), { isGit: true, defaultBranch: "trunk" });
     assert.deepEqual(
-      inspectGitRepoFast(join(repo, "nested", "deep")),
+      await inspectGitRepoFast(join(repo, "nested", "deep")),
       { isGit: true, defaultBranch: "trunk" },
       "subdirectories resolve the ancestor repository",
     );
-    assert.deepEqual(inspectGitRepoFast(plain), { isGit: false, defaultBranch: null });
-    assert.deepEqual(inspectGitRepoFast(join(root, "missing-dir")), {
+    assert.deepEqual(await inspectGitRepoFast(plain), { isGit: false, defaultBranch: null });
+    assert.deepEqual(await inspectGitRepoFast(join(root, "missing-dir")), {
       isGit: false,
       defaultBranch: null,
     });
 
-    const candidates = discoverProjectCandidates(db, [
+    const candidates = await discoverProjectCandidates(db, [
       { runtime: "claude", cwd: repo, last_activity_at: new Date().toISOString() },
     ]);
     const found = candidates.find((c) => c.name === "fast-repo");

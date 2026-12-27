@@ -21,12 +21,7 @@ import {
   readWorkspaceFile,
 } from "./workspace-tools.js";
 
-// ---------------------------------------------------------------------------
-// Constants & small helpers
-// ---------------------------------------------------------------------------
-
 export const TOOL_NAME_MAX_LENGTH = 128;
-/** Dotted namespace identifier; `__` itself is banned so the MCP name mapping stays reversible. */
 const TOOL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9_-]*)+$/;
 const VALID_DECISIONS: ToolApprovalDecision[] = [
   "allow_once",
@@ -45,19 +40,13 @@ const VALID_STATUSES: ToolInvocationStatus[] = [
   "timed_out",
 ];
 
-/** Hard ceiling for tool output payloads carried through the gateway. */
 export const MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
-/** Row-level summary caps (audit-friendly, never the full payload). */
 export const TOOL_INPUT_SUMMARY_CHARS = 2000;
 export const TOOL_OUTPUT_SUMMARY_CHARS = 4000;
 export const DEFAULT_TOOL_TIMEOUT_MS = 30_000;
 export const DEFAULT_TOOL_APPROVAL_TIMEOUT_MS = 5 * 60_000;
 
-/**
- * Namespaced MCP identifier: `conflux_tool__<sanitized_name>` with every
- * dot/slash run collapsed into `__`, so Conflux tools can never collide with
- * tools exposed by the user's own external MCP servers.
- */
+// Namespaced MCP identifier: `conflux_tool__<sanitized_name>` with every
 export function toMcpToolName(name: string): string {
   return `conflux_tool__${name.replace(/[./\\]+/g, "__")}`;
 }
@@ -80,7 +69,7 @@ function summarizeJson(value: unknown, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
 
-/** Truncate any tool output to the 64 KB byte ceiling, flagging truncation. */
+// Truncate any tool output to the 64 KB byte ceiling, flagging truncation.
 function capToolOutput(value: unknown): {
   output: unknown;
   summary: string;
@@ -107,10 +96,6 @@ function capToolOutput(value: unknown): {
     truncated: true,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Zero-dependency JSON Schema validator
-// ---------------------------------------------------------------------------
 
 export interface JsonSchemaIssue {
   path: string;
@@ -148,13 +133,7 @@ function jsonDeepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-/**
- * Minimal recursive JSON Schema validator covering the keywords the Tool
- * System contracts rely on: `type`, `required`, `properties`, `enum`,
- * `minimum`/`maximum` (+ exclusive bounds), `minLength`/`maxLength`,
- * `minItems`/`maxItems`, `items`, and `additionalProperties`.
- * Unknown keywords are ignored (never a validation failure).
- */
+// Minimal recursive JSON Schema validator covering the keywords the Tool
 export function validateJsonSchemaValue(
   schema: unknown,
   value: unknown,
@@ -253,7 +232,6 @@ export function validateJsonSchemaValue(
         }
       }
     } else if (Array.isArray(schema.required)) {
-      // Object schemas may declare `required` without `properties`; keys are just presence checks.
       for (const key of schema.required) {
         if (typeof key === "string" && !(key in value)) {
           issues.push({ path: `${path}.${key}`, message: `缺少必填字段 ${key}` });
@@ -265,18 +243,11 @@ export function validateJsonSchemaValue(
   return issues;
 }
 
-// ---------------------------------------------------------------------------
-// Registry
-// ---------------------------------------------------------------------------
-
-/** Runtime context handed to tool handlers (core-owned; never serialized). */
 export interface ToolHandlerContext {
   db: DB;
   threadId: string | null;
-  /** Resolved calling thread workdir; built-in workspace tools require it. */
   workdir: string | null;
   callerKind: ToolCallerKind;
-  /** Aborted when the gateway execution timeout fires. */
   signal?: AbortSignal;
 }
 
@@ -290,41 +261,25 @@ export interface ToolRegistration {
   title: string;
   description: string;
   risk_level: ToolRiskLevel;
-  /** JSON Schema (object) validated before the handler runs. */
   input_schema: Record<string, unknown>;
   handler: ToolHandler;
   source?: ToolSource;
   plugin_id?: string | null;
-  /** Registration-time defaults; persisted policy overrides win. */
   defaults?: {
     enabled?: boolean;
     expose_to_mcp?: boolean;
     always_trusted?: boolean;
   };
-  /** Per-tool execution timeout override (ms). */
   timeoutMs?: number;
-  /** True when the handler needs the calling thread's workdir (built-in workspace tools). */
   requiresWorkdir?: boolean;
 }
 
 export interface ToolInvokeOptions {
   callerKind?: ToolCallerKind;
   threadId?: string | null;
-  /**
-   * Explicit workdir override used when no thread scopes the call (e.g.
-   * workflow tool steps resolve the project root). Ignored when threadId
-   * resolves a thread of its own.
-   */
   workdir?: string | null;
-  /** Bounded execution timeout override (default 30s). */
   timeoutMs?: number;
-  /** How long to wait for a human approval decision before failing closed (default 5 min). */
   approvalTimeoutMs?: number;
-  /**
-   * `detach` (async_approval): resolve with `pending_approval` immediately after
-   * publishing the approval request; the invocation finishes in the background
-   * once a human decides.
-   */
   approvalMode?: "wait" | "detach";
 }
 
@@ -369,18 +324,11 @@ function sessionAllowanceKey(threadId: string | null, toolName: string): string 
   return `${threadId ?? "global"}::${toolName}`;
 }
 
-/**
- * Unified tool registry & execution gateway: JSON Schema validation,
- * 3-tier approval governance, timeout + 64 KB output caps, SQLite auditing,
- * and live-events publication for the web console and MCP bridge.
- */
 export class ToolRegistry {
   readonly db: DB;
   private readonly registrations = new Map<string, ToolRegistration>();
   private readonly changedListeners = new Set<() => void>();
-  /** `${threadId ?? "global"}::${toolName}` grants scoped by allow_session. */
   private readonly sessionAllowed = new Set<string>();
-  /** invocationId -> live approval waiter (only while status = pending_approval). */
   private readonly approvalWaiters = new Map<number, ApprovalWaiter>();
   private readonly defaultTimeoutMs: number;
   private readonly defaultApprovalTimeoutMs: number;
@@ -391,8 +339,6 @@ export class ToolRegistry {
     this.defaultApprovalTimeoutMs =
       opts.defaultApprovalTimeoutMs ?? DEFAULT_TOOL_APPROVAL_TIMEOUT_MS;
   }
-
-  // -- registration & inventory --------------------------------------------
 
   register(input: ToolRegistration): ToolDescriptor {
     const name = typeof input.name === "string" ? input.name.trim() : "";
@@ -474,7 +420,7 @@ export class ToolRegistry {
     };
   }
 
-  /** Live change-listener count — leak diagnostics for the MCP tool bridge. */
+  // Live change-listener count — leak diagnostics for the MCP tool bridge.
   get toolsChangedListenerCount(): number {
     return this.changedListeners.size;
   }
@@ -488,8 +434,6 @@ export class ToolRegistry {
       }
     }
   }
-
-  // -- policy governance -----------------------------------------------------
 
   updateToolPolicy(name: string, req: ToolPolicyUpdateRequest): ToolDescriptor {
     const body = isRecord(req) ? req : {};
@@ -516,8 +460,6 @@ export class ToolRegistry {
     const descriptor = this.getDescriptor(name);
     if (!descriptor) throw makeHttpErr(404, `TOOL_NOT_FOUND: 未注册的工具：${name}`);
 
-    // Insert carries the *final* merged values; on conflict only the patched
-    // columns are taken from the insert, so untouched overrides survive.
     const finalValues = {
       enabled: body.enabled ?? descriptor.enabled,
       expose_to_mcp: body.expose_to_mcp ?? descriptor.expose_to_mcp,
@@ -547,8 +489,6 @@ export class ToolRegistry {
     this.notifyToolsChanged();
     return updated;
   }
-
-  // -- approval inbox ---------------------------------------------------------
 
   listPendingApprovals(): PendingToolApproval[] {
     const rows = this.db
@@ -587,11 +527,7 @@ export class ToolRegistry {
     });
   }
 
-  /**
-   * Resolve a pending tool approval. Allow decisions unblock the waiting
-   * invocation (which then executes through the normal pipeline); deny (and
-   * timeouts) fail closed. Stale rows without a live waiter fail closed too.
-   */
+  // Resolve a pending tool approval. Allow decisions unblock the waiting
   async resolveToolApproval(
     invocationId: number,
     decision: ToolApprovalDecision,
@@ -623,8 +559,6 @@ export class ToolRegistry {
         status: decision === "deny" ? "denied" : "running",
       };
     }
-    // No live waiter (e.g. waiting process exited): fail closed so nothing
-    // silently executes off a resurrected approval.
     const closed = decision === "deny" ? "APPROVAL_DENIED" : "APPROVAL_CONTEXT_LOST";
     const completedAt = nowIso();
     this.db
@@ -668,7 +602,7 @@ export class ToolRegistry {
     };
   }
 
-  /** Drop session-scoped approvals (e.g. when a thread goes offline). */
+  // Drop session-scoped approvals (e.g. when a thread goes offline).
   clearSessionAllowance(threadId?: string | null): void {
     if (threadId === undefined) {
       this.sessionAllowed.clear();
@@ -679,8 +613,6 @@ export class ToolRegistry {
       if (key.startsWith(prefix)) this.sessionAllowed.delete(key);
     }
   }
-
-  // -- audit log ---------------------------------------------------------------
 
   listInvocations(filter: ToolInvocationFilter = {}): {
     invocations: ToolInvocationRecord[];
@@ -753,8 +685,6 @@ export class ToolRegistry {
       completed_at: (row.completed_at as string | null) ?? null,
     };
   }
-
-  // -- execution gateway --------------------------------------------------------
 
   async invoke(
     name: string,
@@ -891,8 +821,6 @@ export class ToolRegistry {
     };
 
     if (opts.approvalMode === "detach") {
-      // Async mode: return the pending envelope immediately; the invocation
-      // completes in the background once a human decides (or times out).
       void runAfterDecision().catch((err) => {
         logger.warn({ err, tool: name, invocationId }, "detached tool invocation failed");
       });
@@ -936,8 +864,6 @@ export class ToolRegistry {
         args.createdAt,
       );
     }
-    // Re-check liveness and enabled policy after the approval wait: if the tool
-    // was disabled or its plugin was deactivated/untrusted while waiting, fail closed.
     const currentReg = this.registrations.get(descriptor.name);
     const currentDesc = currentReg ? this.getDescriptor(descriptor.name) : null;
     if (!currentReg || !currentDesc || !currentDesc.enabled) {
@@ -1212,10 +1138,6 @@ export class ToolRegistry {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Built-in reference tools (backed by workspace-tools.ts)
-// ---------------------------------------------------------------------------
-
 const BUILTIN_LIST_FILES_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
@@ -1279,7 +1201,7 @@ function intField(input: Record<string, unknown>, key: string): number | undefin
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-/** Register the built-in reference tools so the registry works end-to-end immediately. */
+// Register the built-in reference tools so the registry works end-to-end immediately.
 export function registerBuiltinWorkspaceTools(registry: ToolRegistry): void {
   registry.register({
     name: "conflux.workspace.list_files",
@@ -1329,10 +1251,6 @@ export function registerBuiltinWorkspaceTools(registry: ToolRegistry): void {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Process-level singleton (mirrors the ThreadManager registry pattern)
-// ---------------------------------------------------------------------------
-
 let globalToolRegistry: ToolRegistry | null = null;
 
 export function getToolRegistry(): ToolRegistry | null {
@@ -1343,7 +1261,7 @@ export function setToolRegistry(registry: ToolRegistry | null): void {
   globalToolRegistry = registry;
 }
 
-/** Fresh registry bound to `db` with the built-in reference tools pre-registered. */
+// Fresh registry bound to `db` with the built-in reference tools pre-registered.
 export function createToolRegistry(db: DB, opts: ToolRegistryOptions = {}): ToolRegistry {
   const registry = new ToolRegistry(db, opts);
   registerBuiltinWorkspaceTools(registry);

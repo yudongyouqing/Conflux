@@ -5,16 +5,11 @@ interface ModalShellProps {
   onClose: () => void;
   children: ReactNode;
   testId?: string;
-  /** Accessible name when the dialog does not bind `ariaLabelledBy`. */
   ariaLabel?: string;
   ariaLabelledBy?: string;
-  /** Layout placement: centered dialog (default) or top-anchored command palette. */
   align?: "center" | "top";
-  /** Extra classes for the scrim container (e.g. custom z-index or padding). */
   backdropClassName?: string;
-  /** Classes for the inner dialog panel (width, padding, flex layout). */
   panelClassName?: string;
-  /** Disable closing via Escape or scrim click (e.g. while submitting). */
   dismissible?: boolean;
 }
 
@@ -29,10 +24,7 @@ function shouldAnimateExit(): boolean {
   return true;
 }
 
-/**
- * Unified modal overlay primitive: dark-safe blurred scrim + glass panel with
- * spatial enter/exit motion, Escape/backdrop dismissal, and scroll containment.
- */
+// Unified modal overlay primitive: dark-safe blurred scrim + glass panel with
 export function ModalShell({
   open,
   onClose,

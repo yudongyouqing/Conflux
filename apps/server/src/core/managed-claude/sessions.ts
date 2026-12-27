@@ -13,15 +13,6 @@ import type { ProviderSessionSummary } from "@conflux/shared";
 import type { AdapterOfflineSession } from "../managed/adapter.js";
 import { logger } from "../../log.js";
 
-/**
- * Top-level Claude Agent SDK session operations (fork/rename/tag/archive and
- * subagent transcripts). These act on the CLI's own session files under
- * `~/.claude/projects` and need no live connection, only the project `dir`.
- *
- * The real implementations lazy-import the SDK package; tests inject fakes
- * through `ThreadManagerOptions.claudeSessionLoader` so no CLI is ever spawned.
- */
-
 export interface ClaudeSdkSessionModule {
   forkSession(sessionId: string, options?: ForkSessionOptions): Promise<ForkSessionResult>;
   renameSession(sessionId: string, title: string, options?: SessionMutationOptions): Promise<void>;
@@ -40,13 +31,12 @@ export interface ClaudeSdkSessionModule {
   getSessionMessages?(sessionId: string, options?: GetSessionMessagesOptions): Promise<SessionMessage[]>;
 }
 
-/** Loads the real SDK module on first use. Overridable for tests. */
+// Loads the real SDK module on first use. Overridable for tests.
 export const defaultClaudeSessionLoader = async (): Promise<ClaudeSdkSessionModule> => {
   const mod = (await import("@anthropic-ai/claude-agent-sdk")) as unknown as ClaudeSdkSessionModule;
   return mod;
 }
 
-/** Cap on subagent transcript messages returned in one response. */
 const SUBAGENT_MESSAGE_LIMIT = 200;
 
 function toProviderSummary(info: SDKSessionInfo): ProviderSessionSummary | null {
@@ -66,8 +56,6 @@ function toProviderSummary(info: SDKSessionInfo): ProviderSessionSummary | null 
 export function createClaudeOfflineSession(
   loadModule: () => Promise<ClaudeSdkSessionModule> = defaultClaudeSessionLoader,
 ): AdapterOfflineSession {
-  /** `dir` is optional for the SDK (it then searches all projects) but passing
-   *  the thread's workdir keeps the lookup off the home-directory scan. */
   const dirOpts = (workdir: string): SessionMutationOptions =>
     workdir.trim() ? { dir: workdir } : {};
 
@@ -154,10 +142,9 @@ export function createClaudeOfflineSession(
   };
 }
 
-/** The adapter's default offline session; failures are logged by the caller. */
 export const claudeOfflineSession: AdapterOfflineSession = createClaudeOfflineSession();
 
-/** Log a failed best-effort session sync without ever surfacing it to the user. */
+// Log a failed best-effort session sync without ever surfacing it to the user.
 export function logSessionSyncFailure(op: string, threadId: string, err: unknown): void {
   logger.debug(
     { err: err instanceof Error ? err.message : String(err), threadId, op },

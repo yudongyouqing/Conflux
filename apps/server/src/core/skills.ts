@@ -31,7 +31,6 @@ import { isPathInside, normKey } from "./plugins.js";
 import { logger } from "../log.js";
 
 export interface SkillManagerOptions {
-  /** Override user home directory (used by tests to avoid touching real ~). */
   homeDir?: string;
 }
 
@@ -60,7 +59,7 @@ function hashSkillContent(content: string): string {
   return createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 12);
 }
 
-/** Parse YAML frontmatter (`name` and `description`) from a SKILL.md document. */
+// Parse YAML frontmatter (`name` and `description`) from a SKILL.md document.
 export function parseSkillFrontmatter(
   content: string,
   fallbackName: string,
@@ -196,21 +195,7 @@ function findMatchingRootForDir(
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Realpath confinement: the lexical root match above is not enough on its own
-// because a skill directory or SKILL.md may be a symlink pointing outside every
-// allowed root (e.g. ~/.bashrc or a sibling directory). The gates below verify
-// the real locations: cross-root links Conflux treats as legitimate
-// (.claude/skills/<name> -> .agents/skills/<name>) keep working because both
-// ends are allowed roots; anything escaping ALL allowed roots is rejected.
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve a realpath, mapping only genuinely-missing paths (ENOENT/ENOTDIR)
- * to null. Any other failure (EPERM, EBUSY, EIO, …) throws 403 so confinement
- * fails CLOSED: swallowing it would let a transiently unresolvable path skip
- * the symlink checks and be written through.
- */
+// Resolve a realpath, mapping only genuinely-missing paths (ENOENT/ENOTDIR)
 function realPathOrNull(p: string): string | null {
   try {
     return realpathSync(p);
@@ -221,7 +206,7 @@ function realPathOrNull(p: string): string | null {
   }
 }
 
-/** Tolerant variant for read-only scans: never throws, logs unexpected failures. */
+// Tolerant variant for read-only scans: never throws, logs unexpected failures.
 function realPathOrNullTolerant(p: string, label: string): string | null {
   try {
     return realpathSync(p);
@@ -234,7 +219,7 @@ function realPathOrNullTolerant(p: string, label: string): string | null {
   }
 }
 
-/** Real locations of every allowed skill root (enabled and disabled siblings). */
+// Real locations of every allowed skill root (enabled and disabled siblings).
 function allowedRealRootDirs(roots: AllowedSkillRoot[]): string[] {
   const out: string[] = [];
   for (const root of roots) {
@@ -246,12 +231,7 @@ function allowedRealRootDirs(roots: AllowedSkillRoot[]): string[] {
   return out;
 }
 
-/**
- * Reject (403) a deployment directory whose realpath escapes every allowed
- * skill root. Returns the directory's real path (or null when it does not
- * exist — missing paths are left to the caller's existence checks, mirroring
- * the lexical guard's 404 semantics).
- */
+// Reject (403) a deployment directory whose realpath escapes every allowed
 function confinedRealSkillDir(realRoots: string[], skillDir: string): string | null {
   const dirReal = realPathOrNull(skillDir);
   if (!dirReal) return null;
@@ -261,28 +241,17 @@ function confinedRealSkillDir(realRoots: string[], skillDir: string): string | n
   return dirReal;
 }
 
-/**
- * Reject (403) a SKILL.md whose realpath leaves the skill directory's real
- * path — symlinked skill files must stay inside their own deployment. Paths
- * that do not exist yet are allowed through: creation and 404 semantics stay
- * with the caller. Returns the verified real path so callers can act on the
- * file they actually checked (narrowing the check→use window).
- */
+// Reject (403) a SKILL.md whose realpath leaves the skill directory's real
 function assertSkillFileRealConfined(dirReal: string | null, skillFile: string): string | null {
   try {
     lstatSync(skillFile);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code === "ENOENT" || code === "ENOTDIR") return null;
-    // Exists-check failed for a transient reason (EPERM/EBUSY/…): failing
-    // open here would let the write target be chosen by filesystem timing
-    // instead of by policy, so fail closed like realPathOrNull does.
     throw makeHttpErr(403, `SKILL.md 无法检查（${code ?? "unknown"}）：${skillFile}`);
   }
   const fileReal = realPathOrNull(skillFile);
   if (!fileReal) {
-    // Exists per lstat (e.g. a dangling symlink) but unresolvable: never serve
-    // or write through it.
     throw makeHttpErr(403, "SKILL.md 无法解析（可能为失效符号链接）");
   }
   if (dirReal && !isPathInside(fileReal, dirReal)) {
@@ -291,15 +260,7 @@ function assertSkillFileRealConfined(dirReal: string | null, skillFile: string):
   return fileReal;
 }
 
-/**
- * Reject (403) any symlink inside a skill tree whose realpath escapes every
- * allowed skill root. Needed before dereferencing copies (`cpSync` with
- * `dereference: true`): without it a normal-looking skill carrying
- * `notes.txt -> ~/.ssh/id_rsa` would materialize host file bytes into the
- * copy target. Unreadable subtrees/entries abort the walk (fail closed) — the
- * copy must not proceed past anything it could not inspect. Confined
- * cross-root links stay allowed; cycles are walked once.
- */
+// Reject (403) any symlink inside a skill tree whose realpath escapes every
 function assertTreeSymlinksConfined(sourceDir: string, realRoots: string[]): void {
   const visited = new Set<string>();
   const walk = (dir: string): void => {
@@ -328,7 +289,6 @@ function assertTreeSymlinksConfined(sourceDir: string, realRoots: string[]): voi
         if (!real || !realRoots.some((base) => isPathInside(real, base))) {
           throw makeHttpErr(403, "技能目录内的符号链接越出允许的技能根目录");
         }
-        // Follow into the confined target so nested links are checked too.
         let st;
         try {
           st = statSync(full);
@@ -386,10 +346,6 @@ function scanDirectory(
     }
     if (!isDir) continue;
 
-    // Followed dir symlinks must still resolve inside some allowed skill root
-    // (cross-root links are fine); escapes are skipped like the plugin scanner
-    // skips escaping plugin symlinks, never listed or read — with a warn so a
-    // hidden deployment is diagnosable instead of silently vanishing.
     const dirReal = realPathOrNullTolerant(fullDir, "skill deployment");
     if (!dirReal) continue;
     if (!realRoots.some((base) => isPathInside(dirReal, base))) {
@@ -431,9 +387,7 @@ function scanDirectory(
           updated_at: new Date(st.mtimeMs).toISOString(),
         },
       });
-    } catch {
-      // Unreadable skill file is skipped cleanly.
-    }
+    } catch { /* ignore */ }
   }
 
   return out;
@@ -447,7 +401,7 @@ function deploymentPriority(d: Omit<SkillDeployment, "sync_state">): number {
   return 4;
 }
 
-/** Scan all global and project-local skill directories and return grouped inventory. */
+// Scan all global and project-local skill directories and return grouped inventory.
 export function listSkillInventory(
   db: DB,
   opts: SkillManagerOptions = {},
@@ -535,7 +489,7 @@ function makeHttpErr(statusCode: number, message: string): Error & { statusCode:
   return Object.assign(new Error(message), { statusCode });
 }
 
-/** Read raw SKILL.md content after verifying strict confinement to allowed skill roots. */
+// Read raw SKILL.md content after verifying strict confinement to allowed skill roots.
 export function readSkillContent(
   db: DB,
   skillFile: string,
@@ -565,7 +519,7 @@ export function readSkillContent(
   };
 }
 
-/** Atomically save updated SKILL.md content after verifying path confinement. */
+// Atomically save updated SKILL.md content after verifying path confinement.
 export function writeSkillContent(
   db: DB,
   skillFile: string,
@@ -596,10 +550,7 @@ export function writeSkillContent(
   };
 }
 
-/**
- * Deploy a skill to another Agent or Project as an independent recursive Copy.
- * Dereferences symlinks so the target copy is always self-contained.
- */
+// Deploy a skill to another Agent or Project as an independent recursive Copy.
 export function deploySkillCopy(
   db: DB,
   req: DeploySkillRequest,
@@ -627,9 +578,6 @@ export function deploySkillCopy(
   if (!existsSync(sourceSkillFile)) {
     throw makeHttpErr(404, "source_dir does not contain SKILL.md");
   }
-  // The copy dereferences symlinks, so the source SKILL.md must not itself be
-  // a link smuggling outside content into the new deployment, and no symlink
-  // anywhere in the tree may escape the allowed roots.
   assertSkillFileRealConfined(sourceDirReal, sourceSkillFile);
   assertTreeSymlinksConfined(resolvedSource, realRoots);
 
@@ -677,22 +625,15 @@ export function deploySkillCopy(
 function moveDirectorySafe(fromDir: string, toDir: string, realRoots: string[]): void {
   mkdirSync(dirname(toDir), { recursive: true });
   try {
-    // Plain rename never dereferences symlinks: links (and their outside
-    // targets) move untouched, which is what "moving" a deployment means.
     renameSync(fromDir, toDir);
   } catch {
-    // Cross-device fallback copies WITH dereference, so the tree must be
-    // link-clean before its content can be materialized at the destination.
     assertTreeSymlinksConfined(fromDir, realRoots);
     cpSync(fromDir, toDir, { recursive: true, dereference: true });
     rmSync(fromDir, { recursive: true, force: true });
   }
 }
 
-/**
- * Non-destructively toggle a skill deployment enabled/disabled by moving it
- * between `<skillsRoot>/<dirName>` and sibling `<parent>/.skills-disabled/<dirName>`.
- */
+// Non-destructively toggle a skill deployment enabled/disabled by moving it
 export function toggleSkillDeployment(
   db: DB,
   req: ToggleSkillRequest,
@@ -729,7 +670,7 @@ export function toggleSkillDeployment(
   return { skill_dir: destDir, enabled: wantEnabled };
 }
 
-/** Safely remove a single skill deployment directory inside an allowed root. */
+// Safely remove a single skill deployment directory inside an allowed root.
 export function deleteSkillDeployment(
   db: DB,
   skillDir: string,

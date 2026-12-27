@@ -94,20 +94,15 @@ export function LiveMeshGraph({
   const [selectedCallId, setSelectedCallId] = useState<number | null>(null);
   const [expandedContextIds, setExpandedContextIds] = useState<Record<number, boolean>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
-  // Call actions (approve / hangup / mode switch) report failures here instead
-  // of dying as unhandled rejections — e.g. 409 races handled in another tab.
   const [actionError, setActionError] = useState<string | null>(null);
-  // Configured guardrail cap for the hop counter in the drawer header.
   const settingsQuery = useSettings();
   const maxAutonomousHops = settingsQuery.data?.settings?.max_autonomous_hops ?? null;
 
-  // Drawer direct follow-up composer state
   const [drawerReversed, setDrawerReversed] = useState(false);
   const [drawerDraft, setDrawerDraft] = useState("");
   const [drawerSending, setDrawerSending] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
 
-  // Bottom quick-@ dispatch bar state
   const [dispatchFrom, setDispatchFrom] = useState<string>(WEB_CONSOLE_ID);
   const [dispatchTo, setDispatchTo] = useState<string>("");
   const [dispatchPrompt, setDispatchPrompt] = useState("");
@@ -115,7 +110,6 @@ export function LiveMeshGraph({
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const dispatchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Rule 1: strictly show live active nodes; offline/stopped/disconnected nodes stay hidden.
   const liveNodes = useMemo(
     () =>
       graph.nodes.filter(
@@ -129,7 +123,6 @@ export function LiveMeshGraph({
     [liveNodes],
   );
 
-  // Organize live nodes strictly as Host -> Directory -> Session with deterministic coordinates.
   const layout = useMemo(() => {
     const localLabel = localHostname || "localhost";
     const isLocalHostLabel = (h: string | null | undefined) =>
@@ -215,7 +208,6 @@ export function LiveMeshGraph({
     return { hosts, nodePos, canvasW, canvasH: maxCanvasH };
   }, [liveNodes, localHostname]);
 
-  // Group visible live-node calls by directed pair so each active pair draws one crisp edge.
   const edgeBundles = useMemo<DirectedEdgeBundle[]>(() => {
     const allowedEdgePairs = new Set(graph.edges.map((e) => `${e.from}->${e.to}`));
     const candidates = allCalls.filter((c) => {
@@ -251,7 +243,6 @@ export function LiveMeshGraph({
     return bundles;
   }, [allCalls, graph.edges, layout.nodePos]);
 
-  // Board view: chronological stream of calls touching any currently live node.
   const boardCalls = useMemo(() => {
     const liveOnly = allCalls.filter(
       (c) => nodeById.has(c.from_session) || nodeById.has(c.to_session),
@@ -273,7 +264,6 @@ export function LiveMeshGraph({
     return allCalls.find((c) => c.id === selectedCallId) ?? null;
   }, [allCalls, selectedCallId]);
 
-  // Full bidirectional A <-> B data stream for the opened edge drawer.
   const selectedEdgeStream = useMemo(() => {
     if (!selectedCall) return [];
     const a = selectedCall.from_session;
@@ -423,7 +413,6 @@ export function LiveMeshGraph({
       data-testid="live-mesh-graph"
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
     >
-      {/* Top Bar: Status + Graph / Board Toggle */}
       <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-line bg-paper px-4">
         <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
           <h1 className="m-0 whitespace-nowrap text-[13px] font-semibold text-ink">
@@ -484,7 +473,6 @@ export function LiveMeshGraph({
         </div>
       </header>
 
-      {/* Transient call-action failure feedback (approve / hangup / mode switch) */}
       {actionError && (
         <div
           role="alert"
@@ -504,7 +492,6 @@ export function LiveMeshGraph({
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Main Area: Graph Canvas OR Chronological Swarm Board */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {viewMode === "graph" ? (
             <div className="cfx-dot-grid relative flex-1 overflow-auto overscroll-contain">
@@ -520,7 +507,6 @@ export function LiveMeshGraph({
                   className="relative"
                   style={{ width: layout.canvasW, height: layout.canvasH }}
                 >
-                  {/* Host & Directory Zones */}
                   {layout.hosts.map((h) => (
                     <div key={h.host}>
                       <div
@@ -565,7 +551,6 @@ export function LiveMeshGraph({
                     </div>
                   ))}
 
-                  {/* Flowing Call Edges SVG (clickable stroke hit area) */}
                   <svg
                     className="pointer-events-none absolute inset-0 z-[4]"
                     width={layout.canvasW}
@@ -663,7 +648,6 @@ export function LiveMeshGraph({
                     })}
                   </svg>
 
-                  {/* Edge Midpoint Pills */}
                   {edgeBundles.map((bundle, idx) => {
                     const pFrom = layout.nodePos.get(bundle.from)!;
                     const pTo = layout.nodePos.get(bundle.to)!;
@@ -736,7 +720,6 @@ export function LiveMeshGraph({
                     );
                   })}
 
-                  {/* Live Session Nodes (Single-click enters real workbench) */}
                   {layout.hosts.flatMap((h) =>
                     h.dirs.flatMap((d) =>
                       d.nodes.map(({ node, x, y }) => {
@@ -865,7 +848,6 @@ export function LiveMeshGraph({
               )}
             </div>
           ) : (
-            /* Chronological Swarm Board View (AGY Swarm Message Board style) */
             <div
               data-testid="mesh-board-view"
               className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
@@ -1043,7 +1025,6 @@ export function LiveMeshGraph({
             </div>
           )}
 
-          {/* Bottom Compact @Online-Node Quick-Dispatch Bar */}
           {liveNodes.length > 0 && (
             <form
               data-testid="mesh-quick-dispatch"
@@ -1134,7 +1115,6 @@ export function LiveMeshGraph({
           )}
         </div>
 
-        {/* Smooth Sliding Right Edge Data-Stream Drawer (Full A <-> B history + follow-up) */}
         <aside
           data-testid="mesh-audit-drawer"
           data-open={selectedCall ? "true" : "false"}
@@ -1272,7 +1252,6 @@ export function LiveMeshGraph({
                 })}
               </div>
 
-              {/* Direct follow-up on this A <-> B edge */}
               <form
                 onSubmit={(e) => void handleDrawerFollowup(e)}
                 className="space-y-2 border-t border-line p-3"

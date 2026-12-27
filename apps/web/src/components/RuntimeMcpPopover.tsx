@@ -34,7 +34,6 @@ const SCOPE_LABELS: Record<string, string> = {
   local: "本地",
 };
 
-/** Permission-mode options for one server (Claude only). */
 const PERMISSION_MODE_OPTIONS: Array<{ value: RuntimeMcpPermissionMode; label: string }> = [
   { value: null, label: "继承" },
   { value: "default", label: "默认询问" },
@@ -51,7 +50,7 @@ const DOT_CLASSES: Record<DotTone, string> = {
   muted: "bg-ink/20",
 };
 
-/** One server's badge: status is written out, the dot only repeats it. */
+// One server's badge: status is written out, the dot only repeats it.
 export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; dot: DotTone } {
   switch (status) {
     case "connected":
@@ -70,16 +69,13 @@ export function mcpServerBadge(status: RuntimeMcpServerState): { label: string; 
 }
 
 export interface McpOverallHealth {
-  /** Servers that are up right now (disabled ones are neither up nor broken). */
   connected: number;
-  /** Locally configured (not yet live-connected) active servers. */
   configured: number;
-  /** Servers the user may need to act on (failed, pending, or waiting for auth). */
   attention: number;
   level: "ok" | "configured" | "warning" | "danger" | "empty";
 }
 
-/** Roll-up for the pill's dot: green when live-connected, accent when locally configured, red/amber on issues. */
+// Roll-up for the pill's dot: green when live-connected, accent when locally configured, red/amber...
 export function mcpOverallHealth(servers: RuntimeMcpServerStatus[]): McpOverallHealth {
   let connected = 0;
   let configured = 0;
@@ -121,19 +117,13 @@ const HEALTH_DOT: Record<McpOverallHealth["level"], DotTone> = {
 
 interface RuntimeMcpPopoverProps {
   threadId: string;
-  /** Interactive sessions expose the MCP surface (defaults to live-only when `live` is omitted). */
   enabled: boolean;
-  /** Whether the runtime process is currently live (defaults to `enabled`). */
   live?: boolean;
-  /** Whether a stopped managed thread can be woken directly from this popover. */
   canActivate?: boolean;
-  /** Wake/resume callback for stopped managed sessions. */
   onActivate?: () => Promise<void>;
-  /** Runtime of the thread: Claude gains dynamic servers + permission modes, Codex gains reload/OAuth. */
   runtime?: RuntimeId | null;
 }
 
-/** One pending dynamic-server row of the "添加 MCP" form. */
 interface DraftServer {
   name: string;
   type: "stdio" | "http" | "sse";
@@ -143,11 +133,7 @@ interface DraftServer {
 
 const EMPTY_DRAFT: DraftServer = { name: "", type: "stdio", command: "", url: "" };
 
-/**
- * Composer pill with the live session's MCP health and a frosted-glass panel to
- * reconnect/reload servers, enable/disable them, manage dynamic servers and
- * per-server permission overrides (Claude), and start OAuth logins.
- */
+// Composer pill with the live session's MCP health and a frosted-glass panel to
 export function RuntimeMcpPopover({
   threadId,
   enabled,
@@ -161,8 +147,6 @@ export function RuntimeMcpPopover({
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const hoverTimerRef = useRef<number | null>(null);
-  // Query both live runtime status and local CLI MCP configs so offline threads
-  // show real configured servers immediately without a "disconnected" wall.
   const mcpQuery = useThreadRuntimeMcp(threadId, enabled, open);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -192,10 +176,6 @@ export function RuntimeMcpPopover({
   const [activating, setActivating] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
   const [draft, setDraft] = useState<DraftServer>(EMPTY_DRAFT);
-  // Names this panel added dynamically: only they can be removed again —
-  // servers from settings files or plugins are managed by their owners.
-  // Seeded from (and written back to) the per-thread ephemeral store so a
-  // thread switch never forgets them or wipes them on the next apply.
   const [dynamicServers, setDynamicServers] = useState<Record<string, RuntimeMcpServerConfig>>(
     () => ({ ...(getThreadEphemeralState(threadId).dynamicMcpServers ?? {}) }),
   );
@@ -227,7 +207,6 @@ export function RuntimeMcpPopover({
   const supported = (mcpQuery.data?.supported ?? false) || servers.length > 0;
   const health = mcpOverallHealth(servers);
   const statusError = mcpQuery.data?.error ?? null;
-  // "Could not read the status" is its own state: not healthy, not "no servers".
   const dotTone = statusError ? "muted" : HEALTH_DOT[health.level];
 
   const refresh = () => void qc.invalidateQueries({ queryKey: ["thread-mcp-servers", threadId] });
@@ -254,7 +233,6 @@ export function RuntimeMcpPopover({
     }
   };
 
-  /** Replace the session's dynamic server set with the panel's current one. */
   const applyDynamicServers = async (
     next: Record<string, RuntimeMcpServerConfig>,
     successMessage: string,
@@ -310,9 +288,6 @@ export function RuntimeMcpPopover({
   };
 
   if (!enabled) return null;
-  // Live: only once the runtime actually answered with a supported MCP surface.
-  // Offline: with locally configured servers, or as the wake-up entry point;
-  // a dead "0 MCP" icon that vanishes on wake is worse than no pill at all.
   if (isLive ? !mcpQuery.data || !supported : servers.length === 0 && !canActivate) return null;
 
   const activeLocalCount = servers.filter((s) => s.status !== "disabled").length;
@@ -531,9 +506,7 @@ export function RuntimeMcpPopover({
                                   if (parsed.protocol === "https:" || parsed.protocol === "http:") {
                                     window.open(parsed.href, "_blank", "noopener,noreferrer");
                                   }
-                                } catch {
-                                  // ignore unsafe/malformed OAuth URL
-                                }
+                                } catch { /* ignore */ }
                               }
                               return res;
                             },

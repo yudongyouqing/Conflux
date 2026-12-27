@@ -69,11 +69,7 @@ function cappedText(value: unknown, cap: number): string | undefined {
   return typeof value === "string" && value.trim() ? value.slice(0, cap) : undefined;
 }
 
-/**
- * True when the app-server answered an RPC with "no such method" (JSON-RPC
- * -32601 or its textual variants): the call is unsupported on that build, not
- * failed, so callers degrade gracefully instead of surfacing an error.
- */
+// True when the app-server answered an RPC with "no such method" (JSON-RPC
 export function isUnsupportedCodexRpc(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const code = (err as Error & { code?: unknown }).code;
@@ -81,18 +77,13 @@ export function isUnsupportedCodexRpc(err: unknown): boolean {
   return /unknown method|method not found|no such method/i.test(err.message);
 }
 
-/** Upper bound for one injected context payload (matches CLI paste guards). */
 const INJECT_TEXT_MAX_BYTES = 32 * 1024;
 
-/**
- * Wrap plain text as the standard Responses API message item expected by
- * `thread/inject_items`, capped so one inject cannot flood the context.
- */
+// Wrap plain text as the standard Responses API message item expected by
 export function codexInjectTextItems(text: string): Array<Record<string, unknown>> {
   const buf = Buffer.from(text, "utf8");
   let clipped = text;
   if (buf.length > INJECT_TEXT_MAX_BYTES) {
-    // Back off past any UTF-8 continuation bytes so we never split a multi-byte character.
     let end = INJECT_TEXT_MAX_BYTES;
     while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
     clipped = buf.subarray(0, end).toString("utf8");
@@ -106,7 +97,7 @@ export function codexInjectTextItems(text: string): Array<Record<string, unknown
   ];
 }
 
-/** Project a Codex app-server `Thread` record onto the shared session summary. */
+// Project a Codex app-server `Thread` record onto the shared session summary.
 function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
   if (!isRecord(raw)) return null;
   const id = cappedText(raw.id, 128);
@@ -116,7 +107,6 @@ function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
   const git = isRecord(raw.gitInfo) ? raw.gitInfo : null;
   const branch = cappedText(git?.branch, 200);
   const cwd = cappedText(raw.cwd, 1024);
-  // Codex `Thread.createdAt`/`updatedAt` are Unix seconds; normalize to ms to match ProviderSessionSummary.
   const stampMs = (v: unknown) => {
     if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return 0;
     return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
@@ -132,10 +122,7 @@ function codexThreadToSummary(raw: unknown): ProviderSessionSummary | null {
   };
 }
 
-/**
- * Project a Codex `CustomGatewayAuth` onto the shared wire shape. `envKey` is
- * the NAME of an environment variable; a raw secret never travels this path.
- */
+// Project a Codex `CustomGatewayAuth` onto the shared wire shape. `envKey` is
 function normalizeCodexGatewayAuth(raw: unknown): CodexGatewayAuth | null {
   if (!isRecord(raw)) return null;
   if (raw.mode === "none") return { mode: "none" };
@@ -150,11 +137,7 @@ function normalizeCodexGatewayAuth(raw: unknown): CodexGatewayAuth | null {
   return null;
 }
 
-/**
- * Project a Codex `ProviderSettings` discriminated union onto the shared wire
- * shape. Unknown or malformed settings degrade to the neutral `openai` entry so
- * one bad row can never fail the whole provider list.
- */
+// Project a Codex `ProviderSettings` discriminated union onto the shared wire
 function normalizeCodexProviderSettings(raw: unknown): CodexProviderSettings {
   if (!isRecord(raw)) return { type: "openai" };
   switch (raw.type) {
@@ -180,7 +163,7 @@ function normalizeCodexProviderSettings(raw: unknown): CodexProviderSettings {
   }
 }
 
-/** Project one `modelProvider/list` row onto the shared provider summary. */
+// Project one `modelProvider/list` row onto the shared provider summary.
 function normalizeCodexModelProvider(raw: unknown): CodexModelProviderSummary | null {
   if (!isRecord(raw)) return null;
   const id = cappedText(raw.id, 128);
@@ -194,7 +177,7 @@ function normalizeCodexModelProvider(raw: unknown): CodexModelProviderSummary | 
   };
 }
 
-/** Map the app-server's connection state onto the shared runtime-neutral one. */
+// Map the app-server's connection state onto the shared runtime-neutral one.
 function codexMcpState(runtimeStatus: unknown): RuntimeMcpServerState {
   switch (runtimeStatus) {
     case "connected":
@@ -206,16 +189,11 @@ function codexMcpState(runtimeStatus: unknown): RuntimeMcpServerState {
     case "disabled":
       return "disabled";
     default:
-      // notStarted | starting | cancelled | unknown all read as not-yet-connected.
       return "pending";
   }
 }
 
-/**
- * Project one page of `mcpServerStatus/list` onto the shared wire shape. The
- * app-server entry never carries credentials, but only connection facts are
- * copied out anyway — config stays server-side.
- */
+// Project one page of `mcpServerStatus/list` onto the shared wire shape. The
 export function normalizeCodexMcpStatus(list: unknown): RuntimeMcpServerStatus[] {
   if (!Array.isArray(list)) return [];
   const out: RuntimeMcpServerStatus[] = [];
@@ -245,7 +223,7 @@ export function normalizeCodexMcpStatus(list: unknown): RuntimeMcpServerStatus[]
   return out;
 }
 
-/** Project one `mcpServer/resource/read` response; payloads are capped for display. */
+// Project one `mcpServer/resource/read` response; payloads are capped for display.
 export function normalizeCodexMcpResource(res: unknown): RuntimeMcpResourceContent[] {
   const rec = isRecord(res) ? res : {};
   const rawContents = Array.isArray(rec.contents) ? rec.contents : [];
@@ -283,7 +261,7 @@ export function defaultCodexLaunch(db: DB, spec: ThreadLaunchSpec): ManagedLaunc
   };
 }
 
-/** Map Conflux's approval/permission mode onto Codex app-server's `AskForApproval`. */
+// Map Conflux's approval/permission mode onto Codex app-server's `AskForApproval`.
 export function codexApprovalPolicy(mode: string | null | undefined): "on-request" | "untrusted" | "never" | null {
   const m = typeof mode === "string" ? mode.trim() : "";
   if (!m) return null;
@@ -302,9 +280,7 @@ function sanitizeHttpUrl(raw: unknown): string | null {
     if (parsed.protocol === "https:" || parsed.protocol === "http:") {
       return parsed.href;
     }
-  } catch {
-    // invalid URL
-  }
+  } catch { /* ignore */ }
   return null;
 }
 
@@ -360,9 +336,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async startThread(conn, agent, cwd) {
-    // Preset instructions ride the protocol's developer-instructions slot
-    // (the analog of claude's --append-system-prompt); terminal codex has
-    // no CLI flag for this, managed mode must not lose it.
     const instructions = developerInstructions(agent);
     const { model: baseModel, effort } = splitModelEffort(agent.model);
     const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
@@ -390,9 +363,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async resumeThread(conn, agent, threadId) {
-    // Re-attach the CURRENT preset instructions, like the terminal
-    // launcher re-appends them on every resume: editing the preset between
-    // crash and recovery takes effect on the resumed thread.
     const instructions = developerInstructions(agent);
     const approvalPolicy = codexApprovalPolicy(agent.approval_mode);
     const permissionProfile =
@@ -423,8 +393,6 @@ export const codexAdapter: RuntimeAdapter = {
     }
     const resolvedId = resumed?.thread?.id ?? threadId;
     let rawTurns = Array.isArray(resumed?.thread?.turns) ? resumed.thread.turns : [];
-    // C4: Modern app-server omits `thread.turns` when `excludeTurns: true`;
-    // lazily hydrate the most recent page via `thread/turns/list`.
     if (rawTurns.length === 0) {
       try {
         const page = (await conn.request("thread/turns/list", {
@@ -442,9 +410,7 @@ export const codexAdapter: RuntimeAdapter = {
         if (Array.isArray(page?.data) && page.data.length > 0) {
           rawTurns = [...page.data].reverse();
         }
-      } catch {
-        // Older app-servers or mocks without `thread/turns/list` stay empty.
-      }
+      } catch { /* ignore */ }
     }
     const turns = rawTurns
       .map((t) => normalizeRawCodexTurn(t))
@@ -480,8 +446,6 @@ export const codexAdapter: RuntimeAdapter = {
       threadId,
       input: [
         { type: "text", text: input.text, text_elements: [] },
-        // Images already live on disk under their validated names; the
-        // app-server reads them by path.
         ...(input.attachments ?? []).map((att) => ({ type: "localImage", path: att.path })),
         ...skillBlocks,
       ],
@@ -503,13 +467,10 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async setModel() {
-    // Codex applies `model` and `effort` natively on the next `turn/start`
-    // ("for this turn and subsequent turns"), so no process restart is needed.
     return true;
   },
 
   async setMode(_conn, _threadId, mode) {
-    // Codex applies `approvalPolicy` natively on the next `turn/start`.
     return codexApprovalPolicy(mode) !== null;
   },
 
@@ -535,8 +496,6 @@ export const codexAdapter: RuntimeAdapter = {
 
   async mcpStatus(conn, threadId) {
     try {
-      // The app-server paginates its MCP inventory; a generous page keeps one
-      // round trip the common case, and a next cursor triggers another fetch.
       const first = (await conn.request("mcpServerStatus/list", {
         threadId,
         limit: 200,
@@ -554,7 +513,6 @@ export const codexAdapter: RuntimeAdapter = {
       }
       return servers;
     } catch (err) {
-      // Older app-servers predate the inventory route; that reads as "unsupported".
       if (err instanceof Error && /mcpServerStatus\/list|unknown method|not found/i.test(err.message)) {
         return null;
       }
@@ -563,8 +521,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async mcpReconnect(conn, _threadId, _serverName) {
-    // The app-server has no per-server reconnect; it reloads the whole MCP
-    // configuration, which re-evaluates every server's connection.
     await conn.request("config/mcpServer/reload", undefined);
   },
 
@@ -635,7 +591,6 @@ export const codexAdapter: RuntimeAdapter = {
   async getProviderSessionInfo(conn, threadId, opts = {}) {
     let info: ProviderSessionSummary | null;
     try {
-      // Lightweight metadata read: turns hydrate through thread/turns/list.
       const res = (await conn.request("thread/read", {
         threadId,
         includeTurns: false,
@@ -658,9 +613,7 @@ export const codexAdapter: RuntimeAdapter = {
             .filter((s): s is ProviderSessionSummary => s !== null)
         : [];
       if (rows.length > 0) sessions = rows;
-    } catch {
-      // The sibling listing is supplemental metadata only.
-    }
+    } catch { /* ignore */ }
     return { info, ...(sessions ? { sessions } : {}) };
   },
 
@@ -672,15 +625,12 @@ export const codexAdapter: RuntimeAdapter = {
     await conn.request("thread/revert", { threadId, beforeTurnId });
   },
 
-  // ---- Native thread goal (thread/goal/get|set|clear) & context injection ----
   async getGoal(conn, threadId) {
     const res = (await conn.request("thread/goal/get", { threadId })) as { goal?: unknown };
     return normalizeCodexThreadGoal(res?.goal);
   },
 
   async setGoal(conn, threadId, input) {
-    // The schema REQUIRES `origin: "user"` on every write: "Missing provenance
-    // does not supply user authorization", so it is stamped unconditionally.
     const res = (await conn.request("thread/goal/set", {
       threadId,
       ...(input.objective !== undefined ? { objective: input.objective } : {}),
@@ -730,11 +680,7 @@ export const codexAdapter: RuntimeAdapter = {
   async forkProviderSession(conn, threadId, upToId) {
     const res = (await conn.request("thread/fork", {
       threadId,
-      // Forking through one turn is inclusive; the app-server keeps every
-      // earlier turn, and turns after it are omitted.
       ...(upToId ? { lastTurnId: upToId } : {}),
-      // History hydrates through thread/turns/list on demand; skip copying it
-      // into the fork response we never read.
       excludeTurns: true,
     })) as { thread?: { id?: string } };
     const forkedId = res?.thread?.id;
@@ -762,8 +708,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   formatElicitationResponse(action: ElicitationAction, content) {
-    // McpServerElicitationRequestResponse: content is nullable (decline and
-    // cancel carry none) and `_meta` is always present on the wire.
     return { action, content: action === "accept" ? (content ?? null) : null, _meta: null };
   },
 
@@ -805,11 +749,6 @@ export const codexAdapter: RuntimeAdapter = {
           threadId: providerThreadId,
         })) as Record<string, unknown>;
         rateLimits = normalizeCodexRateLimitsResponse(limitsRes);
-        // Official GetAccountRateLimitsResponse: `credits` and `individualLimit`
-        // live INSIDE the primary `rateLimits` snapshot (RateLimitSnapshot),
-        // `rateLimitResetCredits` (`{ availableCount, credits }`) top-level.
-        // The response halves are tolerated with fallbacks so older protocol
-        // vintages keep answering.
         const snap = (limitsRes.rateLimits ?? null) as {
           credits?: { hasCredits?: boolean; unlimited?: boolean; balance?: string | null } | null;
           individualLimit?: Record<string, unknown> | null;
@@ -849,9 +788,6 @@ export const codexAdapter: RuntimeAdapter = {
           unknown
         > | null;
         if (individual && typeof individual === "object") {
-          // SpendControlLimitSnapshot: `{ limit, used, remainingPercent, resetsAt }`.
-          // An individual (per-user) usage limit renders as its own window; a
-          // legacy `usedPercent`-shaped payload keeps the generic window parser.
           const legacyRow =
             typeof individual.usedPercent === "number"
               ? normalizeCodexRateLimitWindow(individual, { limitId: "individual", slot: "primary" })
@@ -890,10 +826,7 @@ export const codexAdapter: RuntimeAdapter = {
             });
           }
         }
-      } catch {
-        // Rate limits are supplemental: an app-server without the route still
-        // answers the account half.
-      }
+      } catch { /* ignore */ }
 
       let usage: Record<string, unknown> | null = null;
       try {
@@ -901,9 +834,7 @@ export const codexAdapter: RuntimeAdapter = {
           threadId: providerThreadId,
         })) as Record<string, unknown>;
         usage = usageRes && typeof usageRes === "object" ? usageRes : null;
-      } catch {
-        // Optional surface on older app-servers.
-      }
+      } catch { /* ignore */ }
 
       return {
         supported: true,
@@ -922,10 +853,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async consumeResetCredit(conn, _providerThreadId) {
-    // ConsumeAccountRateLimitResetCreditParams: `idempotencyKey` is REQUIRED
-    // (a retry with the same key never burns a second credit); `creditId`
-    // selects a specific credit and stays unset for "any". The response
-    // carries only an `outcome` enum — no `ok` boolean on the wire.
     const res = (await conn.request("account/rateLimitResetCredit/consume", {
       idempotencyKey: randomUUID(),
     })) as { outcome?: string | null; ok?: boolean; message?: string | null } | null;
@@ -950,8 +877,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async startReview(conn, providerThreadId, target: ThreadReviewTarget) {
-    // ReviewStartParams: {threadId, target, delivery?}. Reviews run inline on
-    // the supplied thread; a separate review thread is not requested.
     const wireTarget =
       target.type === "uncommitted"
         ? { type: "uncommittedChanges" }
@@ -970,7 +895,6 @@ export const codexAdapter: RuntimeAdapter = {
     };
   },
 
-  // ---- C1: Codex account login / cancel / logout ----
   async getAuthInfo() {
     return {
       methods: [
@@ -1026,7 +950,6 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
-  // ---- C2: Guardian strict review approval ----
   async approveGuardianDeniedAction(conn, providerThreadId, event) {
     await conn.request("thread/approveGuardianDeniedAction", {
       threadId: providerThreadId,
@@ -1035,7 +958,6 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
-  // ---- C3: Native skills protocol ----
   async reloadSkills(conn) {
     try {
       const res = (await conn.request("skills/list", { forceReload: true })) as {
@@ -1121,7 +1043,6 @@ export const codexAdapter: RuntimeAdapter = {
     return res?.effectiveEnabled === opts.enabled || res?.effectiveEnabled !== undefined;
   },
 
-  // ---- C4: Paginated turns & items hydration ----
   async listProviderTurns(conn, providerThreadId, opts = {}) {
     try {
       const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
@@ -1215,7 +1136,6 @@ export const codexAdapter: RuntimeAdapter = {
     }
   },
 
-  // ---- C5: Native config, experimental features & permission profiles ----
   async readCodexConfig(conn, providerThreadId, cwd) {
     let config: Record<string, unknown> | null = null;
     const experimentalFeatures: CodexExperimentalFeature[] = [];
@@ -1231,9 +1151,7 @@ export const codexAdapter: RuntimeAdapter = {
         config = cfgRes.config;
         anySupported = true;
       }
-    } catch {
-      // Optional on older app-servers
-    }
+    } catch { /* ignore */ }
 
     try {
       const featRes = (await conn.request("experimentalFeature/list", {
@@ -1264,9 +1182,7 @@ export const codexAdapter: RuntimeAdapter = {
           });
         }
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     try {
       const profRes = (await conn.request("permissionProfile/list", {
@@ -1287,9 +1203,7 @@ export const codexAdapter: RuntimeAdapter = {
           });
         }
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     return anySupported ? { config, experimentalFeatures, permissionProfiles } : null;
   },
@@ -1320,7 +1234,6 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
-  // ---- C6: Windows sandbox readiness & setup ----
   async getWindowsSandboxReadiness(conn) {
     try {
       const res = (await conn.request("windowsSandbox/readiness", undefined)) as {
@@ -1347,7 +1260,6 @@ export const codexAdapter: RuntimeAdapter = {
     return res?.started !== false;
   },
 
-  // ---- C7: Direct MCP tool call & hooks list ----
   async callMcpTool(conn, providerThreadId, server, tool, args) {
     const res = (await conn.request("mcpServer/tool/call", {
       threadId: providerThreadId,
@@ -1406,7 +1318,6 @@ export const codexAdapter: RuntimeAdapter = {
     }
   },
 
-  // ---- C8: Codex native plugins & apps ----
   async listCodexPlugins(conn, providerThreadId, cwd, forceRefetch = false) {
     const pluginMap = new Map<string, CodexPluginSummary>();
     const appMap = new Map<string, CodexAppSummary>();
@@ -1451,9 +1362,7 @@ export const codexAdapter: RuntimeAdapter = {
         anySupported = true;
         ingestMarketplaces(res.marketplaces, true);
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     try {
       const res = (await conn.request("plugin/list", {
@@ -1464,9 +1373,7 @@ export const codexAdapter: RuntimeAdapter = {
         anySupported = true;
         ingestMarketplaces(res.marketplaces, false);
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     try {
       const res = (await conn.request("app/installed", {
@@ -1489,9 +1396,7 @@ export const codexAdapter: RuntimeAdapter = {
           });
         }
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     try {
       const res = (await conn.request("app/list", {
@@ -1524,9 +1429,7 @@ export const codexAdapter: RuntimeAdapter = {
           });
         }
       }
-    } catch {
-      // Optional
-    }
+    } catch { /* ignore */ }
 
     return anySupported ? { plugins: [...pluginMap.values()], apps: [...appMap.values()] } : null;
   },
@@ -1545,7 +1448,6 @@ export const codexAdapter: RuntimeAdapter = {
     return true;
   },
 
-  // ---- Model providers (modelProvider/list | default/set | config/write) ----
   async listModelProviders(conn) {
     const res = (await conn.request("modelProvider/list", {})) as {
       defaultProviderId?: unknown;
@@ -1555,8 +1457,6 @@ export const codexAdapter: RuntimeAdapter = {
     const providers = (Array.isArray(res?.data) ? res.data : [])
       .map((p) => normalizeCodexModelProvider(p))
       .filter((p): p is CodexModelProviderSummary => p !== null);
-    // Capabilities ride a sibling RPC that older app-servers may not expose:
-    // failing or malformed capability reads degrade to null, never fail the list.
     let capabilities: CodexModelProviderCapabilities | null = null;
     try {
       const caps = (await conn.request("modelProvider/capabilities/read", {})) as {
@@ -1566,9 +1466,7 @@ export const codexAdapter: RuntimeAdapter = {
       if (typeof caps?.imageGeneration === "boolean" && typeof caps?.webSearch === "boolean") {
         capabilities = { image_generation: caps.imageGeneration, web_search: caps.webSearch };
       }
-    } catch {
-      // Optional on builds without dynamic-provider capabilities.
-    }
+    } catch { /* ignore */ }
     return {
       defaultProviderId: cappedText(res?.defaultProviderId, 128) ?? "",
       canChangeDefault: res?.canChangeDefault === true,
@@ -1582,9 +1480,6 @@ export const codexAdapter: RuntimeAdapter = {
   },
 
   async writeModelProviderConfig(conn, patch: CodexModelProviderPatch) {
-    // The official ProviderSettingsPatch schema is additionalProperties: false,
-    // so only explicitly-present keys travel — omitted fields preserve the
-    // stored value, and an explicit null clears a nullable field.
     let settings: Record<string, unknown>;
     if (patch.type === "customGateway") {
       settings = { type: "customGateway" };
@@ -1620,8 +1515,6 @@ export const codexAdapter: RuntimeAdapter = {
       if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
         return { kind: "refuse", reason: "thread mismatch" };
       }
-      // Elicitations are server-initiated and may arrive without a turn, so
-      // unlike approvals there is no active-turn requirement here.
       const serverName =
         typeof p.serverName === "string" && p.serverName ? p.serverName.slice(0, 128) : "";
       const message = typeof p.message === "string" ? p.message.slice(0, 2000) : "";
@@ -1653,7 +1546,6 @@ export const codexAdapter: RuntimeAdapter = {
       if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
         return { kind: "refuse", reason: "thread mismatch" };
       }
-      // A dynamic tool call only makes sense inside the turn that requested it.
       if (!ctx.activeTurnId || (typeof p.turnId === "string" && p.turnId !== ctx.activeTurnId)) {
         return { kind: "refuse", reason: "no matching active turn" };
       }
@@ -1662,8 +1554,6 @@ export const codexAdapter: RuntimeAdapter = {
       if (!tool || tool.length > 256 || !callId || callId.length > 256) {
         return { kind: "refuse", reason: "invalid dynamic tool call" };
       }
-      // `arguments` arrives as a plain object in JSON-RPC, but stringified JSON
-      // is tolerated: parse it when it yields a plain object, else degrade to {}.
       let args: Record<string, unknown>;
       if (isRecord(p.arguments)) {
         args = p.arguments;
@@ -1737,9 +1627,6 @@ export const codexAdapter: RuntimeAdapter = {
     ) {
       agentText = (ids.item as { text: string }).text;
     }
-    // A token-usage notification is a complete snapshot on its own, so no
-    // previous state is needed to shape it; cost and rate limits (which Codex
-    // never reports) are merged back in by the executor.
     let usage: ThreadContextUsage | undefined;
     if (normalized.payload.phase === "token_usage") {
       const num = (v: unknown): number | undefined =>

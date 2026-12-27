@@ -3,12 +3,21 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { logger } from "../../log.js";
 import {
+  ARCHIVE_SCAN_YIELD_EVERY,
   isPidAlive,
   isUserInputToolName,
   makeLock,
+  MAX_CATALOG_SCAN_PER_SCANNER,
+  sanitizeArchiveCap,
   STALE_LOCK_TIMEOUT_MS,
   TAIL_READ_BYTES,
+  WAITING_INPUT_NO_PID_TIMEOUT_MS,
+  WAITING_INPUT_PID_TIMEOUT_MS,
+  yieldEventLoop,
+  type ArchiveSearchOptions,
+  type ArchiveSearchResult,
   type DiscoveredRuntime,
   type DiscoveredSession,
   type RuntimeSessionScanner,
@@ -19,10 +28,10 @@ import { extractAgyUserText, readHeadLines, readTailLines } from "./transcript-r
 const HOST = hostname() || "localhost";
 const MAX_TRACKED_CONVERSATIONS = 400;
 const FULL_REFRESH_INTERVAL_MS = 60_000;
+const SUMMARY_WARN_THROTTLE_MS = 5 * 60_000;
 
 interface PresenceEntry {
   pid: number | null;
-  /** True when the OS rejected reads with EBUSY/EACCES (exclusive live file lock). */
   osLocked: boolean;
 }
 
@@ -36,6 +45,8 @@ interface SummaryMeta {
   cwd: string | null;
   title: string | null;
   isSubagent: boolean;
+  source: string | null;
+  appDataDir: string | null;
 }
 
 interface CachedSummaryDb {
@@ -65,10 +76,38 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/**
- * Decode an Antigravity `file://` workspace URI (e.g. `file:///C:/Project%20folder/...`
- * or `file:///Users/...`) into a local filesystem path safely across platforms.
- */
+// Resolve a conversation variant from summary metadata, falling back to the scanned root leaf
+export function classifyAgySourceVariant(input: {
+  rootVariant: string;
+  source?: string | null;
+  appDataDir?: string | null;
+}): "antigravity-cli" | "antigravity-app" | "antigravity-ide" {
+  const source = typeof input.source === "string" ? input.source.trim().toLowerCase() : "";
+  const dir = (typeof input.appDataDir === "string" ? input.appDataDir.trim().toLowerCase() : "").replace(
+    /\\/g,
+    "/",
+  );
+  if (dir === "antigravity-cli" || dir.endsWith("/antigravity-cli") || source.includes("cli")) {
+    return "antigravity-cli";
+  }
+  if (
+    dir === "antigravity-app" ||
+    dir.endsWith("/antigravity-app") ||
+    dir === "antigravity-desktop" ||
+    dir.endsWith("/antigravity-desktop") ||
+    source.includes("desktop") ||
+    source.includes("_app") ||
+    source.endsWith("app")
+  ) {
+    return "antigravity-app";
+  }
+  if (source.includes("ide")) return "antigravity-ide";
+  if (input.rootVariant === "antigravity-cli") return "antigravity-cli";
+  if (input.rootVariant === "antigravity-app") return "antigravity-app";
+  return "antigravity-ide";
+}
+
+// Decode an Antigravity `file://` workspace URI (e.g. `file:///C:/Project%20folder/...`
 export function parseAgyWorkspaceUris(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let candidates: unknown[];
@@ -92,7 +131,6 @@ export function parseAgyWorkspaceUris(raw: unknown): string | null {
         const fsPath = fileURLToPath(uri);
         if (fsPath.trim()) return fsPath;
       } catch {
-        // Cross-platform fallback (e.g. decoding a Windows file:///C:/... URI on POSIX).
         try {
           const decoded = decodeURIComponent(new URL(uri).pathname);
           const cleaned = /^\/[A-Za-z]:\//.test(decoded) ? decoded.slice(1) : decoded;
@@ -114,9 +152,7 @@ function parseJsonRecords(lines: string[]): Record<string, unknown>[] {
     try {
       const parsed = JSON.parse(line);
       if (isRecord(parsed)) out.push(parsed);
-    } catch {
-      // tolerate malformed lines
-    }
+    } catch { /* ignore */ }
   }
   return out;
 }
@@ -139,16 +175,12 @@ function inspectAgyTailTurn(records: Record<string, unknown>[]): {
     const rawType = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
     const rawStatus = typeof rec.status === "string" ? rec.status.toUpperCase() : "";
 
-    // Non-turn metadata/checkpoint steps never open a turn.
     if (rawType === "SYSTEM_MESSAGE" || rawType === "CHECKPOINT") continue;
 
-    // Terminal error records end the turn rather than leaving it locked.
     if (rawType === "ERROR_MESSAGE") {
       return { unclosedTurn: false, waitingUserInput: false };
     }
 
-    // Native Antigravity step schema: a PLANNER_RESPONSE with pending tool_calls
-    // is mid-turn; ask_question / WAITING_FOR_USER holds the waiting_user_input lock.
     if (rawType === "PLANNER_RESPONSE") {
       if (AGY_TERMINAL_STATUSES.has(rawStatus)) {
         return { unclosedTurn: false, waitingUserInput: false };
@@ -177,7 +209,6 @@ function inspectAgyTailTurn(records: Record<string, unknown>[]): {
       rec.kind ?? rec.type ?? rec.role ?? rec.event ?? rec.sender ?? "",
     ).toLowerCase();
     if (/assistant|model|agent|response|answer/.test(kindHint) && !/tool|function/.test(kindHint)) {
-      // A final assistant text reply closes the turn.
       return { unclosedTurn: false, waitingUserInput: false };
     }
     if (/user|human|prompt|tool|function/.test(kindHint)) {
@@ -218,10 +249,7 @@ function titleFromRecords(records: Record<string, unknown>[]): string | null {
   return null;
 }
 
-/**
- * Read Antigravity subagent conversation IDs from `<root>/conversation_summaries.db`
- * (read-only). Tolerates older/minimal schemas lacking hierarchy columns or tables.
- */
+// Read Antigravity subagent conversation IDs from `<root>/conversation_summaries.db`
 export function readAgySubagentIds(root: string): Set<string> {
   const ids = new Set<string>();
   const dbPath = join(root, "conversation_summaries.db");
@@ -266,25 +294,15 @@ export function readAgySubagentIds(root: string): Set<string> {
         }
       }
     }
-  } catch {
-    // Ignore locked/missing/incompatible DBs
-  } finally {
+  } catch { /* ignore */ } finally {
     try {
       db?.close();
-    } catch {
-      // ignore close error
-    }
+    } catch { /* ignore */ }
   }
   return ids;
 }
 
-/**
- * Antigravity stores conversations under a root with two variants:
- * `~/.gemini/antigravity-cli` (CLI) and `~/.gemini/antigravity` (IDE).
- * Presence locks under `presence/<conversation-id>.lock` mark live sessions;
- * transcript lives at `brain/<id>/.system_generated/logs/transcript.jsonl`;
- * workspace URIs and titles live in read-only `conversation_summaries.db`.
- */
+// Antigravity stores conversations under a root with two variants:
 export function createAgyScanner(
   opts: { agyHomes?: Array<{ root: string; variant: string }> } = {},
 ): RuntimeSessionScanner {
@@ -299,14 +317,10 @@ export function createAgyScanner(
   const presenceFileCache = new Map<string, CachedPresenceFile>();
   const summaryDbCache = new Map<string, CachedSummaryDb>();
   const hotByRoot = new Map<string, Map<string, string>>();
+  let lastSummaryWarnAt = 0;
   let lastFullListAt = 0;
   let dirty = true;
 
-  /**
-   * Read-only probe of `<agy-root>/conversation_summaries.db` to recover each
-   * conversation's real workspace `cwd` (and fallback title). Cached by both
-   * main DB and `-wal` `(mtimeMs, size)` so steady-state scans never open SQLite.
-   */
   function readConversationSummaries(root: string): Map<string, SummaryMeta> {
     const dbPath = join(root, "conversation_summaries.db");
     let dbSt;
@@ -322,9 +336,7 @@ export function createAgyScanner(
       const walSt = statSync(`${dbPath}-wal`);
       walMtimeMs = walSt.mtimeMs;
       walSize = walSt.size;
-    } catch {
-      // No active WAL file
-    }
+    } catch { /* ignore */ }
 
     const cached = summaryDbCache.get(root);
     if (
@@ -349,6 +361,8 @@ export function createAgyScanner(
       const hasParentCol = cols.has("parent_conversation_id");
       const hasDepthCol = cols.has("nesting_depth");
       const hasAgentNameCol = cols.has("agent_name");
+      const hasSourceCol = cols.has("source");
+      const hasAppDataDirCol = cols.has("app_data_dir");
       const selectCols = [
         "conversation_id",
         "title",
@@ -356,6 +370,8 @@ export function createAgyScanner(
         ...(hasParentCol ? ["parent_conversation_id"] : []),
         ...(hasDepthCol ? ["nesting_depth"] : []),
         ...(hasAgentNameCol ? ["agent_name"] : []),
+        ...(hasSourceCol ? ["source"] : []),
+        ...(hasAppDataDirCol ? ["app_data_dir"] : []),
       ];
       const rows = db
         .prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`)
@@ -366,6 +382,8 @@ export function createAgyScanner(
         parent_conversation_id?: string | null;
         nesting_depth?: number | null;
         agent_name?: string | null;
+        source?: string | null;
+        app_data_dir?: string | null;
       }>;
 
       const childIds = new Set<string>();
@@ -397,11 +415,17 @@ export function createAgyScanner(
           Number(row.nesting_depth ?? 0) > 0 ||
           (typeof row.agent_name === "string" && row.agent_name.trim().length > 0) ||
           childIds.has(row.conversation_id);
-        byId.set(row.conversation_id, { cwd, title, isSubagent });
+        byId.set(row.conversation_id, {
+          cwd,
+          title,
+          isSubagent,
+          source: typeof row.source === "string" ? row.source : null,
+          appDataDir: typeof row.app_data_dir === "string" ? row.app_data_dir : null,
+        });
       }
       for (const childId of childIds) {
         if (!byId.has(childId)) {
-          byId.set(childId, { cwd: null, title: null, isSubagent: true });
+          byId.set(childId, { cwd: null, title: null, isSubagent: true, source: null, appDataDir: null });
         }
       }
       summaryDbCache.set(root, {
@@ -412,15 +436,20 @@ export function createAgyScanner(
         byId,
       });
       return byId;
-    } catch {
-      // Incompatible schema or transient lock: keep last good cache if present.
+    } catch (err) {
+      const nowMs = Date.now();
+      if (nowMs - lastSummaryWarnAt > SUMMARY_WARN_THROTTLE_MS) {
+        lastSummaryWarnAt = nowMs;
+        logger.warn(
+          { err, root, degradedToStaleCache: cached !== undefined },
+          "agy conversation_summaries unreadable",
+        );
+      }
       return cached?.byId ?? byId;
     } finally {
       try {
         db?.close();
-      } catch {
-        // ignore close error
-      }
+      } catch { /* ignore */ }
     }
   }
 
@@ -454,17 +483,13 @@ export function createAgyScanner(
         } catch (err) {
           const code = (err as { code?: string } | null)?.code;
           if (code === "EBUSY" || code === "EACCES") {
-            // Exclusive OS file lock held by a live CLI/IDE process.
             osLocked = true;
           }
-          // Otherwise lock body is opaque JSON/empty; pid remains null.
         }
         const info: PresenceEntry = { pid, osLocked };
         presenceFileCache.set(fullPath, { mtimeMs: st.mtimeMs, size: st.size, entry: info });
         map.set(id, info);
-      } catch {
-        // vanished lock file
-      }
+      } catch { /* ignore */ }
     }
     for (const key of presenceFileCache.keys()) {
       if (key.startsWith(presenceDir) && !seen.has(key)) {
@@ -489,9 +514,7 @@ export function createAgyScanner(
       try {
         const st = statSync(tp);
         files.push({ conversationId: id, path: tp, mtimeMs: st.mtimeMs, size: st.size });
-      } catch {
-        // conversation without a transcript is skipped
-      }
+      } catch { /* ignore */ }
     }
     return files;
   }
@@ -512,7 +535,6 @@ export function createAgyScanner(
         }
       }
     }
-    // Always pick up any newly-appeared presence lock conversation immediately.
     for (const id of presence.keys()) {
       if (seenIds.has(id)) continue;
       const tp = join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
@@ -520,9 +542,7 @@ export function createAgyScanner(
         const st = statSync(tp);
         files.push({ conversationId: id, path: tp, mtimeMs: st.mtimeMs, size: st.size });
         if (hot) hot.set(id, tp);
-      } catch {
-        // transcript not created yet
-      }
+      } catch { /* ignore */ }
     }
     return files;
   }
@@ -554,6 +574,52 @@ export function createAgyScanner(
     return facts;
   }
 
+  function buildConversationSession(
+    file: AgyTranscriptFile,
+    rootVariant: string,
+    presenceInfo: PresenceEntry | undefined,
+    summary: SummaryMeta | undefined,
+    now: number,
+  ): DiscoveredSession {
+    const lockSeen = presenceInfo !== undefined;
+    const presencePid = presenceInfo?.pid ?? null;
+    const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
+    const facts = probeFacts(file);
+    let locked = false;
+    let reason: "external_busy" | "waiting_user_input" = "external_busy";
+    if (lockSeen && pidAlive !== false) {
+      const ageMs = now - file.mtimeMs;
+      if (facts.waitingUserInput) {
+        const capMs = presenceInfo?.osLocked
+          ? Number.POSITIVE_INFINITY
+          : pidAlive === true
+            ? WAITING_INPUT_PID_TIMEOUT_MS
+            : WAITING_INPUT_NO_PID_TIMEOUT_MS;
+        locked = ageMs <= capMs;
+        reason = "waiting_user_input";
+      } else {
+        const stale = ageMs > STALE_LOCK_TIMEOUT_MS;
+        locked = !stale && facts.unclosedTurn;
+      }
+    }
+    return {
+      runtime: "antigravity" as DiscoveredRuntime,
+      external_session_id: file.conversationId,
+      cwd: summary?.cwd ?? "",
+      title: facts.title ?? summary?.title ?? null,
+      transcript_path: file.path,
+      source_variant: classifyAgySourceVariant({
+        rootVariant,
+        source: summary?.source ?? null,
+        appDataDir: summary?.appDataDir ?? null,
+      }),
+      pid: presencePid,
+      presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
+      lock: makeLock({ locked, reason, host: HOST }),
+      last_activity_at: new Date(file.mtimeMs).toISOString(),
+    };
+  }
+
   function buildSessions(
     root: string,
     variant: string,
@@ -566,10 +632,9 @@ export function createAgyScanner(
     const files = useHotOnly ? statHotTranscripts(root, presence) : listAllTranscripts(root);
 
     const windowMs = scanOpts?.windowMs;
-    // Exclude spawned Antigravity subagent conversations before capping so
-    // background helper agents never clutter the sidebar or evict user sessions.
     const candidates = files.filter((f) => {
-      if (summaries.get(f.conversationId)?.isSubagent) return false;
+      const meta = summaries.get(f.conversationId);
+      if (meta?.isSubagent || !meta?.cwd) return false;
       return windowMs === undefined || now - f.mtimeMs < windowMs || presence.has(f.conversationId);
     });
 
@@ -582,43 +647,15 @@ export function createAgyScanner(
       hotByRoot.set(root, nextHot);
     }
 
-    return selected.map((file) => {
-      const presenceInfo = presence.get(file.conversationId);
-      const lockSeen = presenceInfo !== undefined;
-      const presencePid = presenceInfo?.pid ?? null;
-      // null = opaque lock file without a pid; true/false = checked liveness.
-      const pidAlive = presencePid == null ? null : isPidAlive(presencePid);
-      const facts = probeFacts(file);
-      const summary = summaries.get(file.conversationId);
-      let locked = false;
-      let reason: "external_busy" | "waiting_user_input" = "external_busy";
-      if (lockSeen && pidAlive !== false) {
-        if (facts.waitingUserInput) {
-          // Presence lock + live PID blocked on an interactive choice tool must
-          // stay locked until answered or closed (never expire on silence).
-          locked = true;
-          reason = "waiting_user_input";
-        } else {
-          // Lock ONLY while a turn is actively in flight (unclosedTurn) and the
-          // transcript has been updated within STALE_LOCK_TIMEOUT_MS — never
-          // merely because the CLI or IDE holds presence/<id>.lock while idle.
-          const stale = now - file.mtimeMs > STALE_LOCK_TIMEOUT_MS;
-          locked = !stale && facts.unclosedTurn;
-        }
-      }
-      return {
-        runtime: "antigravity" as DiscoveredRuntime,
-        external_session_id: file.conversationId,
-        cwd: summary?.cwd || root,
-        title: facts.title ?? summary?.title ?? null,
-        transcript_path: file.path,
-        source_variant: variant,
-        pid: presencePid,
-        presence_live: Boolean(presenceInfo && (presenceInfo.osLocked || pidAlive === true)),
-        lock: makeLock({ locked, reason, host: HOST }),
-        last_activity_at: new Date(file.mtimeMs).toISOString(),
-      };
-    });
+    return selected.map((file) =>
+      buildConversationSession(
+        file,
+        variant,
+        presence.get(file.conversationId),
+        summaries.get(file.conversationId),
+        now,
+      ),
+    );
   }
 
   return {
@@ -649,7 +686,6 @@ export function createAgyScanner(
       if (!useHotOnly) {
         lastFullListAt = now;
         dirty = false;
-        // Prune cache entries for conversations that were deleted on disk.
         for (const cachedPath of probeCache.keys()) {
           if (!seenPaths.has(cachedPath) && !existsSync(cachedPath)) {
             probeCache.delete(cachedPath);
@@ -658,20 +694,47 @@ export function createAgyScanner(
       }
       return out;
     },
-    searchArchive(q: string, limit: number): DiscoveredSession[] {
+    async searchArchive(
+      q: string,
+      limit: number,
+      opts: ArchiveSearchOptions = {},
+    ): Promise<ArchiveSearchResult> {
       const needle = q.trim().toLowerCase();
+      const probeCap = sanitizeArchiveCap(opts.probeCap, MAX_CATALOG_SCAN_PER_SCANNER);
       const now = Date.now();
       const out: DiscoveredSession[] = [];
+      let probed = 0;
+      let has_more = false;
       for (const home of homes) {
         if (!existsSync(home.root)) continue;
-        for (const session of buildSessions(home.root, home.variant, now)) {
-          if (out.length >= limit) return out;
+        const presence = readPresenceLock(home.root);
+        const summaries = readConversationSummaries(home.root);
+        const files = listAllTranscripts(home.root)
+          .filter((f) => {
+            const meta = summaries.get(f.conversationId);
+            return !meta?.isSubagent && Boolean(meta?.cwd);
+          })
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const file of files) {
+          if (out.length >= limit || probed >= probeCap) {
+            has_more = true;
+            return { sessions: out, has_more };
+          }
+          probed++;
+          if (probed % ARCHIVE_SCAN_YIELD_EVERY === 0) await yieldEventLoop();
+          const session = buildConversationSession(
+            file,
+            home.variant,
+            presence.get(file.conversationId),
+            summaries.get(file.conversationId),
+            now,
+          );
           const hay = `${session.title ?? ""} ${session.cwd} ${session.external_session_id}`.toLowerCase();
           if (needle && !hay.includes(needle)) continue;
           out.push(session);
         }
       }
-      return out;
+      return { sessions: out, has_more };
     },
   };
 }

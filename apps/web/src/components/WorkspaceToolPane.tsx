@@ -67,28 +67,21 @@ function formatMicaSnapshotPrompt(
   ].join("\n");
 }
 
-/** Newlines and control characters never belong in a shell one-liner. */
+// Newlines and control characters never belong in a shell one-liner.
 function stripShellUnsafe(raw: string): string {
   // eslint-disable-next-line no-control-regex
   return raw.replace(/[\x00-\x1f\x7f]/g, "");
 }
 
-/** POSIX single-quote escaping (a lone quote stays literal via the quote-backslash-quote dance). */
+// POSIX single-quote escaping (a lone quote stays literal via the quote-backslash-quote dance).
 function posixQuoted(raw: string): string {
   const escaped = stripShellUnsafe(raw).replace(/'/g, "'\\''");
   return `'${escaped}'`;
 }
 
-/**
- * One-liner to jump onto the machine that actually owns a federated thread:
- * ssh in, cd into its workdir, and resume the exact external session there.
- * Paths with spaces / quotes / dollar signs stay literal, and control
- * characters are stripped so nothing can escape the intended command.
- */
+// One-liner to jump onto the machine that actually owns a federated thread:
 export function buildRemoteSshCommand(thread: AgentThread): string {
   const sessionId = thread.external_session_id ?? thread.remote_thread_id ?? thread.id;
-  // Generic ACP agents have no universal CLI resume flag; `agy chat --resume`
-  // belongs to Antigravity only, so ACP just lands in the workdir.
   const resume =
     thread.runtime === "codex"
       ? `codex exec resume ${posixQuoted(sessionId)}`
@@ -101,7 +94,7 @@ export function buildRemoteSshCommand(thread: AgentThread): string {
   return `ssh ${stripShellUnsafe(thread.host)} "${resume ? `${cd} && ${resume}` : cd}"`;
 }
 
-/** Threads federated from a remote node carry federation markers. */
+// Threads federated from a remote node carry federation markers.
 export function isRemoteFederatedThread(thread: AgentThread): boolean {
   const extra = thread as AgentThread & { remote_node_id?: string | null; origin?: string | null };
   return (
@@ -120,11 +113,7 @@ function shortHostToken(normalized: string): string {
   return dot > 0 ? normalized.slice(0, dot) : normalized;
 }
 
-/**
- * Match a federated node's hostname against configured Mica SSH domains
- * (`ssh_mux` preferred over `ssh_raw`). Matches exact FQDN, short host label
- * (e.g. `prod-gpu-01.tail123.ts.net` -> `prod-gpu-01`), or SSH config alias.
- */
+// Match a federated node's hostname against configured Mica SSH domains
 export function matchMicaSshDomainForHost(
   host: string | null | undefined,
   domains: MicaDomainInfo[] | undefined,
@@ -174,10 +163,6 @@ export function WorkspaceToolPane({
 }: WorkspaceToolPaneProps) {
   const qc = useQueryClient();
 
-  // Federated threads live on another machine: connected peers proxy Git,
-  // Files, and embedded terminal commands transparently through the local
-  // server, while local-only Mica / system-terminal hooks stay disabled and
-  // disconnected peers or Preview degrade cleanly to the SSH summary card.
   const remoteFederated = isRemoteFederatedThread(thread);
   const remoteDisconnected = Boolean(
     remoteFederated && thread.lock?.reason === "remote_disconnected",
@@ -195,10 +180,7 @@ export function WorkspaceToolPane({
       await navigator.clipboard?.writeText(remoteSshCommand);
       setSshCopied(true);
       setTimeout(() => setSshCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable (permissions/embedded webview): the title attr
-      // still exposes the full command for manual copy.
-    }
+    } catch { /* ignore */ }
   };
   const openRemoteInMicaSsh = async () => {
     if (!matchedRemoteSshDomain || remoteMicaBusy) return;
@@ -227,14 +209,12 @@ export function WorkspaceToolPane({
 
   const queryableThreadId = remoteDisconnected ? null : thread.id;
 
-  // ---- Terminal State ----
   const [termInput, setTermInput] = useState("");
   const [termBusy, setTermBusy] = useState(false);
   const [termLogs, setTermLogs] = useState<WorkspaceTerminalRunResult[]>([]);
   const [sysTermBusy, setSysTermBusy] = useState(false);
   const [sysTermNotice, setSysTermNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // ---- Mica External Terminal State ----
   const [micaView, setMicaView] = useState<"embedded" | "mica">("embedded");
   const [micaInput, setMicaInput] = useState("");
   const [micaBusy, setMicaBusy] = useState(false);
@@ -293,21 +273,16 @@ export function WorkspaceToolPane({
     }
   }, [micaPeekActive, displayedMicaText, micaLiveStream.screenRev]);
 
-  // ---- File Explorer State ----
   const [currentDir, setCurrentDir] = useState("");
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const filesTree = useWorkspaceFiles(tool === "files" ? queryableThreadId : null, currentDir);
   const fileContent = useWorkspaceFileContent(tool === "files" ? queryableThreadId : null, selectedFilePath);
 
-  // ---- Live Preview State ----
   const previewDetect = useDetectPreview(tool === "preview" ? queryableThreadId : null);
   const [previewInput, setPreviewInput] = useState(thread.preview_url || "");
   const [previewUrl, setPreviewUrl] = useState(thread.preview_url || "");
   const [previewNonce, setPreviewNonce] = useState(0);
 
-  // Switching threads resets every tool's local state; a mere preview_url
-  // change on the SAME thread only syncs the preview inputs — the user's Git
-  // selection, terminal log and diff notes must survive a URL update.
   useEffect(() => {
     setCurrentDir("");
     setSelectedFilePath(null);
@@ -335,7 +310,6 @@ export function WorkspaceToolPane({
     }
   }, [tool, previewUrl, previewDetect.data]);
 
-  // ---- Remote federation degradation (disconnected or local-only Preview) ----
   if (remoteDisconnected || (remoteFederated && tool === "preview")) {
     return (
       <div
@@ -429,7 +403,6 @@ export function WorkspaceToolPane({
     );
   }
 
-  // ==================== 1. WORKSPACE GIT REVIEW ====================
   if (tool === "git") {
     return (
       <GitReviewPane
@@ -442,7 +415,6 @@ export function WorkspaceToolPane({
     );
   }
 
-  // ==================== 2. TERMINAL (embedded shell + Mica bridge) ====================
   if (tool === "term") {
     const runCommand = async (rawCmd: string) => {
       const cmd = rawCmd.trim();
@@ -660,11 +632,8 @@ export function WorkspaceToolPane({
       setMicaInput("");
       setMicaNotice(null);
       try {
-        // Literal mode keeps Windows paths intact (C:\repo\test); the server
-        // appends Enter as a separate escaped \r keystroke.
         await api.sendMicaText(thread.id, { text: raw, submit: true, literal: true });
         if (!micaLiveStream.streaming) {
-          // Give the terminal a beat to render before pulling a fresh snapshot.
           window.setTimeout(() => void micaSnapshot.refetch(), 400);
         }
       } catch (err) {
@@ -681,8 +650,10 @@ export function WorkspaceToolPane({
         className="flex min-h-0 flex-1 flex-col overflow-hidden bg-rail font-mono text-xs text-ink"
       >
         <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5">
-          <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-          <span className="truncate text-2xs text-ink-faint">{thread.workdir}</span>
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-faint" aria-hidden="true" />
+          {layout !== "split" && (
+            <span className="truncate text-2xs text-ink-faint">{thread.workdir}</span>
+          )}
           <div className="ml-auto flex shrink-0 items-center gap-1">
             {["git status -sb", "git log -n 5 --oneline", "gh pr checks"].map((preset) => (
               <button
@@ -732,7 +703,6 @@ export function WorkspaceToolPane({
           </div>
         )}
 
-        {/* Remote node SSH strip: keeps Mica SSH launch & SSH copy one-click on remote Terminal */}
         {remoteFederated && (
           <div
             data-testid="remote-federated-tool-pane"
@@ -791,7 +761,6 @@ export function WorkspaceToolPane({
           </div>
         )}
 
-        {/* Mica bridge strip: shown only when a Mica pane is bound or Mica is actually detected */}
         {!remoteFederated && (boundPaneId != null || micaAvailable) && (
           <div className="flex items-center gap-1.5 overflow-x-auto border-b border-line bg-paper px-3 py-1.5 font-sans">
             {boundPaneId != null ? (
@@ -875,8 +844,6 @@ export function WorkspaceToolPane({
                 disabled={micaBusy}
                 data-testid="mica-read-btn"
                 onClick={() => {
-                  // Jump to the snapshot surface too — refreshing while staying
-                  // on the embedded shell view would look like a no-op.
                   setMicaView("mica");
                   void micaSnapshot.refetch();
                 }}
@@ -1175,10 +1142,15 @@ export function WorkspaceToolPane({
               )}
               {termLogs.map((entry, i) => (
                 <div key={i} className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-success">
+                  <div
+                    className={`flex items-center justify-between gap-2 ${entry.ok ? "text-success" : "text-danger"}`}
+                  >
                     <span>$ {entry.command}</span>
                     <span className="text-2xs text-ink-faint">
-                      exit {entry.exit_code ?? 0} · {entry.duration_ms}ms
+                      {entry.timed_out
+                        ? "超时终止"
+                        : `exit ${entry.exit_code ?? "—"}`}{" "}
+                      · {entry.duration_ms}ms
                     </span>
                   </div>
                   {entry.stdout && (
@@ -1220,7 +1192,6 @@ export function WorkspaceToolPane({
     );
   }
 
-  // ==================== 3. FILE EXPLORER ====================
   if (tool === "files") {
     const entries = filesTree.data?.entries ?? [];
     const parentDir = currentDir.includes("/")
@@ -1283,13 +1254,23 @@ export function WorkspaceToolPane({
             <>
               <div className="flex items-center justify-between gap-2 border-b border-line bg-paper px-3 py-1.5 font-mono text-2xs">
                 <span className="truncate text-ink">{selectedFilePath}</span>
-                <button
-                  type="button"
-                  onClick={() => void onSendPromptToAgent(`请查看并说明 @${selectedFilePath} 的关键实现。`)}
-                  className="shrink-0 rounded bg-accent px-2 py-0.5 font-sans text-2xs font-semibold text-on-accent hover:bg-accent-deep"
-                >
-                  引用到对话
-                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {fileContent.data?.truncated && !fileContent.data.binary && (
+                    <span
+                      data-testid="file-truncated-badge"
+                      className="rounded bg-warning-soft px-1.5 py-0.5 font-sans text-warning"
+                    >
+                      已截断，仅显示前 256 KB
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void onSendPromptToAgent(`请查看并说明 @${selectedFilePath} 的关键实现。`)}
+                    className="rounded bg-accent px-2 py-0.5 font-sans text-2xs font-semibold text-on-accent hover:bg-accent-deep"
+                  >
+                    引用到对话
+                  </button>
+                </div>
               </div>
               <div className="flex-1 overflow-auto p-3.5 font-mono text-2xs leading-relaxed text-ink">
                 {fileContent.isLoading ? (
@@ -1311,7 +1292,6 @@ export function WorkspaceToolPane({
     );
   }
 
-  // ==================== 4. LIVE WEB PREVIEW ====================
   const detected = previewDetect.data?.detected ?? [];
 
   const applyPreviewUrl = async (nextUrl: string) => {
@@ -1322,9 +1302,7 @@ export function WorkspaceToolPane({
     try {
       await api.savePreviewUrl(thread.id, cleaned || null);
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-    } catch {
-      // non-fatal
-    }
+    } catch { /* ignore */ }
   };
 
   return (
@@ -1410,8 +1388,9 @@ export function WorkspaceToolPane({
             <Globe className="h-7 w-7 text-ink-faint" />
             <div className="text-xs font-medium text-ink">实时 Web 预览</div>
             <p className="max-w-sm text-2xs leading-relaxed text-ink-faint">
-              在「终端」启动本地开发服务（如 <span className="font-mono text-ink">npm run dev</span>），或在上方输入{" "}
-              <span className="font-mono text-ink">http://localhost:5173</span> 即可实时边聊边看页面。
+              需要一直运行的命令（如 <span className="font-mono text-ink">npm run dev</span>）请在系统终端或
+              Mica 终端启动，内嵌终端只跑短命令；服务起来后在上方输入{" "}
+              <span className="font-mono text-ink">http://localhost:5173</span> 即可实时预览。
             </p>
           </div>
         )}

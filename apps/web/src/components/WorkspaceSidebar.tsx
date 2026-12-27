@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type {
   AgentThread,
   CliProbeEntry,
@@ -13,6 +13,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import {
   compareThreadRecency,
+  isCuratedWorkspaceThread,
   isLocalHostLabelFor,
   isMeaningfulSidebarThread,
   isThreadLocked,
@@ -39,40 +40,25 @@ interface WorkspaceSidebarProps {
   activeCalls: Message[];
   activeThreadId: string | null;
   localHostname: string;
-  /**
-   * Cold start: the first `/workspace/tree` fetch (CLI probes included) is
-   * still in flight. Show a quiet skeleton instead of a false empty state —
-   * only true before the first load settles, never on background refetches.
-   */
   isLoading?: boolean;
-  /** The initial tree fetch failed: show a retry row, never a false empty state. */
   loadFailed?: boolean;
-  /** Retry the initial tree fetch (paired with `loadFailed`). */
   onRetryLoad?: () => void;
   onSelectThread: (threadId: string) => void;
   onOpenNewWorkspace: (prefillDir?: string) => void;
   curatedProjectsOnly?: boolean;
   onOpenAddProject?: () => void;
-  onRemoveProject?: (projectId: number) => void;
+  onRemoveProject?: (projectId: number) => Promise<void> | void;
   onOpenImportSessions?: (dirPath?: string | null) => void;
-  /** Soft-dismiss a session row (keeps the on-disk transcript; re-importable). */
-  onDismissThread?: (threadId: string) => void;
-  /** Inline double-click rename of a local session. */
+  onDismissThread?: (threadId: string) => Promise<void> | void;
   onRenameThread?: (threadId: string, name: string) => Promise<void> | void;
-  /** Prefetch thread detail + transcript/events on hover/pointerdown for instant switching. */
+  onAdoptThread?: (threadId: string, projectId: number) => Promise<void> | void;
   onPrefetchThread?: (thread: AgentThread) => void;
-  /** Two-click quick launcher: create a session in `workdir` with `runtime`. */
   onQuickCreateSession?: (workdir: string, runtime: RuntimeId) => Promise<void> | void;
-  /** Known CLI availability; runtimes explicitly probed unavailable get disabled. */
   cliProbes?: CliProbeEntry[];
-  /** Optional controlled active machine scope lifted into App.tsx. */
   activeMachine?: string;
   onSelectMachine?: (machineId: string) => void;
-  /** Projects registered on the currently selected remote federation node. */
   remoteProjects?: Project[];
-  /** CLI probes reported by the currently selected remote federation node. */
   remoteCliProbes?: CliProbeEntry[];
-  /** Jump straight to Settings -> 多机联邦 from the machine switcher popover. */
   onOpenNetworkSettings?: () => void;
 }
 
@@ -91,9 +77,7 @@ export function loadSavedMachineFilter(): string {
 export function saveMachineFilter(value: string): void {
   try {
     window.localStorage.setItem(SIDEBAR_MACHINE_FILTER_KEY, value);
-  } catch {
-    /* ignore storage errors in private mode */
-  }
+  } catch { /* ignore */ }
 }
 
 function formatPeerHost(baseUrl: string): string {
@@ -192,24 +176,17 @@ const QUICK_LAUNCH_RUNTIMES: Array<{ id: RuntimeId; slug: string; label: string 
 
 const isServerOnline = isThreadOnline;
 
-/** Stable empty array so cached-registry fallbacks keep one identity. */
 const EMPTY_PROJECTS: Project[] = [];
 
-/**
- * Identify non-project noise directories (home dir, tool dotfiles like .codex /
- * .claude / .gemini, OS temp dirs) so real repositories stay clean at the top.
- * Explicit Git repositories are never classified as noise.
- */
+// Identify non-project noise directories (home dir, tool dotfiles like .codex /
 export function isNoiseWorkspaceDir(dirPath: string, project?: Project | null): boolean {
   if (project?.is_git_repo) return false;
   const normalized = dirPath.replace(/\\/g, "/").replace(/\/+$/, "");
   if (!normalized) return true;
   const lower = normalized.toLowerCase();
-  // Bare home directories: C:/Users/<user>, /Users/<user>, /home/<user>, /root
   if (/^[a-z]:\/users\/[^/]+$/i.test(normalized)) return true;
   if (/^\/(?:users|home)\/[^/]+$/i.test(normalized)) return true;
   if (lower === "/root") return true;
-  // Tool config / dot directories at leaf
   const leaf = lower.split("/").pop() ?? "";
   if (
     leaf === ".codex" ||
@@ -222,8 +199,6 @@ export function isNoiseWorkspaceDir(dirPath: string, project?: Project | null): 
   ) {
     return true;
   }
-  // OS temp / app installation directories (e.g. WindowsApps\OpenAI.Codex_*\app,
-  // Program Files, macOS /Applications/*.app, AppData\Local\Programs)
   if (
     lower === "/tmp" ||
     lower === "/var/tmp" ||
@@ -251,7 +226,7 @@ function parentDisambiguatedDirName(dirPath: string): string {
   return parts[parts.length - 1] || cleaned || "workspace";
 }
 
-/** Running / locked threads pin to the top, followed by live online, then recency. */
+// Running / locked threads pin to the top, followed by live online, then recency.
 function sortThreadRows(threads: AgentThread[]): AgentThread[] {
   return [...threads].sort((a, b) => threadTier(a) - threadTier(b) || compareThreadRecency(a, b));
 }
@@ -274,15 +249,18 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   onOpenImportSessions,
   onDismissThread,
   onRenameThread,
+  onAdoptThread,
   onPrefetchThread,
   onQuickCreateSession,
   cliProbes = [],
   activeMachine,
   onSelectMachine,
-  remoteProjects = [],
+  remoteProjects,
   remoteCliProbes,
   onOpenNetworkSettings,
 }: WorkspaceSidebarProps) {
+  const remoteProjectsList = remoteProjects ?? EMPTY_PROJECTS;
+  const remoteProjectsLoaded = remoteProjects !== undefined;
   const qc = useQueryClient();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
@@ -294,13 +272,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [openMenuDirKey, setOpenMenuDirKey] = useState<string | null>(null);
   const [openQuickLaunchDirKey, setOpenQuickLaunchDirKey] = useState<string | null>(null);
   const [quickLaunchBusyKey, setQuickLaunchBusyKey] = useState<string | null>(null);
-  // Active machine scope: strictly one computer at a time (controlled by App.tsx when provided).
   const [internalNodeFilter, setInternalNodeFilter] = useState<string>(() => loadSavedMachineFilter());
   const nodeFilter = activeMachine ?? internalNodeFilter;
   const setNodeFilterValue = useCallback(
     (next: string) => {
       if (onSelectMachine) {
-        // Controlled mode: App.tsx's handler persists the filter itself.
         onSelectMachine(next);
         return;
       }
@@ -310,8 +286,33 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [onSelectMachine],
   );
   const [machineMenuOpen, setMachineMenuOpen] = useState(false);
+  const [draggingThreadId, setDraggingThreadId] = useState<string | null>(null);
+  const [dragOverDirKey, setDragOverDirKey] = useState<string | null>(null);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const runSidebarAction = (
+    label: string,
+    run: () => Promise<unknown> | void,
+    onSettled?: () => void,
+  ) => {
+    setActionError(null);
+    const fail = (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setActionError(`${label}失败：${msg || "请稍后重试"}`);
+    };
+    let result: Promise<unknown> | void;
+    try {
+      result = run();
+    } catch (err) {
+      fail(err);
+      onSettled?.();
+      return;
+    }
+    Promise.resolve(result)
+      .catch(fail)
+      .finally(() => onSettled?.());
+  };
   const machineTriggerRef = useRef<HTMLButtonElement | null>(null);
   const federationQuery = useFederationNodes();
   const networkQuery = useNetworkInfo();
@@ -341,7 +342,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     [setNodeFilterValue],
   );
 
-  // Direct remote hosts seen in threads without a federation node id (e.g. direct LAN MCP clients).
   const directRemoteHosts = useMemo(() => {
     const map = new Map<string, { key: string; host: string; count: number }>();
     for (const t of threads) {
@@ -358,10 +358,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return Array.from(map.values()).sort((a, b) => a.host.localeCompare(b.host));
   }, [threads, isLocalHostLabel]);
 
-  // Recover to "local" whenever the selected remote machine no longer exists —
-  // both on first load (after federationNodes arrives, so a saved remote filter
-  // is never wiped prematurely) and mid-session when a node vanishes while the
-  // console stays open.
   useEffect(() => {
     if (!federationQuery.isSuccess) return;
     if (nodeFilter === "local") return;
@@ -459,7 +455,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return map;
   }, [effectiveCliProbes]);
 
-  // Generic ACP joins the quick launcher only when its CLI is actually probed.
   const quickLaunchRuntimes = useMemo(
     () =>
       probeByRuntime.get("acp")?.available
@@ -505,17 +500,20 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return m;
   }, [projects]);
 
-  // Remote federation nodes curate against their OWN project registry, never
-  // this machine's: same-named local paths must not absorb remote sessions and
-  // remote threads must group under their real remote project directories.
+  const remoteProjectsById = useMemo(() => {
+    const m = new Map<number, Project>();
+    for (const p of remoteProjectsList) m.set(p.id, p);
+    return m;
+  }, [remoteProjectsList]);
+
   const remoteProjectsByPath = useMemo(() => {
     const m = new Map<string, Project>();
-    for (const p of remoteProjects) {
+    for (const p of remoteProjectsList) {
       m.set(p.root_path, p);
       m.set(normalizePathKey(p.root_path), p);
     }
     return m;
-  }, [remoteProjects]);
+  }, [remoteProjectsList]);
 
   const callPartnerByThread = useMemo(() => {
     const map = new Map<string, { partnerName: string; status: Message["status"]; hop: number }>();
@@ -546,21 +544,11 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return set;
   }, [activeCalls]);
 
-  // Threads demanding human attention: pending approvals, active or
-  // awaiting mesh-call partners. Shared by the row filter and machine counts.
   const attentionThreadIds = useMemo(
     () => new Set<string>([...pendingCallThreadIds, ...callPartnerByThread.keys()]),
     [pendingCallThreadIds, callPartnerByThread],
   );
 
-  // Apply node scoping first, then filter mode. Keep:
-  // - all managed workspaces (backed by thread_events),
-  // - all online / locked / active-call / pending-approval / selected sessions,
-  // - offline external sessions ONLY when they have a readable transcript on disk
-  //   (filters out disconnected empty MCP/hook ghost shells with zero content).
-  // Unimported passive remote observed sessions never auto-flood the machine's
-  // workspace: they surface only when opened or demanding human attention, and
-  // are otherwise reachable via the on-demand archive import flow.
   const scopedThreads = useMemo(() => {
     const meaningful = threads.filter((t) =>
       isMeaningfulSidebarThread(t, { activeThreadId, attentionThreadIds }),
@@ -588,10 +576,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     return matching.filter((t) => t.remote_node_id === nodeFilter);
   }, [threads, activeThreadId, nodeFilter, needle, attentionThreadIds, isLocalHostLabel]);
 
-  // Zone 1: Flat Live / Attention Inbox (zero tree nesting). Surfaces sessions
-  // that need attention or are currently open/live right at the top. Delegated
-  // workers stay quiet here unless they genuinely need a human (pending
-  // approval / awaiting call) — monitoring lives in the Live Mesh Graph.
   const liveInboxThreads = useMemo(() => {
     const items = scopedThreads.filter(
       (t) =>
@@ -629,10 +613,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     });
   }, [scopedThreads, callPartnerByThread, pendingCallThreadIds]);
 
-  // Strict Host -> Directory -> Session hierarchy. Device identity is the
-  // federation node id for remote-aggregated threads (same-name hosts on
-  // different nodes never merge), while locally-labeled hosts — including the
-  // legacy `localhost` rows — all group under this machine.
   const hostTree = useMemo(() => {
     const hosts = new Map<
       string,
@@ -681,7 +661,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       return hostEntry;
     };
 
-    // Ensure registered local projects show up even before their first workspace is created
     if (!needle && nodeFilter === "local") {
       for (const proj of projects) {
         let hostEntry = hosts.get("local");
@@ -708,9 +687,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       }
     }
 
-    // Populate registered projects of the active remote federation computer so users can
-    // launch remote sessions directly even when that machine currently has 0 active threads.
-    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjects.length > 0) {
+    if (!needle && nodeFilter !== "local" && !nodeFilter.startsWith("host:") && remoteProjectsList.length > 0) {
       const nodeMeta = federationNodes.find((n) => n.node_id === nodeFilter);
       const nodeKey = `node:${nodeFilter}`;
       let hostEntry = hosts.get(nodeKey);
@@ -724,7 +701,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         };
         hosts.set(nodeKey, hostEntry);
       }
-      for (const proj of remoteProjects) {
+      for (const proj of remoteProjectsList) {
         if (!hostEntry.dirs.has(proj.root_path)) {
           hostEntry.dirs.set(proj.root_path, {
             dirPath: proj.root_path,
@@ -739,38 +716,26 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     }
 
     for (const thread of scopedThreads) {
-      // Zero-noise guarantee: delegated sub-workers NEVER clutter curated
-      // project folders — they are monitored in the Live Mesh Graph and only
-      // become reachable here when the user explicitly opens one.
       if (thread.origin === "delegated" && thread.id !== activeThreadId) {
+        continue;
+      }
+      if (curatedProjectsOnly && !isCuratedWorkspaceThread(thread)) {
         continue;
       }
       const hostEntry = entryFor(thread);
       const isFederationHost = hostEntry.nodeId !== null;
+      const hostProjectsById = isFederationHost ? remoteProjectsById : projectsById;
       const hostProjectsByPath = isFederationHost ? remoteProjectsByPath : projectsByPath;
-      const rawDirPath = baseWorkdirKey(thread, projectsById);
+      const rawDirPath = baseWorkdirKey(thread, hostProjectsById);
       const matchedProj =
-        (thread.project_id && !isFederationHost ? projectsById.get(thread.project_id) : null) ??
+        (thread.project_id != null ? hostProjectsById.get(thread.project_id) : null) ??
         hostProjectsByPath.get(rawDirPath) ??
         hostProjectsByPath.get(normalizePathKey(rawDirPath)) ??
         null;
-      // Curated mode keeps both machines clean: local Zone 2 only lists
-      // explicitly selected project directories, and federation remotes only
-      // list the projects registered on that node (passively scanned CLI
-      // sessions and uncurated noise directories stop leaking in). Direct
-      // `host:` machines carry no project registry on this console.
       const hostHasCuratedRegistry =
-        hostEntry.key === "local" || (isFederationHost && remoteProjects.length > 0);
-      if (curatedProjectsOnly && hostHasCuratedRegistry) {
-        if (!matchedProj) continue;
-        const isPassiveOfflineObserved =
-          thread.kind === "external" &&
-          thread.origin === "observed" &&
-          !thread.imported_at &&
-          !isThreadLocked(thread) &&
-          !isServerOnline(thread) &&
-          thread.id !== activeThreadId;
-        if (isPassiveOfflineObserved) continue;
+        hostEntry.key === "local" || (isFederationHost && remoteProjectsLoaded);
+      if (curatedProjectsOnly && hostHasCuratedRegistry && !matchedProj) {
+        continue;
       }
       const dirPath = matchedProj?.root_path ?? rawDirPath;
       let dirEntry = hostEntry.dirs.get(dirPath);
@@ -802,8 +767,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       d.threads.some((t) => isThreadLocked(t) || isServerOnline(t) || t.id === activeThreadId);
 
     for (const host of ordered) {
-      // Drop empty non-Git auto-registered directories; keep curated user projects
-      // and real Git repositories even when empty so users can launch or import.
       const sortedDirs = Array.from(host.dirs.values())
         .filter(
           (dir) =>
@@ -815,7 +778,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
           ...dir,
           threads: sortThreadRows(dir.threads),
         }));
-      // Disambiguate folders sharing the same leaf name (e.g. two nested `app` dirs).
       const nameFreq = new Map<string, number>();
       for (const dir of sortedDirs) {
         nameFreq.set(dir.dirName, (nameFreq.get(dir.dirName) ?? 0) + 1);
@@ -836,29 +798,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       });
       host.dirs = new Map(sortedDirs.map((d) => [d.dirPath, d]));
     }
-    return ordered;
+    return ordered.filter((h) => h.dirs.size > 0);
   }, [
     scopedThreads,
     needle,
     projects,
     projectsById,
     projectsByPath,
+    remoteProjectsById,
     remoteProjectsByPath,
     localLabel,
     isLocalHostLabel,
     nodeFilter,
     federationNodes,
-    remoteProjects,
+    remoteProjectsList,
+    remoteProjectsLoaded,
     activeThreadId,
     curatedProjectsOnly,
   ]);
 
-  // Popover counts reflect what each machine's workspace actually shows after
-  // curation (passive noise hidden), never the raw aggregator cache size. The
-  // active node reads the live registry prop; other federated nodes fall back
-  // to their cached remote workspace so badge counts stay stable across
-  // switches instead of flipping between strict and lenient. Direct `host:`
-  // machines display their own thread counts and never consult this map.
   const visibleThreadCountByMachine = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of threads) {
@@ -871,7 +829,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         machine === nodeFilter
           ? remoteProjects
           : qc.getQueryData<RemoteNodeWorkspaceResponse>(["remote-node-workspace", machine])
-              ?.projects ?? EMPTY_PROJECTS;
+              ?.projects;
       if (
         !isVisibleInMachineWorkspace(t, {
           localHostname: localLabel,
@@ -933,7 +891,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [selectedFederationNode, selectedDirectHost]);
 
   function sessionRow(thread: AgentThread, inbox: boolean, project: string) {
-    const isRemote = thread.remote_node_id || thread.id.startsWith("remote::");
+    const isRemote = Boolean(thread.remote_node_id || thread.id.startsWith("remote::"));
+    const remoteDisconnected = Boolean(selectedFederationNode && !selectedFederationNode.connected);
+    const canDragToProject = inbox && Boolean(onAdoptThread) && (!isRemote || !remoteDisconnected);
     return (
       <SessionRow
         key={thread.id}
@@ -946,9 +906,36 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
         locked={isThreadLocked(thread)}
         pending={(thread.pending_approvals ?? 0) + Number(pendingCallThreadIds.has(thread.id))}
         call={callPartnerByThread.get(thread.id)}
+        draggable={canDragToProject}
+        onDragStart={
+          canDragToProject
+            ? (e: DragEvent<HTMLButtonElement>) => {
+                setDraggingThreadId(thread.id);
+                e.dataTransfer?.setData("application/x-conflux-thread-id", thread.id);
+                e.dataTransfer?.setData("text/plain", thread.id);
+                if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+              }
+            : undefined
+        }
+        onDragEnd={
+          canDragToProject
+            ? () => {
+                setDraggingThreadId(null);
+                setDragOverDirKey(null);
+              }
+            : undefined
+        }
         onSelect={onSelectThread}
-        onDismiss={inbox || isRemote ? undefined : onDismissThread}
-        onRename={isRemote ? undefined : onRenameThread}
+        onDismiss={
+          inbox || isRemote || !onDismissThread
+            ? undefined
+            : (id) => runSidebarAction("移除会话", () => onDismissThread(id))
+        }
+        onRename={
+          isRemote || !onRenameThread
+            ? undefined
+            : (id, name) => runSidebarAction("重命名", () => onRenameThread(id, name))
+        }
         onPrefetch={onPrefetchThread}
       />
     );
@@ -964,7 +951,6 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       className={`cfx-sidebar cfx-skin-sidebar border-r border-line/60 bg-paper ${collapsed ? "is-collapsed" : ""}`}
     >
       <div className="cfx-sidebar-inner flex flex-col">
-        {/* Top Header */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3.5">
           <span className="text-[13px] font-semibold tracking-tight text-ink">工作区</span>
           <button
@@ -995,9 +981,26 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             className="min-w-0 flex-1 bg-transparent text-xs text-ink placeholder:text-ink-faint focus:outline-none" />
         </label>
 
-        {/* Dual-Zone Sidebar Body: Flat Live Inbox + Denoised Project Tree */}
+        {actionError && (
+          <div
+            role="alert"
+            data-testid="sidebar-action-error"
+            className="mx-3 mb-2 flex shrink-0 items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft px-2.5 py-1.5 text-2xs text-danger"
+          >
+            <span className="min-w-0 flex-1 break-all leading-relaxed">{actionError}</span>
+            <button
+              type="button"
+              aria-label="关闭错误提示"
+              title="关闭错误提示"
+              onClick={() => setActionError(null)}
+              className="mt-px inline-flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-danger/15"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         <div className="flex-1 space-y-2 overflow-y-auto overscroll-contain px-1.5 py-2">
-          {/* ZONE 1: Flat Live / Attention Inbox (zero tree nesting) */}
           {liveInboxThreads.length > 0 && (
             <section
               data-testid="sidebar-live-inbox"
@@ -1011,14 +1014,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                 </span>
               </div>
               <div className="space-y-0.5">
-                {liveInboxThreads.map(thread =>
-                  sessionRow(thread, true, dirDisplayName(baseWorkdirKey(thread, projectsById))),
-                )}
+                {liveInboxThreads.map(thread => {
+                  const hostProjMap =
+                    thread.remote_node_id ? remoteProjectsById : projectsById;
+                  return sessionRow(
+                    thread,
+                    true,
+                    dirDisplayName(baseWorkdirKey(thread, hostProjMap)),
+                  );
+                })}
               </div>
             </section>
           )}
 
-          {/* ZONE 2: Machine Switcher Pill (Option B) + Project Workspaces Tree */}
           <div className="flex items-center justify-between gap-1.5 px-1">
             <button
               ref={machineTriggerRef}
@@ -1063,13 +1071,13 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               <button
                 type="button"
                 data-testid="sidebar-add-project-btn"
-                aria-label="添加项目目录"
-                title="添加项目目录"
+                aria-label="添加工作区"
+                title="添加工作区"
                 onClick={onOpenAddProject}
                 className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink transition-colors"
               >
                 <Plus className="h-3 w-3" />
-                <span>项目</span>
+                <span>工作区</span>
               </button>
             )}
           </div>
@@ -1318,9 +1326,9 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             </div>
           ) : curatedProjectsOnly && projects.length === 0 && nodeFilter === "local" ? (
             <section className="space-y-1.5" aria-label="项目工作区">
-              <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
-                <span className="text-xs font-medium text-ink-muted">未选择项目目录</span>
-                <span className="text-2xs text-ink-faint">点击右上角「添加项目」选择要展示的目录。</span>
+              <div className="flex flex-col items-center gap-1.5 rounded-lg border border-dashed border-line-strong bg-surface/50 px-3 py-4 text-center">
+                <span className="text-xs font-medium text-ink-muted">暂无工作区</span>
+                <span className="text-2xs text-ink-faint">点击「+ 工作区」添加目录</span>
               </div>
             </section>
           ) : hostTree.length === 0 ? (
@@ -1367,12 +1375,48 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               const quickLaunchOpen = openQuickLaunchDirKey === dirKey;
               const anyPopoverOpen = menuOpen || quickLaunchOpen;
 
+              const canDropThread = Boolean(
+                onAdoptThread && dirGroup.projectId !== null && !hostDisconnected,
+              );
+              const isDropTarget = dragOverDirKey === dirKey;
+              const handleDirDragOver = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread) return;
+                e.preventDefault();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+                if (dragOverDirKey !== dirKey) setDragOverDirKey(dirKey);
+              };
+              const handleDirDragLeave = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread) return;
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                if (dragOverDirKey === dirKey) setDragOverDirKey(null);
+              };
+              const handleDirDrop = (e: DragEvent<HTMLDivElement>) => {
+                if (!canDropThread || dirGroup.projectId === null || !onAdoptThread) return;
+                e.preventDefault();
+                const droppedId =
+                  e.dataTransfer?.getData("application/x-conflux-thread-id") ||
+                  e.dataTransfer?.getData("text/plain") ||
+                  draggingThreadId;
+                setDragOverDirKey(null);
+                setDraggingThreadId(null);
+                if (!droppedId) return;
+                setClosedGroups((prev) => ({ ...prev, [dirKey]: false }));
+                const targetProjectId = dirGroup.projectId;
+                runSidebarAction("加入工作区", () => onAdoptThread(droppedId, targetProjectId));
+              };
+
               return (
                 <div
                   key={dirKey}
                   data-testid={`sidebar-dir-${dirGroup.dirName}`}
                   data-open={dirOpen ? "true" : "false"}
-                  className="cfx-acc-group"
+                  data-drop-active={isDropTarget ? "true" : undefined}
+                  onDragOver={handleDirDragOver}
+                  onDragLeave={handleDirDragLeave}
+                  onDrop={handleDirDrop}
+                  className={`cfx-acc-group rounded-xl transition-colors ${
+                    isDropTarget ? "bg-accent/10 ring-1 ring-inset ring-accent" : ""
+                  }`}
                 >
                   <div
                     data-dir-menu-root={anyPopoverOpen ? "true" : undefined}
@@ -1483,8 +1527,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                               onClick={() => {
                                 setOpenQuickLaunchDirKey(null);
                                 setQuickLaunchBusyKey(itemBusyKey);
-                                Promise.resolve(onQuickCreateSession(dirGroup.dirPath, rt.id)).finally(
-                                  () => setQuickLaunchBusyKey(null),
+                                runSidebarAction("新建会话", () => onQuickCreateSession(dirGroup.dirPath, rt.id), () =>
+                                  setQuickLaunchBusyKey(null),
                                 );
                               }}
                               className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs text-ink hover:bg-tile-hover disabled:opacity-45 transition-colors"
@@ -1529,7 +1573,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             data-testid={`sidebar-dir-remove-${dirGroup.dirName}`}
                             onClick={() => {
                               setOpenMenuDirKey(null);
-                              onRemoveProject!(dirGroup.projectId!);
+                              runSidebarAction("移出项目", () => onRemoveProject!(dirGroup.projectId!));
                             }}
                             className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-danger hover:bg-danger-soft transition-colors"
                           >

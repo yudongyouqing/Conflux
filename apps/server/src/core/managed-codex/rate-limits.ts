@@ -1,18 +1,7 @@
 import type { ThreadRateLimitInfo } from "@conflux/shared";
 
-/**
- * Shared projection of Codex `RateLimitSnapshot` / `RateLimitWindow` payloads
- * onto the runtime-neutral `ThreadRateLimitInfo` rows.
- *
- * One normalizer feeds all three sources — the live `account/rateLimits/read`
- * RPC (camelCase), the `account/rateLimits/updated` notification, and offline
- * transcript `token_count` rows (snake_case) — so a window length reported by
- * any of them maps onto the same semantic bucket name the UI labels.
- */
-
 type Rec = Record<string, unknown>;
 
-/** The Codex app-server's primary (unnamed) limit id. */
 const DEFAULT_LIMIT_ID = "codex";
 
 function isRec(v: unknown): v is Rec {
@@ -27,7 +16,7 @@ function str(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
-/** Which semantic bucket a window length (minutes) belongs to, if any. */
+// Which semantic bucket a window length (minutes) belongs to, if any.
 function semanticWindow(windowDurationMins: number): "five_hour" | "seven_day" | null {
   if (windowDurationMins >= 240 && windowDurationMins <= 360) return "five_hour";
   if (windowDurationMins >= 9000 && windowDurationMins <= 11000) return "seven_day";
@@ -35,23 +24,14 @@ function semanticWindow(windowDurationMins: number): "five_hour" | "seven_day" |
 }
 
 export interface CodexRateLimitWindowContext {
-  /** Owning limit id; the unnamed primary snapshot reads as `codex`. */
   limitId: string;
-  /** Owning limit display name, when the snapshot reports one. */
   limitName?: string | null;
-  /** Position of the window inside its snapshot. */
   slot: "primary" | "secondary";
-  /** The snapshot's `rateLimitReachedType`, when it reported one. */
   reachedType?: string | null;
-  /** True when ordinary usage is blocked (`ordinaryUsageAllowed: false`). */
   usageBlocked?: boolean;
 }
 
-/**
- * Normalize one rate-limit window record. Field readers tolerate the live
- * camelCase RPC (`windowDurationMins`) and the offline transcript's snake_case
- * (`window_minutes`); a window reporting neither usage nor a reset is dropped.
- */
+// Normalize one rate-limit window record. Field readers tolerate the live
 export function normalizeCodexRateLimitWindow(
   win: unknown,
   ctx: CodexRateLimitWindowContext,
@@ -72,9 +52,6 @@ export function normalizeCodexRateLimitWindow(
     (ctx.reachedType != null && (ctx.reachedType === ctx.slot || (utilization ?? 0) >= 100)) ||
     (ctx.usageBlocked === true && (utilization ?? 0) >= 100);
 
-  // A known window length names the bucket semantically (matching Claude's
-  // five_hour / seven_day meters); an unknown length keeps the slot-based id
-  // and carries the raw length so the UI can still describe it.
   const semantic = windowDurationMins !== null ? semanticWindow(windowDurationMins) : null;
   const isDefaultBucket = !ctx.limitId || ctx.limitId === DEFAULT_LIMIT_ID;
   let rateLimitType: string;
@@ -99,11 +76,7 @@ export function normalizeCodexRateLimitWindow(
   };
 }
 
-/**
- * Normalize one `RateLimitSnapshot` (primary + secondary windows) onto shared
- * rows; an empty array means the snapshot carried nothing usable. `limitId`
- * overrides the snapshot's own id (the by-id map's key is authoritative there).
- */
+// Normalize one `RateLimitSnapshot` (primary + secondary windows) onto shared
 export function normalizeCodexRateLimitSnapshot(
   snap: unknown,
   opts: { limitId?: string; reachedType?: string | null; usageBlocked?: boolean } = {},
@@ -129,11 +102,7 @@ export function normalizeCodexRateLimitSnapshot(
   return out;
 }
 
-/**
- * Rate-limit rows of a full `account/rateLimits/read` response: the primary
- * `rateLimits` snapshot plus any additional `rateLimitsByLimitId` buckets,
- * deduplicated by `rate_limit_type` so the same window never renders twice.
- */
+// Rate-limit rows of a full `account/rateLimits/read` response: the primary
 export function normalizeCodexRateLimitsResponse(res: unknown): ThreadRateLimitInfo[] {
   if (!isRec(res)) return [];
   const usageBlocked = res.ordinaryUsageAllowed === false || res.ordinary_usage_allowed === false;

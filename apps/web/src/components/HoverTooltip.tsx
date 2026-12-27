@@ -1,22 +1,14 @@
 import type { ReactNode } from "react";
 
 interface HoverTooltipProps {
-  /** Primary short title shown in the floating hover card. */
   label: string;
-  /** Optional concise secondary line (e.g. live status, token counts, paths). */
   detail?: string | null;
-  /** Suppress the hover card while the trigger's own popover is open. */
   disabled?: boolean;
-  /** Horizontal alignment relative to the trigger (defaults to centered; use "right" near right edge). */
   align?: "center" | "right" | "left";
   children: ReactNode;
 }
 
-/**
- * Lightweight, theme-aware floating hover tooltip for icon-first composer controls.
- * Uses pure CSS group-hover transitions (zero React state churn) and respects all
- * Conflux design tokens (dark / light / custom plugin themes).
- */
+// Lightweight, theme-aware floating hover tooltip for icon-first composer controls.
 export function HoverTooltip({
   label,
   detail,

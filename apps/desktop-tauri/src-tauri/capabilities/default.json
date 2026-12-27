@@ -10,8 +10,6 @@
     "core:default",
     "core:window:allow-start-dragging",
     "core:window:allow-toggle-maximize",
-    "updater:default",
-    "process:default",
     "allow-conflux-commands"
   ]
 }

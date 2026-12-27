@@ -3,12 +3,6 @@ import type { ThreadElicitation } from "@conflux/shared";
 import { Check, ExternalLink, Loader2, MessageSquarePlus, X } from "lucide-react";
 import { api } from "../api";
 
-/**
- * MCP elicitation card: an MCP server asked the user for structured input
- * (JSON-Schema form) or to finish a browser flow (URL notice). Styled after
- * ApprovalCard's dock variant so both sit in the same bottom dock.
- */
-
 interface FormField {
   key: string;
   label: string;
@@ -18,12 +12,12 @@ interface FormField {
   placeholder?: string;
 }
 
-/** Only http(s) links may leave the card; everything else renders as text. */
+// Only http(s) links may leave the card; everything else renders as text.
 function safeUrl(url: string): string | null {
   return /^https?:\/\//i.test(url) ? url : null;
 }
 
-/** Project a JSON-Schema `properties` map onto simple form fields. */
+// Project a JSON-Schema `properties` map onto simple form fields.
 export function parseFormFields(schema: Record<string, unknown> | null | undefined): FormField[] {
   if (!schema || typeof schema !== "object") return [];
   const properties = schema.properties;

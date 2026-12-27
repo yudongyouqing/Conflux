@@ -97,7 +97,7 @@ test("worktree cleanup & PR merge refuse dirty worktrees with structured 409 unt
       const dirtyPath = join(thread.worktree_path, "hello.ts");
       writeFileSync(dirtyPath, "export const greeting = 'dirty';\n", "utf8");
       writeFileSync(join(thread.worktree_path, "untracked.txt"), "precious\n", "utf8");
-      const snapshot = createInvisibleCheckpoint(thread.worktree_path, thread.id, "run-1");
+      const snapshot = await createInvisibleCheckpoint(thread.worktree_path, thread.id, "run-1");
       assert.ok(snapshot, "checkpoint snapshot must be created for the preservation assert");
       assert.ok(listCheckpointRefs(repoDir, thread.id).length > 0);
 

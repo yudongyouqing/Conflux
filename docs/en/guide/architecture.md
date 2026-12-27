@@ -8,15 +8,15 @@ AI coding assistants (Claude Code, Codex CLI, Antigravity, etc.) usually run in 
 - Who is modifying which files and which tool approvals or MCP elicitations are pending;
 - How to let agents from different runtimes exchange context, diffs, delegate bounded sub-tasks, and share custom tools safely.
 
-Conflux solves this with a **local-first** architecture: local SQLite WAL + Fastify core server + isolated Node.js Extension Host + Tauri v2 desktop workbench, with all business rules centralized in one core layer.
+Conflux solves this with a **local-first** architecture: local SQLite WAL + Fastify core server + per-plugin Node.js Extension Host worker + Tauri v2 desktop workbench, with all business rules centralized in one core layer.
 
 ## System Layers
 
 ```text
 Clients
   ├── apps/desktop-tauri   Tauri v2 shell (Rust), tray, external-link boundary, server staging
-  └── apps/web             Vite + React 18 + Tailwind + React Flow workspace
-                           (Workbench, Plugins Manager, Skill Manager, PR browser, Graph, Rooms, Workflows)
+  └── apps/web             Vite + React 18 + Tailwind workspace
+                           (Workbench, Floating Card Overview, Plugins Manager, Skill Manager, PR browser, Graph-as-Swarm, Single-Page Settings)
 
 Server (apps/server · Fastify)
   ├── HTTP API + SSE + OpenAPI (/docs)
@@ -24,10 +24,10 @@ Server (apps/server · Fastify)
   ├── conflux CLI
   └── core/ (single source of business rules)
         ├── managed-claude / managed-codex / managed-acp (native SDK protocol adapters)
-        ├── plugins + extension-host (isolated Node.js worker over JSON-RPC 2.0 + AES-256-GCM secrets)
-        ├── tools (ToolRegistry gateway: 3-tier risk approval, audit log, MCP sync, workflow tool nodes)
-        ├── skills + slash-commands (local multi-runtime skill manager & native / autocomplete)
-        ├── threads / delegation / discovery / mica / federation / workflows / rooms
+        ├── plugins + extension-host (per-plugin Node.js worker over JSON-RPC 2.0 + trust disclosure + AES-256-GCM secrets)
+        ├── tools (ToolRegistry gateway: 3-tier risk approval, audit log, MCP sync)
+        ├── skills + slash-commands (local multi-runtime skill manager & native / and $ autocomplete)
+        ├── threads / delegation / discovery / mica / federation
         └── SQLite WAL (~/.muiltchat/conflux-v2.db)
 
 Shared Contracts, SDK & Guards
@@ -40,19 +40,19 @@ Shared Contracts, SDK & Guards
 
 ### 1. Local Multi-Runtime Discovery & Full Native SDK Parity
 
-Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners pair with a unified `RuntimeAdapter` driving all three native protocols (Claude Agent SDK, Codex app-server, and Antigravity `agy acp`): live model discovery/switching, background tasks & subagents, dynamic MCP & OAuth, native session ops, MCP elicitation cards, account/rate-limit telemetry, and Codex native code review. See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
+Built-in Claude Code, Codex CLI, and Antigravity (AGY) scanners (classifying `AGY CLI`, `AGY App`, and `AGY IDE` from `conversation_summaries.db` with safe in-directory managed handoff for non-CLI sessions) pair with a unified `RuntimeAdapter` driving all three native protocols (Claude Agent SDK, Codex app-server, and Antigravity `agy acp`): live model discovery/switching, Codex native `$skill` autocomplete & injection, background tasks & subagents, dynamic MCP & OAuth, native session ops, MCP elicitation cards, account/rate-limit telemetry, and Codex native code review. See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
 
-### 2. Unified Workbench, Git & PR Review
+### 2. Unified Workbench, Pure-Directory Workspaces & Git / PR Review
 
-- Manage **managed threads** (direct directory / Git worktree / PR checkout) alongside **observed external sessions**;
-- Built-in right-hand Git inspector and repository PR browser with inline diff annotations queued straight back to agents;
-- Global Approvals inbox, multi-agent Rooms, and DAG Workflows supporting structured JSON Schema outputs and tool nodes.
+- **Add Workspace** is strictly directory-first (detected directories from other agents + local directory import), decoupled from **New Session** and **Import Sessions**; workspace folders curate strictly from 3 explicit sources (managed, imported, or MCP/Hook sessions) plus drag-from-Inbox adoption;
+- Manage **managed threads** (direct directory / Git worktree / PR checkout) alongside **observed external sessions**, with pre-first-turn runtime/worktree switching (`PATCH /threads/:id/setup`) and in-place local-to-worktree promotion (`POST /threads/:id/promote-worktree`);
+- Single-row docked approval bar above the composer, 4-line masked Live Tail for running commands, auto-expanded failed commands, collapsed consecutive read-only exploration steps, floating card Overview popover, and split Git/PR diff review.
 
 ### 3. Plugin System, Extension Host & Unified Tool Gateway
 
-- Multi-scope discovery (`builtin`, global `~/.muiltchat/plugins/`, and project `.conflux/plugins/` gated by Workspace Trust) powered by `@conflux/plugin-sdk`;
+- Multi-scope discovery (`builtin`, global `~/.muiltchat/plugins/`, and project `.conflux/plugins/` gated by a full-disclosure Workspace Trust modal) powered by `@conflux/plugin-sdk`;
 - Executable plugins run in an env-scrubbed Node.js Extension Host child process, with all tools routed through `ToolRegistry` (`read` / `write` / `destructive` approval tiers, audit logging, and dynamic MCP mirroring);
-- Supports declarative/CSS UI theme plugins, declarative & Shadow DOM Web Component views, plugin `/` commands, and read-only event hooks (includes the built-in reference `conflux.github` plugin). See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
+- Supports declarative/CSS UI theme plugins, declarative & Web Component views (Shadow DOM isolates styling only; same-origin script boundary is disclosed explicitly during trust approval), plugin `/` commands, and read-only event hooks (includes the built-in reference `conflux.github` plugin). See [Plugins & Native SDK Guide](/en/guide/plugins-and-sdk).
 
 ### 4. Local Skill Manager & Native `/` Autocomplete
 

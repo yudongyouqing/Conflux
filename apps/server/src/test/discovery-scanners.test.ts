@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { LiveEventEnvelope } from "@conflux/shared";
-import { makeDb } from "./helpers.js";
+import { ensureAgySummary, ensureAgySummaryMeta, makeDb } from "./helpers.js";
 import { resetLiveEventBusForTest, subscribeLiveEvents } from "../core/event-bus.js";
 import {
   DiscoveryCoordinator,
@@ -22,7 +22,7 @@ import {
   type CodexProcessInfo,
   type CodexProcessProbe,
 } from "../core/discovery/codex-process-probe.js";
-import { createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
+import { classifyAgySourceVariant, createAgyScanner, parseAgyWorkspaceUris } from "../core/discovery/agy-scanner.js";
 import { isPidAlive } from "../core/discovery/types.js";
 import {
   backfillLegacySourceVariants,
@@ -205,6 +205,7 @@ test("codex scanner locks on open rollout turn within freshness window and unloc
 
 test("agy scanner locks via presence lock + active transcript and unlocks when presence disappears", () => {
   const root = tempDir("cfx-agy-root-");
+  const repo = tempDir("cfx-agy-repo0-");
   const convId = "conv-77xx";
   try {
     const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
@@ -215,6 +216,7 @@ test("agy scanner locks via presence lock + active transcript and unlocks when p
       ].join("\n") + "\n",
     );
     ensureFile(join(root, "presence", `${convId}.lock`), "{}");
+    ensureAgySummary(root, convId, repo);
     touch(transcript);
 
     const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
@@ -232,11 +234,13 @@ test("agy scanner locks via presence lock + active transcript and unlocks when p
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
   }
 });
 
 test("agy dead-pid presence lock releases immediately and opaque stale locks expire by silence", () => {
   const root = tempDir("cfx-agy-root2-");
+  const repo = tempDir("cfx-agy-repo2-");
   const dead = spawnSync(process.execPath, ["-e", ""]);
   try {
     const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
@@ -246,6 +250,7 @@ test("agy dead-pid presence lock releases immediately and opaque stale locks exp
     const t1 = join(root, "brain", convDead, ".system_generated", "logs", "transcript.jsonl");
     ensureFile(t1, `${JSON.stringify({ type: "user", content: "进行中", timestamp: new Date().toISOString() })}\n`);
     ensureFile(join(root, "presence", `${convDead}.lock`), JSON.stringify({ pid: dead.pid }));
+    ensureAgySummary(root, convDead, repo);
     touch(t1);
     assert.equal(
       scanner.scan().find((s) => s.external_session_id === convDead)!.lock.locked,
@@ -259,6 +264,7 @@ test("agy dead-pid presence lock releases immediately and opaque stale locks exp
     const t2 = join(root, "brain", convOpaque, ".system_generated", "logs", "transcript.jsonl");
     ensureFile(t2, `${JSON.stringify({ type: "user", content: "卡住的会话", timestamp: new Date().toISOString() })}\n`);
     ensureFile(join(root, "presence", `${convOpaque}.lock`), "{}");
+    ensureAgySummary(root, convOpaque, repo);
     touch(t2, Date.now() - 6 * 60 * 1000);
     assert.equal(
       scanner.scan().find((s) => s.external_session_id === convOpaque)!.lock.locked,
@@ -275,6 +281,7 @@ test("agy dead-pid presence lock releases immediately and opaque stale locks exp
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
   }
 });
 
@@ -414,16 +421,18 @@ test("coordinator layers 24h sessions into agent_threads, archives older ones, a
       "sessions older than 24h stay out of the main list",
     );
 
-    const catalog = coordinator.searchArchivedSessions("", undefined, 12, { includeRecent: true, catalog: true });
+    const catalog = (
+      await coordinator.searchArchivedSessionsPage("", undefined, 12, { includeRecent: true, catalog: true })
+    ).sessions;
     const passive = catalog.find(s => s.external_session_id === freshId);
     assert.equal(passive?.already_imported, false, "passively observed sessions can still be imported");
     assert.equal(passive?.online, true);
-    const archived = coordinator.searchArchivedSessions("两天前");
+    const archived = (await coordinator.searchArchivedSessionsPage("两天前")).sessions;
     assert.ok(
       archived.some((s) => s.external_session_id === oldId),
       "old session must be searchable in the archive",
     );
-    const imported = coordinator.importArchivedSession({
+    const imported = await coordinator.importArchivedSession({
       runtime: "claude",
       external_session_id: oldId,
     });
@@ -514,9 +523,15 @@ test("presence: scanner process evidence vouches liveness; dead pids and stopped
       assert.ok(isThreadCurrentlyLive(live));
 
       const dead = findByRuntimeExternalSession(db, "claude", deadId);
-      assert.ok(dead, "dead-pid session is still promoted as browsable history");
-      assert.equal(dead.heartbeat_at ?? null, null, "a dead pid must never vouch liveness");
-      assert.equal(isThreadCurrentlyLive(dead), false);
+      assert.equal(dead, null, "dead-pid closed session must not auto-promote into workspace threads");
+      const archived = await coordinator.searchArchivedSessionsPage(deadId, "claude", 10, {
+        includeRecent: true,
+        catalog: true,
+      });
+      assert.ok(
+        archived.sessions.some((s) => s.external_session_id === deadId),
+        "dead-pid closed session stays available in archive catalog for explicit import",
+      );
 
       // An explicitly stopped session stays stopped even when a delayed scan
       // reports it locked with a live owning pid.
@@ -679,6 +694,7 @@ test("codex scanner discovers active resumed rollouts from older (>2d) date buck
 
 test("agy scanner understands native PLANNER_RESPONSE tool_calls and strips USER_REQUEST tags in head titles", () => {
   const root = tempDir("cfx-agy-native-");
+  const repo = tempDir("cfx-agy-nativerepo-");
   const convId = "conv-native-1";
   try {
     const transcript = join(root, "brain", convId, ".system_generated", "logs", "transcript.jsonl");
@@ -717,6 +733,7 @@ test("agy scanner understands native PLANNER_RESPONSE tool_calls and strips USER
     );
     ensureFile(transcript, `${lines.join("\n")}\n`);
     ensureFile(join(root, "presence", `${convId}.lock`), JSON.stringify({ pid: process.pid }));
+    ensureAgySummary(root, convId, repo);
     touch(transcript, Date.now() - 30_000);
 
     const scanner = createAgyScanner({ agyHomes: [{ root, variant: "antigravity-cli" }] });
@@ -749,6 +766,7 @@ test("agy scanner understands native PLANNER_RESPONSE tool_calls and strips USER
     assert.equal(closed.lock.locked, false, "final PLANNER_RESPONSE without tool_calls unlocks even with trailing SYSTEM_MESSAGE");
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
 
@@ -783,11 +801,18 @@ test("steady-state coordinator scan performs zero SQLite writes, preserves updat
     });
     await coordinator.scanOnce();
 
+    assert.equal(
+      findByRuntimeExternalSession(db, "claude", idleId),
+      null,
+      "closed offline session must not auto-promote on scan",
+    );
+    await coordinator.importArchivedSession({
+      runtime: "claude",
+      external_session_id: idleId,
+    });
     const idleBefore = findByRuntimeExternalSession(db, "claude", idleId)!;
     const activeBefore = findByRuntimeExternalSession(db, "claude", activeId)!;
     assert.ok(idleBefore && activeBefore);
-    // Startup must emit lock_changed for the locked session, NOT a bogus
-    // lock_released event for the already-idle session.
     assert.ok(lockEvents.some((e) => e.thread_id === activeBefore.id));
     assert.ok(
       !lockEvents.some((e) => e.thread_id === idleBefore.id),
@@ -874,6 +899,129 @@ test("agy scanner probes conversation_summaries.db read-only for real workspace 
     assert.equal(parseAgyWorkspaceUris("[]"), null);
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+  }
+});
+
+test("classifyAgySourceVariant maps cli/app/ide metadata with root fallback", () => {
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+      appDataDir: "antigravity",
+    }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", appDataDir: "/home/dev/.gemini/antigravity-cli" }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      appDataDir: "C:\\Users\\dev\\.gemini\\antigravity-cli",
+    }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_cli" }),
+    "antigravity-cli",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "CORTEX_TRAJECTORY_SOURCE_APP",
+      appDataDir: "antigravity-app",
+    }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", appDataDir: "antigravity-desktop" }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      appDataDir: "C:\\Users\\dev\\.gemini\\antigravity-app",
+    }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_desktop" }),
+    "antigravity-app",
+  );
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: "cortex_trajectory_source_ide" }),
+    "antigravity-ide",
+  );
+  assert.equal(
+    classifyAgySourceVariant({
+      rootVariant: "antigravity-ide",
+      source: "  Cortex_Trajectory_Source_Ide  ",
+      appDataDir: "  Antigravity ",
+    }),
+    "antigravity-ide",
+  );
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-ide" }), "antigravity-ide");
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-cli" }), "antigravity-cli");
+  assert.equal(classifyAgySourceVariant({ rootVariant: "antigravity-app" }), "antigravity-app");
+  assert.equal(
+    classifyAgySourceVariant({ rootVariant: "antigravity-ide", source: null, appDataDir: null }),
+    "antigravity-ide",
+  );
+});
+
+test("agy scanner classifies cli/app conversations from summary source and app_data_dir metadata", async () => {
+  const ideRoot = tempDir("cfx-agy-variants-");
+  const legacyRoot = tempDir("cfx-agy-legacydb-");
+  const repo = join(ideRoot, "repo");
+  const legacyRepo = join(legacyRoot, "repo");
+  const doneLine = `${JSON.stringify({ type: "PLANNER_RESPONSE", content: "done", status: "DONE" })}\n`;
+  const convPath = (root: string, id: string): string =>
+    join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl");
+  try {
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(legacyRepo, { recursive: true });
+    ensureFile(convPath(ideRoot, "var-cli-1"), doneLine);
+    ensureFile(convPath(ideRoot, "var-app-1"), doneLine);
+    ensureFile(convPath(ideRoot, "var-ide-1"), doneLine);
+    ensureAgySummaryMeta(ideRoot, "var-cli-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+      appDataDir: "antigravity-cli",
+    });
+    ensureAgySummaryMeta(ideRoot, "var-app-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_DESKTOP",
+      appDataDir: "antigravity-desktop",
+    });
+    ensureAgySummaryMeta(ideRoot, "var-ide-1", repo, {
+      source: "CORTEX_TRAJECTORY_SOURCE_IDE",
+      appDataDir: "antigravity",
+    });
+
+    const scanner = createAgyScanner({ agyHomes: [{ root: ideRoot, variant: "antigravity-ide" }] });
+    const live = new Map(scanner.scan().map((s) => [s.external_session_id, s.source_variant]));
+    assert.equal(live.get("var-cli-1"), "antigravity-cli", "CLI row inside the ide root must classify as cli");
+    assert.equal(live.get("var-app-1"), "antigravity-app", "App row must classify as antigravity-app");
+    assert.equal(live.get("var-ide-1"), "antigravity-ide");
+
+    const archive = await scanner.searchArchive("", 10);
+    const archived = new Map(archive.sessions.map((s) => [s.external_session_id, s.source_variant]));
+    assert.equal(archived.get("var-cli-1"), "antigravity-cli", "archive search must keep metadata classification");
+    assert.equal(archived.get("var-app-1"), "antigravity-app");
+    assert.equal(archived.get("var-ide-1"), "antigravity-ide");
+    assert.equal(archive.has_more, false);
+
+    ensureFile(convPath(legacyRoot, "legacy-1"), doneLine);
+    ensureAgySummary(legacyRoot, "legacy-1", legacyRepo);
+    const legacyScanner = createAgyScanner({ agyHomes: [{ root: legacyRoot, variant: "antigravity-ide" }] });
+    const legacy = legacyScanner.scan().find((s) => s.external_session_id === "legacy-1");
+    assert.ok(legacy, "legacy db without source/app_data_dir columns still scans cleanly");
+    assert.equal(legacy.source_variant, "antigravity-ide");
+    const legacyArchive = await legacyScanner.searchArchive("", 10);
+    assert.equal(legacyArchive.sessions.length, 1);
+    assert.equal(legacyArchive.sessions[0].source_variant, "antigravity-ide");
+  } finally {
+    rmSync(ideRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
+    rmSync(legacyRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
 
@@ -1065,6 +1213,7 @@ test("idle background CLI/IDE sessions stay unlocked; lock engages only during a
       ].join("\n") + "\n",
     );
     ensureFile(join(agyRoot, "presence", `${agyId}.lock`), JSON.stringify({ pid: process.pid }));
+    ensureAgySummary(agyRoot, agyId, repo);
     touch(agyTranscript);
 
     const agyScanner = createAgyScanner({ agyHomes: [{ root: agyRoot, variant: "antigravity-ide" }] });
@@ -1362,6 +1511,7 @@ test("scanners extract CLI/App/IDE provenance and keep lock active while waiting
       }) + "\n",
     );
     ensureFile(join(agyHome, "presence", `${agyId}.lock`), JSON.stringify({ pid: process.pid }));
+    ensureAgySummary(agyHome, agyId, repo);
     touch(agyTranscript, tenMinAgo);
 
     const agyScanner = createAgyScanner({
@@ -1438,7 +1588,7 @@ test("backfillLegacySourceVariants populates source_variant for older external t
   }
 });
 
-test("agy scanner excludes subagent conversations marked by parent_conversation_id, nesting_depth, or conversation_parents", () => {
+test("agy scanner excludes subagent conversations marked by parent_conversation_id, nesting_depth, or conversation_parents", async () => {
   const root = tempDir("cfx-agy-sub-");
   const repo = join(root, "repo");
   try {
@@ -1490,14 +1640,15 @@ test("agy scanner excludes subagent conversations marked by parent_conversation_
     const scannedIds = scanner.scan().map((s) => s.external_session_id);
     assert.deepEqual(scannedIds, ["conv-top-1"]);
 
-    const archivedIds = scanner.searchArchive("", 20).map((s) => s.external_session_id);
-    assert.deepEqual(archivedIds, ["conv-top-1"]);
+    const archived = await scanner.searchArchive("", 20);
+    assert.deepEqual(archived.sessions.map((s) => s.external_session_id), ["conv-top-1"]);
+    assert.equal(archived.has_more, false, "small archive must not claim truncation");
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
   }
 });
 
-test("codex scanner excludes subagent rollouts while keeping top-level rollouts", () => {
+test("codex scanner excludes subagent rollouts while keeping top-level rollouts", async () => {
   const codexHome = tempDir("cfx-codex-sub-");
   const repo = tempDir("cfx-codex-sub-repo-");
   try {
@@ -1540,10 +1691,12 @@ test("codex scanner excludes subagent rollouts while keeping top-level rollouts"
       scanner.scan().map((s) => s.external_session_id),
       [mainId],
     );
+    const archived = await scanner.searchArchive("", 20);
     assert.deepEqual(
-      scanner.searchArchive("", 20).map((s) => s.external_session_id),
+      archived.sessions.map((s) => s.external_session_id),
       [mainId],
     );
+    assert.equal(archived.has_more, false, "small archive must not claim truncation");
   } finally {
     rmSync(codexHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
     rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 });
@@ -1669,7 +1822,7 @@ test("pruneObservedSubagentThreads cleans previously-imported observed subagent 
   }
 });
 
-test("antigravity-ide takeover falls back to in-directory managed handoff while respecting locks and keeping antigravity-cli resume", async () => {
+test("antigravity-ide/app takeover falls back to in-directory managed handoff while respecting locks and keeping antigravity-cli resume", async () => {
   const { db, cleanup } = makeDb();
   const root = tempDir("cfx-agy-takeover-");
   const workdir = join(root, "repo");
@@ -1678,6 +1831,10 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
 
   assert.equal(
     isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-ide", transcript_path: null }),
+    true,
+  );
+  assert.equal(
+    isAntigravityIdeSession({ runtime: "antigravity", source_variant: "antigravity-app", transcript_path: null }),
     true,
   );
   assert.equal(
@@ -1712,6 +1869,20 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       cliTranscript,
       JSON.stringify({ type: "PLANNER_RESPONSE", content: "CLI ready", status: "DONE", created_at: new Date().toISOString() }) + "\n",
     );
+    const appTranscript = join(ideHome, "brain", "app-conv-1", ".system_generated", "logs", "transcript.jsonl");
+    ensureFile(
+      appTranscript,
+      [
+        JSON.stringify({ type: "USER_INPUT", content: "App 会话里排查样式错乱", created_at: new Date().toISOString() }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", content: "已定位主题变量泄漏", status: "DONE", created_at: new Date().toISOString() }),
+      ].join("\n") + "\n",
+    );
+    ensureAgySummary(ideHome, "ide-conv-1", workdir);
+    ensureAgySummary(cliHome, "cli-conv-1", workdir);
+    ensureAgySummaryMeta(ideHome, "app-conv-1", workdir, {
+      source: "CORTEX_TRAJECTORY_SOURCE_APP",
+      appDataDir: "antigravity-app",
+    });
 
     const ideThread = insertThread(db, {
       id: "t-agy-ide-1",
@@ -1723,6 +1894,17 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       external_session_id: "ide-conv-1",
       workdir,
       transcript_path: ideTranscript,
+    });
+    const appThread = insertThread(db, {
+      id: "t-agy-app-1",
+      name: "App Chat",
+      kind: "external",
+      origin: "observed",
+      runtime: "antigravity",
+      source_variant: "antigravity-app",
+      external_session_id: "app-conv-1",
+      workdir,
+      transcript_path: appTranscript,
     });
     const cliThread = insertThread(db, {
       id: "t-agy-cli-1",
@@ -1742,7 +1924,7 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       createAndStartThread: async (opts: Record<string, unknown>) => {
         createdCalls.push(opts);
         return insertThread(db, {
-          id: "t-managed-handoff-1",
+          id: `t-managed-handoff-${createdCalls.length}`,
           name: String(opts.name ?? "Managed"),
           kind: "managed",
           origin: "managed",
@@ -1821,6 +2003,33 @@ test("antigravity-ide takeover falls back to in-directory managed handoff while 
       }
     }
     assert.equal(createdCalls.length, 1, "antigravity-cli must not create a new managed thread");
+
+    const appDiscovered = coordinator.getSessionForThread({
+      runtime: "antigravity",
+      external_session_id: "app-conv-1",
+    });
+    assert.equal(
+      appDiscovered?.source_variant,
+      "antigravity-app",
+      "app row inside the ide root must be discovered as antigravity-app",
+    );
+
+    const appRes = await coordinator.takeover(appThread.id, {
+      prompt: "继续修复样式问题",
+      mode: "resume_wait",
+    });
+    assert.equal(appRes.ok, true, "antigravity-app must hand off to a managed thread like antigravity-ide");
+    if (appRes.ok) {
+      assert.equal(appRes.mode, "resume_wait");
+      assert.equal(appRes.fallback, "managed_handoff");
+      assert.match(appRes.fallback_reason ?? "", /Antigravity App/);
+      assert.equal(appRes.thread.id, "t-managed-handoff-2");
+    }
+    assert.equal(createdCalls.length, 2);
+    assert.equal(createdCalls[1].use_worktree, false);
+    assert.equal(createdCalls[1].workdir, workdir);
+    assert.match(String(createdCalls[1].initial_prompt ?? ""), /App 会话里排查样式错乱/);
+    assert.match(String(createdCalls[1].initial_prompt ?? ""), /继续修复样式问题/);
     await coordinator.stop();
   } finally {
     cleanup();

@@ -19,6 +19,7 @@ import {
   ArchiveRestore,
   Crosshair,
   FolderPlus,
+  GitBranch,
   GitFork,
   Loader2,
   RefreshCw,
@@ -33,6 +34,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { validateGitBranchName } from "../git-branch";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { HoverTooltip } from "./HoverTooltip";
 import { SmoothDisclosure } from "./SmoothDisclosure";
@@ -55,10 +57,8 @@ const THINKING_BUDGET_PRESETS: Array<{ value: number | null; label: string; key:
   { value: 32768, label: "32k", key: "32768" },
 ];
 
-/** Common Claude output styles offered offline; the live list refines it once connected. */
 const OFFLINE_OUTPUT_STYLE_PRESETS = ["default", "concise", "explanatory"] as const;
 
-/** Goal lifecycle states exposed for manual control (Codex reports more). */
 const GOAL_STATUS_OPTIONS: Array<{ value: CodexThreadGoalStatus; label: string }> = [
   { value: "active", label: "进行中" },
   { value: "paused", label: "已暂停" },
@@ -80,16 +80,10 @@ interface ComposerControlHubProps {
   canActivate?: boolean;
   onActivate?: () => Promise<void>;
   onSelectThread: (threadId: string) => void;
-  /** Optional external open request (e.g. clicking a status chip above the composer). */
   openRequest?: { tab: ComposerHubTab; seq: number } | null;
 }
 
-/**
- * Paseo/Orca-inspired single-button unified SDK & session control drawer:
- * packs all runtime tuning, Codex config/plugins/sandbox, workspace extra
- * directories, and session actions behind one calm `<SlidersHorizontal />`
- * trigger so the composer footer stays strictly single-row and clutter-free.
- */
+// Paseo/Orca-inspired single-button unified SDK & session control drawer:
 export function ComposerControlHub({
   thread,
   live,
@@ -105,11 +99,8 @@ export function ComposerControlHub({
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Launch-time-only SDK edits on a LIVE session cannot hot-apply: the saved
-  // row offers the one-click stop+resume that makes them take effect.
   const [restartHint, setRestartHint] = useState(false);
 
-  // Claude tuning state
   const [outputStyles, setOutputStyles] = useState<string[]>([]);
   const [currentOutputStyle, setCurrentOutputStyle] = useState<string | null>(null);
   const [outputStylesSupported, setOutputStylesSupported] = useState(false);
@@ -120,7 +111,6 @@ export function ComposerControlHub({
   const [taskBudgetDraft, setTaskBudgetDraft] = useState("");
   const [planInstrDraft, setPlanInstrDraft] = useState("");
 
-  // Codex config state
   const [codexFeatures, setCodexFeatures] = useState<CodexExperimentalFeature[]>([]);
   const [codexProfiles, setCodexProfiles] = useState<CodexPermissionProfile[]>([]);
   const [codexSkills, setCodexSkills] = useState<RuntimeSkillInfo[]>([]);
@@ -131,13 +121,10 @@ export function ComposerControlHub({
   const [sandboxSetupElevated, setSandboxSetupElevated] = useState(false);
   const [codexCfgKey, setCodexCfgKey] = useState("");
   const [codexCfgVal, setCodexCfgVal] = useState("");
-  // "展开全部" toggles for the truncated lists (skills / features / plugins).
   const [expandedLists, setExpandedLists] = useState<Record<string, boolean>>({});
 
-  // Workspace extra dirs state
   const [dirInput, setDirInput] = useState("");
 
-  // Session ops state
   const [tagDraft, setTagDraft] = useState("");
   const [shellCommand, setShellCommand] = useState("");
   const [reviewBranch, setReviewBranch] = useState("");
@@ -146,13 +133,14 @@ export function ComposerControlHub({
   const [revertTurns, setRevertTurns] = useState(1);
   const [deleteArmed, setDeleteArmed] = useState(false);
   const [deleteWithWorktree, setDeleteWithWorktree] = useState(false);
-  // Codex native goal & context injection state
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [promoteBranch, setPromoteBranch] = useState("");
+  const [promoteCarry, setPromoteCarry] = useState(false);
   const [goalInfo, setGoalInfo] = useState<ThreadGoalInfo | null>(null);
   const [goalObjective, setGoalObjective] = useState("");
   const [goalStatus, setGoalStatus] = useState<CodexThreadGoalStatus>("active");
   const [goalBudget, setGoalBudget] = useState("");
   const [injectText, setInjectText] = useState("");
-  // Codex model provider state (modelProvider/list | default/set | config/write)
   const [providerInfo, setProviderInfo] = useState<CodexModelProvidersResponse | null>(null);
   const [provEditorOpen, setProvEditorOpen] = useState(false);
   const [provEditingId, setProvEditingId] = useState<string | null>(null);
@@ -162,14 +150,13 @@ export function ComposerControlHub({
 
   const isClaude = thread.runtime === "claude";
   const isCodex = thread.runtime === "codex";
-  // Codex maps additional_dirs onto sandboxPolicy.writableRoots, so it
-  // supports extra dirs just like the ACP family.
   const supportsExtraDirs =
     isClaude || isCodex || thread.runtime === "antigravity" || thread.runtime === "acp";
   const extraDirs = thread.additional_dirs ?? [];
   const has1mContext = Boolean(thread.sdk_config?.betas?.includes("context-1m-2025-08-07"));
   const activeProfile = thread.sdk_config?.permission_profile ?? null;
   const archived = thread.archived === true;
+  const promoteBranchIssue = promoteBranch.trim() ? validateGitBranchName(promoteBranch) : null;
 
   useEffect(() => {
     setOpen(false);
@@ -178,8 +165,6 @@ export function ComposerControlHub({
     setRestartHint(false);
     setOutputStyles([]);
     setOutputStylesSupported(false);
-    // Persisted tuning wins over the ephemeral store: values saved while the
-    // session was stopped hydrate the controls and apply on the next start.
     const persisted = thread.sdk_config ?? null;
     const stored = getThreadEphemeralState(thread.id);
     setFastMode(
@@ -217,6 +202,9 @@ export function ComposerControlHub({
     setRevertTurns(1);
     setDeleteArmed(false);
     setDeleteWithWorktree(false);
+    setPromoteOpen(false);
+    setPromoteBranch("");
+    setPromoteCarry(false);
     setGoalInfo(null);
     setGoalObjective("");
     setGoalStatus("active");
@@ -240,7 +228,6 @@ export function ComposerControlHub({
     setOpen(true);
   }, [openRequest]);
 
-  // Lazy-fetch live runtime config only when the hub is open on the tuning tab.
   useEffect(() => {
     if (!open || !live || tab !== "tuning") return;
     let cancelled = false;
@@ -286,7 +273,6 @@ export function ComposerControlHub({
     };
   }, [open, live, tab, isClaude, isCodex, thread.id]);
 
-  // Lazy-fetch the native Codex goal when the session tab opens on a live thread.
   useEffect(() => {
     if (!open || !live || tab !== "session" || !isCodex) return;
     let cancelled = false;
@@ -302,7 +288,6 @@ export function ComposerControlHub({
         }
       })
       .catch(() => {
-        // The section simply renders its empty state.
       });
     return () => {
       cancelled = true;
@@ -346,7 +331,6 @@ export function ComposerControlHub({
       }
     });
 
-  /** Stop + resume so launch-time-only SDK edits take effect immediately. */
   const restartNow = () =>
     void run("restart", async () => {
       await api.stopThread(thread.id);
@@ -419,8 +403,6 @@ export function ComposerControlHub({
     }
     void run("dirs", async () => {
       await api.setThreadAdditionalDirs(thread.id, [...extraDirs, trimmed]);
-      // Clear only after the server accepted it: a failed add keeps the path
-      // editable instead of silently dropping the user's input.
       setDirInput("");
       refreshThread();
       setNotice("已添加附加目录");
@@ -432,11 +414,6 @@ export function ComposerControlHub({
   const toggleExpandedList = (key: string) =>
     setExpandedLists((prev) => ({ ...prev, [key]: !prev[key] }));
 
-  /**
-   * Normalize one providers response for rendering: a malformed body (missing
-   * arrays) never reaches the section, so partial mocks degrade to "hidden"
-   * instead of crashing the popover.
-   */
   const normalizeProvidersResponse = (
     res: CodexModelProvidersResponse,
   ): CodexModelProvidersResponse | null => {
@@ -444,7 +421,6 @@ export function ComposerControlHub({
     return res;
   };
 
-  /** Hydrate the customGateway editor from one provider row (edit mode). */
   const startEditProvider = (p: CodexModelProviderSummary) => {
     const auth = p.settings.type === "customGateway" ? p.settings.auth ?? null : null;
     const envKey =
@@ -479,7 +455,6 @@ export function ComposerControlHub({
         ...(provEditingId ? { provider_id: provEditingId } : {}),
         name: provName.trim(),
         base_url: provBaseUrl.trim() || null,
-        // Environment variable NAME only — a raw secret never travels this path.
         env_key: provEnvKey.trim() || null,
       });
       if (!res.supported) {
@@ -547,7 +522,6 @@ export function ComposerControlHub({
         setNotice("当前会话不支持注入上下文");
         return;
       }
-      // Cleared only after the server accepted it.
       setInjectText("");
       setNotice("上下文已注入");
     });
@@ -599,7 +573,6 @@ export function ComposerControlHub({
         align="right"
         width={344}
       >
-        {/* Top segmented tab bar */}
         <div className="flex items-center gap-1 border-b border-line pb-2">
           <button
             type="button"
@@ -635,7 +608,6 @@ export function ComposerControlHub({
           </button>
         </div>
 
-        {/* Inline status / error feedback */}
         {error && (
           <div role="alert" className="mt-2 rounded-lg bg-danger-soft px-2.5 py-1.5 text-2xs text-danger">
             {error}
@@ -664,7 +636,6 @@ export function ComposerControlHub({
           </div>
         )}
 
-        {/* TAB 1: Tuning / Runtime Config */}
         {tab === "tuning" && (
           <div className="mt-2.5 max-h-80 space-y-3 overflow-y-auto overscroll-contain pr-0.5 text-2xs">
             {!live && (
@@ -1276,9 +1247,7 @@ export function ComposerControlHub({
                             let val: unknown = codexCfgVal.trim();
                             try {
                               val = JSON.parse(codexCfgVal.trim());
-                            } catch {
-                              // keep string
-                            }
+                            } catch { /* ignore */ }
                             await api.writeThreadCodexConfig(thread.id, [{ key_path: codexCfgKey.trim(), value: val }]);
                             setCodexCfgKey("");
                             setCodexCfgVal("");
@@ -1464,7 +1433,6 @@ export function ComposerControlHub({
           </div>
         )}
 
-        {/* TAB 2: Additional Workspace Directories */}
         {tab === "dirs" && supportsExtraDirs && (
           <div className="mt-2.5 space-y-2.5 text-2xs" data-testid="hub-dirs-panel">
             <div className="flex items-center justify-between">
@@ -1554,10 +1522,8 @@ export function ComposerControlHub({
           </div>
         )}
 
-        {/* TAB 3: Session Ops (Tag, Archive, Fork, Stop/Delete, Codex Revert / Shell / Review) */}
         {tab === "session" && (
           <div className="mt-2.5 space-y-3 text-2xs" data-testid="hub-session-panel">
-            {/* Tag */}
             <div className="flex items-center gap-1.5">
               <Tag className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
               <input
@@ -1596,7 +1562,6 @@ export function ComposerControlHub({
               </button>
             </div>
 
-            {/* Action buttons row */}
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
@@ -1681,8 +1646,83 @@ export function ComposerControlHub({
               )}
             </div>
 
-            {/* Stop & permanent delete: release the writer lock (to apply
-                launch-time config via restart) or remove the thread for good. */}
+            {thread.kind === "managed" && !thread.worktree_path && (
+              <div className="space-y-1.5 border-t border-line pt-2.5" data-testid="hub-promote-section">
+                {!promoteOpen ? (
+                  <button
+                    type="button"
+                    data-testid="hub-promote-worktree-btn"
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setPromoteBranch("");
+                      setPromoteCarry(false);
+                      setPromoteOpen(true);
+                    }}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line-strong bg-surface px-2.5 font-medium text-ink hover:bg-tile-hover disabled:opacity-45"
+                  >
+                    <GitBranch className="h-3 w-3" />
+                    移入 Worktree
+                  </button>
+                ) : (
+                  <div className="space-y-1.5 rounded-lg border border-line bg-surface px-2.5 py-2">
+                    <div className="text-ink">移入独立 Worktree，会话与历史保持不变。</div>
+                    <input
+                      type="text"
+                      data-testid="hub-promote-branch-input"
+                      value={promoteBranch}
+                      maxLength={120}
+                      aria-invalid={promoteBranchIssue ? "true" : undefined}
+                      onChange={(e) => setPromoteBranch(e.target.value)}
+                      placeholder="分支名（可选，留空自动生成）"
+                      className="h-7 w-full rounded-lg border border-line bg-surface px-2 font-mono text-ink focus:border-ink focus:outline-none"
+                    />
+                    {promoteBranchIssue && (
+                      <div role="alert" className="text-2xs text-danger">
+                        {promoteBranchIssue}
+                      </div>
+                    )}
+                    <label className="flex items-center gap-1.5 text-ink">
+                      <input
+                        type="checkbox"
+                        data-testid="hub-promote-carry-check"
+                        checked={promoteCarry}
+                        onChange={(e) => setPromoteCarry(e.target.checked)}
+                      />
+                      携带未提交改动
+                    </label>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPromoteOpen(false)}
+                        className="h-6 rounded-full px-3 text-ink-muted transition-colors hover:bg-tile-hover"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="hub-promote-confirm-btn"
+                        disabled={busy !== null || Boolean(promoteBranchIssue)}
+                        onClick={() =>
+                          void run("promote", async () => {
+                            const res = await api.promoteThreadWorktree(thread.id, {
+                              branch_name: promoteBranch.trim() || null,
+                              carry_changes: promoteCarry,
+                            });
+                            setPromoteOpen(false);
+                            refreshThread();
+                            setNotice(`已移入 Worktree（分支 ${res.thread.worktree_branch ?? "自动生成"}）`);
+                          })
+                        }
+                        className="h-6 rounded-full bg-accent px-2.5 font-medium text-on-accent transition-colors hover:bg-accent-deep disabled:opacity-45"
+                      >
+                        {busy === "promote" ? "移入中…" : "确认移入"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {thread.kind === "managed" && (
               <div className="space-y-1.5 border-t border-line pt-2.5">
                 {!deleteArmed ? (
@@ -1764,7 +1804,6 @@ export function ComposerControlHub({
               </div>
             )}
 
-            {/* Codex native goal, context injection, shell & code review */}
             {isCodex && live && (
               <div className="space-y-2 border-t border-line pt-2.5">
                 <div className="space-y-1.5" data-testid="codex-goal-section">
@@ -1886,7 +1925,6 @@ export function ComposerControlHub({
                         const cmd = shellCommand.trim();
                         void run("shell", async () => {
                           await api.runThreadShell(thread.id, cmd);
-                          // Cleared only after the run succeeded.
                           setShellCommand("");
                           setNotice(`已执行：${cmd}`);
                         });

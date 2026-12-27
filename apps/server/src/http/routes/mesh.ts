@@ -46,7 +46,6 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
       cachedLocalNet = { value: detectLocalNetworkInfo(port), expiresAt: now + NETWORK_INFO_TTL_MS };
     }
     const base = cachedLocalNet.value;
-    // LAN-scan fallback stays intact; the real Tailscale snapshot rides along.
     const snapshot = await getSharedTailscaleDetector().status(refresh);
     const serveState = snapshot.running
       ? await getTailscaleServeStatus(port, { force: refresh })
@@ -61,14 +60,11 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   });
 
   app.post<{ Body: { enabled?: boolean } }>("/system/tailscale/serve", async (req, reply) => {
-    // Mutating the machine's Tailscale serve config is a local-console-only
-    // action; remote LAN/Tailnet callers get refused.
     const denied = rejectNonLoopback(req, reply, "tailscale serve 开关仅允许本机操作");
     if (denied) return denied;
     if (typeof req.body?.enabled !== "boolean") {
       return sendHttpError(reply, 400, "enabled (boolean) is required");
     }
-    // Explicit user action only: we never mutate Tailscale config on startup.
     const result = req.body.enabled
       ? await enableTailscaleServe(port)
       : await disableTailscaleServe(port);
@@ -99,15 +95,11 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
       context?: string | null;
     };
   }>("/mesh/calls", async (req, reply) => {
-    // An explicitly identified agent session may not claim the web-console
-    // identity — that would bypass DND, approval, hop and cooldown guardrails.
     const headerSession = explicitSessionId(req);
     if (isConsoleImpersonation(headerSession, req.body?.from_thread)) {
       return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 发起呼叫");
     }
     const from = req.body?.from_thread?.trim() || ctx.requireSession(req);
-    // Calls placed AS the console are a human action: machine-local only, or a
-    // remote caller holding the federation shared secret.
     if (from === WEB_CONSOLE_ID) {
       const denied = consoleMutationAdmission(db, req);
       if (denied) return sendHttpError(reply, 403, denied);
@@ -154,9 +146,6 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
         return sendHttpError(reply, 403, "agent 会话不能伪装为 web-console 回复呼叫");
       }
       const replier = req.body.from_thread?.trim() || ctx.requireSession(req);
-      // Replying AS the console (explicitly or by missing-header default)
-      // settles any pending call on the human's behalf: machine-local only, or
-      // a remote caller holding the federation shared secret.
       if (replier === WEB_CONSOLE_ID) {
         const denied = consoleMutationAdmission(db, req);
         if (denied) return sendHttpError(reply, 403, denied);
@@ -168,10 +157,6 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
     },
   );
 
-  /**
-   * 1:1 external CLI hook heartbeat + inbox poll in a single round-trip.
-   * Called by `conflux hook check` from Stop / UserPromptSubmit / SessionStart.
-   */
   app.post<{
     Body: {
       session_id: string;
@@ -198,7 +183,6 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
         runtime,
         name: req.body.name,
         incoming_call_mode: req.body.incoming_call_mode,
-        // The hub process can run in a different pane than the Hook caller.
         mica_pane_id: parseMicaPaneId(
           typeof req.body.mica_pane_id === "number" ? req.body.mica_pane_id : null,
         ),
@@ -226,8 +210,6 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
   app.post<{ Params: { id: string }; Body: { incoming_call_mode: IncomingCallMode } }>(
     "/threads/:id/call-mode",
     async (req, reply) => {
-      // Changing a thread's incoming-call policy is a human console decision:
-      // loopback only, or a remote caller holding the federation shared secret.
       const denied = consoleMutationAdmission(db, req);
       if (denied) return sendHttpError(reply, 403, denied);
       const mode = req.body?.incoming_call_mode;

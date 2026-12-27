@@ -10,7 +10,6 @@ import { getToolRegistry, type ToolInvocationFilter, type ToolRegistry } from ".
 import type { ServerContext } from "../context.js";
 
 export interface ToolRoutesOptions {
-  /** Owning server's registry (falls back to the process singleton). */
   toolRegistry?: ToolRegistry | null;
 }
 
@@ -38,14 +37,12 @@ export function registerToolRoutes(
 ): void {
   const registry = resolveRegistry(opts);
 
-  // GET /tools — full inventory (policy-merged) + pending approvals.
   app.get("/tools", async () => ({
     tools: registry.listTools(),
     pending_approvals: registry.listPendingApprovals(),
     listed_at: new Date().toISOString(),
   }));
 
-  // PATCH /tools/:name/policy — enabled / expose_to_mcp / always_trusted overrides.
   app.patch<{ Params: { name: string }; Body: ToolPolicyUpdateRequest }>(
     "/tools/:name/policy",
     async (req, reply) => {
@@ -59,8 +56,6 @@ export function registerToolRoutes(
     },
   );
 
-  // POST /tools/:name/invoke — run a tool from UI/API; async_approval returns
-  // the pending envelope instead of blocking on the 3-tier approval wait.
   app.post<{ Params: { name: string }; Body: ToolInvokeRequest }>(
     "/tools/:name/invoke",
     async (req, reply) => {
@@ -86,7 +81,6 @@ export function registerToolRoutes(
     },
   );
 
-  // GET /tools/invocations — recent audit rows (optional tool_name / status / limit).
   app.get<{ Querystring: { tool_name?: string; status?: string; limit?: string } }>(
     "/tools/invocations",
     async (req, reply) => {
@@ -110,10 +104,8 @@ export function registerToolRoutes(
     },
   );
 
-  // GET /tools/approvals — currently pending tool approvals.
   app.get("/tools/approvals", async () => ({ approvals: registry.listPendingApprovals() }));
 
-  // POST /tools/approvals/:id/decide — resolve one pending approval.
   app.post<{ Params: { id: string }; Body: { decision?: ToolApprovalDecision } }>(
     "/tools/approvals/:id/decide",
     async (req, reply) => {

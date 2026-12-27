@@ -14,7 +14,6 @@ interface PillSelectProps {
   onChange: (value: string) => void;
   icon?: ReactNode;
   ariaLabel: string;
-  /** Kept for API compatibility; no native `title` tooltip renders (double-tooltip with hover cards). */
   title?: string;
   testId?: string;
   placement?: "top" | "bottom";
@@ -25,11 +24,7 @@ interface PillSelectProps {
   buttonRef?: RefObject<HTMLButtonElement>;
 }
 
-/**
- * ChatGPT / Antigravity style frosted-glass popover selector replacing native
- * OS `<select>` menus. Renders via portal so it never clips inside modals or
- * overflow-hidden containers, and supports full keyboard navigation.
- */
+// ChatGPT / Antigravity style frosted-glass popover selector replacing native
 export function PillSelect({
   options,
   value,
@@ -80,8 +75,6 @@ export function PillSelect({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        // Consume Escape here: dismissing this menu must not also close an
-        // ancestor modal (e.g. NewWorkspaceModal) that listens for Escape.
         e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();

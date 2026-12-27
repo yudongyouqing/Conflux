@@ -4,7 +4,6 @@ import { ChevronDown } from "lucide-react";
 interface SmoothDisclosureProps {
   summary: ReactNode;
   children: ReactNode;
-  /** Controlled open state. Omit for uncontrolled mode. */
   open?: boolean;
   onOpenChange?: (next: boolean) => void;
   defaultOpen?: boolean;
@@ -15,11 +14,7 @@ interface SmoothDisclosureProps {
   bodyClassName?: string;
 }
 
-/**
- * Smooth height-animated disclosure built on Conflux's `.cfx-acc-*` CSS Grid
- * primitive (`0fr <-> 1fr`). Replaces native `<details>` where abrupt layout
- * snapping hurts spatial continuity.
- */
+// Smooth height-animated disclosure built on Conflux's `.cfx-acc-*` CSS Grid
 export function SmoothDisclosure({
   summary,
   children,

@@ -6,7 +6,7 @@ import { api } from "../api";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { HoverTooltip } from "./HoverTooltip";
 
-/** Status copy for a subagent row; running ones pulse, finished ones fade. */
+// Status copy for a subagent row; running ones pulse, finished ones fade.
 function subagentStatusBadge(summary: SubagentSummary): { label: string; tone: string } | null {
   switch (summary.status) {
     case "running":
@@ -22,7 +22,7 @@ function subagentStatusBadge(summary: SubagentSummary): { label: string; tone: s
   }
 }
 
-/** Pull readable text out of a raw SDK message object (user or assistant). */
+// Pull readable text out of a raw SDK message object (user or assistant).
 export function subagentMessageText(message: unknown): string {
   if (!message || typeof message !== "object") return "";
   const content = (message as { content?: unknown }).content;
@@ -43,17 +43,11 @@ export function subagentMessageText(message: unknown): string {
 
 interface SubagentsPopoverProps {
   threadId: string;
-  /** Only live Claude sessions expose subagent transcripts. */
   enabled: boolean;
-  /** False for a stopped session: agent definitions need the live runtime. */
   live?: boolean;
 }
 
-/**
- * Composer pill listing a Claude session's subagents (live progress joined
- * with historical transcript ids) and an inline viewer for one subagent's
- * conversation.
- */
+// Composer pill listing a Claude session's subagents (live progress joined
 export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPopoverProps) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -64,8 +58,6 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
   const [error, setError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const loadSeqRef = useRef(0);
-  // The panel instance can be reused across thread switches: one thread's
-  // viewer state must not bleed into the next.
   useEffect(() => {
     setTab("runs");
     setSelected(null);
@@ -74,8 +66,6 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
     setError(null);
     loadSeqRef.current += 1;
   }, [threadId]);
-  // Live subagent progress rides the same rows because the server joins its
-  // task tracker into the response; the panel open just refreshes faster.
   const subagentsQuery = useQuery({
     queryKey: ["thread-subagents", threadId],
     queryFn: () => api.getThreadSubagents(threadId),
@@ -127,8 +117,6 @@ export function SubagentsPopover({ threadId, enabled, live = true }: SubagentsPo
   const subagents: SubagentSummary[] = subagentsQuery.data?.subagents ?? [];
   const agents: RuntimeAgentInfo[] = agentsQuery.data?.agents ?? [];
   const runningCount = subagents.filter((s) => s.status === "running").length;
-  // The surface only exists once the runtime has answered at least once (or
-  // the panel is open and the answer is on its way).
   const supported =
     subagents.length > 0 ||
     agents.length > 0 ||

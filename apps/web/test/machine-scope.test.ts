@@ -2,9 +2,11 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { AgentThread, Project } from "@conflux/shared";
 import {
+  isCuratedWorkspaceThread,
   isLocalHostLabelFor,
   isMeaningfulSidebarThread,
   isRemoteUnimportedObserved,
+  isThreadOnline,
   isVisibleInMachineWorkspace,
   machineIdForThread,
   normalizeDirKey,
@@ -192,27 +194,29 @@ describe("isMeaningfulSidebarThread", () => {
     );
   });
 
-  it("hides unimported remote observed sessions unless open or demanding attention", () => {
+  it("treats remote live observed sessions identically to local ones for Zone 1 while keeping Zone 2 curated", () => {
     const attention = new Set<string>();
-    const observed = makeThread({
+    const liveObserved = makeThread({
       id: "remote::node-mac::obs-1",
       remote_node_id: "node-mac",
       kind: "external",
       origin: "observed",
       live: true,
     });
-    assert.equal(isMeaningfulSidebarThread(observed, { attentionThreadIds: attention }), false);
+    assert.equal(isMeaningfulSidebarThread(liveObserved, { attentionThreadIds: attention }), true);
+    assert.equal(isCuratedWorkspaceThread(liveObserved), false);
     assert.equal(
-      isMeaningfulSidebarThread(observed, {
-        activeThreadId: observed.id,
-        attentionThreadIds: attention,
-      }),
+      isThreadOnline(makeThread({ id: "remote::node-mac::off", remote_node_id: "node-mac", live: undefined })),
+      false,
+    );
+    assert.equal(
+      isCuratedWorkspaceThread(makeThread({ kind: "external", origin: "hook_mcp", live: false })),
       true,
     );
     assert.equal(
-      isMeaningfulSidebarThread({ ...observed, id: "remote::node-mac::obs-2", pending_approvals: 1 }, {
-        attentionThreadIds: attention,
-      }),
+      isCuratedWorkspaceThread(
+        makeThread({ kind: "external", origin: "observed", imported_at: "2026-12-26T10:00:00Z", live: false }),
+      ),
       true,
     );
   });
@@ -392,23 +396,32 @@ describe("pickThreadForMachine", () => {
     );
   });
 
-  it("keeps remote threads visible before the node's project registry loads", () => {
+  it("keeps remote threads visible while loading (undefined) and enforces empty state once loaded ([])", () => {
+    const remoteManaged = makeThread({
+      id: "remote::node-mac::m1",
+      remote_node_id: "node-mac",
+      kind: "managed",
+      workdir: "/Users/dev/remote-api",
+    });
     assert.equal(
       pickThreadForMachine({
         machineId: "node-mac",
-        threads: [
-          makeThread({
-            id: "remote::node-mac::m1",
-            remote_node_id: "node-mac",
-            kind: "managed",
-            workdir: "/Users/dev/remote-api",
-          }),
-        ],
+        threads: [remoteManaged],
+        localHostname: HOSTNAME,
+        remoteProjects: undefined,
+        curatedProjectsOnly: true,
+      }),
+      "remote::node-mac::m1",
+    );
+    assert.equal(
+      pickThreadForMachine({
+        machineId: "node-mac",
+        threads: [remoteManaged],
         localHostname: HOSTNAME,
         remoteProjects: [],
         curatedProjectsOnly: true,
       }),
-      "remote::node-mac::m1",
+      null,
     );
   });
 

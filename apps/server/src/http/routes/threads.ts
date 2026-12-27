@@ -14,6 +14,8 @@ import {
   type RuntimeAgentDefinition,
   type RuntimeId,
   type RuntimeMcpServerConfig,
+  type ThreadPromoteWorktreeRequest,
+  type ThreadSetupUpdateRequest,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
   type TakeoverMode,
@@ -68,6 +70,7 @@ import {
   collectThreadAgentEditedFiles,
 } from "../../core/side-question.js";
 import {
+  adoptThreadIntoProject,
   dismissThread,
   getThread,
   listPendingThreadApprovals,
@@ -85,11 +88,6 @@ import {
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
 
-/**
- * Pending deferred FTS index syncs, keyed by thread id: transcript reads must
- * never block the HTTP response on SQLite indexing, and one queued sync per
- * thread coalesces rapid cursor polls into a single indexing pass.
- */
 const pendingTranscriptIndexSyncs = new Set<string>();
 
 const ATTACHMENT_CONTENT_TYPES: Record<PromptAttachmentMimeType, string> = {
@@ -98,7 +96,6 @@ const ATTACHMENT_CONTENT_TYPES: Record<PromptAttachmentMimeType, string> = {
   "image/webp": "image/webp",
   "image/gif": "image/gif",
 };
-
 
 export function registerThreadRoutes(
   app: FastifyInstance,
@@ -115,10 +112,6 @@ export function registerThreadRoutes(
     return manager;
   };
 
-  // ---- Git status short-TTL cache (per workdir + base branch) ----
-  // `git status` shells out several times per call; within a few seconds the
-  // answer cannot meaningfully change, so reads are served from memory while
-  // every git mutation route invalidates its workdir immediately.
   const GIT_STATUS_CACHE_TTL_MS = 3_000;
   const GIT_STATUS_CACHE_MAX_ENTRIES = 64;
   interface GitStatusCacheEntry {
@@ -141,8 +134,6 @@ export function registerThreadRoutes(
   const gitStatusCacheKey = (workdir: string, baseBranch: string | null): string =>
     `${normalizePathKey(workdir)}\0${baseBranch ?? ""}`;
 
-  // Transparent allowlisted proxy for remote federated threads (`/threads/remote::<node>::<id>/*`).
-  // Dedicated `/transcript` and `/takeover` routes continue using their specialized handlers.
   app.addHook("preHandler", async (req, reply) => {
     const qIdx = req.url.indexOf("?");
     const pathname = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
@@ -269,13 +260,7 @@ export function registerThreadRoutes(
   app.delete<{ Params: { id: string }; Querystring: { remove_worktree?: string; close_mica?: string } }>(
     "/threads/:id",
     async (req, reply) => {
-      // Optional linkage: also close the bound Mica pane when the thread goes
-      // away. Best-effort and bridge-only (a missing bridge or a vanished
-      // pane never blocks deletion).
       const closeMica = req.query.close_mica === "1" || req.query.close_mica === "true";
-      // Capture the binding before deletion; the pane only closes once the
-      // thread row is confirmed gone, so a failed/404 delete never kills a
-      // pane that still belongs to a live thread.
       const paneId = closeMica ? (getThread(db, req.params.id)?.mica_pane_id ?? null) : null;
       const ok = await requireManager().deleteThread(req.params.id, {
         removeWorktree: req.query.remove_worktree === "1" || req.query.remove_worktree === "true",
@@ -283,7 +268,7 @@ export function registerThreadRoutes(
       if (!ok) return sendHttpError(reply, 404, "thread not found");
       let paneClosed = false;
       if (paneId != null) {
-        const mica = getMicaBridge()?.client();
+        const mica = getMicaBridge(db)?.client();
         if (mica) {
           try {
             await mica.closePane(paneId);
@@ -311,8 +296,6 @@ export function registerThreadRoutes(
   );
 
   app.post<{ Params: { id: string } }>("/threads/:id/dismiss", async (req, reply) => {
-    // Soft dismiss only: the row, transcript file, and any worktree survive so
-    // the session can come back through the archive import flow at any time.
     const ok = dismissThread(db, req.params.id);
     if (!ok) return sendHttpError(reply, 404, "thread not found or already dismissed");
     return reply.send({ ok: true, id: req.params.id });
@@ -337,12 +320,9 @@ export function registerThreadRoutes(
     if (!promptText && !hasAttachments) {
       return sendHttpError(reply, 400, "prompt is required");
     }
-    // Checked before anything is written: only managed sessions accept images.
     if (hasAttachments && thread.kind !== "managed") {
       return sendHttpError(reply, 400, "外部终端会话不支持图片附件");
     }
-    // Images are validated and written to disk first; only their metadata
-    // (never the bytes) travels on into the run and the timeline.
     let attachments: PromptAttachment[];
     try {
       attachments = persistPromptAttachments(ctx.dataDir, thread.id, req.body?.attachments);
@@ -352,7 +332,6 @@ export function registerThreadRoutes(
     if (!promptText && attachments.length === 0) {
       return sendHttpError(reply, 400, "prompt is required");
     }
-    // An image-only message gets a short default prompt inside the executor.
     const res = await requireManager().enqueuePrompt(req.params.id, {
       prompt: promptText,
       deliveryMode: req.body?.delivery_mode,
@@ -363,9 +342,6 @@ export function registerThreadRoutes(
     return reply.send(res);
   });
 
-  // ---- Multimodal image attachments ----
-  // One image per request: the route's body limit is sized for a single
-  // maximum-size image as base64, so the global limit stays untouched.
   app.post<{
     Params: { id: string };
     Body: { attachment?: PromptAttachment; attachments?: PromptAttachment[] };
@@ -388,13 +364,9 @@ export function registerThreadRoutes(
       }
       try {
         const stored = persistAttachment(ctx.dataDir, thread.id, incoming[0]);
-        // Each upload is also the moment to collect earlier ones that were
-        // never sent; failing to collect must never fail the upload.
         try {
           requireManager().pruneOrphanAttachments(thread.id);
-        } catch {
-          // best-effort garbage collection
-        }
+        } catch { /* ignore */ }
         return reply.code(201).send({ attachments: [stored] });
       } catch (err) {
         return ctx.sendError(reply, err);
@@ -411,8 +383,6 @@ export function registerThreadRoutes(
       if (!file) return sendHttpError(reply, 404, "attachment not found");
       let fd: number;
       try {
-        // The real path was confined above; O_NOFOLLOW keeps the last component
-        // from being swapped for a symlink between that check and this open.
         fd = openSync(file.path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
         const stat = fstatSync(fd);
         if (!stat.isFile() || stat.size <= 0 || stat.size > PROMPT_ATTACHMENT_MAX_BYTES) {
@@ -423,12 +393,9 @@ export function registerThreadRoutes(
         return sendHttpError(reply, 404, "attachment not found");
       }
       const stream = createReadStream(file.path, { fd });
-      // A read error after the reply started can only drop the connection.
       stream.on("error", () => reply.raw.destroy());
       return reply
         .type(ATTACHMENT_CONTENT_TYPES[file.mime_type])
-        // Served as an inert image in its own right: never sniffable, never
-        // scriptable, and not readable by other origins.
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", "sandbox; default-src 'none'")
         .header("Cross-Origin-Resource-Policy", "same-origin")
@@ -438,8 +405,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // Releases an upload that was never sent (for example when a later image of
-  // the same message failed to upload). An image that is part of history is kept.
   app.delete<{ Params: { id: string; file: string } }>(
     "/threads/:id/attachments/:file",
     async (req, reply) => {
@@ -450,22 +415,18 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- Context window usage, compaction, runtime MCP, skills & background tasks ----
   app.get<{ Params: { id: string } }>("/threads/:id/context-usage", async (req, reply) =>
     reply.send(await requireManager().getContextUsage(req.params.id)),
   );
 
-  // ---- Account info & plan rate limits (Claude accountInfo / Codex account/read) ----
   app.get<{ Params: { id: string } }>("/threads/:id/account", async (req, reply) =>
     reply.send(await requireManager().getThreadAccount(req.params.id)),
   );
 
-  // ---- Codex rate-limit reset credit (account/rateLimitResetCredit/consume) ----
   app.post<{ Params: { id: string } }>("/threads/:id/account/reset-credit", async (req, reply) =>
     reply.send(await requireManager().consumeThreadResetCredit(req.params.id)),
   );
 
-  // ---- Native Codex code review (review/start) ----
   app.post<{
     Params: { id: string };
     Body: {
@@ -489,7 +450,6 @@ export function registerThreadRoutes(
       else if (rec.type === "custom" && typeof rec.instructions === "string" && rec.instructions.trim())
         target = { type: "custom", instructions: rec.instructions.trim() };
     }
-    // A bare `instructions` string is the custom-target shorthand.
     if (!target && typeof req.body?.instructions === "string" && req.body.instructions.trim()) {
       target = { type: "custom", instructions: req.body.instructions.trim() };
     }
@@ -497,7 +457,6 @@ export function registerThreadRoutes(
     return reply.send(await requireManager().startThreadReview(req.params.id, target));
   });
 
-  // ---- Live thinking controls (Claude setMaxThinkingTokens / applyFlagSettings) ----
   app.post<{
     Params: { id: string };
     Body: {
@@ -591,7 +550,6 @@ export function registerThreadRoutes(
       ),
   );
 
-  // ---- ACP & Codex auth, Guardian, native skills, lazy turns, config, sandbox, hooks & plugins ----
   app.get<{ Params: { id: string } }>("/threads/:id/auth", async (req, reply) =>
     reply.send(await requireManager().getThreadAuthInfo(req.params.id)),
   );
@@ -844,8 +802,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- Codex model providers (modelProvider/list | default/set | config/write) ----
-
   app.get<{ Params: { id: string } }>("/threads/:id/codex/model-providers", async (req, reply) =>
     reply.send(await requireManager().getCodexModelProviders(req.params.id)),
   );
@@ -907,7 +863,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- MCP elicitation responses (accept / decline / cancel) ----
   app.post<{
     Params: { id: string; requestId: string };
     Body: { action?: string; content?: Record<string, unknown> };
@@ -937,7 +892,6 @@ export function registerThreadRoutes(
     reply.send(await requireManager().compactThread(req.params.id)),
   );
 
-  // ---- Claude session reinitialize (Query.reinitialize()) ----
   app.post<{ Params: { id: string } }>("/threads/:id/reinitialize", async (req, reply) =>
     reply.send(await requireManager().reinitializeThread(req.params.id)),
   );
@@ -983,7 +937,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- Subagents: definitions, live progress & transcript viewer ----
   app.get<{ Params: { id: string } }>("/threads/:id/agents", async (req, reply) =>
     reply.send(await requireManager().listThreadAgents(req.params.id)),
   );
@@ -1000,7 +953,6 @@ export function registerThreadRoutes(
       ),
   );
 
-  // ---- Dynamic MCP management, per-server permission override, OAuth & resources ----
   app.put<{ Params: { id: string }; Body: { servers?: Record<string, RuntimeMcpServerConfig> } }>(
     "/threads/:id/mcp/servers",
     async (req, reply) => {
@@ -1052,7 +1004,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- SDK-native session operations ----
   app.post<{ Params: { id: string }; Body: { tag?: string | null } }>(
     "/threads/:id/tag",
     async (req, reply) => {
@@ -1063,6 +1014,35 @@ export function registerThreadRoutes(
       return reply.send({
         thread: await requireManager().tagThread(req.params.id, tag),
       });
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { project_id?: number | null } }>(
+    "/threads/:id/adopt",
+    async (req, reply) => {
+      const existing = getThread(db, req.params.id);
+      if (!existing) return sendHttpError(reply, 404, "thread not found");
+      const rawProjectId = req.body?.project_id;
+      let targetProjectId: number | null = null;
+      if (rawProjectId !== undefined && rawProjectId !== null) {
+        if (typeof rawProjectId !== "number" || !Number.isInteger(rawProjectId) || rawProjectId <= 0) {
+          return sendHttpError(reply, 400, "project_id 必须为正整数或 null");
+        }
+        if (!getProject(db, rawProjectId)) {
+          return sendHttpError(reply, 404, "project not found");
+        }
+        targetProjectId = rawProjectId;
+      }
+      const updated = adoptThreadIntoProject(db, existing.id, targetProjectId);
+      if (!updated) return sendHttpError(reply, 404, "thread not found");
+      const decorated = ctx.threadManager ? ctx.threadManager.decorateThread(updated) : updated;
+      publishLiveEvent({
+        type: "thread.updated",
+        project_id: decorated.project_id,
+        thread_id: decorated.id,
+        payload: { action: "imported", thread: decorated },
+      });
+      return reply.send({ thread: decorated });
     },
   );
 
@@ -1078,7 +1058,6 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- Codex native thread goal (thread/goal/get|set|clear) ----
   const GOAL_STATUSES: CodexThreadGoalStatus[] = [
     "active",
     "paused",
@@ -1133,7 +1112,6 @@ export function registerThreadRoutes(
     return reply.send(await requireManager().clearThreadGoal(req.params.id));
   });
 
-  // ---- Codex live context injection (thread/inject_items) ----
   app.post<{ Params: { id: string }; Body: { text?: string } }>(
     "/threads/:id/inject",
     async (req, reply) => {
@@ -1289,8 +1267,6 @@ export function registerThreadRoutes(
       ),
   );
 
-  // ---- Files (@ autocomplete scoped to the thread's workdir) & Git ----
-
   app.get<{ Params: { id: string }; Querystring: { q?: string; limit?: string } }>(
     "/threads/:id/files",
     async (req, reply) => {
@@ -1312,7 +1288,7 @@ export function registerThreadRoutes(
       if (scope !== "uncommitted") {
         const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
         return reply.send(
-          getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
+          await getGitStatus(thread.workdir, thread.base_branch, { scope, agentFiles }),
         );
       }
       const force = req.query.refresh === "1" || req.query.refresh === "true";
@@ -1326,7 +1302,7 @@ export function registerThreadRoutes(
           return reply.send(cached.payload);
         }
       }
-      const payload = getGitStatus(thread.workdir, thread.base_branch);
+      const payload = await getGitStatus(thread.workdir, thread.base_branch);
       if (gitStatusCache.size >= GIT_STATUS_CACHE_MAX_ENTRIES && !gitStatusCache.has(cacheKey)) {
         const oldestKey = gitStatusCache.keys().next().value;
         if (oldestKey !== undefined) gitStatusCache.delete(oldestKey);
@@ -1346,7 +1322,7 @@ export function registerThreadRoutes(
         rawScope === "branch" || rawScope === "agent" ? rawScope : "uncommitted";
       const agentFiles = scope === "agent" ? collectThreadAgentEditedFiles(db, thread) : undefined;
       return reply.send(
-        getGitDiff(thread.workdir, req.query.path ?? null, {
+        await getGitDiff(thread.workdir, req.query.path ?? null, {
           scope,
           baseBranch: thread.base_branch,
           agentFiles,
@@ -1387,7 +1363,7 @@ export function registerThreadRoutes(
     const project = thread.project_id ? getProject(db, thread.project_id) : null;
     if (!project) return sendHttpError(reply, 400, "找不到所属项目目录");
     const targetBranch = thread.base_branch || project.default_branch || "main";
-    const result = mergeWorktreeBack(
+    const result = await mergeWorktreeBack(
       project.root_path,
       thread.worktree_path,
       thread.worktree_branch,
@@ -1411,7 +1387,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const status = stageGitFiles(thread.workdir, req.body?.paths ?? null, Boolean(req.body?.staged));
+      const status = await stageGitFiles(thread.workdir, req.body?.paths ?? null, Boolean(req.body?.staged));
       invalidateGitStatusCache(thread.workdir);
       publishLiveEvent({
         type: "git.dirty",
@@ -1428,7 +1404,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
+      const result = await stageGitHunk(thread.workdir, req.body?.patch ?? "", Boolean(req.body?.unstage));
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1447,7 +1423,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = revertGitHunk(thread.workdir, req.body?.patch ?? "");
+      const result = await revertGitHunk(thread.workdir, req.body?.patch ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1466,7 +1442,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = revertGitFile(thread.workdir, req.body?.path ?? "");
+      const result = await revertGitFile(thread.workdir, req.body?.path ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1485,7 +1461,7 @@ export function registerThreadRoutes(
     async (req, reply) => {
       const thread = getThread(db, req.params.id);
       if (!thread) return sendHttpError(reply, 404, "thread not found");
-      const result = commitGitChanges(thread.workdir, req.body?.message ?? "");
+      const result = await commitGitChanges(thread.workdir, req.body?.message ?? "");
       invalidateGitStatusCache(thread.workdir);
       if (result.ok) {
         publishLiveEvent({
@@ -1502,7 +1478,7 @@ export function registerThreadRoutes(
   app.post<{ Params: { id: string } }>("/threads/:id/git/push", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const result = pushGitBranch(thread.workdir);
+    const result = await pushGitBranch(thread.workdir);
     invalidateGitStatusCache(thread.workdir);
     return reply.send(result);
   });
@@ -1556,10 +1532,9 @@ export function registerThreadRoutes(
     if (!thread) return sendHttpError(reply, 404, "thread not found");
     if (req.query.number) {
       if (!/^[1-9]\d*$/.test(req.query.number)) return sendHttpError(reply, 400, "无效的 PR 编号");
-      // Browsing another PR must never change the current thread's PR association.
-      return reply.send(getPrDetail(thread.workdir, null, undefined, Number(req.query.number)));
+      return reply.send(await getPrDetail(thread.workdir, null, undefined, Number(req.query.number)));
     }
-    const detail = getPrDetail(thread.workdir, thread.worktree_branch);
+    const detail = await getPrDetail(thread.workdir, thread.worktree_branch);
     if (detail.pr?.url && detail.pr.url !== thread.pr_url) {
       updateThread(db, thread.id, { pr_url: detail.pr.url });
     }
@@ -1572,13 +1547,13 @@ export function registerThreadRoutes(
   }>("/threads/:id/git/pr", async (req, reply) => {
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
-    const branch = thread.worktree_branch || getCurrentBranch(thread.workdir);
+    const branch = thread.worktree_branch || (await getCurrentBranch(thread.workdir));
     if (!branch) {
       return sendHttpError(reply, 400, "当前工作区不在有效的 Git 分支上，无法创建 PR");
     }
     const project = thread.project_id ? getProject(db, thread.project_id) : null;
     const targetBranch = thread.base_branch || project?.default_branch || "main";
-    const result = createWorktreePr(thread.workdir, branch, targetBranch, req.body ?? {});
+    const result = await createWorktreePr(thread.workdir, branch, targetBranch, req.body ?? {});
     if (result.ok && result.pr_url) {
       const updated = updateThread(db, thread.id, { pr_url: result.pr_url });
       if (updated) {
@@ -1593,9 +1568,6 @@ export function registerThreadRoutes(
     return reply.send(result);
   });
 
-  // Direct structured 409 that bypasses sendError's generic CONFLICT mapping so
-  // clients receive the exact `WORKTREE_DIRTY` code and dirty file count (null
-  // when dirtiness could not be verified — same force escape hatch either way).
   const sendWorktreeDirty = (reply: FastifyReply, dirtyCount: number | null): FastifyReply =>
     reply.code(409).send({
       code: "WORKTREE_DIRTY",
@@ -1613,35 +1585,26 @@ export function registerThreadRoutes(
     const thread = getThread(db, req.params.id);
     if (!thread) return sendHttpError(reply, 404, "thread not found");
     const wantsCleanup = Boolean(req.body?.cleanup_worktree && thread.worktree_path);
-    // Guard before `gh pr merge` runs: a dirty refusal must leave the PR and
-    // the worktree completely untouched instead of half-merged. Unverifiable
-    // dirtiness refuses the same way so the UI can offer the force escape.
     if (wantsCleanup && req.body?.force !== true) {
       try {
-        const dirtyCount = countWorktreeDirtyFiles(thread.worktree_path!);
+        const dirtyCount = await countWorktreeDirtyFiles(thread.worktree_path!);
         if (dirtyCount > 0) return sendWorktreeDirty(reply, dirtyCount);
       } catch (err) {
         if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
         throw err;
       }
     }
-    let result = mergeGitPr(thread.workdir, {
+    let result = await mergeGitPr(thread.workdir, {
       method: req.body?.method ?? "squash",
       deleteBranch: Boolean(thread.worktree_path),
     });
     invalidateGitStatusCache(thread.workdir);
     if (result.ok) {
       if (wantsCleanup) {
-        // A forced request already carries the user's explicit consent to
-        // discard the dirty state the 409 reported, so clean up directly.
-        // Otherwise the tree was clean at T0: re-check right before the
-        // destructive removal because the gh call can take seconds and a live
-        // agent may have written files in that window — new (or unverifiable)
-        // dirtiness keeps the worktree instead of destroying it.
         let retained: string | null = null;
         if (req.body?.force !== true) {
           try {
-            const newlyDirty = countWorktreeDirtyFiles(thread.worktree_path!);
+            const newlyDirty = await countWorktreeDirtyFiles(thread.worktree_path!);
             if (newlyDirty > 0) retained = `Worktree 有 ${newlyDirty} 个文件未提交，已保留 Worktree`;
           } catch {
             retained = "Worktree 状态无法确认，已保留 Worktree";
@@ -1678,7 +1641,36 @@ export function registerThreadRoutes(
     },
   );
 
-  // ---- Workspace Tools: Embedded Terminal, File Explorer & Live Preview ----
+  app.patch<{ Params: { id: string }; Body: ThreadSetupUpdateRequest }>(
+    "/threads/:id/setup",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().updateThreadSetup(req.params.id, req.body ?? {});
+        invalidateGitStatusCache();
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: ThreadPromoteWorktreeRequest }>(
+    "/threads/:id/promote-worktree",
+    async (req, reply) => {
+      try {
+        const thread = await requireManager().promoteThreadWorktree(req.params.id, {
+          branch_name: req.body?.branch_name ?? null,
+          carry_changes: req.body?.carry_changes === true,
+        });
+        invalidateGitStatusCache();
+        return reply.send({ thread });
+      } catch (err) {
+        if (err instanceof WorktreeDirtyError) return sendWorktreeDirty(reply, err.dirtyCount);
+        throw err;
+      }
+    },
+  );
 
   app.post<{ Params: { id: string }; Body: { command: string } }>(
     "/threads/:id/terminal/exec",
@@ -1745,8 +1737,6 @@ export function registerThreadRoutes(
     return reply.send({ detected, saved_url: thread.preview_url ?? null });
   });
 
-  // ---- Local discovery: transcript sync, archive & unified-lock takeover ----
-
   app.get<{
     Params: { id: string };
     Querystring: { cursor?: string; before?: string; limit?: string };
@@ -1770,7 +1760,6 @@ export function registerThreadRoutes(
     const coordinator = getDiscoveryCoordinator(db);
     coordinator?.markThreadActive(thread.id);
 
-    // Backward history pagination: fetch items strictly before `before` byte offset.
     if (Number.isFinite(before) && before > 0) {
       const res = readTranscriptBefore(
         {
@@ -1796,9 +1785,6 @@ export function registerThreadRoutes(
       },
     );
     coordinator?.markThreadActive(thread.id, res.next_cursor);
-    // Keep SQLite FTS5 index warm incrementally for opened transcripts —
-    // deferred off the response hot path (deduplicated per thread) so the
-    // first byte tracks only the JSONL read, never indexing.
     if (thread.transcript_path && !pendingTranscriptIndexSyncs.has(thread.id)) {
       pendingTranscriptIndexSyncs.add(thread.id);
       const syncInput = {
@@ -1862,12 +1848,12 @@ export function registerThreadRoutes(
     };
   }>("/threads/archive", async (req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    if (!coordinator) return reply.send({ sessions: [] });
+    if (!coordinator) return reply.send({ sessions: [], has_more: false });
     const limit = req.query.limit ? Number(req.query.limit) : 50;
     const days = req.query.days ? Number(req.query.days) : undefined;
     const includeRecent =
       req.query.include_recent === "1" || req.query.include_recent === "true";
-    const sessions = coordinator.searchArchivedSessions(
+    const result = await coordinator.searchArchivedSessionsPage(
       req.query.q ?? "",
       req.query.runtime,
       Number.isFinite(limit) ? limit : 50,
@@ -1878,7 +1864,7 @@ export function registerThreadRoutes(
         ...(typeof days === "number" && Number.isFinite(days) && days > 0 ? { days } : {}),
       },
     );
-    return reply.send({ sessions });
+    return reply.send({ sessions: result.sessions, has_more: result.has_more });
   });
 
   app.post<{
@@ -1889,7 +1875,7 @@ export function registerThreadRoutes(
     if (!req.body?.external_session_id?.trim()) {
       return sendHttpError(reply, 400, "external_session_id is required");
     }
-    const thread = coordinator.importArchivedSession({
+    const thread = await coordinator.importArchivedSession({
       runtime: req.body.runtime,
       external_session_id: req.body.external_session_id.trim(),
       ensure_project: Boolean(req.body.ensure_project),
@@ -1908,7 +1894,6 @@ export function registerThreadRoutes(
 
   app.get("/settings/takeover", async (_req, reply) => {
     const coordinator = getDiscoveryCoordinator(db);
-    // The setting is plain app_settings storage; readable without discovery.
     const mode = coordinator
       ? coordinator.getTakeoverMode()
       : getSetting(db, "takeover_mode") === "worktree_fork"
@@ -1918,7 +1903,6 @@ export function registerThreadRoutes(
   });
 
   app.put<{ Body: { takeover_mode?: TakeoverMode } }>("/settings/takeover", async (req, reply) => {
-    // Machine-local takeover policy: local console only (reads stay open).
     const denied = rejectNonLoopback(req, reply, "接管模式修改仅允许本机操作");
     if (denied) return denied;
     const mode = req.body?.takeover_mode;
@@ -1974,8 +1958,6 @@ export function registerThreadRoutes(
       return reply.send(res);
     },
   );
-
-  // ---- Native `/` Slash Commands & Skills Discovery / Execution ----
 
   app.get<{ Params: { id: string } }>("/threads/:id/commands", async (req, reply) => {
     const thread = getThread(db, req.params.id);

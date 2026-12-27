@@ -13,12 +13,7 @@ interface MacOsTitlebarProps {
   children?: ReactNode;
 }
 
-/**
- * 40px draggable overlay titlebar rendered only on macOS desktop shells so the
- * native traffic-light window controls sit cleanly clear of workspace controls.
- * When children are provided (e.g. unified workspace header), it hosts them in
- * a single top bar instead of duplicating a second header row below.
- */
+// 40px draggable overlay titlebar rendered only on macOS desktop shells so the
 export function MacOsTitlebar({ activeTitle, children }: MacOsTitlebarProps) {
   return (
     <header

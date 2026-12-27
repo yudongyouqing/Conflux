@@ -1,10 +1,6 @@
 import type { ReactNode } from "react";
 
 interface InlineConfirmActionsProps {
-  /**
-   * data-testid prefix shared by the armed pair: wrapper `${prefix}-confirm`,
-   * buttons `${prefix}-cancel` and `${prefix}-confirm-btn`.
-   */
   prefix: string;
   busy: boolean;
   icon?: ReactNode;
@@ -15,11 +11,7 @@ interface InlineConfirmActionsProps {
   confirmCls: string;
 }
 
-/**
- * Cancel + danger-confirm button pair that arms destructive one-click actions
- * (merge PR, worktree cleanup). Escape disarms without closing the surrounding
- * popover; sites stay in charge of their own idle button and armed state.
- */
+// Cancel + danger-confirm button pair that arms destructive one-click actions
 export function InlineConfirmActions({
   prefix,
   busy,
@@ -41,8 +33,6 @@ export function InlineConfirmActions({
       }}
       className="inline-flex items-center gap-1"
     >
-      {/* autoFocus lands keyboard focus on the safe choice when the pair arms,
-          so a real Escape press actually reaches this wrapper's handler. */}
       <button
         type="button"
         autoFocus

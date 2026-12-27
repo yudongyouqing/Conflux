@@ -3,17 +3,9 @@ import { z } from "zod";
 import type { ToolRegistry } from "./tools.js";
 import { logger } from "../log.js";
 
-/**
- * Registry → McpServer mirroring shared by the standalone mesh server
- * (`mcp/server.ts`) and the Claude SDK in-process bridge
- * (`managed-claude/sdk-mcp-bridge.ts`). Living in core keeps both MCP-facing
- * layers on one schema/sync/policy implementation.
- */
-
-/** Per-server teardown callbacks (subscription + registered tool handles). */
 const mcpToolBridges = new WeakMap<McpServer, () => void>();
 
-/** Detach one server's dynamic tool exposure (idempotent). */
+// Detach one server's dynamic tool exposure (idempotent).
 export function disposeMcpToolBridge(server: McpServer): void {
   const dispose = mcpToolBridges.get(server);
   if (!dispose) return;
@@ -25,7 +17,7 @@ export function disposeMcpToolBridge(server: McpServer): void {
   }
 }
 
-/** Translate one JSON Schema property into an equivalent zod type for MCP. */
+// Translate one JSON Schema property into an equivalent zod type for MCP.
 function jsonSchemaPropToZod(prop: Record<string, unknown>): z.ZodType {
   if (
     Array.isArray(prop.enum) &&
@@ -55,13 +47,11 @@ function jsonSchemaPropToZod(prop: Record<string, unknown>): z.ZodType {
     case "object":
       return z.record(z.string(), z.unknown());
     default:
-      // Unknown/untyped properties stay permissive: the gateway's own JSON
-      // Schema validator rejects bad input before the handler ever runs.
       return z.unknown();
   }
 }
 
-/** Build the MCP parameters shape from a tool descriptor's JSON Schema. */
+// Build the MCP parameters shape from a tool descriptor's JSON Schema.
 function jsonSchemaToZodShape(schema: Record<string, unknown>): Record<string, z.ZodType> {
   const rawProps = schema.properties;
   if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return {};
@@ -80,13 +70,7 @@ function jsonSchemaToZodShape(schema: Record<string, unknown>): Record<string, z
   return shape;
 }
 
-/**
- * Mirror every `enabled && expose_to_mcp` registry tool onto this MCP server
- * under the `conflux_tool__` namespace and keep the mirror in sync (register /
- * update / remove + `sendToolListChanged`) whenever tools or policies change.
- * MCP invocations execute through `ToolRegistry.invoke()` with
- * `callerKind: "mcp"` and the calling peer's thread id.
- */
+// Mirror every `enabled && expose_to_mcp` registry tool onto this MCP server
 export function attachToolRegistryToMcpServer(
   server: McpServer,
   registry: ToolRegistry,
@@ -163,9 +147,7 @@ export function attachToolRegistryToMcpServer(
     for (const handle of handles.values()) {
       try {
         handle.remove();
-      } catch {
-        // server already closed
-      }
+      } catch { /* ignore */ }
     }
     handles.clear();
   });

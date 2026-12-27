@@ -1,6 +1,5 @@
 import {
   WEB_CONSOLE_ID,
-  type AgentTemplate,
   type AgentThread,
   type ApprovalDecision,
   type ApprovalMode,
@@ -36,7 +35,6 @@ import {
   type RuntimePrewarmResponse,
   type ManagedDeliveryMode,
   type Message,
-  type MicaBadgeState,
   type PromptAttachment,
   type PromptAttachmentMimeType,
   type MicaDomainInfo,
@@ -73,8 +71,6 @@ import {
   type UpdatePluginSettingsRequest,
   type UpdatePluginThemeRequest,
   type UpdatePluginThemeResponse,
-  type Room,
-  type RoomTask,
   type RuntimeId,
   type RuntimeSettings,
   type SkillContentResponse,
@@ -91,7 +87,6 @@ import {
   type PendingToolApproval,
   type ToolPolicyUpdateRequest,
   type ToolPolicyUpdateResponse,
-  type ThreadApproval,
   type ThreadAgentsResponse,
   type ThreadBackgroundTasksResponse,
   type ThreadCompactResponse,
@@ -119,6 +114,8 @@ import {
   type ThreadOutputStylesResponse,
   type ThreadSdkConfig,
   type ThreadSettingsSource,
+  type ThreadPromoteWorktreeRequest,
+  type ThreadSetupUpdateRequest,
   type ThreadAuthInfoResponse,
   type TurnSkillReference,
   type ThreadAuthLoginResponse,
@@ -148,9 +145,6 @@ import {
   type SubagentMessagesResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
-  type WorkflowDefinition,
-  type WorkflowRun,
-  type WorkflowStepDefinition,
   type WorkspaceCreateMode,
   type WorkspaceFileContent,
   type WorkspaceFileEntry,
@@ -162,20 +156,12 @@ const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_A
 
 const CONSOLE_FEDERATION_SECRET_KEY = "conflux.console-federation-secret";
 
-/**
- * Remote-console bootstrap: when the server is bound to the LAN / Tailnet,
- * console-only mutations require the federation shared secret. Opening the
- * workspace once with `?conflux_secret=<secret>` stashes it for this browser
- * (and scrubs it from the address bar) so every API call carries it.
- */
+// Remote-console bootstrap: when the server is bound to the LAN / Tailnet,
 function readConsoleFederationSecret(): string {
   if (typeof window === "undefined") return "";
   try {
     const fromUrl = new URLSearchParams(window.location.search).get("conflux_secret");
     if (fromUrl) {
-      // Server-side secrets are printable ASCII only; anything else is a
-      // crafted or mangled link and must never reach request headers (an
-      // invalid header value would break every subsequent API call).
       if (/^[\x20-\x7e]+$/.test(fromUrl)) {
         window.localStorage.setItem(CONSOLE_FEDERATION_SECRET_KEY, fromUrl);
       }
@@ -190,6 +176,8 @@ function readConsoleFederationSecret(): string {
 }
 
 const consoleFederationSecret = readConsoleFederationSecret();
+
+export const THREAD_EVENTS_PAGE_SIZE = 500;
 
 export function apiUrl(path: string): string {
   return `${BASE}${path}`;
@@ -231,11 +219,6 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T;
 }
 
-/**
- * Parsed 409 WORKTREE_DIRTY refusal (thrown by `request` when the server
- * blocks worktree cleanup). `count` is null when the server could not verify
- * dirtiness (crashed git state) — both shapes offer the same force escape.
- */
 export interface WorktreeDirtyRefusal {
   count: number | null;
 }
@@ -255,7 +238,6 @@ export function readWorktreeDirtyRefusal(err: unknown): WorktreeDirtyRefusal | n
 }
 
 export const api = {
-  // Workspace tree, network & system
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
   getGraph: () => request<Graph>("/graph"),
   getNetworkInfo: () => request<SystemNetworkInfo>("/system/network"),
@@ -281,7 +263,6 @@ export const api = {
     ),
   saveFederationSettings: (
     patch: Partial<Omit<FederationSettings, "has_secret">> & {
-      /** Only sent when the user typed/cleared a value; empty string clears. */
       federation_secret?: string;
     },
   ) =>
@@ -314,12 +295,16 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   resetAllSettingsAndStorage: () =>
-    request<{ ok: true; cleared_tables: number; cleared_paths: number }>("/settings/reset-all", {
+    request<{
+      ok: true;
+      cleared_tables: number;
+      cleared_paths: number;
+      failed_paths?: string[];
+    }>("/settings/reset-all", {
       method: "POST",
       body: JSON.stringify({ confirm: "RESET_ALL" }),
     }),
 
-  // MCP Mesh Calls & Per-node Incoming Policy
   listMeshCalls: (status: "active" | "history" | "all" = "all", limit = 100) =>
     request<{ calls: Message[] }>(`/mesh/calls?status=${status}&limit=${limit}`),
   createMeshCall: (body: {
@@ -348,22 +333,12 @@ export const api = {
       body: JSON.stringify({ incoming_call_mode }),
     }),
 
-  // Projects
-  listProjects: () => request<{ projects: Project[] }>("/projects"),
   listDiscoveredProjects: () =>
     request<{ projects: DiscoveredProjectCandidate[] }>("/projects/discovered"),
   createProject: (body: { root_path: string; name?: string }) =>
     request<{ project: Project }>("/projects", { method: "POST", body: JSON.stringify(body) }),
   deleteProject: (id: number) => request<{ ok: boolean }>(`/projects/${id}`, { method: "DELETE" }),
-  searchProjectFiles: (projectId: number, q: string) =>
-    request<{ files: ProjectFileMatch[] }>(
-      `/projects/${projectId}/files?q=${encodeURIComponent(q)}&limit=25`,
-    ),
 
-  // Templates (legacy compatibility)
-  listTemplates: () => request<{ templates: AgentTemplate[] }>("/templates"),
-
-  // Agent Threads (Workspaces)
   createThread: (body: {
     project_id?: number | null;
     workdir?: string;
@@ -606,17 +581,20 @@ export const api = {
     }),
   dismissThread: (id: string) =>
     request<{ ok: boolean; id: string }>(`/threads/${id}/dismiss`, { method: "POST" }),
+  adoptThread: (id: string, body: { project_id?: number | null } = {}) =>
+    request<{ thread: AgentThread }>(`/threads/${encodeURIComponent(id)}/adopt`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   listThreadEvents: (id: string, after = 0) =>
-    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=500`),
+    request<{ events: ThreadEvent[] }>(`/threads/${id}/events?after=${after}&limit=${THREAD_EVENTS_PAGE_SIZE}`),
   sendPrompt: (
     id: string,
     body: {
       prompt: string;
       delivery_mode?: ManagedDeliveryMode;
       room_id?: number | null;
-      /** References to images already uploaded through `uploadThreadAttachment`. */
       attachments?: PromptAttachment[];
-      /** Explicit native skill references for runtimes supporting `UserInput { type: "skill" }` (Codex `$skill`). */
       skills?: TurnSkillReference[];
     },
   ) =>
@@ -639,6 +617,16 @@ export const api = {
     request<{ thread: AgentThread; hotSwitched: boolean }>(`/threads/${id}/model`, {
       method: "POST",
       body: JSON.stringify({ model }),
+    }),
+  updateThreadSetup: (id: string, body: ThreadSetupUpdateRequest) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/setup`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  promoteThreadWorktree: (id: string, body: ThreadPromoteWorktreeRequest) =>
+    request<{ thread: AgentThread }>(`/threads/${id}/promote-worktree`, {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   setApprovalMode: (id: string, approval_mode: ApprovalMode) =>
     request<{ thread: AgentThread }>(`/threads/${id}/approval-mode`, {
@@ -673,10 +661,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  listPendingApprovals: (roomId?: number) =>
-    request<{ approvals: ThreadApproval[] }>(
-      `/approvals/pending${roomId !== undefined ? `?room_id=${roomId}` : ""}`,
-    ),
   rollbackCheckpoint: (threadId: string, checkpointId: number) =>
     request<{ ok: boolean; checkpoint_id: number }>(
       `/threads/${threadId}/checkpoints/${checkpointId}/rollback`,
@@ -687,7 +671,6 @@ export const api = {
       `/threads/${threadId}/files?q=${encodeURIComponent(q)}&limit=25`,
     ),
 
-  // Local session discovery: transcript sync, backward pagination, FTS5 search, export & takeover
   getThreadTranscript: (threadId: string, cursor = 0, limit = 400) =>
     request<ThreadTranscriptResponse>(
       `/threads/${threadId}/transcript?cursor=${cursor}&limit=${limit}`,
@@ -731,7 +714,9 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(`/threads/archive?${qs.toString()}`);
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
+      `/threads/archive?${qs.toString()}`,
+    );
   },
   importArchiveSession: (body: {
     runtime: RuntimeId;
@@ -754,7 +739,7 @@ export const api = {
     if (opts?.includeRecent) qs.set("include_recent", "1");
     if (opts?.days) qs.set("days", String(opts.days));
     qs.set("limit", String(limit));
-    return request<{ sessions: ArchivedSessionSummary[] }>(
+    return request<{ sessions: ArchivedSessionSummary[]; has_more: boolean }>(
       `/federation/nodes/${encodeURIComponent(nodeId)}/archive?${qs.toString()}`,
     );
   },
@@ -782,7 +767,6 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) },
     ),
 
-  // Workspace Git & PR
   getGitStatus: (threadId: string, scope: GitReviewScope = "uncommitted") =>
     request<GitStatusResponse>(
       `/threads/${threadId}/git/status${scope !== "uncommitted" ? `?scope=${encodeURIComponent(scope)}` : ""}`,
@@ -860,7 +844,6 @@ export const api = {
       ...(opts.force ? { body: JSON.stringify({ force: true }) } : {}),
     }),
 
-  // Workspace Tools: Embedded Terminal, File Explorer, Live Preview
   execTerminalCommand: (threadId: string, command: string) =>
     request<WorkspaceTerminalRunResult>(`/threads/${threadId}/terminal/exec`, {
       method: "POST",
@@ -888,9 +871,7 @@ export const api = {
       `/threads/${threadId}/preview/detect`,
     ),
 
-  // Mica external terminal bridge
   getMicaStatus: () => request<MicaStatusResponse>("/mica/status"),
-  listMicaPanes: () => request<{ running: boolean; panes: MicaPaneInfo[] }>("/mica/panes"),
   listMicaDomains: () => request<{ running: boolean; domains: MicaDomainInfo[] }>("/mica/domains"),
   reconnectMicaDomain: (domain_id: string) =>
     request<{ domain: MicaDomainInfo }>("/mica/domains/reconnect", {
@@ -968,36 +949,7 @@ export const api = {
       `/threads/${threadId}/mica/read${qs.toString() ? `?${qs.toString()}` : ""}`,
     );
   },
-  setMicaBadge: (
-    threadId: string,
-    body: { state: MicaBadgeState; text?: string; sticky?: boolean },
-  ) =>
-    request<{ ok: boolean }>(`/threads/${threadId}/mica/badge`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
 
-  // Legacy room/context/workflow endpoints kept typed for non-breaking migration
-  createRoom: (body: { name: string; description?: string; project_id?: number | null; members?: string[] }) =>
-    request<{ room: Room }>("/rooms", { method: "POST", body: JSON.stringify(body) }),
-  getRoomDetail: (roomId: number) =>
-    request<{ room: Room; tasks: RoomTask[]; messages: Message[]; pending_approvals: ThreadApproval[] }>(
-      `/rooms/${roomId}`,
-    ),
-  deleteRoom: (roomId: number) => request<{ ok: boolean }>(`/rooms/${roomId}`, { method: "DELETE" }),
-  joinRoom: (roomId: number, thread_id: string) =>
-    request<{ room: Room }>(`/rooms/${roomId}/join`, { method: "POST", body: JSON.stringify({ thread_id }) }),
-  summonRoom: (roomId: number, body: { executor_thread_id: string; prompt: string; delivery_mode?: ManagedDeliveryMode }) =>
-    request<{ task: RoomTask; message_id: number; delivered: boolean; delivery_method: string }>(
-      `/rooms/${roomId}/summon`,
-      { method: "POST", body: JSON.stringify(body) },
-    ),
-  broadcastRoom: (roomId: number, prompt: string) =>
-    request<{
-      room_id: number;
-      dispatched: Array<{ thread_id: string; task_id: number }>;
-      failed?: Array<{ thread_id: string; error: string }>;
-    }>(`/rooms/${roomId}/broadcast`, { method: "POST", body: JSON.stringify({ prompt }) }),
   queryContext: (opts: { project_id?: number; room_id?: number; query?: string } = {}) => {
     const qs = new URLSearchParams();
     if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
@@ -1018,25 +970,6 @@ export const api = {
     id: number,
     body: { title?: string; content?: string; pinned?: boolean; kind?: ContextKind; expected_version?: number },
   ) => request<{ entry: ContextEntry }>(`/context/${id}`, { method: "PUT", body: JSON.stringify(body) }),
-  deleteContext: (id: number) => request<{ ok: boolean }>(`/context/${id}`, { method: "DELETE" }),
-  createWorkflow: (body: {
-    name: string;
-    description?: string | null;
-    project_id?: number | null;
-    room_id?: number | null;
-    steps: WorkflowStepDefinition[];
-  }) => request<{ workflow: WorkflowDefinition }>("/workflows", { method: "POST", body: JSON.stringify(body) }),
-  deleteWorkflow: (id: number) => request<{ ok: boolean }>(`/workflows/${id}`, { method: "DELETE" }),
-  listWorkflowRuns: (opts: { project_id?: number; workflow_id?: number } = {}) => {
-    const qs = new URLSearchParams();
-    if (opts.project_id !== undefined) qs.set("project_id", String(opts.project_id));
-    if (opts.workflow_id !== undefined) qs.set("workflow_id", String(opts.workflow_id));
-    return request<{ runs: WorkflowRun[] }>(`/workflow-runs${qs.toString() ? `?${qs}` : ""}`);
-  },
-  startWorkflowRun: (workflowId: number, body: { input?: string; project_id?: number | null; room_id?: number | null }) =>
-    request<{ run: WorkflowRun }>(`/workflows/${workflowId}/runs`, { method: "POST", body: JSON.stringify(body) }),
-  approveWorkflowStep: (stepId: number, body: { approved: boolean; comment?: string }) =>
-    request<{ run: WorkflowRun }>(`/workflow-steps/${stepId}/approve`, { method: "POST", body: JSON.stringify(body) }),
   handoffContext: (body: {
     from_thread: string;
     to_thread: string;
@@ -1048,7 +981,6 @@ export const api = {
     delivery_mode?: ManagedDeliveryMode;
   }) => request<HandoffResult>("/handoff", { method: "POST", body: JSON.stringify(body) }),
 
-  // Local Skill Manager (Agent x Global/Project taxonomy)
   listSkills: () => request<SkillInventoryResponse>("/skills"),
   getSkillContent: (path: string) =>
     request<SkillContentResponse>(`/skills/content?path=${encodeURIComponent(path)}`),
@@ -1073,7 +1005,6 @@ export const api = {
       body: JSON.stringify({ skill_dir }),
     }),
 
-  // Plugin System: discovery, enable/disable, UI theme create/edit/delete
   listPlugins: () => request<PluginInventoryResponse>("/plugins"),
   rescanPlugins: () => request<PluginInventoryResponse>("/plugins/rescan", { method: "POST" }),
   togglePlugin: (id: string, body: TogglePluginRequest) =>
@@ -1115,7 +1046,6 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // Plugin System: commands & lightweight views
   listPluginCommands: () => request<PluginCommandsResponse>("/plugins/commands"),
   runPluginCommand: (pluginId: string, name: string, body: PluginCommandRunRequest = {}) =>
     request<PluginCommandRunResponse>(
@@ -1135,7 +1065,6 @@ export const api = {
   pluginViewAssetUrl: (pluginId: string, viewId: string) =>
     `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/asset`,
 
-  // Tool System: inventory, policy governance, invocation & 3-tier approvals
   listTools: () => request<ToolInventoryResponse>("/tools"),
   updateToolPolicy: (name: string, body: ToolPolicyUpdateRequest) =>
     request<ToolPolicyUpdateResponse>(`/tools/${encodeURIComponent(name)}/policy`, {
@@ -1163,7 +1092,6 @@ export const api = {
       body: JSON.stringify({ decision }),
     }),
 
-  // Native `/` Slash Commands & Skills discovery / execution
   getThreadCommands: (threadId: string) =>
     request<ThreadCommandsResponse>(`/threads/${threadId}/commands`),
   executeThreadCommand: (threadId: string, body: ThreadCommandExecuteRequest) =>
@@ -1172,7 +1100,6 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // Context usage, compaction, runtime MCP & skills, background tasks, rewind
   getThreadContextUsage: (id: string) =>
     request<ThreadContextUsageResponse>(`/threads/${id}/context-usage`),
   compactThread: (id: string) =>
@@ -1197,7 +1124,6 @@ export const api = {
     request<ThreadStopTaskResponse>(`/threads/${id}/tasks/${encodeURIComponent(taskId)}/stop`, {
       method: "POST",
     }),
-  /** One-click backgrounding of foreground tasks (Ctrl+B semantics). */
   backgroundThreadTasks: (id: string, toolUseId?: string) =>
     request<ThreadBackgroundTasksResponse>(`/threads/${id}/tasks/background`, {
       method: "POST",
@@ -1273,7 +1199,6 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // Multimodal image attachments
   uploadThreadAttachment: (
     id: string,
     attachment: { name?: string; mime_type: PromptAttachmentMimeType; data_base64: string },
@@ -1282,14 +1207,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ attachment: { type: "image", ...attachment } }),
     }),
-  /** Release an upload that was never sent. Images already part of history are kept. */
   deleteThreadAttachment: (id: string, file: string) =>
     request<{ ok: boolean; removed: boolean }>(
       `/threads/${id}/attachments/${encodeURIComponent(file)}`,
       { method: "DELETE" },
     ),
 
-  // Workspace backdrop media (local image/video library)
   listBackdropMedia: () => request<BackdropMediaListResponse>("/appearance/media"),
   uploadBackdropMedia: async (file: File | Blob, filename?: string): Promise<UploadBackdropMediaResponse> => {
     const resolvedName = filename ?? ("name" in file && typeof file.name === "string" ? file.name : "backdrop");
@@ -1308,9 +1231,7 @@ export const api = {
         const body = (await res.json()) as { error?: string; message?: string };
         if (body.error) msg = body.error;
         else if (body.message) msg = body.message;
-      } catch {
-        /* ignore non-JSON error body */
-      }
+      } catch { /* ignore */ }
       throw new Error(msg);
     }
     return (await res.json()) as UploadBackdropMediaResponse;

@@ -23,15 +23,15 @@ features:
   - title: 多运行时发现与原生 SDK 对齐
     details: 全面打通 Claude Agent SDK、Codex app-server 与 Antigravity ACP：自动发现本地会话，支持实时模型切换、后台任务与子智能体、动态 MCP/OAuth、会话分叉回滚与原生代码审查。
   - title: 统一工作台、Git 与 PR 审阅
-    details: 同屏管理直开目录、Git Worktree 或 PR Checkout 受管线程与外部会话；行内 Diff 批注一键回传智能体，内置仓库 PR 浏览器、Skill Manager、原生 / 斜杠补全与 DAG Workflows。
+    details: 纯目录工作区与新建/导入会话清晰分离；同屏管理直开目录、Git Worktree 或 PR Checkout 受管线程与外部会话，支持单行审批条、Live Tail、只读探索步骤折叠、卡片式浮层概览、行内 Diff 批注、Skill Manager 与原生 /、$ 自动补全。
   - title: MCP Peer Mesh 与任务委派
     details: 通过 stdio 与 Streamable HTTP（/mcp）提供 9 个内置工具（同伴发现、互问、Mica 快照与隔离 Worktree 委派），并动态暴露 ToolRegistry 中已启用的插件工具。
   - title: 插件系统与统一工具网关
-    details: 基于零依赖 @conflux/plugin-sdk 与独立 Node.js Extension Host，支持 CSS 主题、声明式/Shadow DOM 视图、插件命令、Workspace Trust 信任门禁与三级风险审批审计。
+    details: 基于零依赖 @conflux/plugin-sdk 与独立 Node.js Extension Host，支持 CSS 主题、声明式与 Web Component 视图、插件命令、权限披露式 Workspace Trust 信任确认与三级风险审批审计。
   - title: Mica 终端桥与 LAN / Tailscale 联邦
-    details: 无 shell 的 Mica 分屏与标签徽标同步（含远程 SSH peek）；内置 Tailscale 状态探测、SSRF 护栏与可选 federation_secret 的点对点跨机联邦。
+    details: 无 shell 的 Mica 分屏与标签徽标同步（含远程 SSH peek）；内置 Tailscale 状态探测、SSRF 护栏与强制跨机写入 federation_secret 的 1:1 点对点联邦。
   - title: 隐私优先 · 单机 SQLite WAL · 签名自动更新
-    details: Tauri v2 桌面壳（内置 Minisign 签名自动更新）+ Fastify 本地服务，默认仅监听 127.0.0.1；会话索引落在本地 SQLite WAL（conflux-v2.db），插件密钥使用 AES-256-GCM 加密存储。
+    details: Tauri v2 桌面壳（esbuild 单文件打包 + Minisign 签名自动更新 + 可选便携 Node 解析）+ Fastify 本地服务，默认仅监听 127.0.0.1；状态落在本地 SQLite WAL（conflux-v2.db），插件密钥采用 AES-256-GCM 加密。
 ---
 
 <div class="cfx-showcase">
@@ -69,7 +69,7 @@ features:
       <img class="cfx-dark-only" src="./assets/screenshots/messages-dark.png" alt="历史同伴通话归档（深色）" />
       <div class="cfx-shot-caption">
         <strong>可审计的同伴通话归档</strong>
-        <span>完整记录跨会话提问、附带 Diff 上下文与回复轨迹，每条通话均带有 Trace ID 可追溯。</span>
+        <span>完整记录跨会话提问、附带 Diff 上下文与回复轨迹，便于随时复盘多智能体协作过程。</span>
       </div>
     </div>
   </div>
@@ -90,7 +90,7 @@ features:
     </details>
     <details class="cfx-faq-item">
       <summary>如何扩展插件与自定义工具？安全边界是什么？</summary>
-      <p>使用零依赖的 <code>@conflux/plugin-sdk</code> 即可编写可执行插件或 CSS 主题插件。可执行插件运行在环境变量已净化的独立 Node.js Extension Host 子进程中，项目级 <code>.conflux/plugins/</code> 默认需用户显式信任，所有工具调用均经过 <code>ToolRegistry</code> 的 <code>read</code> / <code>write</code> / <code>destructive</code> 三级风险审批与审计。</p>
+      <p>使用零依赖的 <code>@conflux/plugin-sdk</code> 即可编写可执行插件或 CSS 主题插件。工作区信任是真正的安全边界：项目级 <code>.conflux/plugins/</code> 首次启用时会弹出权限披露弹窗（列出网络前缀、<code>envFallback</code>、工具风险与界面脚本），确认后才会在环境变量已净化的独立 Node.js Extension Host 子进程中运行，且工具调用经过 <code>ToolRegistry</code> 三级风险审批与审计。</p>
     </details>
     <details class="cfx-faq-item">
       <summary>没有安装 Mica 终端或 Tailscale 也能使用吗？</summary>
@@ -98,7 +98,7 @@ features:
     </details>
     <details class="cfx-faq-item">
       <summary>开启跨机联邦时如何保证安全性？</summary>
-      <p>跨机监听需显式传入 <code>-H 0.0.0.0</code>；节点探测内置 SSRF 护栏（拒绝公网目标，仅允许本机、私网段与 Tailscale 地址），并支持在两端配置 <code>federation_secret</code> 共享密钥鉴权。</p>
+      <p>跨机监听需显式传入 <code>-H 0.0.0.0</code>（桌面端设置 <code>CONFLUX_HOST=0.0.0.0</code>）；节点探测内置 SSRF 护栏（拒绝公网目标，仅允许本机、私网段与 Tailscale 地址），跨机远程终端与敏感代理写入强制要求在两端配置非空 <code>federation_secret</code> 共享密钥。</p>
     </details>
   </div>
 </div>

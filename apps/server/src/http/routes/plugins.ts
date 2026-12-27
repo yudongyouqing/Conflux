@@ -32,11 +32,8 @@ import { logger } from "../../log.js";
 import type { ServerContext } from "../context.js";
 
 export interface PluginRoutesOptions extends PluginManagerOptions {
-  /** Owning server's Extension Host; absent in contexts that never run executable plugins. */
   extensionHost?: ExtensionHost | null;
-  /** Owning server's encrypted settings store (required for /settings endpoints). */
   secrets?: PluginSecretsStore | null;
-  /** Owning server's registry for toolName-bound command execution. */
   toolRegistry?: ToolRegistry | null;
 }
 
@@ -47,11 +44,6 @@ export function registerPluginRoutes(
 ): void {
   const { db } = ctx;
 
-  /**
-   * Post-action host sync for already-committed mutations: the DB/disk change
-   * stands, so a sync failure (crash backoff, broken winner, dead worker) is
-   * logged instead of surfacing as a 500 that claims the action failed.
-   */
   const syncPluginQuietly = async (pluginId: string, phase: string): Promise<void> => {
     if (!opts.extensionHost) return;
     try {
@@ -68,8 +60,6 @@ export function registerPluginRoutes(
   app.post("/plugins/rescan", async () => {
     return listPluginInventory(db, opts);
   });
-
-  // ---- Plugin commands: aggregation + execution ----
 
   app.get("/plugins/commands", async () => {
     return { commands: listPluginCommands(db, opts) };
@@ -117,7 +107,6 @@ export function registerPluginRoutes(
       return res;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // No registered handler: fall back to the manifest-bound toolName.
       if (/COMMAND_NOT_FOUND/.test(message) && command.toolName) {
         const registry = opts.toolRegistry ?? getToolRegistry();
         if (!registry) return ctx.sendHttpError(reply, 503, "工具注册表未初始化");
@@ -158,8 +147,6 @@ export function registerPluginRoutes(
       if (typeof status === "number" && status >= 400 && status < 600) {
         return ctx.sendHttpError(reply, status, message);
       }
-      // Handler failures surface as an ok:false envelope so the palette can
-      // show the plugin's error message instead of a transport error.
       const res: PluginCommandRunResponse = {
         ...base,
         mode: "handler",
@@ -170,8 +157,6 @@ export function registerPluginRoutes(
       return res;
     }
   });
-
-  // ---- Plugin views: aggregation, declarative render, web-component assets ----
 
   app.get("/plugins/views", async () => {
     return { views: listPluginViews(db, opts) };
@@ -214,7 +199,6 @@ export function registerPluginRoutes(
     },
   );
 
-  // Path-confined ESM asset serving for web-component views (trusted enabled plugins only).
   app.get<{ Params: { id: string; viewId: string } }>(
     "/plugins/:id/views/:viewId/asset",
     async (req, reply) => {
@@ -260,15 +244,11 @@ export function registerPluginRoutes(
         return ctx.sendHttpError(reply, 400, "enabled 必须是布尔值");
       }
       const result = togglePluginEnabled(db, req.params.id ?? "", body, opts);
-      // Bring the Extension Host in line with the recalculated winner: the
-      // toggled slot's worker stops when it is now ineligible, and an
-      // eligible same-id copy in another scope may take over the id.
       await syncPluginQuietly(result.plugin.id, "toggle");
       return result;
     },
   );
 
-  // Workspace trust approval for project-local executable plugins.
   app.post<{ Params: { id: string }; Body: TrustPluginRequest }>(
     "/plugins/:id/trust",
     async (req, reply) => {
@@ -277,14 +257,11 @@ export function registerPluginRoutes(
         return ctx.sendHttpError(reply, 400, "trusted 必须是布尔值");
       }
       const result = trustPlugin(db, req.params.id ?? "", body, opts);
-      // Sync on BOTH trust grant and trust revocation so revoking trust
-      // immediately deactivates the running plugin and unregisters its tools.
       await syncPluginQuietly(result.plugin.id, "trust");
       return result;
     },
   );
 
-  // Hot reload: deactivate, re-import the ESM entry with a cache buster, re-activate.
   app.post<{ Params: { id: string } }>("/plugins/:id/reload", async (req, reply) => {
     if (!opts.extensionHost) {
       return ctx.sendHttpError(reply, 503, "扩展宿主未初始化，无法热重载");
@@ -302,7 +279,6 @@ export function registerPluginRoutes(
     }
   });
 
-  // Masked settings view: secret values are never returned (configured/source only).
   app.get<{ Params: { id: string } }>("/plugins/:id/settings", async (req, reply) => {
     const found = findDiscoveredPlugin(db, req.params.id ?? "", opts);
     if (!found) return ctx.sendHttpError(reply, 404, `plugin not found: ${req.params.id}`);
@@ -348,9 +324,6 @@ export function registerPluginRoutes(
     "/plugins/:id",
     async (req) => {
       const pluginId = req.params.id ?? "";
-      // Query params arrive as strings; parseScopeSelection re-validates.
-      // Decimal digits only — `Number("0x10")` would otherwise smuggle a
-      // non-decimal spelling the JSON body path rejects.
       const selection: { scope?: string; project_id?: number } = {};
       if (req.query?.scope) selection.scope = req.query.scope;
       if (req.query?.project_id !== undefined && req.query.project_id !== "") {
@@ -359,15 +332,8 @@ export function registerPluginRoutes(
           : Number.NaN;
       }
 
-      // Validate before any side effect — including delete's own scope
-      // guards — so a request that will be refused can never have killed a
-      // worker first. The resolved slot also tells us whose worker would be
-      // disturbed.
       const target = resolvePluginForAction(db, pluginId, opts, selection, "delete");
 
-      // Kill the worker first only when it belongs to the deployment being
-      // deleted, so no code runs from a half-removed directory; a surviving
-      // same-id copy in another scope keeps its worker untouched.
       const active = opts.extensionHost ? opts.extensionHost.activePluginSlot(pluginId) : null;
       const activeIsTarget =
         active !== null &&
@@ -381,14 +347,10 @@ export function registerPluginRoutes(
       try {
         result = deletePlugin(db, pluginId, opts, selection);
       } catch (err) {
-        // The delete was refused after all: force-restore the host state the
-        // early deactivation disturbed, then surface the original error.
         await syncPluginQuietly(pluginId, "failure");
         throw err;
       }
 
-      // Bring the host in line with whatever remains — an eligible survivor
-      // takes over the id's runtime.
       await syncPluginQuietly(pluginId, "delete");
       return result;
     },

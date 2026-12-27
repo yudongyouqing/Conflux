@@ -53,10 +53,7 @@ export function getContext(db: DB, id: number): ContextEntry | null {
   return row ? toEntry(row) : null;
 }
 
-/**
- * Append a new structured shared-memory entry inside an IMMEDIATE transaction
- * so concurrent writers never interleave or clobber one another.
- */
+// Append a new structured shared-memory entry inside an IMMEDIATE transaction
 export function publishContext(
   db: DB,
   input: {
@@ -115,10 +112,7 @@ export function publishContext(
   return entry;
 }
 
-/**
- * Update an entry with optimistic concurrency control (`expected_version`) inside
- * an IMMEDIATE transaction so concurrent agent writes never silently overwrite each other.
- */
+// Update an entry with optimistic concurrency control (`expected_version`) inside
 export function updateContext(
   db: DB,
   id: number,
@@ -291,14 +285,7 @@ export function queryContext(
   return rows.map(toEntry);
 }
 
-/**
- * Prompt-Cache-friendly incremental pinned memory suffix.
- *
- * Instead of mutating the static system prompt (which busts LLM KV prompt caches),
- * each thread tracks `last_synced_context_id`. Before sending a new user turn,
- * only pinned entries strictly newer than that cursor for the thread's project/room
- * are appended to the END of the user prompt, keeping every prior prefix byte-identical.
- */
+// Prompt-Cache-friendly incremental pinned memory suffix.
 export function collectIncrementalPinnedMemory(
   db: DB,
   input: {

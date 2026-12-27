@@ -4,16 +4,14 @@ import type {
   AgentThread,
   GitReviewScope,
   MicaScreenFrame,
+  ThreadEvent,
   ToolApprovalDecision,
   ToolPolicyUpdateRequest,
 } from "@conflux/shared";
-import { api } from "./api";
+import { api, THREAD_EVENTS_PAGE_SIZE } from "./api";
 import { useLiveEventsConnected } from "./use-live-events";
 
-/**
- * Warm React Query caches for a thread before the user finishes clicking it
- * (triggered on sidebar hover / pointerdown and background warm-up).
- */
+// Warm React Query caches for a thread before the user finishes clicking it
 export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
   void qc.prefetchQuery({
     queryKey: ["thread-detail", thread.id],
@@ -29,17 +27,56 @@ export function prefetchThreadData(qc: QueryClient, thread: AgentThread): void {
   } else {
     void qc.prefetchQuery({
       queryKey: ["thread-events", thread.id],
-      queryFn: () => api.listThreadEvents(thread.id),
+      queryFn: () => fetchThreadEvents(qc, thread.id),
       staleTime: 15_000,
     });
   }
 }
 
-/**
- * Use slow safety-net polling while `/live/events` SSE is connected (updates
- * arrive incrementally over SSE), and automatically tighten back to fast
- * fallback intervals if SSE disconnects.
- */
+const MAX_CACHED_THREAD_EVENTS = 1000;
+const MAX_THREAD_EVENTS_PAGES_PER_FETCH = 4;
+
+// Monotonic incremental merge for thread event pages: appends only events the
+export function mergeThreadEventsPage(current: ThreadEvent[], incoming: ThreadEvent[]): ThreadEvent[] {
+  if (incoming.length === 0) return current;
+  const seen = new Set(current.map((e) => e.seq));
+  const merged = current.slice();
+  for (const ev of incoming) {
+    if (!ev || typeof ev.seq !== "number") continue;
+    if (seen.has(ev.seq)) continue;
+    seen.add(ev.seq);
+    merged.push(ev);
+  }
+  merged.sort((a, b) => a.seq - b.seq);
+  return merged.length > MAX_CACHED_THREAD_EVENTS ? merged.slice(-MAX_CACHED_THREAD_EVENTS) : merged;
+}
+
+// Incremental `thread-events` query function: when the cache already holds a
+export async function fetchThreadEvents(
+  qc: QueryClient,
+  threadId: string,
+): Promise<{ events: ThreadEvent[] } | null> {
+  const cached = qc.getQueryData<{ events: ThreadEvent[] }>(["thread-events", threadId]);
+  let events = cached && Array.isArray(cached.events) ? cached.events : [];
+  let after = events.length > 0 ? Math.max(...events.map((e) => e.seq)) : 0;
+  let merged = false;
+  for (let page = 0; page < MAX_THREAD_EVENTS_PAGES_PER_FETCH; page++) {
+    const resp = await api.listThreadEvents(threadId, after);
+    if (!resp || !Array.isArray(resp.events)) {
+      return merged ? { events } : resp;
+    }
+    if (resp.events.length === 0) break;
+    events = mergeThreadEventsPage(events, resp.events);
+    merged = true;
+    const newest = Math.max(...resp.events.map((e) => e.seq));
+    if (newest <= after) break;
+    after = newest;
+    if (resp.events.length < THREAD_EVENTS_PAGE_SIZE) break;
+  }
+  return { events };
+}
+
+// Use slow safety-net polling while `/live/events` SSE is connected (updates
 function useAdaptiveRefetchInterval(sseConnectedMs: number, fallbackMs: number): number {
   const connected = useLiveEventsConnected();
   return connected ? sseConnectedMs : fallbackMs;
@@ -50,7 +87,6 @@ export function useWorkspaceTree() {
   return useQuery({
     queryKey: ["workspace-tree"],
     queryFn: api.getWorkspaceTree,
-    // SSE invalidations keep this fresh; remounts within the window reuse cache.
     staleTime: 5_000,
     refetchInterval,
   });
@@ -95,10 +131,11 @@ export function useThreadDetail(threadId: string | null) {
 }
 
 export function useThreadEvents(threadId: string | null) {
+  const qc = useQueryClient();
   const refetchInterval = useAdaptiveRefetchInterval(20_000, 4_000);
   return useQuery({
     queryKey: ["thread-events", threadId],
-    queryFn: () => api.listThreadEvents(threadId!),
+    queryFn: () => fetchThreadEvents(qc, threadId!),
     enabled: Boolean(threadId),
     staleTime: 15_000,
     refetchInterval,
@@ -139,13 +176,36 @@ export function useThreadGitDiff(
   });
 }
 
-export function useThreadPrDetail(threadId: string | null) {
+// Poll decision for PR detail queries: no polling without live interest
+export function prDetailRefetchInterval(
+  data: { gh_available?: boolean } | undefined,
+  docHidden: boolean,
+  poll = true,
+): number | false {
+  if (!poll) return false;
+  if (data?.gh_available === false) return false;
+  if (docHidden) return false;
+  return 60_000;
+}
+
+// PR detail (checks, comments, state) for the active thread. One fetch keeps
+export function useThreadPrDetail(
+  threadId: string | null,
+  opts: { enabled?: boolean; poll?: boolean } = {},
+) {
+  const enabled = opts.enabled ?? true;
+  const poll = opts.poll ?? true;
   return useQuery({
     queryKey: ["thread-pr-detail", threadId],
     queryFn: () => api.getPrDetail(threadId!),
-    enabled: Boolean(threadId),
+    enabled: Boolean(threadId) && enabled,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    refetchInterval: (query) =>
+      prDetailRefetchInterval(
+        query.state.data,
+        typeof document !== "undefined" && document.hidden,
+        poll,
+      ),
   });
 }
 
@@ -182,7 +242,6 @@ export function useMicaStatus(enabled = true) {
     enabled,
     staleTime: 10_000,
     refetchInterval,
-    // A missing/uninstalled Mica is a normal state, not a query failure.
     retry: false,
   });
 }
@@ -201,11 +260,7 @@ export function useMicaDomains(enabled = true) {
 
 const MAX_LIVE_SCREEN_CHARS = 256 * 1024;
 
-/**
- * Pure frame reducer for `mica-mux` v2 screen frames:
- * - `full` replaces the visible buffer (initial frame, TUI redraw, clear screen),
- * - `append` appends line-aligned log output while bounding total display memory.
- */
+// Pure frame reducer for `mica-mux` v2 screen frames:
 export function applyMicaScreenFrame(prevText: string, frame: MicaScreenFrame): string {
   if (frame.mode === "full") {
     return frame.text.length > MAX_LIVE_SCREEN_CHARS
@@ -220,7 +275,7 @@ export function applyMicaScreenFrame(prevText: string, frame: MicaScreenFrame): 
     : combined;
 }
 
-export interface MicaLiveScreenState {
+interface MicaLiveScreenState {
   paneId: number | null;
   text: string;
   cols: number | null;
@@ -242,12 +297,7 @@ const INITIAL_LIVE_SCREEN: MicaLiveScreenState = {
   connected: false,
 };
 
-/**
- * Visibility-scoped SSE hook for live plain-text Mica screen streaming.
- * Opens `/threads/:id/mica/screen/stream` ONLY when the Mica peek tab is active,
- * the document is visible, and the server reports `mux_v2` transport; closing
- * the EventSource immediately triggers `pane.unsubscribe_screen` upstream.
- */
+// Visibility-scoped SSE hook for live plain-text Mica screen streaming.
 export function useMicaScreenStream(
   threadId: string | null,
   paneId: number | null,
@@ -348,30 +398,11 @@ export function useMicaSnapshot(threadId: string | null, active: boolean) {
   });
 }
 
-export function useRoomDetail(roomId: number | null) {
-  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
-  return useQuery({
-    queryKey: ["room-detail", roomId],
-    queryFn: () => api.getRoomDetail(roomId!),
-    enabled: roomId !== null,
-    refetchInterval,
-  });
-}
-
 export function useContextEntries(opts: { project_id?: number; room_id?: number }) {
   return useQuery({
     queryKey: ["context", opts.project_id ?? null, opts.room_id ?? null],
     queryFn: () => api.queryContext(opts),
     enabled: opts.project_id !== undefined || opts.room_id !== undefined,
-  });
-}
-
-export function useWorkflowRuns(workflowId?: number) {
-  const refetchInterval = useAdaptiveRefetchInterval(30_000, 6_000);
-  return useQuery({
-    queryKey: ["workflow-runs", workflowId ?? "all"],
-    queryFn: () => api.listWorkflowRuns(workflowId ? { workflow_id: workflowId } : {}),
-    refetchInterval,
   });
 }
 
@@ -382,14 +413,6 @@ export function useGraph(enabled = true) {
     queryFn: api.getGraph,
     enabled,
     refetchInterval,
-  });
-}
-
-export function useTemplates() {
-  return useQuery({
-    queryKey: ["templates"],
-    queryFn: api.listTemplates,
-    staleTime: 30_000,
   });
 }
 
@@ -406,7 +429,6 @@ export function useThreadTranscript(threadId: string | null, enabled: boolean) {
     queryKey: ["thread-transcript", threadId],
     queryFn: () => api.getThreadTranscript(threadId!),
     enabled: Boolean(threadId) && enabled,
-    // Deltas arrive over SSE and are merged into the cache; no blind polling.
     refetchInterval: false,
     staleTime: Infinity,
   });
@@ -417,14 +439,6 @@ export function useTakeoverSettings() {
     queryKey: ["takeover-settings"],
     queryFn: api.getTakeoverSettings,
     staleTime: 30_000,
-  });
-}
-
-export function useArchiveSearch(q: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ["archive-sessions", q],
-    queryFn: () => api.searchArchiveSessions(q),
-    enabled,
   });
 }
 
@@ -477,7 +491,7 @@ export function usePluginInventory(enabled = true) {
   });
 }
 
-/** Masked settings view for one plugin (secret values never leave the server). */
+// Masked settings view for one plugin (secret values never leave the server).
 export function usePluginSettings(pluginId: string | null) {
   return useQuery({
     queryKey: ["plugin-settings", pluginId],
@@ -564,10 +578,7 @@ export function useDecideToolApproval() {
   });
 }
 
-/**
- * Context-window usage, cost and rate limits. Live updates arrive as streamed
- * frames that patch this cache directly; polling is only the SSE-outage fallback.
- */
+// Context-window usage, cost and rate limits. Live updates arrive as streamed
 export function useThreadContextUsage(threadId: string | null, enabled = true) {
   const connected = useLiveEventsConnected();
   return useQuery({
@@ -579,10 +590,7 @@ export function useThreadContextUsage(threadId: string | null, enabled = true) {
   });
 }
 
-/**
- * Account summary and plan rate limits of the live session. Polled only while
- * the account panel is open; the usage popover's own refresh button covers the rest.
- */
+// Account summary and plan rate limits of the live session. Polled only while
 export function useThreadAccount(threadId: string | null, enabled = true, active = false) {
   return useQuery({
     queryKey: ["thread-account", threadId],
@@ -594,10 +602,7 @@ export function useThreadAccount(threadId: string | null, enabled = true, active
   });
 }
 
-/**
- * Runtime MCP server states of a live session. Refreshed over SSE after a
- * reconnect/toggle, and polled only while the panel is actually open.
- */
+// Runtime MCP server states of a live session. Refreshed over SSE after a
 export function useThreadRuntimeMcp(threadId: string | null, enabled = true, active = false) {
   return useQuery({
     queryKey: ["thread-mcp-servers", threadId],
@@ -618,7 +623,7 @@ export function useThreadCommands(threadId: string | null, enabled = true) {
   });
 }
 
-/** Lightweight views contributed by enabled executable plugins. */
+// Lightweight views contributed by enabled executable plugins.
 export function usePluginViews(enabled = true) {
   return useQuery({
     queryKey: ["plugin-views"],
@@ -629,7 +634,7 @@ export function usePluginViews(enabled = true) {
   });
 }
 
-/** Declarative view model for one plugin panel (re-rendered on demand). */
+// Declarative view model for one plugin panel (re-rendered on demand).
 export function usePluginViewModel(
   key: { pluginId: string; viewId: string; workdir?: string | null } | null,
   enabled = true,
@@ -643,50 +648,3 @@ export function usePluginViewModel(
   });
 }
 
-export function useInvalidateWorkspace() {
-  const qc = useQueryClient();
-  return () => {
-    void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-    void qc.invalidateQueries({ queryKey: ["graph"] });
-    void qc.invalidateQueries({ queryKey: ["mesh-calls"] });
-  };
-}
-
-export function useCreateProject() {
-  const invalidate = useInvalidateWorkspace();
-  return useMutation({
-    mutationFn: api.createProject,
-    onSuccess: invalidate,
-  });
-}
-
-export function useCreateThread() {
-  const invalidate = useInvalidateWorkspace();
-  return useMutation({
-    mutationFn: api.createThread,
-    onSuccess: invalidate,
-  });
-}
-
-export function useResolveApproval() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (vars: {
-      threadId: string;
-      approvalId: number;
-      decision: "accept" | "decline" | "cancel";
-      option_id?: string;
-      answers?: Record<string, string | string[]>;
-    }) =>
-      api.resolveApproval(vars.threadId, vars.approvalId, {
-        decision: vars.decision,
-        option_id: vars.option_id,
-        answers: vars.answers,
-      }),
-    onSuccess: (_data, vars) => {
-      void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
-      void qc.invalidateQueries({ queryKey: ["thread-detail", vars.threadId] });
-      void qc.invalidateQueries({ queryKey: ["thread-events", vars.threadId] });
-    },
-  });
-}

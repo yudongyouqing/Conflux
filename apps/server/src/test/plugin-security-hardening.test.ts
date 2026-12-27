@@ -459,6 +459,112 @@ test("HTTP trust revoke deactivates project plugin and DELETE cleans runtime + s
   }
 });
 
+// Trust-review disclosure: GET /plugins must expose everything the approval modal shows, minus secret values.
+test("GET /plugins returns trust review metadata (permissions/envFallback/tools/views) without secret values", async () => {
+  const dataDir = tempDir("cfx-sec-review-data-");
+  const home = tempDir("cfx-sec-review-home-");
+  const proj = tempDir("cfx-sec-review-proj-");
+  writeExecPlugin(
+    join(proj, ".conflux", "plugins", "proj.disclose"),
+    {
+      id: "proj.disclose",
+      name: "Disclose",
+      version: "2.1.0",
+      kind: "executable",
+      main: "index.mjs",
+      permissions: ["network:https://api.example.com", "secrets:read", "workspace:git-remote"],
+      contributes: {
+        settings: [
+          { key: "apiToken", type: "secret", envFallback: "ACME_API_TOKEN" },
+          {
+            key: "apiBaseUrl",
+            type: "string",
+            extendsNetworkPermission: true,
+            default: "https://api.example.com",
+          },
+        ],
+        tools: [
+          {
+            name: "proj.disclose.list",
+            title: "List",
+            description: "List entries",
+            riskLevel: "read",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+          {
+            name: "proj.disclose.purge",
+            title: "Purge",
+            description: "Delete entries",
+            riskLevel: "destructive",
+            inputSchema: { type: "object", properties: {}, additionalProperties: false },
+          },
+        ],
+        views: [
+          {
+            id: "board",
+            title: "看板",
+            location: "plugins-panel",
+            renderer: "web-component",
+            uiFile: "ui.js",
+            tagName: "proj-board",
+          },
+        ],
+      },
+    },
+    `export default { id: "proj.disclose", tools: [] };`,
+  );
+
+  const app = await startHttpServer({
+    host: "127.0.0.1",
+    port: 0,
+    overrideDataDir: dataDir,
+    pluginsHomeDir: home,
+  });
+  try {
+    const seedDb = openDb({ dataDir, dbPath: join(dataDir, "conflux-v2.db"), scope: "global" });
+    try {
+      registerProject(seedDb, "disclose-repo", proj);
+    } finally {
+      stopWalCheckpoint(seedDb);
+      if (seedDb.open) seedDb.close();
+    }
+
+    const rSecret = await app.inject({
+      method: "PUT",
+      url: "/plugins/proj.disclose/settings",
+      payload: { values: { apiToken: "plaintext-must-not-leak" } },
+    });
+    assert.equal(rSecret.statusCode, 200);
+
+    const rInv = await app.inject({ method: "GET", url: "/plugins" });
+    assert.equal(rInv.statusCode, 200);
+    const body = rInv.json();
+    const entry = body.plugins.find((p: { id: string }) => p.id === "proj.disclose");
+    assert.ok(entry);
+    assert.equal(entry.trust_required, true);
+    assert.equal(entry.trusted, false);
+    assert.deepEqual(entry.permissions, [
+      "network:https://api.example.com",
+      "secrets:read",
+      "workspace:git-remote",
+    ]);
+    assert.deepEqual(entry.env_fallbacks, ["ACME_API_TOKEN"]);
+    assert.deepEqual(entry.tools, [
+      { name: "proj.disclose.list", title: "List", risk_level: "read" },
+      { name: "proj.disclose.purge", title: "Purge", risk_level: "destructive" },
+    ]);
+    assert.deepEqual(entry.views, [
+      { id: "board", title: "看板", renderer: "web-component", ui_file: "ui.js" },
+    ]);
+    assert.equal(JSON.stringify(body).includes("plaintext-must-not-leak"), false);
+  } finally {
+    await app.close();
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // HIGH-1: SSRF redirect blocking, manifest default network guard, streaming cap
 // ---------------------------------------------------------------------------

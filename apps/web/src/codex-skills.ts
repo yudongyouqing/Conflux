@@ -14,11 +14,7 @@ const DOLLAR_REPLACE_RE = /(^|[\s([{"'（【「『，。！？、；：])\$([^\s
 const DOLLAR_TOKEN_RE =
   /(?:^|[\s([{"'（【「『，。！？、；：])\$([^\s$,!?;:()[\]{}"'，。！？、；：（）【】「」『』]+)/g;
 
-/**
- * Extract Codex-invocable skills from the aggregated thread commands list.
- * Any entry carrying a resolved `skill_path` (from live Codex `skills/list` or
- * offline `.codex/skills` / `.agents/skills` discovery) can be invoked with `$name`.
- */
+// Extract Codex-invocable skills from the aggregated thread commands list.
 export function buildCodexSkillOptions(commands: SlashCommandItem[]): CodexSkillOption[] {
   const seen = new Set<string>();
   const out: CodexSkillOption[] = [];
@@ -39,21 +35,18 @@ export function buildCodexSkillOptions(commands: SlashCommandItem[]): CodexSkill
   return out;
 }
 
-/**
- * Detect an active trailing `$query` trigger in the composer input.
- * Returns the query text after `$`, or `null` when no `$` trigger is active.
- */
+// Detect an active trailing `$query` trigger in the composer input.
 export function extractDollarSkillTrigger(prompt: string): string | null {
   const match = DOLLAR_TRIGGER_RE.exec(prompt);
   return match ? match[1] : null;
 }
 
-/** Replace the trailing `$query` trigger with `$<skillName> `. */
+// Replace the trailing `$query` trigger with `$<skillName> `.
 export function insertDollarSkillToken(prompt: string, skillName: string): string {
   return prompt.replace(DOLLAR_REPLACE_RE, (_full, prefix: string) => `${prefix}$${skillName} `);
 }
 
-/** Rank and filter Codex skill options for a `$query`. */
+// Rank and filter Codex skill options for a `$query`.
 export function filterCodexSkillOptions(
   options: CodexSkillOption[],
   query: string,
@@ -75,11 +68,7 @@ export function filterCodexSkillOptions(
     .map((entry) => entry.opt);
 }
 
-/**
- * Resolve every `$<skill-name>` token in a prompt against the thread's known
- * Codex skills so `POST /threads/:id/prompt` can pass native `{ name, path }`
- * `UserInput { type: "skill" }` blocks to Codex App-Server `turn/start`.
- */
+// Resolve every `$<skill-name>` token in a prompt against the thread's known
 export function collectCodexTurnSkills(
   prompt: string,
   options: CodexSkillOption[],

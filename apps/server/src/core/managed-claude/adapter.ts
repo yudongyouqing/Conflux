@@ -43,12 +43,6 @@ import {
 import { isThreadContextUsage, normalizeClaudeUsageResponse, rateLimitFromClaudeEvent } from "./usage.js";
 import { claudeOfflineSession } from "./sessions.js";
 
-/**
- * The Claude Code managed adapter: translates Claude Code's native NDJSON
- * stream-json + SDK control protocol into the runtime-agnostic RuntimeAdapter
- * contract driven by core/managed/executor.ts.
- */
-
 const COMMAND_TOOLS = new Set(["Bash", "Shell", "Terminal", "KillShell", "bash", "shell"]);
 const USER_INPUT_TOOLS = new Set(["AskUserQuestion", "ask_user_question", "ask_user"]);
 const TEXT_CAP = 2000;
@@ -66,7 +60,7 @@ function finiteCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-/** Token/tool/duration totals a subagent or background shell reports as it runs. */
+// Token/tool/duration totals a subagent or background shell reports as it runs.
 function taskUsage(value: unknown): { total_tokens: number; tool_uses: number; duration_ms: number } | null {
   if (!isRecord(value)) return null;
   const totalTokens = finiteCount(value.total_tokens);
@@ -112,7 +106,7 @@ function sanitizeClaudeApproval(
   };
 }
 
-/** True for rejections that mean "this CLI build has no such control method". */
+// True for rejections that mean "this CLI build has no such control method".
 export function isUnsupportedSdkMethod(err: unknown): boolean {
   if (err instanceof Error) {
     if ((err as Error & { code?: string }).code === "SDK_UNSUPPORTED") return true;
@@ -122,12 +116,12 @@ export function isUnsupportedSdkMethod(err: unknown): boolean {
   return false;
 }
 
-/** Encode a project cwd into Claude Code's ~/.claude/projects/<dir> folder name. */
+// Encode a project cwd into Claude Code's ~/.claude/projects/<dir> folder name.
 export function encodeClaudeProjectDir(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9-]/g, "-");
 }
 
-/** Read Claude Code's local JSONL transcript for best-effort crash reconciliation. */
+// Read Claude Code's local JSONL transcript for best-effort crash reconciliation.
 export function readClaudeTranscriptTurns(
   sessionId: string,
   cwd: string,
@@ -155,9 +149,7 @@ export function readClaudeTranscriptTurns(
             finalText: entry.is_error ? null : entry.result,
           });
         }
-      } catch {
-        // skip malformed transcript lines
-      }
+      } catch { /* ignore */ }
     }
     return turns;
   } catch {
@@ -174,12 +166,6 @@ function claudeLaunchPermissionMode(mode: string | null | undefined): string | n
   return null;
 }
 
-/**
- * Launch options widened with the persisted runtime tuning carried from
- * `ThreadSdkConfig` (set while the session was stopped): the thinking budget
- * seeds the SDK's `maxThinkingTokens`, and fast mode / output style ride the
- * initial flag-settings overlay so they are in force before the first prompt.
- */
 export type TunableClaudeSdkOptions = NonNullable<ManagedLaunchConfig["sdkOptions"]> & {
   maxThinkingTokens?: number | null;
   fastMode?: boolean | null;
@@ -249,8 +235,6 @@ export function defaultClaudeLaunch(
     maxBudgetUsd: spec.max_budget_usd ?? null,
     maxTurns: spec.max_turns ?? null,
     fallbackModel: spec.fallback_model ?? null,
-    // 'highlights' is a mid-session-only mode; at launch the SDK's thinking
-    // config accepts 'summarized' | 'omitted', so it reads as summarized.
     thinkingDisplay: spec.thinking_display
       ? spec.thinking_display === "omitted"
         ? "omitted"
@@ -271,11 +255,9 @@ export function defaultClaudeLaunch(
     title: spec.name?.trim() || null,
     pluginDirs: spec.sdk_config?.plugin_dirs ?? null,
     skills: spec.sdk_config?.skills ?? null,
-    // Persisted tuning edited while the session was stopped.
     maxThinkingTokens: spec.sdk_config?.max_thinking_tokens ?? null,
     fastMode: spec.sdk_config?.fast_mode ?? null,
     outputStyle: spec.sdk_config?.output_style ?? null,
-    // Anchors the in-process SDK MCP bridge's tool invocations to this thread.
     confluxThreadId: spec.id,
   };
 
@@ -288,11 +270,7 @@ export function defaultClaudeLaunch(
   };
 }
 
-/**
- * Normalize the SDK's background-task bookends and progress ticks (subagents,
- * background shells). Start and completion are low-frequency and become the
- * durable record; progress ticks and patch notices are ephemeral.
- */
+// Normalize the SDK's background-task bookends and progress ticks (subagents,
 function taskEvent(
   p: Record<string, unknown>,
   subtype: string,
@@ -300,7 +278,6 @@ function taskEvent(
 ): NormalizedNotification | null {
   const taskId = typeof p.task_id === "string" ? p.task_id : "";
   if (!taskId || taskId.length > 128) return null;
-  // Housekeeping tasks are explicitly not activity; never surface them.
   if (p.ambient === true) return null;
   const description = trimCap(p.description, 500);
   const summary = trimCap(p.summary, 500);
@@ -387,8 +364,6 @@ export const claudeAdapter: RuntimeAdapter = {
   runtime: "claude",
   label: "Claude Code",
 
-  // Disk-level session operations (rename/tag/archive/fork/subagent transcripts)
-  // backed by the SDK's top-level functions; they need no live connection.
   offlineSession: claudeOfflineSession,
 
   defaultLaunch(db, agent, opts) {
@@ -535,8 +510,6 @@ export const claudeAdapter: RuntimeAdapter = {
       const res = (await conn.request("session/mcpStatus")) as { servers?: unknown };
       return normalizeMcpStatus(res?.servers);
     } catch (err) {
-      // Only "this runtime has no MCP status API" means unsupported; a query
-      // that failed for another reason must surface as an error, not as "no servers".
       if (isUnsupportedSdkMethod(err)) return null;
       throw err;
     }
@@ -569,7 +542,6 @@ export const claudeAdapter: RuntimeAdapter = {
   },
 
   async rewindFiles(conn, _threadId, userMessageId, dryRun): Promise<ThreadRewindFilesResponse | null> {
-    // Translate the SDK's camelCase result onto the shared wire shape.
     let res: {
       supported?: boolean;
       canRewind?: boolean;
@@ -698,15 +670,11 @@ export const claudeAdapter: RuntimeAdapter = {
           }
         : null;
 
-      // Best-effort `/usage` snapshot: 5h/7d/per-model windows, extra usage and
-      // the session diff ride here; older CLIs answer `{ usage: null }`.
       let usage: ReturnType<typeof normalizeClaudeUsageResponse> = null;
       try {
         const usageRes = (await conn.request("session/usage")) as { usage?: unknown } | null;
         usage = normalizeClaudeUsageResponse(usageRes?.usage);
-      } catch {
-        // Older stream-json CLIs reject the method outright.
-      }
+      } catch { /* ignore */ }
       if (account && !account.plan && usage?.subscription_type) {
         account = { ...account, plan: usage.subscription_type };
       }
@@ -790,8 +758,6 @@ export const claudeAdapter: RuntimeAdapter = {
   },
 
   formatElicitationResponse(action: ElicitationAction, content) {
-    // Claude's ElicitationResult: accept carries the form content; decline and
-    // cancel are bare.
     if (action === "accept") {
       return { action, ...(content ? { content } : {}) };
     }
@@ -803,7 +769,6 @@ export const claudeAdapter: RuntimeAdapter = {
     _providerThreadId: string,
     _target: ThreadReviewTarget,
   ): Promise<{ turnId: string | null; reviewThreadId: string | null }> {
-    // Claude reviews run as ordinary prompt turns; no native review RPC exists.
     throw Object.assign(new Error("仅运行中的 Codex 会话支持原生代码评审"), { statusCode: 409 });
   },
 
@@ -832,7 +797,6 @@ export const claudeAdapter: RuntimeAdapter = {
         typeof p.serverName === "string" && p.serverName ? p.serverName.slice(0, 128) : "";
       const message = typeof p.message === "string" ? p.message.slice(0, 2000) : "";
       const mode = p.mode === "url" ? "url" : "form";
-      // Only http(s) URLs may reach the host UI; anything else reads as form-less.
       const url =
         mode === "url" && typeof p.url === "string" && /^https?:\/\//i.test(p.url)
           ? p.url.slice(0, 2048)
@@ -852,8 +816,6 @@ export const claudeAdapter: RuntimeAdapter = {
         turn_id: typeof p.turnId === "string" ? p.turnId : null,
         created_at: new Date().toISOString(),
       };
-      // Elicitations may arrive without an active turn (server-initiated), so
-      // unlike approvals they are accepted whenever the session matches.
       if (typeof p.threadId === "string" && p.threadId && p.threadId !== ctx.threadId) {
         return { kind: "refuse", reason: "session mismatch" };
       }
@@ -927,8 +889,6 @@ export const claudeAdapter: RuntimeAdapter = {
       const message = p.message as { content?: Array<Record<string, unknown>> } | undefined;
       const blocks = Array.isArray(message?.content) ? message.content : [];
       if (parentToolUseId) {
-        // Subagent assistant text forwarded via `forwardSubagentText`: surface
-        // as an ephemeral digest without polluting the main session transcript.
         const snippet = blocks
           .filter((b) => b?.type === "text" && typeof b.text === "string" && b.text.trim())
           .map((b) => String(b.text).trim())
@@ -1097,8 +1057,6 @@ export const claudeAdapter: RuntimeAdapter = {
     if (method === "claude/prompt_suggestion") {
       const suggestion = typeof p.suggestion === "string" ? p.suggestion.trim() : "";
       if (!suggestion) return null;
-      // Ephemeral: a suggestion seeds the composer's next prompt and must never
-      // pollute the persisted timeline or the DB history.
       return {
         type: "status",
         payload: { phase: "prompt_suggestion", suggestion: suggestion.slice(0, 500) },
@@ -1165,7 +1123,6 @@ export const claudeAdapter: RuntimeAdapter = {
     }
 
     if (method === "claude/context_usage") {
-      // Occupancy read from message_start / message_delta while the reply streams.
       if (!isThreadContextUsage(p.usage)) return null;
       return {
         type: "status",
@@ -1192,8 +1149,6 @@ export const claudeAdapter: RuntimeAdapter = {
     }
 
     if (method === "claude/stream_event") {
-      // Frames from inside a subagent belong to that subagent's own transcript,
-      // not the main reply: streaming them here would interleave two voices.
       if (typeof p.parentToolUseId === "string" && p.parentToolUseId) return null;
       if (typeof p.parent_tool_use_id === "string" && p.parent_tool_use_id) return null;
       const event = isRecord(p.event) ? p.event : null;
@@ -1207,8 +1162,6 @@ export const claudeAdapter: RuntimeAdapter = {
           type: "text",
           payload: { phase: "delta", delta: text },
           turnId,
-          // Deltas are display-only: the complete assistant message that follows
-          // is what counts toward the turn's final text.
           agentText: null,
           turnCompleted: null,
           ephemeral: true,
@@ -1257,7 +1210,6 @@ export const claudeAdapter: RuntimeAdapter = {
         const errStatus = typeof p.error_status === "number" ? p.error_status : null;
         const errLabel = typeof p.error === "string" ? p.error : "retry";
         const delayMs = typeof p.retry_delay_ms === "number" ? p.retry_delay_ms : null;
-        // Transient by nature: the retried turn's own result is the record.
         return {
           type: "status",
           payload: {

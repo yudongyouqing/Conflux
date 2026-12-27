@@ -54,7 +54,7 @@ export function isLockError(error: unknown): boolean {
 
 export async function retryOnBusy<T>(
   _db: DB,
-  op: () => T,
+  op: () => T | Promise<T>,
   opts: { budgetMs?: number; pauseMs?: number } = {},
 ): Promise<T> {
   const budgetMs = opts.budgetMs ?? BUSY_TIMEOUT_MS;
@@ -62,7 +62,7 @@ export async function retryOnBusy<T>(
   const startedAt = Date.now();
   for (;;) {
     try {
-      return op();
+      return await op();
     } catch (error) {
       if (!isLockError(error) || Date.now() - startedAt >= budgetMs) throw error;
     }
@@ -535,8 +535,49 @@ export function openDb(config: Config): DB {
   db.pragma("foreign_keys = ON");
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
 
-  const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
-  if (current < SCHEMA_VERSION) {
+  const initialVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+  if (initialVersion > SCHEMA_VERSION) {
+    db.close();
+    throw new Error(
+      `数据目录由更新版本的 Conflux 创建（schema v${initialVersion} > 当前支持 v${SCHEMA_VERSION}），请升级 Conflux 后重试`,
+    );
+  }
+  if (initialVersion < SCHEMA_VERSION) {
+    try {
+      db.exec(`BEGIN IMMEDIATE`);
+      const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+      if (current < SCHEMA_VERSION) {
+        runSchemaMigrations(db, config);
+      }
+      db.exec(`COMMIT`);
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK`);
+      } catch (rollbackErr) {
+        const rollbackMessage =
+          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        if (!/no transaction is active/i.test(rollbackMessage)) {
+          logger.error({ err: rollbackErr, dbPath: config.dbPath }, "db migration rollback failed");
+          db.close();
+          const original = err instanceof Error ? err.message : String(err);
+          throw new Error(`${original}；此外迁移回滚失败：${rollbackMessage}`, {
+            cause: rollbackErr,
+          });
+        }
+      }
+      logger.error({ err, dbPath: config.dbPath }, "db migration failed");
+      db.close();
+      throw err;
+    }
+  }
+
+  scheduleWalCheckpoint(db, config.dbPath);
+  return db;
+}
+
+function runSchemaMigrations(db: DB, config: Config): void {
+  const fromVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+  {
     db.exec(SCHEMA_SQL);
     const threadCols = new Set(
       (db.pragma("table_info(agent_threads)") as Array<{ name: string }>).map((c) => c.name),
@@ -571,41 +612,27 @@ export function openDb(config: Config): DB {
     if (!threadCols.has("source_variant")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN source_variant TEXT`);
     }
-    // Separates "a trusted component vouched this session is alive" from any
-    // observed activity signal (transcript mtime), which may lag or regress.
     if (!threadCols.has("heartbeat_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN heartbeat_at TEXT`);
     }
-    // Registration generation token: each MCP registration mints a fresh one
-    // so a late close from a superseded connection is a conditional no-op.
     if (!threadCols.has("presence_owner")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN presence_owner TEXT`);
     }
-    // Soft-dismiss tombstone: keeps the row (and the transcript on disk) while
-    // hiding the session from lists so passive polling cannot resurrect it.
     if (!threadCols.has("dismissed_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN dismissed_at TEXT`);
     }
-    // Explicit user import timestamp distinguishing curated imports from
-    // passive observations in the curated sidebar.
     if (!threadCols.has("imported_at")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN imported_at TEXT`);
     }
-    // Main agent the thread runs as (Claude options.agent / agy acp --agent).
     if (!threadCols.has("agent")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN agent TEXT`);
     }
-    // Free-form user tag surfaced as a badge and synced to the SDK session.
     if (!threadCols.has("tag")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN tag TEXT`);
     }
-    // Soft archive: the row and transcript stay on disk but lists hide it.
     if (!threadCols.has("archived")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`);
     }
-    // Session guardrails (budget/turns/fallback/thinking display), extra
-    // workspace directories, runtime sandboxing and the optional structured-
-    // output schema — all nullable so pre-existing rows keep runtime defaults.
     if (!threadCols.has("max_budget_usd")) {
       db.exec(`ALTER TABLE agent_threads ADD COLUMN max_budget_usd REAL`);
     }
@@ -669,14 +696,12 @@ export function openDb(config: Config): DB {
     const workflowStepCols = new Set(
       (db.pragma("table_info(workflow_steps)") as Array<{ name: string }>).map((c) => c.name),
     );
-    // Deterministic tool steps: namespaced tool + interpolated JSON input.
     if (!workflowStepCols.has("tool_name")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_name TEXT`);
     }
     if (!workflowStepCols.has("tool_input_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN tool_input_json TEXT`);
     }
-    // Agent steps may pin a JSON Schema their final output is constrained to.
     if (!workflowStepCols.has("output_schema_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN output_schema_json TEXT`);
     }
@@ -694,65 +719,41 @@ export function openDb(config: Config): DB {
         WHERE last_message_id IS NULL
       `);
     }
-    // v37 -> v38: `plugin_states` had a single-column PK on plugin_id, so a
-    // toggle/trust in one project overwrote the only row and silently reset
-    // every other scope's state. Rebuild it with the composite PK; legacy
-    // NULL project_id rows map to the 0 sentinel (the old PK guaranteed one
-    // row per plugin_id, so the mapping can never collide). The rebuild runs
-    // as one transaction: DDL is transactional in SQLite, so a crash mid-
-    // upgrade rolls back to the intact v37 table instead of leaving a
-    // half-renamed schema or silently wiped state behind.
     const pluginStateCols = db.pragma("table_info(plugin_states)") as Array<{
       name: string;
       pk: number;
     }>;
-    // SCHEMA_SQL just ran `CREATE TABLE IF NOT EXISTS`, so the table exists;
-    // only its PK shape decides whether the v37 rebuild is still needed.
     const hasCompositePk = (pluginStateCols.find((c) => c.name === "scope")?.pk ?? 0) > 0;
     if (!hasCompositePk) {
-      try {
-        db.exec(`
-          BEGIN IMMEDIATE;
-          CREATE TABLE plugin_states_v38 (
-            plugin_id TEXT NOT NULL,
-            scope     TEXT NOT NULL,
-            project_id INTEGER NOT NULL DEFAULT 0,
-            enabled   INTEGER NOT NULL DEFAULT 1,
-            trusted   INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (plugin_id, scope, project_id)
+      db.exec(`
+        CREATE TABLE plugin_states_v38 (
+          plugin_id TEXT NOT NULL,
+          scope     TEXT NOT NULL,
+          project_id INTEGER NOT NULL DEFAULT 0,
+          enabled   INTEGER NOT NULL DEFAULT 1,
+          trusted   INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (plugin_id, scope, project_id)
+        );
+        INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
+          SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
+          FROM plugin_states
+          -- Orphaned project slots (their project was deleted before the
+          -- composite-PK era, which never cleaned plugin_states) are dropped:
+          -- keeping them would block same-id plugins from ever cleaning
+          -- their settings and resurrect stale state on project-id reuse.
+          WHERE NOT (
+            scope = 'project'
+            AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
           );
-          INSERT INTO plugin_states_v38 (plugin_id, scope, project_id, enabled, trusted, last_error, updated_at)
-            SELECT plugin_id, scope, COALESCE(project_id, 0), enabled, trusted, last_error, updated_at
-            FROM plugin_states
-            -- Orphaned project slots (their project was deleted before the
-            -- composite-PK era, which never cleaned plugin_states) are dropped:
-            -- keeping them would block same-id plugins from ever cleaning
-            -- their settings and resurrect stale state on project-id reuse.
-            WHERE NOT (
-              scope = 'project'
-              AND COALESCE(project_id, 0) NOT IN (SELECT id FROM projects)
-            );
-          DROP TABLE plugin_states;
-          ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
-          COMMIT;
-        `);
-      } catch (err) {
-        try {
-          db.exec(`ROLLBACK;`);
-        } catch {
-          // transaction already closed (e.g. the failure was the COMMIT itself)
-        }
-        throw err;
-      }
+        DROP TABLE plugin_states;
+        ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
+      `);
     }
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
-    logger.info({ from: current, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");
+    logger.info({ from: fromVersion, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");
   }
-
-  scheduleWalCheckpoint(db, config.dbPath);
-  return db;
 }
 
 export function walFileSize(dbPath: string): number {

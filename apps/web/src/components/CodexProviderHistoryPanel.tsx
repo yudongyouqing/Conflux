@@ -7,11 +7,7 @@ interface CodexProviderHistoryPanelProps {
   threadId: string;
 }
 
-/**
- * On-demand lazy paginated history browser backed by Codex app-server
- * `thread/turns/list` + `thread/items/list` (C4), keeping initial thread
- * hydration fast while letting users inspect earlier provider turns.
- */
+// On-demand lazy paginated history browser backed by Codex app-server
 export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPanelProps) {
   const [open, setOpen] = useState(false);
   const [turns, setTurns] = useState<ProviderTurnSummary[]>([]);
@@ -21,12 +17,9 @@ export function CodexProviderHistoryPanel({ threadId }: CodexProviderHistoryPane
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [expandedTurnId, setExpandedTurnId] = useState<string | null>(null);
   const [itemsByTurn, setItemsByTurn] = useState<Record<string, ProviderTurnItemEntry[]>>({});
-  // Per-turn item pagination cursors from `thread/items/list` (`next_cursor`).
   const [itemCursorsByTurn, setItemCursorsByTurn] = useState<Record<string, string | null>>({});
   const [itemsLoading, setItemsLoading] = useState<string | null>(null);
 
-  // The panel may be reused across thread switches (not only remounted via
-  // its React key): one thread's loaded history never bleeds into the next.
   useEffect(() => {
     setOpen(false);
     setTurns([]);

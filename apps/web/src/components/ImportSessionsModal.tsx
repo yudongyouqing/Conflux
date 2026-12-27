@@ -12,7 +12,6 @@ interface ImportSessionsModalProps {
   initialDir?: string | null;
   projects: Project[];
   cliProbes?: CliProbeEntry[];
-  /** When set, browses & imports archived sessions on the selected remote computer. */
   remoteTarget?: { nodeId: string; hostname: string; connected: boolean } | null;
   onClose: () => void;
   onImported: (threadId: string) => void;
@@ -36,7 +35,6 @@ function directoryOptions(projects: Project[], sessions: Session[], initial?: st
     let key = pathKey(session.cwd);
     if (!paths.has(key)) paths.set(key, session.cwd);
     if (session.already_imported) continue;
-    // Count each session once for its own folder and each ancestor.
     while (true) {
       counts.set(key, (counts.get(key) ?? 0) + 1);
       if (!key.includes("/")) break;
@@ -82,6 +80,7 @@ export function ImportSessionsModal({
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [hasMore, setHasMore] = useState(false);
   const [reload, setReload] = useState(0);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [selected, setSelected] = useState(new Set<string>());
@@ -110,11 +109,11 @@ export function ImportSessionsModal({
     const scope = initialDir ? pathKey(initialDir) : "all";
     setDir(scope);
     resetFilters();
-    // A reopened dialog shares the in-flight batch, including partial results.
     if (task.current) return;
     let cancelled = false;
     setLoading(true);
     setLoadError("");
+    setHasMore(false);
     const fetchSessions = remoteTarget
       ? api.listRemoteArchivedSessions(remoteTarget.nodeId, {
           includeRecent: true,
@@ -122,9 +121,10 @@ export function ImportSessionsModal({
         })
       : api.searchArchiveSessions("", undefined, PAGE_SIZE, { includeRecent: true, catalog: true });
     fetchSessions
-      .then(({ sessions: items }) => {
+      .then(({ sessions: items, has_more }) => {
         if (cancelled) return;
         setSessions(items);
+        setHasMore(has_more === true);
         setSelected(
           new Set(
             items
@@ -192,8 +192,6 @@ export function ImportSessionsModal({
 
   async function runImport(items: Session[]) {
     if (task.current || !items.length) return;
-    // Keyboard Enter bypasses the disabled buttons; block the same way the
-    // NewWorkspaceModal does when the remote computer dropped mid-dialog.
     if (remoteTarget && !remoteTarget.connected) {
       setLoadError(`${remoteTarget.hostname} 已断线，恢复连接后即可导入其会话`);
       return;
@@ -251,11 +249,11 @@ export function ImportSessionsModal({
       onClose={onClose}
       testId="import-sessions-modal"
       ariaLabel="导入会话"
-      panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col rounded-xl"
+      panelClassName="flex max-h-[84vh] w-full max-w-[660px] flex-col overflow-hidden rounded-[24px] border border-line-strong/80 shadow-overlay"
     >
-        <div className="flex items-center justify-between rounded-t-xl border-b border-line bg-paper/70 px-4 py-3">
+        <div className="flex items-center justify-between border-b border-line bg-elev/95 px-5 py-3.5">
           <div className="flex min-w-0 items-center gap-2">
-            <h2 className="text-sm font-semibold text-ink">导入会话</h2>
+            <h2 className="text-sm font-semibold tracking-tight text-ink">导入会话</h2>
             {remoteTarget && (
               <span
                 data-testid="import-sessions-remote-badge"
@@ -283,8 +281,9 @@ export function ImportSessionsModal({
             <X size={16} />
           </button>
         </div>
-        <div className="px-4 pt-4">
-          <PickerFilters
+        <div className="flex min-h-0 flex-1 flex-col bg-surface/95 px-5 pb-5 pt-4">
+          <div className="shrink-0">
+            <PickerFilters
             autoFocus
             placeholder="搜索标题、目录或会话 ID"
             query={query}
@@ -327,11 +326,11 @@ export function ImportSessionsModal({
               </button>
             </div>
           )}
-        </div>
-        <div
-          ref={list}
-          className="mx-4 mb-4 mt-3 min-h-0 overflow-y-auto overscroll-contain rounded-lg border border-line bg-paper"
-        >
+          </div>
+          <div
+            ref={list}
+            className="mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-xl border border-line bg-paper"
+          >
           {loading ? (
             <div className="p-6 text-center text-xs">正在查找会话…</div>
           ) : loadError ? (
@@ -437,8 +436,17 @@ export function ImportSessionsModal({
               加载更早的会话
             </button>
           )}
+          {hasMore && filtered.length <= limit && (
+            <div
+              data-testid="import-sessions-truncated-hint"
+              className="border-t border-line px-3 py-2 text-center text-2xs text-ink-muted"
+            >
+              历史会话较多，仅显示最近的记录
+            </div>
+          )}
+          </div>
         </div>
-        <div className="flex items-center gap-2 rounded-b-xl border-t border-line px-4 py-2.5 text-xs">
+        <div className="flex items-center gap-2 border-t border-line bg-elev/95 px-5 py-3 text-xs">
           <div className="mr-auto text-ink-muted">
             {picked.length > 0 && (
               <>

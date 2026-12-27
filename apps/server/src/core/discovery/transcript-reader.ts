@@ -7,21 +7,17 @@ import type {
   TranscriptRole,
 } from "@conflux/shared";
 
-/** First load reads only the recent tail so a 100MB transcript never blocks the loop. */
 const INITIAL_TAIL_BYTES = 256 * 1024;
-/** Upper bound of raw bytes consumed by a single incremental request. */
 const MAX_READ_CHUNK = 2 * 1024 * 1024;
 
 export interface TailLine {
   text: string;
   offset: number;
-  /** Byte offset just past this line's terminating newline (covers any \r). */
   nextOffset: number;
 }
 
 export interface TailResult {
   lines: TailLine[];
-  /** Byte offset just past the last returned complete line. */
   endOffset: number;
   hasMoreBefore: boolean;
 }
@@ -30,16 +26,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** Default small window for scanner head/tail metadata & turn-closure probes. */
 const PROBE_WINDOW_BYTES = 16 * 1024;
-/** Fallback tail window when the last JSONL line exceeds 16 KB (e.g. large tool output). */
 const PROBE_TAIL_FALLBACK_BYTES = 64 * 1024;
 
-/**
- * Read up to `maxLines` complete lines from the beginning of a file within
- * `maxBytes`. Used by scanners to extract head-anchored metadata (e.g. Codex
- * `session_meta`, initial user prompt titles) without scanning the whole file.
- */
+// Read up to `maxLines` complete lines from the beginning of a file within
 export function readHeadLines(
   path: string,
   maxBytes = PROBE_WINDOW_BYTES,
@@ -71,8 +61,6 @@ export function readHeadLines(
       }
       lineStart = i + 1;
     }
-    // If the entire file fit inside `maxBytes` and lacks a trailing newline,
-    // still include that complete final line.
     if (bytesRead === size && lineStart < slice.length && lines.length < maxLines) {
       const end = slice[slice.length - 1] === 0x0d ? slice.length - 1 : slice.length;
       if (end > lineStart) {
@@ -87,11 +75,7 @@ export function readHeadLines(
   }
 }
 
-/**
- * Read up to `maxLines` complete trailing lines from a JSONL file using a small
- * tail read (`maxBytes`, with a 64 KB fallback for oversized trailing records).
- * Scanning backwards for `\n` avoids decoding or splitting earlier buffer bytes.
- */
+// Read up to `maxLines` complete trailing lines from a JSONL file using a small
 export function readTailLines(
   path: string,
   maxBytes = PROBE_WINDOW_BYTES,
@@ -116,8 +100,6 @@ export function readTailLines(
       if (bytesRead <= 0) return { lines: [], fullFile };
       const slice = bytesRead === len ? buf : buf.subarray(0, bytesRead);
 
-      // Ignore a trailing partial line (mid-append without '\n') unless the
-      // file contains no newline at all (single-line file).
       const lastNl = slice.lastIndexOf(0x0a);
       if (lastNl < 0) {
         if (!fullFile) return { lines: [], fullFile: false };
@@ -132,8 +114,6 @@ export function readTailLines(
       while (collected.length < maxLines && endIdx > 0) {
         const prevNl = slice.lastIndexOf(0x0a, endIdx - 1);
         const lineStart = prevNl < 0 ? 0 : prevNl + 1;
-        // When we started mid-file, drop the first fragment because it may
-        // begin in the middle of a JSON record.
         if (prevNl < 0 && !fullFile) break;
         const trimEnd = endIdx > lineStart && slice[endIdx - 1] === 0x0d ? endIdx - 1 : endIdx;
         if (trimEnd > lineStart) {
@@ -162,12 +142,7 @@ export function readTailLines(
   }
 }
 
-/**
- * Byte-accurate incremental JSONL reader. Splits the raw buffer on `\n` so the
- * returned offsets stay valid even for multi-byte UTF-8 content. A trailing
- * partial line (writer mid-append) is left unparsed and the cursor stops right
- * before it, so the next poll re-reads it once complete.
- */
+// Byte-accurate incremental JSONL reader. Splits the raw buffer on `\n` so the
 export function readLinesFrom(path: string, cursor = 0): TailResult {
   let fd: number | -1;
   try {
@@ -181,12 +156,9 @@ export function readLinesFrom(path: string, cursor = 0): TailResult {
     let start = cursor;
     let hasMoreBefore = false;
     if (!Number.isFinite(start) || start <= 0 || start > size) {
-      // No (or stale) cursor: start from the tail. A cursor beyond the current
-      // size means the file was rotated/truncated, so re-tail as well.
       start = Math.max(0, size - INITIAL_TAIL_BYTES);
       hasMoreBefore = start > 0;
       if (start > 0) {
-        // Avoid slicing a record in half: advance to the first newline.
         const probeLen = Math.min(64 * 1024, size - start);
         const probe = Buffer.allocUnsafe(probeLen);
         const probeRead = readSync(fd, probe, 0, probeLen, start);
@@ -211,16 +183,12 @@ export function readLinesFrom(path: string, cursor = 0): TailResult {
           lines.push({
             text: slice.toString("utf8", lineStart, end),
             offset: start + lineStart,
-            // Byte-precise end (i + 1 covers the \n; any \r lives inside the
-            // line range), so multi-byte UTF-8 never skews the next cursor.
             nextOffset: start + i + 1,
           });
         }
       }
       lineStart = i + 1;
     }
-    // A trailing segment without \n is a writer mid-append: leave the cursor
-    // at its start so the next incremental read re-reads it once complete.
     const endOffset = start + lineStart;
     if (cursor > 0 && start + readLen < size) hasMoreBefore = false;
     return { lines, endOffset, hasMoreBefore };
@@ -265,8 +233,6 @@ function item(
   subIdx?: number,
 ): TranscriptItem {
   return {
-    // One line can yield several blocks (thinking + tool_use + text); the
-    // sub-index keeps ids unique for list-keyed rendering.
     id: `o${offset}${subIdx === undefined ? "" : `-${subIdx}`}`,
     raw_offset: offset,
     role: partial.role,
@@ -279,7 +245,7 @@ function item(
   };
 }
 
-/** Claude Code `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` line mapper. */
+// Claude Code `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` line mapper.
 export function parseClaudeLine(line: string, offset: number): TranscriptItem[] {
   let obj: Record<string, unknown>;
   try {
@@ -383,7 +349,7 @@ export function parseClaudeLine(line: string, offset: number): TranscriptItem[] 
   return [];
 }
 
-/** Codex `sessions/YYYY/MM/DD/rollout-*.jsonl` line mapper. */
+// Codex `sessions/YYYY/MM/DD/rollout-*.jsonl` line mapper.
 export function parseCodexLine(line: string, offset: number): TranscriptItem[] {
   let obj: Record<string, unknown>;
   try {
@@ -467,14 +433,14 @@ export function parseCodexLine(line: string, offset: number): TranscriptItem[] {
   return [];
 }
 
-/** Strip Antigravity CLI's `<USER_REQUEST>...</USER_REQUEST>` envelope when present. */
+// Strip Antigravity CLI's `<USER_REQUEST>...</USER_REQUEST>` envelope when present.
 export function extractAgyUserText(raw: string): string {
   const match = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
   if (match && match[1].trim()) return match[1].trim();
   return raw.trim();
 }
 
-/** Antigravity `brain/<id>/.system_generated/logs/transcript.jsonl` tolerant mapper. */
+// Antigravity `brain/<id>/.system_generated/logs/transcript.jsonl` tolerant mapper.
 export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
   let obj: Record<string, unknown>;
   try {
@@ -492,7 +458,6 @@ export function parseAgyLine(line: string, offset: number): TranscriptItem[] {
 
   const rawType = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
 
-  // Native Antigravity CLI/IDE step schema (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`).
   if (rawType === "USER_INPUT") {
     const raw = typeof obj.content === "string" ? obj.content : "";
     const text = extractAgyUserText(raw);
@@ -655,11 +620,7 @@ export function parserForRuntime(runtime: RuntimeId): TranscriptLineParser {
   }
 }
 
-/**
- * Read complete JSONL lines strictly before `beforeOffset` within a bounded
- * backward window (`maxBytes`, default 256 KB). Aligns the start to the next
- * newline whenever `start > 0` so partial records are never split.
- */
+// Read complete JSONL lines strictly before `beforeOffset` within a bounded
 export function readLinesBefore(
   path: string,
   beforeOffset: number,
@@ -727,15 +688,12 @@ interface CachedTranscriptTail {
 const MAX_TRANSCRIPT_CACHE_ENTRIES = 64;
 const transcriptTailCache = new Map<string, CachedTranscriptTail>();
 
-/** Clear the in-process transcript tail cache (useful for tests). */
+// Clear the in-process transcript tail cache (useful for tests).
 export function clearTranscriptCache(): void {
   transcriptTailCache.clear();
 }
 
-/**
- * Incremental transcript read for one thread. `cursor` is the byte offset
- * previously returned in `next_cursor`; omit it for a tail-first load.
- */
+// Incremental transcript read for one thread. `cursor` is the byte offset
 export function readTranscript(
   input: {
     thread_id: string;
@@ -764,7 +722,6 @@ export function readTranscript(
   const cursor = opts.cursor ?? 0;
   const limit = Math.max(1, Math.min(opts.limit ?? 400, 1000));
 
-  // Fast path 1: incremental poll with no newly appended bytes skips open/read/parse.
   if (Number.isFinite(cursor) && cursor > 0 && cursor === stat.size) {
     return {
       ...base,
@@ -775,14 +732,11 @@ export function readTranscript(
     };
   }
 
-  // Fast path 2: tail-first load (`cursor <= 0`) on an unchanged file hits the
-  // bounded (size, mtimeMs)-validated LRU cache instead of re-parsing 256 KB JSONL.
   const useCache = !Number.isFinite(cursor) || cursor <= 0;
   const cacheKey = useCache ? `${input.transcript_path}\0${input.runtime}\0${limit}` : "";
   if (useCache) {
     const cached = transcriptTailCache.get(cacheKey);
     if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-      // Refresh LRU recency.
       transcriptTailCache.delete(cacheKey);
       transcriptTailCache.set(cacheKey, cached);
       return {
@@ -809,8 +763,6 @@ export function readTranscript(
   let hasMoreBefore = tail.hasMoreBefore;
 
   if (useCache) {
-    // Initial tail-first load (`cursor <= 0`): parse the full tail window and
-    // keep the NEWEST `limit` items (bottom-up), never truncating EOF messages.
     const allItems: TranscriptItem[] = [];
     for (const line of tail.lines) {
       const mapped = parser(line.text, line.offset);
@@ -824,12 +776,10 @@ export function readTranscript(
     }
     nextCursor = tail.endOffset;
   } else {
-    // Incremental forward poll (`cursor > 0`): consume in order up to `limit`.
     let hitLimit = false;
     for (const line of tail.lines) {
       const mapped = parser(line.text, line.offset);
       if (mapped.length === 0) {
-        // Even unparsed lines advance the cursor: their bytes are consumed.
         nextCursor = line.nextOffset;
         continue;
       }
@@ -872,11 +822,7 @@ export function readTranscript(
   };
 }
 
-/**
- * Backward pagination over an external JSONL transcript: returns up to `limit`
- * parsed items strictly preceding `beforeOffset` in chronological order, along
- * with the new `oldest_offset` and `has_more_before` flag.
- */
+// Backward pagination over an external JSONL transcript: returns up to `limit`
 export function readTranscriptBefore(
   input: {
     thread_id: string;
@@ -907,8 +853,6 @@ export function readTranscriptBefore(
   let cursorBefore = Math.min(size, Math.max(0, Math.floor(beforeOffset)));
   let hasMoreBefore = false;
 
-  // Walk backward in up to 4 windows (1 MB max) until `limit` items are found
-  // or BOF is reached, so dense metadata regions never return an empty page.
   for (let round = 0; round < 4 && cursorBefore > 0 && collected.length < limit; round++) {
     const chunk = readLinesBefore(input.transcript_path, cursorBefore, INITIAL_TAIL_BYTES);
     hasMoreBefore = chunk.hasMoreBefore;
