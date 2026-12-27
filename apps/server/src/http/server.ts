@@ -340,6 +340,12 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await closeResources();
     throw err;
   }
+  const boundAddress = app.server.address();
+  const boundPort =
+    typeof boundAddress === "object" && boundAddress && boundAddress.port > 0
+      ? boundAddress.port
+      : port;
+  ctx.port = boundPort;
   const listen_ms = phaseMillis(phaseStartedAt);
   const bootTimings: BootPhaseTimings = {
     db_ms,
@@ -368,7 +374,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   }
 
   logger.info(
-    { webDist, host, port, dbPath: config.dbPath, ...bootTimings },
+    { webDist, host, port: boundPort, dbPath: config.dbPath, ...bootTimings },
     "conflux v2 http server listening",
   );
   return app;
