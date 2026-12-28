@@ -6,6 +6,7 @@ import {
   CODEX_RECENT_ACTIVITY_MS,
   isUserInputToolName,
   makeLock,
+  matchesWatchFilename,
   MAX_CATALOG_SCAN_PER_SCANNER,
   sanitizeArchiveCap,
   TAIL_READ_BYTES,
@@ -385,6 +386,17 @@ export function createCodexScanner(
     watchRoots: [sessionsRoot, indexPath],
     invalidate(): void {
       dirty = true;
+    },
+    isHotWatchFilename(filename: string): boolean {
+      // The thread-name index is re-parsed on every scan; rollouts count as
+      // hot only when the current hot set already tracks them.
+      if (matchesWatchFilename(indexPath, filename)) {
+        return true;
+      }
+      for (const path of hotPaths) {
+        if (matchesWatchFilename(path, filename)) return true;
+      }
+      return false;
     },
     scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       if (!existsSync(codexHome)) return [];

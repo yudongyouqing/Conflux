@@ -5,6 +5,7 @@ import {
   ARCHIVE_SCAN_YIELD_EVERY,
   isPidAlive,
   isUserInputToolName,
+  matchesWatchFilename,
   MAX_CATALOG_SCAN_PER_SCANNER,
   resolveScanLock,
   sanitizeArchiveCap,
@@ -360,6 +361,17 @@ export function createClaudeScanner(opts: { claudeHome?: string } = {}): Runtime
     watchRoots: [projectsDir, sessionsDir],
     invalidate(): void {
       dirty = true;
+    },
+    isHotWatchFilename(filename: string): boolean {
+      // Session registry files are re-read on every scan anyway; transcripts
+      // count as hot only when the current hot set already tracks them.
+      if (filename.endsWith(".json") && !filename.endsWith(".jsonl")) {
+        return true;
+      }
+      for (const path of hotFiles.keys()) {
+        if (matchesWatchFilename(path, filename)) return true;
+      }
+      return false;
     },
     scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       if (!existsSync(claudeHome)) return [];

@@ -9,6 +9,7 @@ import {
   isPidAlive,
   isUserInputToolName,
   makeLock,
+  matchesWatchFilename,
   MAX_CATALOG_SCAN_PER_SCANNER,
   sanitizeArchiveCap,
   STALE_LOCK_TIMEOUT_MS,
@@ -663,6 +664,19 @@ export function createAgyScanner(
     watchRoots: homes.flatMap((h) => [join(h.root, "brain"), join(h.root, "presence")]),
     invalidate(): void {
       dirty = true;
+    },
+    isHotWatchFilename(filename: string): boolean {
+      // Presence locks are re-read on every scan; brain transcripts count as
+      // hot only when the current hot set already tracks them.
+      if (filename.replace(/\\/g, "/").includes("/presence/") || filename.startsWith("presence")) {
+        return true;
+      }
+      for (const hot of hotByRoot.values()) {
+        for (const path of hot.values()) {
+          if (matchesWatchFilename(path, filename)) return true;
+        }
+      }
+      return false;
     },
     scan(scanOpts?: ScanOptions): DiscoveredSession[] {
       const now = Date.now();

@@ -76,7 +76,20 @@ export interface RuntimeSessionScanner {
   readonly watchRoots: string[];
   scan(opts?: ScanOptions): DiscoveredSession[];
   invalidate?(): void;
+  // True when a watch event's filename refers to a transcript the scanner is
+  // already tracking — lets the coordinator skip invalidation for steady
+  // state appends and keep scans on the hot-only path.
+  isHotWatchFilename?(filename: string): boolean;
   searchArchive(q: string, limit: number, opts?: ArchiveSearchOptions): Promise<ArchiveSearchResult>;
+}
+
+// Watch filenames arrive as absolute paths or as paths relative to the
+// watched root, with either separator; compare on a normalized tail match.
+export function matchesWatchFilename(hotPath: string, filename: string): boolean {
+  const normHot = hotPath.replace(/\\/g, "/").toLowerCase();
+  const normName = filename.replace(/\\/g, "/").toLowerCase();
+  if (!normName) return false;
+  return normHot === normName || normHot.endsWith(`/${normName}`);
 }
 
 // Cooperative yield so long archive scans never starve HTTP/SSE handling.

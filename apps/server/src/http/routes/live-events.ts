@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import {
   replayLiveEventsAfter,
-  subscribeLiveEvents,
+  subscribeLiveEventFrames,
   type LiveEventFilter,
 } from "../../core/event-bus.js";
 
@@ -56,21 +56,23 @@ export function registerLiveEventsRoutes(app: FastifyInstance): void {
       unsubscribe?.();
     };
 
-    const writeEvent = (ev: { id: number }) => {
+    const writeFrame = (frame: string) => {
       if (closed || reply.raw.writableEnded) return;
       try {
-        reply.raw.write(`id: ${ev.id}\ndata: ${JSON.stringify(ev)}\n\n`);
+        reply.raw.write(frame);
       } catch {
         cleanup();
       }
     };
 
     for (const ev of replayLiveEventsAfter(after, filter)) {
-      writeEvent(ev);
+      writeFrame(`id: ${ev.id}\ndata: ${JSON.stringify(ev)}\n\n`);
     }
 
     if (!closed) {
-      unsubscribe = subscribeLiveEvents(writeEvent, filter);
+      // Frame subscriptions receive the wire string the event bus serialized
+      // exactly once per publish, no matter how many SSE clients match.
+      unsubscribe = subscribeLiveEventFrames(writeFrame, filter);
       heartbeat = setInterval(() => {
         try {
           reply.raw.write(": ping\n\n");

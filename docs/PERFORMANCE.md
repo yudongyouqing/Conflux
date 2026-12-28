@@ -39,12 +39,26 @@ Runs concurrent server + MCP/worker processes against a shared SQLite WAL databa
 npm run perf:soak
 ```
 
-Exercises sustained SSE, polling, and write loops over an extended window to check heap growth, file descriptor stability, and latency drift.
+Exercises sustained HTTP polling and paced write loops over an extended window to check heap growth, file descriptor stability, and latency drift. (SSE subscription behavior is not exercised here — the event-storm benchmark below covers it.)
 
-### 5. Benchmark Harness Self-Tests
+### 5. Multi-Agent Event Storm & FTS Retrieval (`perf:storm`)
+
+```sh
+npm run perf:storm
+```
+
+Drives a reproducible multi-agent event storm against the in-process event bus, SQLite FTS index, and write paths. Phases:
+
+- **FTS retrieval**: trigram external-content FTS5 latency for ≥3-char CJK phrases, English phrases, and 1–2-char CJK LIKE fallback, over a seeded corpus; asserts via `EXPLAIN QUERY PLAN` that ranked search rides the FTS5 incremental top-k (`ORDER BY rank`) with no `USE TEMP B-TREE FOR ORDER BY`.
+- **Event storm**: concurrent event publish burst with multiple SSE subscribers; verifies one serialization per publish (frame broadcast), counts events/sec, and confirms `transcript.delta` frames stay transient (live subscribers receive full payloads, the replay ring buffer retains none).
+- **Batched writes**: deferred (single shared transaction per ~35ms window) vs immediate `thread_events` inserts, with durability checks after `closeDb`.
+
+Raw output is written to `test-results/performance/event-storm.json`. Tune with `PERF_STORM_EVENTS`, `PERF_STORM_SUBSCRIBERS`, `PERF_STORM_FTS_THREADS`, `PERF_STORM_FTS_ENTRIES`, and `PERF_STORM_FTS_SAMPLES`.
+
+### 6. Benchmark Harness Self-Tests
 
 ```sh
 npm run test:perf:server
 ```
 
-Verifies the measurement scripts and report schemas without requiring external services.
+Verifies the measurement scripts (including the event-storm script) and report schemas without requiring external services.

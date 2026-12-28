@@ -37,11 +37,9 @@ interface IndexStatements {
   getState: Database.Statement<[string]>;
   upsertState: Database.Statement<[string, string, string, number, number, number, string]>;
   deleteEntries: Database.Statement<[string]>;
-  deleteFts: Database.Statement<[string]>;
   insertEntry: Database.Statement<
     [string, string, string, string, string, string | null, string | null, number, string, number]
   >;
-  insertFts: Database.Statement<[string, number, string]>;
   listRecentUnindexed: Database.Statement<[number]>;
   getVisibleWarmTarget: Database.Statement<[string]>;
 }
@@ -69,16 +67,12 @@ function getIndexStmts(db: DB): IndexStatements {
            updated_at = excluded.updated_at`,
       ),
       deleteEntries: db.prepare<[string]>(`DELETE FROM transcript_entries WHERE thread_id = ?`),
-      deleteFts: db.prepare<[string]>(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`),
       insertEntry: db.prepare<
         [string, string, string, string, string, string | null, string | null, number, string, number]
       >(
         `INSERT OR IGNORE INTO transcript_entries
            (thread_id, item_id, role, kind, text, tool_name, tool_input, is_error, timestamp, raw_offset)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ),
-      insertFts: db.prepare<[string, number, string]>(
-        `INSERT INTO transcript_entries_fts (thread_id, entry_id, text) VALUES (?, ?, ?)`,
       ),
       listRecentUnindexed: db.prepare<[number]>(
         `SELECT t.id, t.runtime, t.transcript_path
@@ -199,13 +193,14 @@ export function syncThreadTranscriptIndex(
   const now = nowIso();
   const tx = db.transaction(() => {
     if (needsReset) {
-      stmts.deleteFts.run(input.thread_id);
+      // The AFTER DELETE trigger walks the FTS index in lockstep, so clearing
+      // the content rows is all the reset needs.
       stmts.deleteEntries.run(input.thread_id);
     }
     for (const it of parsed) {
       const text = it.text.slice(0, MAX_INDEXED_TEXT_CHARS);
       const toolInput = it.tool_input ? it.tool_input.slice(0, MAX_INDEXED_TOOL_INPUT_CHARS) : null;
-      const res = stmts.insertEntry.run(
+      stmts.insertEntry.run(
         input.thread_id,
         it.id,
         it.role,
@@ -217,12 +212,6 @@ export function syncThreadTranscriptIndex(
         it.timestamp,
         it.raw_offset,
       );
-      if (res.changes > 0) {
-        const searchable = [it.tool_name ?? "", text, toolInput ?? ""].filter(Boolean).join("\n");
-        if (searchable.trim()) {
-          stmts.insertFts.run(input.thread_id, Number(res.lastInsertRowid), searchable);
-        }
-      }
     }
     stmts.upsertState.run(
       input.thread_id,
@@ -239,6 +228,9 @@ export function syncThreadTranscriptIndex(
   return { indexed: parsed.length, indexedOffset: chunk.nextOffset, fileSize: st.size };
 }
 
+// Build an FTS5 trigram MATCH expression. The trigram index can only answer
+// phrases of at least 3 characters, so any shorter token (1–2 char CJK, short
+// ASCII words) returns null and the caller falls back to the LIKE scan.
 function buildFtsQuery(raw: string): string | null {
   const tokens = raw
     .trim()
@@ -247,7 +239,8 @@ function buildFtsQuery(raw: string): string | null {
     .filter((t) => t.length > 0)
     .slice(0, 8);
   if (tokens.length === 0) return null;
-  return tokens.map((t) => `"${t}"*`).join(" AND ");
+  if (tokens.some((t) => [...t].length < 3)) return null;
+  return tokens.map((t) => `"${t}"`).join(" AND ");
 }
 
 function makeSnippet(text: string, query: string, maxLen = 180): string {
@@ -260,10 +253,6 @@ function makeSnippet(text: string, query: string, maxLen = 180): string {
   const start = Math.max(0, idx - 50);
   const end = Math.min(compact.length, start + maxLen);
   return `${start > 0 ? "…" : ""}${compact.slice(start, end)}${end < compact.length ? "…" : ""}`;
-}
-
-function hasCjk(s: string): boolean {
-  return /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(s);
 }
 
 // Cross-session full-text search spanning both indexed external JSONL
@@ -336,18 +325,21 @@ export function searchTranscripts(
   }
 
   const ftsExpr = buildFtsQuery(query);
-  if (ftsExpr && !hasCjk(query)) {
+  if (ftsExpr) {
     try {
+      // `ORDER BY rank` (unlike `ORDER BY bm25(...)`) lets FTS5 stream the
+      // top-k hits from the trigram index incrementally instead of
+      // materializing every match into a temp b-tree before sorting.
       const sql = `
         SELECT e.thread_id, t.name AS thread_name, t.runtime, t.source_variant, t.workdir,
                e.role, e.kind, e.text, e.timestamp, e.raw_offset
         FROM transcript_entries_fts f
-        JOIN transcript_entries e ON e.id = f.entry_id
+        JOIN transcript_entries e ON e.id = f.rowid
         JOIN agent_threads t ON t.id = e.thread_id
         WHERE transcript_entries_fts MATCH ?
           AND ${VISIBLE_THREAD_SQL}
           ${opts.threadId ? "AND e.thread_id = ?" : ""}
-        ORDER BY bm25(transcript_entries_fts), e.id DESC
+        ORDER BY rank
         LIMIT ?
       `;
       const rows = (

@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 
 import { APP_VERSION } from "../version.js";
 import { resolveConfig, resolveHttpHost, resolveHttpPort, type Scope } from "../config.js";
-import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
+import { closeDb, openDb, type DB } from "../core/db.js";
 import { logger } from "../log.js";
 import { createServerContext, httpError } from "./context.js";
 import { registerProjectRoutes } from "./routes/projects.js";
@@ -242,8 +242,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await stopMicaBridge(db);
     await disposePrewarmedClaude();
     await threadManager.shutdown();
-    stopWalCheckpoint(db);
-    if (db.open) db.close();
+    closeDb(db);
   };
   app.addHook("onClose", async () => {
     await closeResources();

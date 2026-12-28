@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { readFileSync } from "node:fs";
 import { APP_VERSION } from "../version.js";
 import { resolveConfig, resolveHttpHost, resolveHttpPort, type Scope } from "../config.js";
-import { openDb, stopWalCheckpoint } from "../core/db.js";
+import { closeDb, openDb } from "../core/db.js";
 import { startHttpServer } from "../http/server.js";
 import { startMcpServer } from "../mcp/server.js";
 import { createProject, listProjects } from "../core/projects.js";
@@ -31,8 +31,7 @@ function withDb<T>(opts: GlobalOpts, fn: (db: ReturnType<typeof openDb>) => Prom
   const config = resolveConfig(opts.scope ?? "global", opts.dataDir);
   const db = openDb(config);
   return Promise.resolve(fn(db)).finally(() => {
-    stopWalCheckpoint(db);
-    if (db.open) db.close();
+    closeDb(db);
   });
 }
 

@@ -27,12 +27,121 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 40;
+export const SCHEMA_VERSION = 41;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
+// Read-ahead mapping for hot pages; released again in closeDb() so Windows
+// temp directories never hit EBUSY from lingering file mappings.
+const MMAP_SIZE_BYTES = 128 * 1024 * 1024;
+// Low-frequency maintenance (FTS optimize + bounded incremental_vacuum +
+// PRAGMA optimize) piggybacks on the WAL checkpoint timer.
+export const DB_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000;
+export const DB_MAINTENANCE_VACUUM_PAGES = 256;
+// Deferred event-write window: high-frequency thread_event inserts join one
+// shared transaction that commits on this cadence (or when the op cap hits).
+export const EVENT_WRITE_WINDOW_MS = 35;
+export const EVENT_WRITE_WINDOW_MAX_OPS = 256;
+// One-time legacy compaction only fires when the freelist is both large in
+// absolute terms (>= 1MiB at 4KiB pages) and a meaningful share of the file.
+const LEGACY_VACUUM_MIN_FREELIST_PAGES = 256;
+const LEGACY_VACUUM_MIN_FREELIST_RATIO = 0.1;
 
 const checkpointTimers = new WeakMap<DB, NodeJS.Timeout>();
+const maintenanceState = new WeakMap<DB, { lastAt: number }>();
+
+interface DeferredWriteState {
+  timer: NodeJS.Timeout | null;
+  ops: number;
+  active: boolean;
+}
+const deferredWrites = new WeakMap<DB, DeferredWriteState>();
+
+export function runInDeferredWriteWindow<T>(db: DB, op: () => T): T {
+  if (!db.open) return op();
+  let st = deferredWrites.get(db);
+  // Inside a transaction we did not open (a caller's db.transaction() block):
+  // the insert simply joins it and commits with the caller.
+  if (!st?.active && db.inTransaction) return op();
+  if (!st) {
+    st = { timer: null, ops: 0, active: false };
+    deferredWrites.set(db, st);
+  }
+  if (!st.active) {
+    db.exec("BEGIN");
+    st.active = true;
+    st.ops = 0;
+  }
+  let result: T;
+  try {
+    result = op();
+  } catch (err) {
+    if (st.ops === 0) {
+      // Nothing else joined the window yet — roll it back instead of holding
+      // the write lock for a transaction that only carries a failed insert.
+      st.active = false;
+      if (st.timer) {
+        clearTimeout(st.timer);
+        st.timer = null;
+      }
+      try {
+        db.exec("ROLLBACK");
+      } catch { /* ignore */ }
+    }
+    throw err;
+  }
+  st.ops += 1;
+  if (st.ops >= EVENT_WRITE_WINDOW_MAX_OPS) {
+    flushDeferredWriteWindow(db);
+    return result;
+  }
+  if (!st.timer) {
+    st.timer = setTimeout(() => {
+      st.timer = null;
+      flushDeferredWriteWindow(db);
+    }, EVENT_WRITE_WINDOW_MS);
+    st.timer.unref?.();
+  }
+  return result;
+}
+
+// Commit the shared deferred write window (reads on the same connection
+// already see the rows; this only bounds durability and lock hold time).
+export function flushDeferredWriteWindow(db: DB): void {
+  const st = deferredWrites.get(db);
+  if (!st || !st.active) return;
+  if (st.timer) {
+    clearTimeout(st.timer);
+    st.timer = null;
+  }
+  const ops = st.ops;
+  st.active = false;
+  st.ops = 0;
+  if (!db.open) return;
+  try {
+    db.exec("COMMIT");
+  } catch (err) {
+    logger.warn({ err, ops }, "deferred event write window commit failed");
+    try {
+      db.exec("ROLLBACK");
+    } catch { /* ignore */ }
+  }
+}
+
+// Flush pending deferred writes, drop the mmap mapping, run PRAGMA optimize,
+// and close. Use this instead of raw db.close() on every shutdown path.
+export function closeDb(db: DB): void {
+  if (!db.open) return;
+  stopWalCheckpoint(db);
+  flushDeferredWriteWindow(db);
+  try {
+    db.pragma("mmap_size = 0");
+  } catch { /* ignore */ }
+  try {
+    db.pragma("optimize");
+  } catch { /* ignore */ }
+  db.close();
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -134,6 +243,27 @@ export function publicError(error: unknown, context: PublicErrorContext = {}): P
   }
   return { code: "INTERNAL_ERROR", message: "服务器内部错误，请查看日志。" };
 }
+
+// Triggers keep the external-content FTS5 index in lockstep with
+// transcript_entries for every write path (appends, cascaded deletes,
+// resets). 'delete' must be fed the pre-update row values, hence the
+// old.* payloads in the update/delete triggers.
+const FTS_SYNC_TRIGGERS_SQL = `
+CREATE TRIGGER IF NOT EXISTS transcript_entries_fts_ai AFTER INSERT ON transcript_entries BEGIN
+  INSERT INTO transcript_entries_fts(rowid, thread_id, tool_name, tool_input, text)
+  VALUES (new.id, new.thread_id, new.tool_name, new.tool_input, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS transcript_entries_fts_ad AFTER DELETE ON transcript_entries BEGIN
+  INSERT INTO transcript_entries_fts(transcript_entries_fts, rowid, thread_id, tool_name, tool_input, text)
+  VALUES ('delete', old.id, old.thread_id, old.tool_name, old.tool_input, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS transcript_entries_fts_au AFTER UPDATE ON transcript_entries BEGIN
+  INSERT INTO transcript_entries_fts(transcript_entries_fts, rowid, thread_id, tool_name, tool_input, text)
+  VALUES ('delete', old.id, old.thread_id, old.tool_name, old.tool_input, old.text);
+  INSERT INTO transcript_entries_fts(rowid, thread_id, tool_name, tool_input, text)
+  VALUES (new.id, new.thread_id, new.tool_name, new.tool_input, new.text);
+END;
+`;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -452,7 +582,10 @@ CREATE INDEX IF NOT EXISTS idx_transcript_entries_thread_offset
   ON transcript_entries(thread_id, raw_offset DESC, id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS transcript_entries_fts
-  USING fts5(thread_id UNINDEXED, entry_id UNINDEXED, text, tokenize='unicode61');
+  USING fts5(thread_id UNINDEXED, tool_name, tool_input, text,
+             content='transcript_entries', content_rowid='id', tokenize='trigram');
+
+${FTS_SYNC_TRIGGERS_SQL}
 
 CREATE TABLE IF NOT EXISTS delegations (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -538,12 +671,24 @@ CREATE INDEX IF NOT EXISTS idx_tool_invocations_thread ON tool_invocations(threa
 
 export function openDb(config: Config): DB {
   const db = new Database(config.dbPath);
+  const initialVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
+  // Fresh empty database: switch to incremental auto-vacuum before anything
+  // else materializes the database header (journal_mode = WAL would fix the
+  // old flag in place), so maintenance can hand pages back to the filesystem.
+  if (initialVersion === 0 && countUserTables(db) === 0) {
+    try {
+      db.pragma("auto_vacuum = INCREMENTAL");
+    } catch { /* ignore */ }
+  }
   db.pragma("journal_mode = WAL");
   db.pragma("synchronous = NORMAL");
   db.pragma("foreign_keys = ON");
   db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  db.pragma("temp_store = MEMORY");
+  if (config.dbPath !== ":memory:") {
+    db.pragma(`mmap_size = ${MMAP_SIZE_BYTES}`);
+  }
 
-  const initialVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
   if (initialVersion > SCHEMA_VERSION) {
     db.close();
     throw new Error(
@@ -551,11 +696,12 @@ export function openDb(config: Config): DB {
     );
   }
   if (initialVersion < SCHEMA_VERSION) {
+    let vacuumRecommended = false;
     try {
       db.exec(`BEGIN IMMEDIATE`);
       const current = (db.pragma("user_version", { simple: true }) as number) ?? 0;
       if (current < SCHEMA_VERSION) {
-        runSchemaMigrations(db, config);
+        vacuumRecommended = runSchemaMigrations(db, config);
       }
       db.exec(`COMMIT`);
     } catch (err) {
@@ -577,13 +723,39 @@ export function openDb(config: Config): DB {
       db.close();
       throw err;
     }
+    // VACUUM cannot run inside a transaction — compact legacy databases with
+    // a bloated freelist once, after the migration commit.
+    if (vacuumRecommended && config.dbPath !== ":memory:") {
+      try {
+        compactLegacyDatabase(db);
+        logger.info({ dbPath: config.dbPath }, "legacy database compacted to incremental auto-vacuum");
+      } catch (err) {
+        logger.warn({ err, dbPath: config.dbPath }, "legacy database compaction skipped");
+      }
+    }
   }
 
   scheduleWalCheckpoint(db, config.dbPath);
   return db;
 }
 
-function runSchemaMigrations(db: DB, config: Config): void {
+function countUserTables(db: DB): number {
+  return (
+    db
+      .prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+      .get() as { n: number }
+  ).n;
+}
+
+// Convert a legacy database to incremental auto-vacuum and reclaim the
+// freelist in one pass. Only ever called right after a schema migration and
+// only when the freelist is provably bloated.
+function compactLegacyDatabase(db: DB): void {
+  db.pragma("auto_vacuum = INCREMENTAL");
+  db.exec(`VACUUM`);
+}
+
+function runSchemaMigrations(db: DB, config: Config): boolean {
   const fromVersion = (db.pragma("user_version", { simple: true }) as number) ?? 0;
   {
     db.exec(SCHEMA_SQL);
@@ -765,8 +937,44 @@ function runSchemaMigrations(db: DB, config: Config): void {
         ALTER TABLE plugin_states_v38 RENAME TO plugin_states;
       `);
     }
+    // v41: replace the standalone unicode61 FTS5 mirror with an
+    // external-content trigram index over transcript_entries. Content lives
+    // once (in the row table), CJK substrings enter the index, and triggers
+    // keep row and index in sync for every insert/update/delete path.
+    const ftsRow = db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transcript_entries_fts'`)
+      .get() as { sql: string } | undefined;
+    if (ftsRow?.sql && !/content\s*=\s*'transcript_entries'/.test(ftsRow.sql)) {
+      db.exec(`
+        DROP TRIGGER IF EXISTS transcript_entries_fts_ai;
+        DROP TRIGGER IF EXISTS transcript_entries_fts_ad;
+        DROP TRIGGER IF EXISTS transcript_entries_fts_au;
+        DROP TABLE transcript_entries_fts;
+      `);
+      db.exec(`
+        CREATE VIRTUAL TABLE transcript_entries_fts
+        USING fts5(thread_id UNINDEXED, tool_name, tool_input, text,
+                   content='transcript_entries', content_rowid='id', tokenize='trigram')
+      `);
+      db.exec(FTS_SYNC_TRIGGERS_SQL);
+      // Repopulate the index from the surviving content rows so no search
+      // results are lost in the cutover.
+      db.prepare(`INSERT INTO transcript_entries_fts(transcript_entries_fts) VALUES('rebuild')`).run();
+      logger.info({ dbPath: config.dbPath }, "transcript_entries_fts rebuilt as external-content trigram index");
+    }
+
     db.pragma(`user_version = ${SCHEMA_VERSION}`);
     logger.info({ from: fromVersion, to: SCHEMA_VERSION, dbPath: config.dbPath }, "conflux v2 db initialized");
+
+    // Legacy databases accumulate free pages over years of churn; compact
+    // once during the v41 cutover when the freelist is provably bloated.
+    const pageCount = (db.pragma("page_count", { simple: true }) as number) ?? 0;
+    const freelistPages = (db.pragma("freelist_count", { simple: true }) as number) ?? 0;
+    return (
+      pageCount > 0 &&
+      freelistPages >= LEGACY_VACUUM_MIN_FREELIST_PAGES &&
+      freelistPages / pageCount >= LEGACY_VACUUM_MIN_FREELIST_RATIO
+    );
   }
 }
 
@@ -815,9 +1023,42 @@ export function scheduleWalCheckpoint(
       return;
     }
     maybeCheckpointWal(db, dbPath, opts.thresholdBytes);
+    runDatabaseMaintenance(db);
   }, opts.intervalMs ?? WAL_CHECKPOINT_INTERVAL_MS);
   timer.unref();
   checkpointTimers.set(db, timer);
+}
+
+// Periodic upkeep that must not slow the checkpoint itself: merge FTS5
+// segments, hand a bounded number of free pages back to the OS on
+// incremental-auto-vacuum databases, and refresh query-planner statistics.
+export function runDatabaseMaintenance(db: DB, force = false): void {
+  if (!db.open || db.inTransaction) return;
+  let st = maintenanceState.get(db);
+  if (!st) {
+    st = { lastAt: 0 };
+    maintenanceState.set(db, st);
+  }
+  const now = Date.now();
+  if (!force && now - st.lastAt < DB_MAINTENANCE_INTERVAL_MS) return;
+  st.lastAt = now;
+  try {
+    db.prepare(`INSERT INTO transcript_entries_fts(transcript_entries_fts) VALUES('optimize')`).run();
+  } catch (err) {
+    logger.debug({ err }, "fts optimize maintenance skipped");
+  }
+  try {
+    if ((db.pragma("auto_vacuum", { simple: true }) as number) === 2 /* INCREMENTAL */) {
+      db.pragma(`incremental_vacuum(${DB_MAINTENANCE_VACUUM_PAGES})`);
+    }
+  } catch (err) {
+    logger.debug({ err }, "incremental_vacuum maintenance skipped");
+  }
+  try {
+    db.pragma("optimize");
+  } catch (err) {
+    logger.debug({ err }, "pragma optimize maintenance skipped");
+  }
 }
 
 export function stopWalCheckpoint(db: DB): void {

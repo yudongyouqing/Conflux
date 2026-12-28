@@ -1797,11 +1797,13 @@ test("pruneObservedSubagentThreads cleans previously-imported observed subagent 
       transcript_path: codexSubFile,
     });
 
-    db.prepare(`INSERT INTO transcript_entries_fts (thread_id, entry_id, text) VALUES (?, ?, ?)`).run(
-      agySub.id,
-      "1",
-      "subagent secret text",
-    );
+    // Seed a real indexed transcript row for the subagent shell: the
+    // external-content FTS index follows transcript_entries via triggers, so
+    // writing the content row is what populates the index.
+    db.prepare(
+      `INSERT INTO transcript_entries (thread_id, item_id, role, kind, text, timestamp, raw_offset)
+       VALUES (?, 'sub-seed', 'user', 'text', 'subagent secret text', ?, 0)`,
+    ).run(agySub.id, new Date().toISOString());
 
     const res = pruneObservedSubagentThreads(db, { agyHomes: [{ root: agyHome }] });
     assert.equal(res.prunedThreads, 2);

@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { IncomingCallMode, RuntimeId } from "@conflux/shared";
 import { resolveConfig, type Scope } from "../config.js";
 import { APP_VERSION } from "../version.js";
-import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
+import { closeDb, openDb, type DB } from "../core/db.js";
 import { createToolRegistry, getToolRegistry, type ToolRegistry } from "../core/tools.js";
 import { findExistingProjectForDir } from "../core/projects.js";
 import {
@@ -787,8 +787,7 @@ export async function startMcpServer(opts: { scope?: Scope; overrideDataDir?: st
         await localManager.shutdown();
       } catch { /* ignore */ }
     }
-    stopWalCheckpoint(db);
-    if (db.open) db.close();
+    closeDb(db);
   };
   process.once("SIGINT", cleanup);
   process.once("SIGTERM", cleanup);
