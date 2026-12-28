@@ -569,7 +569,7 @@ export async function createMcpServer(
 
   server.tool(
     "delegate_task",
-    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. Reuse a previous worker via thread_id for delta rework. Delegation nests at most 2 levels deep; remote_node_id dispatch is root-session-only.",
+    "Delegate a bounded coding or read-only audit task to a managed worker Agent thread (optionally in an isolated git worktree), with strict no-commit/no-push guardrails. UI-refinement research briefs automatically receive the workspace's real design tokens, UI rules, and matched component excerpts so outputs stay anchored to the repo. Reuse a previous worker via thread_id for delta rework. Delegation nests at most 2 levels deep; remote_node_id dispatch is root-session-only.",
     {
       runtime: z.enum(["claude", "codex", "antigravity", "acp"]).describe("Worker engine runtime"),
       cwd: z.string().min(1).describe("Absolute working directory for the worker"),
@@ -604,6 +604,12 @@ export async function createMcpServer(
         .max(300)
         .optional()
         .describe("Seconds to wait synchronously for completion / waiting_approval / failure (0 = fire-and-forget)"),
+      ui_context: z
+        .enum(["auto", "on", "off"])
+        .optional()
+        .describe(
+          "Inject the workspace's real UI context (design tokens, UI rules, matched component excerpts) into the worker prompt for UI-refinement research tasks (default: auto = detect and inject)",
+        ),
     },
     async (args) => {
       try {
@@ -686,6 +692,7 @@ export async function createMcpServer(
           ...(args.name ? { name: args.name } : {}),
           ...(args.model ? { model: args.model } : {}),
           ...(args.wait_seconds !== undefined ? { wait_seconds: args.wait_seconds } : {}),
+          ...(args.ui_context ? { ui_context: args.ui_context } : {}),
         });
         return ok(res);
       } catch (err) {
@@ -696,7 +703,7 @@ export async function createMcpServer(
 
   server.tool(
     "get_delegation_result",
-    "Inspect a delegated task's live outcome: status, final message, touched files, diff stat, unified diff, and read-only violations.",
+    "Inspect a delegated task's live outcome: status, final message, touched files, diff stat, unified diff, read-only violations, and (for UI research tasks) a grounding verdict telling whether the final message stayed anchored to the repo's real components and tokens.",
     {
       thread_id: z.string().min(1).describe("Delegated worker thread id"),
       run_id: z.number().int().positive().optional().describe("Specific run id (defaults to the latest run)"),

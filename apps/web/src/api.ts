@@ -147,6 +147,8 @@ import {
   type SubagentMessagesResponse,
   type ToggleSkillRequest,
   type TranscriptSearchResponse,
+  type UiResearchAuditRequest,
+  type UiResearchAuditResponse,
   type WorkspaceCreateMode,
   type WorkspaceFileContent,
   type WorkspaceFileEntry,
@@ -1008,6 +1010,11 @@ export const api = {
     prompt?: string;
     delivery_mode?: ManagedDeliveryMode;
   }) => request<HandoffResult>("/handoff", { method: "POST", body: JSON.stringify(body) }),
+  auditUiResearch: (body: UiResearchAuditRequest) =>
+    request<UiResearchAuditResponse>("/ui-research/audit", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   listSkills: () => request<SkillInventoryResponse>("/skills"),
   getSkillContent: (path: string) =>

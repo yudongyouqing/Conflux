@@ -8,6 +8,7 @@ import type {
   WorkflowStepState,
   WorkflowStepStatus,
 } from "@conflux/shared";
+import { detectUiResearchIntent } from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
 import { askThread } from "./messages.js";
 import { buildHandoffSummary } from "./handoff.js";
@@ -15,6 +16,7 @@ import { publishLiveEvent } from "./event-bus.js";
 import { getToolRegistry } from "./tools.js";
 import { getProject } from "./projects.js";
 import { onThreadTurnFinalized } from "./threads/executor.js";
+import { appendUiContextBlock, buildUiResearchContext } from "./ui-research-context.js";
 import { logger } from "../log.js";
 
 interface WorkflowRow {
@@ -537,7 +539,16 @@ export async function advanceWorkflowRun(db: DB, runId: number): Promise<Workflo
       ).run("missing target_thread_id", nowIso(), step.id);
       continue;
     }
-    const prompt = renderStepPrompt(db, run, step, run.steps);
+    let prompt = renderStepPrompt(db, run, step, run.steps);
+    // UI 精修研究步骤：按项目根目录注入仓库真实上下文，防止 Agent 步骤
+    // 产出退回通用模板。
+    const uiWorkdir = resolveWorkflowWorkdir(db, run);
+    if (uiWorkdir && detectUiResearchIntent(prompt)) {
+      const bundle = buildUiResearchContext(uiWorkdir, prompt);
+      if (bundle?.promptBlock) {
+        prompt = appendUiContextBlock(prompt, bundle.promptBlock);
+      }
+    }
     try {
       if (step.output_schema && step.kind === "agent") {
         const prevRow = db

@@ -1,9 +1,11 @@
 import {
   WEB_CONSOLE_ID,
+  detectUiResearchIntent,
   type ManagedDeliveryMode,
   type Room,
   type RoomTask,
   type RoomTaskStatus,
+  type UiContextFlag,
 } from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
 import { logger } from "../log.js";
@@ -11,6 +13,7 @@ import { askThread, hangupCall } from "./messages.js";
 import { getThread } from "./threads/store.js";
 import { onThreadTurnFinalized } from "./threads/executor.js";
 import { publishLiveEvent } from "./event-bus.js";
+import { appendUiContextBlock, buildUiResearchContext } from "./ui-research-context.js";
 
 interface RoomRow {
   id: number;
@@ -183,6 +186,8 @@ export async function summonRoomAgent(
     prompt: string;
     initiator_thread_id?: string;
     delivery_mode?: ManagedDeliveryMode;
+    /** UI 研究上下文注入开关：auto = 识别到界面精修任务时注入（默认）。 */
+    ui_context?: UiContextFlag;
   },
 ): Promise<{ task: RoomTask; message_id: number; delivered: boolean; delivery_method: string }> {
   const room = getRoom(db, input.room_id);
@@ -208,7 +213,17 @@ export async function summonRoomAgent(
       .run(room.id, initiator, executor.id, prompt, now, now).lastInsertRowid,
   );
 
-  const framedPrompt = `[房间「${room.name}」任务 #${taskId}]\n${prompt}`;
+  let framedPrompt = `[房间「${room.name}」任务 #${taskId}]\n${prompt}`;
+  // UI 精修研究任务：按执行者工作目录注入仓库真实上下文，防止多 Agent 同题
+  // 研究各自退回通用模板产出。
+  const uiFlag: UiContextFlag =
+    input.ui_context === "on" || input.ui_context === "off" ? input.ui_context : "auto";
+  if (uiFlag !== "off" && (uiFlag === "on" || detectUiResearchIntent(prompt))) {
+    const bundle = buildUiResearchContext(executor.workdir, prompt);
+    if (bundle?.promptBlock) {
+      framedPrompt = appendUiContextBlock(framedPrompt, bundle.promptBlock);
+    }
+  }
   const messageWatermark = (
     db.prepare(`SELECT COALESCE(MAX(id), 0) AS max_id FROM messages`).get() as {
       max_id: number;
@@ -283,7 +298,7 @@ export async function summonRoomAgent(
 
 export async function broadcastRoom(
   db: DB,
-  input: { room_id: number; prompt: string; sender_thread_id?: string },
+  input: { room_id: number; prompt: string; sender_thread_id?: string; ui_context?: UiContextFlag },
 ): Promise<{
   room_id: number;
   dispatched: Array<{ thread_id: string; task_id: number; delivered: boolean }>;
@@ -304,6 +319,7 @@ export async function broadcastRoom(
         executor_thread_id: tid,
         prompt,
         initiator_thread_id: sender,
+        ...(input.ui_context ? { ui_context: input.ui_context } : {}),
       });
       dispatched.push({ thread_id: tid, task_id: res.task.id, delivered: res.delivered });
     } catch (err) {

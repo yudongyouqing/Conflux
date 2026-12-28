@@ -1362,6 +1362,7 @@ export interface DelegationRow {
   read_only_violation: number | null;
   unexpected_files: string | null;
   message_id: number | null;
+  ui_context: string | null;
   created_at: string;
   finished_at: string | null;
 }
@@ -1382,6 +1383,7 @@ export function insertDelegation(
     baseline_files?: string | null;
     status?: string;
     message_id?: number | null;
+    ui_context?: string | null;
   },
 ): DelegationRow {
   const now = nowIso();
@@ -1389,8 +1391,8 @@ export function insertDelegation(
     .prepare(
       `INSERT INTO delegations (
          thread_id, run_id, parent_thread_id, runtime, cwd, mode, approval_mode, use_worktree,
-         brief, baseline_fingerprint, baseline_files, status, message_id, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         brief, baseline_fingerprint, baseline_files, status, message_id, ui_context, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.thread_id,
@@ -1406,6 +1408,7 @@ export function insertDelegation(
       input.baseline_files ?? null,
       input.status ?? "queued",
       input.message_id ?? null,
+      input.ui_context ?? null,
       now,
     );
   return getDelegationRow(db, Number(res.lastInsertRowid))!;
