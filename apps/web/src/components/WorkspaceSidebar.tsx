@@ -113,6 +113,35 @@ function peerAlreadyLinked(
   return false;
 }
 
+const TAILSCALE_SERVE_GUIDANCE =
+  "对方设备未把 Conflux 暴露到 Tailscale。请在对方设备打开 Conflux：设置 → Tailscale 组网 → 开启 HTTPS（tailscale serve）";
+
+export interface TailscaleConnectProbeOutcome {
+  ok: boolean;
+  status?: number | null;
+  error?: string;
+  error_kind?: string | null;
+}
+
+// Fact-layered connect failure copy: never blame "对方未启动 Conflux" when
+// the peer is online but simply not exposed to the tailnet.
+export function describeTailscaleConnectFailure(
+  peer: TailscalePeerInfo,
+  probe: TailscaleConnectProbeOutcome,
+): string {
+  if (!peer.online) {
+    return `${peer.hostname} 不在线，设备接入 Tailscale 后再试`;
+  }
+  const kind = probe.error_kind ?? "";
+  if (kind === "auth") {
+    return `${peer.hostname} 可达，但联邦密钥校验未通过。请在双方 设置 → 多机联邦 配置相同的密钥后重试`;
+  }
+  if (kind === "timeout" || kind === "refused") {
+    return `${peer.hostname} 在线，但 Conflux 未暴露到 Tailscale。请在对方设备的 Conflux 设置 → Tailscale 组网开启 HTTPS（tailscale serve），再点「重新检测」`;
+  }
+  return `无法连接 ${peer.hostname}（${probe.error || (probe.status != null ? `HTTP ${probe.status}` : "连接超时")}）`;
+}
+
 const PROJECT_BADGE_TONES = [
   "bg-rose-600/90 text-white",
   "bg-blue-600/90 text-white",
@@ -391,19 +420,31 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   }, [tailscale, federationNodes, manualPeers]);
 
   const handleConnectTailscalePeer = async (peer: TailscalePeerInfo) => {
-    const peerUrl = peer.conflux_url || (peer.tailscale_ip ? `http://${peer.tailscale_ip}:${localPort}` : "");
-    if (!peerUrl) return;
     const peerKey = peer.tailscale_ip || peer.id || peer.hostname;
+    if (!peer.online) {
+      setMachineConnectError(describeTailscaleConnectFailure(peer, { ok: false }));
+      return;
+    }
+    const explicitUrl = peer.conflux_url?.trim() || "";
+    const peerIp = peer.tailscale_ip?.trim() || "";
+    if (!explicitUrl && !peerIp) return;
     setConnectingPeerKey(peerKey);
     setMachineConnectError(null);
     try {
-      const probe = await api.testFederationNode(peerUrl);
+      const probe = await api.testFederationNode(
+        explicitUrl
+          ? { base_url: explicitUrl }
+          : {
+              tailscale_ip: peerIp,
+              ...(peer.dns_name ? { dns_name: peer.dns_name } : {}),
+              ...(localPort ? { port: localPort } : {}),
+            },
+      );
       if (!probe.ok) {
-        setMachineConnectError(
-          `无法连接 ${peer.hostname}（${probe.error || `HTTP ${probe.status ?? "超时"}`}），请确认对方已启动 Conflux`,
-        );
+        setMachineConnectError(describeTailscaleConnectFailure(peer, probe));
         return;
       }
+      const peerUrl = probe.base_url || explicitUrl || `http://${peerIp}:${localPort}`;
       const nextPeers = Array.from(new Set([...manualPeers, peerUrl]));
       await api.saveFederationSettings({ manual_peers: nextPeers });
       await api.refreshFederationDiscovery();
@@ -1053,7 +1094,7 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
               {!isViewingRemote && onlineUnlinkedTailscaleCount > 0 && (
                 <span
                   data-testid="sidebar-tailscale-online-badge"
-                  title={`${onlineUnlinkedTailscaleCount} 台在线 Tailscale 设备可连接`}
+                  title={`${onlineUnlinkedTailscaleCount} 台 Tailscale 设备在线`}
                   className="shrink-0 rounded-full bg-tile px-1.5 py-0.2 font-mono text-2xs tabular-nums text-ink-muted"
                 >
                   +{onlineUnlinkedTailscaleCount}
@@ -1222,18 +1263,41 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                             <div className="truncate text-xs text-ink">{peer.hostname}</div>
                             <div className="truncate font-mono text-2xs text-ink-faint">
                               {peer.tailscale_ip}
-                              {peer.conflux_detected ? " · Conflux 就绪" : peer.os ? ` · ${peer.os}` : ""}
+                              {peer.conflux_detected
+                                ? " · Conflux 就绪"
+                                : peer.online
+                                  ? " · 未暴露"
+                                  : peer.os
+                                    ? ` · ${peer.os}`
+                                    : ""}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            data-testid={`machine-tailscale-connect-${peerKey}`}
-                            disabled={busy || !(peer.tailscale_ip || peer.conflux_url) || !peer.online}
-                            onClick={() => void handleConnectTailscalePeer(peer)}
-                            className="h-6 shrink-0 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-active disabled:opacity-40"
-                          >
-                            {busy ? "连接中…" : peer.online ? "连接" : "离线"}
-                          </button>
+                          {peer.online ? (
+                            peer.conflux_detected ? (
+                              <button
+                                type="button"
+                                data-testid={`machine-tailscale-connect-${peerKey}`}
+                                disabled={busy}
+                                onClick={() => void handleConnectTailscalePeer(peer)}
+                                className="h-6 shrink-0 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-active disabled:opacity-40"
+                              >
+                                {busy ? "连接中…" : "连接"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                data-testid={`machine-tailscale-recheck-${peerKey}`}
+                                disabled={busy}
+                                title={`${TAILSCALE_SERVE_GUIDANCE}。命令行自部署可用 -H 0.0.0.0 启动暴露`}
+                                onClick={() => void handleConnectTailscalePeer(peer)}
+                                className="h-6 shrink-0 rounded-md border border-line px-2 text-2xs font-medium text-ink-muted hover:bg-tile-hover hover:text-ink disabled:opacity-40 transition-colors"
+                              >
+                                {busy ? "检测中…" : "重新检测"}
+                              </button>
+                            )
+                          ) : (
+                            <span className="shrink-0 px-1 text-2xs text-ink-faint">离线</span>
+                          )}
                         </div>
                       );
                     })}

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { AgentThread, Project } from "@conflux/shared";
+import type { AgentThread, Project, TailscalePeerInfo } from "@conflux/shared";
 
 const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
   url: "http://localhost:3120/",
@@ -24,7 +24,9 @@ g.getComputedStyle = dom.window.getComputedStyle.bind(dom.window);
 g.IS_REACT_ACT_ENVIRONMENT = true;
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
-const { WorkspaceSidebar } = await import("../src/components/WorkspaceSidebar.tsx");
+const { WorkspaceSidebar, describeTailscaleConnectFailure } = await import(
+  "../src/components/WorkspaceSidebar.tsx"
+);
 
 const originalFetch = globalThis.fetch;
 const activeClients: QueryClient[] = [];
@@ -246,16 +248,28 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
       const url = String(input);
       const method = (init?.method ?? "GET").toUpperCase();
       if (url.includes("/federation/nodes/test") && method === "POST") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as { base_url: string };
-        if (body.base_url.includes("100.88.12.20")) {
-          return jsonRes({ ok: false, error: "ECONNREFUSED", status: 502 });
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          base_url?: string;
+          tailscale_ip?: string;
+        };
+        if (body.base_url?.includes("100.88.12.10")) {
+          return jsonRes({
+            ok: true,
+            node_id: "node-ts-mbp",
+            hostname: "mbp-16",
+            base_url: "http://100.88.12.10:9527",
+            rtt_ms: 18,
+            status: 200,
+          });
         }
+        // Undetected peer: direct IP refused, serve HTTPS also unreachable.
         return jsonRes({
-          ok: true,
-          node_id: "node-ts-mbp",
-          hostname: "mbp-16",
-          rtt_ms: 18,
-          status: 200,
+          ok: false,
+          secret_valid: null,
+          rtt_ms: 42,
+          status: null,
+          error: "连接失败：connect ECONNREFUSED",
+          error_kind: "refused",
         });
       }
       if (url.includes("/federation/settings") && method === "PUT") {
@@ -316,6 +330,16 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
                 conflux_detected: false,
                 conflux_url: null,
               },
+              {
+                id: "ts-nas",
+                hostname: "home-nas",
+                dns_name: "home-nas.tail.ts.net",
+                tailscale_ip: "100.88.12.30",
+                os: null,
+                online: false,
+                conflux_detected: false,
+                conflux_url: null,
+              },
             ],
           },
         });
@@ -347,12 +371,27 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
     await waitFor(() => {
       assert.ok(view.getByTestId("machine-tailscale-peer-100.88.12.10"));
       assert.ok(view.getByTestId("machine-tailscale-peer-100.88.12.20"));
+      assert.ok(view.getByTestId("machine-tailscale-peer-100.88.12.30"));
     });
 
-    // Unreachable peer surfaces inline error and does NOT pollute manual_peers.
-    fireEvent.click(view.getByTestId("machine-tailscale-connect-100.88.12.20"));
+    // Detected peer keeps a one-click connect; undetected peer gets a recheck
+    // action instead of a doomed connect button; offline peer shows plain text.
+    assert.ok(view.getByTestId("machine-tailscale-connect-100.88.12.10"));
+    assert.equal(view.queryByTestId("machine-tailscale-connect-100.88.12.20"), null);
+    assert.ok(view.getByTestId("machine-tailscale-recheck-100.88.12.20"));
+    assert.match(view.getByTestId("machine-tailscale-peer-100.88.12.20").textContent ?? "", /未暴露/);
+    assert.equal(view.queryByTestId("machine-tailscale-connect-100.88.12.30"), null);
+    assert.equal(view.queryByTestId("machine-tailscale-recheck-100.88.12.30"), null);
+    assert.match(view.getByTestId("machine-tailscale-peer-100.88.12.30").textContent ?? "", /离线/);
+
+    // Unreachable-but-online peer reports the honest not-exposed verdict and
+    // does NOT pollute manual_peers or blame "对方未启动 Conflux".
+    fireEvent.click(view.getByTestId("machine-tailscale-recheck-100.88.12.20"));
     await waitFor(() => {
-      assert.match(view.getByTestId("machine-connect-error").textContent ?? "", /无法连接 ubuntu-gpu/);
+      const err = view.getByTestId("machine-connect-error").textContent ?? "";
+      assert.match(err, /ubuntu-gpu 在线，但 Conflux 未暴露到 Tailscale/);
+      assert.match(err, /tailscale serve/);
+      assert.doesNotMatch(err, /请确认对方已启动 Conflux/);
     });
     assert.equal(manualPeers.length, 0);
 
@@ -363,6 +402,61 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
       assert.match(view.getByTestId("sidebar-machine-switcher-btn").textContent ?? "", /mbp-16 · 远程/);
     });
     assert.deepEqual(manualPeers, ["http://100.88.12.10:9527"]);
+  });
+
+  it("classifies connect failures by fact layer instead of blaming the peer's Conflux", () => {
+    const onlinePeer: TailscalePeerInfo = {
+      id: "ts-1",
+      hostname: "yuqi",
+      dns_name: "yuqi.tail.ts.net",
+      tailscale_ip: "100.111.186.21",
+      online: true,
+      os: "windows",
+      conflux_detected: false,
+      conflux_url: null,
+    };
+    // DERP relay timeout: peer online, port unreachable -> serve guidance.
+    const timeoutCopy = describeTailscaleConnectFailure(onlinePeer, {
+      ok: false,
+      error: "连接失败：The operation was aborted due to timeout",
+      error_kind: "timeout",
+    });
+    assert.match(timeoutCopy, /yuqi 在线，但 Conflux 未暴露到 Tailscale/);
+    assert.match(timeoutCopy, /tailscale serve/);
+    assert.doesNotMatch(timeoutCopy, /请确认对方已启动 Conflux/);
+    // A refused port is the same not-exposed story.
+    assert.match(
+      describeTailscaleConnectFailure(onlinePeer, {
+        ok: false,
+        error: "连接失败：ECONNREFUSED",
+        error_kind: "refused",
+      }),
+      /未暴露到 Tailscale/,
+    );
+    // 401/403: the node IS reachable — the shared secret is the actual fact.
+    const authCopy = describeTailscaleConnectFailure(onlinePeer, {
+      ok: false,
+      status: 403,
+      error: "节点可达，但联邦密钥校验失败（403）",
+      error_kind: "auth",
+    });
+    assert.match(authCopy, /yuqi 可达，但联邦密钥校验未通过/);
+    assert.doesNotMatch(authCopy, /未暴露/);
+    // Offline peer: never framed as a connectability problem.
+    assert.match(
+      describeTailscaleConnectFailure({ ...onlinePeer, online: false }, { ok: false }),
+      /yuqi 不在线/,
+    );
+    // Other HTTP verdicts keep the raw diagnostic without inventing a cause.
+    assert.match(
+      describeTailscaleConnectFailure(onlinePeer, {
+        ok: false,
+        status: 502,
+        error: "节点返回 HTTP 502",
+        error_kind: "http",
+      }),
+      /无法连接 yuqi（节点返回 HTTP 502）/,
+    );
   });
 
   it("recovers cleanly to this machine when a persisted remote node disappears", async () => {

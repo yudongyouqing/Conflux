@@ -225,6 +225,13 @@ export class FederationAggregator {
     }));
   }
 
+  // Hostname -> Conflux base URL the peer prober actually reached. Lets
+  // /system/network annotate Tailscale peers with honest conflux_detected
+  // state instead of always defaulting to "not detected".
+  tailnetConfluxUrls(): Map<string, string> {
+    return this.prober?.knownUrlByHost() ?? new Map<string, string>();
+  }
+
   private secret(): string {
     return getFederationSettings(this.db).federation_secret;
   }

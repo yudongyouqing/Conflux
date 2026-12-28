@@ -26,6 +26,13 @@ import {
   toWireFederationSettings,
 } from "../../core/federation/types.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
+import {
+  classifyPeerProbeError,
+  peerProbeTimeoutMs,
+  rankPeerProbeErrorKind,
+  tailnetProbeCandidates,
+  type PeerProbeErrorKind,
+} from "../../core/federation/peer-prober.js";
 import { logger } from "../../log.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
@@ -530,64 +537,126 @@ export function registerFederationRoutes(
     return reply.send({ ok: true });
   });
 
-  app.post<{ Body: { base_url?: string } }>("/federation/nodes/test", async (req, reply) => {
+  app.post<{
+    Body: { base_url?: string; tailscale_ip?: string; dns_name?: string; port?: number };
+  }>("/federation/nodes/test", async (req, reply) => {
     const denied = rejectNonLoopback(req, reply, "仅允许本机测试联邦连通性");
     if (denied) return denied;
-    const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "");
-    if (!baseUrl || !assertPrivatePeerUrl(baseUrl)) {
+    const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "") ?? "";
+    const tailscaleIp = req.body?.tailscale_ip?.trim() ?? "";
+    const dnsName = req.body?.dns_name?.trim().replace(/\.+$/, "") ?? "";
+    const rawPort = req.body?.port;
+    const port =
+      typeof rawPort === "number" && Number.isFinite(rawPort) && rawPort > 0 && rawPort < 65536
+        ? Math.floor(rawPort)
+        : ctx.port;
+    // A Tailscale peer gets probed on both shapes: direct tailnet IP:port and
+    // the peer's Tailscale Serve HTTPS URL (443) when a MagicDNS name exists.
+    const candidates = tailnetProbeCandidates({
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(tailscaleIp ? { tailscaleIp } : {}),
+      ...(dnsName ? { dnsName } : {}),
+      port,
+    });
+    if (!candidates.length || !candidates.every((url) => assertPrivatePeerUrl(url))) {
       return reply.code(400).send({
         code: "BAD_REQUEST",
-        message: "base_url 仅允许本机 / 内网 / Tailscale 网段的 http(s) 地址",
+        message: "目标仅允许本机 / 内网 / Tailscale 网段的 http(s) 地址",
       });
     }
-    const startedAt = performance.now();
-    try {
-      const secret = getFederationSettings(db).federation_secret;
-      const res = await fetch(`${baseUrl}/api/federation/info`, {
-        signal: AbortSignal.timeout(3000),
-        redirect: "error",
-        headers: {
-          Accept: "application/json",
-          ...(secret ? { "X-Conflux-Federation-Secret": secret } : {}),
-        },
-      });
-      const rttMs = Math.round(performance.now() - startedAt);
-      if (!res.ok) {
-        const secretMismatch = res.status === 403;
-        return reply.send({
-          ok: false,
-          secret_valid: !secretMismatch,
-          rtt_ms: rttMs,
-          status: res.status,
-          error: secretMismatch
-            ? "节点可达，但联邦密钥校验失败（403）"
-            : `节点返回 HTTP ${res.status}`,
-        });
-      }
-      const info = (await res.json()) as {
+    const secret = getFederationSettings(db).federation_secret;
+    interface ProbeAttempt {
+      baseUrl: string;
+      rttMs: number;
+      status: number | null;
+      kind: PeerProbeErrorKind | null;
+      message: string;
+      info: {
         node_id?: string;
         hostname?: string;
         version?: string;
         active_threads?: number;
-      };
+      } | null;
+    }
+    const probeOne = async (candidateUrl: string): Promise<ProbeAttempt> => {
+      const startedAt = performance.now();
+      try {
+        const res = await fetch(`${candidateUrl}/api/federation/info`, {
+          signal: AbortSignal.timeout(peerProbeTimeoutMs()),
+          redirect: "error",
+          headers: {
+            Accept: "application/json",
+            ...(secret ? { "X-Conflux-Federation-Secret": secret } : {}),
+          },
+        });
+        const rttMs = Math.round(performance.now() - startedAt);
+        if (!res.ok) {
+          const kind: PeerProbeErrorKind =
+            res.status === 401 || res.status === 403 ? "auth" : "http";
+          return {
+            baseUrl: candidateUrl,
+            rttMs,
+            status: res.status,
+            kind,
+            message:
+              res.status === 403
+                ? "节点可达，但联邦密钥校验失败（403）"
+                : res.status === 401
+                  ? "节点可达，但拒绝访问（401），请确认双方已配置相同的联邦密钥"
+                  : `节点返回 HTTP ${res.status}`,
+            info: null,
+          };
+        }
+        return {
+          baseUrl: candidateUrl,
+          rttMs,
+          status: res.status,
+          kind: null,
+          message: "",
+          info: (await res.json()) as ProbeAttempt["info"],
+        };
+      } catch (err) {
+        return {
+          baseUrl: candidateUrl,
+          rttMs: Math.round(performance.now() - startedAt),
+          status: null,
+          kind: classifyPeerProbeError(err),
+          message: `连接失败：${err instanceof Error ? err.message : String(err)}`,
+          info: null,
+        };
+      }
+    };
+    const startedAt = performance.now();
+    const attempts = await Promise.all(candidates.map((url) => probeOne(url)));
+    const winner = attempts.find((attempt) => attempt.info !== null);
+    if (winner) {
       return reply.send({
         ok: true,
         secret_valid: true,
-        rtt_ms: rttMs,
-        status: res.status,
-        node_id: typeof info.node_id === "string" ? info.node_id : null,
-        hostname: typeof info.hostname === "string" ? info.hostname : null,
-        version: typeof info.version === "string" ? info.version : null,
-        active_threads: typeof info.active_threads === "number" ? info.active_threads : null,
-      });
-    } catch (err) {
-      return reply.send({
-        ok: false,
-        secret_valid: null,
-        rtt_ms: Math.round(performance.now() - startedAt),
-        status: null,
-        error: `连接失败：${err instanceof Error ? err.message : String(err)}`,
+        rtt_ms: winner.rttMs,
+        status: winner.status,
+        base_url: winner.baseUrl,
+        node_id: typeof winner.info?.node_id === "string" ? winner.info.node_id : null,
+        hostname: typeof winner.info?.hostname === "string" ? winner.info.hostname : null,
+        version: typeof winner.info?.version === "string" ? winner.info.version : null,
+        active_threads:
+          typeof winner.info?.active_threads === "number" ? winner.info.active_threads : null,
       });
     }
+    // All candidates failed: surface the most actionable verdict (an HTTP
+    // answer outranks a bare timeout / refusal) instead of the last error.
+    const best = attempts.reduce((a, b) =>
+      rankPeerProbeErrorKind(b.kind ?? "network") < rankPeerProbeErrorKind(a.kind ?? "network")
+        ? b
+        : a,
+    );
+    return reply.send({
+      ok: false,
+      secret_valid: best.status !== null ? best.kind !== "auth" : null,
+      rtt_ms: Math.round(performance.now() - startedAt),
+      status: best.status,
+      error: best.message,
+      error_kind: best.kind ?? "network",
+    });
   });
 }

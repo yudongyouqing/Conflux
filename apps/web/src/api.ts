@@ -272,12 +272,23 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   refreshFederationDiscovery: () => request<{ ok: boolean }>("/federation/refresh", { method: "POST" }),
-  testFederationNode: (baseUrl: string) =>
+  testFederationNode: (
+    target:
+      | string
+      | {
+          base_url?: string;
+          tailscale_ip?: string;
+          dns_name?: string | null;
+          port?: number;
+        },
+  ) =>
     request<{
       ok: boolean;
       secret_valid: boolean | null;
       rtt_ms: number;
       status: number | null;
+      base_url?: string | null;
+      error_kind?: string | null;
       error?: string;
       node_id?: string | null;
       hostname?: string | null;
@@ -285,7 +296,16 @@ export const api = {
       active_threads?: number | null;
     }>("/federation/nodes/test", {
       method: "POST",
-      body: JSON.stringify({ base_url: baseUrl }),
+      body: JSON.stringify(
+        typeof target === "string"
+          ? { base_url: target }
+          : {
+              ...(target.base_url !== undefined ? { base_url: target.base_url } : {}),
+              ...(target.tailscale_ip ? { tailscale_ip: target.tailscale_ip } : {}),
+              ...(target.dns_name ? { dns_name: target.dns_name } : {}),
+              ...(target.port ? { port: target.port } : {}),
+            },
+      ),
     }),
   probeRuntimes: (refresh = false) =>
     request<{ runtimes: CliProbeEntry[] }>(`/runtimes/probe${refresh ? "?refresh=1" : ""}`),
