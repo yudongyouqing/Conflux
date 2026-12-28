@@ -24,6 +24,7 @@ import {
   type SlashCommandItem,
   type ThreadApproval,
   type ThreadCheckpoint,
+  type ThreadDetailResponse,
   type ThreadEvent,
   type ThreadRewindFilesResponse,
   type ThreadWorkspaceMode,
@@ -148,9 +149,32 @@ function isStreamChunk(payload: Record<string, unknown>): boolean {
   return typeof payload.delta === "string" && typeof payload.text !== "string";
 }
 
+const SILENT_SETUP_STATUS_PHASES = new Set([
+  "setup_updated",
+  "model_switched",
+  "thinking_updated",
+  "flag_settings_applied",
+  "skills_reloaded",
+  "worktree_promoted",
+  "worktree_cleaned",
+]);
+
+function isSilentSetupStatusEvent(ev: ThreadEvent): boolean {
+  if (ev.type !== "status") return false;
+  const phase = typeof ev.payload.phase === "string" ? ev.payload.phase : "";
+  if (!SILENT_SETUP_STATUS_PHASES.has(phase)) return false;
+  return (
+    typeof ev.payload.text !== "string" &&
+    typeof ev.payload.message !== "string" &&
+    typeof ev.payload.status !== "string" &&
+    ev.payload.structuredOutput == null
+  );
+}
+
 function buildTimeline(events: ThreadEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   for (const ev of events) {
+    if (isSilentSetupStatusEvent(ev)) continue;
     if (ev.type === "text" || ev.type === "thinking") {
       const chunk =
         typeof ev.payload.text === "string"
@@ -2901,6 +2925,9 @@ export function AgentWorkbench({
     setActionError(null);
     try {
       const res = await api.updateThreadSetup(thread.id, patch);
+      qc.setQueryData<ThreadDetailResponse>(["thread", thread.id], (prev) =>
+        prev ? { ...prev, thread: res.thread } : prev,
+      );
       setActionNotice(
         patch.workspace_mode === "worktree"
           ? `已切换为 Worktree（分支 ${res.thread.worktree_branch ?? "自动生成"}）`

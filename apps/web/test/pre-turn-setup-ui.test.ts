@@ -204,6 +204,118 @@ describe("pre-first-turn runtime & workspace mode switching", () => {
     );
   });
 
+  it("stays visible across repeated round-trip switches even after setup_updated and model_switched events are recorded", async () => {
+    let currentThread = makeThread({ runtime: "claude", state: "idle", live: true });
+    let seq = 0;
+    const events: Array<Record<string, unknown>> = [
+      {
+        seq: ++seq,
+        thread_id: currentThread.id,
+        run_id: null,
+        type: "status",
+        payload: { phase: "model_switched", model: "claude-opus-4-6", hotSwitched: true },
+        created_at: "2026-11-24T00:00:00Z",
+      },
+    ];
+    const setupCalls: Array<Record<string, unknown>> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(`/threads/${currentThread.id}`)) {
+        const detail: ThreadDetailResponse = {
+          thread: currentThread,
+          runs: [],
+          pending_approvals: [],
+          checkpoints: [],
+          queued_run_ids: [],
+        };
+        return new Response(JSON.stringify(detail), { status: 200 });
+      }
+      if (url.includes(`/threads/${currentThread.id}/events`)) {
+        return new Response(JSON.stringify({ events: [...events] }), { status: 200 });
+      }
+      if (url.endsWith(`/threads/${currentThread.id}/setup`) && init?.method === "PATCH") {
+        const patch = JSON.parse(String(init.body)) as {
+          runtime?: AgentThread["runtime"];
+          workspace_mode?: "direct" | "worktree";
+        };
+        setupCalls.push(patch);
+        currentThread = {
+          ...currentThread,
+          state: "stopped",
+          live: false,
+          provider_thread_id: null,
+          ...(patch.runtime ? { runtime: patch.runtime, model: null } : {}),
+          ...(patch.workspace_mode === "worktree"
+            ? { worktree_path: "/repo/.worktrees/wt-1", worktree_branch: "wt-1" }
+            : patch.workspace_mode === "direct"
+              ? { worktree_path: null, worktree_branch: null }
+              : {}),
+        };
+        events.push({
+          seq: ++seq,
+          thread_id: currentThread.id,
+          run_id: null,
+          type: "status",
+          payload: {
+            phase: "setup_updated",
+            ...(patch.runtime ? { runtime: patch.runtime } : {}),
+            ...(patch.workspace_mode ? { workspace_mode: patch.workspace_mode } : {}),
+          },
+          created_at: "2026-11-24T00:00:01Z",
+        });
+        return new Response(JSON.stringify({ thread: currentThread }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(AgentWorkbench, {
+          threadId: currentThread.id,
+          cliProbes: PROBES,
+          allThreads: [currentThread],
+          onResolveApproval: () => {},
+          onSelectThread: () => {},
+          forkModalOpen: false,
+          onSetForkModalOpen: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => assert.ok(view.getByTestId("pre-turn-setup")));
+    assert.equal(view.getByTestId("pre-turn-runtime-claude").getAttribute("aria-pressed"), "true");
+
+    // Switch Claude -> Codex
+    fireEvent.click(view.getByTestId("pre-turn-runtime-codex"));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("pre-turn-runtime-codex").getAttribute("aria-pressed"), "true"),
+    );
+    assert.ok(view.getByTestId("pre-turn-setup"), "switcher must remain visible after setup_updated event");
+
+    // Switch right back Codex -> Claude
+    fireEvent.click(view.getByTestId("pre-turn-runtime-claude"));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("pre-turn-runtime-claude").getAttribute("aria-pressed"), "true"),
+    );
+
+    // Switch direct -> worktree -> direct
+    fireEvent.click(view.getByTestId("pre-turn-mode-worktree"));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("pre-turn-mode-worktree").getAttribute("aria-pressed"), "true"),
+    );
+    fireEvent.click(view.getByTestId("pre-turn-mode-direct"));
+    await waitFor(() =>
+      assert.equal(view.getByTestId("pre-turn-mode-direct").getAttribute("aria-pressed"), "true"),
+    );
+
+    assert.deepEqual(setupCalls, [
+      { runtime: "codex" },
+      { runtime: "claude" },
+      { workspace_mode: "worktree" },
+      { workspace_mode: "direct" },
+    ]);
+  });
+
   it("hides the pills once the session has runs or history", async () => {
     const thread = makeThread({ state: "stopped", live: false });
     const detail: ThreadDetailResponse = {
