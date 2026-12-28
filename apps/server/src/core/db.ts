@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 39;
+export const SCHEMA_VERSION = 40;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -499,6 +499,13 @@ CREATE TABLE IF NOT EXISTS plugin_settings (
   is_secret  INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (plugin_id, key)
+);
+
+-- 卸载的预装外观包：只记录标记，禁止后续扫描时自动重新落盘；
+-- 插件市场里的恢复安装会清掉该标记并重新物化。
+CREATE TABLE IF NOT EXISTS preinstalled_uninstalls (
+  plugin_id      TEXT PRIMARY KEY,
+  uninstalled_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tool_policies (

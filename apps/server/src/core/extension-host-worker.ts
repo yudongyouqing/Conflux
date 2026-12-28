@@ -5,6 +5,9 @@ import type {
   HookEventParams,
   PluginActivateParams,
   PluginActivateResult,
+  RuntimeAppearanceBackdropInput,
+  RuntimeAppearanceSkinInput,
+  RuntimeAppearanceThemeInput,
   SdkHttpFetchParams,
   SdkHttpFetchResult,
   SdkLogParams,
@@ -20,6 +23,7 @@ import type {
   ViewRenderResult,
 } from "./extension-host-protocol.js";
 import { RpcPeer } from "./extension-host-protocol.js";
+import { validateThemeKit } from "@conflux/shared";
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const HTTP_FETCH_TIMEOUT_MS = 60_000;
@@ -65,7 +69,183 @@ interface ActivePluginRecord {
   commands: Map<string, WorkerCommand>;
   views: Map<string, WorkerView>;
   hooks: Map<string, Set<WorkerHookHandler>>;
+  appearance: {
+    themes: Map<string, RuntimeAppearanceThemeInput>;
+    skins: Map<string, RuntimeAppearanceSkinInput>;
+    backdrops: Map<string, RuntimeAppearanceBackdropInput>;
+  };
   deactivate?: () => void | Promise<void>;
+}
+
+const APPEARANCE_ITEM_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+// 运行时外观注册的 worker 侧校验：主题色板过套件契约、皮肤 style 过标识符规则，
+// 背景 asset 过扩展名白名单 + mime 一致性；css 超过字节上限的注册被拒绝。
+function sanitizeAppearanceTheme(
+  pluginId: string,
+  raw: unknown,
+): RuntimeAppearanceThemeInput | null {
+  if (!raw || typeof raw !== "object") {
+    logToHost(pluginId, "warn", "appearance.registerTheme 参数必须是对象");
+    return null;
+  }
+  const src = raw as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!APPEARANCE_ITEM_ID_RE.test(id)) {
+    logToHost(pluginId, "warn", `appearance.registerTheme id 非法：${String(src.id ?? null)}`);
+    return null;
+  }
+  if (typeof src.label !== "string" || !src.label.trim()) {
+    logToHost(pluginId, "warn", `appearance.registerTheme ${id} 缺少 label`);
+    return null;
+  }
+  if (src.appearance !== "dark" && src.appearance !== "light") {
+    logToHost(pluginId, "warn", `appearance.registerTheme ${id} 的 appearance 必须是 dark 或 light`);
+    return null;
+  }
+  const kit = validateThemeKit(src.colors);
+  if (!kit.ok) {
+    logToHost(pluginId, "warn", `appearance.registerTheme ${id} 的 colors 不符合主题套件契约`);
+    return null;
+  }
+  let css: string | null = null;
+  if (typeof src.css === "string" && src.css.length > 0) {
+    css = src.css.length <= 128 * 1024 ? src.css : null;
+  }
+  if (typeof src.css === "string" && src.css.length > 0 && css === null) {
+    logToHost(pluginId, "warn", `appearance.registerTheme ${id} 的 css 超过 128 KB 上限`);
+  }
+  return {
+    id,
+    label: src.label.trim(),
+    appearance: src.appearance,
+    colors: src.colors as Record<string, unknown>,
+    css,
+  };
+}
+
+function sanitizeAppearanceSkin(
+  pluginId: string,
+  raw: unknown,
+): RuntimeAppearanceSkinInput | null {
+  if (!raw || typeof raw !== "object") {
+    logToHost(pluginId, "warn", "appearance.registerSkin 参数必须是对象");
+    return null;
+  }
+  const src = raw as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!APPEARANCE_ITEM_ID_RE.test(id)) {
+    logToHost(pluginId, "warn", `appearance.registerSkin id 非法：${String(src.id ?? null)}`);
+    return null;
+  }
+  if (typeof src.label !== "string" || !src.label.trim()) {
+    logToHost(pluginId, "warn", `appearance.registerSkin ${id} 缺少 label`);
+    return null;
+  }
+  const style = typeof src.style === "string" ? src.style.trim() : "";
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(style)) {
+    logToHost(pluginId, "warn", `appearance.registerSkin ${id} 的 style 必须是小写字母开头的短横线标识符`);
+    return null;
+  }
+  if (
+    src.bubbleRadius !== undefined &&
+    src.bubbleRadius !== "sharp" &&
+    src.bubbleRadius !== "default" &&
+    src.bubbleRadius !== "round"
+  ) {
+    logToHost(pluginId, "warn", `appearance.registerSkin ${id} 的 bubbleRadius 必须是 sharp/default/round`);
+    return null;
+  }
+  let css: string | null = null;
+  if (typeof src.css === "string" && src.css.length > 0) {
+    css = src.css.length <= 128 * 1024 ? src.css : null;
+  }
+  if (typeof src.css === "string" && src.css.length > 0 && css === null) {
+    logToHost(pluginId, "warn", `appearance.registerSkin ${id} 的 css 超过 128 KB 上限`);
+  }
+  return {
+    id,
+    label: src.label.trim(),
+    style,
+    ...(src.bubbleRadius !== undefined ? { bubbleRadius: src.bubbleRadius } : {}),
+    css,
+  };
+}
+
+const BACKDROP_ASSET_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "svg", "mp4", "webm"]);
+
+function sanitizeAppearanceBackdrop(
+  pluginId: string,
+  raw: unknown,
+): RuntimeAppearanceBackdropInput | null {
+  if (!raw || typeof raw !== "object") {
+    logToHost(pluginId, "warn", "appearance.registerBackdrop 参数必须是对象");
+    return null;
+  }
+  const src = raw as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!APPEARANCE_ITEM_ID_RE.test(id)) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop id 非法：${String(src.id ?? null)}`);
+    return null;
+  }
+  if (typeof src.label !== "string" || !src.label.trim()) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 缺少 label`);
+    return null;
+  }
+  const asset = typeof src.asset === "string" ? src.asset.trim() : "";
+  const relative =
+    asset &&
+    !asset.startsWith("/") &&
+    !asset.startsWith("\\") &&
+    !/^[a-zA-Z]:[\\/]/.test(asset) &&
+    asset.split(/[\\/]+/).every((seg) => seg !== "" && seg !== "." && seg !== "..");
+  if (!relative) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 asset 必须是插件目录内的安全相对路径`);
+    return null;
+  }
+  const ext = asset.slice(asset.lastIndexOf(".") + 1).toLowerCase();
+  if (!BACKDROP_ASSET_EXTS.has(ext)) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 asset 扩展名不在白名单内`);
+    return null;
+  }
+  if (src.kind !== "image" && src.kind !== "video") {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 kind 必须是 image 或 video`);
+    return null;
+  }
+  if (typeof src.mime !== "string" || !src.mime.trim()) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 缺少 mime`);
+    return null;
+  }
+  if (src.fit !== undefined && src.fit !== "cover" && src.fit !== "contain") {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 fit 必须是 cover 或 contain`);
+    return null;
+  }
+  if (
+    (src.scrimOpacity !== undefined && src.scrimOpacity !== null &&
+      (typeof src.scrimOpacity !== "number" || !Number.isFinite(src.scrimOpacity))) ||
+    (typeof src.scrimOpacity === "number" && (src.scrimOpacity < 0 || src.scrimOpacity > 90))
+  ) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 scrimOpacity 必须是 0-90`);
+    return null;
+  }
+  if (
+    (src.mediaBlur !== undefined && src.mediaBlur !== null &&
+      (typeof src.mediaBlur !== "number" || !Number.isFinite(src.mediaBlur))) ||
+    (typeof src.mediaBlur === "number" && (src.mediaBlur < 0 || src.mediaBlur > 16))
+  ) {
+    logToHost(pluginId, "warn", `appearance.registerBackdrop ${id} 的 mediaBlur 必须是 0-16`);
+    return null;
+  }
+  return {
+    id,
+    label: src.label.trim(),
+    asset,
+    kind: src.kind,
+    mime: src.mime.trim(),
+    ...(src.fit !== undefined && src.fit !== null ? { fit: src.fit } : {}),
+    ...(typeof src.scrimOpacity === "number" ? { scrimOpacity: src.scrimOpacity } : {}),
+    ...(typeof src.mediaBlur === "number" ? { mediaBlur: src.mediaBlur } : {}),
+  };
 }
 
 const activePlugins = new Map<string, ActivePluginRecord>();
@@ -204,6 +384,40 @@ function buildPluginContext(pluginId: string, invocationWorkdir: string | null =
         record.hooks.set(eventType, set);
       },
     },
+    // 外观扩展点：activate() 里注册主题套件 / 会话皮肤 / 背景资源，
+    // 注册值先过 worker 侧校验（套件契约 / 标识符 / 扩展名白名单），宿主侧再核权限。
+    appearance: {
+      registerTheme: (theme: unknown): void => {
+        const clean = sanitizeAppearanceTheme(pluginId, theme);
+        if (!clean) return;
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `appearance.registerTheme 在插件激活之外被调用：${clean.id}`);
+          return;
+        }
+        record.appearance.themes.set(clean.id, clean);
+      },
+      registerSkin: (skin: unknown): void => {
+        const clean = sanitizeAppearanceSkin(pluginId, skin);
+        if (!clean) return;
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `appearance.registerSkin 在插件激活之外被调用：${clean.id}`);
+          return;
+        }
+        record.appearance.skins.set(clean.id, clean);
+      },
+      registerBackdrop: (backdrop: unknown): void => {
+        const clean = sanitizeAppearanceBackdrop(pluginId, backdrop);
+        if (!clean) return;
+        const record = activePlugins.get(pluginId);
+        if (!record) {
+          logToHost(pluginId, "warn", `appearance.registerBackdrop 在插件激活之外被调用：${clean.id}`);
+          return;
+        }
+        record.appearance.backdrops.set(clean.id, clean);
+      },
+    },
   };
 }
 
@@ -256,6 +470,7 @@ async function handleHostRequest(
       commands: new Map(),
       views: new Map(),
       hooks: new Map(),
+      appearance: { themes: new Map(), skins: new Map(), backdrops: new Map() },
       ...(typeof definition.deactivate === "function" ? { deactivate: definition.deactivate } : {}),
     });
     if (typeof definition.activate === "function") {
@@ -266,7 +481,19 @@ async function handleHostRequest(
         throw err;
       }
     }
-    const result: PluginActivateResult = { registeredTools: [...tools.keys()] };
+    // activate() 里经 ctx.appearance.register* 注册的外观贡献随激活结果上报宿主。
+    const record = activePlugins.get(p.pluginId);
+    const appearance = record
+      ? {
+          themes: [...record.appearance.themes.values()],
+          skins: [...record.appearance.skins.values()],
+          backdrops: [...record.appearance.backdrops.values()],
+        }
+      : undefined;
+    const result: PluginActivateResult = {
+      registeredTools: [...tools.keys()],
+      ...(appearance ? { appearance } : {}),
+    };
     return result;
   }
 

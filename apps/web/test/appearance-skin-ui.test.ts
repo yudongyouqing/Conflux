@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { BackdropMediaEntry, WorkspaceAppearanceConfig } from "@conflux/shared";
+import type {
+  BackdropMediaEntry,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
+  WorkspaceAppearanceConfig,
+} from "@conflux/shared";
 
 const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
   url: "http://localhost:3120/",
@@ -27,7 +32,11 @@ g.IS_REACT_ACT_ENVIRONMENT = true;
 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const {
+  applyPluginBackdrop,
+  applyPluginSkin,
   applyWorkspaceAppearance,
+  clearActivePluginSkin,
+  clearBackdropMedia,
   DEFAULT_WORKSPACE_APPEARANCE,
   loadWorkspaceAppearance,
   normalizeWorkspaceAppearance,
@@ -204,11 +213,53 @@ describe("WorkspaceBackdrop performance & playback guards", () => {
     });
   });
 });
+const SKIN_CATALOG: ResolvedPluginSkin[] = [
+  {
+    id: "conflux.skin-pack:glass",
+    skin_id: "glass",
+    plugin_id: "conflux.skin-pack",
+    plugin_scope: "global",
+    label: "磨砂玻璃",
+    style: "glass",
+    bubble_radius: null,
+    css: null,
+    css_issues: [],
+  },
+  {
+    id: "conflux.skin-pack:soft",
+    skin_id: "soft",
+    plugin_id: "conflux.skin-pack",
+    plugin_scope: "global",
+    label: "柔和圆润",
+    style: "soft",
+    bubble_radius: "round",
+    css: null,
+    css_issues: [],
+  },
+];
+
+const BACKDROP_CATALOG: ResolvedPluginBackdrop[] = [
+  {
+    id: "conflux.backdrop-pack:dawn",
+    backdrop_id: "dawn",
+    plugin_id: "conflux.backdrop-pack",
+    plugin_scope: "global",
+    label: "黎明",
+    kind: "image",
+    mime: "image/svg+xml",
+    asset_url: "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+    fit: "cover",
+    scrim_opacity: 62,
+    media_blur: 0,
+  },
+];
 
 describe("SettingsView appearance skin & backdrop UI", () => {
-  it("switches skins, uploads & applies video backdrop, tunes sliders, deletes media, and resets in Safe Mode", async () => {
+  it("switches catalog skins (with radius presets), applies plugin backdrops, uploads video media, deletes media, and resets in Safe Mode", async () => {
     const items: BackdropMediaEntry[] = [];
     let safeResetCalled = 0;
+    const appliedSkins: Array<ResolvedPluginSkin | null> = [];
+    const appliedBackdrops: Array<ResolvedPluginBackdrop | null> = [];
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -262,6 +313,20 @@ describe("SettingsView appearance skin & backdrop UI", () => {
         React.createElement(SettingsView, {
           cliProbes: [],
           onSelectTheme: () => {},
+          pluginSkins: SKIN_CATALOG,
+          pluginBackdrops: BACKDROP_CATALOG,
+          activePluginSkinId: null,
+          onSelectPluginSkin: (skin) => {
+            appliedSkins.push(skin);
+            if (skin) applyPluginSkin(skin);
+            else clearActivePluginSkin();
+          },
+          onApplyPluginBackdrop: (backdrop) => {
+            appliedBackdrops.push(backdrop);
+            if (backdrop) applyPluginBackdrop(backdrop);
+            else clearBackdropMedia();
+          },
+          onOpenPluginMarket: () => {},
           onResetThemeSafeMode: () => {
             safeResetCalled += 1;
             resetThemeSafeMode();
@@ -270,13 +335,38 @@ describe("SettingsView appearance skin & backdrop UI", () => {
       ),
     );
 
-    // 1. Switch skin preset and bubble radius
+    // 1. 插件皮肤：默认与皮肤包贡献的皮肤（磨砂玻璃 / 柔和圆润）。
+    fireEvent.click(view.getByTestId("skin-style-default"));
+    assert.equal(dom.window.document.documentElement.dataset.cfxSkin, undefined);
     fireEvent.click(view.getByTestId("skin-style-glass"));
+    await waitFor(() => {
+      assert.equal(dom.window.document.documentElement.dataset.cfxSkin, "glass");
+    });
+    assert.equal(appliedSkins.at(-1)?.skin_id, "glass");
+
+    // 带圆角预设的皮肤：柔和圆润自带「圆润」气泡预设。
+    fireEvent.click(view.getByTestId("skin-style-soft"));
+    await waitFor(() => {
+      assert.equal(dom.window.document.documentElement.dataset.cfxSkin, "soft");
+      assert.equal(dom.window.document.documentElement.dataset.cfxRadius, "round");
+    });
+
+    // 圆角仍可独立调整。
     fireEvent.click(view.getByTestId("skin-radius-sharp"));
-    assert.equal(dom.window.document.documentElement.dataset.cfxSkin, "glass");
     assert.equal(dom.window.document.documentElement.dataset.cfxRadius, "sharp");
 
-    // 2. Upload video backdrop
+    // 2. 插件背景（预装背景包）：点击即成为当前背景，走 /plugins 资产路由。
+    fireEvent.click(view.getByTestId("plugin-backdrop-item-dawn"));
+    await waitFor(() => {
+      assert.equal(
+        loadWorkspaceAppearance().mediaUrl,
+        "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+      );
+    });
+    assert.equal(dom.window.document.documentElement.dataset.cfxBackdrop, "active");
+    assert.equal(appliedBackdrops.at(-1)?.backdrop_id, "dawn");
+
+    // 3. Upload video backdrop（本地上传与插件背景互不干扰）。
     const uploadInput = view.getByTestId("backdrop-upload-input") as HTMLInputElement;
     const fakeMp4 = new dom.window.File([new Uint8Array(32)], "neon-rain.mp4", { type: "video/mp4" });
     fireEvent.change(uploadInput, { target: { files: [fakeMp4] } });
@@ -287,7 +377,7 @@ describe("SettingsView appearance skin & backdrop UI", () => {
     });
     assert.equal(dom.window.document.documentElement.dataset.cfxBackdrop, "active");
 
-    // 3. Tune sliders & video power switches
+    // 4. Tune sliders & video power switches
     fireEvent.change(view.getByTestId("backdrop-scrim-slider"), { target: { value: "36" } });
     fireEvent.change(view.getByTestId("backdrop-blur-slider"), { target: { value: "8" } });
     fireEvent.click(view.getByTestId("backdrop-low-power-toggle"));
@@ -295,7 +385,7 @@ describe("SettingsView appearance skin & backdrop UI", () => {
     assert.equal(dom.window.document.documentElement.style.getPropertyValue("--cfx-media-blur"), "8px");
     assert.equal(loadWorkspaceAppearance().lowPowerStatic, true);
 
-    // 4. Deleting active media clears the backdrop cleanly
+    // 5. Deleting active media clears the backdrop cleanly
     fireEvent.click(view.getByTestId("backdrop-media-delete-vid12345.mp4"));
     await waitFor(() => {
       assert.ok(view.queryByTestId("backdrop-media-item-vid12345.mp4") === null);
@@ -303,10 +393,61 @@ describe("SettingsView appearance skin & backdrop UI", () => {
     });
     assert.equal(dom.window.document.documentElement.dataset.cfxBackdrop, undefined);
 
-    // 5. Safe Mode Reset restores skin & radius back to defaults
+    // 6. Safe Mode Reset restores skin & radius back to defaults
     fireEvent.click(view.getByTestId("settings-theme-safe-mode-btn"));
     assert.equal(safeResetCalled, 1);
     assert.equal(dom.window.document.documentElement.dataset.cfxSkin, undefined);
     assert.equal(dom.window.document.documentElement.dataset.cfxRadius, undefined);
+  });
+
+  it("shows restrained empty hints with marketplace links when appearance packs are absent", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/settings")) {
+        return jsonRes({
+          settings: {
+            antigravity_path: null,
+            claude_path: null,
+            codex_path: null,
+            acp_path: null,
+            mica_path: null,
+          },
+        });
+      }
+      if (url.includes("/system/network")) {
+        return jsonRes({ hostname: "local", addresses: ["127.0.0.1"], preferred_ip: "127.0.0.1", port: 9527 });
+      }
+      if (url.includes("/federation/nodes")) {
+        return jsonRes({ nodes: [], settings: { manual_peers: [], auto_discovery: true, has_secret: false } });
+      }
+      if (url.includes("/mica/status")) {
+        return jsonRes({ available: false, running: false, panes: [] });
+      }
+      if (url.includes("/appearance/media")) {
+        return jsonRes({ items: [] });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(SettingsView, {
+          cliProbes: [],
+          onSelectTheme: () => {},
+          onOpenPluginMarket: () => {},
+        }),
+      ),
+    );
+
+    await waitFor(() => {
+      // 主题 / 皮肤 / 背景三处空态提示 + 一键打开插件市场。
+      assert.ok(view.getByTestId("theme-market-link"));
+      assert.ok(view.getByTestId("skin-market-link"));
+      assert.ok(view.getByTestId("backdrop-market-link"));
+      assert.ok(view.getByTestId("theme-preset-暗黑（默认）"), "基线默认主题始终可用");
+      assert.ok(view.getByTestId("skin-style-default"), "默认皮肤始终可用");
+    });
+    assert.equal(view.queryByTestId("plugin-backdrops-grid"), null);
   });
 });

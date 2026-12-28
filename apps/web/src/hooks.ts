@@ -493,6 +493,17 @@ export function usePluginInventory(enabled = true) {
   });
 }
 
+// 插件市场目录（预装外观包的安装状态与元信息），与插件目录联动失效。
+export function usePluginMarketplace(enabled = true) {
+  return useQuery({
+    queryKey: ["plugins-marketplace"],
+    queryFn: api.listPluginMarketplace,
+    enabled,
+    staleTime: 10_000,
+    retry: false,
+  });
+}
+
 // Masked settings view for one plugin (secret values never leave the server).
 export function usePluginSettings(pluginId: string | null) {
   return useQuery({

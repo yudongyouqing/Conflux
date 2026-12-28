@@ -6,11 +6,12 @@ import type {
   CliProbeEntry,
   DiscoveredProjectCandidate,
   Project,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
   ResolvedPluginTheme,
   RuntimeSettings,
   WorkspaceAppearanceConfig,
   WorkspaceBubbleRadius,
-  WorkspaceSkinStyle,
 } from "@conflux/shared";
 import {
   ArrowLeft,
@@ -95,9 +96,15 @@ interface SettingsViewProps {
   cliProbes: CliProbeEntry[];
   onSelectTheme: (themeName: string | null) => void;
   pluginThemes?: ResolvedPluginTheme[];
+  pluginSkins?: ResolvedPluginSkin[];
+  pluginBackdrops?: ResolvedPluginBackdrop[];
   activePluginThemeId?: string | null;
+  activePluginSkinId?: string | null;
   onSelectPluginTheme?: (theme: ResolvedPluginTheme | null) => void;
+  onSelectPluginSkin?: (skin: ResolvedPluginSkin | null) => void;
+  onApplyPluginBackdrop?: (backdrop: ResolvedPluginBackdrop | null) => void;
   onResetThemeSafeMode?: () => void;
+  onOpenPluginMarket?: () => void;
   localHostname?: string;
   projects?: Project[];
   onOpenImportModal?: (dirPath?: string | null) => void;
@@ -293,9 +300,15 @@ export function SettingsView({
   cliProbes,
   onSelectTheme,
   pluginThemes,
+  pluginSkins,
+  pluginBackdrops,
   activePluginThemeId = null,
+  activePluginSkinId = null,
   onSelectPluginTheme,
+  onSelectPluginSkin,
+  onApplyPluginBackdrop,
   onResetThemeSafeMode,
+  onOpenPluginMarket,
   localHostname,
   projects,
   onRefreshWorkspace,
@@ -1328,7 +1341,7 @@ export function SettingsView({
                 {TAB_LABELS.appearance}
               </h2>
               <div className="space-y-2.5">
-                <div className="text-xs font-semibold text-ink">内置主题</div>
+                <div className="text-xs font-semibold text-ink">主题</div>
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                   {BUILTIN_THEMES.map((t) => {
                     const selected = activeThemeName === t.name;
@@ -1411,7 +1424,103 @@ export function SettingsView({
                       </button>
                     );
                   })}
+                    {(pluginThemes ?? []).map((theme) => {
+                      const selected = activePluginThemeId === theme.id;
+                      const c = theme.colors;
+                      return (
+                        <button
+                          key={theme.id}
+                          type="button"
+                          data-testid={`plugin-theme-preset-${theme.theme_id}`}
+                          onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
+                          className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                            selected
+                              ? "cfx-tactile border-accent bg-elev"
+                              : "border-line bg-paper hover:border-line-strong"
+                          }`}
+                        >
+                          <div
+                            aria-hidden="true"
+                            className="flex h-14 overflow-hidden rounded-md border border-line"
+                            style={{ background: c.surface }}
+                          >
+                            <div
+                              className="flex w-3 flex-col items-center gap-1 pt-1.5"
+                              style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                            >
+                              <span
+                                className="h-1.5 w-1.5 rounded-sm"
+                                style={{ background: c.accent }}
+                              />
+                              <span
+                                className="h-1 w-1 rounded-full opacity-30"
+                                style={{ background: c.ink }}
+                              />
+                            </div>
+                            <div
+                              className="flex w-1/3 flex-col gap-1 p-1.5"
+                              style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                            >
+                              <span
+                                className="h-1 w-3/4 rounded-full opacity-45"
+                                style={{ background: c.ink }}
+                              />
+                              <span
+                                className="h-1 w-full rounded-full opacity-25"
+                                style={{ background: c.ink }}
+                              />
+                              <span
+                                className="h-1 w-2/3 rounded-full opacity-25"
+                                style={{ background: c.ink }}
+                              />
+                            </div>
+                            <div className="flex flex-1 flex-col justify-between p-1.5">
+                              <div className="space-y-1">
+                                <span
+                                  className="block h-1 w-1/2 rounded-full opacity-50"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="block h-1 w-5/6 rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <span
+                                className="h-1.5 w-6 self-end rounded-sm"
+                                style={{ background: c.accent }}
+                              />
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between gap-1 px-0.5">
+                            <span className="truncate text-xs font-medium text-ink">
+                              {theme.label}
+                            </span>
+                            {selected && (
+                              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                                <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                 </div>
+                {(pluginThemes ?? []).length === 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3.5 py-3 text-xs text-ink-faint">
+                    <span>主题包已卸载或被禁用，只剩默认基线</span>
+                    {onOpenPluginMarket && (
+                      <button
+                        type="button"
+                        data-testid="theme-market-link"
+                        onClick={onOpenPluginMarket}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                      >
+                        <Puzzle className="h-3 w-3" />
+                        打开主题包市场
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div data-testid="settings-custom-themes" className="space-y-2.5 border-t border-line pt-5">
@@ -1532,129 +1641,61 @@ export function SettingsView({
                 )}
               </div>
 
-              {pluginThemes && pluginThemes.length > 0 && (
-                <div data-testid="settings-plugin-themes" className="space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
-                    <Puzzle className="h-3.5 w-3.5 text-ink-muted" />
-                    插件主题
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {pluginThemes.map((theme) => {
-                      const selected = activePluginThemeId === theme.id;
-                      const c = theme.colors;
-                      return (
-                        <button
-                          key={theme.id}
-                          type="button"
-                          data-testid={`plugin-theme-preset-${theme.theme_id}`}
-                          onClick={() => onSelectPluginTheme?.(selected ? null : theme)}
-                          className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
-                            selected
-                              ? "cfx-tactile border-accent bg-elev"
-                              : "border-line bg-paper hover:border-line-strong"
-                          }`}
-                        >
-                          <div
-                            aria-hidden="true"
-                            className="flex h-14 overflow-hidden rounded-md border border-line"
-                            style={{ background: c.surface }}
-                          >
-                            <div
-                              className="flex w-3 flex-col items-center gap-1 pt-1.5"
-                              style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
-                            >
-                              <span
-                                className="h-1.5 w-1.5 rounded-sm"
-                                style={{ background: c.accent }}
-                              />
-                              <span
-                                className="h-1 w-1 rounded-full opacity-30"
-                                style={{ background: c.ink }}
-                              />
-                            </div>
-                            <div
-                              className="flex w-1/3 flex-col gap-1 p-1.5"
-                              style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
-                            >
-                              <span
-                                className="h-1 w-3/4 rounded-full opacity-45"
-                                style={{ background: c.ink }}
-                              />
-                              <span
-                                className="h-1 w-full rounded-full opacity-25"
-                                style={{ background: c.ink }}
-                              />
-                              <span
-                                className="h-1 w-2/3 rounded-full opacity-25"
-                                style={{ background: c.ink }}
-                              />
-                            </div>
-                            <div className="flex flex-1 flex-col justify-between p-1.5">
-                              <div className="space-y-1">
-                                <span
-                                  className="block h-1 w-1/2 rounded-full opacity-50"
-                                  style={{ background: c.ink }}
-                                />
-                                <span
-                                  className="block h-1 w-5/6 rounded-full opacity-25"
-                                  style={{ background: c.ink }}
-                                />
-                              </div>
-                              <span
-                                className="h-1.5 w-6 self-end rounded-sm"
-                                style={{ background: c.accent }}
-                              />
-                            </div>
-                          </div>
-                          <div className="flex items-center justify-between gap-1 px-0.5">
-                            <span className="truncate text-xs font-medium text-ink">
-                              {theme.label}
-                            </span>
-                            {selected && (
-                              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
-                                <Check className="h-2.5 w-2.5" strokeWidth={3} />
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
 
               <div data-testid="settings-skin-section" className="space-y-3 border-t border-line pt-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-ink">会话皮肤</span>
                   <div className="flex flex-wrap items-center gap-1">
-                    {(
-                      [
-                        ["default", "默认"],
-                        ["glass", "磨砂玻璃"],
-                        ["bordered", "细线卡片"],
-                        ["soft", "柔和圆润"],
-                      ] as Array<[WorkspaceSkinStyle, string]>
-                    ).map(([value, label]) => {
-                      const active = appearance.skinStyle === value;
+                    <button
+                      type="button"
+                      data-testid="skin-style-default"
+                      aria-pressed={activePluginSkinId === null}
+                      onClick={() => onSelectPluginSkin?.(null)}
+                      className={`h-7 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
+                        activePluginSkinId === null
+                          ? "border-accent bg-elev text-ink"
+                          : "border-transparent bg-tile text-ink-muted hover:text-ink"
+                      }`}
+                    >
+                      默认
+                    </button>
+                    {(pluginSkins ?? []).map((skin) => {
+                      const active = activePluginSkinId === skin.id;
                       return (
                         <button
-                          key={value}
+                          key={skin.id}
                           type="button"
-                          data-testid={`skin-style-${value}`}
+                          data-testid={`skin-style-${skin.style}`}
                           aria-pressed={active}
-                          onClick={() => updateAppearance({ skinStyle: value })}
+                          onClick={() => onSelectPluginSkin?.(skin)}
                           className={`h-7 rounded-md border px-2.5 text-2xs font-medium transition-colors ${
                             active
                               ? "border-accent bg-elev text-ink"
                               : "border-transparent bg-tile text-ink-muted hover:text-ink"
                           }`}
                         >
-                          {label}
+                          {skin.label}
                         </button>
                       );
                     })}
                   </div>
                 </div>
+                {(pluginSkins ?? []).length === 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3.5 py-3 text-xs text-ink-faint">
+                    <span>皮肤包已卸载或被禁用，只有默认皮肤可用</span>
+                    {onOpenPluginMarket && (
+                      <button
+                        type="button"
+                        data-testid="skin-market-link"
+                        onClick={onOpenPluginMarket}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                      >
+                        <Puzzle className="h-3 w-3" />
+                        打开插件市场
+                      </button>
+                    )}
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5">
                   <span className="text-xs text-ink-muted">消息与输入框圆角</span>
                   <div className="flex items-center gap-1">
@@ -1789,6 +1830,67 @@ export function SettingsView({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+
+                {(pluginBackdrops ?? []).length > 0 && (
+                  <div data-testid="plugin-backdrops-grid" className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                    {(pluginBackdrops ?? []).map((item) => {
+                      const selected = appearance.mediaId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`relative overflow-hidden rounded-lg border transition-colors ${
+                            selected ? "border-accent ring-1 ring-accent/40" : "border-line hover:border-line-strong"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`plugin-backdrop-item-${item.backdrop_id}`}
+                            onClick={() => onApplyPluginBackdrop?.(item)}
+                            className="block w-full text-left"
+                            title={item.label}
+                          >
+                            {item.kind === "image" ? (
+                              <img
+                                src={apiUrl(item.asset_url)}
+                                alt={item.label}
+                                loading="lazy"
+                                decoding="async"
+                                className="h-14 w-full object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-14 w-full flex-col items-center justify-center gap-1 bg-tile text-ink-muted">
+                                <Film className="h-4 w-4" />
+                                <span className="font-mono text-2xs uppercase">
+                                  {item.mime.split("/")[1] || "video"}
+                                </span>
+                              </div>
+                            )}
+                            <div className="truncate bg-paper/90 px-1.5 py-1 text-2xs text-ink-muted">
+                              {item.label}
+                            </div>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {(pluginBackdrops ?? []).length === 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3.5 py-3 text-xs text-ink-faint">
+                    <span>背景包已卸载或被禁用，仍可上传本地图片或视频</span>
+                    {onOpenPluginMarket && (
+                      <button
+                        type="button"
+                        data-testid="backdrop-market-link"
+                        onClick={onOpenPluginMarket}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                      >
+                        <Puzzle className="h-3 w-3" />
+                        打开插件市场
+                      </button>
+                    )}
                   </div>
                 )}
 

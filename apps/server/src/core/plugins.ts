@@ -14,6 +14,8 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import type {
   CreatePluginThemeRequest,
+  InstallPluginFromMarketplaceResponse,
+  PluginBackdropContribution,
   PluginCategory,
   PluginCommandContribution,
   PluginCommandInfo,
@@ -23,21 +25,42 @@ import type {
   PluginInventoryResponse,
   PluginKind,
   PluginManifest,
+  PluginMarketplaceResponse,
   PluginScope,
   PluginScopeSelection,
   PluginSettingDefinition,
+  PluginSkinContribution,
   PluginThemeContribution,
   PluginToolContribution,
   PluginValidationIssue,
   PluginViewContribution,
   PluginViewInfo,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
   ResolvedPluginTheme,
   ThemeKitColors,
   TogglePluginRequest,
   TrustPluginRequest,
   UpdatePluginThemeRequest,
 } from "@conflux/shared";
-import { PLUGIN_HOOK_EVENT_ALLOWLIST, formatThemeKitDiagnostics, validateThemeKit } from "@conflux/shared";
+import {
+  PLUGIN_APPEARANCE_MAX_CSS_BYTES,
+  PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND,
+  PLUGIN_APPEARANCE_PERMISSIONS,
+  PLUGIN_BACKDROP_ALLOWED_EXTENSIONS,
+  PLUGIN_BACKDROP_EXT_TO_MIME,
+  PLUGIN_BACKDROP_MAX_ASSET_BYTES,
+  PLUGIN_HOOK_EVENT_ALLOWLIST,
+  PLUGIN_SKIN_STYLE_ID_RE,
+  formatThemeKitDiagnostics,
+  validateThemeKit,
+} from "@conflux/shared";
+import {
+  PREINSTALLED_PACKS,
+  materializePreinstalledPack,
+  preinstalledPackIds,
+  preinstalledPackSizeBytes,
+} from "./preinstalled-plugins.js";
 import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
@@ -51,7 +74,8 @@ export interface PluginManagerOptions {
 
 export const MANIFEST_FILE = "conflux-plugin.json";
 export const DEFAULT_CSS_FILE = "styles.css";
-export const MAX_CSS_BYTES = 128 * 1024;
+// 主题/皮肤 CSS 上限的单一真相源在 @conflux/shared（plugin-sdk 再导出同一份）。
+export const MAX_CSS_BYTES = PLUGIN_APPEARANCE_MAX_CSS_BYTES;
 export const MAX_VIEW_ASSET_BYTES = 256 * 1024;
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]*$/;
@@ -139,122 +163,15 @@ export function sanitizePluginCss(css: string): { css: string | null; issues: Pl
   return { css: issues.length === 0 ? css : null, issues };
 }
 
-interface BuiltinPluginDef {
-  manifest: PluginManifest;
-  css: string;
-}
-
-const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
-  {
-    manifest: {
-      id: "conflux.theme-tokyo-night",
-      name: "Tokyo Night Storm",
-      version: "1.0.0",
-      description: "内置深色主题：东京夜色风暴蓝紫色谱，附带滚动条与选中态润色样式。",
-      author: "Conflux",
-      kind: "declarative",
-      category: "theme",
-      contributes: {
-        themes: [
-          {
-            id: "tokyo-night-storm",
-            label: "Tokyo Night Storm",
-            appearance: "dark",
-            colors: {
-              ink: "#a9b1d6",
-              rail: "#1f2335",
-              paper: "#24283b",
-              surface: "#2f334d",
-              elev: "#383d59",
-              line: "#3b4261",
-              lineStrong: "#565f89",
-              accent: "#7aa2f7",
-              accentDeep: "#5d7fd6",
-              accentSoft: "#2b3a5e",
-              success: "#9ece6a",
-              successSoft: "#273629",
-              warning: "#e0af68",
-              warningSoft: "#3b3324",
-              danger: "#f7768e",
-              dangerSoft: "#432838",
-              info: "#7dcfff",
-              infoSoft: "#243549",
-              neutral: "#787fa8",
-              neutralSoft: "#2c3149",
-            },
-            cssFile: "styles.css",
-          },
-        ],
-      },
-    },
-    css: [
-      "/* Tokyo Night Storm — subtle scrollbar & selection polish */",
-      "::selection { background: #7aa2f7; color: #1a1b26; }",
-      "::-webkit-scrollbar { width: 10px; height: 10px; }",
-      "::-webkit-scrollbar-thumb { background: #3b4261; border-radius: 6px; }",
-      "::-webkit-scrollbar-thumb:hover { background: #565f89; }",
-      "::-webkit-scrollbar-track { background: transparent; }",
-      "::-webkit-scrollbar-corner { background: transparent; }",
-      "",
-    ].join("\n"),
-  },
-  {
-    manifest: {
-      id: "conflux.theme-rose-pine-dawn",
-      name: "Rosé Pine Dawn",
-      version: "1.0.0",
-      description: "内置浅色主题：玫瑰松林晨光暖色谱，附带滚动条与选中态润色样式。",
-      author: "Conflux",
-      kind: "declarative",
-      category: "theme",
-      contributes: {
-        themes: [
-          {
-            id: "rose-pine-dawn",
-            label: "Rosé Pine Dawn",
-            appearance: "light",
-            colors: {
-              ink: "#575279",
-              rail: "#f2e9e1",
-              paper: "#faf4ed",
-              surface: "#fffaf3",
-              elev: "#f5efe7",
-              line: "#e3d9d0",
-              lineStrong: "#c3b7bf",
-              accent: "#907aa9",
-              accentDeep: "#735f96",
-              accentSoft: "#ece3f5",
-              success: "#2e7d5b",
-              successSoft: "#dcefe6",
-              warning: "#ea9d34",
-              warningSoft: "#f7ead4",
-              danger: "#b4637a",
-              dangerSoft: "#f4dde3",
-              info: "#56949f",
-              infoSoft: "#ddeeef",
-              neutral: "#9893a5",
-              neutralSoft: "#efeae2",
-            },
-            cssFile: "styles.css",
-          },
-        ],
-      },
-    },
-    css: [
-      "/* Rosé Pine Dawn — subtle scrollbar & selection polish */",
-      "::selection { background: #907aa9; color: #faf4ed; }",
-      "::-webkit-scrollbar { width: 10px; height: 10px; }",
-      "::-webkit-scrollbar-thumb { background: #e3d9d0; border-radius: 6px; }",
-      "::-webkit-scrollbar-thumb:hover { background: #c3b7bf; }",
-      "::-webkit-scrollbar-track { background: transparent; }",
-      "::-webkit-scrollbar-corner { background: transparent; }",
-      "",
-    ].join("\n"),
-  },
-];
+// 原先以内存常量形式存在的两套内置主题（Tokyo Night / Rosé Pine Dawn）连同
+// Web 侧内置色板、会话皮肤与背景预设，全部改由 PREINSTALLED_PACKS 目录
+// 以「预装插件」的形式物化到全局插件根目录——同一套校验、同一套状态存储、
+// 同一个插件市场，可禁用、可卸载、可恢复安装。
 
 export const PLUGIN_CATEGORIES: readonly PluginCategory[] = [
   "theme",
+  "skin",
+  "backdrop",
   "tool",
   "view",
   "automation",
@@ -273,6 +190,8 @@ export function inferPluginCategory(manifest: PluginManifest | null): PluginCate
     return "view";
   }
   if ((contributes.themes?.length ?? 0) > 0) return "theme";
+  if ((contributes.skins?.length ?? 0) > 0) return "skin";
+  if ((contributes.backdrops?.length ?? 0) > 0) return "backdrop";
   return "general";
 }
 
@@ -579,6 +498,8 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
   }
 
   const themes: PluginThemeContribution[] = [];
+  const skins: PluginSkinContribution[] = [];
+  const backdrops: PluginBackdropContribution[] = [];
   const settings: PluginSettingDefinition[] = [];
   const tools: PluginToolContribution[] = [];
   const commands: PluginCommandContribution[] = [];
@@ -605,6 +526,42 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
               return;
             }
             themes.push(guard.theme);
+          });
+        }
+      }
+      if (c.skins !== undefined) {
+        if (!Array.isArray(c.skins)) {
+          issues.push(issue("SKINS_INVALID", "contributes.skins 必须是数组"));
+        } else {
+          c.skins.forEach((rawSkin, idx) => {
+            const guard = validateSkinContribution(rawSkin);
+            if (!guard.skin) {
+              issues.push(issue("SKINS_INVALID", `第 ${idx + 1} 个皮肤非法：${guard.message ?? "皮肤项非法"}`));
+              return;
+            }
+            if (skins.some((existing) => existing.id === guard.skin!.id)) {
+              issues.push(issue("SKINS_INVALID", `第 ${idx + 1} 个皮肤 id 重复：${guard.skin!.id}`));
+              return;
+            }
+            skins.push(guard.skin);
+          });
+        }
+      }
+      if (c.backdrops !== undefined) {
+        if (!Array.isArray(c.backdrops)) {
+          issues.push(issue("BACKDROPS_INVALID", "contributes.backdrops 必须是数组"));
+        } else {
+          c.backdrops.forEach((rawBackdrop, idx) => {
+            const guard = validateBackdropContribution(rawBackdrop);
+            if (!guard.backdrop) {
+              issues.push(issue("BACKDROPS_INVALID", `第 ${idx + 1} 个背景非法：${guard.message ?? "背景项非法"}`));
+              return;
+            }
+            if (backdrops.some((existing) => existing.id === guard.backdrop!.id)) {
+              issues.push(issue("BACKDROPS_INVALID", `第 ${idx + 1} 个背景 id 重复：${guard.backdrop!.id}`));
+              return;
+            }
+            backdrops.push(guard.backdrop);
           });
         }
       }
@@ -699,6 +656,49 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
       }
     }
   }
+  // 外观扩展点权限铁律：提供主题/皮肤/背景任一类外观资源，都必须在 permissions
+  // 里显式声明对应的 appearance:* 权限；缺声明直接拒收全部对应贡献并点名原因。
+  if (themes.length > 0 && !permissions.includes(PLUGIN_APPEARANCE_PERMISSIONS.themes)) {
+    issues.push(
+      issue(
+        "PERMISSIONS_INVALID",
+        `提供主题需要在 permissions 声明 ${PLUGIN_APPEARANCE_PERMISSIONS.themes}（外观主题/主题包/预装主题包均需声明）`,
+      ),
+    );
+    themes.length = 0;
+  }
+  if (skins.length > 0 && !permissions.includes(PLUGIN_APPEARANCE_PERMISSIONS.skins)) {
+    issues.push(
+      issue("PERMISSIONS_INVALID", `提供皮肤需要在 permissions 声明 ${PLUGIN_APPEARANCE_PERMISSIONS.skins}`),
+    );
+    skins.length = 0;
+  }
+  if (backdrops.length > 0 && !permissions.includes(PLUGIN_APPEARANCE_PERMISSIONS.backdrops)) {
+    issues.push(
+      issue("PERMISSIONS_INVALID", `提供背景需要在 permissions 声明 ${PLUGIN_APPEARANCE_PERMISSIONS.backdrops}`),
+    );
+    backdrops.length = 0;
+  }
+  // 外观资源数量上限：单插件每类贡献不得超过共享常量，超出截断并点名。
+  if (themes.length > PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND) {
+    issues.push(
+      issue("THEME_INVALID", `contributes.themes 超过单插件上限（${PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND} 个），已截断`),
+    );
+    themes.length = PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND;
+  }
+  if (skins.length > PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND) {
+    issues.push(
+      issue("SKINS_INVALID", `contributes.skins 超过单插件上限（${PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND} 个），已截断`),
+    );
+    skins.length = PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND;
+  }
+  if (backdrops.length > PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND) {
+    issues.push(
+      issue("BACKDROPS_INVALID", `contributes.backdrops 超过单插件上限（${PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND} 个），已截断`),
+    );
+    backdrops.length = PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND;
+  }
+
   if (tools.length > 0 && kind === "executable" && !main) {
     issues.push(issue("TOOLS_INVALID", "声明 contributes.tools 的 executable 插件必须提供 main 入口"));
   }
@@ -720,11 +720,21 @@ export function validatePluginManifest(raw: string): ValidatedManifest {
     ...(main ? { main } : {}),
     ...(permissions.length > 0 ? { permissions } : {}),
     ...(activationEvents.length > 0 ? { activationEvents } : {}),
-    ...(themes.length > 0 || settings.length > 0 || tools.length > 0 || commands.length > 0 || views.length > 0 || hooks !== null
-      ? {
-          contributes: {
-            ...(themes.length > 0 ? { themes } : {}),
-            ...(settings.length > 0 ? { settings } : {}),
+    ...(
+      themes.length > 0 ||
+      skins.length > 0 ||
+      backdrops.length > 0 ||
+      settings.length > 0 ||
+      tools.length > 0 ||
+      commands.length > 0 ||
+      views.length > 0 ||
+      hooks !== null
+        ? {
+            contributes: {
+              ...(themes.length > 0 ? { themes } : {}),
+              ...(skins.length > 0 ? { skins } : {}),
+              ...(backdrops.length > 0 ? { backdrops } : {}),
+              ...(settings.length > 0 ? { settings } : {}),
             ...(tools.length > 0 ? { tools } : {}),
             ...(commands.length > 0 ? { commands } : {}),
             ...(views.length > 0 ? { views } : {}),
@@ -779,6 +789,123 @@ function realPathOrNull(p: string): string | null {
   } catch {
     return null;
   }
+}
+
+// Validate one contributes.skins entry; failed entries are skipped (non-fatal).
+function validateSkinContribution(
+  value: unknown,
+): { skin: PluginSkinContribution | null; message: string | null } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { skin: null, message: "皮肤贡献必须是对象" };
+  }
+  const src = value as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!THEME_ID_RE.test(id)) {
+    return { skin: null, message: `皮肤 id 非法：${JSON.stringify(src.id ?? null)}` };
+  }
+  const label = typeof src.label === "string" ? src.label.trim() : "";
+  if (!label) {
+    return { skin: null, message: `皮肤 ${id} 缺少 label` };
+  }
+  const style = typeof src.style === "string" ? src.style.trim() : "";
+  if (!PLUGIN_SKIN_STYLE_ID_RE.test(style)) {
+    return {
+      skin: null,
+      message: `皮肤 ${id} 的 style 必须是小写字母开头的短横线标识符：${JSON.stringify(src.style ?? null)}`,
+    };
+  }
+  if (
+    src.bubbleRadius !== undefined &&
+    src.bubbleRadius !== "sharp" &&
+    src.bubbleRadius !== "default" &&
+    src.bubbleRadius !== "round"
+  ) {
+    return { skin: null, message: `皮肤 ${id} 的 bubbleRadius 必须是 sharp/default/round` };
+  }
+  if (src.cssFile !== undefined) {
+    if (typeof src.cssFile !== "string" || !isSafeRelativePath(src.cssFile.trim())) {
+      return { skin: null, message: `皮肤 ${id} 的 cssFile 必须是插件目录内的安全相对路径` };
+    }
+  }
+  return {
+    skin: {
+      id,
+      label,
+      style,
+      ...(src.bubbleRadius !== undefined ? { bubbleRadius: src.bubbleRadius } : {}),
+      ...(typeof src.cssFile === "string" && src.cssFile.trim() ? { cssFile: src.cssFile.trim() } : {}),
+    },
+    message: null,
+  };
+}
+
+// Validate one contributes.backdrops entry; failed entries are skipped (non-fatal).
+function validateBackdropContribution(
+  value: unknown,
+): { backdrop: PluginBackdropContribution | null; message: string | null } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { backdrop: null, message: "背景贡献必须是对象" };
+  }
+  const src = value as Record<string, unknown>;
+  const id = typeof src.id === "string" ? src.id.trim() : "";
+  if (!THEME_ID_RE.test(id)) {
+    return { backdrop: null, message: `背景 id 非法：${JSON.stringify(src.id ?? null)}` };
+  }
+  const label = typeof src.label === "string" ? src.label.trim() : "";
+  if (!label) {
+    return { backdrop: null, message: `背景 ${id} 缺少 label` };
+  }
+  const asset = typeof src.asset === "string" ? src.asset.trim() : "";
+  if (!isSafeRelativePath(asset)) {
+    return { backdrop: null, message: `背景 ${id} 的 asset 必须是插件目录内的安全相对路径` };
+  }
+  const ext = asset.slice(asset.lastIndexOf(".") + 1).toLowerCase();
+  const allowedExts = PLUGIN_BACKDROP_ALLOWED_EXTENSIONS as readonly string[];
+  if (!allowedExts.includes(ext)) {
+    return {
+      backdrop: null,
+      message: `背景 ${id} 的 asset 扩展名必须是 ${PLUGIN_BACKDROP_ALLOWED_EXTENSIONS.join(" / ")}`,
+    };
+  }
+  if (src.kind !== "image" && src.kind !== "video") {
+    return { backdrop: null, message: `背景 ${id} 的 kind 必须是 image 或 video` };
+  }
+  const expectedMime = PLUGIN_BACKDROP_EXT_TO_MIME[ext as keyof typeof PLUGIN_BACKDROP_EXT_TO_MIME];
+  const mime = typeof src.mime === "string" ? src.mime.trim().toLowerCase() : "";
+  if (mime !== expectedMime) {
+    return { backdrop: null, message: `背景 ${id} 的 mime 必须与 asset 扩展名一致（${ext} 对应 ${expectedMime}）` };
+  }
+  if (expectedMime.split("/")[0] !== src.kind) {
+    return { backdrop: null, message: `背景 ${id} 的 kind 与 mime 前缀不一致` };
+  }
+  if (src.fit !== undefined && src.fit !== "cover" && src.fit !== "contain") {
+    return { backdrop: null, message: `背景 ${id} 的 fit 必须是 cover 或 contain` };
+  }
+  if (src.scrimOpacity !== undefined) {
+    const scrim = src.scrimOpacity;
+    if (typeof scrim !== "number" || !Number.isFinite(scrim) || scrim < 0 || scrim > 90) {
+      return { backdrop: null, message: `背景 ${id} 的 scrimOpacity 必须是 0-90 的数字` };
+    }
+  }
+  if (src.mediaBlur !== undefined) {
+    const blur = src.mediaBlur;
+    if (typeof blur !== "number" || !Number.isFinite(blur) || blur < 0 || blur > 16) {
+      return { backdrop: null, message: `背景 ${id} 的 mediaBlur 必须是 0-16 的数字` };
+    }
+  }
+  return {
+    backdrop: {
+      id,
+      label,
+      asset,
+      kind: src.kind,
+      mime: expectedMime,
+      ...(src.fit !== undefined ? { fit: src.fit } : {}),
+      ...(src.scrimOpacity !== undefined ? { scrimOpacity: src.scrimOpacity as number } : {}),
+      ...(src.mediaBlur !== undefined ? { mediaBlur: src.mediaBlur as number } : {}),
+    },
+    message: null,
+  };
 }
 
 // Resolve a relative CSS file strictly inside the plugin directory. Rejects
@@ -844,6 +971,89 @@ export function resolveConfinedViewAsset(
   return { path: fileReal, error: null };
 }
 
+// Resolve a backdrop asset strictly inside the plugin directory: safe relative
+// path only, extension allowlist, size cap, and (for SVG) a static scan that
+// rejects scripts / event handlers / remote references before anything is served.
+export function resolveConfinedBackdropAsset(
+  pluginDir: string,
+  asset: string,
+): { path: string | null; mime: string; sizeBytes: number; issues: PluginValidationIssue[] } {
+  const fail = (i: PluginValidationIssue) => ({ path: null, mime: "", sizeBytes: 0, issues: [i] });
+  if (!pluginDir || !isSafeRelativePath(asset)) {
+    return fail(
+      issue("ASSET_INVALID", `背景资源必须是插件目录内的安全相对路径，收到：${JSON.stringify(asset)}`),
+    );
+  }
+  const ext = asset.slice(asset.lastIndexOf(".") + 1).toLowerCase();
+  const allowedExts = PLUGIN_BACKDROP_ALLOWED_EXTENSIONS as readonly string[];
+  if (!allowedExts.includes(ext)) {
+    return fail(
+      issue("ASSET_INVALID", `背景资源扩展名必须是 ${PLUGIN_BACKDROP_ALLOWED_EXTENSIONS.join(" / ")}`),
+    );
+  }
+  const pluginReal = realPathOrNull(pluginDir);
+  if (!pluginReal) {
+    return fail(issue("ASSET_INVALID", "插件目录不存在"));
+  }
+  const resolved = resolve(pluginDir, asset);
+  if (!isPathInside(resolved, pluginDir)) {
+    return fail(issue("ASSET_INVALID", `背景资源解析后越出插件目录：${asset}`));
+  }
+  const fileReal = realPathOrNull(resolved);
+  if (!fileReal) {
+    return fail(issue("ASSET_INVALID", `背景资源不存在：${asset}`));
+  }
+  if (!isPathInside(fileReal, pluginReal)) {
+    return fail(issue("ASSET_INVALID", `背景资源符号链接越出插件目录：${asset}`));
+  }
+  const st = statSync(fileReal);
+  if (!st.isFile()) {
+    return fail(issue("ASSET_INVALID", `背景资源不是普通文件：${asset}`));
+  }
+  if (st.size > PLUGIN_BACKDROP_MAX_ASSET_BYTES) {
+    const mb = Math.round(PLUGIN_BACKDROP_MAX_ASSET_BYTES / (1024 * 1024));
+    return fail(issue("ASSET_TOO_LARGE", `背景资源超过 ${mb} MB 上限（${st.size} 字节）`));
+  }
+  const mime = PLUGIN_BACKDROP_EXT_TO_MIME[ext as keyof typeof PLUGIN_BACKDROP_EXT_TO_MIME];
+  if (ext === "svg") {
+    const svgIssues = sanitizeBackdropSvg(readFileSync(fileReal, "utf8"), asset);
+    if (svgIssues.length > 0) {
+      return { path: null, mime: "", sizeBytes: 0, issues: svgIssues };
+    }
+  }
+  return { path: fileReal, mime, sizeBytes: st.size, issues: [] };
+}
+
+// SVG 背景静态消毒：脚本、事件处理器、外链引用一律拒绝，防止把资源当页面直接打开时执行代码。
+function sanitizeBackdropSvg(svg: string, asset: string): PluginValidationIssue[] {
+  const issues: PluginValidationIssue[] = [];
+  if (/<script[\s>]/i.test(svg)) {
+    issues.push(issue("ASSET_UNSAFE", `SVG 背景包含脚本（<script>），已被安全拦截：${asset}`));
+  }
+  if (/javascript:/i.test(svg)) {
+    issues.push(issue("ASSET_UNSAFE", `SVG 背景包含 javascript: 引用，已被安全拦截：${asset}`));
+  }
+  if (/\son[a-z]+\s*=/i.test(svg)) {
+    issues.push(issue("ASSET_UNSAFE", `SVG 背景包含事件处理器属性（on*），已被安全拦截：${asset}`));
+  }
+  if (/<foreignObject[\s>]/i.test(svg)) {
+    issues.push(issue("ASSET_UNSAFE", `SVG 背景包含 <foreignObject>，已被安全拦截：${asset}`));
+  }
+  if (/(?:xlink:)?href\s*=\s*["']\s*(?:(?:https?:)?\/\/|data:)/i.test(svg)) {
+    issues.push(issue("ASSET_UNSAFE", `SVG 背景包含外部或 data: 引用，已被安全拦截：${asset}`));
+  }
+  return issues;
+}
+
+// 背景资源的服务地址（URL 路径逐段编码，禁止裸中文/空格绕过 confinement）。
+export function pluginBackdropAssetUrl(pluginId: string, asset: string): string {
+  const encoded = asset
+    .split(/[\\/]+/)
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `/plugins/${encodeURIComponent(pluginId)}/assets/${encoded}`;
+}
+
 function writeFileAtomic(file: string, content: string): void {
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, content, "utf8");
@@ -859,6 +1069,9 @@ interface LoadedPlugin {
   entry: PluginInventoryEntry;
   manifest: PluginManifest | null;
   cssByTheme: Map<string, { css: string | null; issues: PluginValidationIssue[] }>;
+  cssBySkin: Map<string, { css: string | null; issues: PluginValidationIssue[] }>;
+  /** 逐个背景贡献的受限资源解析结果：assetPath 为 null 表示校验失败（原因在 issues）。 */
+  backdropAssets: Map<string, { assetPath: string | null; issues: PluginValidationIssue[] }>;
 }
 
 // Trust-review metadata derived from the manifest: names and risk levels only, never secret values.
@@ -959,50 +1172,90 @@ function defaultTrusted(scope: PluginScope): boolean {
   return scope !== "project";
 }
 
-function scanBuiltin(states: Map<string, PluginStateRow>): LoadedPlugin[] {
-  return BUILTIN_PLUGINS.map((def) => {
-    const guard = sanitizePluginCss(def.css);
-    const cssByTheme = new Map<string, { css: string | null; issues: PluginValidationIssue[] }>();
-    for (const theme of def.manifest.contributes?.themes ?? []) {
-      cssByTheme.set(theme.id, guard.css !== null ? { css: guard.css, issues: [] } : { css: null, issues: guard.issues });
+
+// ---- 预装外观包生命周期（卸载标记 / 物化 / 市场目录） --------------------------
+
+function isPreinstalledUninstalled(db: DB, pluginId: string): boolean {
+  const row = db.prepare(`SELECT 1 AS mark FROM preinstalled_uninstalls WHERE plugin_id = ?`).get(pluginId);
+  return row !== undefined;
+}
+
+function markPreinstalledUninstalled(db: DB, pluginId: string): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO preinstalled_uninstalls (plugin_id, uninstalled_at) VALUES (?, ?)`,
+  ).run(pluginId, nowIso());
+}
+
+function unmarkPreinstalledUninstalled(db: DB, pluginId: string): void {
+  db.prepare(`DELETE FROM preinstalled_uninstalls WHERE plugin_id = ?`).run(pluginId);
+}
+
+// 物化缺失的预装包：已安装（manifest 在盘上）或被用户显式卸载（标记在）都跳过，
+// 因此「首次启动自带」与「卸载后不再偷偷回来」两条行为同时成立。
+export function ensurePreinstalledPlugins(db: DB, opts: PluginManagerOptions = {}): void {
+  const root = globalPluginsRoot(opts);
+  for (const def of PREINSTALLED_PACKS) {
+    if (isPreinstalledUninstalled(db, def.manifest.id)) continue;
+    if (existsSync(join(root, def.manifest.id, MANIFEST_FILE))) continue;
+    try {
+      materializePreinstalledPack(root, def);
+    } catch (err) {
+      logger.warn({ err, plugin: def.manifest.id }, "failed to materialize preinstalled plugin pack");
     }
-    const { general } = lookupPluginState(states, def.manifest.id, "builtin", null);
+  }
+}
+
+// 插件市场目录：预装包的安装状态 + 贡献计数 + 资源占用，供市场页浏览与恢复安装。
+export function listPluginMarketplace(
+  db: DB,
+  opts: PluginManagerOptions = {},
+): PluginMarketplaceResponse {
+  const inv = listPluginInventory(db, opts);
+  const entries = PREINSTALLED_PACKS.map((def) => {
+    const installedEntry =
+      inv.plugins.find((p) => p.id === def.manifest.id && p.scope === "global") ?? null;
     return {
-      entry: {
-        id: def.manifest.id,
-        name: def.manifest.name,
-        version: def.manifest.version,
-        description: def.manifest.description ?? null,
-        author: def.manifest.author ?? null,
-        kind: def.manifest.kind,
-        category: resolvePluginCategory(def.manifest),
-        scope: "builtin",
-        project_id: null,
-        project_name: null,
-        dir: "",
-        manifest_path: "",
-        main: def.manifest.main ?? null,
-        enabled: general?.enabled ?? true,
-        valid: true,
-        issues: [],
-        theme_count: def.manifest.contributes?.themes?.length ?? 0,
-        tool_count: 0,
-        settings_count: 0,
-        command_count: 0,
-        view_count: 0,
-        permissions: def.manifest.permissions ?? [],
-        env_fallbacks: [],
-        tools: [],
-        views: [],
-        trusted: general?.trusted ?? defaultTrusted("builtin"),
-        trust_required: false,
-        last_error: general?.lastError ?? null,
-        writable: false,
-      } satisfies PluginInventoryEntry,
-      manifest: def.manifest,
-      cssByTheme,
+      id: def.manifest.id,
+      name: def.manifest.name,
+      version: def.manifest.version,
+      description: def.manifest.description ?? null,
+      author: def.manifest.author ?? null,
+      category: resolvePluginCategory(def.manifest),
+      preinstalled: true as const,
+      permissions: def.manifest.permissions ?? [],
+      theme_count: def.manifest.contributes?.themes?.length ?? 0,
+      skin_count: def.manifest.contributes?.skins?.length ?? 0,
+      backdrop_count: def.manifest.contributes?.backdrops?.length ?? 0,
+      size_bytes: preinstalledPackSizeBytes(def),
+      installed: installedEntry !== null,
+      enabled: installedEntry?.enabled ?? false,
     };
   });
+  return { entries, listed_at: nowIso() };
+}
+
+// 从市场目录安装（含恢复已卸载的预装包）：清掉卸载标记后重新物化。
+export function installPluginFromMarketplace(
+  db: DB,
+  pluginId: string,
+  opts: PluginManagerOptions = {},
+): InstallPluginFromMarketplaceResponse {
+  if (!pluginId?.trim()) throw makeHttpErr(400, "plugin id is required");
+  const def = PREINSTALLED_PACKS.find((p) => p.manifest.id === pluginId);
+  if (!def) throw makeHttpErr(404, `市场目录中没有该插件：${pluginId}`);
+  const root = globalPluginsRoot(opts);
+  if (existsSync(join(root, def.manifest.id, MANIFEST_FILE))) {
+    throw makeHttpErr(409, `插件已安装：${def.manifest.name}`);
+  }
+  unmarkPreinstalledUninstalled(db, def.manifest.id);
+  materializePreinstalledPack(root, def);
+  publishLiveEvent({
+    type: "plugin.updated",
+    payload: { plugin_id: def.manifest.id, action: "installed" },
+  });
+  const found = findLoadedPlugin(db, def.manifest.id, opts, { scope: "global" });
+  if (!found) throw makeHttpErr(500, "安装后未能重新发现插件");
+  return { plugin: found.entry };
 }
 
 function scanDirectory(
@@ -1072,6 +1325,33 @@ function scanDirectory(
         cssByTheme.set(theme.id, { css: guard.css, issues: guard.issues });
         issues.push(...guard.issues);
       }
+      // 会话皮肤 cssFile 与主题走同一套受限解析 + 消毒；背景资源按贡献逐个做
+      // 路径/符号链接/扩展名/大小/SVG 消毒校验，失败均记为插件 issue（不炸别的贡献）。
+      const cssBySkin = new Map<string, { css: string | null; issues: PluginValidationIssue[] }>();
+      for (const skin of manifest?.contributes?.skins ?? []) {
+        const skinCss = skin.cssFile
+          ? resolveConfinedCssFile(fullDir, skin.cssFile)
+          : null;
+        if (!skinCss || !skinCss.path) {
+          const skinIssues = skinCss ? skinCss.issues : [];
+          cssBySkin.set(skin.id, { css: null, issues: skinIssues });
+          issues.push(...skinIssues);
+          continue;
+        }
+        const skinGuard = sanitizePluginCss(readFileSync(skinCss.path, "utf8"));
+        cssBySkin.set(skin.id, { css: skinGuard.css, issues: skinGuard.issues });
+        issues.push(...skinGuard.issues);
+      }
+      const backdropAssets = new Map<string, { assetPath: string | null; issues: PluginValidationIssue[] }>();
+      for (const backdrop of manifest?.contributes?.backdrops ?? []) {
+        const confined = resolveConfinedBackdropAsset(fullDir, backdrop.asset);
+        if (!confined.path) {
+          backdropAssets.set(backdrop.id, { assetPath: null, issues: confined.issues });
+          issues.push(...confined.issues);
+          continue;
+        }
+        backdropAssets.set(backdrop.id, { assetPath: confined.path, issues: [] });
+      }
       const kind = manifest?.kind ?? "declarative";
       const trustRequired = kind === "executable" && scope === "project";
       const { exact, general } = lookupPluginState(states, id, scope, projectId);
@@ -1095,6 +1375,8 @@ function scanDirectory(
           valid: manifest !== null && issues.length === 0,
           issues,
           theme_count: manifest?.contributes?.themes?.length ?? 0,
+          skin_count: manifest?.contributes?.skins?.length ?? 0,
+          backdrop_count: manifest?.contributes?.backdrops?.length ?? 0,
           tool_count: manifest?.contributes?.tools?.length ?? 0,
           settings_count: manifest?.contributes?.settings?.length ?? 0,
           command_count: manifest?.contributes?.commands?.length ?? 0,
@@ -1107,9 +1389,12 @@ function scanDirectory(
           trust_required: trustRequired,
           last_error: general ? general.lastError : null,
           writable: manifest !== null && scope !== "builtin",
+          preinstalled: scope === "global" && preinstalledPackIds().has(id),
         },
         manifest,
         cssByTheme,
+        cssBySkin,
+        backdropAssets,
       });
     } catch (err) {
       logger.debug({ err, manifestPath }, "plugin directory skipped after read failure");
@@ -1120,8 +1405,12 @@ function scanDirectory(
 
 function scanPlugins(db: DB, opts: PluginManagerOptions = {}): LoadedPlugin[] {
   const states = loadPluginStateRows(db);
+  // 首次扫描即物化出厂预装外观包（用户显式卸载过的除外）——预装包与第三方插件
+  // 走完全相同的目录布局、manifest 校验与状态存储，市场里卸载后随时可恢复安装。
+  ensurePreinstalledPlugins(db, opts);
+  // builtin 作用域只保留随包发布的可执行参考插件（如 GitHub 工具）；预装外观包
+  // 物化在全局根目录，与第三方插件同场竞技，靠作用域优先级解析同 id 覆盖。
   const builtins: LoadedPlugin[] = [
-    ...scanBuiltin(states),
     ...scanDirectory(builtinPluginsRoot(), "builtin", null, null, states),
   ];
   const builtinIds = new Set(builtins.map((p) => p.entry.id));
@@ -1207,6 +1496,64 @@ export function pluginActivationEligible(plugin: DiscoveredPlugin): boolean {
   );
 }
 
+// 主题/皮肤/背景解析共用的作用域排序（builtin → global → project，后写覆盖前写）。
+function sortLoadedByScope(loaded: LoadedPlugin[]): LoadedPlugin[] {
+  return [...loaded].sort(
+    (a, b) => SCOPE_PRIORITY[a.entry.scope] - SCOPE_PRIORITY[b.entry.scope],
+  );
+}
+
+// 会话皮肤解析：启用且有效的插件贡献的皮肤（带消毒后的可选 CSS 与圆角预设）。
+function resolveSkins(loaded: LoadedPlugin[]): ResolvedPluginSkin[] {
+  const bySkinId = new Map<string, ResolvedPluginSkin>();
+  const ordered = sortLoadedByScope(loaded);
+  for (const plugin of ordered) {
+    if (!plugin.entry.enabled || !plugin.entry.valid || !plugin.manifest) continue;
+    for (const skin of plugin.manifest.contributes?.skins ?? []) {
+      const css = plugin.cssBySkin.get(skin.id) ?? { css: null, issues: [] };
+      bySkinId.set(`${plugin.entry.id}:${skin.id}`, {
+        id: `${plugin.entry.id}:${skin.id}`,
+        skin_id: skin.id,
+        plugin_id: plugin.entry.id,
+        plugin_scope: plugin.entry.scope,
+        label: skin.label,
+        style: skin.style,
+        bubble_radius: skin.bubbleRadius ?? null,
+        css: css.css,
+        css_issues: css.issues,
+      });
+    }
+  }
+  return [...bySkinId.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+// 背景解析：启用且有效的插件贡献的背景（受限资源经 /plugins/:id/assets 按需服务）。
+function resolveBackdrops(loaded: LoadedPlugin[]): ResolvedPluginBackdrop[] {
+  const byBackdropId = new Map<string, ResolvedPluginBackdrop>();
+  const ordered = sortLoadedByScope(loaded);
+  for (const plugin of ordered) {
+    if (!plugin.entry.enabled || !plugin.entry.valid || !plugin.manifest) continue;
+    for (const backdrop of plugin.manifest.contributes?.backdrops ?? []) {
+      const assetInfo = plugin.backdropAssets.get(backdrop.id);
+      if (!assetInfo || assetInfo.assetPath === null) continue;
+      byBackdropId.set(`${plugin.entry.id}:${backdrop.id}`, {
+        id: `${plugin.entry.id}:${backdrop.id}`,
+        backdrop_id: backdrop.id,
+        plugin_id: plugin.entry.id,
+        plugin_scope: plugin.entry.scope,
+        label: backdrop.label,
+        kind: backdrop.kind,
+        mime: backdrop.mime,
+        asset_url: pluginBackdropAssetUrl(plugin.entry.id, backdrop.asset),
+        fit: backdrop.fit ?? "cover",
+        scrim_opacity: backdrop.scrimOpacity ?? 58,
+        media_blur: backdrop.mediaBlur ?? 0,
+      });
+    }
+  }
+  return [...byBackdropId.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
 function resolveThemes(loaded: LoadedPlugin[]): ResolvedPluginTheme[] {
   const byThemeId = new Map<string, ResolvedPluginTheme>();
   const ordered = [...loaded].sort(
@@ -1243,6 +1590,8 @@ export function listPluginInventory(
       .map((p) => p.entry)
       .sort((a, b) => a.scope.localeCompare(b.scope) || a.id.localeCompare(b.id)),
     themes: resolveThemes(loaded),
+    skins: resolveSkins(loaded),
+    backdrops: resolveBackdrops(loaded),
     scanned_at: nowIso(),
   };
 }
@@ -1523,11 +1872,11 @@ export function createThemePlugin(
 
   const root = globalPluginsRoot(opts);
   const targetDir = join(root, id);
-  if (
-    existsSync(targetDir) ||
-    BUILTIN_PLUGINS.some((b) => b.manifest.id === id) ||
-    findLoadedPlugin(db, id, opts)
-  ) {
+  // 出厂预装包的 id 一并保护：不允许新建插件冒用预装包 id。
+  if (preinstalledPackIds().has(id)) {
+    throw makeHttpErr(409, `该 id 属于出厂预装外观包：${id}（市场里可直接安装）`);
+  }
+  if (existsSync(targetDir) || findLoadedPlugin(db, id, opts)) {
     throw makeHttpErr(409, `插件 id 已存在：${id}`);
   }
 
@@ -1538,6 +1887,7 @@ export function createThemePlugin(
     description: `用户创建的 UI 主题插件：${label}`,
     author: "Conflux 用户",
     kind: "declarative",
+    permissions: [PLUGIN_APPEARANCE_PERMISSIONS.themes],
     contributes: {
       themes: [{ id, label, appearance: body.appearance, colors, cssFile: DEFAULT_CSS_FILE }],
     },
@@ -1679,6 +2029,11 @@ export function deletePlugin(
   }
 
   rmSync(found.entry.dir, { recursive: true, force: true });
+  // 预装包被显式卸载：先落卸载标记，避免后续扫描（包括本函数随后的 re-scan
+  // 触发的 ensurePreinstalledPlugins）把它重新物化；市场里的「恢复安装」会清掉标记。
+  if (preinstalledPackIds().has(pluginId) && found.entry.scope === "global") {
+    markPreinstalledUninstalled(db, pluginId);
+  }
   db.prepare(`DELETE FROM plugin_states WHERE plugin_id = ? AND scope = ? AND project_id = ?`).run(
     pluginId,
     found.entry.scope,

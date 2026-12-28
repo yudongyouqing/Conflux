@@ -1,7 +1,7 @@
 {
   "name": "@conflux/plugin-sdk",
   "version": "26.1227.2",
-  "description": "Lightweight zero-dependency SDK for authoring executable Conflux plugins (loaded inside the Node.js Extension Host)",
+  "description": "Lightweight SDK for authoring executable Conflux plugins (loaded inside the Node.js Extension Host); re-exports the appearance contract from @conflux/shared",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -10,6 +10,9 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@conflux/shared": "*"
   },
   "devDependencies": {
     "typescript": "^7.1.2"

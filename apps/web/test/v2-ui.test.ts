@@ -39,7 +39,7 @@ const { ApprovalCard } = await import("../src/components/ApprovalCard.tsx");
 const { AgentWorkbench } = await import("../src/components/AgentWorkbench.tsx");
 const { RightInspector } = await import("../src/components/RightInspector.tsx");
 const { isMacDesktopShell, MacOsTitlebar } = await import("../src/components/MacOsTitlebar.tsx");
-const { BUILTIN_THEMES, setActiveCustomTheme } = await import("../src/theme.ts");
+const { saveCustomTheme, setActiveCustomTheme } = await import("../src/theme.ts");
 
 function withQueryClient(node: React.ReactElement) {
   const qc = new QueryClient({
@@ -412,7 +412,25 @@ describe("Conflux v2 Web UI components", () => {
       setNativeTheme: (m: string) => nativeCalls.push(m),
     };
 
-    setActiveCustomTheme(BUILTIN_THEMES[1].name, dom.window.localStorage, dom.window.document.documentElement);
+    // 「浅色」原先是内置主题，如今随预装主题包（conflux.theme-pack）分发；
+    // 本用例落一条本地自定义浅色套件验证同一行为（原生明暗同步 + 全套变量落地）。
+    saveCustomTheme(
+      {
+        name: "浅色",
+        colors: {
+          ink: "#121216", rail: "#f3f3f6", paper: "#f9f9fb", surface: "#ffffff", elev: "#f4f4f7",
+          line: "#eaebf0", lineStrong: "#d6d8e0",
+          accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2",
+          success: "#15803d", successSoft: "#dcfce7",
+          warning: "#b45309", warningSoft: "#fef3c7",
+          danger: "#b91c1c", dangerSoft: "#fee2e2",
+          info: "#4f46e5", infoSoft: "#eef2ff",
+          neutral: "#71717a", neutralSoft: "#f4f4f5",
+        },
+      },
+      dom.window.localStorage,
+    );
+    setActiveCustomTheme("浅色", dom.window.localStorage, dom.window.document.documentElement);
     assert.equal(dom.window.document.documentElement.dataset.theme, "light");
     assert.equal(nativeCalls.at(-1), "light");
     assert.ok(dom.window.document.documentElement.style.getPropertyValue("--tk-rail").trim());

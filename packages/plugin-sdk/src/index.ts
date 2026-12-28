@@ -1,5 +1,35 @@
 export type PluginRiskLevel = "read" | "write" | "destructive";
 
+// ---- Appearance contract re-exported from @conflux/shared --------------------
+// 外观权限与资源限制的单一真相源在 @conflux/shared；此处再导出给插件作者，
+// 便于插件进程直接复用同一份契约类型与常量。
+import type {
+  BackdropFit,
+  PluginAppearancePermission,
+  PluginBackdropAssetExtension,
+  PluginBackdropContribution,
+  PluginSkinContribution,
+  ThemeKitColors,
+  WorkspaceBubbleRadius,
+} from "@conflux/shared";
+export {
+  PLUGIN_APPEARANCE_PERMISSIONS,
+  PLUGIN_APPEARANCE_MAX_CSS_BYTES,
+  PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND,
+  PLUGIN_BACKDROP_ALLOWED_EXTENSIONS,
+  PLUGIN_BACKDROP_MAX_ASSET_BYTES,
+  PLUGIN_SKIN_STYLE_ID_RE,
+} from "@conflux/shared";
+export type {
+  BackdropFit,
+  PluginAppearancePermission,
+  PluginBackdropAssetExtension,
+  PluginBackdropContribution,
+  PluginSkinContribution,
+  ThemeKitColors,
+  WorkspaceBubbleRadius,
+};
+
 export interface PluginHttpResponse {
   status: number;
   ok: boolean;
@@ -96,6 +126,44 @@ export interface PluginViewsApi {
   register(viewId: string, render: PluginViewRenderHandler): void;
 }
 
+/** 运行时注册的主题套件：色板必须带全 @conflux/shared 主题套件契约的全部键。 */
+export interface PluginAppearanceTheme {
+  id: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: ThemeKitColors;
+  css?: string;
+}
+
+/** 运行时注册的会话皮肤：style 是写入 html[data-cfx-skin] 的标识符。 */
+export interface PluginAppearanceSkin {
+  id: string;
+  label: string;
+  style: string;
+  bubbleRadius?: "sharp" | "default" | "round";
+  css?: string;
+}
+
+/** 运行时注册的背景资源：asset 必须是插件目录内的相对路径。 */
+export interface PluginAppearanceBackdrop {
+  id: string;
+  label: string;
+  asset: string;
+  kind: "image" | "video";
+  mime: string;
+  fit?: "cover" | "contain";
+  scrimOpacity?: number;
+  mediaBlur?: number;
+}
+
+/** 外观扩展点：activate() 里注册主题套件 / 会话皮肤 / 背景资源，
+ *  生效前提是 manifest permissions 声明了对应的 appearance:* 权限。 */
+export interface PluginAppearanceApi {
+  registerTheme(theme: PluginAppearanceTheme): void;
+  registerSkin(skin: PluginAppearanceSkin): void;
+  registerBackdrop(backdrop: PluginAppearanceBackdrop): void;
+}
+
 export interface PluginContext {
   pluginId: string;
   log: PluginLogApi;
@@ -106,6 +174,7 @@ export interface PluginContext {
   commands: PluginCommandsApi;
   views: PluginViewsApi;
   hooks: PluginHooksApi;
+  appearance: PluginAppearanceApi;
 }
 
 export type PluginToolHandler = (

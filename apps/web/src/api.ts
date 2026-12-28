@@ -55,7 +55,9 @@ import {
   type CreatePluginThemeRequest,
   type CreatePluginThemeResponse,
   type DeletePluginResponse,
+  type InstallPluginFromMarketplaceResponse,
   type PluginInventoryResponse,
+  type PluginMarketplaceResponse,
   type PluginScopeSelection,
   type PluginCommandRunRequest,
   type PluginCommandRunResponse,
@@ -1099,6 +1101,14 @@ export const api = {
   },
   pluginViewAssetUrl: (pluginId: string, viewId: string) =>
     `/plugins/${encodeURIComponent(pluginId)}/views/${encodeURIComponent(viewId)}/asset`,
+
+  // 插件市场目录：预装外观包（主题包/皮肤包/背景包）的浏览与恢复安装。
+  listPluginMarketplace: () => request<PluginMarketplaceResponse>("/plugins/marketplace"),
+  installPluginFromMarketplace: (pluginId: string) =>
+    request<InstallPluginFromMarketplaceResponse>(
+      `/plugins/marketplace/${encodeURIComponent(pluginId)}/install`,
+      { method: "POST" },
+    ),
 
   listTools: () => request<ToolInventoryResponse>("/tools"),
   updateToolPolicy: (name: string, body: ToolPolicyUpdateRequest) =>

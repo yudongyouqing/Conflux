@@ -121,14 +121,16 @@ afterEach(() => {
 
 describe("Theme Kit contract", () => {
   it("every built-in theme is a complete kit (mirrors npm run check:tokens)", () => {
-    assert.equal(BUILTIN_THEMES.length, 7);
+    // 基线只剩「默认暗黑」一套：历史内置色板已改为预装主题包（conflux.theme-pack）
+    // 经插件市场分发，由 check:tokens 在服务端目录上做同样的套件契约静态校验。
+    assert.equal(BUILTIN_THEMES.length, 1);
     for (const theme of BUILTIN_THEMES) {
       const result = validateThemeKit(theme.colors);
       assert.equal(result.ok, true, `${theme.name} 应满足主题套件契约`);
     }
     // 默认暗黑套件与 CSS 深色基线逐通道一致，套件与 :root 基线不漂移。
     assert.deepEqual(BUILTIN_THEMES[0].colors.success, "#22c55e");
-    assert.deepEqual(BUILTIN_THEMES[1].colors.danger, "#b91c1c");
+    assert.deepEqual(BUILTIN_THEMES[0].colors.danger, "#f87171");
   });
 
   it("applyThemeColors sets every contract variable and clears all of them on reset", () => {
