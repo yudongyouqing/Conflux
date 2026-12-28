@@ -152,9 +152,9 @@ export function SessionRow({
               size={16}
               className={
                 thread.runtime === "claude"
-                  ? "text-orange-500"
+                  ? "text-orange-500" // token-exception: Claude brand terracotta on the runtime glyph
                   : thread.runtime === "acp"
-                    ? "text-violet-400"
+                    ? "text-violet-400" // token-exception: ACP identity violet on the runtime glyph
                     : "text-ink"
               }
             />
@@ -245,9 +245,9 @@ export function SessionRow({
             size={16}
             className={
               thread.runtime === "claude"
-                ? "text-orange-500"
+                ? "text-orange-500" // token-exception: Claude brand terracotta on the runtime glyph
                 : thread.runtime === "acp"
-                  ? "text-violet-400"
+                  ? "text-violet-400" // token-exception: ACP identity violet on the runtime glyph
                   : "text-ink"
             }
           />

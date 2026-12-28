@@ -153,7 +153,7 @@ function mergePullItems(pr: PrDetailInfo | null | undefined, pulls: PrSummary[] 
 function PrStateIcon({ state, isDraft }: { state: string; isDraft?: boolean }) {
   const normalized = state.toUpperCase();
   if (normalized === "MERGED") {
-    return <GitMerge className="h-3.5 w-3.5 shrink-0 text-purple-400" />;
+    return <GitMerge className="h-3.5 w-3.5 shrink-0 text-info" />;
   }
   if (normalized === "OPEN") {
     return (
