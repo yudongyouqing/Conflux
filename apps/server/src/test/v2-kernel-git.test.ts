@@ -31,6 +31,7 @@ import {
 } from "../core/git-worktree.js";
 import { createTemplate, deleteTemplate, listTemplates } from "../core/templates.js";
 import { probeLocalClis } from "../core/cli-probe.js";
+import { resolveClaudeSdkExecutable } from "../core/cli-launch.js";
 import { resolveLaunchPlan } from "../core/managed-codex/process.js";
 
 function git(cwd: string, args: string[]): string {
@@ -474,6 +475,41 @@ test("resolveLaunchPlan ignores sibling node.exe in nvm-windows style cmd shims 
     const plan = resolveLaunchPlan(join(dir, "codex.cmd"), ["app-server"], "win32");
     assert.equal(plan.command, process.execPath);
     assert.equal(plan.args[0], resolve(script));
+
+    // resolveClaudeSdkExecutable unwraps Windows .cmd shims to native .exe or JS entrypoints
+    const claudeBinDir = join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin");
+    mkdirSync(claudeBinDir, { recursive: true });
+    const claudeExe = join(claudeBinDir, "claude.exe");
+    writeFileSync(claudeExe, "fake-exe");
+    const claudeCmd = join(dir, "claude.cmd");
+    writeFileSync(
+      claudeCmd,
+      '@ECHO off\r\nSET dp0=%~dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+    );
+    assert.equal(resolveClaudeSdkExecutable(claudeCmd, "win32"), resolve(claudeExe));
+    assert.equal(resolveClaudeSdkExecutable(join(dir, "codex.cmd"), "win32"), resolve(script));
+    assert.equal(resolveClaudeSdkExecutable("/usr/local/bin/claude", "linux"), "/usr/local/bin/claude");
+    assert.equal(resolveClaudeSdkExecutable("claude", "darwin"), "claude");
+
+    // Bare "claude" on Windows PATH resolves through PATHEXT + .cmd shim unwrap
+    const prevPath = process.env.PATH;
+    const prevPathext = process.env.PATHEXT;
+    try {
+      process.env.PATH = dir;
+      process.env.PATHEXT = ".com;.exe;.bat;.cmd";
+      assert.equal(resolveClaudeSdkExecutable("claude", "win32"), resolve(claudeExe));
+    } finally {
+      process.env.PATH = prevPath;
+      process.env.PATHEXT = prevPathext;
+    }
+
+    // %~dp0 without an extra backslash also unwraps cleanly
+    const claudeNoSlashCmd = join(dir, "claude-noslash.cmd");
+    writeFileSync(
+      claudeNoSlashCmd,
+      '@ECHO off\r\n"%~dp0node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+    );
+    assert.equal(resolveClaudeSdkExecutable(claudeNoSlashCmd, "win32"), resolve(claudeExe));
 
     const probes = probeLocalClis();
     assert.equal(probes.length, 4);

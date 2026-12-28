@@ -8,6 +8,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk" with { "resolution-mode": "import" };
 import type { RuntimePrewarmResponse } from "@conflux/shared";
 import { logger } from "../../log.js";
+import { resolveClaudeSdkExecutable } from "../cli-launch.js";
 
 let spare: SpareProcess | null = null;
 let spareCwd: string | null = null;
@@ -87,7 +88,9 @@ export async function prewarmClaudeIdleProcess(
         includeHookEvents: true,
         ...(validatedCwd ? { cwd: validatedCwd } : {}),
         ...(opts.model?.trim() ? { model: opts.model.trim() } : {}),
-        ...(opts.executable?.trim() ? { pathToClaudeCodeExecutable: opts.executable.trim() } : {}),
+        ...(opts.executable?.trim()
+          ? { pathToClaudeCodeExecutable: resolveClaudeSdkExecutable(opts.executable) }
+          : {}),
       };
       const prewarmFn = await loadPrewarm();
       const next = await prewarmFn({ options });

@@ -96,7 +96,7 @@ function targetBehindCmdShim(shimPath: string): string | null {
   }
   const dir = dirname(shimPath);
   const candidates: string[] = [];
-  for (const match of content.matchAll(/(?:%~dp0|%dp0%)\\([^"'\r\n]+?\.(?:js|mjs|cjs|exe))/gi)) {
+  for (const match of content.matchAll(/(?:%~dp0|%dp0%)\\?([^"'\r\n]+?\.(?:js|mjs|cjs|exe))/gi)) {
     const candidate = resolve(dir, match[1].replace(/\\/g, "/"));
     if (existsSync(candidate)) candidates.push(candidate);
   }
@@ -168,6 +168,25 @@ export function buildCliSpawnPlan(
   }
 
   return { ...resolveLaunchPlan(trimmed, args, platform), killTree: false, verbatimArgs: false };
+}
+
+// Resolve a configured Claude executable into a path `@anthropic-ai/claude-agent-sdk`
+// can spawn directly with `shell: false` (unwrapping Windows bare commands and `.cmd` shims).
+export function resolveClaudeSdkExecutable(
+  executable: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = executable.trim();
+  if (!trimmed || platform !== "win32") return trimmed;
+  try {
+    const plan = resolveLaunchPlan(trimmed, [], platform);
+    if (plan.args.length === 1 && /\.(?:js|mjs|cjs)$/i.test(plan.args[0])) {
+      return plan.args[0];
+    }
+    return plan.command;
+  } catch {
+    return trimmed;
+  }
 }
 
 // Best-effort Windows process-tree kill (`taskkill /T /F`): terminating the

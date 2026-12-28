@@ -32,6 +32,7 @@ import type {
 } from "../managed/adapter.js";
 import type { TunableClaudeSdkOptions } from "./adapter.js";
 import { parseClaudeSdkModelList, type ClaudeSdkModelItem } from "../cli-probe.js";
+import { resolveClaudeSdkExecutable } from "../cli-launch.js";
 import { RpcClosedError, type RpcHandlers } from "../managed-codex/rpc.js";
 import { getToolRegistry } from "../tools.js";
 import { logger } from "../../log.js";
@@ -509,7 +510,9 @@ export class ClaudeSdkConnection implements ManagedConnection {
       settingSources: ["user", "project", "local"],
       includePartialMessages: true,
       enableFileCheckpointing: true,
-      ...(this.launch.executable ? { pathToClaudeCodeExecutable: this.launch.executable } : {}),
+      ...(this.launch.executable
+        ? { pathToClaudeCodeExecutable: resolveClaudeSdkExecutable(this.launch.executable) }
+        : {}),
       ...(this.launch.sdkOptions?.model ? { model: this.launch.sdkOptions.model } : {}),
       ...(this.launch.sdkOptions?.effort
         ? { effort: this.launch.sdkOptions.effort as ClaudeSdkOptions["effort"] }
@@ -974,11 +977,32 @@ export class ClaudeSdkConnection implements ManagedConnection {
 
     if (method === "initialize") {
       const q = await this.ensureQueryStarted();
+      let initErr: unknown = null;
       try {
         if (typeof q.supportedCommands === "function") {
           this.cachedCommands = await q.supportedCommands();
         }
-      } catch { /* ignore */ }
+      } catch (err) {
+        initErr = err;
+      }
+      const errRec = isRecord(initErr) ? initErr : null;
+      const errCode = typeof errRec?.code === "string" ? errRec.code : "";
+      const errClass = typeof errRec?.errorClass === "string" ? errRec.errorClass : "";
+      const fatalInitErr =
+        errCode === "ENOENT" ||
+        errCode === "EINVAL" ||
+        errCode === "EACCES" ||
+        errCode === "EPERM" ||
+        errClass === "executable_not_found" ||
+        errClass === "executable_launch_failed";
+      if (this.closed || fatalInitErr) {
+        const stderr = this.stderrTail().trim();
+        const detail =
+          (initErr instanceof Error ? initErr.message : initErr ? String(initErr) : "") ||
+          stderr ||
+          "connection closed";
+        throw new Error(`Claude CLI 启动失败：${detail}`);
+      }
       return {
         session_id: this.observedSessionId,
         commands: this.cachedCommands,
