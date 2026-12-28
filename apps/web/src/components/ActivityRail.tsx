@@ -22,7 +22,6 @@ interface ActivityRailProps {
   onOpenCommandPalette?: () => void;
   onOpenHistory?: () => void;
   onOpenConnect: () => void;
-  onToggleTheme?: () => void;
   onToggleSidebar: () => void;
 }
 

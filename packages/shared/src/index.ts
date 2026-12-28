@@ -1959,16 +1959,140 @@ export type PluginScope = "builtin" | "global" | "project";
 
 export type PluginKind = "declarative" | "executable";
 
-export interface PluginThemePalette {
+/** 主题套件（Theme Kit）契约：一套主题必须一次性带全部分类，缺任何一类即不合规。
+ *  与 `apps/web/src/index.css` 的主题化令牌一一对应：
+ *  - 墨色阶 ink（tile / ink-muted / ink-faint 由 ink 按透明度派生）
+ *  - 纸面与磁贴底色 rail / paper / surface / elev
+ *  - 分割线 line / lineStrong
+ *  - 语义色：accent 三键 + success / warning / danger / info / neutral 各两键
+ *  on-accent 按对比度计算、scrim 跟随明暗基线，均为派生值，不进契约。 */
+export interface ThemeKitColors {
   ink: string;
+  rail: string;
   paper: string;
   surface: string;
+  elev: string;
   line: string;
   lineStrong: string;
   accent: string;
   accentDeep: string;
   accentSoft: string;
+  success: string;
+  successSoft: string;
+  warning: string;
+  warningSoft: string;
+  danger: string;
+  dangerSoft: string;
+  info: string;
+  infoSoft: string;
+  neutral: string;
+  neutralSoft: string;
 }
+
+export type ThemeKitColorKey = keyof ThemeKitColors;
+
+export type ThemeKitCategoryId =
+  | "ink"
+  | "surface"
+  | "line"
+  | "accent"
+  | "success"
+  | "warning"
+  | "danger"
+  | "info"
+  | "neutral";
+
+export interface ThemeKitCategorySpec {
+  id: ThemeKitCategoryId;
+  /** 展示给用户的分类名（校验错误按此措辞） */
+  label: string;
+  keys: readonly ThemeKitColorKey[];
+}
+
+/** 契约分类清单：运行时校验、错误文案与 `check:tokens` 静态检查共用这一份真相源。 */
+export const THEME_KIT_CATEGORIES: readonly ThemeKitCategorySpec[] = [
+  { id: "ink", label: "墨色阶", keys: ["ink"] },
+  { id: "surface", label: "纸面与磁贴底色", keys: ["rail", "paper", "surface", "elev"] },
+  { id: "line", label: "分割线", keys: ["line", "lineStrong"] },
+  { id: "accent", label: "语义色（强调）", keys: ["accent", "accentDeep", "accentSoft"] },
+  { id: "success", label: "语义色（成功）", keys: ["success", "successSoft"] },
+  { id: "warning", label: "语义色（警告）", keys: ["warning", "warningSoft"] },
+  { id: "danger", label: "语义色（危险）", keys: ["danger", "dangerSoft"] },
+  { id: "info", label: "语义色（信息）", keys: ["info", "infoSoft"] },
+  { id: "neutral", label: "语义色（中性）", keys: ["neutral", "neutralSoft"] },
+];
+
+export const THEME_KIT_COLOR_KEYS: readonly ThemeKitColorKey[] = THEME_KIT_CATEGORIES.flatMap(
+  (category) => category.keys,
+);
+
+export interface ThemeKitDiagnostic {
+  category: ThemeKitCategoryId;
+  label: string;
+  missing: ThemeKitColorKey[];
+  invalid: ThemeKitColorKey[];
+}
+
+export type ThemeKitValidation =
+  | {
+      ok: true;
+      /** 通过校验时的规范化（去空白、小写）完整色板 */
+      colors: ThemeKitColors;
+      diagnostics: [];
+    }
+  | {
+      ok: false;
+      /** 失败时不给色板，绝不猜默认值 */
+      colors: null;
+      diagnostics: ThemeKitDiagnostic[];
+    };
+
+const THEME_KIT_HEX_RE = /^#[0-9a-f]{6}$/i;
+
+/** 逐类逐键校验主题套件：任何分类缺键或色值非法都会定位到分类与键名，不做静默补全。 */
+export function validateThemeKit(value: unknown): ThemeKitValidation {
+  const src =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const diagnostics: ThemeKitDiagnostic[] = [];
+  const colors: Partial<Record<ThemeKitColorKey, string>> = {};
+  for (const category of THEME_KIT_CATEGORIES) {
+    const missing: ThemeKitColorKey[] = [];
+    const invalid: ThemeKitColorKey[] = [];
+    for (const key of category.keys) {
+      const raw = src[key];
+      if (typeof raw !== "string" || raw.trim() === "") {
+        missing.push(key);
+        continue;
+      }
+      if (!THEME_KIT_HEX_RE.test(raw.trim())) {
+        invalid.push(key);
+        continue;
+      }
+      colors[key] = raw.trim().toLowerCase();
+    }
+    if (missing.length > 0 || invalid.length > 0) {
+      diagnostics.push({ category: category.id, label: category.label, missing, invalid });
+    }
+  }
+  if (diagnostics.length > 0) return { ok: false, colors: null, diagnostics };
+  return { ok: true, colors: colors as ThemeKitColors, diagnostics: [] };
+}
+
+/** 把诊断拼成一句人话：「语义色（危险）缺少 danger、dangerSoft；分割线的 lineStrong 不是 #rrggbb 色值」 */
+export function formatThemeKitDiagnostics(diagnostics: readonly ThemeKitDiagnostic[]): string {
+  return diagnostics
+    .map((diagnostic) => {
+      const parts: string[] = [];
+      if (diagnostic.missing.length > 0) parts.push(`缺少 ${diagnostic.missing.join("、")}`);
+      if (diagnostic.invalid.length > 0) parts.push(`${diagnostic.invalid.join("、")} 不是 #rrggbb 色值`);
+      return `${diagnostic.label}${parts.join("，")}`;
+    })
+    .join("；");
+}
+
+export type PluginThemePalette = ThemeKitColors;
 
 export interface PluginThemeContribution {
   id: string;

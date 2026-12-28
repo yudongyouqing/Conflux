@@ -4,6 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
+import { validateThemeKit } from "@conflux/shared";
+
+const themeKitOk = (colors: unknown): boolean => validateThemeKit(colors).ok;
 import {
   createThemePlugin,
   deletePlugin,
@@ -42,24 +45,48 @@ function makeMemoryDb(): { db: DB; dataDir: string; cleanup: () => void } {
 
 const MINT_COLORS = {
   ink: "#d6f5e3",
+  rail: "#0b1811",
   paper: "#0f1f18",
   surface: "#142a20",
+  elev: "#1a3327",
   line: "#1f3c2e",
   lineStrong: "#2f5c46",
   accent: "#34d399",
   accentDeep: "#10b981",
   accentSoft: "#1c3a2d",
+  success: "#4ade80",
+  successSoft: "#17361f",
+  warning: "#fbbf24",
+  warningSoft: "#3a2f10",
+  danger: "#f87171",
+  dangerSoft: "#3e1a1a",
+  info: "#38bdf8",
+  infoSoft: "#12313f",
+  neutral: "#94a3b8",
+  neutralSoft: "#1e2a24",
 };
 
 const OCEAN_COLORS = {
   ink: "#dbeafe",
+  rail: "#081322",
   paper: "#0c1a2b",
   surface: "#12233a",
+  elev: "#182c46",
   line: "#1e3a5f",
   lineStrong: "#2d5586",
   accent: "#60a5fa",
   accentDeep: "#3b82f6",
   accentSoft: "#1e3a5f",
+  success: "#4ade80",
+  successSoft: "#12291a",
+  warning: "#fbbf24",
+  warningSoft: "#33290e",
+  danger: "#f87171",
+  dangerSoft: "#3b191c",
+  info: "#818cf8",
+  infoSoft: "#1e213e",
+  neutral: "#94a3b8",
+  neutralSoft: "#1a2331",
 };
 
 function writePlugin(dir: string, manifest: unknown, css?: string): void {
@@ -148,6 +175,37 @@ test("manifest validator accepts a full declarative theme manifest and rejects m
   assert.notEqual(badColors.manifest, null);
   assert.equal(badColors.manifest?.contributes?.themes?.length ?? 0, 0);
   assert.equal(badColors.issues.some((i) => i.code === "THEME_INVALID"), true);
+  // 套件契约：缺类必须点名分类，不允许只调 accent 的主题上架。
+  const badColorsMessage = badColors.issues.find((i) => i.code === "THEME_INVALID")?.message ?? "";
+  assert.match(badColorsMessage, /主题套件契约/);
+  assert.match(badColorsMessage, /语义色（危险）/);
+  assert.match(badColorsMessage, /分割线/);
+  assert.match(badColorsMessage, /ink 不是 #rrggbb 色值/);
+
+  // 只带 accent 族的「半套」主题同样被拒，报错点名所有缺失分类。
+  const accentOnly = validatePluginManifest(
+    JSON.stringify({
+      id: "x.accent",
+      name: "A",
+      version: "1.0.0",
+      kind: "declarative",
+      contributes: {
+        themes: [
+          {
+            id: "t",
+            label: "T",
+            appearance: "dark",
+            colors: { accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff" },
+          },
+        ],
+      },
+    }),
+  );
+  const accentOnlyMessage = accentOnly.issues.find((i) => i.code === "THEME_INVALID")?.message ?? "";
+  assert.match(accentOnlyMessage, /墨色阶/);
+  assert.match(accentOnlyMessage, /纸面与磁贴底色/);
+  assert.match(accentOnlyMessage, /语义色（成功）/);
+  assert.equal(accentOnly.manifest?.contributes?.themes?.length ?? 0, 0);
 
   const badId = validatePluginManifest(JSON.stringify({ id: "Bad Id", name: "X", version: "1", kind: "declarative" }));
   assert.equal(badId.manifest, null);
@@ -320,6 +378,10 @@ test("plugin engine discovers builtin/global/project scopes, overrides by priori
     assert.ok(tokyoTheme.css && tokyoTheme.css.includes("scrollbar"));
     const rose = inv.themes.find((t) => t.id === "conflux.theme-rose-pine-dawn:rose-pine-dawn")!;
     assert.equal(rose.appearance, "light");
+    // 内置插件主题本身就是完整套件（check:tokens 也做同样的静态校验）。
+    for (const theme of [tokyoTheme, rose]) {
+      assert.equal(themeKitOk(theme.colors), true, `${theme.id} 应满足主题套件契约`);
+    }
 
     // 2. Global + project discovery with the same id listed per scope.
     const mintEntries = inv.plugins.filter((p) => p.id === "user.accent-mint");
@@ -384,11 +446,14 @@ test("plugin lifecycle: toggle persistence, create (409 duplicate), edit palette
         ),
       (err: unknown) => (err as { statusCode?: number }).statusCode === 409,
     );
-    // Invalid palette -> 400.
+    // Invalid palette -> 400, and the error names the missing categories.
     assert.throws(
       () =>
         createThemePlugin(db, { id: "user.bad", name: "B", label: "B", appearance: "dark", colors: { ink: "nope" } as never }, { homeDir: home }),
-      (err: unknown) => (err as { statusCode?: number }).statusCode === 400,
+      (err: unknown) =>
+        (err as { statusCode?: number }).statusCode === 400 &&
+        (err as Error).message.includes("主题套件契约") &&
+        (err as Error).message.includes("语义色（危险）"),
     );
 
     // --- toggle persists into plugin_states and drops themes while disabled ---

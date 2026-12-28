@@ -1,10 +1,12 @@
 import type {
   BackdropFit,
   BackdropMediaKind,
+  ThemeKitColors,
   WorkspaceAppearanceConfig,
   WorkspaceBubbleRadius,
   WorkspaceSkinStyle,
 } from "@conflux/shared";
+import { validateThemeKit } from "@conflux/shared";
 
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
 // 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
@@ -30,28 +32,34 @@ export function installTheme(win: Window = window): () => void {
   return () => {};
 }
 
-export interface ThemeColors {
-  ink: string;
-  paper: string; surface: string;
-  line: string; lineStrong: string;
-  accent: string; accentDeep: string; accentSoft: string;
-}
+// 主题色板 = @conflux/shared 的主题套件契约（Theme Kit），全部分类缺一不可。
+export type ThemeColors = ThemeKitColors;
 export interface CustomTheme { name: string; colors: ThemeColors }
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const COLOR_KEYS = [
   "ink",
-  "paper", "surface",
+  "rail", "paper", "surface", "elev",
   "line", "lineStrong",
   "accent", "accentDeep", "accentSoft",
-] as const;
+  "success", "successSoft",
+  "warning", "warningSoft",
+  "danger", "dangerSoft",
+  "info", "infoSoft",
+  "neutral", "neutralSoft",
+] as const satisfies readonly (keyof ThemeKitColors)[];
 type ColorKey = (typeof COLOR_KEYS)[number];
 
 const CSS_VAR: Record<ColorKey, string> = {
   ink: "--tk-ink",
-  paper: "--tk-paper", surface: "--tk-surface",
+  rail: "--tk-rail", paper: "--tk-paper", surface: "--tk-surface", elev: "--tk-elev",
   line: "--tk-line", lineStrong: "--tk-line-strong",
   accent: "--tk-accent", accentDeep: "--tk-accent-deep", accentSoft: "--tk-accent-soft",
+  success: "--tk-success", successSoft: "--tk-success-soft",
+  warning: "--tk-warning", warningSoft: "--tk-warning-soft",
+  danger: "--tk-danger", dangerSoft: "--tk-danger-soft",
+  info: "--tk-info", infoSoft: "--tk-info-soft",
+  neutral: "--tk-neutral", neutralSoft: "--tk-neutral-soft",
 };
 
 export function hexToChannels(hex: string): string | null {
@@ -83,33 +91,16 @@ function accentForeground(colors: ThemeColors): string {
   return score("#ffffff") >= score("#0d121c") ? "255 255 255" : "13 18 28";
 }
 
-// 全部 8 个必需键都是合法 hex 才通过；legacy 键忽略，多退少补不猜默认值
+// 契约校验的唯一入口在 @conflux/shared：20 键（墨色阶 / 底色 / 分割线 / 全部语义色）
+// 全部是合法 hex 才通过，缺类缺键直接判失败，绝不猜默认值。
 export function normalizeThemeColors(value: unknown): ThemeColors | null {
-  if (!value || typeof value !== "object") return null;
-  const src = value as Record<string, unknown>;
-  const out: Partial<Record<ColorKey, string>> = {};
-  for (const key of COLOR_KEYS) {
-    const v = src[key];
-    if (typeof v !== "string" || !HEX.test(v.trim())) return null;
-    out[key] = v.trim().toLowerCase();
-  }
-  return out as ThemeColors;
+  return validateThemeKit(value).colors;
 }
 
 type StyleTarget = ThemeRoot;
 
-function mixHexToChannels(hexA: string, hexB: string, weightB: number): string | null {
-  const a = hexToChannels(hexA)?.split(" ").map(Number);
-  const b = hexToChannels(hexB)?.split(" ").map(Number);
-  if (!a || !b) return null;
-  const w = Math.max(0, Math.min(1, weightB));
-  const r = Math.round(a[0] * (1 - w) + b[0] * w);
-  const g = Math.round(a[1] * (1 - w) + b[1] * w);
-  const bl = Math.round(a[2] * (1 - w) + b[2] * w);
-  return `${r} ${g} ${bl}`;
-}
-
-// 把色板写入 CSS 变量；null = 清除覆盖，回到 :root 默认
+// 把整套套件色板写入 CSS 变量（契约内全部 20 键 + 派生的 on-accent）；
+// null = 逐一清除覆盖，回到 :root / data-theme 默认。
 export function applyThemeColors(root: StyleTarget = document.documentElement, colors: ThemeColors | null): void {
   for (const key of COLOR_KEYS) {
     const varName = CSS_VAR[key];
@@ -120,35 +111,105 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
       else root.style.removeProperty(varName);
     }
   }
-  if (colors) {
-    const dark = isDarkPaper(colors);
-    const rail = dark
-      ? mixHexToChannels(colors.paper, "#000000", 0.18)
-      : mixHexToChannels(colors.paper, colors.line, 0.38);
-    const elev = dark
-      ? mixHexToChannels(colors.surface, colors.lineStrong, 0.42)
-      : mixHexToChannels(colors.paper, colors.surface, 0.25);
-    if (rail) root.style.setProperty("--tk-rail", rail);
-    else root.style.removeProperty("--tk-rail");
-    if (elev) root.style.setProperty("--tk-elev", elev);
-    else root.style.removeProperty("--tk-elev");
-    root.style.setProperty("--tk-on-accent", accentForeground(colors));
-  } else {
-    root.style.removeProperty("--tk-rail");
-    root.style.removeProperty("--tk-elev");
-    root.style.removeProperty("--tk-on-accent");
-  }
+  if (colors) root.style.setProperty("--tk-on-accent", accentForeground(colors));
+  else root.style.removeProperty("--tk-on-accent");
   root.style.removeProperty("background-color");
 }
 
+// 内置主题即完整套件：与 index.css 的 :root / data-theme="dark" 基线逐通道对齐，
+// 其余主题在保持语义色可辨的前提下按品牌色手工调配。
 export const BUILTIN_THEMES: CustomTheme[] = [
-  { name: "暗黑（默认）", colors: { ink: "#eeeef2", paper: "#17171b", surface: "#1f1f24", line: "#2e2e36", lineStrong: "#40404c", accent: "#f4f4f8", accentDeep: "#ffffff", accentSoft: "#2f2f38" } },
-  { name: "浅色", colors: { ink: "#121216", paper: "#f9f9fb", surface: "#ffffff", line: "#eaebf0", lineStrong: "#d6d8e0", accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2" } },
-  { name: "汇流蓝", colors: { ink: "#111827", paper: "#f7f8fa", surface: "#ffffff", line: "#e6e8ee", lineStrong: "#cdd2df", accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff" } },
-  { name: "海洋深处", colors: { ink: "#0f2440", paper: "#eef4f8", surface: "#ffffff", line: "#d8e3ec", lineStrong: "#b9cbdc", accent: "#0e7490", accentDeep: "#0b5a6e", accentSoft: "#e0f2f7" } },
-  { name: "森林树冠", colors: { ink: "#1d2a20", paper: "#f1f6f1", surface: "#ffffff", line: "#dce7dc", lineStrong: "#b9cdb9", accent: "#2f6b4f", accentDeep: "#24523c", accentSoft: "#e3f0e6" } },
-  { name: "指挥台深色", colors: { ink: "#f1f5f9", paper: "#0e1015", surface: "#171a23", line: "#232836", lineStrong: "#323a4e", accent: "#10b981", accentDeep: "#059669", accentSoft: "#10362c" } },
-  { name: "终端蓝黑", colors: { ink: "#eceff5", paper: "#0b0d12", surface: "#12151e", line: "#1f2432", lineStrong: "#2f374a", accent: "#7e8cff", accentDeep: "#6978ff", accentSoft: "#1b203a" } },
+  {
+    name: "暗黑（默认）",
+    colors: {
+      ink: "#eeeef2", rail: "#141417", paper: "#17171b", surface: "#1f1f24", elev: "#2b2b32",
+      line: "#2e2e36", lineStrong: "#40404c",
+      accent: "#f4f4f8", accentDeep: "#ffffff", accentSoft: "#2f2f38",
+      success: "#22c55e", successSoft: "#142c1e",
+      warning: "#f59e0b", warningSoft: "#362710",
+      danger: "#f87171", dangerSoft: "#38171a",
+      info: "#818cf8", infoSoft: "#1e213e",
+      neutral: "#a1a1aa", neutralSoft: "#27272e",
+    },
+  },
+  {
+    name: "浅色",
+    colors: {
+      ink: "#121216", rail: "#f3f3f6", paper: "#f9f9fb", surface: "#ffffff", elev: "#f4f4f7",
+      line: "#eaebf0", lineStrong: "#d6d8e0",
+      accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2",
+      success: "#15803d", successSoft: "#dcfce7",
+      warning: "#b45309", warningSoft: "#fef3c7",
+      danger: "#b91c1c", dangerSoft: "#fee2e2",
+      info: "#4f46e5", infoSoft: "#eef2ff",
+      neutral: "#71717a", neutralSoft: "#f4f4f5",
+    },
+  },
+  {
+    name: "汇流蓝",
+    colors: {
+      ink: "#111827", rail: "#eceef3", paper: "#f7f8fa", surface: "#ffffff", elev: "#f0f1f6",
+      line: "#e6e8ee", lineStrong: "#cdd2df",
+      accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff",
+      success: "#15803d", successSoft: "#dcfce7",
+      warning: "#b45309", warningSoft: "#fef3c7",
+      danger: "#b91c1c", dangerSoft: "#fee2e2",
+      info: "#0ea5e9", infoSoft: "#e0f2fe",
+      neutral: "#71717a", neutralSoft: "#f4f4f5",
+    },
+  },
+  {
+    name: "海洋深处",
+    colors: {
+      ink: "#0f2440", rail: "#e2ecf3", paper: "#eef4f8", surface: "#ffffff", elev: "#eaf2f7",
+      line: "#d8e3ec", lineStrong: "#b9cbdc",
+      accent: "#0e7490", accentDeep: "#0b5a6e", accentSoft: "#e0f2f7",
+      success: "#15803d", successSoft: "#dcfce7",
+      warning: "#b45309", warningSoft: "#fef3c7",
+      danger: "#b91c1c", dangerSoft: "#fee2e2",
+      info: "#4f46e5", infoSoft: "#eef2ff",
+      neutral: "#71717a", neutralSoft: "#f4f4f5",
+    },
+  },
+  {
+    name: "森林树冠",
+    colors: {
+      ink: "#1d2a20", rail: "#e6efe6", paper: "#f1f6f1", surface: "#ffffff", elev: "#ebf3eb",
+      line: "#dce7dc", lineStrong: "#b9cdb9",
+      accent: "#2f6b4f", accentDeep: "#24523c", accentSoft: "#e3f0e6",
+      success: "#15803d", successSoft: "#dcfce7",
+      warning: "#b45309", warningSoft: "#fef3c7",
+      danger: "#b91c1c", dangerSoft: "#fee2e2",
+      info: "#4f46e5", infoSoft: "#eef2ff",
+      neutral: "#71717a", neutralSoft: "#f4f4f5",
+    },
+  },
+  {
+    name: "指挥台深色",
+    colors: {
+      ink: "#f1f5f9", rail: "#0b0d11", paper: "#0e1015", surface: "#171a23", elev: "#1d2230",
+      line: "#232836", lineStrong: "#323a4e",
+      accent: "#10b981", accentDeep: "#059669", accentSoft: "#10362c",
+      success: "#22c55e", successSoft: "#142c1e",
+      warning: "#f59e0b", warningSoft: "#362710",
+      danger: "#f87171", dangerSoft: "#38171a",
+      info: "#818cf8", infoSoft: "#1e213e",
+      neutral: "#a1a1aa", neutralSoft: "#27272e",
+    },
+  },
+  {
+    name: "终端蓝黑",
+    colors: {
+      ink: "#eceff5", rail: "#080a0e", paper: "#0b0d12", surface: "#12151e", elev: "#181c28",
+      line: "#1f2432", lineStrong: "#2f374a",
+      accent: "#7e8cff", accentDeep: "#6978ff", accentSoft: "#1b203a",
+      success: "#22c55e", successSoft: "#142c1e",
+      warning: "#f59e0b", warningSoft: "#362710",
+      danger: "#f87171", dangerSoft: "#38171a",
+      info: "#38bdf8", infoSoft: "#0e2733",
+      neutral: "#a1a1aa", neutralSoft: "#27272e",
+    },
+  },
 ];
 
 // 纸面色亮度判定：paper 偏暗即视为深色主题（决定 data-theme 联动）
@@ -162,6 +223,9 @@ function isDarkPaper(colors: ThemeColors): boolean {
 export const CUSTOM_THEMES_KEY = "conflux.custom-themes";
 export const ACTIVE_CUSTOM_THEME_KEY = "conflux.active-custom-theme";
 
+// 兼容策略：旧版 localStorage 里只存 8 键的自定义主题不满足套件契约，读取时直接
+// 静默剔除（不迁移、不猜默认值）；若激活名指向被剔除的条目，refreshTokenApplication
+// 自然回落默认暗色。应用不崩溃，导入入口会给出分类级报错引导重新导入完整套件。
 export function listCustomThemes(storage: Storage = window.localStorage): CustomTheme[] {
   try {
     const raw = JSON.parse(storage.getItem(CUSTOM_THEMES_KEY) ?? "[]") as unknown;
@@ -222,7 +286,14 @@ export function setActiveCustomTheme(name: string | null, storage: Storage = win
   clearActivePluginTheme(storage);
   if (name !== null) {
     const theme = listCustomThemes(storage).find((t) => t.name === name) ?? BUILTIN_THEMES.find((t) => t.name === name);
-    if (!theme) return;
+    if (!theme) {
+      // 名称指向不存在的主题（如被剔除的旧版 8 键条目）：清掉残留指针并回落默认。
+      try {
+        storage.removeItem(ACTIVE_CUSTOM_THEME_KEY);
+      } catch { /* ignore */ }
+      refreshTokenApplication(storage, root);
+      return;
+    }
     try {
       storage.setItem(ACTIVE_CUSTOM_THEME_KEY, name);
     } catch { /* ignore */ }
@@ -306,7 +377,7 @@ export function getActivePluginThemeId(storage: Storage = window.localStorage): 
   }
 }
 
-// 应用一个插件主题：8 键色板 + 挂载安全 CSS；保留 Frame-0 预载与原生 chrome 同步
+// 应用一个插件主题：整套套件色板 + 挂载安全 CSS；保留 Frame-0 预载与原生 chrome 同步
 export function applyPluginTheme(
   theme: PluginThemeInput,
   storage: Storage = window.localStorage,

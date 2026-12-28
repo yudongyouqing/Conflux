@@ -60,7 +60,6 @@ describe("Local Skill Manager UI", () => {
         onSelectScreen: (s) => screens.push(s),
         onOpenHistory: () => {},
         onOpenConnect: () => {},
-        onToggleTheme: () => {},
         onToggleSidebar: () => {},
       }),
     );

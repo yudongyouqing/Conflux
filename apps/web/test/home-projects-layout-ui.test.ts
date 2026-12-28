@@ -677,7 +677,7 @@ describe("Curated Sidebar & Two-Row / Side-Split Header", () => {
         onOpenGraph: () => {},
         onOpenSkills: () => {},
         onOpenSettings: () => {},
-        onToggleTheme: () => {},
+        onOpenAppearanceSettings: () => {},
         onToggleSidebar: () => {},
       }),
     );

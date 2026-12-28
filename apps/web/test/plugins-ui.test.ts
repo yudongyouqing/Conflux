@@ -40,13 +40,25 @@ const originalFetch = globalThis.fetch;
 
 const THEME_COLORS = {
   ink: "#c8d3f5",
+  rail: "#161826",
   paper: "#1b1d2b",
   surface: "#232637",
+  elev: "#2a2d42",
   line: "#2e3247",
   lineStrong: "#444a67",
   accent: "#7aa2f7",
   accentDeep: "#5d7fd6",
   accentSoft: "#2b3a5e",
+  success: "#9ece6a",
+  successSoft: "#243324",
+  warning: "#e0af68",
+  warningSoft: "#362e1c",
+  danger: "#f7768e",
+  dangerSoft: "#3d2430",
+  info: "#7dcfff",
+  infoSoft: "#1f3145",
+  neutral: "#8b93bb",
+  neutralSoft: "#262b3d",
 };
 
 function withQueryClient(node: React.ReactElement) {
@@ -71,7 +83,7 @@ afterEach(() => {
 });
 
 describe("Plugin theme engine", () => {
-  it("applyPluginTheme sets 8-key CSS variables and mounts sanitized plugin CSS", () => {
+  it("applyPluginTheme sets the full Theme Kit CSS variables and mounts sanitized plugin CSS", () => {
     const theme = {
       id: "user.accent-mint:mint",
       appearance: "dark" as const,
@@ -85,6 +97,13 @@ describe("Plugin theme engine", () => {
     assert.equal(root.style.getPropertyValue("--tk-paper"), "27 29 43");
     assert.equal(root.style.getPropertyValue("--tk-accent"), "122 162 247");
     assert.equal(root.style.getPropertyValue("--tk-accent-soft"), "43 58 94");
+    // 语义色与底面分类同样整套落地（套件契约 20 键）。
+    assert.equal(root.style.getPropertyValue("--tk-rail"), "22 24 38");
+    assert.equal(root.style.getPropertyValue("--tk-elev"), "42 45 66");
+    assert.equal(root.style.getPropertyValue("--tk-success"), "158 206 106");
+    assert.equal(root.style.getPropertyValue("--tk-danger-soft"), "61 36 48");
+    assert.equal(root.style.getPropertyValue("--tk-info"), "125 207 255");
+    assert.equal(root.style.getPropertyValue("--tk-neutral-soft"), "38 43 61");
     assert.equal(root.dataset.theme, "dark");
 
     const styleEl = document.getElementById(PLUGIN_THEME_CSS_ID);
@@ -152,7 +171,6 @@ describe("Plugins Manager UI", () => {
         onSelectScreen: (s) => screens.push(s),
         onOpenHistory: () => {},
         onOpenConnect: () => {},
-        onToggleTheme: () => {},
         onToggleSidebar: () => {},
       }),
     );
@@ -349,6 +367,10 @@ describe("Plugins Manager UI", () => {
       assert.ok(view.getByTestId("plugin-theme-editor"));
       assert.ok(view.getByTestId("plugin-css-editor"));
     });
+    // 套件编辑器按分类分组，语义色键也在编辑范围内。
+    assert.ok(view.getByText("语义色（危险）"));
+    fireEvent.change(view.getByTestId("plugin-color-danger"), { target: { value: "#ff4d6d" } });
+    assert.equal(document.documentElement.style.getPropertyValue("--tk-danger"), "255 77 109");
     fireEvent.change(view.getByTestId("plugin-color-accent"), { target: { value: "#ff0055" } });
     assert.equal(document.documentElement.style.getPropertyValue("--tk-accent"), "255 0 85");
     fireEvent.change(view.getByTestId("plugin-css-editor"), { target: { value: "b { margin: 0; }" } });
