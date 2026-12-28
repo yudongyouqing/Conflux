@@ -3729,6 +3729,45 @@ test("prewarm is strictly disabled under tests, parks a spare when enabled, and 
   assert.match(failed.reason ?? "", /cli too old/);
 });
 
+test("ClaudeSdkConnection.initialize surfaces fatal executable startup errors instead of RpcClosedError", async () => {
+  const enoent = Object.assign(
+    new ReferenceError("Claude Code native binary not found at claude."),
+    { code: "ENOENT", errorClass: "executable_not_found" },
+  );
+  const conn = new ClaudeSdkConnection(
+    {
+      executable: "claude",
+      args: [],
+      env: {},
+      cwd: process.cwd(),
+      sdkOptions: { disableInProcessTools: true },
+    },
+    {},
+    async () =>
+      (() => {
+        const iter = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: async () => {
+                throw enoent;
+              },
+            };
+          },
+          supportedCommands: async () => {
+            throw enoent;
+          },
+          close() {},
+        };
+        return iter as never;
+      }) as never,
+  );
+  await assert.rejects(
+    () => conn.request("initialize"),
+    /Claude CLI 启动失败：.*Claude Code native binary not found at claude/,
+  );
+  await conn.exited;
+});
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

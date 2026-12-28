@@ -4,7 +4,12 @@ import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { splitModelEffort } from "@conflux/shared";
 import type { CliModeOption, CliModelOption, CliProbeEntry, RuntimeId } from "@conflux/shared";
-import { buildCliSpawnPlan, killWindowsProcessTree, type CliSpawnPlan } from "./cli-launch.js";
+import {
+  buildCliSpawnPlan,
+  killWindowsProcessTree,
+  resolveClaudeSdkExecutable,
+  type CliSpawnPlan,
+} from "./cli-launch.js";
 import type { DB } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
 import { getRuntimeSettings } from "./runtime-env.js";
@@ -535,7 +540,7 @@ async function probeClaudeSdkModels(executable?: string): Promise<ParsedSdkModel
       options: {
         cwd: process.cwd(),
         settingSources: ["user", "project", "local"],
-        ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
+        ...(executable ? { pathToClaudeCodeExecutable: resolveClaudeSdkExecutable(executable) } : {}),
       },
     });
     if (typeof q?.supportedModels !== "function") return null;
