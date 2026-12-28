@@ -104,7 +104,9 @@ export function useDiscoveredProjects(enabled = true) {
 export function useNetworkInfo() {
   return useQuery({
     queryKey: ["system-network"],
-    queryFn: api.getNetworkInfo,
+    // Zero-arg wrapper: react-query would otherwise pass its QueryFunctionContext
+    // into the optional `refresh` parameter.
+    queryFn: () => api.getNetworkInfo(),
     staleTime: 60_000,
   });
 }
