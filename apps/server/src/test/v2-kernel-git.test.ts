@@ -496,7 +496,7 @@ test("resolveLaunchPlan ignores sibling node.exe in nvm-windows style cmd shims 
     const prevPathext = process.env.PATHEXT;
     try {
       process.env.PATH = dir;
-      process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
+      process.env.PATHEXT = ".com;.exe;.bat;.cmd";
       assert.equal(resolveClaudeSdkExecutable("claude", "win32"), resolve(claudeExe));
     } finally {
       process.env.PATH = prevPath;
