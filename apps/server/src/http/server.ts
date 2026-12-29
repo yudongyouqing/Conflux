@@ -62,6 +62,13 @@ import {
 import { ExtensionHost } from "../core/extension-host.js";
 import { PluginSecretsStore } from "../core/plugin-secrets.js";
 import { resetAllLocalStorage } from "../core/reset-storage.js";
+import {
+  acquireDaemonLock,
+  releaseDaemonLock,
+  removeRuntimeInfoIfOwned,
+  writeRuntimeInfoAtomic,
+} from "../core/daemon.js";
+import { AppError } from "../core/errors/index.js";
 
 export interface HttpServerOptions {
   host?: string;
@@ -88,6 +95,10 @@ export interface HttpServerOptions {
     autoSync?: boolean;
     crashBackoffMs?: number;
   };
+  /** When true (CLI serve / daemon mode), acquire daemon.lock and publish runtime.json. */
+  publishRuntime?: boolean;
+  /** Optional callback invoked after POST /system/daemon/shutdown finishes closing the server. */
+  onGracefulShutdown?: () => void;
 }
 
 const TRUSTED_LOCAL_OR_LAN_CORS_RE =
@@ -115,9 +126,36 @@ function phaseMillis(startedAt: number): number {
 
 export async function startHttpServer(opts: HttpServerOptions = {}): Promise<FastifyInstance> {
   const bootStartedAt = performance.now();
+  const startedAtIso = new Date().toISOString();
   let phaseStartedAt = bootStartedAt;
   const config = resolveConfig(opts.scope ?? "global", opts.overrideDataDir);
-  const db: DB = openDb(config);
+  let daemonLockOwned = false;
+  if (opts.publishRuntime) {
+    const lock = acquireDaemonLock(config.dataDir, process.pid);
+    if (!lock.acquired) {
+      throw new AppError(
+        {
+          code: "CONFLICT",
+          title: "已有运行中的 Conflux 后台服务",
+          message: `数据目录 ${config.dataDir} 已被运行中的进程（PID ${lock.ownerPid}）占用，请直接复用或先执行 conflux daemon stop。`,
+          severity: "modal",
+          retryable: false,
+        },
+        409,
+      );
+    }
+    daemonLockOwned = true;
+  }
+  let db: DB;
+  try {
+    db = openDb(config);
+  } catch (err) {
+    if (daemonLockOwned) {
+      releaseDaemonLock(config.dataDir, process.pid);
+      daemonLockOwned = false;
+    }
+    throw err;
+  }
   db.pragma("busy_timeout = 50");
   try {
     const pruned = pruneStaleEmptyExternalShells(db);
@@ -243,6 +281,13 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
     await disposePrewarmedClaude();
     await threadManager.shutdown();
     closeDb(db);
+    if (opts.publishRuntime) {
+      removeRuntimeInfoIfOwned(config.dataDir, process.pid);
+    }
+    if (daemonLockOwned) {
+      releaseDaemonLock(config.dataDir, process.pid);
+      daemonLockOwned = false;
+    }
   };
   app.addHook("onClose", async () => {
     await closeResources();
@@ -327,7 +372,19 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerWorkflowRoutes(app, ctx);
   registerLiveEventsRoutes(app);
   registerMcpHttpRoutes(app, ctx);
-  registerMeshRoutes(app, ctx, tailscaleDetector ? { tailscaleDetector } : {});
+  let shutdownTriggered = false;
+  registerMeshRoutes(app, ctx, {
+    ...(tailscaleDetector ? { tailscaleDetector } : {}),
+    host,
+    startedAtIso,
+    onGracefulShutdown: () => {
+      if (shutdownTriggered) return;
+      shutdownTriggered = true;
+      void app.close().finally(() => {
+        opts.onGracefulShutdown?.();
+      });
+    },
+  });
   registerMicaTerminalRoutes(app, ctx);
   registerFederationRoutes(app, ctx, { threadManager });
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
@@ -356,6 +413,18 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       ? boundAddress.port
       : port;
   ctx.port = boundPort;
+  if (opts.publishRuntime) {
+    writeRuntimeInfoAtomic(config.dataDir, {
+      pid: process.pid,
+      version: APP_VERSION,
+      host,
+      port: boundPort,
+      base_url: `http://127.0.0.1:${boundPort}`,
+      mcp_http_url: `http://127.0.0.1:${boundPort}/mcp`,
+      data_dir: config.dataDir,
+      started_at: startedAtIso,
+    });
+  }
   const listen_ms = phaseMillis(phaseStartedAt);
   const bootTimings: BootPhaseTimings = {
     db_ms,

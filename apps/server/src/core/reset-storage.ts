@@ -130,7 +130,12 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
   const failedPaths: string[] = [];
   const removePath = deps.removePath ?? ((target: string) => rmSync(target, { recursive: true, force: true }));
   const dbBase = dbPath !== ":memory:" ? basename(dbPath).toLowerCase() : "";
-  const keepNames = new Set<string>(["desktop-server.log"]);
+  const keepNames = new Set<string>([
+    "desktop-server.log",
+    "runtime.json",
+    "daemon.lock",
+    "daemon.log",
+  ]);
   if (dbBase) {
     keepNames.add(dbBase);
     keepNames.add(`${dbBase}-wal`);

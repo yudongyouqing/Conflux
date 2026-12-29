@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, Copy, RefreshCw, Terminal, X } from "lucide-react";
 import {
   formatAppErrorAttempts,
@@ -196,13 +196,29 @@ export function ErrorPresenter() {
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [copiedDetail, setCopiedDetail] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const copyCommandTimerRef = useRef<number | null>(null);
+  const copyDetailTimerRef = useRef<number | null>(null);
+
+  const clearCopyTimers = () => {
+    if (copyCommandTimerRef.current !== null) {
+      window.clearTimeout(copyCommandTimerRef.current);
+      copyCommandTimerRef.current = null;
+    }
+    if (copyDetailTimerRef.current !== null) {
+      window.clearTimeout(copyDetailTimerRef.current);
+      copyDetailTimerRef.current = null;
+    }
+  };
 
   const modalId = activeModal?.id ?? null;
   useEffect(() => {
+    clearCopyTimers();
     setCopiedCommand(false);
     setCopiedDetail(false);
     setRetrying(false);
   }, [modalId]);
+
+  useEffect(() => clearCopyTimers, []);
 
   const diagnostic = activeModal ? buildDiagnosticText(activeModal) : null;
   const showSeparateBody = Boolean(
@@ -214,7 +230,11 @@ export function ErrorPresenter() {
     const ok = await copyText(activeModal.command);
     if (!ok) return;
     setCopiedCommand(true);
-    window.setTimeout(() => setCopiedCommand(false), 1800);
+    if (copyCommandTimerRef.current !== null) window.clearTimeout(copyCommandTimerRef.current);
+    copyCommandTimerRef.current = window.setTimeout(() => {
+      copyCommandTimerRef.current = null;
+      setCopiedCommand(false);
+    }, 1800);
   };
 
   const handleCopyDiagnostic = async () => {
@@ -222,7 +242,11 @@ export function ErrorPresenter() {
     const ok = await copyText(formatAppErrorCopyText(activeModal));
     if (!ok) return;
     setCopiedDetail(true);
-    window.setTimeout(() => setCopiedDetail(false), 1800);
+    if (copyDetailTimerRef.current !== null) window.clearTimeout(copyDetailTimerRef.current);
+    copyDetailTimerRef.current = window.setTimeout(() => {
+      copyDetailTimerRef.current = null;
+      setCopiedDetail(false);
+    }, 1800);
   };
 
   const handleRetry = async () => {

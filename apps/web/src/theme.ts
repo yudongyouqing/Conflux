@@ -6,13 +6,12 @@ import type {
   WorkspaceBubbleRadius,
 } from "@conflux/shared";
 import { PLUGIN_SKIN_STYLE_ID_RE, validateThemeKit } from "@conflux/shared";
+import { syncNativeDesktopTheme } from "./desktop-bridge";
 
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
 // 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
 function syncNativeChrome(mode: "dark" | "light", bgHex?: string): void {
-  const bridge = (globalThis as { confluxDesktop?: { setNativeTheme?: (mode: string, bg?: string | null) => void } })
-    .confluxDesktop;
-  bridge?.setNativeTheme?.(mode, bgHex);
+  syncNativeDesktopTheme(mode, bgHex);
 }
 
 export const BOOT_THEME_KEY = "conflux.boot-theme";

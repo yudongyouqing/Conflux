@@ -17,6 +17,8 @@ import {
   type CodexModelProvidersResponse,
   type ContextEntry,
   type ContextKind,
+  type DaemonAutostartStatus,
+  type DaemonStatusResponse,
   type DeploySkillRequest,
   type DiscoveredProjectCandidate,
   type FederationSettings,
@@ -262,6 +264,12 @@ export const api = {
   getGraph: () => request<Graph>("/graph"),
   getNetworkInfo: (refresh?: boolean) =>
     request<SystemNetworkInfo>(refresh ? "/system/network?refresh=1" : "/system/network"),
+  getDaemonStatus: () => request<DaemonStatusResponse>("/system/daemon/status"),
+  setDaemonAutostart: (enabled: boolean) =>
+    request<{ ok: boolean; autostart: DaemonAutostartStatus }>("/system/daemon/autostart", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
   setTailscaleServe: (enabled: boolean) =>
     request<TailscaleServeActionResult>(
       "/system/tailscale/serve",

@@ -1,3 +1,5 @@
+import { getDesktopBridge } from "./desktop-bridge";
+
 export type UpdaterStatus =
   | "idle"
   | "checking"
@@ -53,14 +55,12 @@ function writeStorage(key: string, value: string | null): void {
 }
 
 function desktopUpdaterBridge(): DesktopUpdaterBridge | null {
-  const bridge = (window as Window).confluxDesktop?.updater as
-    | DesktopUpdaterBridge
-    | undefined;
+  const bridge = getDesktopBridge()?.updater as DesktopUpdaterBridge | undefined;
   if (bridge && typeof bridge.check === "function") return bridge;
   return null;
 }
 
-// True only inside the Tauri desktop shell with the updater bridge injected.
+// True inside any desktop shell that injects an updater bridge.
 export function isDesktopUpdaterAvailable(): boolean {
   return typeof window !== "undefined" && desktopUpdaterBridge() !== null;
 }

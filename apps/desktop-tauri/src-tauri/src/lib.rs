@@ -673,6 +673,67 @@ fn is_conflux_health_payload(body: &str) -> bool {
     }
 }
 
+// Resolve the shared Conflux data home (`CONFLUX_HOME` or `~/.muiltchat`) so
+// desktop shells discover an already-running standalone daemon via runtime.json.
+pub fn resolve_conflux_data_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("CONFLUX_HOME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(windows)]
+    let home = env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("HOME").ok().filter(|s| !s.trim().is_empty()))?;
+    #[cfg(not(windows))]
+    let home = env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()))?;
+    Some(PathBuf::from(home).join(".muiltchat"))
+}
+
+// Parse the bound port from `runtime.json` if present and valid.
+pub fn read_runtime_port_from_file(path: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let port = json.get("port")?.as_u64()?;
+    if (1..=65535).contains(&port) {
+        Some(port as u16)
+    } else {
+        None
+    }
+}
+
+// Choose the port for launching or reusing the local Conflux server, preferring
+// a `/healthz`-verified port published in `runtime.json` by a standalone daemon.
+pub fn select_launch_port_status_with_runtime<P, B, E>(
+    explicit_raw: Option<&str>,
+    runtime_port: Option<u16>,
+    probe: P,
+    is_bindable: B,
+    ephemeral: E,
+) -> Result<(u16, bool), String>
+where
+    P: Fn(u16) -> PortProbe,
+    B: Fn(u16) -> bool,
+    E: Fn() -> Option<u16>,
+{
+    let explicit = explicit_raw
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
+    if explicit.is_none() {
+        if let Some(rp) = runtime_port.filter(|&p| p > 0) {
+            if probe(rp) == PortProbe::HealthyConflux {
+                return Ok((rp, true));
+            }
+        }
+    }
+    select_launch_port_status_with(explicit_raw, probe, is_bindable, ephemeral)
+}
+
 // Choose the port for launching or reusing the local Conflux server and
 pub fn select_launch_port_status_with<P, B, E>(
     explicit_raw: Option<&str>,
@@ -750,8 +811,12 @@ fn select_launch_port_status(
     explicit_raw: Option<&str>,
     bind_host: &str,
 ) -> Result<(u16, bool), String> {
-    select_launch_port_status_with(
+    let runtime_port = resolve_conflux_data_dir()
+        .map(|dir| dir.join("runtime.json"))
+        .and_then(|path| read_runtime_port_from_file(&path));
+    select_launch_port_status_with_runtime(
         explicit_raw,
+        runtime_port,
         |p| probe_port_for_conflux(p, HEALTHZ_PROBE_BUDGET_MS),
         |p| can_bind_port(bind_host, p),
         || pick_ephemeral_port(bind_host),
@@ -1535,6 +1600,8 @@ fn build_desktop_bridge_script_inner(mode: &str, bg_hex: &str) -> String {
     }},
   }};
   window.confluxDesktop = Object.freeze({{
+    isDesktop: true,
+    shellKind: "tauri",
     isTauri: true,
     isElectron: false,
     platform: "{platform}",
@@ -2131,6 +2198,8 @@ mod tests {
     fn desktop_bridge_script_exposes_conflux_desktop_contract() {
         let script = build_desktop_bridge_script();
         assert!(script.contains("window.confluxDesktop"));
+        assert!(script.contains("isDesktop: true"));
+        assert!(script.contains("shellKind: \"tauri\""));
         assert!(script.contains("pickProjectDirectory"));
         assert!(script.contains("setNativeTheme"));
         assert!(script.contains("isTauri: true"));
@@ -2138,6 +2207,58 @@ mod tests {
         assert!(script.contains("invoke(\"updater_check\")"));
         assert!(script.contains("invoke(\"updater_download_and_install\")"));
         assert!(script.contains("conflux://updater-status"));
+    }
+
+    #[test]
+    fn runtime_json_discovery_attaches_to_live_daemon_and_ignores_stale_entries() {
+        let tmp = env::temp_dir().join(format!(
+            "conflux-rt-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let rt_file = tmp.join("runtime.json");
+
+        // Missing file -> None
+        assert_eq!(read_runtime_port_from_file(&rt_file), None);
+
+        // Corrupt JSON -> None
+        fs::write(&rt_file, "{bad json").unwrap();
+        assert_eq!(read_runtime_port_from_file(&rt_file), None);
+
+        // Out-of-range port -> None
+        fs::write(&rt_file, r#"{"port": 0}"#).unwrap();
+        assert_eq!(read_runtime_port_from_file(&rt_file), None);
+
+        // Valid custom port -> Some(24567)
+        fs::write(&rt_file, r#"{"pid": 42, "port": 24567}"#).unwrap();
+        assert_eq!(read_runtime_port_from_file(&rt_file), Some(24567));
+
+        // Healthy daemon on runtime.json port is reused directly even if non-default.
+        let attached = select_launch_port_status_with_runtime(
+            None,
+            Some(24567),
+            |p| if p == 24567 { PortProbe::HealthyConflux } else { PortProbe::Closed },
+            |_| true,
+            || Some(33333),
+        )
+        .unwrap();
+        assert_eq!(attached, (24567, true));
+
+        // Stale runtime.json port (Closed) falls back cleanly to default launch port.
+        let fallback = select_launch_port_status_with_runtime(
+            None,
+            Some(24567),
+            |_| PortProbe::Closed,
+            |p| p == DEFAULT_PORT,
+            || Some(33333),
+        )
+        .unwrap();
+        assert_eq!(fallback, (DEFAULT_PORT, false));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
