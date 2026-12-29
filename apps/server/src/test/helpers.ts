@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
-import { openDb, stopWalCheckpoint, type DB } from "../core/db.js";
+import { closeDb, openDb, type DB } from "../core/db.js";
 import { resolveGitBinary } from "../core/git-worktree.js";
 
 /**
@@ -22,8 +22,7 @@ export function makeDb(): { db: DB; dataDir: string; cleanup: () => void } {
     dataDir: dir,
     cleanup: () => {
       try {
-        stopWalCheckpoint(db);
-        if (db.open) db.close();
+        closeDb(db);
         rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       } catch {
         // Windows WAL locks can linger briefly; temp dir is disposable.

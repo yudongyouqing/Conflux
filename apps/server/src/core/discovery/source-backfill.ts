@@ -163,12 +163,12 @@ export function pruneObservedSubagentThreads(
 
   if (toDelete.length === 0) return { prunedThreads: 0, prunedProjects: 0 };
 
-  const delFts = db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`);
+  // Cascaded transcript_entries deletes drive the FTS sync triggers; no
+  // manual mirror cleanup exists under the external-content index.
   const delThread = db.prepare(`DELETE FROM agent_threads WHERE id = ?`);
   const tx = db.transaction(() => {
     let prunedThreads = 0;
     for (const id of toDelete) {
-      delFts.run(id);
       prunedThreads += delThread.run(id).changes;
     }
     db.prepare(

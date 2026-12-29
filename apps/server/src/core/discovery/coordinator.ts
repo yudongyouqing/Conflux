@@ -190,9 +190,16 @@ export class DiscoveryCoordinator {
         const watchKey = `${target}::${recursive ? "r" : "n"}`;
         if (watched.has(watchKey)) continue;
         watched.add(watchKey);
-        const onChange = (_eventType: string, filename: string | Buffer | null) => {
+        const onChange = (eventType: string, filename: string | Buffer | null) => {
           if (!isRelevantWatchFilename(filename)) return;
-          scanner.invalidate?.();
+          // Steady-state appends to already-tracked transcripts must not
+          // invalidate the scanner: that would force a full directory
+          // re-list + stat every debounce window during event storms.
+          // Structural events (rename = create/delete/move) and changes to
+          // files the scanner is not tracking still trigger a full rescan.
+          const known =
+            eventType !== "rename" && scanner.isHotWatchFilename?.(String(filename)) === true;
+          if (!known) scanner.invalidate?.();
           this.dirtyScanners.add(scanner);
           this.scheduleScan();
         };
@@ -294,7 +301,12 @@ export class DiscoveryCoordinator {
       this.dirtyScanners.clear();
       const targetScanners = dirtySubset ? [...dirtySubset] : this.scanners;
       const scannedRuntimes = new Set<string>(targetScanners.map((s) => s.runtime));
-      const incremental = trigger.fromPoll === true && this.watchers.length > 0;
+      // Watch-triggered steady-state scans and poll fallbacks both run in
+      // incremental mode when watchers exist, so they take the scanners'
+      // hot-only path (stat just the tracked files) instead of re-listing
+      // every transcript directory every ~400ms during write storms.
+      const incremental =
+        (trigger.fromPoll === true || trigger.fromWatch === true) && this.watchers.length > 0;
 
       const sessions: DiscoveredSession[] = [];
       for (let i = 0; i < targetScanners.length; i++) {
@@ -751,6 +763,10 @@ export class DiscoveryCoordinator {
         project_id: thread.project_id,
         thread_id: threadId,
         payload: { items: res.items, next_cursor: res.next_cursor },
+        // Live subscribers get the full delta; the reconnect ring buffer must
+        // not retain hundreds of MB of transcript items during event storms
+        // (clients reconcile transcripts over HTTP after reconnecting).
+        transient: true,
       });
     }
   }

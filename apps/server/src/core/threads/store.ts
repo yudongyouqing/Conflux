@@ -22,7 +22,7 @@ import type {
   ThreadSdkConfig,
   ThreadState,
 } from "@conflux/shared";
-import { nowIso, type DB } from "../db.js";
+import { nowIso, runInDeferredWriteWindow, type DB } from "../db.js";
 import { publishLiveEvent } from "../event-bus.js";
 import { normalizePathKey } from "../git-worktree.js";
 import { findExistingProjectForDir, invalidateProjectCache } from "../projects.js";
@@ -273,6 +273,10 @@ interface StoreStatements {
   pendingForOne: Database.Statement<[string]>;
   roomsForOne: Database.Statement<[string]>;
   listAllThreads: Database.Statement<[]>;
+  insertThreadEvent: Database.Statement<[string, number | null, string, string, string]>;
+  listThreadEvents: Database.Statement<[string, number, number]>;
+  getOwnerToken: Database.Statement<[string]>;
+  heartbeatThread: Database.Statement<[string, string, string, string]>;
 }
 
 const storeStmtCache = new WeakMap<DB, StoreStatements>();
@@ -307,6 +311,26 @@ function getStoreStmts(db: DB): StoreStatements {
          LEFT JOIN projects p ON p.id = t.project_id
          WHERE t.dismissed_at IS NULL AND t.archived = 0
          ORDER BY CASE WHEN t.state IN ('waiting_approval','running','idle') THEN 0 ELSE 1 END, t.updated_at DESC`,
+      ),
+      insertThreadEvent: db.prepare<[string, number | null, string, string, string]>(
+        `INSERT INTO thread_events (thread_id, run_id, type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ),
+      listThreadEvents: db.prepare<[string, number, number]>(
+        `SELECT * FROM thread_events
+         WHERE thread_id = ? AND seq > ?
+         ORDER BY seq ASC
+         LIMIT ?`,
+      ),
+      getOwnerToken: db.prepare<[string]>(
+        `SELECT owner_token FROM agent_threads WHERE id = ?`,
+      ),
+      heartbeatThread: db.prepare<[string, string, string, string]>(
+        `UPDATE agent_threads
+         SET heartbeat_at = MAX(COALESCE(heartbeat_at, ''), ?),
+             last_seen_at = MAX(last_seen_at, ?),
+             updated_at = ?
+         WHERE id = ?`,
       ),
     };
     storeStmtCache.set(db, cached);
@@ -421,9 +445,7 @@ export function getThread(db: DB, id: string): AgentThread | null {
 }
 
 export function getThreadOwnerToken(db: DB, id: string): string | null {
-  const row = db.prepare(`SELECT owner_token FROM agent_threads WHERE id = ?`).get(id) as
-    | { owner_token: string | null }
-    | undefined;
+  const row = getStoreStmts(db).getOwnerToken.get(id) as { owner_token: string | null } | undefined;
   return row?.owner_token ?? null;
 }
 
@@ -736,13 +758,7 @@ export function updateThread(
 
 export function heartbeatThread(db: DB, id: string): void {
   const now = nowIso();
-  db.prepare(
-    `UPDATE agent_threads
-     SET heartbeat_at = MAX(COALESCE(heartbeat_at, ''), ?),
-         last_seen_at = MAX(last_seen_at, ?),
-         updated_at = ?
-     WHERE id = ?`,
-  ).run(now, now, now, id);
+  getStoreStmts(db).heartbeatThread.run(now, now, now, id);
 }
 
 // Bind the latest registration generation to its connection. Every
@@ -932,8 +948,9 @@ export function listMicaBoundThreads(db: DB): AgentThread[] {
 }
 
 export function deleteThreadRow(db: DB, id: string): boolean {
+  // transcript_entries cascade drives the FTS sync triggers; no manual mirror
+  // cleanup is needed (or possible) with the external-content index.
   const tx = db.transaction(() => {
-    db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`).run(id);
     return db.prepare(`DELETE FROM agent_threads WHERE id = ?`).run(id).changes > 0;
   });
   return tx();
@@ -1120,6 +1137,10 @@ export function listQueuedRunIds(db: DB, threadId: string): number[] {
   ).map((r) => r.id);
 }
 
+// Append one persisted thread event. High-frequency callers (the managed
+// executor's notification storm path) pass `deferred: true` so the insert
+// joins the shared deferred write window: the row is visible immediately on
+// this connection while the WAL commit is batched into one transaction.
 export function appendThreadEvent(
   db: DB,
   input: {
@@ -1128,14 +1149,19 @@ export function appendThreadEvent(
     type: ThreadEventType;
     payload: Record<string, unknown>;
   },
+  opts: { deferred?: boolean } = {},
 ): ThreadEvent {
   const now = nowIso();
-  const res = db
-    .prepare(
-      `INSERT INTO thread_events (thread_id, run_id, type, payload_json, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    )
-    .run(input.threadId, input.runId ?? null, input.type, JSON.stringify(input.payload), now);
+  const stmts = getStoreStmts(db);
+  const insert = () =>
+    stmts.insertThreadEvent.run(
+      input.threadId,
+      input.runId ?? null,
+      input.type,
+      JSON.stringify(input.payload),
+      now,
+    );
+  const res = opts.deferred ? runInDeferredWriteWindow(db, insert) : insert();
   return {
     seq: Number(res.lastInsertRowid),
     thread_id: input.threadId,
@@ -1152,14 +1178,11 @@ export function listThreadEvents(
   afterSeq = 0,
   limit = 400,
 ): ThreadEvent[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM thread_events
-       WHERE thread_id = ? AND seq > ?
-       ORDER BY seq ASC
-       LIMIT ?`,
-    )
-    .all(threadId, afterSeq, Math.max(1, Math.min(limit, 1000))) as EventRow[];
+  const rows = getStoreStmts(db).listThreadEvents.all(
+    threadId,
+    afterSeq,
+    Math.max(1, Math.min(limit, 1000)),
+  ) as EventRow[];
   return rows.map(toEvent);
 }
 
@@ -1492,10 +1515,8 @@ export function pruneStaleEmptyExternalShells(
     ).map((r) => r.id);
 
     let prunedThreads = 0;
-    const delFts = db.prepare(`DELETE FROM transcript_entries_fts WHERE thread_id = ?`);
     const delThread = db.prepare(`DELETE FROM agent_threads WHERE id = ?`);
     for (const id of shellIds) {
-      delFts.run(id);
       prunedThreads += delThread.run(id).changes;
     }
 

@@ -9,12 +9,17 @@ export interface LiveEventFilter {
 }
 
 type LiveListener = (event: LiveEventEnvelope) => void;
+// SSE frame listeners receive the fully assembled `id: ...\ndata: ...\n\n`
+// wire string instead of the envelope, so one publish serializes once no
+// matter how many subscribers match.
+type LiveFrameListener = (frame: string) => void;
 
 const RING_BUFFER_LIMIT = 800;
 
 let nextEventId = 0;
 const ringBuffer: LiveEventEnvelope[] = [];
 const listeners = new Set<{ fn: LiveListener; filter?: LiveEventFilter }>();
+const frameListeners = new Set<{ fn: LiveFrameListener; filter?: LiveEventFilter }>();
 
 function matchesFilter(ev: LiveEventEnvelope, filter?: LiveEventFilter): boolean {
   if (!filter) return true;
@@ -59,6 +64,16 @@ export function publishLiveEvent(input: {
       entry.fn(envelope);
     } catch { /* ignore */ }
   }
+  if (frameListeners.size > 0) {
+    let frame: string | null = null;
+    for (const entry of frameListeners) {
+      if (!matchesFilter(envelope, entry.filter)) continue;
+      if (frame === null) frame = `id: ${envelope.id}\ndata: ${JSON.stringify(envelope)}\n\n`;
+      try {
+        entry.fn(frame);
+      } catch { /* ignore */ }
+    }
+  }
   return envelope;
 }
 
@@ -85,8 +100,21 @@ export function subscribeLiveEvents(
   };
 }
 
+// Subscribe to pre-serialized SSE frames (the /live/events wire format).
+export function subscribeLiveEventFrames(
+  fn: LiveFrameListener,
+  filter?: LiveEventFilter,
+): () => void {
+  const entry = { fn, filter };
+  frameListeners.add(entry);
+  return () => {
+    frameListeners.delete(entry);
+  };
+}
+
 export function resetLiveEventBusForTest(): void {
   ringBuffer.length = 0;
   listeners.clear();
+  frameListeners.clear();
   nextEventId = 0;
 }

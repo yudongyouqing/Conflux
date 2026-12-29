@@ -45,6 +45,8 @@ export interface ResearchAgentNode {
   title: string;
   status: "running" | "retrying" | "done" | "stopped";
   elapsedSec: number;
+  /** Wall-clock start anchor for live agents; the leaf timer derives the ticking text. */
+  startedAtMs?: number;
   steps: ResearchStepItem[];
   summary?: string;
   threadId?: string;
@@ -67,6 +69,9 @@ export interface RealtimeExecutionModel {
   sources: number;
   tokens: number;
   elapsedMs: number;
+  /** Total-run stopwatch anchors; `elapsedEndMs === null` while still active. */
+  elapsedStartMs: number | null;
+  elapsedEndMs: number | null;
   stoppableTaskIds: string[];
   canInterruptThread: boolean;
   /** 本轮已完成的多 Agent 研究产出（后台任务总结 / 委派回执），供锚定核验。 */
@@ -253,7 +258,8 @@ export interface BuildRealtimeExecutionInput {
   backgroundTasks: LiveBackgroundTask[];
   peerCalls: Message[];
   contextUsage?: ThreadContextUsage | null;
-  nowMs: number;
+  /** Reference time for elapsed/retry windows; defaults to Date.now(). */
+  nowMs?: number;
 }
 
 export function buildRealtimeExecutionModel(
@@ -268,8 +274,8 @@ export function buildRealtimeExecutionModel(
     backgroundTasks,
     peerCalls,
     contextUsage,
-    nowMs,
   } = input;
+  const nowMs = input.nowMs ?? Date.now();
 
   // Slice persisted events to the latest user turn so the card reflects the live/current run
   let lastUserIdx = -1;
@@ -316,9 +322,12 @@ export function buildRealtimeExecutionModel(
     .join("\n");
 
   const combinedAnswer = liveAssistantText || persistedAssistantText;
-  const { intro: answerIntro, takeaways: answerTakeaways } = parseAnswerPreview(combinedAnswer);
-
   const threadRunning = thread?.state === "running";
+  // While streaming, the preview only needs the head of the answer; scanning
+  // the first ~4KB per rebuild keeps regex cost flat even for very long runs.
+  const { intro: answerIntro, takeaways: answerTakeaways } = parseAnswerPreview(
+    threadRunning ? combinedAnswer.slice(0, 4096) : combinedAnswer,
+  );
 
   // Collect real persisted tool calls keyed by tool id (latest state wins)
   const toolMap = new Map<
@@ -481,6 +490,7 @@ export function buildRealtimeExecutionModel(
           ? "stopped"
           : "done",
       elapsedSec,
+      ...(isRunning ? { startedAtMs: startMs } : {}),
       steps: steps.slice(-6),
       summary: !isRunning ? clipText(summaryText || (task.status === "failed" ? "执行失败" : "已完成"), 96) : undefined,
     });
@@ -512,6 +522,7 @@ export function buildRealtimeExecutionModel(
           ? "stopped"
           : "done",
       elapsedSec,
+      ...(isRunning ? { startedAtMs: startMs } : {}),
       steps,
       summary: !isRunning ? clipText(sub.summary || "已完成", 96) : undefined,
     });
@@ -566,6 +577,7 @@ export function buildRealtimeExecutionModel(
       title: clipText(sub.name, 64),
       status: isRunning ? "running" : "done",
       elapsedSec,
+      ...(isRunning ? { startedAtMs: startMs } : {}),
       steps,
       summary: !isRunning ? clipText(latestCall?.reply || "已完成", 96) : undefined,
       threadId: sub.threadId,
@@ -611,6 +623,7 @@ export function buildRealtimeExecutionModel(
       title: clipText(thread?.name || "主会话执行", 64),
       status: retryActive ? "retrying" : threadRunning && !mainDone ? "running" : "done",
       elapsedSec: Math.max(0.1, (endMs - validStart) / 1000),
+      ...(retryActive || (threadRunning && !mainDone) ? { startedAtMs: validStart } : {}),
       steps: steps.slice(-6),
       summary: mainDone
         ? clipText(
@@ -708,10 +721,57 @@ export function buildRealtimeExecutionModel(
     sources,
     tokens,
     elapsedMs,
+    elapsedStartMs: Number.isFinite(earliestStartMs) ? earliestStartMs : null,
+    elapsedEndMs: Number.isFinite(earliestStartMs) ? (isActive ? null : Math.max(latestEventMs, earliestStartMs)) : null,
     stoppableTaskIds,
     canInterruptThread: Boolean(thread && thread.kind === "managed" && thread.state === "running"),
     researchOutputs,
   };
+}
+
+const EMPTY_EXECUTION_MODEL: RealtimeExecutionModel = {
+  question: "",
+  promptText: "",
+  phase: "idle",
+  workingCount: 0,
+  planDone: false,
+  agents: [],
+  writingStarted: false,
+  writingDone: false,
+  answerIntro: "",
+  answerTakeaways: [],
+  sources: 0,
+  tokens: 0,
+  elapsedMs: 0,
+  elapsedStartMs: null,
+  elapsedEndMs: null,
+  stoppableTaskIds: [],
+  canInterruptThread: false,
+  researchOutputs: [],
+};
+
+/**
+ * Leaf stopwatch: it ticks on its own 100ms interval and re-renders only this
+ * text node, never the whole card or the realtime model behind it.
+ */
+function LiveElapsedTimer({
+  startMs,
+  endMs,
+  className,
+}: {
+  startMs: number;
+  endMs?: number | null;
+  className?: string;
+}) {
+  const [, setTick] = useState(0);
+  const running = endMs === null || endMs === undefined;
+  useEffect(() => {
+    if (!running) return;
+    const interval = window.setInterval(() => setTick((t) => (t + 1) % 1_000_000), 100);
+    return () => window.clearInterval(interval);
+  }, [running]);
+  const end = running ? Date.now() : (endMs ?? startMs);
+  return <span className={className}>{formatSeconds(Math.max(0, end - startMs))}</span>;
 }
 
 export function ParallelResearchCard({
@@ -767,15 +827,18 @@ export function ParallelResearchCard({
 
   const [rendered, setRendered] = useState(open);
   const [exiting, setExiting] = useState(false);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [manualOpenById, setManualOpenById] = useState<Record<string, boolean>>({});
+  // Cheap re-render anchors: manual refresh clicks, and a slow 1s cadence that
+  // only runs while the card shows a transient retry state (its 15s window
+  // must expire even when no further events arrive).
+  const [refreshEpoch, setRefreshEpoch] = useState(0);
+  const [retryTick, setRetryTick] = useState(0);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (open) {
       setRendered(true);
       setExiting(false);
-      setNowMs(Date.now());
       return;
     }
     if (!rendered) return;
@@ -797,33 +860,35 @@ export function ParallelResearchCard({
     setManualOpenById({});
   }, [threadId]);
 
+  // The full realtime model is only built while the card is actually on
+  // screen; a closed card must not rebuild agents/steps on every SSE delta.
   const model = useMemo(
     () =>
-      buildRealtimeExecutionModel({
-        thread,
-        events,
-        overlay,
-        subagents,
-        sdkSubagents,
-        backgroundTasks,
-        peerCalls,
-        contextUsage,
-        nowMs,
-      }),
-    [thread, events, overlay, subagents, sdkSubagents, backgroundTasks, peerCalls, contextUsage, nowMs],
+      open || rendered
+        ? buildRealtimeExecutionModel({
+            thread,
+            events,
+            overlay,
+            subagents,
+            sdkSubagents,
+            backgroundTasks,
+            peerCalls,
+            contextUsage,
+          })
+        : EMPTY_EXECUTION_MODEL,
+    [thread, events, overlay, subagents, sdkSubagents, backgroundTasks, peerCalls, contextUsage, open, rendered, refreshEpoch, retryTick],
   );
 
   const isRunning =
     model.phase === "planning" || model.phase === "working" || model.phase === "writing";
 
-  // Tick real elapsed timers ONLY while execution is live
+  // Let a lingering retry badge age out of its 15s window without any event.
+  const retrying = model.agents.some((a) => a.status === "retrying");
   useEffect(() => {
-    if (!open || !isRunning) return;
-    const interval = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 100);
+    if (!open || !retrying) return;
+    const interval = window.setInterval(() => setRetryTick((v) => v + 1), 1000);
     return () => window.clearInterval(interval);
-  }, [open, isRunning]);
+  }, [open, retrying]);
 
   // Keep streaming answer in view as SSE deltas arrive
   useEffect(() => {
@@ -862,7 +927,7 @@ export function ParallelResearchCard({
   };
 
   const handleRefresh = () => {
-    setNowMs(Date.now());
+    setRefreshEpoch((e) => e + 1);
     if (!threadId) return;
     void qc.invalidateQueries({ queryKey: ["thread-detail", threadId] });
     void qc.invalidateQueries({ queryKey: ["thread-events", threadId] });
@@ -1079,9 +1144,16 @@ export function ParallelResearchCard({
                           {agent.title}
                         </span>
 
-                        <span className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint">
-                          {agent.elapsedSec.toFixed(1)}s
-                        </span>
+                        {agent.status === "running" || agent.status === "retrying" ? (
+                          <LiveElapsedTimer
+                            startMs={agent.startedAtMs ?? Date.now() - agent.elapsedSec * 1000}
+                            className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint"
+                          />
+                        ) : (
+                          <span className="shrink-0 font-mono text-2xs tabular-nums text-ink-faint">
+                            {agent.elapsedSec.toFixed(1)}s
+                          </span>
+                        )}
 
                         <ChevronDown
                           className="cfx-acc-chevron h-3.5 w-3.5 shrink-0 text-ink-faint"
@@ -1224,7 +1296,11 @@ export function ParallelResearchCard({
               data-testid="research-stat-time"
               className="font-mono text-xs font-semibold tabular-nums text-ink"
             >
-              {formatSeconds(model.elapsedMs)}
+              {model.elapsedStartMs !== null ? (
+                <LiveElapsedTimer startMs={model.elapsedStartMs} endMs={model.elapsedEndMs} />
+              ) : (
+                formatSeconds(model.elapsedMs)
+              )}
             </div>
           </div>
           <div>

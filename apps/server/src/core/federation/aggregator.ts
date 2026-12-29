@@ -914,6 +914,9 @@ export class FederationAggregator {
           type: "transcript.delta",
           thread_id: remote.id,
           payload: envelope.payload ?? {},
+          // Same storm protection as local deltas: live subscribers receive
+          // the full payload, the replay ring buffer keeps nothing.
+          transient: true,
         });
         return;
       }

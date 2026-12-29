@@ -80,7 +80,7 @@ import {
   type TurnSkillReference,
   type WorkspaceCreateMode,
 } from "@conflux/shared";
-import { nowIso, type DB } from "../db.js";
+import { flushDeferredWriteWindow, nowIso, type DB } from "../db.js";
 import { logger } from "../../log.js";
 import { spawnAppServer } from "../managed-codex/process.js";
 import { isApprovalDecision, type ApprovalResponseExtra } from "../managed-codex/approvals.js";
@@ -4399,6 +4399,9 @@ export class ThreadManager {
       live.proc.kill();
     }
     await Promise.all(active.map((l) => l.proc.exited));
+    // Persist any batched notification events still sitting in the deferred
+    // write window before callers close the database handle.
+    flushDeferredWriteWindow(this.db);
   }
 
   private makeRouter(): { router: { live: LiveThreadProcess | null }; handlers: RpcHandlers } {
@@ -5073,7 +5076,11 @@ export class ThreadManager {
       (normalized.turnId === null || normalized.turnId === live.activeTurn.turnId);
     const turnId = normalized.turnId ?? (matchesActive ? live.activeTurn!.turnId : null);
     const runId = matchesActive ? live.activeTurn!.runId : null;
-    const thread = getThread(this.db, live.threadId);
+    // The in-memory live registry already carries the project id; only fall
+    // back to the full two-subquery getThread SELECT when it is somehow
+    // unset, instead of running it for every single notification.
+    const projectId =
+      live.projectId ?? (getThread(this.db, live.threadId)?.project_id ?? null);
     const payload: Record<string, unknown> = {
       ...normalized.payload,
       ...(turnId ? { turnId } : {}),
@@ -5116,15 +5123,22 @@ export class ThreadManager {
       }
     }
 
-    const ev = appendThreadEvent(this.db, {
-      threadId: live.threadId,
-      runId,
-      type: normalized.type,
-      payload,
-    });
+    const ev = appendThreadEvent(
+      this.db,
+      {
+        threadId: live.threadId,
+        runId,
+        type: normalized.type,
+        payload,
+      },
+      // Notification bursts join the shared deferred write window so a
+      // multi-agent storm commits as batched transactions instead of one
+      // autocommit frame per event.
+      { deferred: true },
+    );
     publishLiveEvent({
       type: "thread.event",
-      project_id: thread?.project_id ?? live.projectId,
+      project_id: projectId,
       thread_id: live.threadId,
       payload: { event: ev },
     });
