@@ -22,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { openErrorModal } from "../errors";
 import { useSkillsInventory } from "../hooks";
 import { MarkdownText } from "./MarkdownText";
 
@@ -173,6 +174,11 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
     await qc.invalidateQueries({ queryKey: ["skills-inventory"] });
   };
 
+  const surfaceSkillError = (err: unknown) => {
+    const normalized = openErrorModal(err);
+    setError(normalized.message || normalized.title);
+  };
+
   const handleToggle = async (dep: SkillDeployment) => {
     setBusyAction(`toggle:${dep.id}`);
     setError(null);
@@ -186,7 +192,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
       await refreshInventory();
       setNotice(`${dep.skill_name} 已${dep.enabled ? "禁用" : "启用"}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceSkillError(err);
     } finally {
       setBusyAction(null);
     }
@@ -212,7 +218,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
       await refreshInventory();
       setNotice(`已复制部署到 ${res.target_dir}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceSkillError(err);
     } finally {
       setBusyAction(null);
     }
@@ -230,7 +236,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
       await refreshInventory();
       setNotice(`已保存 SKILL.md（hash: ${res.content_hash}）`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceSkillError(err);
     } finally {
       setSaving(false);
     }
@@ -246,7 +252,7 @@ export function SkillsView({ onBackToWorkspace }: SkillsViewProps = {}) {
       await refreshInventory();
       setNotice(`已删除部署副本：${dep.skill_dir}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceSkillError(err);
     } finally {
       setBusyAction(null);
     }

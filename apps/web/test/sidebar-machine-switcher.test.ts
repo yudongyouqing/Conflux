@@ -447,15 +447,24 @@ describe("WorkspaceSidebar machine & Tailscale switcher", () => {
       describeTailscaleConnectFailure({ ...onlinePeer, online: false }, { ok: false }),
       /yuqi 不在线/,
     );
-    // Other HTTP verdicts keep the raw diagnostic without inventing a cause.
+    // 502/503/504: Tailscale Serve proxy IS online, but local Conflux upstream is not responding / port-mismatched.
+    const badGatewayCopy = describeTailscaleConnectFailure(onlinePeer, {
+      ok: false,
+      status: 502,
+      error: "Tailscale 代理返回 HTTP 502（对方本地 Conflux 未运行或代理端口不匹配）",
+      error_kind: "bad_gateway",
+    });
+    assert.match(badGatewayCopy, /Tailscale Serve/);
+    assert.match(badGatewayCopy, /tailscale serve status/);
+    // Other HTTP verdicts (e.g. 500) keep the raw diagnostic without inventing a cause.
     assert.match(
       describeTailscaleConnectFailure(onlinePeer, {
         ok: false,
-        status: 502,
-        error: "节点返回 HTTP 502",
+        status: 500,
+        error: "节点返回 HTTP 500",
         error_kind: "http",
       }),
-      /无法连接 yuqi（节点返回 HTTP 502）/,
+      /无法连接 yuqi（节点返回 HTTP 500）/,
     );
   });
 

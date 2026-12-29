@@ -28,6 +28,7 @@ import type {
   RuntimeId,
 } from "@conflux/shared";
 import { api } from "./api";
+import { ErrorPresenter, pushErrorToast } from "./errors";
 import {
   isVisibleInMachineWorkspace,
   machineIdForRemoteThreadId,
@@ -474,6 +475,25 @@ export default function App() {
   const cliProbes = treeQuery.data?.cli_probes ?? [];
   const treeInitialLoad = treeQuery.isPending;
   const treeLoadFailed = treeQuery.isError && !treeQuery.data;
+
+  // Background polling errors surface as non-blocking toasts that can be
+  // promoted into the full ErrorModal on click without interrupting typing.
+  const lastBgTreeErrorRef = useRef<unknown>(null);
+  useEffect(() => {
+    if (!treeQuery.isError || !treeQuery.data) {
+      lastBgTreeErrorRef.current = null;
+      return;
+    }
+    if (treeQuery.error === lastBgTreeErrorRef.current) return;
+    lastBgTreeErrorRef.current = treeQuery.error;
+    pushErrorToast(treeQuery.error, {
+      title: "后台同步工作区失败",
+      retryLabel: "立即重试",
+      onRetry: async () => {
+        await treeQuery.refetch();
+      },
+    });
+  }, [treeQuery.isError, treeQuery.data, treeQuery.error, treeQuery.refetch]);
   const federationNodes = federationNodesQuery.data?.nodes ?? [];
   const activeCalls = activeCallsQuery.data?.calls ?? [];
   const allCalls = allCallsQuery.data?.calls ?? [];
@@ -2226,6 +2246,8 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      <ErrorPresenter />
     </div>
   );
 }

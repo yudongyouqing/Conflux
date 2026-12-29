@@ -19,19 +19,33 @@ export function peerProbeTimeoutMs(): number {
     : DEFAULT_PEER_PROBE_TIMEOUT_MS;
 }
 
-export type PeerProbeErrorKind = "timeout" | "refused" | "auth" | "http" | "redirect" | "network";
+export type PeerProbeErrorKind =
+  | "timeout"
+  | "refused"
+  | "auth"
+  | "bad_gateway"
+  | "http"
+  | "redirect"
+  | "network";
 
 // Rank failures so a multi-candidate verdict reports the most actionable one:
-// an HTTP-level answer (auth > status) beats connection-level evidence
-// (timeout > refused > redirect > network).
+// an HTTP-level answer (auth > bad_gateway > status) beats connection-level
+// evidence (timeout > refused > redirect > network).
 const ERROR_KIND_RANK: Record<PeerProbeErrorKind, number> = {
   auth: 0,
-  http: 1,
-  timeout: 2,
-  refused: 3,
-  redirect: 4,
-  network: 5,
+  bad_gateway: 1,
+  http: 2,
+  timeout: 3,
+  refused: 4,
+  redirect: 5,
+  network: 6,
 };
+
+export function classifyPeerHttpStatus(status: number): PeerProbeErrorKind {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 502 || status === 503 || status === 504) return "bad_gateway";
+  return "http";
+}
 
 function errorChain(err: unknown): string {
   const parts: string[] = [];

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import { openErrorModal } from "../errors";
 import { useSettings } from "../hooks";
 import { incomingModeClass, incomingModeLabel } from "./call-mode";
 import { RuntimeBadge, RuntimeGlyph, runtimeDisplayLabel } from "./brand-icons";
@@ -290,6 +291,11 @@ export function LiveMeshGraph({
     void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
   };
 
+  const surfaceActionError = (err: unknown) => {
+    const normalized = openErrorModal(err);
+    setActionError(normalized.message || normalized.title);
+  };
+
   const handleCycleCallMode = async (node: GraphNode) => {
     const next = nextIncomingMode(node.incoming_call_mode ?? "auto");
     setActionError(null);
@@ -297,7 +303,7 @@ export function LiveMeshGraph({
       await api.setIncomingCallMode(node.id, next);
       invalidateMesh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      surfaceActionError(err);
     }
   };
 
@@ -308,7 +314,7 @@ export function LiveMeshGraph({
       await api.approveMeshCall(callId);
       invalidateMesh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      surfaceActionError(err);
     } finally {
       setBusyId(null);
     }
@@ -321,7 +327,7 @@ export function LiveMeshGraph({
       await api.hangupMeshCall(callId);
       invalidateMesh();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      surfaceActionError(err);
     } finally {
       setBusyId(null);
     }

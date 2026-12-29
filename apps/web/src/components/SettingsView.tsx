@@ -34,7 +34,6 @@ import {
   Terminal,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, apiUrl } from "../api";
@@ -60,6 +59,12 @@ import {
   type CustomTheme,
 } from "../theme";
 import { formatThemeKitDiagnostics, validateThemeKit } from "@conflux/shared";
+import {
+  InlineErrorAlert,
+  openErrorModal,
+  splitRawErrorMessage,
+  type ReportErrorOptions,
+} from "../errors";
 import { SmoothDisclosure } from "./SmoothDisclosure";
 import { ModalShell } from "./ModalShell";
 import {
@@ -266,34 +271,10 @@ interface SettingsErrorNotice {
   detail: string | null;
 }
 
-// One-liners stay as-is; anything longer (or multi-line / carrying CLI command
-// output) keeps the untouched raw text as `detail` behind the disclosure.
-const SHORT_ERROR_MAX_CHARS = 80;
-const ERROR_SUMMARY_MAX_CHARS = 64;
-
-// Collapse a raw error string into a readable one-line human summary. Exec
-// noise like `Command failed: <exe> <args>` becomes plain words while any
-// leading action label (e.g. `开启失败：`) is kept so the summary still names
-// what went wrong; the full raw text stays available as `detail`.
+// Re-export the shared raw-error splitter so SettingsView and all other views
+// share one single error-normalization implementation.
 export function buildErrorNotice(raw: string): SettingsErrorNotice {
-  const text = raw.trim();
-  const firstLine = (text.split(/\r?\n/).find((line) => line.trim()) ?? "").trim();
-  const needsDetail =
-    text.length > SHORT_ERROR_MAX_CHARS ||
-    /[\r\n]/.test(text) ||
-    /command failed/i.test(text);
-  if (!needsDetail) return { summary: text, detail: null };
-
-  let summary = firstLine;
-  const cmdMatch = /^(.*?)\s*Command failed:/i.exec(summary);
-  if (cmdMatch) {
-    const label = cmdMatch[1].replace(/[：:\s]+$/, "").trim();
-    summary = label ? `${label}：命令执行失败` : "命令执行失败";
-  }
-  if (summary.length > ERROR_SUMMARY_MAX_CHARS) {
-    summary = `${summary.slice(0, ERROR_SUMMARY_MAX_CHARS - 1)}…`;
-  }
-  return { summary, detail: text };
+  return splitRawErrorMessage(raw);
 }
 
 export function SettingsView({
@@ -515,10 +496,16 @@ export function SettingsView({
   const [prewarmStatus, setPrewarmStatus] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorNotice, setErrorNotice] = useState<SettingsErrorNotice | null>(null);
-  // Which error instance the "已复制" feedback belongs to — a new error
-  // automatically invalidates stale copied feedback by object identity.
-  const [copiedError, setCopiedError] = useState<SettingsErrorNotice | null>(null);
-  const errorCopied = errorNotice !== null && copiedError === errorNotice;
+  const surfaceOperationalError = (err: unknown, opts: ReportErrorOptions = {}) => {
+    const raw =
+      err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    setErrorNotice(buildErrorNotice(raw));
+    openErrorModal(err, opts);
+  };
   const [expandedRuntime, setExpandedRuntime] = useState<Record<string, boolean>>({});
   const [activeThemeName, setActiveThemeName] = useState<string>(
     () => getActiveCustomThemeName() ?? BUILTIN_THEMES[0].name,
@@ -902,13 +889,14 @@ export function SettingsView({
       void qc.invalidateQueries({ queryKey: ["mica-status"] });
       setNotice("已完成本机 CLI 探测");
     } catch (err) {
-      setErrorNotice(buildErrorNotice(err instanceof Error ? err.message : String(err)));
+      surfaceOperationalError(err);
     } finally {
       setProbing(false);
     }
   };
 
   const tailscale = networkQuery.data?.tailscale;
+  const servePortMismatch = tailscale?.serve_port_mismatch ?? null;
   const [serveBusy, setServeBusy] = useState(false);
   const [serveAdminGuide, setServeAdminGuide] = useState<TailscaleServeAdminGuide | null>(null);
   const [serveCopied, setServeCopied] = useState(false);
@@ -934,6 +922,10 @@ export function SettingsView({
       }
       if (!res.ok) {
         setErrorNotice(buildErrorNotice(res.message));
+        openErrorModal(res.app_error ?? res.message, {
+          retryLabel: "重试",
+          onRetry: () => handleTailscaleServeToggle(enable),
+        });
         void qc.invalidateQueries({ queryKey: ["system-network"] });
         return;
       }
@@ -942,7 +934,10 @@ export function SettingsView({
       setNotice(res.message);
       void qc.invalidateQueries({ queryKey: ["system-network"] });
     } catch (err) {
-      setErrorNotice(buildErrorNotice(err instanceof Error ? err.message : String(err)));
+      surfaceOperationalError(err, {
+        retryLabel: "重试",
+        onRetry: () => handleTailscaleServeToggle(enable),
+      });
     } finally {
       setServeBusy(false);
     }
@@ -1004,7 +999,7 @@ export function SettingsView({
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       setNotice("联邦配置已保存");
     } catch (err) {
-      setErrorNotice(buildErrorNotice(err instanceof Error ? err.message : String(err)));
+      surfaceOperationalError(err);
     }
   };
 
@@ -1016,7 +1011,7 @@ export function SettingsView({
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       setNotice("已触发同 Tailnet 节点扫描");
     } catch (err) {
-      setErrorNotice(buildErrorNotice(err instanceof Error ? err.message : String(err)));
+      surfaceOperationalError(err, { retryLabel: "重新扫描", onRetry: handleFederationRescan });
     }
   };
 
@@ -1063,20 +1058,6 @@ export function SettingsView({
         },
       }));
     }
-  };
-
-  const copyErrorDetail = () => {
-    const detail = errorNotice?.detail;
-    if (!detail) return;
-    void navigator.clipboard
-      ?.writeText(detail)
-      .then(() => {
-        setCopiedError(errorNotice);
-        window.setTimeout(() => setCopiedError(null), 1500);
-      })
-      .catch(() => {
-        /* clipboard unavailable or denied */
-      });
   };
 
   const closeResetAllDialog = () => {
@@ -1271,63 +1252,18 @@ export function SettingsView({
           className="min-w-0 flex-1 overflow-y-auto overscroll-contain px-5 py-6 pb-24 sm:px-9"
         >
           <div className="mx-auto max-w-2xl space-y-8">
-            {errorNotice && (
-              <div
-                role="alert"
-                data-testid="settings-error-notice"
-                className="space-y-2 rounded-lg border border-danger/30 bg-danger-soft px-3 py-2.5"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <p
-                    data-testid="settings-error-summary"
-                    className="m-0 min-w-0 flex-1 self-center break-words text-xs leading-relaxed text-danger"
-                  >
-                    {errorNotice.summary}
-                  </p>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {errorNotice.detail && (
-                      <button
-                        type="button"
-                        data-testid="settings-error-copy"
-                        onClick={copyErrorDetail}
-                        className="inline-flex h-6 items-center gap-1 rounded-md border border-danger/30 px-2 text-2xs font-medium text-danger transition-colors hover:bg-danger/10"
-                      >
-                        {errorCopied ? (
-                          <Check className="h-3 w-3 text-success" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        {errorCopied ? "已复制" : "复制"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      data-testid="settings-error-dismiss"
-                      aria-label="关闭错误提示"
-                      onClick={() => setErrorNotice(null)}
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-md p-0.5 text-danger transition-colors hover:bg-danger/10"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-                {errorNotice.detail && (
-                  <SmoothDisclosure
-                    testId="settings-error-detail"
-                    summary="查看详情"
-                    summaryClassName="text-2xs font-medium text-danger/90 hover:text-danger"
-                    bodyClassName="mt-1.5"
-                  >
-                    <pre
-                      data-testid="settings-error-raw"
-                      className="m-0 max-h-56 overflow-y-auto overscroll-contain whitespace-pre-wrap break-all rounded-md bg-elev/60 px-2.5 py-2 font-mono text-2xs leading-relaxed text-ink-muted"
-                    >
-                      {errorNotice.detail}
-                    </pre>
-                  </SmoothDisclosure>
-                )}
-              </div>
-            )}
+            <InlineErrorAlert
+              error={errorNotice}
+              onDismiss={() => setErrorNotice(null)}
+              testIds={{
+                root: "settings-error-notice",
+                summary: "settings-error-summary",
+                copy: "settings-error-copy",
+                dismiss: "settings-error-dismiss",
+                detail: "settings-error-detail",
+                raw: "settings-error-raw",
+              }}
+            />
             <section
               id="settings-section-appearance"
               aria-labelledby="settings-heading-appearance"
@@ -2595,6 +2531,51 @@ export function SettingsView({
                     </button>
                   )}
                 </div>
+                {servePortMismatch && !tailscale?.https_url && (
+                  <div
+                    data-testid="tailscale-serve-port-mismatch"
+                    className="space-y-2.5 rounded-xl border border-warning/40 bg-warning-soft px-3.5 py-3"
+                  >
+                    <div className="flex items-start gap-2">
+                      <ShieldAlert className="mt-px h-3.5 w-3.5 shrink-0 text-warning" />
+                      <p className="m-0 text-xs leading-relaxed text-ink">
+                        检测到本机 443 HTTPS 代理当前指向{" "}
+                        <code className="font-mono text-2xs">{servePortMismatch.configured_target}</code>
+                        ，但 Conflux 实际监听在端口{" "}
+                        <code className="font-mono text-2xs">{servePortMismatch.expected_port}</code>
+                        。其他设备连接本机时会收到 HTTP 502，请更新代理目标端口。
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code
+                        data-testid="tailscale-serve-mismatch-command"
+                        className="min-w-0 flex-1 overflow-x-auto overscroll-contain whitespace-nowrap rounded-md border border-line-strong bg-elev px-2.5 py-1.5 font-mono text-2xs text-ink"
+                      >
+                        {servePortMismatch.suggested_command}
+                      </code>
+                      <button
+                        type="button"
+                        data-testid="tailscale-serve-mismatch-copy-btn"
+                        onClick={() => void handleCopyServeCommand(servePortMismatch.suggested_command)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover"
+                      >
+                        {serveCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        <span>{serveCopied ? "已复制" : "复制"}</span>
+                      </button>
+                      {tailscale?.can_manage_serve !== false && (
+                        <button
+                          type="button"
+                          disabled={serveBusy}
+                          data-testid="tailscale-serve-mismatch-fix-btn"
+                          onClick={() => void handleTailscaleServeToggle(true)}
+                          className="inline-flex h-7 shrink-0 items-center rounded-md bg-accent px-2.5 text-2xs font-medium text-on-accent hover:opacity-90 disabled:opacity-50"
+                        >
+                          一键指向当前端口
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {activeServeGuide && (
                   <div
                     data-testid="tailscale-serve-admin-guide"

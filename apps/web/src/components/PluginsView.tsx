@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { openErrorModal } from "../errors";
 import { useQueryClient } from "@tanstack/react-query";
 import type {
   PluginCategory,
@@ -903,6 +904,11 @@ export function PluginsView({
     await qc.invalidateQueries({ queryKey: ["plugins-marketplace"] });
   };
 
+  const surfacePluginError = (err: unknown) => {
+    const normalized = openErrorModal(err);
+    setError(normalized.message || normalized.title);
+  };
+
   // 市场目录安装（含恢复已卸载的预装包）：装完目录与插件列表同时失效重取，
   // 设置 → 外观随即就能看到新主题/皮肤/背景。
   const handleInstallFromMarket = async (entry: PluginMarketplaceEntry) => {
@@ -915,7 +921,7 @@ export function PluginsView({
       await refreshInventory();
       setNotice(`已安装：${entry.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
@@ -929,7 +935,7 @@ export function PluginsView({
       await refreshInventory();
       setNotice("已重新扫描插件目录");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
@@ -951,7 +957,7 @@ export function PluginsView({
         onApplyPluginTheme(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
@@ -971,7 +977,7 @@ export function PluginsView({
       setNotice(`已信任并启用 ${plugin.name}（其工具已注册到工具网关）`);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
       return false;
     } finally {
       setBusyAction(null);
@@ -997,7 +1003,7 @@ export function PluginsView({
           : `${plugin.name} 当前未激活（禁用或未信任），已跳过热重载`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
@@ -1028,7 +1034,7 @@ export function PluginsView({
         onApplyPluginTheme(res.theme);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setSavingTheme(false);
     }
@@ -1048,7 +1054,7 @@ export function PluginsView({
       await refreshInventory();
       setNotice(`已删除插件：${plugin.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
@@ -1076,7 +1082,7 @@ export function PluginsView({
       await refreshInventory();
       setNotice(`已创建主题插件：${res.plugin.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfacePluginError(err);
     } finally {
       setBusyAction(null);
     }
