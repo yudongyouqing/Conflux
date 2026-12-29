@@ -131,9 +131,9 @@ try {
     await settle();
     await page.screenshot({ path: join(OUT, name) });
   };
-  const setTheme = async (presetName) => {
+  const setTheme = async (testId) => {
     await page.getByTestId("rail-settings-btn").click();
-    await page.getByTestId(`theme-preset-${presetName}`).click();
+    await page.getByTestId(testId).click();
     await settle();
   };
   const openGraph = async () => {
@@ -157,7 +157,7 @@ try {
   };
 
   // Dark theme (default charcoal monochrome)
-  await setTheme("暗黑（默认）");
+  await setTheme("theme-preset-暗黑（默认）");
   await page.getByText("dev-box · 本机").first().waitFor();
   await openWorkbench();
   await shot("workbench-dark.png");
@@ -167,9 +167,9 @@ try {
   await page.getByTestId("call-history-modal").waitFor();
   await shot("messages-dark.png");
 
-  // Light theme (crisp monochrome)
+  // Light theme (crisp monochrome, preinstalled conflux.theme-pack)
   await page.reload({ waitUntil: "domcontentloaded" });
-  await setTheme("浅色");
+  await setTheme("plugin-theme-preset-light");
   await page.getByText("dev-box · 本机").first().waitFor();
   await openWorkbench();
   await shot("workbench-light.png");
