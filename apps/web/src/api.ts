@@ -76,6 +76,7 @@ import {
   type SkillContentResponse,
   type SkillInventoryResponse,
   type SystemNetworkInfo,
+  type TailscaleServeActionResult,
   type TakeoverMode,
   type TerminalResumeSessionResponse,
   type ThreadTakeoverResponse,
@@ -241,9 +242,10 @@ export function readWorktreeDirtyRefusal(err: unknown): WorktreeDirtyRefusal | n
 export const api = {
   getWorkspaceTree: () => request<WorkspaceTreeResponse>("/workspace/tree"),
   getGraph: () => request<Graph>("/graph"),
-  getNetworkInfo: () => request<SystemNetworkInfo>("/system/network"),
+  getNetworkInfo: (refresh?: boolean) =>
+    request<SystemNetworkInfo>(refresh ? "/system/network?refresh=1" : "/system/network"),
   setTailscaleServe: (enabled: boolean) =>
-    request<{ ok: boolean; enabled: boolean; https_url: string | null; message: string }>(
+    request<TailscaleServeActionResult>(
       "/system/tailscale/serve",
       { method: "POST", body: JSON.stringify({ enabled }) },
     ),

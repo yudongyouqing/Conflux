@@ -8,8 +8,11 @@ import {
   type TailscaleExec,
 } from "../core/tailscale/detector.js";
 import {
+  createTailscaleServeCapabilityProbe,
+  disableTailscaleServe,
   enableTailscaleServe,
   getTailscaleServeStatus,
+  isTailscaleServeAdminError,
   parseTailscaleServeStatus,
   resolveTailscaleBinary,
 } from "../core/tailscale/serve.js";
@@ -304,4 +307,179 @@ test("parseTailscaleServeStatus text fallback stays boundary-safe for legacy non
     enabled: false,
     https_url: null,
   });
+});
+
+const WIN_ADMIN_401_STDERR =
+  "sending serve config: 401 Unauthorized: must be a Windows local admin to serve a path or Unix socket\r\n";
+
+test("isTailscaleServeAdminError matches the Windows admin 401 wherever the CLI prints it", () => {
+  // promisify(execFile) folds stderr into err.message; the raw stderr and
+  // stdout properties must be inspected too so detection does not depend on
+  // which surface carried the text.
+  assert.equal(isTailscaleServeAdminError(new Error(`Command failed: tailscale.exe serve --bg 9527\r\n${WIN_ADMIN_401_STDERR}`)), true);
+  assert.equal(
+    isTailscaleServeAdminError(
+      Object.assign(new Error("Command failed: tailscale.exe serve --bg 9527"), {
+        stderr: WIN_ADMIN_401_STDERR,
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isTailscaleServeAdminError(
+      Object.assign(new Error("exit status 1"), { stdout: "sending serve config: 401 Unauthorized: must be a Windows local admin to serve a path or Unix socket" }),
+    ),
+    true,
+  );
+  // 401 wording drift on serve config still counts as the same auth wall.
+  assert.equal(isTailscaleServeAdminError(new Error("sending serve config: 401 Unauthorized")), true);
+  // Unrelated failures (missing binary, timeouts, other errors) must not
+  // trigger admin guidance.
+  assert.equal(isTailscaleServeAdminError(Object.assign(new Error("spawn tailscale ENOENT"), { code: "ENOENT" })), false);
+  assert.equal(isTailscaleServeAdminError(new Error("Command failed: tailscale.exe serve --bg 9527")), false);
+  assert.equal(isTailscaleServeAdminError(new Error("failed to connect to tailscaled")), false);
+  assert.equal(isTailscaleServeAdminError("not an error object"), false);
+});
+
+test("enableTailscaleServe converts the Windows admin 401 into structured guidance", async () => {
+  const stderrOnly = await enableTailscaleServe(9527, {
+    candidates: ["C:\\Program Files\\Tailscale\\tailscale.exe"],
+    exec: async () => {
+      throw Object.assign(new Error("Command failed: tailscale.exe serve --bg 9527"), {
+        stderr: WIN_ADMIN_401_STDERR,
+      });
+    },
+  });
+  assert.equal(stderrOnly.ok, false);
+  assert.equal(stderrOnly.enabled, false);
+  assert.equal(stderrOnly.requires_admin, true);
+  assert.equal(stderrOnly.suggested_command, "tailscale serve --bg 9527");
+  assert.match(stderrOnly.message, /管理员/);
+  assert.match(stderrOnly.message, /持久/);
+  assert.match(stderrOnly.raw_error ?? "", /401 Unauthorized/);
+
+  // Same failure arriving only inside err.message (how promisify surfaces it).
+  const messageOnly = await enableTailscaleServe(9527, {
+    candidates: ["C:\\Program Files\\Tailscale\\tailscale.exe"],
+    exec: async () => {
+      throw new Error(`Command failed: C:\\Program Files\\Tailscale\\tailscale.exe serve --bg 9527\r\n${WIN_ADMIN_401_STDERR}`);
+    },
+  });
+  assert.equal(messageOnly.requires_admin, true);
+  assert.equal(messageOnly.suggested_command, "tailscale serve --bg 9527");
+
+  // Unrelated CLI failures keep the plain error message, no admin guidance.
+  const enoent = await enableTailscaleServe(9527, {
+    candidates: ["C:\\Program Files\\Tailscale\\tailscale.exe"],
+    exec: async () => {
+      throw Object.assign(new Error("spawn tailscale ENOENT"), { code: "ENOENT" });
+    },
+  });
+  assert.equal(enoent.ok, false);
+  assert.equal(enoent.requires_admin, undefined);
+  assert.equal(enoent.suggested_command, undefined);
+  assert.match(enoent.message, /^开启失败：/);
+});
+
+test("disableTailscaleServe keeps the truthful enabled state and suggests the admin off command", async () => {
+  const adminErr = Object.assign(
+    new Error("Command failed: tailscale.exe serve --https=443 off"),
+    { stderr: WIN_ADMIN_401_STDERR },
+  );
+  const servedStatus = JSON.stringify({
+    "win-desktop.tail1234.ts.net": { TCP: { "443": { TCPForward: "127.0.0.1:9527" } } },
+  });
+
+  const stillServed = await disableTailscaleServe(9527, {
+    candidates: ["C:\\Program Files\\Tailscale\\tailscale.exe"],
+    exec: async (_bin, args) => {
+      if (args[0] === "serve" && args[1] === "status") return { stdout: servedStatus };
+      throw adminErr;
+    },
+  });
+  assert.equal(stillServed.ok, false);
+  assert.equal(stillServed.enabled, true, "a failed disable must not claim enabled: false");
+  assert.equal(stillServed.https_url, "https://win-desktop.tail1234.ts.net");
+  assert.equal(stillServed.requires_admin, true);
+  assert.equal(stillServed.suggested_command, "tailscale serve --https=443 off");
+  assert.match(stillServed.message, /未能关闭/);
+  assert.match(stillServed.raw_error ?? "", /401 Unauthorized/);
+
+  // When even the status re-read fails, default to "unchanged" (still on)
+  // instead of guessing "off".
+  const probeBlind = await disableTailscaleServe(9527, {
+    candidates: ["C:\\Program Files\\Tailscale\\tailscale.exe"],
+    exec: async () => {
+      throw adminErr;
+    },
+  });
+  assert.equal(probeBlind.ok, false);
+  assert.equal(probeBlind.enabled, true);
+  assert.equal(probeBlind.https_url, null);
+  assert.equal(probeBlind.requires_admin, true);
+});
+
+test("serve capability probe: cached per TTL, Windows-only, honest about unknown", async () => {
+  let spawns = 0;
+  const denied = createTailscaleServeCapabilityProbe({
+    platform: "win32",
+    exec: async (bin, args, opts) => {
+      spawns += 1;
+      assert.equal(bin, "net");
+      assert.deepEqual(args, ["session"]);
+      assert.ok(opts.timeout > 0, "elevation probe keeps an explicit timeout");
+      throw Object.assign(new Error("Access is denied."), { code: 2 });
+    },
+  });
+  assert.deepEqual(await denied.capability(), {
+    platform: "win32",
+    is_windows: true,
+    elevated: false,
+    can_manage_serve: false,
+  });
+  await denied.capability();
+  assert.equal(spawns, 1, "elevation result is cached for the TTL");
+  await denied.capability(true);
+  assert.equal(spawns, 2, "refresh forces a fresh probe");
+
+  let adminSpawns = 0;
+  const elevated = createTailscaleServeCapabilityProbe({
+    platform: "win32",
+    exec: async () => {
+      adminSpawns += 1;
+      return { stdout: "" };
+    },
+  });
+  const asAdmin = await elevated.capability();
+  assert.equal(asAdmin.elevated, true);
+  assert.equal(asAdmin.can_manage_serve, true, "an elevated process must never see a false admin hint");
+  assert.equal(adminSpawns, 1);
+
+  let darwinSpawns = 0;
+  const darwin = createTailscaleServeCapabilityProbe({
+    platform: "darwin",
+    exec: async () => {
+      darwinSpawns += 1;
+      return { stdout: "" };
+    },
+  });
+  const mac = await darwin.capability();
+  assert.deepEqual(mac, { platform: "darwin", is_windows: false, elevated: null, can_manage_serve: null });
+  assert.equal(darwinSpawns, 0, "non-Windows platforms never spawn the elevation probe");
+
+  const broken = createTailscaleServeCapabilityProbe({
+    platform: "win32",
+    exec: async () => {
+      throw Object.assign(new Error("spawn net ENOENT"), { code: "ENOENT" });
+    },
+  });
+  assert.equal((await broken.capability()).can_manage_serve, null, "spawn failure stays unknown");
+
+  const hung = createTailscaleServeCapabilityProbe({
+    platform: "win32",
+    exec: async () => {
+      throw Object.assign(new Error("net session timed out"), { killed: true, code: null });
+    },
+  });
+  assert.equal((await hung.capability()).can_manage_serve, null, "timeout stays unknown");
 });

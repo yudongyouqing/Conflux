@@ -15,6 +15,7 @@ import type {
 import {
   ArrowLeft,
   Check,
+  Copy,
   Download,
   Film,
   Folder,
@@ -226,6 +227,12 @@ function shortDirName(dirPath: string): string {
   const cleaned = dirPath.replace(/[\\/]+$/, "");
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || cleaned;
+}
+
+interface TailscaleServeAdminGuide {
+  suggested_command: string;
+  message: string;
+  raw_error: string | null;
 }
 
 function settingsEqual(a: RuntimeSettings | null, b: RuntimeSettings | null): boolean {
@@ -812,6 +819,10 @@ export function SettingsView({
 
   const tailscale = networkQuery.data?.tailscale;
   const [serveBusy, setServeBusy] = useState(false);
+  const [serveAdminGuide, setServeAdminGuide] = useState<TailscaleServeAdminGuide | null>(null);
+  const [serveCopied, setServeCopied] = useState(false);
+  const [serveRefreshing, setServeRefreshing] = useState(false);
+  const [serveToggleSucceeded, setServeToggleSucceeded] = useState(false);
   const [federationSecret, setFederationSecret] = useState<string | null>(null);
   const [peerDraft, setPeerDraft] = useState("");
 
@@ -821,6 +832,22 @@ export function SettingsView({
     setErrorNotice(null);
     try {
       const res = await api.setTailscaleServe(enable);
+      if (res.requires_admin && res.suggested_command) {
+        // Admin guidance lives inside the Tailscale card, never in the header pill.
+        setServeAdminGuide({
+          suggested_command: res.suggested_command,
+          message: res.message,
+          raw_error: res.raw_error ?? null,
+        });
+        return;
+      }
+      if (!res.ok) {
+        setErrorNotice(res.message);
+        void qc.invalidateQueries({ queryKey: ["system-network"] });
+        return;
+      }
+      setServeAdminGuide(null);
+      setServeToggleSucceeded(true);
       setNotice(res.message);
       void qc.invalidateQueries({ queryKey: ["system-network"] });
     } catch (err) {
@@ -829,6 +856,51 @@ export function SettingsView({
       setServeBusy(false);
     }
   };
+
+  const handleCopyServeCommand = async (command: string) => {
+    try {
+      await navigator.clipboard?.writeText(command);
+      setServeCopied(true);
+      window.setTimeout(() => setServeCopied(false), 1600);
+    } catch { /* clipboard unavailable */ }
+  };
+
+  const handleServeStatusRefresh = async () => {
+    setServeRefreshing(true);
+    try {
+      const data = await api.getNetworkInfo(true);
+      qc.setQueryData(["system-network"], data);
+    } catch { /* keep last known state */ } finally {
+      setServeRefreshing(false);
+    }
+  };
+
+  // Guidance from a 401 response wins; the non-elevated pre-check hint only
+  // speaks up while serve is off (enabling is the blocked action) and stays
+  // silent once a real toggle proved the process can manage serve.
+  const servePort = networkQuery.data?.port;
+  const activeServeGuide: TailscaleServeAdminGuide | null = (() => {
+    if (serveAdminGuide) {
+      const wantsEnable = serveAdminGuide.suggested_command.includes("--bg");
+      const served = Boolean(tailscale?.https_url);
+      return wantsEnable === served ? null : serveAdminGuide;
+    }
+    if (
+      serveToggleSucceeded ||
+      !servePort ||
+      tailscale?.installed !== true ||
+      tailscale?.can_manage_serve !== false ||
+      tailscale?.https_url
+    ) {
+      return null;
+    }
+    return {
+      suggested_command: `tailscale serve --bg ${servePort}`,
+      message:
+        "Windows 上修改 Tailscale Serve 需要本地管理员权限，当前进程未提权，一键开关会失败。请以管理员身份打开 PowerShell 执行一次下面的命令；配置会持久保存，重启后仍生效，执行后点击“刷新状态”即可自动识别。",
+      raw_error: null,
+    };
+  })();
 
   const handleSaveFederation = async (patch: {
     manual_peers?: string[];
@@ -2163,6 +2235,48 @@ export function SettingsView({
                     </button>
                   )}
                 </div>
+                {activeServeGuide && (
+                  <div
+                    data-testid="tailscale-serve-admin-guide"
+                    className="space-y-2.5 rounded-xl border border-line bg-tile px-3.5 py-3"
+                  >
+                    <div className="flex items-start gap-2">
+                      <span title={activeServeGuide.raw_error ?? undefined} className="contents">
+                        <ShieldAlert className="mt-px h-3.5 w-3.5 shrink-0 text-warning" />
+                      </span>
+                      <p className="m-0 text-xs leading-relaxed text-ink-muted">
+                        {activeServeGuide.message}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code
+                        data-testid="tailscale-serve-admin-command"
+                        className="min-w-0 flex-1 overflow-x-auto overscroll-contain whitespace-nowrap rounded-md border border-line-strong bg-elev px-2.5 py-1.5 font-mono text-2xs text-ink"
+                      >
+                        {activeServeGuide.suggested_command}
+                      </code>
+                      <button
+                        type="button"
+                        data-testid="tailscale-serve-copy-btn"
+                        onClick={() => void handleCopyServeCommand(activeServeGuide.suggested_command)}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover"
+                      >
+                        {serveCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        <span>{serveCopied ? "已复制" : "复制"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="tailscale-serve-refresh-btn"
+                        disabled={serveRefreshing}
+                        onClick={() => void handleServeStatusRefresh()}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${serveRefreshing ? "animate-spin" : ""}`} />
+                        <span>刷新状态</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">

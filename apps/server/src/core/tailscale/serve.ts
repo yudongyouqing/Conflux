@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
+import type { TailscaleServeActionResult } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { TailscaleDetector, TailscaleExec } from "./detector.js";
 import {
@@ -29,12 +30,7 @@ export function resolveTailscaleBinary(candidates?: string[]): string {
   return process.platform === "win32" ? "tailscale.exe" : "tailscale";
 }
 
-export interface TailscaleServeResult {
-  ok: boolean;
-  enabled: boolean;
-  https_url: string | null;
-  message: string;
-}
+export type TailscaleServeResult = TailscaleServeActionResult;
 
 export interface TailscaleServeOptions {
   exec?: TailscaleExec;
@@ -186,6 +182,120 @@ export async function getTailscaleServeStatus(
   return run;
 }
 
+// Tailscale prints serve-config auth failures on stderr while promisified
+// execFile also folds them into err.message. Inspect all surfaces so
+// detection does not depend on where the CLI put the text.
+function tailscaleErrorText(err: unknown): string {
+  if (err instanceof Error) {
+    const rich = err as Error & { stderr?: unknown; stdout?: unknown };
+    return [
+      rich.message,
+      typeof rich.stderr === "string" ? rich.stderr : "",
+      typeof rich.stdout === "string" ? rich.stdout : "",
+    ].join("\n");
+  }
+  return String(err);
+}
+
+// Windows tailscaled rejects serve-config writes from non-elevated clients
+// with `401 Unauthorized: must be a Windows local admin to serve a path or
+// Unix socket`. The exact marker is authoritative; the 401-on-serve-config
+// pair is a fallback for wording drift across CLI versions.
+export function isTailscaleServeAdminError(err: unknown): boolean {
+  const text = tailscaleErrorText(err);
+  if (/must be a windows local admin/i.test(text)) return true;
+  return /serve config/i.test(text) && /401\s+unauthorized/i.test(text);
+}
+
+function rawErrorSummary(err: unknown): string | null {
+  const text = tailscaleErrorText(err).trim();
+  return text ? text.slice(0, 500) : null;
+}
+
+// After a failed mutation the serve config is untouched; re-read it so the
+// reported `enabled` stays truthful instead of guessing.
+async function probeServeState(
+  port: number,
+  opts: TailscaleServeOptions,
+): Promise<{ enabled: boolean; https_url: string | null } | null> {
+  try {
+    const exec = opts.exec ?? defaultServeExec;
+    const { stdout } = await exec(resolveTailscaleBinary(opts.candidates), ["serve", "status", "--json"], {
+      timeout: PROBE_TIMEOUT_MS,
+    });
+    return parseTailscaleServeStatus(stdout, port);
+  } catch {
+    return null;
+  }
+}
+
+const ELEVATION_PROBE_TIMEOUT_MS = 1500;
+const CAPABILITY_TTL_MS = 30_000;
+
+export interface TailscaleServeCapability {
+  platform: string;
+  is_windows: boolean;
+  elevated: boolean | null;
+  can_manage_serve: boolean | null;
+}
+
+export interface TailscaleServeCapabilityProbe {
+  capability(refresh?: boolean): Promise<TailscaleServeCapability>;
+}
+
+export interface TailscaleServeCapabilityOptions {
+  exec?: TailscaleExec;
+  platform?: string;
+  cacheTtlMs?: number;
+}
+
+// Windows only accepts serve-config writes from elevated clients. `net
+// session` is the canonical local elevation probe: exit 0 when elevated, a
+// numeric non-zero exit when refused. Spawn failures and timeouts stay null
+// (unknown) so a broken probe never fakes "needs admin" guidance, and an
+// elevated process never gets blocked by a false hint.
+export function createTailscaleServeCapabilityProbe(
+  opts: TailscaleServeCapabilityOptions = {},
+): TailscaleServeCapabilityProbe {
+  const platform = opts.platform ?? process.platform;
+  const ttl = opts.cacheTtlMs ?? CAPABILITY_TTL_MS;
+  let cached: { at: number; value: TailscaleServeCapability } | null = null;
+  return {
+    async capability(refresh = false): Promise<TailscaleServeCapability> {
+      if (platform !== "win32") {
+        return { platform, is_windows: false, elevated: null, can_manage_serve: null };
+      }
+      if (!refresh && cached && Date.now() - cached.at < ttl) return cached.value;
+      const exec = opts.exec ?? defaultServeExec;
+      let elevated: boolean | null;
+      try {
+        await exec("net", ["session"], { timeout: ELEVATION_PROBE_TIMEOUT_MS });
+        elevated = true;
+      } catch (err) {
+        const info = err as { code?: unknown; killed?: unknown } | null;
+        elevated = typeof info?.code === "number" && !info?.killed ? false : null;
+      }
+      const value: TailscaleServeCapability = {
+        platform,
+        is_windows: true,
+        elevated,
+        can_manage_serve: elevated,
+      };
+      cached = { at: Date.now(), value };
+      return value;
+    },
+  };
+}
+
+let sharedCapabilityProbe: TailscaleServeCapabilityProbe | null = null;
+
+export function getSharedTailscaleServeCapability(): TailscaleServeCapabilityProbe {
+  if (!sharedCapabilityProbe) {
+    sharedCapabilityProbe = createTailscaleServeCapabilityProbe();
+  }
+  return sharedCapabilityProbe;
+}
+
 // Explicitly enable `tailscale serve --bg <port>` (user-invoked only — never
 export async function enableTailscaleServe(
   port: number,
@@ -207,6 +317,18 @@ export async function enableTailscaleServe(
       message: httpsUrl ? `已开启 HTTPS：${httpsUrl}` : "已开启 tailscale serve（MagicDNS 域名未知）",
     };
   } catch (err) {
+    if (isTailscaleServeAdminError(err)) {
+      return {
+        ok: false,
+        enabled: false,
+        https_url: null,
+        requires_admin: true,
+        suggested_command: `tailscale serve --bg ${port}`,
+        raw_error: rawErrorSummary(err),
+        message:
+          "Windows 上修改 Tailscale Serve 需要本地管理员权限，本次未能开启。请以管理员身份打开 PowerShell 执行一次下面的命令；配置会持久保存，重启后仍生效，执行后点击“刷新状态”即可自动识别。",
+      };
+    }
     return {
       ok: false,
       enabled: false,
@@ -228,10 +350,24 @@ export async function disableTailscaleServe(
     clearTailscaleServeCache(_port);
     return { ok: true, enabled: false, https_url: null, message: "已关闭 tailscale serve" };
   } catch (err) {
+    // The serve config was not modified, so keep reporting the real state.
+    const unchanged = await probeServeState(_port, opts);
+    if (isTailscaleServeAdminError(err)) {
+      return {
+        ok: false,
+        enabled: unchanged?.enabled ?? true,
+        https_url: unchanged?.enabled ? unchanged.https_url : null,
+        requires_admin: true,
+        suggested_command: "tailscale serve --https=443 off",
+        raw_error: rawErrorSummary(err),
+        message:
+          "Windows 上关闭 Tailscale Serve 同样需要本地管理员权限，本次未能关闭，状态保持不变。请以管理员身份打开 PowerShell 执行一次下面的命令，然后点击“刷新状态”确认。",
+      };
+    }
     return {
       ok: false,
-      enabled: false,
-      https_url: null,
+      enabled: unchanged?.enabled ?? true,
+      https_url: unchanged?.enabled ? unchanged.https_url : null,
       message: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
     };
   }

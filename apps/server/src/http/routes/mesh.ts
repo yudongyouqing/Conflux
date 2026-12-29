@@ -23,6 +23,7 @@ import { getSharedTailscaleDetector, type TailscaleDetector } from "../../core/t
 import {
   disableTailscaleServe,
   enableTailscaleServe,
+  getSharedTailscaleServeCapability,
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
 import { decorateTailnetPeer } from "../../core/federation/peer-prober.js";
@@ -57,6 +58,9 @@ export function registerMeshRoutes(
     const serveState = snapshot.running
       ? await getTailscaleServeStatus(port, { force: refresh })
       : null;
+    const serveCapability = snapshot.running
+      ? await getSharedTailscaleServeCapability().capability(refresh)
+      : null;
     // Peers the federation prober actually reached get an honest
     // conflux_detected / conflux_url annotation; the rest stay "not detected".
     const confluxUrlByHost =
@@ -66,6 +70,7 @@ export function registerMeshRoutes(
       tailscale: {
         ...snapshot,
         https_url: serveState?.enabled ? (serveState.https_url ?? snapshot.https_url) : null,
+        can_manage_serve: serveCapability?.can_manage_serve ?? null,
         peers: snapshot.peers.map((peer) => decorateTailnetPeer(peer, confluxUrlByHost)),
       },
     });

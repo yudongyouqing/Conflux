@@ -1413,7 +1413,22 @@ export interface TailscaleStatusSnapshot {
   self_ip: string | null;
   magic_dns: string | null;
   https_url: string | null;
+  /** false = 当前进程已知无权修改 serve 配置（Windows 非管理员）；null = 未知或不适用 */
+  can_manage_serve?: boolean | null;
   peers: TailscalePeerInfo[];
+}
+
+export interface TailscaleServeActionResult {
+  ok: boolean;
+  enabled: boolean;
+  https_url: string | null;
+  message: string;
+  /** true = 修改 serve 配置需要操作系统管理员权限，一键开关必然失败 */
+  requires_admin?: boolean;
+  /** 用户可自行在管理员终端执行的一次性命令 */
+  suggested_command?: string | null;
+  /** 原始 CLI 报错文本（诊断用），供悬停展示 */
+  raw_error?: string | null;
 }
 
 export interface FederationNodeInfo {
