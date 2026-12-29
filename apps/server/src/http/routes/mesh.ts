@@ -71,6 +71,7 @@ export function registerMeshRoutes(
         ...snapshot,
         https_url: serveState?.enabled ? (serveState.https_url ?? snapshot.https_url) : null,
         can_manage_serve: serveCapability?.can_manage_serve ?? null,
+        serve_port_mismatch: serveState?.mismatch ?? null,
         peers: snapshot.peers.map((peer) => decorateTailnetPeer(peer, confluxUrlByHost)),
       },
     });

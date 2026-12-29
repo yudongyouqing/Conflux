@@ -1,8 +1,12 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
-import type { TailscaleServeActionResult } from "@conflux/shared";
+import type {
+  TailscaleServeActionResult,
+  TailscaleServePortMismatch,
+} from "@conflux/shared";
 import { logger } from "../../log.js";
+import { buildTailscaleServeError } from "../errors/index.js";
 import type { TailscaleDetector, TailscaleExec } from "./detector.js";
 import {
   candidateBinaryPaths,
@@ -38,9 +42,15 @@ export interface TailscaleServeOptions {
   force?: boolean;
 }
 
+export interface TailscaleServeStatusInspection {
+  enabled: boolean;
+  https_url: string | null;
+  mismatch: TailscaleServePortMismatch | null;
+}
+
 const SERVE_STATUS_TTL_MS = 30_000;
-const serveStatusCache = new Map<number, { at: number; value: { enabled: boolean; https_url: string | null } }>();
-const serveStatusInFlight = new Map<number, Promise<{ enabled: boolean; https_url: string | null }>>();
+const serveStatusCache = new Map<number, { at: number; value: TailscaleServeStatusInspection }>();
+const serveStatusInFlight = new Map<number, Promise<TailscaleServeStatusInspection>>();
 
 export function clearTailscaleServeCache(port?: number): void {
   if (port === undefined) {
@@ -52,11 +62,35 @@ export function clearTailscaleServeCache(port?: number): void {
   }
 }
 
-const SERVE_HOST_KEY_RE = /^(?:https?:\/\/)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+)(?::\d+)?\/?$/i;
+const SERVE_HOST_KEY_RE =
+  /^(?:https?:\/\/)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+)(?::(\d+))?\/?$/i;
 
-function hostFromServeKey(key: string): string | null {
+function parseServeHostKey(key: string): { host: string; servePort: number | null } | null {
   const match = SERVE_HOST_KEY_RE.exec(key.trim());
-  return match ? match[1].toLowerCase() : null;
+  if (!match) return null;
+  const servePort = match[2] ? Number(match[2]) : null;
+  return {
+    host: match[1].toLowerCase(),
+    servePort: servePort !== null && Number.isFinite(servePort) ? servePort : null,
+  };
+}
+
+function parseLoopbackTargetPort(target: unknown): number | null {
+  if (typeof target !== "string" || !target.trim()) return null;
+  const raw = target.trim();
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const host = url.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+      return null;
+    }
+    const trailing = url.host.match(/^(.*):(\d+)$/);
+    if (trailing && !trailing[1].endsWith(":")) return Number(trailing[2]);
+    return url.protocol === "https:" ? 443 : 80;
+  } catch {
+    return null;
+  }
 }
 
 // Exact-port match for a serve backend target. Accepts the URL shapes
@@ -86,12 +120,19 @@ function serveTargetMatchesPort(target: unknown, port: number): boolean {
 interface ServeScanState {
   enabled: boolean;
   httpsUrl: string | null;
+  mismatch: TailscaleServePortMismatch | null;
 }
 
 // Structural walk of the `serve status --json` tree. Tailscale versions vary
-function scanServeNode(node: unknown, port: number, hostCtx: string | null, out: ServeScanState): void {
+function scanServeNode(
+  node: unknown,
+  port: number,
+  hostCtx: string | null,
+  servePortCtx: number | null,
+  out: ServeScanState,
+): void {
   if (Array.isArray(node)) {
-    for (const item of node) scanServeNode(item, port, hostCtx, out);
+    for (const item of node) scanServeNode(item, port, hostCtx, servePortCtx, out);
     return;
   }
   if (typeof node !== "object" || node === null) return;
@@ -101,25 +142,105 @@ function scanServeNode(node: unknown, port: number, hostCtx: string | null, out:
       if (!out.httpsUrl && hostCtx) out.httpsUrl = `https://${hostCtx}`;
       continue;
     }
-    scanServeNode(value, port, typeof value === "object" && value !== null ? (hostFromServeKey(key) ?? hostCtx) : hostCtx, out);
+    if (
+      key === "Proxy" &&
+      !out.mismatch &&
+      (servePortCtx === 443 || (servePortCtx === null && hostCtx !== null)) &&
+      typeof value === "string"
+    ) {
+      const configuredPort = parseLoopbackTargetPort(value);
+      if (configuredPort !== null && configuredPort !== port) {
+        out.mismatch = {
+          expected_port: port,
+          configured_target: value.trim(),
+          configured_port: configuredPort,
+          https_url: hostCtx ? `https://${hostCtx}` : null,
+          suggested_command: `tailscale serve --bg ${port}`,
+        };
+      }
+    }
+    if (typeof value === "object" && value !== null) {
+      const parsedKey = parseServeHostKey(key);
+      scanServeNode(
+        value,
+        port,
+        parsedKey ? parsedKey.host : hostCtx,
+        parsedKey ? parsedKey.servePort : servePortCtx,
+        out,
+      );
+    }
   }
 }
 
 // Boundary-safe text fallback for non-JSON `serve status` output (legacy CLIs).
 function scanServeText(text: string, port: number): ServeScanState {
-  const out: ServeScanState = { enabled: false, httpsUrl: null };
+  const out: ServeScanState = { enabled: false, httpsUrl: null, mismatch: null };
   const portRe = new RegExp(`(?::|\\/)${port}(?=$|["'\`/\\s])`);
-  const hostRe = /https:\/\/([a-z0-9.-]+\.ts\.net)/i;
+  const hostRe = /https:\/\/([a-z0-9.-]+\.ts\.net)(?::(\d+))?/i;
+  const proxyRe = /proxy\s+(https?:\/\/[^\s]+)/i;
   let firstHost: string | null = null;
+  let currentHost: string | null = null;
+  let currentServePort: number | null = null;
   for (const line of text.split(/\r?\n/)) {
     const hostMatch = hostRe.exec(line);
-    const host = hostMatch ? hostMatch[1].toLowerCase() : null;
-    if (!firstHost && host) firstHost = host;
-    if (!portRe.test(line)) continue;
-    out.enabled = true;
-    if (!out.httpsUrl && (host ?? firstHost)) out.httpsUrl = `https://${host ?? firstHost}`;
+    if (hostMatch) {
+      currentHost = hostMatch[1].toLowerCase();
+      currentServePort = hostMatch[2] ? Number(hostMatch[2]) : 443;
+      if (!firstHost) firstHost = currentHost;
+    } else if (/^http:\/\//i.test(line.trim())) {
+      currentHost = null;
+      currentServePort = 80;
+    }
+    if (portRe.test(line)) {
+      out.enabled = true;
+      if (!out.httpsUrl && (currentHost ?? firstHost)) {
+        out.httpsUrl = `https://${currentHost ?? firstHost}`;
+      }
+      continue;
+    }
+    if (!out.mismatch && currentServePort === 443) {
+      const proxyMatch = proxyRe.exec(line);
+      if (proxyMatch) {
+        const configuredPort = parseLoopbackTargetPort(proxyMatch[1]);
+        if (configuredPort !== null && configuredPort !== port) {
+          out.mismatch = {
+            expected_port: port,
+            configured_target: proxyMatch[1].trim(),
+            configured_port: configuredPort,
+            https_url: currentHost ? `https://${currentHost}` : null,
+            suggested_command: `tailscale serve --bg ${port}`,
+          };
+        }
+      }
+    }
   }
   return out;
+}
+
+// Full inspection of `tailscale serve status --json` (or legacy text),
+// surfacing both whether `port` is served and whether HTTPS :443 points to a
+// stale/different local loopback port (the common root cause of HTTP 502).
+export function inspectTailscaleServeStatus(
+  stdout: string,
+  port: number,
+): TailscaleServeStatusInspection {
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    const out: ServeScanState = { enabled: false, httpsUrl: null, mismatch: null };
+    scanServeNode(parsed, port, null, null, out);
+    return {
+      enabled: out.enabled,
+      https_url: out.httpsUrl,
+      mismatch: out.enabled ? null : out.mismatch,
+    };
+  } catch {
+    const out = scanServeText(stdout, port);
+    return {
+      enabled: out.enabled,
+      https_url: out.httpsUrl,
+      mismatch: out.enabled ? null : out.mismatch,
+    };
+  }
 }
 
 // Pure parser for `tailscale serve status --json` output against one local
@@ -127,25 +248,18 @@ export function parseTailscaleServeStatus(
   stdout: string,
   port: number,
 ): { enabled: boolean; https_url: string | null } {
-  try {
-    const parsed: unknown = JSON.parse(stdout);
-    const out: ServeScanState = { enabled: false, httpsUrl: null };
-    scanServeNode(parsed, port, null, out);
-    return { enabled: out.enabled, https_url: out.httpsUrl };
-  } catch {
-    const out = scanServeText(stdout, port);
-    return { enabled: out.enabled, https_url: out.httpsUrl };
-  }
+  const inspected = inspectTailscaleServeStatus(stdout, port);
+  return { enabled: inspected.enabled, https_url: inspected.https_url };
 }
 
 // Read the current `tailscale serve` state for one local port. Any output we
 export async function getTailscaleServeStatus(
   port: number,
   opts: TailscaleServeOptions = {},
-): Promise<{ enabled: boolean; https_url: string | null }> {
+): Promise<TailscaleServeStatusInspection> {
   const useCache = !opts.exec && !opts.candidates;
   if (useCache && process.platform === "darwin" && !hasActiveTailscaleInterface()) {
-    return { enabled: false, https_url: null };
+    return { enabled: false, https_url: null, mismatch: null };
   }
   if (useCache && !opts.force) {
     const cached = serveStatusCache.get(port);
@@ -161,12 +275,12 @@ export async function getTailscaleServeStatus(
       const { stdout } = await exec(resolveTailscaleBinary(opts.candidates), ["serve", "status", "--json"], {
         timeout: PROBE_TIMEOUT_MS,
       });
-      const value = parseTailscaleServeStatus(stdout, port);
+      const value = inspectTailscaleServeStatus(stdout, port);
       if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
       return value;
     } catch (err) {
       logger.debug({ err, port }, "tailscale serve status exec failed");
-      const value = { enabled: false, https_url: null };
+      const value: TailscaleServeStatusInspection = { enabled: false, https_url: null, mismatch: null };
       if (useCache) serveStatusCache.set(port, { at: Date.now(), value });
       return value;
     }
@@ -317,23 +431,43 @@ export async function enableTailscaleServe(
       message: httpsUrl ? `已开启 HTTPS：${httpsUrl}` : "已开启 tailscale serve（MagicDNS 域名未知）",
     };
   } catch (err) {
+    const raw = rawErrorSummary(err);
     if (isTailscaleServeAdminError(err)) {
+      const message =
+        "Windows 上修改 Tailscale Serve 需要本地管理员权限，本次未能开启。请以管理员身份打开 PowerShell 执行一次下面的命令；配置会持久保存，重启后仍生效，执行后点击“刷新状态”即可自动识别。";
+      const suggestedCommand = `tailscale serve --bg ${port}`;
       return {
         ok: false,
         enabled: false,
         https_url: null,
         requires_admin: true,
-        suggested_command: `tailscale serve --bg ${port}`,
-        raw_error: rawErrorSummary(err),
-        message:
-          "Windows 上修改 Tailscale Serve 需要本地管理员权限，本次未能开启。请以管理员身份打开 PowerShell 执行一次下面的命令；配置会持久保存，重启后仍生效，执行后点击“刷新状态”即可自动识别。",
+        suggested_command: suggestedCommand,
+        raw_error: raw,
+        message,
+        app_error: buildTailscaleServeError({
+          action: "enable",
+          port,
+          requiresAdmin: true,
+          message,
+          suggestedCommand,
+          rawError: raw,
+        }),
       };
     }
+    const message = `开启失败：${err instanceof Error ? err.message : String(err)}`;
     return {
       ok: false,
       enabled: false,
       https_url: null,
-      message: `开启失败：${err instanceof Error ? err.message : String(err)}`,
+      raw_error: raw,
+      message,
+      app_error: buildTailscaleServeError({
+        action: "enable",
+        port,
+        requiresAdmin: false,
+        message,
+        rawError: raw,
+      }),
     };
   }
 }
@@ -352,23 +486,43 @@ export async function disableTailscaleServe(
   } catch (err) {
     // The serve config was not modified, so keep reporting the real state.
     const unchanged = await probeServeState(_port, opts);
+    const raw = rawErrorSummary(err);
     if (isTailscaleServeAdminError(err)) {
+      const message =
+        "Windows 上关闭 Tailscale Serve 同样需要本地管理员权限，本次未能关闭，状态保持不变。请以管理员身份打开 PowerShell 执行一次下面的命令，然后点击“刷新状态”确认。";
+      const suggestedCommand = "tailscale serve --https=443 off";
       return {
         ok: false,
         enabled: unchanged?.enabled ?? true,
         https_url: unchanged?.enabled ? unchanged.https_url : null,
         requires_admin: true,
-        suggested_command: "tailscale serve --https=443 off",
-        raw_error: rawErrorSummary(err),
-        message:
-          "Windows 上关闭 Tailscale Serve 同样需要本地管理员权限，本次未能关闭，状态保持不变。请以管理员身份打开 PowerShell 执行一次下面的命令，然后点击“刷新状态”确认。",
+        suggested_command: suggestedCommand,
+        raw_error: raw,
+        message,
+        app_error: buildTailscaleServeError({
+          action: "disable",
+          port: _port,
+          requiresAdmin: true,
+          message,
+          suggestedCommand,
+          rawError: raw,
+        }),
       };
     }
+    const message = `关闭失败：${err instanceof Error ? err.message : String(err)}`;
     return {
       ok: false,
       enabled: unchanged?.enabled ?? true,
       https_url: unchanged?.enabled ? unchanged.https_url : null,
-      message: `关闭失败：${err instanceof Error ? err.message : String(err)}`,
+      raw_error: raw,
+      message,
+      app_error: buildTailscaleServeError({
+        action: "disable",
+        port: _port,
+        requiresAdmin: false,
+        message,
+        rawError: raw,
+      }),
     };
   }
 }

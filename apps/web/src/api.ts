@@ -1,6 +1,9 @@
 import {
   WEB_CONSOLE_ID,
+  isAppErrorPayload,
   type AgentThread,
+  type AppErrorAttempt,
+  type AppErrorPayload,
   type ApprovalDecision,
   type ApprovalMode,
   type ArchivedSessionSummary,
@@ -157,6 +160,7 @@ import {
   type WorkspaceTerminalRunResult,
   type WorkspaceTreeResponse,
 } from "@conflux/shared";
+import { ApiRequestError } from "./errors/api-error";
 
 const BASE = (import.meta.env as { VITE_API_BASE?: string } | undefined)?.VITE_API_BASE || "";
 
@@ -209,6 +213,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
   if (!res.ok) {
+    const embeddedAppError =
+      payload && typeof payload === "object" && "app_error" in payload
+        ? isAppErrorPayload((payload as { app_error?: unknown }).app_error)
+          ? ((payload as { app_error: AppErrorPayload }).app_error)
+          : null
+        : isAppErrorPayload(payload)
+          ? payload
+          : null;
     const msg =
       (payload && typeof payload === "object" && "message" in payload
         ? String((payload as { message?: unknown }).message)
@@ -216,11 +228,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       (payload && typeof payload === "object" && "error" in payload
         ? String((payload as { error?: unknown }).error)
         : null) ||
+      embeddedAppError?.message ||
       `HTTP ${res.status}`;
-    const err = new Error(msg) as Error & { status?: number; payload?: unknown };
-    err.status = res.status;
-    err.payload = payload;
-    throw err;
+    throw new ApiRequestError(msg, {
+      status: res.status,
+      payload,
+      appError: embeddedAppError,
+    });
   }
   return payload as T;
 }
@@ -285,6 +299,7 @@ export const api = {
           base_url?: string;
           tailscale_ip?: string;
           dns_name?: string | null;
+          hostname?: string | null;
           port?: number;
         },
   ) =>
@@ -296,6 +311,8 @@ export const api = {
       base_url?: string | null;
       error_kind?: string | null;
       error?: string;
+      attempts?: AppErrorAttempt[];
+      app_error?: AppErrorPayload | null;
       node_id?: string | null;
       hostname?: string | null;
       version?: string | null;
@@ -309,6 +326,7 @@ export const api = {
               ...(target.base_url !== undefined ? { base_url: target.base_url } : {}),
               ...(target.tailscale_ip ? { tailscale_ip: target.tailscale_ip } : {}),
               ...(target.dns_name ? { dns_name: target.dns_name } : {}),
+              ...(target.hostname ? { hostname: target.hostname } : {}),
               ...(target.port ? { port: target.port } : {}),
             },
       ),

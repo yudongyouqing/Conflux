@@ -3,8 +3,10 @@ export const WEB_CONSOLE_NAME = "Web 控制台";
 export const WEB_CONSOLE_DESCRIPTION = "Conflux 桌面 / Web 控制台";
 
 import type { UiGroundingVerdict, UiResearchContextPreview } from "./ui-research.js";
+import type { AppErrorPayload, TailscaleServePortMismatch } from "./errors.js";
 
 export * from "./ui-research.js";
+export * from "./errors.js";
 
 export type RuntimeId = "claude" | "codex" | "antigravity" | "acp";
 
@@ -1423,6 +1425,8 @@ export interface TailscaleStatusSnapshot {
   https_url: string | null;
   /** false = 当前进程已知无权修改 serve 配置（Windows 非管理员）；null = 未知或不适用 */
   can_manage_serve?: boolean | null;
+  /** 当 443 Serve 代理指向了与当前 Conflux 监听端口不同的本地端口时给出诊断 */
+  serve_port_mismatch?: TailscaleServePortMismatch | null;
   peers: TailscalePeerInfo[];
 }
 
@@ -1437,6 +1441,8 @@ export interface TailscaleServeActionResult {
   suggested_command?: string | null;
   /** 原始 CLI 报错文本（诊断用），供悬停展示 */
   raw_error?: string | null;
+  /** 结构化错误契约，供前端统一错误层展示弹窗与诊断信息 */
+  app_error?: AppErrorPayload | null;
 }
 
 export interface FederationNodeInfo {

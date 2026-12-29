@@ -27,12 +27,14 @@ import {
 } from "../../core/federation/types.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import {
+  classifyPeerHttpStatus,
   classifyPeerProbeError,
   peerProbeTimeoutMs,
   rankPeerProbeErrorKind,
   tailnetProbeCandidates,
   type PeerProbeErrorKind,
 } from "../../core/federation/peer-prober.js";
+import { buildFederationProbeError } from "../../core/errors/index.js";
 import { logger } from "../../log.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
@@ -538,13 +540,20 @@ export function registerFederationRoutes(
   });
 
   app.post<{
-    Body: { base_url?: string; tailscale_ip?: string; dns_name?: string; port?: number };
+    Body: {
+      base_url?: string;
+      tailscale_ip?: string;
+      dns_name?: string;
+      hostname?: string;
+      port?: number;
+    };
   }>("/federation/nodes/test", async (req, reply) => {
     const denied = rejectNonLoopback(req, reply, "仅允许本机测试联邦连通性");
     if (denied) return denied;
     const baseUrl = req.body?.base_url?.trim().replace(/\/+$/, "") ?? "";
     const tailscaleIp = req.body?.tailscale_ip?.trim() ?? "";
     const dnsName = req.body?.dns_name?.trim().replace(/\.+$/, "") ?? "";
+    const hostname = req.body?.hostname?.trim() || null;
     const rawPort = req.body?.port;
     const port =
       typeof rawPort === "number" && Number.isFinite(rawPort) && rawPort > 0 && rawPort < 65536
@@ -591,8 +600,7 @@ export function registerFederationRoutes(
         });
         const rttMs = Math.round(performance.now() - startedAt);
         if (!res.ok) {
-          const kind: PeerProbeErrorKind =
-            res.status === 401 || res.status === 403 ? "auth" : "http";
+          const kind: PeerProbeErrorKind = classifyPeerHttpStatus(res.status);
           return {
             baseUrl: candidateUrl,
             rttMs,
@@ -603,7 +611,9 @@ export function registerFederationRoutes(
                 ? "节点可达，但联邦密钥校验失败（403）"
                 : res.status === 401
                   ? "节点可达，但拒绝访问（401），请确认双方已配置相同的联邦密钥"
-                  : `节点返回 HTTP ${res.status}`,
+                  : kind === "bad_gateway"
+                    ? `Tailscale 代理返回 HTTP ${res.status}（对方本地 Conflux 未运行或代理端口不匹配）`
+                    : `节点返回 HTTP ${res.status}`,
             info: null,
           };
         }
@@ -650,6 +660,19 @@ export function registerFederationRoutes(
         ? b
         : a,
     );
+    const attemptDetails = attempts.map((attempt) => ({
+      url: attempt.baseUrl,
+      status: attempt.status,
+      kind: attempt.kind,
+      rtt_ms: attempt.rttMs,
+      error: attempt.message,
+    }));
+    const appError = buildFederationProbeError({
+      hostname,
+      port,
+      best,
+      attempts: attemptDetails,
+    });
     return reply.send({
       ok: false,
       secret_valid: best.status !== null ? best.kind !== "auth" : null,
@@ -657,6 +680,8 @@ export function registerFederationRoutes(
       status: best.status,
       error: best.message,
       error_kind: best.kind ?? "network",
+      attempts: attemptDetails,
+      app_error: appError,
     });
   });
 }

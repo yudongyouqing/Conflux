@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import type {
   AgentThread,
+  AppErrorPayload,
   CliProbeEntry,
   Message,
   Project,
@@ -11,6 +12,12 @@ import type {
 import { Check, ChevronDown, Download, Monitor, MoreVertical, Plus, Search, Settings2, Wifi, X } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
+import {
+  buildTailscaleConnectError,
+  normalizeAppError,
+  openErrorModal,
+  type TailscaleConnectProbeOutcome,
+} from "../errors";
 import {
   compareThreadRecency,
   isCuratedWorkspaceThread,
@@ -116,30 +123,16 @@ function peerAlreadyLinked(
 const TAILSCALE_SERVE_GUIDANCE =
   "对方设备未把 Conflux 暴露到 Tailscale。请在对方设备打开 Conflux：设置 → Tailscale 组网 → 开启 HTTPS（tailscale serve）";
 
-export interface TailscaleConnectProbeOutcome {
-  ok: boolean;
-  status?: number | null;
-  error?: string;
-  error_kind?: string | null;
-}
+export type { TailscaleConnectProbeOutcome };
 
-// Fact-layered connect failure copy: never blame "对方未启动 Conflux" when
-// the peer is online but simply not exposed to the tailnet.
+// Fact-layered connect failure copy delegated to the unified error layer so
+// server probes (502 Serve upstream down, not-exposed, auth, offline) and UI
+// share one single source of truth.
 export function describeTailscaleConnectFailure(
   peer: TailscalePeerInfo,
   probe: TailscaleConnectProbeOutcome,
 ): string {
-  if (!peer.online) {
-    return `${peer.hostname} 不在线，设备接入 Tailscale 后再试`;
-  }
-  const kind = probe.error_kind ?? "";
-  if (kind === "auth") {
-    return `${peer.hostname} 可达，但联邦密钥校验未通过。请在双方 设置 → 多机联邦 配置相同的密钥后重试`;
-  }
-  if (kind === "timeout" || kind === "refused") {
-    return `${peer.hostname} 在线，但 Conflux 未暴露到 Tailscale。请在对方设备的 Conflux 设置 → Tailscale 组网开启 HTTPS（tailscale serve），再点「重新检测」`;
-  }
-  return `无法连接 ${peer.hostname}（${probe.error || (probe.status != null ? `HTTP ${probe.status}` : "连接超时")}）`;
+  return buildTailscaleConnectError(peer, probe).message;
 }
 
 /** 项目徽章固定多色识别色板：8 个跨语义色相的稳定身份色（深色底 + 白字两端可读），
@@ -321,6 +314,8 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
   const [dragOverDirKey, setDragOverDirKey] = useState<string | null>(null);
   const [connectingPeerKey, setConnectingPeerKey] = useState<string | null>(null);
   const [machineConnectError, setMachineConnectError] = useState<string | null>(null);
+  const [machineConnectErrorPayload, setMachineConnectErrorPayload] =
+    useState<{ error: AppErrorPayload; peer: TailscalePeerInfo } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const runSidebarAction = (
     label: string,
@@ -423,8 +418,12 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
 
   const handleConnectTailscalePeer = async (peer: TailscalePeerInfo) => {
     const peerKey = peer.tailscale_ip || peer.id || peer.hostname;
+    const retryPeer = () => handleConnectTailscalePeer(peer);
     if (!peer.online) {
-      setMachineConnectError(describeTailscaleConnectFailure(peer, { ok: false }));
+      const appErr = buildTailscaleConnectError(peer, { ok: false }, localPort);
+      setMachineConnectError(appErr.message);
+      setMachineConnectErrorPayload({ error: appErr, peer });
+      openErrorModal(appErr, { retryLabel: "重新检测", onRetry: retryPeer });
       return;
     }
     const explicitUrl = peer.conflux_url?.trim() || "";
@@ -432,18 +431,23 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
     if (!explicitUrl && !peerIp) return;
     setConnectingPeerKey(peerKey);
     setMachineConnectError(null);
+    setMachineConnectErrorPayload(null);
     try {
       const probe = await api.testFederationNode(
         explicitUrl
-          ? { base_url: explicitUrl }
+          ? { base_url: explicitUrl, hostname: peer.hostname }
           : {
               tailscale_ip: peerIp,
+              hostname: peer.hostname,
               ...(peer.dns_name ? { dns_name: peer.dns_name } : {}),
               ...(localPort ? { port: localPort } : {}),
             },
       );
       if (!probe.ok) {
-        setMachineConnectError(describeTailscaleConnectFailure(peer, probe));
+        const appErr = buildTailscaleConnectError(peer, probe, localPort);
+        setMachineConnectError(appErr.message);
+        setMachineConnectErrorPayload({ error: appErr, peer });
+        openErrorModal(appErr, { retryLabel: "重新检测", onRetry: retryPeer });
         return;
       }
       const peerUrl = probe.base_url || explicitUrl || `http://${peerIp}:${localPort}`;
@@ -481,9 +485,16 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
       void qc.invalidateQueries({ queryKey: ["federation-nodes"] });
       void qc.invalidateQueries({ queryKey: ["workspace-tree"] });
     } catch (err) {
-      setMachineConnectError(
-        `无法连接 ${peer.hostname}：${err instanceof Error ? err.message : String(err)}`,
-      );
+      const normalized = normalizeAppError(err, {
+        title: `无法连接 ${peer.hostname}`,
+        severity: "modal",
+        retryable: true,
+        retryLabel: "重新检测",
+        onRetry: retryPeer,
+      });
+      setMachineConnectError(`无法连接 ${peer.hostname}：${normalized.message}`);
+      setMachineConnectErrorPayload({ error: normalized, peer });
+      openErrorModal(normalized, { retryLabel: "重新检测", onRetry: retryPeer });
     } finally {
       setConnectingPeerKey(null);
     }
@@ -1241,9 +1252,25 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
                   {machineConnectError && (
                     <div
                       data-testid="machine-connect-error"
-                      className="mx-1 mb-1.5 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-2xs text-danger"
+                      className="mx-1 mb-1.5 space-y-1 rounded-md border border-danger/30 bg-danger-soft px-2 py-1.5 text-2xs text-danger"
                     >
-                      {machineConnectError}
+                      <div className="break-words leading-relaxed">{machineConnectError}</div>
+                      {machineConnectErrorPayload && (
+                        <button
+                          type="button"
+                          data-testid="machine-connect-error-detail-btn"
+                          onClick={() =>
+                            openErrorModal(machineConnectErrorPayload.error, {
+                              retryLabel: "重新检测",
+                              onRetry: () =>
+                                handleConnectTailscalePeer(machineConnectErrorPayload.peer),
+                            })
+                          }
+                          className="text-2xs font-medium underline hover:opacity-80"
+                        >
+                          查看诊断与修复命令
+                        </button>
+                      )}
                     </div>
                   )}
                   <div className="space-y-0.5">

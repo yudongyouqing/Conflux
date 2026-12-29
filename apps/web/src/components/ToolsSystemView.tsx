@@ -25,6 +25,7 @@ import {
   useToolInventory,
   useUpdateToolPolicy,
 } from "../hooks";
+import { openErrorModal } from "../errors";
 
 type ToolsSectionTab = "tools" | "approvals" | "audit";
 
@@ -114,6 +115,11 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const surfaceToolError = (err: unknown) => {
+    const normalized = openErrorModal(err);
+    setError(normalized.message || normalized.title);
+  };
+
   const updatePolicy = useUpdateToolPolicy();
   const togglePolicy = async (
     tool: ToolDescriptor,
@@ -128,7 +134,7 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
         key === "enabled" ? "启用状态" : key === "expose_to_mcp" ? "MCP 暴露" : "信任级别";
       setNotice(`已更新 ${tool.name} 的${label}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceToolError(err);
     } finally {
       setBusyTool(null);
     }
@@ -159,7 +165,7 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
       });
       setTestResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceToolError(err);
     } finally {
       setBusyTool(null);
     }
@@ -173,7 +179,7 @@ export function ToolsSystemView({ initialTab = "tools" }: ToolsSystemViewProps =
       await decideApproval.mutateAsync({ id: approval.invocation_id, decision });
       setNotice(decision === "deny" ? "已拒绝该工具调用" : `已放行 ${approval.tool_name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      surfaceToolError(err);
     } finally {
       setBusyTool(null);
     }
