@@ -74,7 +74,26 @@ describe("SettingsView E2EE Relay & Device Pairing UI (#708)", () => {
           revoked_at: null,
         },
       ],
-      paths: [],
+      paths: [
+        {
+          peer_id: "node-mac-mini",
+          peer_label: "Mac mini",
+          path_kind: "direct",
+          rtt_ms: 4,
+          endpoint: "http://192.168.1.25:9527",
+          switched_at: "2026-12-29T01:00:00.000Z",
+          switch_reason: "direct_lan_reachable",
+        },
+        {
+          peer_id: "node-remote-box",
+          peer_label: "Home Linux",
+          path_kind: "p2p",
+          rtt_ms: 19,
+          endpoint: "udp://203.0.113.5:51420",
+          switched_at: "2026-12-29T01:05:00.000Z",
+          switch_reason: "p2p_udp_punched",
+        },
+      ],
     };
 
     const requests: Array<{ method: string; url: string; body?: unknown }> = [];
@@ -133,6 +152,43 @@ describe("SettingsView E2EE Relay & Device Pairing UI (#708)", () => {
         };
         return json({ ok: true, device: transportState.paired_devices[0], closed_sessions: 1 });
       }
+      if (url.includes("/system/transport/paths/probe") && method === "POST") {
+        transportState = {
+          ...transportState,
+          paths: [
+            ...transportState.paths,
+            {
+              peer_id: "node-mobile-relay",
+              peer_label: "Mobile Relay",
+              path_kind: "relay",
+              rtt_ms: 48,
+              endpoint: "https://relay.example.com",
+              switched_at: "2026-12-29T02:06:00.000Z",
+              switch_reason: "p2p_punch_timeout_fallback_relay",
+            },
+          ],
+        };
+        return json({ paths: transportState.paths });
+      }
+      if (url.includes("/system/transport/peers/connect") && method === "POST") {
+        return json(
+          {
+            ok: true,
+            peer_id: "node-remote-paired",
+            telemetry: {
+              peer_id: "node-remote-paired",
+              peer_label: "Remote Paired",
+              path_kind: "p2p",
+              rtt_ms: 12,
+              endpoint: "udp://203.0.113.9:51000",
+              switched_at: "2026-12-29T02:07:00.000Z",
+              switch_reason: "pairing_connect_p2p_udp_punched",
+            },
+            health: { status: 200, body: { ok: true }, path_kind: "p2p", rtt_ms: 12 },
+          },
+          201,
+        );
+      }
       if (url.includes("/system/daemon/status")) {
         return json({
           running: true,
@@ -160,7 +216,18 @@ describe("SettingsView E2EE Relay & Device Pairing UI (#708)", () => {
         return json({ hostname: "dev-box", port: 9527, tailscale: { installed: false, running: false } });
       }
       if (url.includes("/federation/nodes")) {
-        return json({ nodes: [], settings: { manual_peers: [], has_secret: false } });
+        return json({
+          nodes: [
+            {
+              node_id: "node-mac-mini",
+              hostname: "Mac mini",
+              base_url: "http://192.168.1.25:9527",
+              connected: true,
+              last_seen_at: "2026-12-29T01:00:00.000Z",
+            },
+          ],
+          settings: { manual_peers: [], has_secret: false },
+        });
       }
       if (url.includes("/settings")) {
         return json({ settings: {}, codex_default: {} });
@@ -227,5 +294,34 @@ describe("SettingsView E2EE Relay & Device Pairing UI (#708)", () => {
 
     const revokeCall = requests.find((r) => r.url.includes("/system/transport/devices/dev-1/revoke"));
     assert.equal(revokeCall !== undefined, true);
+
+    // Verify direct & p2p telemetry badges + inline federation node path badge (#709)
+    const initialBadges = view.getAllByTestId("transport-path-kind-badge").map((el) => el.textContent);
+    assert.equal(initialBadges.some((t) => t?.includes("direct")), true);
+    assert.equal(initialBadges.some((t) => t?.includes("p2p")), true);
+    const initialRtts = view.getAllByTestId("transport-path-rtt").map((el) => el.textContent);
+    assert.equal(initialRtts.includes("4ms"), true);
+    assert.equal(initialRtts.includes("19ms"), true);
+    const inlineFedBadge = view.getByTestId("federation-node-path-badge");
+    assert.equal(inlineFedBadge.textContent?.includes("direct · 4ms"), true);
+
+    // Trigger live path probe -> relay badge appears with 48ms RTT
+    fireEvent.click(view.getByTestId("transport-paths-probe-btn"));
+    await waitFor(() => {
+      const badges = view.queryAllByTestId("transport-path-kind-badge").map((el) => el.textContent);
+      assert.equal(badges.some((t) => t?.includes("relay")), true);
+    });
+    const probeCall = requests.find((r) => r.url.includes("/system/transport/paths/probe"));
+    assert.equal(probeCall !== undefined, true);
+
+    // Connect to a remote peer by pasting its #fragment pairing link (#709 E2E closure)
+    fireEvent.change(view.getByTestId("transport-connect-pairing-input"), {
+      target: { value: "https://relay.example.com/pair#node=n1&k=x1&s=e1&t=tok1" },
+    });
+    fireEvent.click(view.getByTestId("transport-connect-pairing-btn"));
+    await waitFor(() => {
+      const connectCall = requests.find((r) => r.url.includes("/system/transport/peers/connect"));
+      assert.equal(connectCall !== undefined, true);
+    });
   });
 });

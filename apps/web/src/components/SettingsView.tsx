@@ -929,7 +929,48 @@ export function SettingsView({
   const transportDevices = Array.isArray(transportQuery.data?.paired_devices)
     ? transportQuery.data.paired_devices
     : [];
+  const transportPaths = Array.isArray(transportQuery.data?.paths)
+    ? transportQuery.data.paths
+    : [];
+  const [pathProbeBusy, setPathProbeBusy] = useState(false);
+  const [connectPairingDraft, setConnectPairingDraft] = useState("");
+  const [connectPeerBusy, setConnectPeerBusy] = useState(false);
   const effectiveRelayUrl = relayUrlDraft ?? transportRelay?.relay_url ?? "";
+
+  const handleConnectPairedPeer = async () => {
+    const trimmed = connectPairingDraft.trim();
+    if (!trimmed) return;
+    setConnectPeerBusy(true);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      const res = await api.connectPairedPeer({ pairing_url: trimmed });
+      setConnectPairingDraft("");
+      void qc.invalidateQueries({ queryKey: ["system-transport-status"] });
+      setNotice(
+        `已通过 ${res.telemetry.path_kind} 通道接入远程主机${res.telemetry.rtt_ms != null ? `（${res.telemetry.rtt_ms}ms）` : ""}`,
+      );
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setConnectPeerBusy(false);
+    }
+  };
+
+  const handleProbeTransportPaths = async () => {
+    setPathProbeBusy(true);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      await api.probeTransportPaths();
+      void qc.invalidateQueries({ queryKey: ["system-transport-status"] });
+      setNotice("已完成多路径探测与延迟评估");
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setPathProbeBusy(false);
+    }
+  };
 
   const handleSaveRelayConfig = async (patch: {
     enabled?: boolean;
@@ -2831,6 +2872,101 @@ export function SettingsView({
                       </div>
                     )}
                   </div>
+
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        data-testid="transport-connect-pairing-input"
+                        value={connectPairingDraft}
+                        onChange={(e) => setConnectPairingDraft(e.target.value)}
+                        placeholder="粘贴另一台主机的配对链接（https://.../pair#...）"
+                        aria-label="远程主机配对链接"
+                        className="h-7 min-w-[200px] flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={connectPeerBusy || !connectPairingDraft.trim()}
+                        data-testid="transport-connect-pairing-btn"
+                        onClick={() => void handleConnectPairedPeer()}
+                        className="h-7 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-40"
+                      >
+                        {connectPeerBusy ? "接入中..." : "通过配对链接接入"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-medium text-ink">连接路径与延迟诊断</div>
+                      <button
+                        type="button"
+                        disabled={pathProbeBusy}
+                        data-testid="transport-paths-probe-btn"
+                        onClick={() => void handleProbeTransportPaths()}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${pathProbeBusy ? "animate-spin" : ""}`} />
+                        <span>{pathProbeBusy ? "探测中..." : "探测路径"}</span>
+                      </button>
+                    </div>
+                    {transportPaths.length > 0 ? (
+                      <div
+                        data-testid="transport-paths-list"
+                        className="divide-y divide-line rounded-lg bg-tile"
+                      >
+                        {transportPaths.map((entry) => {
+                          const badgeTone =
+                            entry.path_kind === "direct"
+                              ? "bg-success-soft text-success"
+                              : entry.path_kind === "p2p"
+                                ? "bg-accent-soft text-accent"
+                                : "bg-warning-soft text-warning";
+                          const pathLabel =
+                            entry.path_kind === "direct"
+                              ? "直连 direct"
+                              : entry.path_kind === "p2p"
+                                ? "穿透 p2p"
+                                : "中继 relay";
+                          return (
+                            <div
+                              key={entry.peer_id}
+                              data-testid="transport-path-row"
+                              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-2xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-medium text-ink">
+                                  {entry.peer_label || entry.peer_id}
+                                </div>
+                                <div
+                                  className="truncate font-mono text-ink-faint"
+                                  title={entry.switch_reason}
+                                >
+                                  {[entry.endpoint, entry.switch_reason].filter(Boolean).join(" · ")}
+                                </div>
+                              </div>
+                              <span
+                                data-testid="transport-path-kind-badge"
+                                className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 font-mono font-medium ${badgeTone}`}
+                              >
+                                {pathLabel}
+                              </span>
+                              <span
+                                data-testid="transport-path-rtt"
+                                className="shrink-0 font-mono text-ink-muted"
+                              >
+                                {entry.rtt_ms != null ? `${entry.rtt_ms}ms` : "—"}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="text-2xs text-ink-faint">
+                        暂无活跃跨机路径记录；点击「探测路径」可按直连 → P2P → 中继顺序评估延迟。
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -2981,6 +3117,12 @@ export function SettingsView({
                 <div className="divide-y divide-line rounded-xl border border-line bg-paper">
                   {(federationQuery.data?.nodes ?? []).map((node) => {
                     const testState = nodeTestState[node.node_id];
+                    const normNodeUrl = node.base_url.trim().replace(/\/+$/, "");
+                    const nodePath = transportPaths.find(
+                      (p) =>
+                        p.peer_id === node.node_id ||
+                        (p.endpoint && p.endpoint.trim().replace(/\/+$/, "") === normNodeUrl),
+                    );
                     return (
                       <div
                         key={node.node_id}
@@ -2990,6 +3132,22 @@ export function SettingsView({
                         <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink">
                           {node.base_url}
                         </span>
+                        {nodePath && (
+                          <span
+                            data-testid="federation-node-path-badge"
+                            className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 font-mono font-medium ${
+                              nodePath.path_kind === "direct"
+                                ? "bg-success-soft text-success"
+                                : nodePath.path_kind === "p2p"
+                                  ? "bg-accent-soft text-accent"
+                                  : "bg-warning-soft text-warning"
+                            }`}
+                            title={nodePath.switch_reason}
+                          >
+                            {nodePath.path_kind}
+                            {nodePath.rtt_ms != null ? ` · ${nodePath.rtt_ms}ms` : ""}
+                          </span>
+                        )}
                         <span
                           className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
                             node.connected

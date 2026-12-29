@@ -98,7 +98,7 @@ export interface HttpServerOptions {
     crashBackoffMs?: number;
   };
   /** Optional transport / E2EE relay overrides (useful in tests or custom enterprise auth). */
-  transportOptions?: Partial<Pick<TransportManagerOptions, "identityProvider" | "onSignal">> & {
+  transportOptions?: Partial<Pick<TransportManagerOptions, "identityProvider" | "onSignal" | "p2pOptions">> & {
     autoStart?: boolean;
   };
   /** When true (CLI serve / daemon mode), acquire daemon.lock and publish runtime.json. */
@@ -310,6 +310,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
       ? { identityProvider: opts.transportOptions.identityProvider }
       : {}),
     ...(opts.transportOptions?.onSignal ? { onSignal: opts.transportOptions.onSignal } : {}),
+    ...(opts.transportOptions?.p2pOptions ? { p2pOptions: opts.transportOptions.p2pOptions } : {}),
     onRpcRequest: async (rpc) => {
       const method = (rpc.method || "GET").toUpperCase();
       if (!ALLOWED_RELAY_METHODS.has(method)) {

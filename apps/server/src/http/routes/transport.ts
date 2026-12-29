@@ -1,4 +1,7 @@
 import type { FastifyInstance } from "fastify";
+import type { ConnectPairedPeerRequest, TransportPathProbeTarget } from "@conflux/shared";
+import { getFederationAggregator } from "../../core/federation/registry.js";
+import { getFederationSettings } from "../../core/federation/types.js";
 import type { TransportManager } from "../../core/transport/manager.js";
 import type { ServerContext } from "../context.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
@@ -58,6 +61,64 @@ export function registerTransportRoutes(
         return ctx.sendHttpError(reply, 404, `未找到设备：${req.params.deviceId}`);
       }
       return reply.send({ ok: true, ...result });
+    },
+  );
+
+  app.post<{ Body?: { targets?: TransportPathProbeTarget[] } }>(
+    "/system/transport/paths/probe",
+    async (req, reply) => {
+      const denied = rejectNonLoopback(req, reply, "触发传输路径探测仅允许本机操作");
+      if (denied) return denied;
+      const fedSettings = getFederationSettings(ctx.db);
+      let targets: TransportPathProbeTarget[] = Array.isArray(req.body?.targets)
+        ? req.body!.targets
+        : [];
+      if (targets.length === 0) {
+        const fedNodes = getFederationAggregator(ctx.db)?.listDiscoveredNodes() ?? [];
+        const byId = new Map<string, TransportPathProbeTarget>();
+        for (const node of fedNodes) {
+          byId.set(node.node_id, {
+            peer_id: node.node_id,
+            peer_label: node.node_id,
+            direct_endpoints: [node.base_url],
+          });
+        }
+        for (const manual of fedSettings.manual_peers) {
+          const clean = manual.trim();
+          if (!clean) continue;
+          const exists = [...byId.values()].some((t) => t.direct_endpoints?.includes(clean));
+          if (!exists) {
+            byId.set(clean, {
+              peer_id: clean,
+              peer_label: clean,
+              direct_endpoints: [clean],
+            });
+          }
+        }
+        targets = [...byId.values()];
+      }
+      const probed = await transport.probePeerPaths(targets, {
+        federationSecret: fedSettings.federation_secret || undefined,
+      });
+      return reply.send({ paths: probed.length > 0 ? probed : transport.getStatus().paths });
+    },
+  );
+
+  app.post<{ Body: ConnectPairedPeerRequest }>(
+    "/system/transport/peers/connect",
+    async (req, reply) => {
+      const denied = rejectNonLoopback(req, reply, "通过配对链接接入远程主机仅允许本机操作");
+      if (denied) return denied;
+      const result = await transport.connectPairedPeer({
+        pairingUrl: req.body?.pairing_url ?? "",
+        label: req.body?.label,
+        directEndpoints: Array.isArray(req.body?.direct_endpoints)
+          ? req.body.direct_endpoints
+          : undefined,
+        ticketSecret: req.body?.ticket_secret,
+        enableP2pUpgrade: req.body?.enable_p2p,
+      });
+      return reply.code(201).send({ ok: true, ...result });
     },
   );
 }
