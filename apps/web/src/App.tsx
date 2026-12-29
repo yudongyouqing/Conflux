@@ -58,7 +58,6 @@ import {
 import {
   APPEARANCE_CHANGED_EVENT,
   applyWorkspaceAppearance,
-  BUILTIN_THEMES,
   getActivePluginThemeId,
   loadWorkspaceAppearance,
   reconcilePersistedPluginTheme,
@@ -120,8 +119,6 @@ const CommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
 );
 
-const DEFAULT_DARK_THEME = BUILTIN_THEMES[0].name;
-const DEFAULT_LIGHT_THEME = BUILTIN_THEMES[1].name;
 const SPLIT_RATIO_STORAGE_KEY = "conflux.split-ratio";
 const TOOL_DOCK_MODE_STORAGE_KEY = "conflux.tool-dock-mode";
 const MIN_SPLIT_PCT = 28;
@@ -473,10 +470,6 @@ export default function App() {
   const network = networkQuery.data;
   const localHostname = network?.hostname ?? "localhost";
   const showCallModeBtn = federationNodes.length > 0 || activeCalls.length > 0;
-
-  const [, setIsDark] = useState<boolean>(() =>
-    typeof document !== "undefined" ? document.documentElement.dataset.theme !== "light" : true,
-  );
 
   const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
     typeof window === "undefined" ? null : getActivePluginThemeId(),
@@ -862,22 +855,11 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleTheme = useCallback(() => {
-    suppressThemeTransitionFrame();
-    setIsDark((prev) => {
-      const nextDark = !prev;
-      setActiveCustomTheme(nextDark ? DEFAULT_DARK_THEME : DEFAULT_LIGHT_THEME);
-      setActivePluginThemeId(null);
-      return nextDark;
-    });
-  }, [suppressThemeTransitionFrame]);
-
   const handleApplyThemeChoice = useCallback(
     (themeName: string | null) => {
       suppressThemeTransitionFrame();
       setActiveCustomTheme(themeName);
       setActivePluginThemeId(null);
-      setIsDark(document.documentElement.dataset.theme !== "light");
     },
     [suppressThemeTransitionFrame],
   );
@@ -890,7 +872,6 @@ export default function App() {
     const applied = reconcilePersistedPluginTheme(pluginThemes);
     if (applied) {
       setActivePluginThemeId(applied.id);
-      setIsDark(document.documentElement.dataset.theme !== "light");
     }
   }, [pluginsQuery.isLoading, pluginThemes]);
 
@@ -899,7 +880,6 @@ export default function App() {
       suppressThemeTransitionFrame();
       setActivePluginTheme(theme);
       setActivePluginThemeId(theme ? theme.id : null);
-      setIsDark(document.documentElement.dataset.theme !== "light");
     },
     [suppressThemeTransitionFrame],
   );
@@ -908,7 +888,6 @@ export default function App() {
     suppressThemeTransitionFrame();
     resetThemeSafeMode();
     setActivePluginThemeId(null);
-    setIsDark(true);
   }, [suppressThemeTransitionFrame]);
 
   const [updateBadgeVersion, setUpdateBadgeVersion] = useState<string | null>(null);
@@ -952,6 +931,12 @@ export default function App() {
 
   const handleOpenNetworkSettings = useCallback(() => {
     setSettingsFocusTab("network");
+    setScreen("settings");
+  }, [setScreen]);
+
+  // 主题切换的唯一入口：设置 → 外观（命令面板等处只跳转到这里）。
+  const handleOpenAppearanceSettings = useCallback(() => {
+    setSettingsFocusTab("appearance");
     setScreen("settings");
   }, [setScreen]);
 
@@ -1613,7 +1598,6 @@ export default function App() {
           onSelectScreen={setScreen}
           onOpenCommandPalette={handleOpenCommandPalette}
           onOpenConnect={handleOpenConnect}
-          onToggleTheme={handleToggleTheme}
           onToggleSidebar={handleToggleSidebar}
         />
 
@@ -2177,8 +2161,7 @@ export default function App() {
             onOpenConnect={() => setConnectOpen(true)}
             onToggleSplit={() => handleTogglePanel()}
             onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
-            onToggleTheme={handleToggleTheme}
-            onResetThemeSafeMode={handleResetThemeSafeMode}
+            onOpenAppearanceSettings={handleOpenAppearanceSettings}
           />
         )}
       </Suspense>

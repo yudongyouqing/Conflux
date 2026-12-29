@@ -1148,7 +1148,7 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
         onOpenConnect: () => {},
         onToggleSplit: () => {},
         onToggleSidebar: () => {},
-        onToggleTheme: () => {},
+        onOpenAppearanceSettings: () => {},
       }),
     );
 
@@ -1181,8 +1181,7 @@ describe("Dual-zone sidebar inbox & denoised project tree", () => {
       onOpenConnect: () => {},
       onToggleSplit: () => {},
       onToggleSidebar: () => {},
-      onToggleTheme: () => {},
-      onResetThemeSafeMode: () => {},
+      onOpenAppearanceSettings: () => {},
       onClose: () => {},
     };
   }

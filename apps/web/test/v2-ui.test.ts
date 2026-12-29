@@ -417,12 +417,34 @@ describe("Conflux v2 Web UI components", () => {
     assert.equal(nativeCalls.at(-1), "light");
     assert.ok(dom.window.document.documentElement.style.getPropertyValue("--tk-rail").trim());
     assert.ok(dom.window.document.documentElement.style.getPropertyValue("--tk-elev").trim());
+    // 套件契约：应用主题时 20 个分类键全部落成 CSS 变量。
+    assert.equal(
+      dom.window.document.documentElement.style.getPropertyValue("--tk-danger"),
+      "185 28 28",
+    );
+    assert.equal(
+      dom.window.document.documentElement.style.getPropertyValue("--tk-success-soft"),
+      "220 252 231",
+    );
+    assert.equal(
+      dom.window.document.documentElement.style.getPropertyValue("--tk-info"),
+      "79 70 229",
+    );
+    assert.equal(
+      dom.window.document.documentElement.style.getPropertyValue("--tk-neutral-soft"),
+      "244 244 245",
+    );
 
     setActiveCustomTheme(null, dom.window.localStorage, dom.window.document.documentElement);
     assert.equal(dom.window.document.documentElement.dataset.theme, "dark");
     assert.equal(nativeCalls.at(-1), "dark");
     assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-rail").trim(), "");
     assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-elev").trim(), "");
+    // 回到默认时整套覆盖被清干净（含语义色）。
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-danger").trim(), "");
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-success-soft").trim(), "");
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-neutral-soft").trim(), "");
+    assert.equal(dom.window.document.documentElement.style.getPropertyValue("--tk-on-accent").trim(), "");
 
     delete (globalThis as { confluxDesktop?: unknown }).confluxDesktop;
   });

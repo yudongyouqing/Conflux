@@ -50,10 +50,15 @@ import {
   APPEARANCE_CHANGED_EVENT,
   BUILTIN_THEMES,
   DEFAULT_WORKSPACE_APPEARANCE,
+  deleteCustomTheme,
   getActiveCustomThemeName,
+  listCustomThemes,
   loadWorkspaceAppearance,
+  saveCustomTheme,
   saveWorkspaceAppearance,
+  type CustomTheme,
 } from "../theme";
+import { formatThemeKitDiagnostics, validateThemeKit } from "@conflux/shared";
 import { SmoothDisclosure } from "./SmoothDisclosure";
 import { ModalShell } from "./ModalShell";
 import {
@@ -505,6 +510,8 @@ export function SettingsView({
   const [activeThemeName, setActiveThemeName] = useState<string>(
     () => getActiveCustomThemeName() ?? BUILTIN_THEMES[0].name,
   );
+  const [customThemes, setCustomThemes] = useState<CustomTheme[]>(() => listCustomThemes());
+  const themeImportInputRef = useRef<HTMLInputElement | null>(null);
   const [appearance, setAppearance] = useState<WorkspaceAppearanceConfig>(() =>
     loadWorkspaceAppearance(),
   );
@@ -546,6 +553,43 @@ export function SettingsView({
       mediaUrl: null,
       mediaName: null,
     });
+  };
+
+  // 导入即校验：套件缺任何分类/键都被拒之门外，报错点名缺失分类，不落库不猜默认值。
+  const handleImportThemeFile = async (file: File | undefined) => {
+    if (themeImportInputRef.current) themeImportInputRef.current.value = "";
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as { name?: unknown; colors?: unknown };
+      const fallbackName = file.name.replace(/\.[^.]*$/, "").trim();
+      const name =
+        typeof parsed?.name === "string" && parsed.name.trim() ? parsed.name.trim() : fallbackName;
+      if (!name) {
+        setErrorNotice(buildErrorNotice("主题文件缺少名称"));
+        return;
+      }
+      const kit = validateThemeKit(parsed?.colors);
+      if (!kit.ok) {
+        setErrorNotice(
+          buildErrorNotice(`主题「${name}」不完整：${formatThemeKitDiagnostics(kit.diagnostics)}`),
+        );
+        return;
+      }
+      saveCustomTheme({ name, colors: kit.colors });
+      setCustomThemes(listCustomThemes());
+      setNotice(`已导入主题「${name}」`);
+    } catch {
+      setErrorNotice(buildErrorNotice("主题文件不是合法 JSON"));
+    }
+  };
+
+  const handleDeleteCustomTheme = (name: string) => {
+    deleteCustomTheme(name);
+    setCustomThemes(listCustomThemes());
+    if (getActiveCustomThemeName() === name) {
+      setActiveThemeName(BUILTIN_THEMES[0].name);
+      onSelectTheme(null);
+    }
   };
 
   const handleUploadBackdrop = async (file: File | undefined) => {
@@ -1368,6 +1412,124 @@ export function SettingsView({
                     );
                   })}
                 </div>
+              </div>
+
+              <div data-testid="settings-custom-themes" className="space-y-2.5 border-t border-line pt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-ink">自定义主题</span>
+                  <input
+                    ref={themeImportInputRef}
+                    type="file"
+                    data-testid="theme-import-input"
+                    accept="application/json,.json"
+                    onChange={(e) => void handleImportThemeFile(e.target.files?.[0])}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    data-testid="theme-import-btn"
+                    onClick={() => themeImportInputRef.current?.click()}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover"
+                  >
+                    <Upload className="h-3 w-3" />
+                    <span>导入 JSON</span>
+                  </button>
+                </div>
+                {customThemes.length > 0 && (
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                    {customThemes.map((t) => {
+                      const selected = activeThemeName === t.name;
+                      const c = t.colors;
+                      return (
+                        <div key={t.name} className="group relative">
+                          <button
+                            type="button"
+                            data-testid={`theme-custom-${t.name}`}
+                            onClick={() => {
+                              setActiveThemeName(t.name);
+                              onSelectTheme(t.name);
+                            }}
+                            className={`flex w-full flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                              selected
+                                ? "cfx-tactile border-accent bg-elev"
+                                : "border-line bg-paper hover:border-line-strong"
+                            }`}
+                          >
+                            <div
+                              aria-hidden="true"
+                              className="flex h-14 overflow-hidden rounded-md border border-line"
+                              style={{ background: c.surface }}
+                            >
+                              <div
+                                className="flex w-3 flex-col items-center gap-1 pt-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                                <span
+                                  className="h-1 w-1 rounded-full opacity-30"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div
+                                className="flex w-1/3 flex-col gap-1 p-1.5"
+                                style={{ background: c.paper, borderRight: `1px solid ${c.line}` }}
+                              >
+                                <span
+                                  className="h-1 w-3/4 rounded-full opacity-45"
+                                  style={{ background: c.ink }}
+                                />
+                                <span
+                                  className="h-1 w-full rounded-full opacity-25"
+                                  style={{ background: c.ink }}
+                                />
+                              </div>
+                              <div className="flex flex-1 flex-col justify-between p-1.5">
+                                <div className="space-y-1">
+                                  <span
+                                    className="block h-1 w-1/2 rounded-full opacity-50"
+                                    style={{ background: c.ink }}
+                                  />
+                                  <span
+                                    className="block h-1 w-5/6 rounded-full opacity-25"
+                                    style={{ background: c.success }}
+                                  />
+                                  <span
+                                    className="block h-1 w-2/3 rounded-full opacity-40"
+                                    style={{ background: c.danger }}
+                                  />
+                                </div>
+                                <span
+                                  className="h-1.5 w-6 self-end rounded-sm"
+                                  style={{ background: c.accent }}
+                                />
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between px-0.5">
+                              <span className="truncate text-xs font-medium text-ink">{t.name}</span>
+                              {selected && (
+                                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent">
+                                  <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`theme-custom-delete-${t.name}`}
+                            aria-label={`删除主题 ${t.name}`}
+                            onClick={() => handleDeleteCustomTheme(t.name)}
+                            className="absolute right-1.5 top-1.5 inline-flex h-5 w-5 items-center justify-center rounded bg-paper/85 text-ink-faint opacity-0 transition-opacity hover:text-danger focus-visible:opacity-100 group-hover:opacity-100"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {pluginThemes && pluginThemes.length > 0 && (

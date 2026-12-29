@@ -27,17 +27,17 @@ import type {
   PluginScopeSelection,
   PluginSettingDefinition,
   PluginThemeContribution,
-  PluginThemePalette,
   PluginToolContribution,
   PluginValidationIssue,
   PluginViewContribution,
   PluginViewInfo,
   ResolvedPluginTheme,
+  ThemeKitColors,
   TogglePluginRequest,
   TrustPluginRequest,
   UpdatePluginThemeRequest,
 } from "@conflux/shared";
-import { PLUGIN_HOOK_EVENT_ALLOWLIST } from "@conflux/shared";
+import { PLUGIN_HOOK_EVENT_ALLOWLIST, formatThemeKitDiagnostics, validateThemeKit } from "@conflux/shared";
 import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
 import { publishLiveEvent } from "./event-bus.js";
@@ -54,17 +54,6 @@ export const DEFAULT_CSS_FILE = "styles.css";
 export const MAX_CSS_BYTES = 128 * 1024;
 export const MAX_VIEW_ASSET_BYTES = 256 * 1024;
 
-const HEX_RE = /^#[0-9a-f]{6}$/i;
-const THEME_COLOR_KEYS: Array<keyof PluginThemePalette> = [
-  "ink",
-  "paper",
-  "surface",
-  "line",
-  "lineStrong",
-  "accent",
-  "accentDeep",
-  "accentSoft",
-];
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9.-]*$/;
 const THEME_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
@@ -126,16 +115,16 @@ function isSafeRelativePath(p: string): boolean {
   return segments.every((seg) => seg !== "" && seg !== "." && seg !== "..");
 }
 
-function validThemeColors(value: unknown): PluginThemePalette | null {
-  if (!value || typeof value !== "object") return null;
-  const src = value as Record<string, unknown>;
-  const out: Partial<Record<keyof PluginThemePalette, string>> = {};
-  for (const key of THEME_COLOR_KEYS) {
-    const v = src[key];
-    if (typeof v !== "string" || !HEX_RE.test(v.trim())) return null;
-    out[key] = v.trim().toLowerCase();
-  }
-  return out as PluginThemePalette;
+// 主题套件契约校验：色板必须带全部分类（墨色阶 / 底面 / 分割线 / 全部语义色），
+// 缺类缺键都在诊断里点名；失败信息直接给用户看，不做静默补全。
+function themeKitRejection(value: unknown): string | null {
+  const result = validateThemeKit(value);
+  if (result.ok) return null;
+  return formatThemeKitDiagnostics(result.diagnostics);
+}
+
+function validThemeColors(value: unknown): ThemeKitColors | null {
+  return validateThemeKit(value).colors;
 }
 
 export function sanitizePluginCss(css: string): { css: string | null; issues: PluginValidationIssue[] } {
@@ -173,13 +162,25 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
             appearance: "dark",
             colors: {
               ink: "#a9b1d6",
+              rail: "#1f2335",
               paper: "#24283b",
               surface: "#2f334d",
+              elev: "#383d59",
               line: "#3b4261",
               lineStrong: "#565f89",
               accent: "#7aa2f7",
               accentDeep: "#5d7fd6",
               accentSoft: "#2b3a5e",
+              success: "#9ece6a",
+              successSoft: "#273629",
+              warning: "#e0af68",
+              warningSoft: "#3b3324",
+              danger: "#f7768e",
+              dangerSoft: "#432838",
+              info: "#7dcfff",
+              infoSoft: "#243549",
+              neutral: "#787fa8",
+              neutralSoft: "#2c3149",
             },
             cssFile: "styles.css",
           },
@@ -214,13 +215,25 @@ const BUILTIN_PLUGINS: BuiltinPluginDef[] = [
             appearance: "light",
             colors: {
               ink: "#575279",
+              rail: "#f2e9e1",
               paper: "#faf4ed",
               surface: "#fffaf3",
+              elev: "#f5efe7",
               line: "#e3d9d0",
               lineStrong: "#c3b7bf",
               accent: "#907aa9",
               accentDeep: "#735f96",
               accentSoft: "#ece3f5",
+              success: "#2e7d5b",
+              successSoft: "#dcefe6",
+              warning: "#ea9d34",
+              warningSoft: "#f7ead4",
+              danger: "#b4637a",
+              dangerSoft: "#f4dde3",
+              info: "#56949f",
+              infoSoft: "#ddeeef",
+              neutral: "#9893a5",
+              neutralSoft: "#efeae2",
             },
             cssFile: "styles.css",
           },
@@ -740,7 +753,9 @@ function validateThemeContribution(
     return bad(`主题 ${id} 的 appearance 必须是 dark 或 light`);
   }
   const colors = validThemeColors(src.colors);
-  if (!colors) return bad(`主题 ${id} 的 colors 必须是 8 个 #rrggbb 色值`);
+  if (!colors) {
+    return bad(`主题 ${id} 的 colors 不符合主题套件契约：${themeKitRejection(src.colors) ?? "色值缺失"}`);
+  }
   if (src.cssFile !== undefined) {
     if (typeof src.cssFile !== "string" || !isSafeRelativePath(src.cssFile.trim())) {
       return bad(`主题 ${id} 的 cssFile 必须是插件目录内的安全相对路径`);
@@ -1489,7 +1504,7 @@ export function createThemePlugin(
     throw makeHttpErr(400, "appearance 必须是 dark 或 light");
   }
   const colors = validThemeColors(body.colors);
-  if (!colors) throw makeHttpErr(400, "colors 必须是完整的 8 个 #rrggbb 色值");
+  if (!colors) throw makeHttpErr(400, `colors 不符合主题套件契约：${themeKitRejection(body.colors) ?? "色值缺失"}`);
 
   let css: string;
   if (body.css !== undefined && body.css !== null) {
@@ -1575,7 +1590,9 @@ export function updatePluginTheme(
   }
   if (body.colors !== undefined) {
     const colors = validThemeColors(body.colors);
-    if (!colors) throw makeHttpErr(400, "colors 必须是完整的 8 个 #rrggbb 色值");
+    if (!colors) {
+      throw makeHttpErr(400, `colors 不符合主题套件契约：${themeKitRejection(body.colors) ?? "色值缺失"}`);
+    }
     target.colors = colors;
   }
 

@@ -16,7 +16,6 @@ import {
   Puzzle,
   Search,
   Settings,
-  ShieldAlert,
   Sparkles,
   Terminal,
   Zap,
@@ -41,8 +40,8 @@ export interface CommandPaletteProps {
   onOpenConnect: () => void;
   onToggleSplit: () => void;
   onToggleSidebar: () => void;
-  onToggleTheme: () => void;
-  onResetThemeSafeMode: () => void;
+  /** 主题切换唯一入口在设置 → 外观；命令面板只负责跳转过去 */
+  onOpenAppearanceSettings: () => void;
 }
 
 interface PaletteItem {
@@ -85,8 +84,7 @@ export function CommandPalette({
   onOpenConnect,
   onToggleSplit,
   onToggleSidebar,
-  onToggleTheme,
-  onResetThemeSafeMode,
+  onOpenAppearanceSettings,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<TranscriptSearchHit[]>([]);
@@ -307,14 +305,14 @@ export function CommandPalette({
         },
       },
       {
-        id: "action-theme",
+        id: "action-appearance",
         group: "快捷操作",
-        title: "切换明 / 暗色主题",
-        subtitle: "在暗色与浅色主题之间切换",
-        keywords: "theme dark light 主题 暗色 亮色",
+        title: "打开外观与主题设置",
+        subtitle: "主题套件、会话皮肤与工作区背景",
+        keywords: "theme appearance dark light 主题 外观 皮肤 暗色 亮色 背景",
         icon: Contrast,
         onRun: () => {
-          onToggleTheme();
+          onOpenAppearanceSettings();
           onClose();
         },
       },
@@ -339,18 +337,6 @@ export function CommandPalette({
         icon: Puzzle,
         onRun: () => {
           onSelectScreen("plugins");
-          onClose();
-        },
-      },
-      {
-        id: "action-theme-safe-mode",
-        group: "快捷操作",
-        title: "重置默认主题（安全模式）",
-        subtitle: "立即卸载插件主题 CSS 并恢复内置默认主题",
-        keywords: "safe mode reset theme safe 恢复 默认 主题 安全模式 重置",
-        icon: ShieldAlert,
-        onRun: () => {
-          onResetThemeSafeMode();
           onClose();
         },
       },
@@ -385,8 +371,7 @@ export function CommandPalette({
     onOpenConnect,
     onToggleSplit,
     onToggleSidebar,
-    onToggleTheme,
-    onResetThemeSafeMode,
+    onOpenAppearanceSettings,
     onClose,
   ]);
 

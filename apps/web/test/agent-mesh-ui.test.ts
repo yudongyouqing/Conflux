@@ -135,7 +135,6 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
           selectedScreen = s;
         },
         onOpenConnect: () => {},
-        onToggleTheme: () => {},
         onToggleSidebar: () => {
           toggledSidebar += 1;
         },
@@ -645,7 +644,7 @@ describe("Conflux Workspace & MCP Agent Mesh Web UI", () => {
         onOpenConnect: () => {},
         onToggleSplit: () => {},
         onToggleSidebar: () => {},
-        onToggleTheme: () => {},
+        onOpenAppearanceSettings: () => {},
       }),
     );
 

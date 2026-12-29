@@ -396,8 +396,7 @@ describe("CommandPalette plugin commands", () => {
           onOpenConnect: () => {},
           onToggleSplit: () => {},
           onToggleSidebar: () => {},
-          onToggleTheme: () => {},
-          onResetThemeSafeMode: () => {},
+          onOpenAppearanceSettings: () => {},
         }),
       ),
     );

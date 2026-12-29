@@ -1,6 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkTokenViolations } from "./check-style-tokens.mjs";
+import {
+  checkThemeKitDefinitions,
+  checkTokenViolations,
+  extractArrayLiteralSource,
+  extractColorBlocks,
+  parseColorObject,
+} from "./check-style-tokens.mjs";
+import {
+  THEME_KIT_CATEGORIES,
+  THEME_KIT_COLOR_KEYS,
+  formatThemeKitDiagnostics,
+  validateThemeKit,
+} from "@conflux/shared";
 
 test("checkTokenViolations blocks every raw Tailwind palette hue with numeric scales", () => {
   const sample = [
@@ -82,4 +94,185 @@ test("checkTokenViolations keeps the legacy guards: font floor, surfaces, shadow
   assert.ok(violations.some((v) => v.includes("shadow-xl")));
   assert.ok(violations.some((v) => v.includes("bg-accent paired with text-white")));
   assert.ok(violations.some((v) => v.includes("transition-all")));
+});
+
+const FULL_KIT = {
+  ink: "#121216",
+  rail: "#f3f3f6",
+  paper: "#f9f9fb",
+  surface: "#ffffff",
+  elev: "#f4f4f7",
+  line: "#eaebf0",
+  lineStrong: "#d6d8e0",
+  accent: "#121216",
+  accentDeep: "#000000",
+  accentSoft: "#ecedf2",
+  success: "#15803d",
+  successSoft: "#dcfce7",
+  warning: "#b45309",
+  warningSoft: "#fef3c7",
+  danger: "#b91c1c",
+  dangerSoft: "#fee2e2",
+  info: "#4f46e5",
+  infoSoft: "#eef2ff",
+  neutral: "#71717a",
+  neutralSoft: "#f4f4f5",
+};
+
+test("Theme Kit contract covers every themed CSS token category exactly once", () => {
+  // 20 keys, 9 categories, no key listed twice across categories.
+  assert.equal(THEME_KIT_COLOR_KEYS.length, 20);
+  assert.equal(new Set(THEME_KIT_COLOR_KEYS).size, 20);
+  assert.deepEqual(
+    THEME_KIT_CATEGORIES.map((c) => c.id),
+    [
+      "ink",
+      "surface",
+      "line",
+      "accent",
+      "success",
+      "warning",
+      "danger",
+      "info",
+      "neutral",
+    ],
+  );
+});
+
+test("validateThemeKit accepts a complete kit and normalizes hex values", () => {
+  const result = validateThemeKit({ ...FULL_KIT, accent: " #4353FF " });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.diagnostics, []);
+  assert.equal(result.colors?.accent, "#4353ff");
+  assert.equal(result.colors?.danger, "#b91c1c");
+});
+
+test("validateThemeKit rejects a kit missing a whole category, naming the exact keys", () => {
+  const partial = { ...FULL_KIT };
+  delete partial.danger;
+  delete partial.dangerSoft;
+  const result = validateThemeKit(partial);
+  assert.equal(result.ok, false);
+  assert.equal(result.colors, null);
+  assert.equal(result.diagnostics.length, 1);
+  assert.equal(result.diagnostics[0].category, "danger");
+  assert.deepEqual(result.diagnostics[0].missing, ["danger", "dangerSoft"]);
+  assert.match(formatThemeKitDiagnostics(result.diagnostics), /语义色（危险）缺少 danger、dangerSoft/);
+});
+
+test("validateThemeKit rejects non-hex values and non-object input without guessing defaults", () => {
+  const badHex = validateThemeKit({ ...FULL_KIT, lineStrong: "silver", ink: "#12g45z" });
+  assert.equal(badHex.ok, false);
+  const invalidKeys = badHex.diagnostics.flatMap((d) => d.invalid);
+  assert.deepEqual(invalidKeys.sort(), ["ink", "lineStrong"]);
+
+  assert.equal(validateThemeKit(null).ok, false);
+  assert.equal(validateThemeKit("dark").ok, false);
+  // 每个分类都应被点名，绝不静默补全。
+  const empty = validateThemeKit({});
+  assert.equal(empty.diagnostics.length, THEME_KIT_CATEGORIES.length);
+});
+
+test("checkThemeKitDefinitions catches a builtin theme missing a category", () => {
+  const source = [
+    "export const BUILTIN_THEMES: CustomTheme[] = [",
+    "  {",
+    '    name: "缺危险色",',
+    "    colors: {",
+    ...Object.entries(FULL_KIT)
+      .filter(([key]) => key !== "danger" && key !== "dangerSoft")
+      .map(([key, value]) => `      ${key}: "${value}",`),
+    "    },",
+    "  },",
+    "];",
+  ].join("\n");
+  const violations = checkThemeKitDefinitions({
+    rel: "apps/web/src/theme.ts",
+    source,
+    anchor: "export const BUILTIN_THEMES",
+    entryPattern: /\bname:\s*"/g,
+    label: "BUILTIN_THEMES",
+  });
+  assert.equal(violations.length, 1);
+  assert.match(violations[0], /第 1 套主题不符合套件契约/);
+  assert.match(violations[0], /语义色（危险）缺少 danger、dangerSoft/);
+});
+
+test("checkThemeKitDefinitions catches non-hex values and vanished colors blocks", () => {
+  const brokenHex = checkThemeKitDefinitions({
+    rel: "x.ts",
+    source: `export const BUILTIN_THEMES = [\n  { name: "坏值", colors: { ${Object.entries(FULL_KIT)
+      .map(([key, value], idx) => (idx === 0 ? `${key}: "not-hex"` : `${key}: "${value}"`))
+      .join(", ")} } },\n];`,
+    anchor: "export const BUILTIN_THEMES",
+    entryPattern: /\bname:\s*"/g,
+    label: "BUILTIN_THEMES",
+  });
+  assert.equal(brokenHex.length, 1);
+  assert.match(brokenHex[0], /ink 不是 #rrggbb 色值/);
+
+  const noColors = checkThemeKitDefinitions({
+    rel: "x.ts",
+    source: 'export const BUILTIN_THEMES = [\n  { name: "空壳" },\n];',
+    anchor: "export const BUILTIN_THEMES",
+    entryPattern: /\bname:\s*"/g,
+    label: "BUILTIN_THEMES",
+  });
+  assert.equal(noColors.length, 1);
+  assert.match(noColors[0], /1 个条目 \/ 0 个色板/);
+
+  const missingAnchor = checkThemeKitDefinitions({
+    rel: "x.ts",
+    source: "export const SOMETHING_ELSE = [];",
+    anchor: "export const BUILTIN_THEMES",
+    entryPattern: /\bname:\s*"/g,
+    label: "BUILTIN_THEMES",
+  });
+  assert.equal(missingAnchor.length, 1);
+  assert.match(missingAnchor[0], /未找到 BUILTIN_THEMES/);
+});
+
+test("checkThemeKitDefinitions accepts a compliant multi-theme source and skips type annotations", () => {
+  const source = [
+    "const BUILTIN_PLUGINS: BuiltinPluginDef[] = [",
+    "  {",
+    "    manifest: {",
+    '      id: "conflux.theme-x",',
+    "      contributes: {",
+    "        themes: [",
+    "          {",
+    '          id: "x",',
+    '          label: "X",',
+    '          appearance: "dark",',
+    "          colors: {",
+    ...Object.entries(FULL_KIT).map(([key, value]) => `            ${key}: "${value}",`),
+    "          },",
+    "          },",
+    "        ],",
+    "      },",
+    "    },",
+    "    css: '',",
+    "  },",
+    "];",
+  ].join("\n");
+  const violations = checkThemeKitDefinitions({
+    rel: "apps/server/src/core/plugins.ts",
+    source,
+    anchor: "const BUILTIN_PLUGINS",
+    entryPattern: /\bappearance:\s*"/g,
+    label: "BUILTIN_PLUGINS 主题",
+  });
+  assert.deepEqual(violations, []);
+});
+
+test("extraction helpers survive nested braces, strings, and comments", () => {
+  const slice = extractArrayLiteralSource(
+    'const X: Foo[] = [ { colors: { ink: "#000000" } }, { css: "} trick [" } ];',
+    "const X",
+  );
+  assert.ok(slice.includes('css: "} trick ["'));
+
+  const blocks = extractColorBlocks('colors: { ink: "#000000", accent: "#ff0000" } // colors: nope');
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(parseColorObject(blocks[0]), { ink: "#000000", accent: "#ff0000" });
 });

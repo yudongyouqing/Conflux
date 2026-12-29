@@ -11,6 +11,7 @@ import type {
   ResolvedPluginTheme,
   ToolRiskLevel,
 } from "@conflux/shared";
+import { validateThemeKit } from "@conflux/shared";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -68,33 +69,147 @@ function pluginCategoryOf(plugin: PluginInventoryEntry): PluginCategory {
   return CATEGORY_META[plugin.category] ? plugin.category : "general";
 }
 
-const PALETTE_KEYS: Array<{ key: keyof PluginThemePalette; label: string }> = [
-  { key: "paper", label: "纸面 paper" },
-  { key: "surface", label: "表面 surface" },
-  { key: "ink", label: "墨色 ink" },
-  { key: "line", label: "线 line" },
-  { key: "lineStrong", label: "强调线 lineStrong" },
-  { key: "accent", label: "主色 accent" },
-  { key: "accentDeep", label: "深主色 accentDeep" },
-  { key: "accentSoft", label: "柔主色 accentSoft" },
+// 主题套件色板按契约分类分组展示；一套主题必须带全部分类，缺类无法保存。
+const PALETTE_GROUPS: Array<{
+  label: string;
+  keys: Array<{ key: keyof PluginThemePalette; label: string }>;
+}> = [
+  {
+    label: "纸面与磁贴底色",
+    keys: [
+      { key: "rail", label: "导航轨 rail" },
+      { key: "paper", label: "纸面 paper" },
+      { key: "surface", label: "表面 surface" },
+      { key: "elev", label: "浮层 elev" },
+    ],
+  },
+  { label: "墨色阶", keys: [{ key: "ink", label: "墨色 ink" }] },
+  {
+    label: "分割线",
+    keys: [
+      { key: "line", label: "分割线 line" },
+      { key: "lineStrong", label: "强分割线 lineStrong" },
+    ],
+  },
+  {
+    label: "语义色（强调）",
+    keys: [
+      { key: "accent", label: "主色 accent" },
+      { key: "accentDeep", label: "深主色 accentDeep" },
+      { key: "accentSoft", label: "柔主色 accentSoft" },
+    ],
+  },
+  {
+    label: "语义色（成功）",
+    keys: [
+      { key: "success", label: "成功 success" },
+      { key: "successSoft", label: "柔成功 successSoft" },
+    ],
+  },
+  {
+    label: "语义色（警告）",
+    keys: [
+      { key: "warning", label: "警告 warning" },
+      { key: "warningSoft", label: "柔警告 warningSoft" },
+    ],
+  },
+  {
+    label: "语义色（危险）",
+    keys: [
+      { key: "danger", label: "危险 danger" },
+      { key: "dangerSoft", label: "柔危险 dangerSoft" },
+    ],
+  },
+  {
+    label: "语义色（信息）",
+    keys: [
+      { key: "info", label: "信息 info" },
+      { key: "infoSoft", label: "柔信息 infoSoft" },
+    ],
+  },
+  {
+    label: "语义色（中性）",
+    keys: [
+      { key: "neutral", label: "中性 neutral" },
+      { key: "neutralSoft", label: "柔中性 neutralSoft" },
+    ],
+  },
 ];
 
 const DEFAULT_DRAFT_COLORS: PluginThemePalette = {
   ink: "#e6edf3",
+  rail: "#10151c",
   paper: "#161b22",
   surface: "#1c2128",
+  elev: "#222933",
   line: "#2d333b",
   lineStrong: "#444c56",
   accent: "#58a6ff",
   accentDeep: "#388bfd",
   accentSoft: "#1c2d42",
+  success: "#3fb950",
+  successSoft: "#173622",
+  warning: "#d29922",
+  warningSoft: "#342a15",
+  danger: "#f85149",
+  dangerSoft: "#3e1a1c",
+  info: "#a371f7",
+  infoSoft: "#251a38",
+  neutral: "#8b949e",
+  neutralSoft: "#21262d",
 };
 
 const HEX_RE = /^#[0-9a-f]{6}$/i;
 
 function isValidPalette(value: PluginThemePalette): boolean {
-  return (Object.keys(DEFAULT_DRAFT_COLORS) as Array<keyof PluginThemePalette>).every((k) =>
-    HEX_RE.test(value[k] ?? ""),
+  return validateThemeKit(value).ok;
+}
+
+interface ThemeKitPaletteFieldsProps {
+  colors: PluginThemePalette;
+  testIdPrefix: string;
+  ariaPrefix: string;
+  onChange: (key: keyof PluginThemePalette, value: string) => void;
+}
+
+// 套件色板编辑器：按契约分类分组渲染，每组都是必填，缺类无法保存。
+function ThemeKitPaletteFields({ colors, testIdPrefix, ariaPrefix, onChange }: ThemeKitPaletteFieldsProps) {
+  return (
+    <div className="grid grid-cols-2 gap-2 rounded-lg border border-line bg-paper p-3 sm:grid-cols-4">
+      {PALETTE_GROUPS.map((group) => (
+        <section key={group.label} className="col-span-full space-y-1.5">
+          <span className="text-2xs font-semibold text-ink-muted">{group.label}</span>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {group.keys.map(({ key, label }) => (
+              <label key={key} className="flex min-w-0 flex-col gap-1">
+                <span className="truncate font-mono text-2xs text-ink-faint">{label}</span>
+                <span className="flex items-center gap-1.5">
+                  <input
+                    type="color"
+                    aria-label={`${ariaPrefix}${label} 取色器`}
+                    data-testid={`${testIdPrefix}-${key}`}
+                    value={colors[key]}
+                    onChange={(e) => onChange(key, e.target.value)}
+                    className="h-6 w-8 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
+                  />
+                  <input
+                    type="text"
+                    aria-label={`${ariaPrefix}${label} 色值`}
+                    value={colors[key]}
+                    onChange={(e) => onChange(key, e.target.value)}
+                    className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus-visible:ring-2 focus-visible:ring-ink/30 ${
+                      HEX_RE.test(colors[key] ?? "")
+                        ? "border-line text-ink"
+                        : "border-danger/50 text-danger"
+                    }`}
+                  />
+                </span>
+              </label>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
   );
 }
 
@@ -1479,38 +1594,12 @@ export function PluginsView({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 rounded-lg border border-line bg-paper p-3 sm:grid-cols-4">
-                  {PALETTE_KEYS.map(({ key, label }) => (
-                    <label key={key} className="flex min-w-0 flex-col gap-1">
-                      <span className="truncate font-mono text-2xs text-ink-faint">{label}</span>
-                      <span className="flex items-center gap-1.5">
-                        <input
-                          type="color"
-                          aria-label={`${label} 取色器`}
-                          data-testid={`plugin-color-${key}`}
-                          value={draftColors[key]}
-                          onChange={(e) =>
-                            previewDraft({ ...draftColors, [key]: e.target.value })
-                          }
-                          className="h-6 w-8 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
-                        />
-                        <input
-                          type="text"
-                          aria-label={`${label} 色值`}
-                          value={draftColors[key]}
-                          onChange={(e) =>
-                            previewDraft({ ...draftColors, [key]: e.target.value })
-                          }
-                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus-visible:ring-2 focus-visible:ring-ink/30 ${
-                            HEX_RE.test(draftColors[key] ?? "")
-                              ? "border-line text-ink"
-                              : "border-danger/50 text-danger"
-                          }`}
-                        />
-                      </span>
-                    </label>
-                  ))}
-                </div>
+                <ThemeKitPaletteFields
+                  colors={draftColors}
+                  testIdPrefix="plugin-color"
+                  ariaPrefix=""
+                  onChange={(key, value) => previewDraft({ ...draftColors, [key]: value })}
+                />
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
@@ -1679,39 +1768,13 @@ export function PluginsView({
                 </select>
               </label>
               <div className="space-y-1.5">
-                <span className="text-2xs font-semibold text-ink-muted">8 键语义色板</span>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {PALETTE_KEYS.map(({ key, label }) => (
-                    <label key={key} className="flex min-w-0 flex-col gap-1">
-                      <span className="truncate font-mono text-2xs text-ink-faint">{label}</span>
-                      <span className="flex items-center gap-1.5">
-                        <input
-                          type="color"
-                          aria-label={`新建 ${label} 取色器`}
-                          data-testid={`plugins-create-color-${key}`}
-                          value={createColors[key]}
-                          onChange={(e) =>
-                            setCreateColors({ ...createColors, [key]: e.target.value })
-                          }
-                          className="h-6 w-8 shrink-0 cursor-pointer rounded border border-line bg-surface p-0.5"
-                        />
-                        <input
-                          type="text"
-                          aria-label={`新建 ${label} 色值`}
-                          value={createColors[key]}
-                          onChange={(e) =>
-                            setCreateColors({ ...createColors, [key]: e.target.value })
-                          }
-                          className={`h-6 min-w-0 flex-1 rounded border bg-surface px-1.5 font-mono text-2xs focus-visible:ring-2 focus-visible:ring-ink/30 ${
-                            HEX_RE.test(createColors[key] ?? "")
-                              ? "border-line text-ink"
-                              : "border-danger/50 text-danger"
-                          }`}
-                        />
-                      </span>
-                    </label>
-                  ))}
-                </div>
+                <span className="text-2xs font-semibold text-ink-muted">套件色板</span>
+                <ThemeKitPaletteFields
+                  colors={createColors}
+                  testIdPrefix="plugins-create-color"
+                  ariaPrefix="新建 "
+                  onChange={(key, value) => setCreateColors({ ...createColors, [key]: value })}
+                />
               </div>
             </div>
             <div className="flex items-center justify-end gap-2 border-t border-line bg-paper/70 px-4 py-2.5">
