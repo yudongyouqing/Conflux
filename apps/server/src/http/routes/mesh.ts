@@ -19,12 +19,14 @@ import {
 } from "../../core/threads/store.js";
 import { getThreadManager } from "../../core/threads/executor.js";
 import { publishLiveEvent } from "../../core/event-bus.js";
-import { getSharedTailscaleDetector } from "../../core/tailscale/detector.js";
+import { getSharedTailscaleDetector, type TailscaleDetector } from "../../core/tailscale/detector.js";
 import {
   disableTailscaleServe,
   enableTailscaleServe,
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
+import { decorateTailnetPeer } from "../../core/federation/peer-prober.js";
+import { getFederationAggregator } from "../../core/federation/registry.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
 import { resourceId, WEB_CONSOLE_ID, type ServerContext } from "../context.js";
 import {
@@ -33,8 +35,13 @@ import {
   isConsoleImpersonation,
 } from "../console-guard.js";
 
-export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): void {
+export function registerMeshRoutes(
+  app: FastifyInstance,
+  ctx: ServerContext,
+  opts: { tailscaleDetector?: TailscaleDetector } = {},
+): void {
   const { db, sendHttpError, write, port } = ctx;
+  const tailscaleDetector = opts.tailscaleDetector ?? getSharedTailscaleDetector();
 
   const NETWORK_INFO_TTL_MS = 10_000;
   let cachedLocalNet: { value: ReturnType<typeof detectLocalNetworkInfo>; expiresAt: number } | null = null;
@@ -46,15 +53,20 @@ export function registerMeshRoutes(app: FastifyInstance, ctx: ServerContext): vo
       cachedLocalNet = { value: detectLocalNetworkInfo(port), expiresAt: now + NETWORK_INFO_TTL_MS };
     }
     const base = cachedLocalNet.value;
-    const snapshot = await getSharedTailscaleDetector().status(refresh);
+    const snapshot = await tailscaleDetector.status(refresh);
     const serveState = snapshot.running
       ? await getTailscaleServeStatus(port, { force: refresh })
       : null;
+    // Peers the federation prober actually reached get an honest
+    // conflux_detected / conflux_url annotation; the rest stay "not detected".
+    const confluxUrlByHost =
+      getFederationAggregator(db)?.tailnetConfluxUrls() ?? new Map<string, string>();
     return reply.send({
       ...base,
       tailscale: {
         ...snapshot,
         https_url: serveState?.enabled ? (serveState.https_url ?? snapshot.https_url) : null,
+        peers: snapshot.peers.map((peer) => decorateTailnetPeer(peer, confluxUrlByHost)),
       },
     });
   });

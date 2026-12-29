@@ -36,7 +36,7 @@ import { setDiscoveryCoordinator } from "../core/discovery/registry.js";
 import { FederationAggregator } from "../core/federation/aggregator.js";
 import { setFederationAggregator } from "../core/federation/registry.js";
 import { getFederationSettings, saveFederationSettings } from "../core/federation/types.js";
-import { getSharedTailscaleDetector } from "../core/tailscale/detector.js";
+import { getSharedTailscaleDetector, type TailscaleDetector } from "../core/tailscale/detector.js";
 import { probeLocalClisAsync } from "../core/cli-probe.js";
 import { resolveRuntimeExecutable } from "../core/runtime-env.js";
 import {
@@ -78,6 +78,7 @@ export interface HttpServerOptions {
     manualPeers?: string[];
     secret?: string;
     useTailscaleDetector?: boolean;
+    tailscaleDetector?: TailscaleDetector;
     fetchImpl?: typeof fetch;
   };
   skillsHomeDir?: string;
@@ -190,13 +191,16 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   (app as FastifyInstance & { confluxDiscovery?: DiscoveryCoordinator }).confluxDiscovery =
     discovery;
 
+  const tailscaleDetector =
+    opts.federationOptions?.tailscaleDetector ??
+    (opts.federationOptions?.useTailscaleDetector ? getSharedTailscaleDetector() : undefined);
   const federation = new FederationAggregator(db, {
     port,
     ...(opts.federationOptions?.probeIntervalMs !== undefined
       ? { probeIntervalMs: opts.federationOptions.probeIntervalMs }
       : {}),
     ...(opts.federationOptions?.fetchImpl ? { fetchImpl: opts.federationOptions.fetchImpl } : {}),
-    ...(opts.federationOptions?.useTailscaleDetector ? { detector: getSharedTailscaleDetector() } : {}),
+    ...(tailscaleDetector ? { detector: tailscaleDetector } : {}),
   });
   if (opts.federationOptions?.enabled || opts.federationOptions?.secret !== undefined) {
     saveFederationSettings(db, {
@@ -323,7 +327,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerWorkflowRoutes(app, ctx);
   registerLiveEventsRoutes(app);
   registerMcpHttpRoutes(app, ctx);
-  registerMeshRoutes(app, ctx);
+  registerMeshRoutes(app, ctx, tailscaleDetector ? { tailscaleDetector } : {});
   registerMicaTerminalRoutes(app, ctx);
   registerFederationRoutes(app, ctx, { threadManager });
   registerSkillRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});

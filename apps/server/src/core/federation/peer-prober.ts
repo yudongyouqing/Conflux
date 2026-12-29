@@ -1,11 +1,91 @@
-import type { FederationNodeInfo } from "@conflux/shared";
+import type { FederationNodeInfo, TailscalePeerInfo } from "@conflux/shared";
 import { logger } from "../../log.js";
 import type { TailscaleDetector } from "../tailscale/detector.js";
 
 const DEFAULT_PROBE_INTERVAL_MS = 15_000;
-const PROBE_TIMEOUT_MS = 1500;
 const MAX_CONCURRENCY = 6;
 const LOSS_THRESHOLD = 2;
+
+// DERP-relayed peers routinely need several seconds for the first HTTP round
+// trip, so both the background prober and /federation/nodes/test share this
+// generous budget instead of failing fast like a LAN probe would.
+const DEFAULT_PEER_PROBE_TIMEOUT_MS = 8_000;
+const MAX_PEER_PROBE_TIMEOUT_MS = 60_000;
+
+export function peerProbeTimeoutMs(): number {
+  const raw = Number(process.env.CONFLUX_FEDERATION_PROBE_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0
+    ? Math.min(raw, MAX_PEER_PROBE_TIMEOUT_MS)
+    : DEFAULT_PEER_PROBE_TIMEOUT_MS;
+}
+
+export type PeerProbeErrorKind = "timeout" | "refused" | "auth" | "http" | "redirect" | "network";
+
+// Rank failures so a multi-candidate verdict reports the most actionable one:
+// an HTTP-level answer (auth > status) beats connection-level evidence
+// (timeout > refused > redirect > network).
+const ERROR_KIND_RANK: Record<PeerProbeErrorKind, number> = {
+  auth: 0,
+  http: 1,
+  timeout: 2,
+  refused: 3,
+  redirect: 4,
+  network: 5,
+};
+
+function errorChain(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; cur instanceof Error && depth < 4; depth += 1) {
+    parts.push(cur.name, cur.message);
+    const code = (cur as { code?: unknown }).code;
+    if (typeof code === "string") parts.push(code);
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return parts.join(" ");
+}
+
+// Classify a thrown fetch error by its most useful signal — undici nests the
+// real cause (ECONNREFUSED, TLS failures…) one level below "fetch failed".
+export function classifyPeerProbeError(err: unknown): PeerProbeErrorKind {
+  const chain = errorChain(err);
+  if (/(?:^|\s)(?:TimeoutError|AbortError)(?:\s|$)/.test(chain)) return "timeout";
+  if (/timeout|aborted/i.test(chain)) return "timeout";
+  if (/redirect/i.test(chain)) return "redirect";
+  if (/ECONNREFUSED|connection refused/i.test(chain)) return "refused";
+  return "network";
+}
+
+export function rankPeerProbeErrorKind(kind: PeerProbeErrorKind): number {
+  return ERROR_KIND_RANK[kind];
+}
+
+// Candidate URLs for one Tailscale peer probe: direct tailnet IP:port first,
+// then the Tailscale Serve HTTPS URL (port-agnostic 443) when DNSName exists.
+export function tailnetProbeCandidates(input: {
+  baseUrl?: string;
+  tailscaleIp?: string;
+  dnsName?: string;
+  port: number;
+}): string[] {
+  const urls: string[] = [];
+  if (input.baseUrl) urls.push(input.baseUrl.trim().replace(/\/+$/, ""));
+  if (input.tailscaleIp?.trim()) urls.push(`http://${input.tailscaleIp.trim()}:${input.port}`);
+  if (input.dnsName?.trim()) urls.push(`https://${input.dnsName.trim().replace(/\.+$/, "")}`);
+  return [...new Set(urls.filter(Boolean))];
+}
+
+// Annotate a Tailscale peer with the Conflux URL the prober actually reached,
+// keyed by tailnet IP or MagicDNS name (both normalized hostname forms).
+export function decorateTailnetPeer(
+  peer: TailscalePeerInfo,
+  confluxUrlByHost: ReadonlyMap<string, string>,
+): TailscalePeerInfo {
+  const ip = peer.tailscale_ip?.trim().toLowerCase() ?? "";
+  const dns = peer.dns_name?.trim().replace(/\.+$/, "").toLowerCase() ?? "";
+  const url = confluxUrlByHost.get(ip) ?? (dns ? confluxUrlByHost.get(dns) : undefined);
+  return url ? { ...peer, conflux_detected: true, conflux_url: url } : peer;
+}
 
 export interface DiscoveredFederationNode {
   base_url: string;
@@ -77,7 +157,13 @@ export class PeerProber {
         if (snapshot.running) {
           for (const peer of snapshot.peers) {
             if (!peer.online) continue;
-            urls.add(`http://${peer.tailscale_ip}:${this.opts.ownPort()}`);
+            for (const url of tailnetProbeCandidates({
+              tailscaleIp: peer.tailscale_ip,
+              dnsName: peer.dns_name ?? undefined,
+              port: this.opts.ownPort(),
+            })) {
+              urls.add(url);
+            }
           }
         }
       } catch { /* ignore */ }
@@ -88,7 +174,7 @@ export class PeerProber {
   private async probeUrl(baseUrl: string): Promise<FederationNodeInfo | null> {
     try {
       const res = await this.fetchImpl(`${baseUrl}/api/federation/info`, {
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(peerProbeTimeoutMs()),
         headers: { Accept: "application/json", ...this.opts.authHeaders?.() },
       });
       if (!res.ok) return null;
@@ -151,6 +237,21 @@ export class PeerProber {
     const out: DiscoveredFederationNode[] = [];
     for (const state of this.states.values()) {
       if (state.info) out.push({ base_url: state.baseUrl, info: state.info });
+    }
+    return out;
+  }
+
+  // Hostname -> reachable base URL for every candidate currently answering
+  // probes. Feeds /system/network so Tailscale peers honestly report
+  // conflux_detected / conflux_url instead of guessing.
+  knownUrlByHost(): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const state of this.states.values()) {
+      if (!state.info) continue;
+      try {
+        const host = new URL(state.baseUrl).hostname.toLowerCase();
+        if (!out.has(host)) out.set(host, state.baseUrl);
+      } catch { /* ignore */ }
     }
     return out;
   }
