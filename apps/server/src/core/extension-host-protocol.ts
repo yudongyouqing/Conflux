@@ -66,6 +66,42 @@ export interface PluginActivateParams {
 
 export interface PluginActivateResult {
   registeredTools: string[];
+  /** activate() 里经 ctx.appearance.register* 注册的外观贡献（已过基本校验）。 */
+  appearance?: {
+    themes: RuntimeAppearanceThemeInput[];
+    skins: RuntimeAppearanceSkinInput[];
+    backdrops: RuntimeAppearanceBackdropInput[];
+  };
+}
+
+/** 运行时注册的主题套件：colors 在 worker 侧按套件契约校验后才上报。 */
+export interface RuntimeAppearanceThemeInput {
+  id: string;
+  label: string;
+  appearance: "dark" | "light";
+  colors: Record<string, unknown>;
+  css?: string | null;
+}
+
+/** 运行时注册的会话皮肤：style 必须是 data-cfx-skin 标识符。 */
+export interface RuntimeAppearanceSkinInput {
+  id: string;
+  label: string;
+  style: string;
+  bubbleRadius?: "sharp" | "default" | "round" | null;
+  css?: string | null;
+}
+
+/** 运行时注册的背景资源：asset 必须是插件目录内的相对路径。 */
+export interface RuntimeAppearanceBackdropInput {
+  id: string;
+  label: string;
+  asset: string;
+  kind: "image" | "video";
+  mime: string;
+  fit?: "cover" | "contain" | null;
+  scrimOpacity?: number | null;
+  mediaBlur?: number | null;
 }
 
 export interface PluginDeactivateParams {

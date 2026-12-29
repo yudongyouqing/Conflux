@@ -13,9 +13,12 @@ import {
   createThemePlugin,
   deletePlugin,
   findDiscoveredPlugin,
+  installPluginFromMarketplace,
   listPluginCommands,
   listPluginInventory,
+  listPluginMarketplace,
   listPluginViews,
+  resolveConfinedBackdropAsset,
   resolveConfinedViewAsset,
   resolvePluginForAction,
   togglePluginEnabled,
@@ -53,9 +56,95 @@ export function registerPluginRoutes(
     }
   };
 
+  // 完整目录：manifest 声明式外观贡献 + 激活中的可执行插件运行时注册的外观贡献。
   app.get("/plugins", async () => {
-    return listPluginInventory(db, opts);
+    const inventory = listPluginInventory(db, opts);
+    if (!opts.extensionHost) {
+      return inventory;
+    }
+    const runtimeThemeIds = new Set(inventory.themes.map((t) => t.id));
+    const runtimeSkinIds = new Set(inventory.skins.map((s) => s.id));
+    const runtimeBackdropIds = new Set(inventory.backdrops.map((b) => b.id));
+    inventory.themes.push(
+      ...opts.extensionHost.activeAppearanceThemes().filter((t) => !runtimeThemeIds.has(t.id)),
+    );
+    inventory.skins.push(
+      ...opts.extensionHost.activeAppearanceSkins().filter((s) => !runtimeSkinIds.has(s.id)),
+    );
+    inventory.backdrops.push(
+      ...opts.extensionHost.activeAppearanceBackdrops().filter((b) => !runtimeBackdropIds.has(b.id)),
+    );
+    return inventory;
   });
+
+  // 插件市场目录：预装外观包（主题包/皮肤包/背景包）的浏览与恢复安装入口。
+  app.get("/plugins/marketplace", async () => {
+    return listPluginMarketplace(db, opts);
+  });
+
+  app.post<{ Params: { id: string } }>("/plugins/marketplace/:id/install", async (req, reply) => {
+    try {
+      return installPluginFromMarketplace(db, req.params.id ?? "", opts);
+    } catch (err) {
+      const status = (err as { statusCode?: unknown })?.statusCode;
+      if (typeof status === "number" && status >= 400 && status < 600) {
+        return ctx.sendHttpError(reply, status, (err as Error).message);
+      }
+      throw err;
+    }
+  });
+
+  // 插件背景资源服务：只服务（启用插件的）背景贡献声明过的资源路径，
+  // 严格受限在插件目录内，扩展名白名单 + 大小上限 + SVG 消毒在服务时再核一遍。
+  app.get<{ Params: { id: string; "*": string } }>(
+    "/plugins/:id/assets/*",
+    async (req, reply) => {
+      const pluginId = req.params.id ?? "";
+      let asset = (req.params["*"] ?? "").trim();
+      try {
+        asset = decodeURIComponent(asset);
+      } catch {
+        return ctx.sendHttpError(reply, 400, "asset 路径不是合法的编码路径");
+      }
+      if (!pluginId || !asset) {
+        return ctx.sendHttpError(reply, 400, "plugin id 与 asset 路径不能为空");
+      }
+      const found = findDiscoveredPlugin(db, pluginId, opts);
+      if (!found) {
+        return ctx.sendHttpError(reply, 404, `plugin not found: ${pluginId}`);
+      }
+      const manifestAssets = new Set(
+        (found.manifest?.contributes?.backdrops ?? []).map((b) => b.asset),
+      );
+      const runtimeAssets = new Set(
+        opts.extensionHost ? opts.extensionHost.activeAppearanceBackdropAssets(pluginId) : [],
+      );
+      if (!manifestAssets.has(asset) && !runtimeAssets.has(asset)) {
+        return ctx.sendHttpError(reply, 404, `背景资源未在插件背景贡献中声明：${asset}`);
+      }
+      if (!found.entry.enabled || !found.entry.valid) {
+        return ctx.sendHttpError(reply, 403, `插件未启用或清单无效：${pluginId}`);
+      }
+      const confined = resolveConfinedBackdropAsset(found.entry.dir, asset);
+      if (!confined.path) {
+        const message = confined.issues.map((i) => i.message).join("；");
+        return ctx.sendHttpError(reply, 400, message || "背景资源无法安全解析");
+      }
+      let content: Buffer;
+      try {
+        content = readFileSync(confined.path);
+      } catch {
+        return ctx.sendHttpError(reply, 404, `背景资源读取失败：${asset}`);
+      }
+      reply.header("content-type", confined.mime);
+      reply.header("content-length", String(content.length));
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("Content-Security-Policy", "sandbox");
+      reply.header("Content-Disposition", "inline");
+      reply.header("Cache-Control", "public, max-age=31536000, immutable");
+      reply.send(content);
+    },
+  );
 
   app.post("/plugins/rescan", async () => {
     return listPluginInventory(db, opts);

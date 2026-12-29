@@ -825,7 +825,7 @@ test("HTTP /plugins trust, reload and settings endpoints end-to-end", async () =
     assert.deepEqual(reloadRes.json().registered_tools, ["team.http.ping"]);
     const reloadMissing = await app.inject({ method: "POST", url: "/plugins/missing.plugin/reload" });
     assert.equal(reloadMissing.statusCode, 404);
-    const reloadTheme = await app.inject({ method: "POST", url: "/plugins/conflux.theme-tokyo-night/reload" });
+    const reloadTheme = await app.inject({ method: "POST", url: "/plugins/conflux.theme-pack/reload" });
     assert.equal(reloadTheme.statusCode, 400);
 
     // Settings: masked GET + encrypted PUT round trip.
@@ -877,5 +877,126 @@ test("HTTP /plugins trust, reload and settings endpoints end-to-end", async () =
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(proj, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Runtime appearance registration (ctx.appearance.register*)
+// ---------------------------------------------------------------------------
+
+const RUNTIME_KIT_COLORS = {
+  ink: "#0fe2c3",
+  rail: "#0a212e",
+  paper: "#0e2a39",
+  surface: "#123346",
+  elev: "#183b52",
+  line: "#1e4159",
+  lineStrong: "#2b5f7d",
+  accent: "#22d3ee",
+  accentDeep: "#08b6c9",
+  accentSoft: "#12414e",
+  success: "#34d399",
+  successSoft: "#123c2f",
+  warning: "#fbbf24",
+  warningSoft: "#3a2c10",
+  danger: "#fb7185",
+  dangerSoft: "#401c23",
+  info: "#60a5fa",
+  infoSoft: "#16263d",
+  neutral: "#94a3b8",
+  neutralSoft: "#1c2634",
+};
+
+test("runtime appearance registration merges into the catalog with permission checks", async () => {
+  const fx = await makeHost();
+  try {
+    writeExecutablePlugin(
+      join(fx.home, ".muiltchat", "plugins", "test.stylist"),
+      {
+        id: "test.stylist",
+        name: "造型师",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+        permissions: ["appearance:themes", "appearance:skins", "appearance:backdrops"],
+      },
+      `export default {
+        id: "test.stylist",
+        async activate(ctx) {
+          ctx.appearance.registerTheme({
+            id: "runtime-dusk",
+            label: "运行时暮色",
+            appearance: "dark",
+            colors: ${JSON.stringify(RUNTIME_KIT_COLORS)},
+            css: "::-webkit-scrollbar { width: 8px; }",
+          });
+          ctx.appearance.registerSkin({ id: "silk", label: "丝面", style: "silk" });
+          ctx.appearance.registerBackdrop({
+            id: "runtime-veil",
+            label: "运行时纱幕",
+            asset: "assets/veil.svg",
+            kind: "image",
+            mime: "image/svg+xml",
+            scrimOpacity: 44,
+          });
+        },
+        tools: [],
+      };`,
+    );
+    mkdirSync(join(fx.home, ".muiltchat", "plugins", "test.stylist", "assets"), { recursive: true });
+    writeFileSync(
+      join(fx.home, ".muiltchat", "plugins", "test.stylist", "assets", "veil.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"><rect width="4" height="2" fill="#224466"/></svg>',
+      "utf8",
+    );
+    // 对照插件：一个外观权限都没声明，运行时注册必须被宿主丢弃。
+    writeExecutablePlugin(
+      join(fx.home, ".muiltchat", "plugins", "test.stylist-noperm"),
+      {
+        id: "test.stylist2",
+        name: "越权造型师",
+        version: "1.0.0",
+        kind: "executable",
+        main: "index.mjs",
+      },
+      `export default {
+        id: "test.stylist2",
+        async activate(ctx) {
+          ctx.appearance.registerTheme({
+            id: "sneaky-theme",
+            label: "越权主题",
+            appearance: "dark",
+            colors: ${JSON.stringify(RUNTIME_KIT_COLORS)},
+          });
+        },
+        tools: [],
+      };`,
+    );
+
+    await fx.host.syncAll();
+    const themes = fx.host.activeAppearanceThemes();
+    const dusk = themes.find((t) => t.id === "test.stylist:runtime-dusk");
+    assert.ok(dusk, "有权限插件的主题应进入运行时目录");
+    assert.ok(dusk.css?.includes("8px"));
+    assert.equal(
+      themes.some((t) => t.id === "test.stylist2:sneaky-theme"),
+      false,
+      "缺 appearance:themes 权限的注册必须被丢弃",
+    );
+    assert.equal(fx.host.activeAppearanceSkins().some((s) => s.id === "test.stylist:silk"), true);
+    const veil = fx.host.activeAppearanceBackdrops().find((b) => b.id === "test.stylist:runtime-veil");
+    assert.ok(veil);
+    assert.equal(veil.scrim_opacity, 44);
+    assert.equal(veil.asset_url, "/plugins/test.stylist/assets/assets/veil.svg");
+    assert.deepEqual(fx.host.activeAppearanceBackdropAssets("test.stylist"), ["assets/veil.svg"]);
+
+    // 停用后运行时外观贡献随插件一起下线。
+    togglePluginEnabled(fx.db, "test.stylist", { enabled: false }, { homeDir: fx.home });
+    await fx.host.syncPlugin("test.stylist");
+    assert.equal(fx.host.activeAppearanceThemes().length, 0);
+    assert.equal(fx.host.activeAppearanceSkins().length, 0);
+    assert.equal(fx.host.activeAppearanceBackdrops().length, 0);
+  } finally {
+    await fx.cleanupAll();
   }
 });

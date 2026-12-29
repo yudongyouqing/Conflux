@@ -11,7 +11,9 @@ import {
   createThemePlugin,
   deletePlugin,
   inferPluginCategory,
+  installPluginFromMarketplace,
   listPluginInventory,
+  listPluginMarketplace,
   sanitizePluginCss,
   togglePluginEnabled,
   trustPlugin,
@@ -117,6 +119,7 @@ function mintManifest(id: string, label: string, withCssFile = true) {
     name: "薄荷",
     version: "0.2.0",
     kind: "declarative" as const,
+    permissions: ["appearance:themes"],
     contributes: {
       themes: [
         {
@@ -340,9 +343,11 @@ test("plugin categories: explicit declaration, invalid rejection, contribution-b
     assert.equal(byId("team.notifier").category, "automation");
     assert.equal(byId("team.config").category, "tool");
     assert.equal(byId("user.bare").category, "general");
-    // Builtin theme plugins are annotated as theme explicitly.
-    assert.equal(byId("conflux.theme-tokyo-night").category, "theme");
-    assert.equal(byId("conflux.theme-rose-pine-dawn").category, "theme");
+    // 预装外观包按贡献推断市场分类：主题包 / 皮肤包 / 背景包。
+    assert.equal(byId("conflux.theme-pack").category, "theme");
+    assert.equal(byId("conflux.theme-pack").preinstalled, true);
+    assert.equal(byId("conflux.skin-pack").category, "skin");
+    assert.equal(byId("conflux.backdrop-pack").category, "backdrop");
   } finally {
     cleanup();
     rmSync(home, { recursive: true, force: true });
@@ -368,20 +373,34 @@ test("plugin engine discovers builtin/global/project scopes, overrides by priori
 
     const inv = listPluginInventory(db, { homeDir: home });
 
-    // 1. Built-in sample theme plugins are discovered and contribute sanitized CSS.
-    const tokyo = inv.plugins.find((p) => p.id === "conflux.theme-tokyo-night")!;
-    assert.equal(tokyo.scope, "builtin");
-    assert.equal(tokyo.writable, false);
-    assert.equal(tokyo.valid, true);
-    const tokyoTheme = inv.themes.find((t) => t.id === "conflux.theme-tokyo-night:tokyo-night-storm")!;
+    // 1. 预装外观包物化到全局根目录，与第三方插件走完全相同的发现管线。
+    const themePack = inv.plugins.find((p) => p.id === "conflux.theme-pack")!;
+    assert.equal(themePack.scope, "global");
+    assert.equal(themePack.writable, true);
+    assert.equal(themePack.valid, true);
+    assert.equal(themePack.preinstalled, true);
+    assert.equal(themePack.category, "theme");
+    const tokyoTheme = inv.themes.find((t) => t.id === "conflux.theme-pack:tokyo-night-storm")!;
     assert.equal(tokyoTheme.appearance, "dark");
     assert.ok(tokyoTheme.css && tokyoTheme.css.includes("scrollbar"));
-    const rose = inv.themes.find((t) => t.id === "conflux.theme-rose-pine-dawn:rose-pine-dawn")!;
+    const rose = inv.themes.find((t) => t.id === "conflux.theme-pack:rose-pine-dawn")!;
     assert.equal(rose.appearance, "light");
-    // 内置插件主题本身就是完整套件（check:tokens 也做同样的静态校验）。
+    // 预装包的主题本身就是完整套件（check:tokens 也做同样的静态校验）。
     for (const theme of [tokyoTheme, rose]) {
       assert.equal(themeKitOk(theme.colors), true, `${theme.id} 应满足主题套件契约`);
     }
+    // 皮肤包与背景包同样物化并参与目录解析。
+    assert.equal(inv.skins.length, 3);
+    assert.ok(inv.skins.every((s) => s.plugin_id === "conflux.skin-pack"));
+    assert.equal(inv.skins.find((s) => s.skin_id === "glass")?.style, "glass");
+    assert.equal(inv.backdrops.length, 3);
+    const dawnBackdrop = inv.backdrops.find((b) => b.backdrop_id === "dawn")!;
+    assert.equal(dawnBackdrop.plugin_id, "conflux.backdrop-pack");
+    assert.equal(
+      dawnBackdrop.asset_url,
+      "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+    );
+    assert.equal(dawnBackdrop.scrim_opacity, 62);
 
     // 2. Global + project discovery with the same id listed per scope.
     const mintEntries = inv.plugins.filter((p) => p.id === "user.accent-mint");
@@ -436,12 +455,12 @@ test("plugin lifecycle: toggle persistence, create (409 duplicate), edit palette
         ),
       (err: unknown) => (err as { statusCode?: number }).statusCode === 409,
     );
-    // Builtin id collision -> 409 as well.
+    // Preinstalled pack id collision -> 409 as well.
     assert.throws(
       () =>
         createThemePlugin(
           db,
-          { id: "conflux.theme-tokyo-night", name: "X", label: "X", appearance: "dark", colors: OCEAN_COLORS },
+          { id: "conflux.theme-pack", name: "X", label: "X", appearance: "dark", colors: OCEAN_COLORS },
           { homeDir: home },
         ),
       (err: unknown) => (err as { statusCode?: number }).statusCode === 409,
@@ -541,7 +560,7 @@ test("plugin lifecycle: toggle persistence, create (409 duplicate), edit palette
 
     // --- delete guards ---
     assert.throws(
-      () => deletePlugin(db, "conflux.theme-tokyo-night", { homeDir: home }),
+      () => deletePlugin(db, "conflux.github", { homeDir: home }),
       (err: unknown) => (err as { statusCode?: number }).statusCode === 403,
     );
     assert.throws(
@@ -554,6 +573,42 @@ test("plugin lifecycle: toggle persistence, create (409 duplicate), edit palette
       listPluginInventory(db, { homeDir: home }).plugins.some((p) => p.id === "user.theme-ocean"),
       false,
     );
+
+    // --- preinstalled pack lifecycle: uninstall -> marker -> marketplace reinstall ---
+    const packDeleted = deletePlugin(db, "conflux.backdrop-pack", { homeDir: home });
+    assert.equal(existsSync(packDeleted.deleted), false);
+    const markerRow = db
+      .prepare(`SELECT COUNT(*) AS n FROM preinstalled_uninstalls WHERE plugin_id = ?`)
+      .get("conflux.backdrop-pack") as { n: number };
+    assert.equal(markerRow.n, 1, "卸载预装包必须落卸载标记");
+    // 有标记时后续扫描不得偷偷物化回来；市场里能看到未安装状态。
+    assert.equal(
+      listPluginInventory(db, { homeDir: home }).plugins.some((p) => p.id === "conflux.backdrop-pack"),
+      false,
+    );
+    const market = listPluginMarketplace(db, { homeDir: home });
+    const backdropEntry = market.entries.find((e) => e.id === "conflux.backdrop-pack")!;
+    assert.ok(backdropEntry, "市场目录必须始终能看到预装包");
+    assert.equal(backdropEntry.installed, false);
+    assert.equal(backdropEntry.enabled, false);
+    assert.equal(backdropEntry.category, "backdrop");
+    assert.ok(backdropEntry.size_bytes > 0);
+    assert.throws(
+      () => installPluginFromMarketplace(db, "missing.pack", { homeDir: home }),
+      (err: unknown) => (err as { statusCode?: number }).statusCode === 404,
+    );
+    // 恢复安装：清标记、重新物化，背景重新进入目录。
+    const reinstalled = installPluginFromMarketplace(db, "conflux.backdrop-pack", { homeDir: home });
+    assert.equal(reinstalled.plugin.id, "conflux.backdrop-pack");
+    assert.equal(reinstalled.plugin.scope, "global");
+    assert.equal(reinstalled.plugin.preinstalled, true);
+    const markerAfterInstall = db
+      .prepare(`SELECT COUNT(*) AS n FROM preinstalled_uninstalls WHERE plugin_id = ?`)
+      .get("conflux.backdrop-pack") as { n: number };
+    assert.equal(markerAfterInstall.n, 0, "恢复安装必须清掉卸载标记");
+    const afterReinstall = listPluginInventory(db, { homeDir: home });
+    assert.equal(afterReinstall.plugins.some((p) => p.id === "conflux.backdrop-pack"), true);
+    assert.equal(afterReinstall.backdrops.length, 3);
   } finally {
     cleanup();
     rmSync(home, { recursive: true, force: true });
@@ -603,19 +658,27 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
     const listRes = await app.inject({ method: "GET", url: "/plugins" });
     assert.equal(listRes.statusCode, 200);
     const body = listRes.json();
-    // 2 virtual builtin theme plugins + the real builtin executable github plugin.
-    assert.equal(body.plugins.filter((p: { scope: string }) => p.scope === "builtin").length, 3);
+    // Only the real builtin executable github plugin keeps the builtin scope;
+    // the appearance packs ship as preinstalled global plugins.
+    assert.equal(body.plugins.filter((p: { scope: string }) => p.scope === "builtin").length, 1);
     const github = body.plugins.find((p: { id: string }) => p.id === "conflux.github");
     assert.ok(github, "builtin github plugin discovered");
     assert.equal(github.kind, "executable");
     assert.equal(github.category, "tool");
     assert.equal(github.tool_count, 2);
-    assert.equal(body.themes.length, 2);
+    // 8 themes from the preinstalled theme pack + 3 skins + 3 backdrops.
+    assert.equal(body.themes.length, 8);
+    assert.equal(body.skins.length, 3);
+    assert.equal(body.backdrops.length, 3);
     assert.ok(typeof body.scanned_at === "string");
+    const themePackEntry = body.plugins.find((p: { id: string }) => p.id === "conflux.theme-pack");
+    assert.ok(themePackEntry, "preinstalled theme pack materialized");
+    assert.equal(themePackEntry.scope, "global");
+    assert.equal(themePackEntry.preinstalled, true);
 
     const rescanRes = await app.inject({ method: "POST", url: "/plugins/rescan" });
     assert.equal(rescanRes.statusCode, 200);
-    assert.equal(rescanRes.json().themes.length, 2);
+    assert.equal(rescanRes.json().themes.length, 8);
 
     const createRes = await app.inject({
       method: "POST",
@@ -681,13 +744,62 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
 
     const builtinEdit = await app.inject({
       method: "PUT",
-      url: "/plugins/conflux.theme-tokyo-night/theme",
+      url: "/plugins/conflux.github/theme",
       payload: { themeId: "tokyo-night-storm", label: "H" },
     });
     assert.equal(builtinEdit.statusCode, 403);
 
-    const builtinDelete = await app.inject({ method: "DELETE", url: "/plugins/conflux.theme-tokyo-night" });
+    const builtinDelete = await app.inject({ method: "DELETE", url: "/plugins/conflux.github" });
     assert.equal(builtinDelete.statusCode, 403);
+
+    // Marketplace catalog routes: entries expose install state + permissions.
+    const marketRes = await app.inject({ method: "GET", url: "/plugins/marketplace" });
+    assert.equal(marketRes.statusCode, 200);
+    const entries = marketRes.json().entries;
+    assert.equal(entries.length, 3);
+    const packEntry = entries.find((e: { id: string }) => e.id === "conflux.theme-pack");
+    assert.ok(packEntry);
+    assert.equal(packEntry.installed, true);
+    assert.equal(packEntry.enabled, true);
+    assert.equal(packEntry.category, "theme");
+    assert.deepEqual(packEntry.permissions, ["appearance:themes"]);
+    assert.equal(packEntry.theme_count, 8);
+    assert.ok(packEntry.size_bytes > 0);
+
+    // Installing an already-installed pack -> 409; unknown id -> 404.
+    const dupInstall = await app.inject({ method: "POST", url: "/plugins/marketplace/conflux.skin-pack/install" });
+    assert.equal(dupInstall.statusCode, 409);
+    const missingInstall = await app.inject({ method: "POST", url: "/plugins/marketplace/missing.pack/install" });
+    assert.equal(missingInstall.statusCode, 404);
+
+    // Backdrop assets are served path-confined with hardening headers.
+    const assetRes = await app.inject({
+      method: "GET",
+      url: "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+    });
+    assert.equal(assetRes.statusCode, 200);
+    assert.equal(assetRes.headers["content-type"], "image/svg+xml");
+    assert.equal(assetRes.headers["x-content-type-options"], "nosniff");
+    assert.ok(assetRes.body.includes("svg"));
+    const undeclaredAsset = await app.inject({
+      method: "GET",
+      url: "/plugins/conflux.backdrop-pack/assets/conflux-plugin.json",
+    });
+    assert.equal(undeclaredAsset.statusCode, 404);
+    const traversalAsset = await app.inject({
+      method: "GET",
+      url: "/plugins/conflux.backdrop-pack/assets/..%2F..%2Fconflux-plugin.json",
+    });
+    assert.equal(traversalAsset.statusCode, 404);
+
+    // Disabled packs stop serving assets (403) until re-enabled.
+    await app.inject({ method: "POST", url: "/plugins/conflux.backdrop-pack/toggle", payload: { enabled: false } });
+    const disabledAsset = await app.inject({
+      method: "GET",
+      url: "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+    });
+    assert.equal(disabledAsset.statusCode, 403);
+    await app.inject({ method: "POST", url: "/plugins/conflux.backdrop-pack/toggle", payload: { enabled: true } });
 
     const delRes = await app.inject({ method: "DELETE", url: "/plugins/user.http-theme" });
     assert.equal(delRes.statusCode, 200);
@@ -696,6 +808,22 @@ test("HTTP /plugins endpoints cover inventory, rescan, toggle, create, update, d
       afterList.json().plugins.some((p: { id: string }) => p.id === "user.http-theme"),
       false,
     );
+
+    // 卸载预装主题包 → 市场显示未安装 → 恢复安装后主题重新回到目录。
+    const delPack = await app.inject({ method: "DELETE", url: "/plugins/conflux.theme-pack?scope=global" });
+    assert.equal(delPack.statusCode, 200);
+    const marketAfter = await app.inject({ method: "GET", url: "/plugins/marketplace" });
+    assert.equal(
+      marketAfter.json().entries.find((e: { id: string }) => e.id === "conflux.theme-pack").installed,
+      false,
+    );
+    const afterDeleteList = await app.inject({ method: "GET", url: "/plugins" });
+    assert.equal(afterDeleteList.json().themes.length, 0);
+    const installPack = await app.inject({ method: "POST", url: "/plugins/marketplace/conflux.theme-pack/install" });
+    assert.equal(installPack.statusCode, 200);
+    assert.equal(installPack.json().plugin.id, "conflux.theme-pack");
+    const restoredList = await app.inject({ method: "GET", url: "/plugins" });
+    assert.equal(restoredList.json().themes.length, 8);
   } finally {
     await app.close();
     rmSync(dataDir, { recursive: true, force: true });
@@ -924,5 +1052,211 @@ test("legacy pre-scope plugin_states rows keep disabling their plugin but never 
     cleanup();
     rmSync(home, { recursive: true, force: true });
     rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test("appearance extension point enforces permissions, item caps, and strict contribution validation", () => {
+  // 主题贡献必须声明 appearance:themes；缺声明直接拒收全部主题并给出人话诊断。
+  const noPerm = validatePluginManifest(
+    JSON.stringify({
+      id: "x.noperm",
+      name: "X",
+      version: "1.0.0",
+      kind: "declarative",
+      contributes: { themes: [{ id: "t", label: "T", appearance: "dark", colors: MINT_COLORS }] },
+    }),
+  );
+  assert.equal(noPerm.manifest?.contributes?.themes?.length ?? 0, 0);
+  assert.ok(noPerm.issues.some((i) => i.code === "PERMISSIONS_INVALID"));
+  assert.ok(
+    noPerm.issues.some((i) => i.message.includes("提供主题需要在 permissions 声明 appearance:themes")),
+  );
+
+  // 皮肤与背景同理：缺权限的贡献一个都不进目录。
+  const noSkinPerm = validatePluginManifest(
+    JSON.stringify({
+      id: "x.noskin",
+      name: "S",
+      version: "1.0.0",
+      kind: "declarative",
+      contributes: { skins: [{ id: "shiny", label: "亮面", style: "shiny" }] },
+    }),
+  );
+  assert.equal(noSkinPerm.manifest?.contributes?.skins?.length ?? 0, 0);
+  assert.ok(noSkinPerm.issues.some((i) => i.message.includes("appearance:skins")));
+
+  const noBackdropPerm = validatePluginManifest(
+    JSON.stringify({
+      id: "x.nobackdrop",
+      name: "B",
+      version: "1.0.0",
+      kind: "declarative",
+      contributes: {
+        backdrops: [
+          {
+            id: "hero",
+            label: "主视觉",
+            asset: "backdrops/hero.png",
+            kind: "image",
+            mime: "image/png",
+          },
+        ],
+      },
+    }),
+  );
+  assert.equal(noBackdropPerm.manifest?.contributes?.backdrops?.length ?? 0, 0);
+  assert.ok(noBackdropPerm.issues.some((i) => i.message.includes("appearance:backdrops")));
+
+  // 声明了权限的皮肤/背景贡献通过校验并进入 manifest。
+  const okManifest = validatePluginManifest(
+    JSON.stringify({
+      id: "x.appearance",
+      name: "A",
+      version: "1.0.0",
+      kind: "declarative",
+      category: "skin",
+      permissions: ["appearance:skins", "appearance:backdrops"],
+      contributes: {
+        skins: [
+          { id: "shiny", label: "亮面", style: "shiny", bubbleRadius: "round" },
+          { id: "plain", label: "素面", style: "plain" },
+        ],
+        backdrops: [
+          {
+            id: "hero",
+            label: "主视觉",
+            asset: "backdrops/hero.png",
+            kind: "image",
+            mime: "image/png",
+            scrimOpacity: 55,
+            mediaBlur: 2,
+          },
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(okManifest.issues, []);
+  assert.equal(okManifest.manifest?.contributes?.skins?.length, 2);
+  assert.equal(okManifest.manifest?.contributes?.backdrops?.length,1);
+  assert.equal(okManifest.manifest?.category, "skin");
+
+  // 皮肤 style 必须是小写短横线标识符；圆角预设必须来自三档基线。
+  const badSkin = validatePluginManifest(
+    JSON.stringify({
+      id: "x.badskin",
+      name: "BS",
+      version: "1.0.0",
+      kind: "declarative",
+      permissions: ["appearance:skins"],
+      contributes: {
+        skins: [
+          { id: "weird", label: "怪皮肤", style: "Not Valid" },
+          { id: "badradius", label: "怪圆角", style: "fine", bubbleRadius: "chonky" },
+        ],
+      },
+    }),
+  );
+  assert.equal(badSkin.manifest?.contributes?.skins?.length ?? 0, 0);
+  assert.ok(badSkin.issues.some((i) => i.code === "SKINS_INVALID"));
+
+  // 背景 asset 拒绝穿越路径、扩展名白名单外的类型、mime/扩展名不一致与越界预设。
+  const badBackdrop = (overrides: Record<string, unknown>) => {
+    const manifest = validatePluginManifest(
+      JSON.stringify({
+        id: "x.badbackdrop",
+        name: "BB",
+        version: "1.0.0",
+        kind: "declarative",
+        permissions: ["appearance:backdrops"],
+        contributes: {
+          backdrops: [
+            {
+              id: "hero",
+              label: "主视觉",
+              asset: "backdrops/hero.png",
+              kind: "image",
+              mime: "image/png",
+              ...overrides,
+            },
+          ],
+        },
+      }),
+    );
+    return manifest;
+  };
+  assert.equal(badBackdrop({ asset: "../../secrets/hero.png" }).manifest?.contributes?.backdrops?.length ?? 0, 0);
+  assert.equal(badBackdrop({ asset: "backdrops/hero.exe" }).manifest?.contributes?.backdrops?.length ?? 0, 0);
+  assert.equal(
+    badBackdrop({ asset: "backdrops/hero.svg", mime: "image/svg+xml" }).manifest?.contributes?.backdrops?.length,
+    1,
+    "svg + 一致的 mime 应通过",
+  );
+  assert.equal(
+    badBackdrop({ asset: "backdrops/hero.svg", mime: "image/png" }).manifest?.contributes?.backdrops?.length ?? 0,
+    0,
+    "svg 搭 png mime 必须被拒",
+  );
+  assert.equal(badBackdrop({ scrimOpacity: 1200 }).manifest?.contributes?.backdrops?.length ?? 0, 0);
+  assert.equal(badBackdrop({ mediaBlur: -12 }).manifest?.contributes?.backdrops?.length ?? 0, 0);
+  assert.equal(badBackdrop({ fit: "stretch" }).manifest?.contributes?.backdrops?.length ?? 0, 0);
+
+  // 单插件贡献数量上限：超出上限的条目被截断并点名。
+  const manyThemes = Array.from({ length: 40 }, (_, idx) => ({
+    id: `t${idx}`,
+    label: `T${idx}`,
+    appearance: "dark",
+    colors: MINT_COLORS,
+  }));
+  const capped = validatePluginManifest(
+    JSON.stringify({
+      id: "x.capped",
+      name: "C",
+      version: "1.0.0",
+      kind: "declarative",
+      permissions: ["appearance:themes"],
+      contributes: { themes: manyThemes },
+    }),
+  );
+  assert.equal(capped.manifest?.contributes?.themes?.length, 32);
+  assert.ok(capped.issues.some((i) => i.message.includes("contributes.themes 超过单插件上限")));
+});
+
+test("backdrop assets are strictly confined: script-laden SVG and traversal assets never resolve", () => {
+  const { db, cleanup } = makeMemoryDb();
+  const home = tempDir("cfx-plugins-asset-home-");
+
+  try {
+    const globalRoot = join(home, ".muiltchat", "plugins");
+    const evilDir = join(globalRoot, "x.evil-pack");
+    mkdirSync(join(evilDir, "backdrops"), { recursive: true });
+    writeFileSync(join(evilDir, "backdrops", "boom.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    writeFileSync(join(evilDir, "backdrops", "clean.svg"), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 1"><rect width="2" height="1" fill="#123456"/></svg>');
+    writeFileSync(
+      join(evilDir, "conflux-plugin.json"),
+      JSON.stringify({
+        id: "x.evil-pack",
+        name: "E",
+        version: "1.0.0",
+        kind: "declarative",
+        permissions: ["appearance:backdrops"],
+        contributes: {
+          backdrops: [
+            { id: "boom", label: "炸弹", asset: "backdrops/boom.svg", kind: "image", mime: "image/svg+xml" },
+            { id: "clean", label: "干净", asset: "backdrops/clean.svg", kind: "image", mime: "image/svg+xml" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+
+    const inv = listPluginInventory(db, { homeDir: home });
+    const evil = inv.plugins.find((p) => p.id === "x.evil-pack")!;
+    assert.equal(evil.valid, false, "含脚本的 SVG 必须让插件清单判定无效");
+    assert.ok(evil.issues.some((i) => i.code === "ASSET_UNSAFE"));
+    assert.ok(evil.issues.some((i) => i.message.includes("SVG 背景包含脚本")));
+    assert.equal(inv.backdrops.some((b) => b.plugin_id === "x.evil-pack"), false);
+  } finally {
+    cleanup();
+    rmSync(home, { recursive: true, force: true });
   }
 });

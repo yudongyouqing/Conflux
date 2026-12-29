@@ -2102,6 +2102,68 @@ export interface PluginThemeContribution {
   cssFile?: string;
 }
 
+/** 外观扩展点权限：提供主题/皮肤/背景任一类外观资源都必须在 manifest permissions
+ *  里声明对应权限，缺声明按无效处理并给出人话诊断。 */
+export const PLUGIN_APPEARANCE_PERMISSIONS = {
+  themes: "appearance:themes",
+  skins: "appearance:skins",
+  backdrops: "appearance:backdrops",
+} as const;
+
+export type PluginAppearancePermission =
+  (typeof PLUGIN_APPEARANCE_PERMISSIONS)[keyof typeof PLUGIN_APPEARANCE_PERMISSIONS];
+
+/** 外观资源限制（manifest 校验、运行时校验与界面展示共用的单一真相源） */
+export const PLUGIN_APPEARANCE_MAX_ITEMS_PER_KIND = 32;
+export const PLUGIN_APPEARANCE_MAX_CSS_BYTES = 128 * 1024;
+export const PLUGIN_BACKDROP_MAX_ASSET_BYTES = 20 * 1024 * 1024;
+export const PLUGIN_BACKDROP_ALLOWED_EXTENSIONS = [
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+  "avif",
+  "svg",
+  "mp4",
+  "webm",
+] as const;
+export type PluginBackdropAssetExtension = (typeof PLUGIN_BACKDROP_ALLOWED_EXTENSIONS)[number];
+export const PLUGIN_BACKDROP_EXT_TO_MIME: Record<PluginBackdropAssetExtension, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  svg: "image/svg+xml",
+  mp4: "video/mp4",
+  webm: "video/webm",
+};
+/** 皮肤样式标识（写入 html[data-cfx-skin]）：小写字母开头的短横线标识符。 */
+export const PLUGIN_SKIN_STYLE_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** 会话皮肤贡献：style 落到 html[data-cfx-skin]，可选圆角预设与消毒后的自定义 CSS。 */
+export interface PluginSkinContribution {
+  id: string;
+  label: string;
+  style: string;
+  bubbleRadius?: WorkspaceBubbleRadius;
+  cssFile?: string;
+}
+
+/** 背景贡献：插件目录内捆绑的图片/视频/SVG 背景资源，带填充与遮罩预设。 */
+export interface PluginBackdropContribution {
+  id: string;
+  label: string;
+  asset: string;
+  kind: BackdropMediaKind;
+  mime: string;
+  fit?: BackdropFit;
+  scrimOpacity?: number;
+  mediaBlur?: number;
+}
+
 export interface PluginSettingDefinition {
   key: string;
   label?: string;
@@ -2265,7 +2327,14 @@ export interface PluginViewRenderResponse {
   model: PluginDeclarativeViewModel | null;
 }
 
-export type PluginCategory = "theme" | "tool" | "view" | "automation" | "general";
+export type PluginCategory =
+  | "theme"
+  | "skin"
+  | "backdrop"
+  | "tool"
+  | "view"
+  | "automation"
+  | "general";
 
 export interface PluginManifest {
   id: string;
@@ -2280,6 +2349,8 @@ export interface PluginManifest {
   activationEvents?: string[];
   contributes?: {
     themes?: PluginThemeContribution[];
+    skins?: PluginSkinContribution[];
+    backdrops?: PluginBackdropContribution[];
     settings?: PluginSettingDefinition[];
     tools?: PluginToolContribution[];
     commands?: PluginCommandContribution[];
@@ -2293,6 +2364,11 @@ export interface PluginValidationIssue {
     | "MANIFEST_PARSE"
     | "MANIFEST_INVALID"
     | "THEME_INVALID"
+    | "SKINS_INVALID"
+    | "BACKDROPS_INVALID"
+    | "ASSET_INVALID"
+    | "ASSET_UNSAFE"
+    | "ASSET_TOO_LARGE"
     | "CSS_FILE_INVALID"
     | "CSS_UNSAFE"
     | "CSS_TOO_LARGE"
@@ -2336,6 +2412,8 @@ export interface PluginInventoryEntry {
   valid: boolean;
   issues: PluginValidationIssue[];
   theme_count: number;
+  skin_count: number;
+  backdrop_count: number;
   tool_count: number;
   settings_count: number;
   command_count: number;
@@ -2348,6 +2426,8 @@ export interface PluginInventoryEntry {
   trust_required: boolean;
   last_error: string | null;
   writable: boolean;
+  /** 出厂预装包：经插件市场分发，可禁用、卸载与恢复安装 */
+  preinstalled: boolean;
 }
 
 export interface ResolvedPluginTheme {
@@ -2362,10 +2442,66 @@ export interface ResolvedPluginTheme {
   css_issues: PluginValidationIssue[];
 }
 
+export interface ResolvedPluginSkin {
+  id: string;
+  skin_id: string;
+  plugin_id: string;
+  plugin_scope: PluginScope;
+  label: string;
+  style: string;
+  bubble_radius: WorkspaceBubbleRadius | null;
+  css: string | null;
+  css_issues: PluginValidationIssue[];
+}
+
+export interface ResolvedPluginBackdrop {
+  id: string;
+  backdrop_id: string;
+  plugin_id: string;
+  plugin_scope: PluginScope;
+  label: string;
+  kind: BackdropMediaKind;
+  mime: string;
+  /** 插件目录内背景资源的 HTTP 地址（/plugins/:id/assets/:asset） */
+  asset_url: string;
+  fit: BackdropFit;
+  scrim_opacity: number;
+  media_blur: number;
+}
+
 export interface PluginInventoryResponse {
   plugins: PluginInventoryEntry[];
   themes: ResolvedPluginTheme[];
+  skins: ResolvedPluginSkin[];
+  backdrops: ResolvedPluginBackdrop[];
   scanned_at: string;
+}
+
+/** 插件市场目录条目：预装外观包（主题包/皮肤包/背景包）的安装与恢复入口。 */
+export interface PluginMarketplaceEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  author: string | null;
+  category: PluginCategory;
+  preinstalled: true;
+  permissions: string[];
+  theme_count: number;
+  skin_count: number;
+  backdrop_count: number;
+  size_bytes: number;
+  installed: boolean;
+  enabled: boolean;
+}
+
+export interface PluginMarketplaceResponse {
+  entries: PluginMarketplaceEntry[];
+  listed_at: string;
+}
+
+export interface InstallPluginFromMarketplaceResponse {
+  plugin: PluginInventoryEntry;
 }
 
 export interface PluginScopeSelection {
@@ -2608,7 +2744,8 @@ export interface WorkspaceAppearanceConfig {
   mediaBlur: number;
   surfaceOpacity: number;
   fit: BackdropFit;
-  skinStyle: WorkspaceSkinStyle;
+  /** 皮肤样式标识：基线为 default，插件皮肤包可贡献新的短横线标识符。 */
+  skinStyle: string;
   bubbleRadius: WorkspaceBubbleRadius;
   pauseVideoOnBlur: boolean;
   lowPowerStatic: boolean;

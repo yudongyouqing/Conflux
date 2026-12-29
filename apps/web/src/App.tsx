@@ -22,6 +22,8 @@ import type {
   IncomingCallMode,
   Project,
   RemoteNodeWorkspaceResponse,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
   ResolvedPluginTheme,
   RuntimeId,
 } from "@conflux/shared";
@@ -58,8 +60,14 @@ import {
 import {
   APPEARANCE_CHANGED_EVENT,
   applyWorkspaceAppearance,
+  applyPluginBackdrop,
+  applyPluginSkin,
+  clearActivePluginSkin,
+  clearBackdropMedia,
   getActivePluginThemeId,
   loadWorkspaceAppearance,
+  reconcilePersistedBackdrop,
+  reconcilePersistedPluginSkin,
   reconcilePersistedPluginTheme,
   resetThemeSafeMode,
   setActiveCustomTheme,
@@ -458,6 +466,8 @@ export default function App() {
   const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
   const pluginsQuery = usePluginInventory(true);
   const pluginThemes = useMemo(() => pluginsQuery.data?.themes ?? [], [pluginsQuery.data]);
+  const pluginSkins = useMemo(() => pluginsQuery.data?.skins ?? [], [pluginsQuery.data]);
+  const pluginBackdrops = useMemo(() => pluginsQuery.data?.backdrops ?? [], [pluginsQuery.data]);
 
   const projects = treeQuery.data?.projects ?? [];
   const threads = treeQuery.data?.threads ?? [];
@@ -474,6 +484,7 @@ export default function App() {
   const [activePluginThemeId, setActivePluginThemeId] = useState<string | null>(() =>
     typeof window === "undefined" ? null : getActivePluginThemeId(),
   );
+  const [activePluginSkinId, setActivePluginSkinId] = useState<string | null>(null);
   const [appearanceConfig, setAppearanceConfig] = useState(() =>
     typeof window === "undefined"
       ? loadWorkspaceAppearance({
@@ -864,16 +875,37 @@ export default function App() {
     [suppressThemeTransitionFrame],
   );
 
-  const hasReconciledRef = useRef(false);
+  // 对账签名 = 当前启用中的外观插件（主题/皮肤/背景）集合：签名变化（启用、禁用、
+  // 卸载、恢复安装外观包）才重新对账，平时不去打扰 PluginsView 里进行中的主题预览。
+  const appearanceSignature = useMemo(() => {
+    if (pluginsQuery.isLoading) return "";
+    const enabled = new Set(
+      (pluginsQuery.data?.plugins ?? []).filter((p) => p.enabled && p.valid).map((p) => p.id),
+    );
+    const ids = [
+      ...pluginThemes.map((t) => t.plugin_id),
+      ...pluginSkins.map((s) => s.plugin_id),
+      ...pluginBackdrops.map((b) => b.plugin_id),
+    ]
+      .filter((id) => enabled.has(id))
+      .sort();
+    return ids.join(",");
+  }, [pluginsQuery.isLoading, pluginsQuery.data, pluginThemes, pluginSkins, pluginBackdrops]);
+
+  const reconcileSignatureRef = useRef<string | null>(null);
   useEffect(() => {
-    if (hasReconciledRef.current) return;
     if (pluginsQuery.isLoading) return;
-    hasReconciledRef.current = true;
-    const applied = reconcilePersistedPluginTheme(pluginThemes);
-    if (applied) {
-      setActivePluginThemeId(applied.id);
-    }
-  }, [pluginsQuery.isLoading, pluginThemes]);
+    const signature = appearanceSignature;
+    if (reconcileSignatureRef.current === signature) return;
+    reconcileSignatureRef.current = signature;
+    // 主题 / 皮肤 / 背景对账：持久化指针失效就干净回落基线，不产生破损样式。
+    const appliedTheme = reconcilePersistedPluginTheme(pluginThemes);
+    setActivePluginThemeId(appliedTheme ? appliedTheme.id : null);
+    const appliedSkin = reconcilePersistedPluginSkin(pluginSkins);
+    setActivePluginSkinId(appliedSkin ? appliedSkin.id : null);
+    const reconciledConfig = reconcilePersistedBackdrop(pluginBackdrops);
+    if (reconciledConfig) setAppearanceConfig(reconciledConfig);
+  }, [appearanceSignature, pluginsQuery.isLoading, pluginThemes, pluginSkins, pluginBackdrops]);
 
   const handleApplyPluginTheme = useCallback(
     (theme: ResolvedPluginTheme | null) => {
@@ -884,12 +916,33 @@ export default function App() {
     [suppressThemeTransitionFrame],
   );
 
+  // 应用插件皮肤（null = 回到默认皮肤）；设置与插件市场共用这个入口。
+  const handleApplyPluginSkin = useCallback((skin: ResolvedPluginSkin | null) => {
+    if (skin) {
+      applyPluginSkin(skin);
+      setActivePluginSkinId(skin.id);
+    } else {
+      clearActivePluginSkin();
+      setActivePluginSkinId(null);
+    }
+  }, []);
+
+  // 应用插件背景（null = 清除背景媒体字段）；设置与插件市场共用这个入口。
+  const handleApplyPluginBackdrop = useCallback(
+    (backdrop: ResolvedPluginBackdrop | null) => {
+      const config = backdrop ? applyPluginBackdrop(backdrop) : clearBackdropMedia();
+      setAppearanceConfig(config);
+    },
+    [],
+  );
+
   const handleResetThemeSafeMode = useCallback(() => {
     suppressThemeTransitionFrame();
     resetThemeSafeMode();
     setActivePluginThemeId(null);
+    setActivePluginSkinId(null);
+    setAppearanceConfig(loadWorkspaceAppearance());
   }, [suppressThemeTransitionFrame]);
-
   const [updateBadgeVersion, setUpdateBadgeVersion] = useState<string | null>(null);
   const dismissedUpdateRef = useRef<string | null>(null);
   const startupCheckDoneRef = useRef(false);
@@ -2005,8 +2058,11 @@ export default function App() {
               <PluginsView
                 onBackToWorkspace={() => setScreen("workspace")}
                 onApplyPluginTheme={handleApplyPluginTheme}
+                onApplyPluginSkin={handleApplyPluginSkin}
+                onApplyPluginBackdrop={handleApplyPluginBackdrop}
                 onResetThemeSafeMode={handleResetThemeSafeMode}
                 activePluginThemeId={activePluginThemeId}
+                activePluginSkinId={activePluginSkinId}
               />
             </Suspense>
           )}
@@ -2017,13 +2073,18 @@ export default function App() {
                 cliProbes={cliProbes}
                 onSelectTheme={handleApplyThemeChoice}
                 pluginThemes={pluginThemes}
+                pluginSkins={pluginSkins}
+                pluginBackdrops={pluginBackdrops}
                 activePluginThemeId={activePluginThemeId}
+                activePluginSkinId={activePluginSkinId}
                 onSelectPluginTheme={handleApplyPluginTheme}
+                onSelectPluginSkin={handleApplyPluginSkin}
                 onResetThemeSafeMode={handleResetThemeSafeMode}
                 localHostname={localHostname}
                 projects={projects}
                 onOpenImportModal={handleOpenImportSessions}
                 onRefreshWorkspace={handleRefreshWorkspace}
+                onOpenPluginMarket={() => setScreen("plugins")}
                 onDoneProjects={() => setScreen("workspace")}
                 focusTab={settingsFocusTab}
                 onFocusTabConsumed={() => setSettingsFocusTab(null)}

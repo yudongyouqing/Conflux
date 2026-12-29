@@ -4,10 +4,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import type {
   PluginCategory,
   PluginInventoryEntry,
+  PluginMarketplaceEntry,
   PluginScope,
   PluginSettingView,
   PluginThemePalette,
   PluginViewInfo,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
   ResolvedPluginTheme,
   ToolRiskLevel,
 } from "@conflux/shared";
@@ -16,8 +19,10 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  Download,
   Folder,
   Globe,
+  Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -34,9 +39,10 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react";
-import { api } from "../api";
+import { api, apiUrl } from "../api";
 import {
   usePluginInventory,
+  usePluginMarketplace,
   usePluginSettings,
   usePluginViews,
   useToolApprovals,
@@ -57,7 +63,9 @@ function pluginSlotKey(p: PluginInventoryEntry): string {
 }
 
 const CATEGORY_META: Record<PluginCategory, { label: string; tone: string }> = {
-  theme: { label: "外观主题", tone: "border-accent/35 bg-accent-soft text-accent" },
+  theme: { label: "主题包", tone: "border-accent/35 bg-accent-soft text-accent" },
+  skin: { label: "皮肤包", tone: "border-info/35 bg-info-soft text-info" },
+  backdrop: { label: "背景包", tone: "border-success/35 bg-success-soft text-success" },
   tool: { label: "工具与集成", tone: "border-line bg-elev text-ink-muted" },
   view: { label: "面板与命令", tone: "border-line bg-elev text-ink-muted" },
   automation: { label: "自动化与 Hook", tone: "border-line bg-elev text-ink-muted" },
@@ -490,8 +498,11 @@ function PluginSettingRow({
 export interface PluginsViewProps {
   onBackToWorkspace?: () => void;
   onApplyPluginTheme: (theme: ResolvedPluginTheme | null) => void;
+  onApplyPluginSkin?: (skin: ResolvedPluginSkin | null) => void;
+  onApplyPluginBackdrop?: (backdrop: ResolvedPluginBackdrop | null) => void;
   onResetThemeSafeMode: () => void;
   activePluginThemeId?: string | null;
+  activePluginSkinId?: string | null;
 }
 
 const VIEW_RENDERER_LABEL: Record<PluginViewInfo["renderer"], string> = {
@@ -753,13 +764,20 @@ function PluginTrustModal({
 export function PluginsView({
   onBackToWorkspace,
   onApplyPluginTheme,
+  onApplyPluginSkin,
+  onApplyPluginBackdrop,
   onResetThemeSafeMode,
   activePluginThemeId = null,
+  activePluginSkinId = null,
 }: PluginsViewProps) {
   const qc = useQueryClient();
   const inventoryQuery = usePluginInventory(true);
   const plugins = useMemo(() => inventoryQuery.data?.plugins ?? [], [inventoryQuery.data]);
   const themes = useMemo(() => inventoryQuery.data?.themes ?? [], [inventoryQuery.data]);
+  const skins = useMemo(() => inventoryQuery.data?.skins ?? [], [inventoryQuery.data]);
+  const backdrops = useMemo(() => inventoryQuery.data?.backdrops ?? [], [inventoryQuery.data]);
+  const marketplaceQuery = usePluginMarketplace(true);
+  const catalogEntries = useMemo(() => marketplaceQuery.data?.entries ?? [], [marketplaceQuery.data]);
   const toolApprovalsQuery = useToolApprovals(true);
   const pendingToolApprovals = toolApprovalsQuery.data?.approvals ?? [];
 
@@ -768,6 +786,7 @@ export function PluginsView({
   const [categoryFilter, setCategoryFilter] = useState<PluginCategory | "all">("all");
   const [search, setSearch] = useState("");
   const [selectedPluginSlot, setSelectedPluginSlot] = useState<string | null>(null);
+  const [selectedCatalogId, setSelectedCatalogId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [trustTarget, setTrustTarget] = useState<PluginInventoryEntry | null>(null);
@@ -812,6 +831,26 @@ export function PluginsView({
     });
   }, [plugins, scopeFilter, categoryFilter, search]);
 
+  // 市场目录里尚未安装的预装外观包（卸载后可恢复安装）：同一列表、同一筛选，
+  // 装完即转为常规全局插件行。
+  const filteredCatalogEntries = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return catalogEntries.filter((entry) => {
+      if (entry.installed) return false;
+      if (scopeFilter !== "all" && scopeFilter !== "global") return false;
+      if (categoryFilter !== "all" && entry.category !== categoryFilter) return false;
+      if (!needle) return true;
+      const hay = [entry.id, entry.name, entry.description ?? ""].join(" ").toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [catalogEntries, scopeFilter, categoryFilter, search]);
+
+  const selectedCatalogEntry = useMemo<PluginMarketplaceEntry | null>(() => {
+    if (!selectedCatalogId) return null;
+    const found = catalogEntries.find((e) => e.id === selectedCatalogId && !e.installed);
+    return found ?? null;
+  }, [catalogEntries, selectedCatalogId]);
+
   const selectedPlugin = useMemo<PluginInventoryEntry | null>(() => {
     if (filteredPlugins.length === 0) return null;
     if (selectedPluginSlot) {
@@ -824,6 +863,16 @@ export function PluginsView({
   const pluginThemes = useMemo(
     () => (selectedPlugin ? themes.filter((t) => t.plugin_id === selectedPlugin.id) : []),
     [themes, selectedPlugin],
+  );
+
+  const pluginSkins = useMemo(
+    () => (selectedPlugin ? skins.filter((s) => s.plugin_id === selectedPlugin.id) : []),
+    [skins, selectedPlugin],
+  );
+
+  const pluginBackdrops = useMemo(
+    () => (selectedPlugin ? backdrops.filter((b) => b.plugin_id === selectedPlugin.id) : []),
+    [backdrops, selectedPlugin],
   );
 
   const editableTheme = useMemo<ResolvedPluginTheme | null>(
@@ -851,6 +900,25 @@ export function PluginsView({
 
   const refreshInventory = async () => {
     await qc.invalidateQueries({ queryKey: ["plugins-inventory"] });
+    await qc.invalidateQueries({ queryKey: ["plugins-marketplace"] });
+  };
+
+  // 市场目录安装（含恢复已卸载的预装包）：装完目录与插件列表同时失效重取，
+  // 设置 → 外观随即就能看到新主题/皮肤/背景。
+  const handleInstallFromMarket = async (entry: PluginMarketplaceEntry) => {
+    setBusyAction(`install:${entry.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.installPluginFromMarketplace(entry.id);
+      setSelectedCatalogId(null);
+      await refreshInventory();
+      setNotice(`已安装：${entry.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const handleRescan = async () => {
@@ -1204,6 +1272,8 @@ export function PluginsView({
               [
                 { id: "all", label: "全部" },
                 { id: "theme", label: CATEGORY_META.theme.label },
+                { id: "skin", label: CATEGORY_META.skin.label },
+                { id: "backdrop", label: CATEGORY_META.backdrop.label },
                 { id: "tool", label: CATEGORY_META.tool.label },
                 { id: "view", label: CATEGORY_META.view.label },
                 { id: "automation", label: CATEGORY_META.automation.label },
@@ -1237,68 +1307,142 @@ export function PluginsView({
         <div className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
           {inventoryQuery.isLoading ? (
             <div className="py-10 text-center text-xs text-ink-faint">正在扫描插件…</div>
-          ) : filteredPlugins.length === 0 ? (
+          ) : filteredPlugins.length === 0 && filteredCatalogEntries.length === 0 ? (
             <div className="py-10 text-center text-xs text-ink-faint">
               当前筛选条件下没有找到插件
             </div>
           ) : (
-            filteredPlugins.map((plugin) => {
-              const active = selectedPlugin !== null && pluginSlotKey(selectedPlugin) === pluginSlotKey(plugin);
-              const meta = SCOPE_META[plugin.scope];
-              const category = pluginCategoryOf(plugin);
-              return (
-                <button
-                  key={pluginSlotKey(plugin)}
-                  type="button"
-                  data-testid={`plugin-row-${plugin.id}`}
-                  onClick={() => {
-                    setSelectedPluginSlot(pluginSlotKey(plugin));
-                    setConfirmDeleteId(null);
-                  }}
-                  className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                    active
-                      ? "border-line-strong bg-tile-active text-ink"
-                      : "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-xs font-semibold text-ink">{plugin.name}</span>
-                    <span className="flex shrink-0 items-center gap-1">
-                      <span
-                        className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[category].tone}`}
-                      >
-                        {CATEGORY_META[category].label}
+            <>
+              {filteredPlugins.map((plugin) => {
+                const active = selectedPlugin !== null && pluginSlotKey(selectedPlugin) === pluginSlotKey(plugin);
+                const meta = SCOPE_META[plugin.scope];
+                const category = pluginCategoryOf(plugin);
+                return (
+                  <button
+                    key={pluginSlotKey(plugin)}
+                    type="button"
+                    data-testid={`plugin-row-${plugin.id}`}
+                    onClick={() => {
+                      setSelectedPluginSlot(pluginSlotKey(plugin));
+                      setSelectedCatalogId(null);
+                      setConfirmDeleteId(null);
+                    }}
+                    className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                      active
+                        ? "border-line-strong bg-tile-active text-ink"
+                        : "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-ink">{plugin.name}</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        <span
+                          className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[category].tone}`}
+                        >
+                          {CATEGORY_META[category].label}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.2 font-mono text-2xs ${meta.tone}`}
+                        >
+                          {meta.label}
+                        </span>
                       </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.2 font-mono text-2xs ${meta.tone}`}
-                      >
-                        {meta.label}
+                    </div>
+                    <span className="truncate font-mono text-2xs text-ink-faint">{plugin.id}</span>
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      {!plugin.valid && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-danger-soft px-1.5 py-0.2 text-2xs text-danger">
+                          <AlertTriangle className="h-2.5 w-2.5" />
+                          清单异常
+                        </span>
+                      )}
+                      {!plugin.enabled && (
+                        <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          已禁用
+                        </span>
+                      )}
+                      {plugin.preinstalled && (
+                        <span className="inline-flex items-center gap-0.5 rounded border border-accent/35 bg-accent-soft px-1.5 py-0.2 text-2xs text-accent">
+                          预装
+                        </span>
+                      )}
+                      {plugin.theme_count > 0 && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          <Palette className="h-2.5 w-2.5" />
+                          {plugin.theme_count} 主题
+                        </span>
+                      )}
+                      {plugin.skin_count > 0 && (
+                        <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          {plugin.skin_count} 皮肤
+                        </span>
+                      )}
+                      {plugin.backdrop_count > 0 && (
+                        <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          {plugin.backdrop_count} 背景
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+              {filteredCatalogEntries.map((entry) => {
+                const active = selectedCatalogEntry?.id === entry.id;
+                return (
+                  <button
+                    key={`market:${entry.id}`}
+                    type="button"
+                    data-testid={`market-row-${entry.id}`}
+                    onClick={() => {
+                      setSelectedCatalogId(entry.id);
+                      setConfirmDeleteId(null);
+                    }}
+                    className={`flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                      active
+                        ? "border-line-strong bg-tile-active text-ink"
+                        : "border-transparent bg-transparent text-ink-muted hover:bg-tile-hover hover:text-ink"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-ink">{entry.name}</span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        <span
+                          className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[entry.category].tone}`}
+                        >
+                          {CATEGORY_META[entry.category].label}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 rounded border border-accent/35 bg-accent-soft px-1.5 py-0.2 text-2xs text-accent">
+                          预装
+                        </span>
                       </span>
-                    </span>
-                  </div>
-                  <span className="truncate font-mono text-2xs text-ink-faint">{plugin.id}</span>
-                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                    {!plugin.valid && (
-                      <span className="inline-flex items-center gap-0.5 rounded bg-danger-soft px-1.5 py-0.2 text-2xs text-danger">
-                        <AlertTriangle className="h-2.5 w-2.5" />
-                        清单异常
-                      </span>
-                    )}
-                    {!plugin.enabled && (
-                      <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
-                        已禁用
-                      </span>
-                    )}
-                    {plugin.theme_count > 0 && (
+                    </div>
+                    <span className="truncate font-mono text-2xs text-ink-faint">{entry.id}</span>
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
                       <span className="inline-flex items-center gap-0.5 rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
-                        <Palette className="h-2.5 w-2.5" />
-                        {plugin.theme_count} 主题
+                        <Download className="h-2.5 w-2.5" />
+                        市场可安装
                       </span>
-                    )}
-                  </div>
-                </button>
-              );
-            })
+                      {entry.theme_count > 0 && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          <Palette className="h-2.5 w-2.5" />
+                          {entry.theme_count} 主题
+                        </span>
+                      )}
+                      {entry.skin_count > 0 && (
+                        <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          {entry.skin_count} 皮肤
+                        </span>
+                      )}
+                      {entry.backdrop_count > 0 && (
+                        <span className="rounded bg-elev px-1.5 py-0.2 text-2xs text-ink-faint">
+                          {entry.backdrop_count} 背景
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </>
           )}
         </div>
 
@@ -1354,7 +1498,74 @@ export function PluginsView({
           </button>
         </div>
 
-        {!selectedPlugin ? (
+        {selectedCatalogEntry ? (
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-6 py-5">
+            <div className="border-b border-line pb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h1 className="text-base font-semibold text-ink">{selectedCatalogEntry.name}</h1>
+                    <span className="rounded border border-line-strong bg-elev px-1.5 py-0.2 font-mono text-2xs text-ink-muted">
+                      v{selectedCatalogEntry.version}
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.2 text-2xs ${CATEGORY_META[selectedCatalogEntry.category].tone}`}
+                    >
+                      {CATEGORY_META[selectedCatalogEntry.category].label}
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 rounded border border-accent/35 bg-accent-soft px-1.5 py-0.2 text-2xs text-accent">
+                      预装
+                    </span>
+                  </div>
+                  <div className="mt-1 truncate font-mono text-2xs text-ink-faint">
+                    {selectedCatalogEntry.id}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`market-install-${selectedCatalogEntry.id}`}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleInstallFromMarket(selectedCatalogEntry)}
+                  className="cfx-tactile-primary inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-50"
+                >
+                  <Download className="h-3 w-3" />
+                  安装
+                </button>
+              </div>
+              {selectedCatalogEntry.description && (
+                <p className="mt-1.5 text-xs leading-relaxed text-ink-muted">
+                  {selectedCatalogEntry.description}
+                </p>
+              )}
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-faint">
+                {selectedCatalogEntry.theme_count > 0 && (
+                  <span>{selectedCatalogEntry.theme_count} 个主题</span>
+                )}
+                {selectedCatalogEntry.skin_count > 0 && (
+                  <span>{selectedCatalogEntry.skin_count} 个皮肤</span>
+                )}
+                {selectedCatalogEntry.backdrop_count > 0 && (
+                  <span>{selectedCatalogEntry.backdrop_count} 个背景</span>
+                )}
+                <span>
+                  资源约 {Math.max(1, Math.round(selectedCatalogEntry.size_bytes / 1024))} KB
+                </span>
+                {selectedCatalogEntry.permissions.map((permission) => (
+                  <span
+                    key={permission}
+                    className="rounded bg-tile px-1.5 py-0.2 font-mono text-ink-muted"
+                  >
+                    {permission}
+                  </span>
+                ))}
+                <span>样式上限 128 KB · 单个背景资源上限 20 MB</span>
+              </div>
+            </div>
+            <div className="rounded-lg border border-line bg-paper px-3.5 py-3 text-xs leading-relaxed text-ink-muted">
+              安装后会出现在设置 → 外观；可随时禁用或卸载，卸载后仍能从这里恢复安装。
+            </div>
+          </div>
+        ) : !selectedPlugin ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
             <Puzzle className="h-7 w-7 text-ink-faint" />
             <div className="text-sm font-medium text-ink">选择一个插件</div>
@@ -1395,6 +1606,11 @@ export function PluginsView({
                           已信任
                         </span>
                       ))}
+                      {selectedPlugin.preinstalled && (
+                        <span className="inline-flex items-center gap-0.5 rounded border border-accent/35 bg-accent-soft px-1.5 py-0.2 text-2xs text-accent">
+                          预装
+                        </span>
+                      )}
                   </div>
                   <div
                     className="mt-1 truncate font-mono text-2xs text-ink-faint"
@@ -1403,6 +1619,32 @@ export function PluginsView({
                     {selectedPlugin.id}
                     {selectedPlugin.tool_count > 0 ? ` · ${selectedPlugin.tool_count} 个工具` : ""}
                   </div>
+                  {(selectedPlugin.theme_count > 0 ||
+                    selectedPlugin.skin_count > 0 ||
+                    selectedPlugin.backdrop_count > 0) && (
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-faint">
+                      {selectedPlugin.theme_count > 0 && (
+                        <span>{selectedPlugin.theme_count} 个主题</span>
+                      )}
+                      {selectedPlugin.skin_count > 0 && (
+                        <span>{selectedPlugin.skin_count} 个皮肤</span>
+                      )}
+                      {selectedPlugin.backdrop_count > 0 && (
+                        <span>{selectedPlugin.backdrop_count} 个背景</span>
+                      )}
+                      {selectedPlugin.permissions
+                        .filter((permission) => permission.startsWith("appearance:"))
+                        .map((permission) => (
+                          <span
+                            key={permission}
+                            className="rounded bg-tile px-1.5 py-0.2 font-mono text-ink-muted"
+                          >
+                            {permission}
+                          </span>
+                        ))}
+                      <span>样式上限 128 KB · 单个背景资源上限 20 MB</span>
+                    </div>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   {selectedPlugin.kind === "executable" && (
@@ -1573,6 +1815,136 @@ export function PluginsView({
             </div>
             )}
 
+            {(pluginSkins.length > 0 ||
+              pluginCategoryOf(selectedPlugin) === "skin" ||
+              selectedPlugin.skin_count > 0) && (
+            <div data-testid="plugin-skins" className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-ink">贡献的会话皮肤</h2>
+                {pluginSkins.length > 0 && (
+                  <span className="text-2xs text-ink-faint">
+                    {selectedPlugin.enabled ? "应用后立即生效" : "启用插件后才能应用其皮肤"}
+                  </span>
+                )}
+              </div>
+              {pluginSkins.length === 0 ? (
+                <div className="rounded-lg border border-line bg-paper px-3.5 py-4 text-center text-xs text-ink-faint">
+                  插件被禁用或清单无效，皮肤未参与解析
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {pluginSkins.map((skin) => {
+                    const isActive = activePluginSkinId === skin.id;
+                    const radiusLabel =
+                      skin.bubble_radius === "round"
+                        ? " · 圆润气泡"
+                        : skin.bubble_radius === "sharp"
+                          ? " · 方正气泡"
+                          : "";
+                    return (
+                      <div
+                        key={skin.id}
+                        data-testid={`plugin-skin-card-${skin.skin_id}`}
+                        className={`flex flex-col gap-2 rounded-xl border p-2 text-left transition-colors ${
+                          isActive
+                            ? "cfx-tactile border-accent bg-elev"
+                            : "border-line bg-paper hover:border-line-strong"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 px-0.5">
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-ink">{skin.label}</div>
+                            <div className="font-mono text-2xs text-ink-faint">
+                              {skin.style}
+                              {radiusLabel}
+                              {skin.css ? " · 含自定义 CSS" : ""}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`plugin-skin-apply-${skin.skin_id}`}
+                            disabled={!selectedPlugin.enabled}
+                            onClick={() => onApplyPluginSkin?.(isActive ? null : skin)}
+                            className={`inline-flex h-6 shrink-0 items-center gap-1 rounded border px-2 text-2xs font-medium transition-colors disabled:opacity-50 ${
+                              isActive
+                                ? "border-line bg-surface text-ink-muted hover:text-ink"
+                                : "border-accent/50 bg-accent-soft text-accent hover:bg-accent/15"
+                            }`}
+                          >
+                            {isActive ? <Check className="h-3 w-3" /> : <Power className="h-3 w-3" />}
+                            {isActive ? "取消应用" : "应用"}
+                          </button>
+                        </div>
+                        {skin.css_issues.length > 0 && (
+                          <div className="rounded border border-danger/30 bg-danger-soft px-2 py-1 font-mono text-2xs text-danger">
+                            {skin.css_issues.map((i) => i.message).join("；")}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            )}
+
+            {(pluginBackdrops.length > 0 ||
+              pluginCategoryOf(selectedPlugin) === "backdrop" ||
+              selectedPlugin.backdrop_count > 0) && (
+            <div data-testid="plugin-backdrops" className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-ink">贡献的工作区背景</h2>
+                {pluginBackdrops.length > 0 && (
+                  <span className="text-2xs text-ink-faint">
+                    {selectedPlugin.enabled ? "应用后立即生效" : "启用插件后才能应用其背景"}
+                  </span>
+                )}
+              </div>
+              {pluginBackdrops.length === 0 ? (
+                <div className="rounded-lg border border-line bg-paper px-3.5 py-4 text-center text-xs text-ink-faint">
+                  插件被禁用或清单无效，背景未参与解析
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {pluginBackdrops.map((backdrop) => {
+                    return (
+                      <div
+                        key={backdrop.id}
+                        data-testid={`plugin-backdrop-card-${backdrop.backdrop_id}`}
+                        className="flex flex-col gap-2 rounded-xl border border-line bg-paper p-2 text-left transition-colors hover:border-line-strong"
+                      >
+                        <img
+                          src={apiUrl(backdrop.asset_url)}
+                          alt={backdrop.label}
+                          loading="lazy"
+                          decoding="async"
+                          className="h-14 w-full rounded-md border border-line object-cover"
+                        />
+                        <div className="flex items-center justify-between gap-2 px-0.5">
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-medium text-ink">{backdrop.label}</div>
+                            <div className="font-mono text-2xs text-ink-faint">
+                              {backdrop.mime}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`plugin-backdrop-apply-${backdrop.backdrop_id}`}
+                            disabled={!selectedPlugin.enabled}
+                            onClick={() => onApplyPluginBackdrop?.(backdrop)}
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-accent/50 bg-accent-soft px-2 text-2xs font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-50"
+                          >
+                            <ImageIcon className="h-3 w-3" />
+                            应用背景
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            )}
             {editableTheme && (
               <div data-testid="plugin-theme-editor" className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">

@@ -4,9 +4,8 @@ import type {
   ThemeKitColors,
   WorkspaceAppearanceConfig,
   WorkspaceBubbleRadius,
-  WorkspaceSkinStyle,
 } from "@conflux/shared";
-import { validateThemeKit } from "@conflux/shared";
+import { PLUGIN_SKIN_STYLE_ID_RE, validateThemeKit } from "@conflux/shared";
 
 type ThemeRoot = { dataset: Record<string, string | undefined>; style: { setProperty(key: string, value: string): void; removeProperty(key: string): void } };
 // 深浅同步到桌面原生控件（macOS 菜单栏/右键菜单跟随应用主题而非 OS 外观），并透传
@@ -118,6 +117,10 @@ export function applyThemeColors(root: StyleTarget = document.documentElement, c
 
 // 内置主题即完整套件：与 index.css 的 :root / data-theme="dark" 基线逐通道对齐，
 // 其余主题在保持语义色可辨的前提下按品牌色手工调配。
+// 基线主题只剩「默认暗黑」一套：历史内置色板（浅色 / 汇流蓝 / 海洋深处 /
+// 森林树冠 / 指挥台深色 / 终端蓝黑）连同 Tokyo Night / Rosé Pine 已全部改为
+// 预装主题包（conflux.theme-pack）经插件市场分发，这里不再持有特权色板；
+// 卸载/禁用全部主题包时应用回落这套 :root / data-theme="dark" 基线。
 export const BUILTIN_THEMES: CustomTheme[] = [
   {
     name: "暗黑（默认）",
@@ -129,84 +132,6 @@ export const BUILTIN_THEMES: CustomTheme[] = [
       warning: "#f59e0b", warningSoft: "#362710",
       danger: "#f87171", dangerSoft: "#38171a",
       info: "#818cf8", infoSoft: "#1e213e",
-      neutral: "#a1a1aa", neutralSoft: "#27272e",
-    },
-  },
-  {
-    name: "浅色",
-    colors: {
-      ink: "#121216", rail: "#f3f3f6", paper: "#f9f9fb", surface: "#ffffff", elev: "#f4f4f7",
-      line: "#eaebf0", lineStrong: "#d6d8e0",
-      accent: "#121216", accentDeep: "#000000", accentSoft: "#ecedf2",
-      success: "#15803d", successSoft: "#dcfce7",
-      warning: "#b45309", warningSoft: "#fef3c7",
-      danger: "#b91c1c", dangerSoft: "#fee2e2",
-      info: "#4f46e5", infoSoft: "#eef2ff",
-      neutral: "#71717a", neutralSoft: "#f4f4f5",
-    },
-  },
-  {
-    name: "汇流蓝",
-    colors: {
-      ink: "#111827", rail: "#eceef3", paper: "#f7f8fa", surface: "#ffffff", elev: "#f0f1f6",
-      line: "#e6e8ee", lineStrong: "#cdd2df",
-      accent: "#4353ff", accentDeep: "#3341e0", accentSoft: "#eef0ff",
-      success: "#15803d", successSoft: "#dcfce7",
-      warning: "#b45309", warningSoft: "#fef3c7",
-      danger: "#b91c1c", dangerSoft: "#fee2e2",
-      info: "#0ea5e9", infoSoft: "#e0f2fe",
-      neutral: "#71717a", neutralSoft: "#f4f4f5",
-    },
-  },
-  {
-    name: "海洋深处",
-    colors: {
-      ink: "#0f2440", rail: "#e2ecf3", paper: "#eef4f8", surface: "#ffffff", elev: "#eaf2f7",
-      line: "#d8e3ec", lineStrong: "#b9cbdc",
-      accent: "#0e7490", accentDeep: "#0b5a6e", accentSoft: "#e0f2f7",
-      success: "#15803d", successSoft: "#dcfce7",
-      warning: "#b45309", warningSoft: "#fef3c7",
-      danger: "#b91c1c", dangerSoft: "#fee2e2",
-      info: "#4f46e5", infoSoft: "#eef2ff",
-      neutral: "#71717a", neutralSoft: "#f4f4f5",
-    },
-  },
-  {
-    name: "森林树冠",
-    colors: {
-      ink: "#1d2a20", rail: "#e6efe6", paper: "#f1f6f1", surface: "#ffffff", elev: "#ebf3eb",
-      line: "#dce7dc", lineStrong: "#b9cdb9",
-      accent: "#2f6b4f", accentDeep: "#24523c", accentSoft: "#e3f0e6",
-      success: "#15803d", successSoft: "#dcfce7",
-      warning: "#b45309", warningSoft: "#fef3c7",
-      danger: "#b91c1c", dangerSoft: "#fee2e2",
-      info: "#4f46e5", infoSoft: "#eef2ff",
-      neutral: "#71717a", neutralSoft: "#f4f4f5",
-    },
-  },
-  {
-    name: "指挥台深色",
-    colors: {
-      ink: "#f1f5f9", rail: "#0b0d11", paper: "#0e1015", surface: "#171a23", elev: "#1d2230",
-      line: "#232836", lineStrong: "#323a4e",
-      accent: "#10b981", accentDeep: "#059669", accentSoft: "#10362c",
-      success: "#22c55e", successSoft: "#142c1e",
-      warning: "#f59e0b", warningSoft: "#362710",
-      danger: "#f87171", dangerSoft: "#38171a",
-      info: "#818cf8", infoSoft: "#1e213e",
-      neutral: "#a1a1aa", neutralSoft: "#27272e",
-    },
-  },
-  {
-    name: "终端蓝黑",
-    colors: {
-      ink: "#eceff5", rail: "#080a0e", paper: "#0b0d12", surface: "#12151e", elev: "#181c28",
-      line: "#1f2432", lineStrong: "#2f374a",
-      accent: "#7e8cff", accentDeep: "#6978ff", accentSoft: "#1b203a",
-      success: "#22c55e", successSoft: "#142c1e",
-      warning: "#f59e0b", warningSoft: "#362710",
-      danger: "#f87171", dangerSoft: "#38171a",
-      info: "#38bdf8", infoSoft: "#0e2733",
       neutral: "#a1a1aa", neutralSoft: "#27272e",
     },
   },
@@ -460,10 +385,197 @@ export function reconcilePersistedPluginTheme(
   return found;
 }
 
+
+// 服务端消毒过的插件 CSS 在客户端再核一遍：禁止 @import 与远程 url（与
+// sanitizePluginCss 同规则）；这是第二层防线，第一层在服务端带转义解码。
+export function isSafePluginCss(css: string): boolean {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const unsafe =
+    /@import\b/i.test(stripped) ||
+    /url\(\s*['"]?\s*(?:(?:https?:)?\/\/)/i.test(stripped) ||
+    /image-set\(\s*[^)]*['"]\s*(?:(?:https?:)?\/\/)/i.test(stripped);
+  return !unsafe;
+}
+
+// ---- 插件会话皮肤（皮肤包经插件市场分发；默认皮肤 = 基线） --------------------
+
+export const ACTIVE_PLUGIN_SKIN_KEY = "conflux.active-plugin-skin";
+export const PLUGIN_SKIN_CSS_ID = "conflux-plugin-skin-css";
+
+// 字段名与 ResolvedPluginSkin 对齐（bubble_radius），App 层可直接把目录解析结果传进来。
+export interface PluginSkinInput {
+  id: string;
+  label: string;
+  style: string;
+  bubble_radius?: WorkspaceBubbleRadius | null;
+  css?: string | null;
+}
+
+export function clearPluginSkinCss(doc: PluginDoc = pluginDoc()): void {
+  const el = doc.getElementById(PLUGIN_SKIN_CSS_ID);
+  if (el) el.remove();
+}
+
+function mountPluginSkinCss(skinId: string, css: string, doc: PluginDoc): void {
+  clearPluginSkinCss(doc);
+  const style = doc.createElement("style");
+  style.id = PLUGIN_SKIN_CSS_ID;
+  style.setAttribute("data-conflux-plugin-skin", skinId);
+  style.textContent = css;
+  doc.head.appendChild(style);
+}
+
+export function getActivePluginSkinId(storage: Storage = window.localStorage): string | null {
+  try {
+    return storage.getItem(ACTIVE_PLUGIN_SKIN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+// 应用一个插件皮肤：写偏好、落 dataset（样式标识 + 可选圆角预设），CSS 在客户端再消毒一次。
+export function applyPluginSkin(
+  skin: PluginSkinInput,
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): void {
+  try {
+    storage.setItem(ACTIVE_PLUGIN_SKIN_KEY, skin.id);
+  } catch { /* ignore */ }
+  const current = normalizeWorkspaceAppearance(loadWorkspaceAppearance(storage));
+  const next: WorkspaceAppearanceConfig = {
+    ...current,
+    skinStyle: skin.style,
+    ...(skin.bubble_radius ? { bubbleRadius: skin.bubble_radius } : {}),
+  };
+  saveWorkspaceAppearance(next, storage, root);
+  const hasSafeCss =
+    typeof skin.css === "string" && skin.css.length > 0 && isSafePluginCss(skin.css);
+  if (hasSafeCss) {
+    mountPluginSkinCss(skin.id, skin.css as string, doc);
+  } else {
+    clearPluginSkinCss(doc);
+  }
+}
+
+// 退出插件皮肤：卸载其 CSS、清除持久化 id，回到默认皮肤（圆角保持用户既有选择）。
+export function clearActivePluginSkin(
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): void {
+  try {
+    storage.removeItem(ACTIVE_PLUGIN_SKIN_KEY);
+  } catch { /* ignore */ }
+  clearPluginSkinCss(doc);
+  const current = normalizeWorkspaceAppearance(loadWorkspaceAppearance(storage));
+  applyWorkspaceAppearance({ ...current, skinStyle: "default" }, root);
+}
+
+// 与 reconcilePersistedPluginTheme 对称的皮肤对账：激活的皮肤包被禁用/卸载时
+// 干净回落默认皮肤并卸载其 CSS，不让坏样式残留。
+export function reconcilePersistedPluginSkin(
+  skins: PluginSkinInput[],
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+  doc: PluginDoc = pluginDoc(),
+): PluginSkinInput | null {
+  const persisted = getActivePluginSkinId(storage);
+  if (!persisted) {
+    clearPluginSkinCss(doc);
+    return null;
+  }
+  const found = skins.find((s) => s.id === persisted);
+  if (!found) {
+    clearActivePluginSkin(storage, root, doc);
+    return null;
+  }
+  applyPluginSkin(found, storage, root, doc);
+  return found;
+}
+
+// ---- 插件背景（背景包经插件市场分发；本地媒体上传保持原路径） ------------------
+
+// 字段名与 ResolvedPluginBackdrop 对齐（asset_url / scrim_opacity / media_blur），
+// App 层可直接把目录解析结果传进来。
+export interface PluginBackdropInput {
+  id: string;
+  label: string;
+  kind?: BackdropMediaKind | null;
+  asset_url: string;
+  fit?: BackdropFit | null;
+  scrim_opacity?: number | null;
+  media_blur?: number | null;
+}
+
+// 应用一个插件背景：写入既有外观配置（媒体字段 + 预设一并落库）。
+export function applyPluginBackdrop(
+  backdrop: PluginBackdropInput,
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+): WorkspaceAppearanceConfig {
+  const current = normalizeWorkspaceAppearance(loadWorkspaceAppearance(storage));
+  const next: WorkspaceAppearanceConfig = {
+    ...current,
+    mediaId: backdrop.id,
+    mediaKind: backdrop.kind ?? "image",
+    mediaUrl: backdrop.asset_url,
+    mediaName: backdrop.label,
+    ...(backdrop.fit ? { fit: backdrop.fit } : {}),
+    ...(typeof backdrop.scrim_opacity === "number" ? { scrimOpacity: backdrop.scrim_opacity } : {}),
+    ...(typeof backdrop.media_blur === "number" ? { mediaBlur: backdrop.media_blur } : {}),
+  };
+  return saveWorkspaceAppearance(next, storage, root);
+}
+
+// 清除媒体字段（本地媒体与插件背景共用此入口），保留其余外观偏好。
+export function clearBackdropMedia(
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+): WorkspaceAppearanceConfig {
+  const current = normalizeWorkspaceAppearance(loadWorkspaceAppearance(storage));
+  const next: WorkspaceAppearanceConfig = {
+    ...current,
+    mediaId: null,
+    mediaKind: null,
+    mediaUrl: null,
+    mediaName: null,
+  };
+  return saveWorkspaceAppearance(next, storage, root);
+}
+
+// 背景对账：持久化的插件背景（mediaUrl 指向 /plugins/…）若已不在目录中（包被
+// 禁用或卸载），干净清掉媒体字段；本地媒体（/appearance/media/…）保持原样，
+// 资源缺失时由 WorkspaceBackdrop 的错误态自然隐藏，不产生破损样式。
+export function reconcilePersistedBackdrop(
+  backdrops: PluginBackdropInput[],
+  storage: Storage = window.localStorage,
+  root: StyleTarget = document.documentElement,
+): WorkspaceAppearanceConfig | null {
+  const current = normalizeWorkspaceAppearance(loadWorkspaceAppearance(storage));
+  const isPluginMedia = current.mediaUrl !== null && current.mediaUrl.startsWith("/plugins/");
+  if (!isPluginMedia) {
+    return null;
+  }
+  const stillThere = backdrops.some(
+    (b) => b.id === current.mediaId && b.asset_url === current.mediaUrl,
+  );
+  if (!stillThere) {
+    return clearBackdropMedia(storage, root);
+  }
+  return null;
+}
+
 export const WORKSPACE_APPEARANCE_KEY = "conflux.workspace-appearance";
 export const APPEARANCE_CHANGED_EVENT = "conflux:appearance-changed";
 
-const VALID_SKIN_STYLES = new Set<WorkspaceSkinStyle>(["default", "glass", "bordered", "soft"]);
+// 皮肤样式标识：基线只有 default；插件皮肤包可贡献新的短横线标识符（data-cfx-skin）。
+// 未知标识（如包被卸载后的残留指针）由 App 层对账回落 default。
+function isPluginSkinStyleId(value: string): boolean {
+  return value === "default" || PLUGIN_SKIN_STYLE_ID_RE.test(value);
+}
+
 const VALID_BUBBLE_RADII = new Set<WorkspaceBubbleRadius>(["sharp", "default", "round"]);
 const VALID_FITS = new Set<BackdropFit>(["cover", "contain"]);
 const VALID_MEDIA_KINDS = new Set<BackdropMediaKind>(["image", "video"]);
@@ -488,10 +600,18 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
+// 插件背景资源服务地址：/plugins/<id>/assets/<受限相对路径>（逐段编码）。
+const PLUGIN_BACKDROP_ASSET_URL_RE =
+  /^\/plugins\/[a-z0-9][a-z0-9.-]*\/assets\/[a-z0-9][a-z0-9._~/%-]*$/i;
+
 function isSafeMediaUrl(raw: unknown): raw is string {
   if (typeof raw !== "string") return false;
   const trimmed = raw.trim();
-  return trimmed.startsWith("/appearance/media/") || trimmed.startsWith("blob:");
+  if (trimmed.startsWith("/appearance/media/") || trimmed.startsWith("blob:")) {
+    return true;
+  }
+  // 插件背景资源：只接受 /plugins/<id>/assets/<相对路径> 形态。
+  return PLUGIN_BACKDROP_ASSET_URL_RE.test(trimmed);
 }
 
 export function normalizeWorkspaceAppearance(raw: unknown): WorkspaceAppearanceConfig {
@@ -511,7 +631,7 @@ export function normalizeWorkspaceAppearance(raw: unknown): WorkspaceAppearanceC
     surfaceOpacity: clampNumber(src.surfaceOpacity, 50, 100, DEFAULT_WORKSPACE_APPEARANCE.surfaceOpacity),
     fit: typeof src.fit === "string" && VALID_FITS.has(src.fit) ? src.fit : DEFAULT_WORKSPACE_APPEARANCE.fit,
     skinStyle:
-      typeof src.skinStyle === "string" && VALID_SKIN_STYLES.has(src.skinStyle)
+      typeof src.skinStyle === "string" && isPluginSkinStyleId(src.skinStyle)
         ? src.skinStyle
         : DEFAULT_WORKSPACE_APPEARANCE.skinStyle,
     bubbleRadius:

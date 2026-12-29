@@ -10,8 +10,15 @@ import type {
   PluginScope,
   PluginSettingDefinition,
   PluginToolContribution,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
+  ResolvedPluginTheme,
 } from "@conflux/shared";
-import { PLUGIN_HOOK_EVENT_ALLOWLIST } from "@conflux/shared";
+import {
+  PLUGIN_APPEARANCE_PERMISSIONS,
+  PLUGIN_HOOK_EVENT_ALLOWLIST,
+  validateThemeKit,
+} from "@conflux/shared";
 import type { DB } from "./db.js";
 import { nowIso } from "./db.js";
 import { publishLiveEvent, subscribeLiveEvents } from "./event-bus.js";
@@ -21,6 +28,8 @@ import {
   isPathInside,
   listDiscoveredPlugins,
   pluginActivationEligible,
+  pluginBackdropAssetUrl,
+  sanitizePluginCss,
   type DiscoveredPlugin,
   type PluginManagerOptions,
 } from "./plugins.js";
@@ -204,12 +213,23 @@ function urlMatchesPrefix(href: string, prefix: string): boolean {
   return href === base || href.startsWith(`${base}/`);
 }
 
+// 运行时外观贡献（activate() 里经 ctx.appearance.register* 注册，
+// 已在宿主侧核过权限、套件契约与 CSS 消毒）。
+interface ActiveAppearanceState {
+  themes: ResolvedPluginTheme[];
+  skins: ResolvedPluginSkin[];
+  backdrops: ResolvedPluginBackdrop[];
+  /** 资产路由可服务的相对资源路径白名单（背景贡献逐条记录）。 */
+  backdropAssets: Set<string>;
+}
+
 interface ActivePluginState {
   tools: string[];
   manifest: PluginManifest;
   hookEvents: Set<string>;
   scope: PluginScope;
   projectId: number | null;
+  appearance: ActiveAppearanceState;
 }
 
 interface WorkerSlot {
@@ -703,6 +723,7 @@ export class ExtensionHost {
       hookEvents: declaredHookEvents(manifest),
       scope: plugin.entry.scope,
       projectId: plugin.entry.project_id,
+      appearance: this.collectRuntimeAppearance(plugin, result.appearance),
     });
     this.clearPluginError(plugin.entry.id);
     publishLiveEvent({
@@ -750,6 +771,125 @@ export class ExtensionHost {
       }
     }
     return registered;
+  }
+
+  // 运行时外观注册的宿主侧合并：manifest 必须声明对应 appearance:* 权限，
+  // 缺权限的贡献直接丢弃并告警；主题色板再过一遍套件契约，css 再过消毒器。
+  private collectRuntimeAppearance(
+    plugin: DiscoveredPlugin,
+    reported: PluginActivateResult["appearance"],
+  ): ActiveAppearanceState {
+    const manifest = plugin.manifest!;
+    const permissions = new Set(manifest.permissions ?? []);
+    const themes: ResolvedPluginTheme[] = [];
+    const skins: ResolvedPluginSkin[] = [];
+    const backdrops: ResolvedPluginBackdrop[] = [];
+    const backdropAssets = new Set<string>();
+    for (const theme of reported?.themes ?? []) {
+      if (!permissions.has(PLUGIN_APPEARANCE_PERMISSIONS.themes)) {
+        logger.warn(
+          { plugin: plugin.entry.id },
+          "运行时注册的主题缺少 appearance:themes 权限，已丢弃",
+        );
+        continue;
+      }
+      const kit = validateThemeKit(theme.colors);
+      if (!kit.ok) {
+        logger.warn(
+          { plugin: plugin.entry.id, theme: theme.id },
+          "运行时注册的主题色板不符合套件契约，已丢弃",
+        );
+        continue;
+      }
+      const guard =
+        typeof theme.css === "string" ? sanitizePluginCss(theme.css) : { css: null, issues: [] };
+      if (guard.css === null && typeof theme.css === "string") {
+        logger.warn(
+          { plugin: plugin.entry.id, theme: theme.id },
+          "运行时注册的主题 CSS 未通过消毒，样式已被丢弃",
+        );
+      }
+      themes.push({
+        id: `${plugin.entry.id}:${theme.id}`,
+        theme_id: theme.id,
+        plugin_id: plugin.entry.id,
+        plugin_scope: plugin.entry.scope,
+        label: theme.label,
+        appearance: theme.appearance,
+        colors: kit.colors,
+        css: guard.css,
+        css_issues: guard.issues,
+      });
+    }
+    for (const skin of reported?.skins ?? []) {
+      if (!permissions.has(PLUGIN_APPEARANCE_PERMISSIONS.skins)) {
+        logger.warn({ plugin: plugin.entry.id }, "运行时注册的皮肤缺少 appearance:skins 权限，已丢弃");
+        continue;
+      }
+      const guard =
+        typeof skin.css === "string" ? sanitizePluginCss(skin.css) : { css: null, issues: [] };
+      if (guard.css === null && typeof skin.css === "string") {
+        logger.warn(
+          { plugin: plugin.entry.id, skin: skin.id },
+          "运行时注册的皮肤 CSS 未通过消毒，样式已被丢弃",
+        );
+      }
+      skins.push({
+        id: `${plugin.entry.id}:${skin.id}`,
+        skin_id: skin.id,
+        plugin_id: plugin.entry.id,
+        plugin_scope: plugin.entry.scope,
+        label: skin.label,
+        style: skin.style,
+        bubble_radius: skin.bubbleRadius ?? null,
+        css: guard.css,
+        css_issues: guard.issues,
+      });
+    }
+    for (const backdrop of reported?.backdrops ?? []) {
+      if (!permissions.has(PLUGIN_APPEARANCE_PERMISSIONS.backdrops)) {
+        logger.warn(
+          { plugin: plugin.entry.id },
+          "运行时注册的背景缺少 appearance:backdrops 权限，已丢弃",
+        );
+        continue;
+      }
+      backdrops.push({
+        id: `${plugin.entry.id}:${backdrop.id}`,
+        backdrop_id: backdrop.id,
+        plugin_id: plugin.entry.id,
+        plugin_scope: plugin.entry.scope,
+        label: backdrop.label,
+        kind: backdrop.kind,
+        mime: backdrop.mime,
+        asset_url: pluginBackdropAssetUrl(plugin.entry.id, backdrop.asset),
+        fit: backdrop.fit ?? "cover",
+        scrim_opacity: typeof backdrop.scrimOpacity === "number" ? backdrop.scrimOpacity : 58,
+        media_blur: typeof backdrop.mediaBlur === "number" ? backdrop.mediaBlur : 0,
+      });
+      backdropAssets.add(backdrop.asset);
+    }
+    return { themes, skins, backdrops, backdropAssets };
+  }
+
+  // 运行时注册的外观贡献（激活中的可执行插件；目录合并进 /plugins 响应）。
+  activeAppearanceThemes(): ResolvedPluginTheme[] {
+    return [...this.activePlugins.values()].flatMap((state) => state.appearance.themes);
+  }
+
+  activeAppearanceSkins(): ResolvedPluginSkin[] {
+    return [...this.activePlugins.values()].flatMap((state) => state.appearance.skins);
+  }
+
+  activeAppearanceBackdrops(): ResolvedPluginBackdrop[] {
+    return [...this.activePlugins.values()].flatMap((state) => state.appearance.backdrops);
+  }
+
+  // 某插件激活期间经运行时注册的背景资源相对路径（资产路由的服务白名单）。
+  activeAppearanceBackdropAssets(pluginId: string): string[] {
+    const state = this.activePlugins.get(pluginId);
+    if (!state) return [];
+    return [...state.appearance.backdropAssets];
   }
 
   private unregisterPluginTools(pluginId: string): void {

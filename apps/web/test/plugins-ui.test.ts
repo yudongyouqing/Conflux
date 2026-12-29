@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { PluginInventoryResponse, ResolvedPluginTheme } from "@conflux/shared";
+import type {
+  PluginInventoryResponse,
+  PluginMarketplaceEntry,
+  ResolvedPluginBackdrop,
+  ResolvedPluginSkin,
+  ResolvedPluginTheme,
+} from "@conflux/shared";
 
 const dom = new JSDOM("<!doctype html><html><head></head><body><div id=\"root\"></div></body></html>", {
   url: "http://localhost:3121/",
@@ -211,6 +217,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 1,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 0,
           settings_count: 0,
           permissions: [],
@@ -237,9 +246,70 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 1,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 0,
           settings_count: 0,
           permissions: [],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: true,
+        },
+        {
+          id: "conflux.skin-pack",
+          name: "Conflux 皮肤包",
+          version: "1.0.0",
+          description: "出厂会话皮肤",
+          author: "Conflux",
+          kind: "declarative",
+          category: "skin",
+          scope: "global",
+          project_id: null,
+          project_name: null,
+          dir: "C:\\Users\\u\\.muiltchat\\plugins\\conflux.skin-pack",
+          manifest_path: "C:\\Users\\u\\.muiltchat\\plugins\\conflux.skin-pack\\conflux-plugin.json",
+          main: null,
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          skin_count: 3,
+          backdrop_count: 0,
+          preinstalled: true,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: ["appearance:skins"],
+          trusted: true,
+          trust_required: false,
+          last_error: null,
+          writable: true,
+        },
+        {
+          id: "conflux.backdrop-pack",
+          name: "Conflux 背景包",
+          version: "1.0.0",
+          description: "出厂工作区背景",
+          author: "Conflux",
+          kind: "declarative",
+          category: "backdrop",
+          scope: "global",
+          project_id: null,
+          project_name: null,
+          dir: "C:\\Users\\u\\.muiltchat\\plugins\\conflux.backdrop-pack",
+          manifest_path: "C:\\Users\\u\\.muiltchat\\plugins\\conflux.backdrop-pack\\conflux-plugin.json",
+          main: null,
+          enabled: true,
+          valid: true,
+          issues: [],
+          theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 3,
+          preinstalled: true,
+          tool_count: 0,
+          settings_count: 0,
+          permissions: ["appearance:backdrops"],
           trusted: true,
           trust_required: false,
           last_error: null,
@@ -263,6 +333,9 @@ describe("Plugins Manager UI", () => {
           valid: false,
           issues: [{ code: "MANIFEST_PARSE", message: "conflux-plugin.json 不是合法 JSON" }],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 0,
           settings_count: 0,
           permissions: [],
@@ -286,10 +359,51 @@ describe("Plugins Manager UI", () => {
         },
         mintTheme,
       ],
+      skins: [
+        {
+          id: "conflux.skin-pack:glass",
+          skin_id: "glass",
+          plugin_id: "conflux.skin-pack",
+          plugin_scope: "global",
+          label: "磨砂玻璃",
+          style: "glass",
+          bubble_radius: null,
+          css: null,
+          css_issues: [],
+        },
+        {
+          id: "conflux.skin-pack:soft",
+          skin_id: "soft",
+          plugin_id: "conflux.skin-pack",
+          plugin_scope: "global",
+          label: "柔和圆润",
+          style: "soft",
+          bubble_radius: "round",
+          css: null,
+          css_issues: [],
+        },
+      ],
+      backdrops: [
+        {
+          id: "conflux.backdrop-pack:dawn",
+          backdrop_id: "dawn",
+          plugin_id: "conflux.backdrop-pack",
+          plugin_scope: "global",
+          label: "黎明",
+          kind: "image",
+          mime: "image/svg+xml",
+          asset_url: "/plugins/conflux.backdrop-pack/assets/backdrops/dawn.svg",
+          fit: "cover",
+          scrim_opacity: 62,
+          media_blur: 0,
+        },
+      ],
     };
 
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
     const applied: Array<ResolvedPluginTheme | null> = [];
+    const appliedSkins: Array<ResolvedPluginSkin | null> = [];
+    const appliedBackdrops: Array<ResolvedPluginBackdrop | null> = [];
     let safeModeResets = 0;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -300,6 +414,9 @@ describe("Plugins Manager UI", () => {
 
       if (url.endsWith("/plugins") && method === "GET") return jsonRes(inventory);
       if (url.endsWith("/plugins/rescan")) return jsonRes(inventory);
+      if (url.endsWith("/plugins/marketplace") && method === "GET") {
+        return jsonRes({ entries: [], listed_at: "2026-12-15T00:00:00Z" });
+      }
       if (url.includes("/toggle") && method === "POST") {
         return jsonRes({ plugin: { ...inventory.plugins[0], enabled: body.enabled } });
       }
@@ -321,10 +438,13 @@ describe("Plugins Manager UI", () => {
       withQueryClient(
         React.createElement(PluginsView, {
           onApplyPluginTheme: (t) => applied.push(t),
+          onApplyPluginSkin: (skin) => appliedSkins.push(skin),
+          onApplyPluginBackdrop: (backdrop) => appliedBackdrops.push(backdrop),
           onResetThemeSafeMode: () => {
             safeModeResets += 1;
           },
           activePluginThemeId: null,
+          activePluginSkinId: null,
         }),
       ),
     );
@@ -341,6 +461,25 @@ describe("Plugins Manager UI", () => {
     fireEvent.click(view.getByTestId("plugin-theme-apply-tokyo-night-storm"));
     assert.equal(applied.length, 1);
     assert.equal(applied[0]?.id, "conflux.theme-tokyo-night:tokyo-night-storm");
+
+    // 预装皮肤包：详情里能直接应用其皮肤（磨砂玻璃）。
+    fireEvent.click(view.getByTestId("plugin-row-conflux.skin-pack"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-skins"));
+      assert.ok(view.getByTestId("plugin-skin-apply-glass"));
+      assert.match(view.getByTestId("plugin-skin-card-glass").textContent ?? "", /磨砂玻璃/);
+    });
+    fireEvent.click(view.getByTestId("plugin-skin-apply-glass"));
+    assert.equal(appliedSkins.at(-1)?.skin_id, "glass");
+
+    // 预装背景包：详情里能直接应用其背景（黎明）。
+    fireEvent.click(view.getByTestId("plugin-row-conflux.backdrop-pack"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("plugin-backdrops"));
+      assert.ok(view.getByTestId("plugin-backdrop-apply-dawn"));
+    });
+    fireEvent.click(view.getByTestId("plugin-backdrop-apply-dawn"));
+    assert.equal(appliedBackdrops.at(-1)?.backdrop_id, "dawn");
 
     // Selecting the malformed plugin surfaces its non-fatal validation issues.
     fireEvent.click(view.getByTestId("plugin-row-broken.plugin"));
@@ -443,6 +582,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 1,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 0,
           settings_count: 0,
           permissions: [],
@@ -469,6 +611,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 2,
           settings_count: 3,
           permissions: [],
@@ -495,6 +640,9 @@ describe("Plugins Manager UI", () => {
           valid: false,
           issues: [{ code: "MANIFEST_PARSE", message: "conflux-plugin.json 不是合法 JSON" }],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 0,
           settings_count: 0,
           permissions: [],
@@ -505,6 +653,8 @@ describe("Plugins Manager UI", () => {
         },
       ],
       themes: [],
+      skins: [],
+      backdrops: [],
     };
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -532,8 +682,10 @@ describe("Plugins Manager UI", () => {
 
     // Category pills carry per-category counts.
     assert.match(view.getByTestId("plugins-filter-category-all").textContent ?? "", /3/);
-    assert.match(view.getByTestId("plugins-filter-category-theme").textContent ?? "", /外观主题/);
+    assert.match(view.getByTestId("plugins-filter-category-theme").textContent ?? "", /主题包/);
     assert.match(view.getByTestId("plugins-filter-category-theme").textContent ?? "", /1/);
+    assert.match(view.getByTestId("plugins-filter-category-skin").textContent ?? "", /皮肤包/);
+    assert.match(view.getByTestId("plugins-filter-category-backdrop").textContent ?? "", /背景包/);
     assert.match(view.getByTestId("plugins-filter-category-tool").textContent ?? "", /工具与集成/);
     assert.match(view.getByTestId("plugins-filter-category-view").textContent ?? "", /面板与命令/);
     assert.match(view.getByTestId("plugins-filter-category-automation").textContent ?? "", /自动化与 Hook/);
@@ -591,6 +743,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 2,
           settings_count: 0,
           permissions: ["network:https://api.github.com"],
@@ -607,6 +762,8 @@ describe("Plugins Manager UI", () => {
         },
       ],
       themes: [],
+      skins: [],
+      backdrops: [],
     };
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
     let trusted = false;
@@ -715,6 +872,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 2,
           settings_count: 0,
           permissions: ["network:https://api.github.com", "secrets:read", "workspace:git-remote"],
@@ -734,6 +894,8 @@ describe("Plugins Manager UI", () => {
         },
       ],
       themes: [],
+      skins: [],
+      backdrops: [],
     };
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
     let trusted = false;
@@ -855,6 +1017,9 @@ describe("Plugins Manager UI", () => {
           valid: true,
           issues: [],
           theme_count: 0,
+          skin_count: 0,
+          backdrop_count: 0,
+          preinstalled: false,
           tool_count: 2,
           settings_count: 3,
           permissions: ["network:https://api.github.com", "secrets:read"],
@@ -865,6 +1030,8 @@ describe("Plugins Manager UI", () => {
         },
       ],
       themes: [],
+      skins: [],
+      backdrops: [],
     };
     const settingsResponse = {
       plugin_id: "conflux.github",
@@ -970,6 +1137,8 @@ describe("Plugins Manager UI", () => {
       scanned_at: "2026-12-15T00:00:00Z",
       plugins: [],
       themes: [],
+      skins: [],
+      backdrops: [],
     };
     const calls: Array<{ method: string; url: string; body?: unknown }> = [];
 
@@ -980,6 +1149,9 @@ describe("Plugins Manager UI", () => {
       calls.push({ method, url, body });
       if (url.endsWith("/plugins") && method === "GET") return jsonRes(inventory);
       if (url.endsWith("/plugins/rescan")) return jsonRes(inventory);
+      if (url.endsWith("/plugins/marketplace") && method === "GET") {
+        return jsonRes({ entries: [], listed_at: "2026-12-15T00:00:00Z" });
+      }
       if (url.endsWith("/plugins/themes/create")) {
         return jsonRes({ plugin: {}, theme: {} }, 200);
       }
@@ -1024,6 +1196,86 @@ describe("Plugins Manager UI", () => {
         typeof (created.body as { colors?: { accent?: string } }).colors?.accent,
         "string",
       );
+    });
+  });
+  it("marketplace: uninstalled preinstalled packs are browsable and installable with one click", async () => {
+    const marketEntries: PluginMarketplaceEntry[] = [
+      {
+        id: "conflux.theme-pack",
+        name: "Conflux 主题包",
+        version: "1.0.0",
+        description: "出厂主题套件",
+        author: "Conflux",
+        category: "theme",
+        preinstalled: true,
+        permissions: ["appearance:themes"],
+        theme_count: 8,
+        skin_count: 0,
+        backdrop_count: 0,
+        size_bytes: 4096,
+        installed: false,
+        enabled: false,
+      },
+    ];
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    let installed = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      calls.push({ method, url });
+      if (url.endsWith("/plugins") && method === "GET") {
+        return jsonRes({
+          scanned_at: "2026-12-15T00:00:00Z",
+          plugins: [],
+          themes: [],
+          skins: [],
+          backdrops: [],
+        });
+      }
+      if (url.endsWith("/plugins/marketplace") && method === "GET") {
+        return jsonRes({
+          entries: marketEntries.map((entry) => ({ ...entry, installed })),
+          listed_at: "2026-12-15T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/plugins/marketplace/conflux.theme-pack/install") && method === "POST") {
+        installed = true;
+        return jsonRes({ plugin: {} });
+      }
+      return jsonRes({});
+    }) as typeof fetch;
+
+    const view = render(
+      withQueryClient(
+        React.createElement(PluginsView, {
+          onApplyPluginTheme: () => {},
+          onResetThemeSafeMode: () => {},
+        }),
+      ),
+    );
+
+    // 市场里能看到未安装的预装主题包，带分类徽章与安装按钮。
+    await waitFor(() => {
+      assert.ok(view.getByTestId("market-row-conflux.theme-pack"));
+      assert.match(view.getByTestId("market-row-conflux.theme-pack").textContent ?? "", /预装/);
+    });
+    fireEvent.click(view.getByTestId("market-row-conflux.theme-pack"));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("market-install-conflux.theme-pack"));
+      assert.match(view.getByTestId("market-install-conflux.theme-pack").textContent ?? "", /安装/);
+    });
+
+    // 一键安装：POST 到市场安装路由后目录立即失效，市场行转为已安装。
+    fireEvent.click(view.getByTestId("market-install-conflux.theme-pack"));
+    await waitFor(() => {
+      const install = calls.find(
+        (c) => c.method === "POST" && c.url.endsWith("/plugins/marketplace/conflux.theme-pack/install"),
+      );
+      assert.ok(install);
+    });
+    await waitFor(() => {
+      assert.equal(view.queryByTestId("market-row-conflux.theme-pack"), null);
     });
   });
 });

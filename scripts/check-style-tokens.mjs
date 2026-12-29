@@ -191,7 +191,7 @@ export function checkThemeKitDefinitions({ rel, source, anchor, entryPattern, la
 function checkBuiltinThemeKits() {
   const violations = [];
   const themePath = join(SRC, "theme.ts");
-  const pluginsPath = join(ROOT, "apps/server/src/core/plugins.ts");
+  const preinstalledPath = join(ROOT, "apps/server/src/core/preinstalled-plugins.ts");
   violations.push(
     ...checkThemeKitDefinitions({
       rel: "apps/web/src/theme.ts",
@@ -203,11 +203,11 @@ function checkBuiltinThemeKits() {
   );
   violations.push(
     ...checkThemeKitDefinitions({
-      rel: "apps/server/src/core/plugins.ts",
-      source: readFileSync(pluginsPath, "utf8"),
-      anchor: "const BUILTIN_PLUGINS",
+      rel: "apps/server/src/core/preinstalled-plugins.ts",
+      source: readFileSync(preinstalledPath, "utf8"),
+      anchor: "const PREINSTALLED_PACKS",
       entryPattern: /\bappearance:\s*"/g,
-      label: "BUILTIN_PLUGINS 主题",
+      label: "PREINSTALLED_PACKS 预装主题",
     }),
   );
   return violations;
