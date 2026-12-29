@@ -2,6 +2,10 @@ export const WEB_CONSOLE_ID = "web-console";
 export const WEB_CONSOLE_NAME = "Web 控制台";
 export const WEB_CONSOLE_DESCRIPTION = "Conflux 桌面 / Web 控制台";
 
+import type { UiGroundingVerdict, UiResearchContextPreview } from "./ui-research.js";
+
+export * from "./ui-research.js";
+
 export type RuntimeId = "claude" | "codex" | "antigravity" | "acp";
 
 export type ThreadKind = "managed" | "external";
@@ -456,6 +460,10 @@ export interface DelegationResult {
   error_code: string | null;
   created_at: string | null;
   finished_at: string | null;
+  /** UI 研究任务自动注入的仓库上下文元数据（非 UI 任务为 null）。 */
+  ui_context?: UiResearchContextPreview | null;
+  /** UI 研究产出锚定审计结论（非 UI 任务或尚无最终产出时为 null）。 */
+  ui_grounding?: UiGroundingVerdict | null;
 }
 
 export type SessionLockReason =

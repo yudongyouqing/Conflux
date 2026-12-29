@@ -53,6 +53,7 @@ import { registerSkillRoutes } from "./routes/skills.js";
 import { registerPluginRoutes } from "./routes/plugins.js";
 import { registerToolRoutes } from "./routes/tools.js";
 import { registerAppearanceRoutes } from "./routes/appearance.js";
+import { registerUiResearchRoutes } from "./routes/ui-research.js";
 import {
   createToolRegistry,
   getToolRegistry,
@@ -340,6 +341,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   });
   registerToolRoutes(app, ctx, { toolRegistry });
   registerAppearanceRoutes(app, ctx);
+  registerUiResearchRoutes(app, ctx);
   const routes_ms = phaseMillis(phaseStartedAt);
   phaseStartedAt = performance.now();
 

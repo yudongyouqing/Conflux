@@ -27,7 +27,7 @@ export interface PublicErrorContext {
   port?: number;
 }
 
-export const SCHEMA_VERSION = 38;
+export const SCHEMA_VERSION = 39;
 export const BUSY_TIMEOUT_MS = 5000;
 export const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
 export const WAL_CHECKPOINT_THRESHOLD_BYTES = 10 * 1024 * 1024;
@@ -471,6 +471,7 @@ CREATE TABLE IF NOT EXISTS delegations (
   read_only_violation  INTEGER,
   unexpected_files     TEXT,
   message_id           INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  ui_context           TEXT,
   created_at           TEXT NOT NULL,
   finished_at          TEXT
 );
@@ -704,6 +705,12 @@ function runSchemaMigrations(db: DB, config: Config): void {
     }
     if (!workflowStepCols.has("output_schema_json")) {
       db.exec(`ALTER TABLE workflow_steps ADD COLUMN output_schema_json TEXT`);
+    }
+    const delegationCols = new Set(
+      (db.pragma("table_info(delegations)") as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!delegationCols.has("ui_context")) {
+      db.exec(`ALTER TABLE delegations ADD COLUMN ui_context TEXT`);
     }
     const edgeCols = new Set(
       (db.pragma("table_info(edges)") as Array<{ name: string }>).map((c) => c.name),

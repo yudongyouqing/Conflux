@@ -22,11 +22,13 @@ import type {
   SubagentSummary,
   ThreadContextUsage,
   ThreadEvent,
+  UiResearchAuditResponse,
 } from "@conflux/shared";
 import { api } from "../api";
 import { useThreadContextUsage, useThreadEvents } from "../hooks";
 import { activeStreams, useLiveOverlay, type LiveThreadOverlay } from "../live-overlay";
 import { useLiveEventsConnected } from "../use-live-events";
+import { ResearchGroundingAudit } from "./ResearchGroundingAudit";
 import type { OverviewSubagentItem } from "./WorkspaceOverviewPane";
 
 export type ResearchStepKind = "search" | "read" | "extract" | "rate_limit" | "retried";
@@ -52,6 +54,8 @@ export type ExecutionPhase = "idle" | "planning" | "working" | "writing" | "done
 
 export interface RealtimeExecutionModel {
   question: string;
+  /** 触发本轮运行的完整用户提示词（供锚定核验等下游消费，未截断）。 */
+  promptText: string;
   phase: ExecutionPhase;
   workingCount: number;
   planDone: boolean;
@@ -65,6 +69,8 @@ export interface RealtimeExecutionModel {
   elapsedMs: number;
   stoppableTaskIds: string[];
   canInterruptThread: boolean;
+  /** 本轮已完成的多 Agent 研究产出（后台任务总结 / 委派回执），供锚定核验。 */
+  researchOutputs: Array<{ id: string; label: string; text: string }>;
 }
 
 export interface ParallelResearchCardProps {
@@ -82,6 +88,7 @@ export interface ParallelResearchCardProps {
   eventsOverride?: ThreadEvent[];
   contextUsageOverride?: ThreadContextUsage | null;
   sdkSubagentsOverride?: SubagentSummary[];
+  auditOverride?: UiResearchAuditResponse | null;
   /** Render inline instead of fixed bottom-right portal (useful for isolated tests). */
   inline?: boolean;
 }
@@ -652,8 +659,44 @@ export function buildRealtimeExecutionModel(
     ? Math.max(0, (isActive ? nowMs : Math.max(latestEventMs, earliestStartMs)) - earliestStartMs)
     : 0;
 
+  // 已完成产出（用于界面精修研究的锚定核验）：本轮后台任务总结 + 委派回执。
+  const researchOutputs: Array<{ id: string; label: string; text: string }> = [];
+  for (const task of backgroundTasks) {
+    if (!task.summary || (task.status !== "completed" && task.status !== "failed")) continue;
+    researchOutputs.push({
+      id: `task:${task.task_id}`,
+      label: task.description || task.subagent_type || task.task_id,
+      text: task.summary,
+    });
+  }
+  for (const sub of sdkSubagents) {
+    if (sub.status === "running" || !sub.summary) continue;
+    researchOutputs.push({
+      id: `sdk:${sub.agent_id}`,
+      label: sub.description || sub.agent_type || sub.agent_id,
+      text: sub.summary,
+    });
+  }
+  const turnStartIso = lastUserEvent?.created_at ?? null;
+  for (const call of peerCalls) {
+    if (!thread || call.status !== "replied" || !call.reply) continue;
+    const isOutgoing = call.from_session === thread.id;
+    const isIncoming = call.to_session === thread.id;
+    if (!isOutgoing && !isIncoming) continue;
+    if (turnStartIso && call.created_at && call.created_at < turnStartIso) continue;
+    const label = isOutgoing
+      ? call.to_name || call.to_session
+      : call.from_name || call.from_session;
+    researchOutputs.push({
+      id: `call:${call.id}`,
+      label,
+      text: call.reply,
+    });
+  }
+
   return {
     question,
+    promptText: userPromptText,
     phase,
     workingCount,
     planDone,
@@ -667,6 +710,7 @@ export function buildRealtimeExecutionModel(
     elapsedMs,
     stoppableTaskIds,
     canInterruptThread: Boolean(thread && thread.kind === "managed" && thread.state === "running"),
+    researchOutputs,
   };
 }
 
@@ -684,6 +728,7 @@ export function ParallelResearchCard({
   eventsOverride,
   contextUsageOverride,
   sdkSubagentsOverride,
+  auditOverride,
   inline = false,
 }: ParallelResearchCardProps) {
   const internalRef = useRef<HTMLDivElement>(null);
@@ -1155,6 +1200,16 @@ export function ParallelResearchCard({
                   )}
                 </div>
               </div>
+            )}
+
+            {/* Grounding audit: only rendered after the run settles on a UI research task */}
+            {(model.phase === "done" || model.phase === "stopped") && (
+              <ResearchGroundingAudit
+                thread={thread}
+                prompt={model.promptText}
+                outputs={model.researchOutputs}
+                auditOverride={auditOverride}
+              />
             )}
           </div>
         )}

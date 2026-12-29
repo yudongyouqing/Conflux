@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { ContextKind, ManagedDeliveryMode } from "@conflux/shared";
+import type { ContextKind, ManagedDeliveryMode, UiContextFlag } from "@conflux/shared";
 import {
   broadcastRoom,
   createRoom,
@@ -98,6 +98,7 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
       prompt: string;
       sender_thread_id?: string;
       delivery_mode?: ManagedDeliveryMode;
+      ui_context?: UiContextFlag;
     };
   }>("/rooms/:id/summon", async (req, reply) => {
     const initiator = req.body.sender_thread_id?.trim() || WEB_CONSOLE_ID;
@@ -114,13 +115,14 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
       prompt: req.body.prompt,
       initiator_thread_id: initiator,
       delivery_mode: req.body.delivery_mode,
+      ...(req.body.ui_context ? { ui_context: req.body.ui_context } : {}),
     });
     return reply.send(res);
   });
 
   app.post<{
     Params: { id: string };
-    Body: { prompt: string; sender_thread_id?: string };
+    Body: { prompt: string; sender_thread_id?: string; ui_context?: UiContextFlag };
   }>("/rooms/:id/broadcast", async (req, reply) => {
     const denied = consoleMutationAdmission(db, req);
     if (denied) return sendHttpError(reply, 403, denied);
@@ -128,6 +130,7 @@ export function registerRoomAndMemoryRoutes(app: FastifyInstance, ctx: ServerCon
       room_id: resourceId(req.params.id),
       prompt: req.body.prompt,
       sender_thread_id: req.body.sender_thread_id ?? WEB_CONSOLE_ID,
+      ...(req.body.ui_context ? { ui_context: req.body.ui_context } : {}),
     });
     return reply.send(res);
   });

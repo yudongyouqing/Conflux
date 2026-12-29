@@ -9,11 +9,20 @@ import type {
   Message,
   RuntimeId,
   ThreadRun,
+  UiContextFlag,
+  UiGroundingVerdict,
+  UiResearchContextPreview,
 } from "@conflux/shared";
+import { auditUiResearchGrounding, detectUiResearchIntent } from "@conflux/shared";
 import { nowIso, type DB } from "./db.js";
 import { isRelativeEscape } from "./path-confine.js";
 import { getGitDiff, getGitStatus, isGitRepo } from "./git-worktree.js";
 import { publishLiveEvent } from "./event-bus.js";
+import {
+  appendUiContextBlock,
+  buildUiRepoFacts,
+  buildUiResearchContext,
+} from "./ui-research-context.js";
 import { logger } from "../log.js";
 import type { ThreadManager } from "./threads/executor.js";
 import {
@@ -50,6 +59,8 @@ export interface DelegateTaskInput {
   name?: string;
   model?: string | null;
   wait_seconds?: number;
+  /** UI 研究上下文注入开关：auto = 识别到界面精修任务时注入（默认）。 */
+  ui_context?: UiContextFlag;
 }
 
 export interface DelegateTaskImmediateResult {
@@ -544,6 +555,19 @@ export async function delegateTask(
   }
 
   const worker = getThread(db, threadId)!;
+  // UI 精修研究任务：自动把仓库真实上下文（样式变量 / 界面约束 / 组件摘录）
+  // 追加进派发提示词，避免 Worker 退回通用模板产出。
+  const uiFlag: UiContextFlag =
+    input.ui_context === "on" || input.ui_context === "off" ? input.ui_context : "auto";
+  const uiBundle =
+    uiFlag === "off"
+      ? null
+      : uiFlag === "on" || detectUiResearchIntent(brief)
+        ? buildUiResearchContext(worker.workdir, brief)
+        : null;
+  const dispatchPrompt = uiBundle?.promptBlock
+    ? appendUiContextBlock(guardedPrompt, uiBundle.promptBlock)
+    : guardedPrompt;
   const messageId = recordDelegationMessage(db, callerThreadId, threadId, brief);
   publishLiveEvent({
     type: "peer.message",
@@ -555,7 +579,7 @@ export async function delegateTask(
   let runId: number | null;
   try {
     const { run } = await manager.enqueuePrompt(threadId, {
-      prompt: guardedPrompt,
+      prompt: dispatchPrompt,
       messageId,
       senderLabel: callerLabel,
     });
@@ -584,6 +608,7 @@ export async function delegateTask(
     baseline_files: baselineFilesJson,
     status: "queued",
     message_id: messageId,
+    ui_context: uiBundle ? JSON.stringify(uiBundle.meta) : null,
   });
 
   const waitSeconds = Math.max(0, Math.min(input.wait_seconds ?? 0, MAX_DELEGATION_WAIT_SECONDS));
@@ -666,6 +691,28 @@ async function getDelegationResultInternal(
     unexpectedFiles = verdict.unexpected;
   }
 
+  // UI 研究任务终局后：对照仓库真实事实审计最终产出是否脱锚。
+  let uiContext: UiResearchContextPreview | null = null;
+  if (row?.ui_context) {
+    try {
+      uiContext = JSON.parse(row.ui_context) as UiResearchContextPreview;
+    } catch {
+      uiContext = null;
+    }
+  }
+  let uiGrounding: UiGroundingVerdict | null = null;
+  if (uiContext && isTerminalDelegationStatus(status) && finalMessage) {
+    try {
+      const uiBundle = buildUiResearchContext(workdir, row?.brief ?? "");
+      uiGrounding = auditUiResearchGrounding(
+        finalMessage,
+        uiBundle?.facts ?? buildUiRepoFacts(workdir),
+      );
+    } catch (err) {
+      logger.debug({ err, threadId }, "ui grounding audit skipped");
+    }
+  }
+
   if (row && isTerminalDelegationStatus(status)) {
     updateDelegationRow(db, row.id, {
       status,
@@ -700,6 +747,8 @@ async function getDelegationResultInternal(
     error_code: run?.error_code ?? null,
     created_at: row?.created_at ?? null,
     finished_at: row?.finished_at ?? (isTerminalDelegationStatus(status) ? nowIso() : null),
+    ui_context: uiContext,
+    ui_grounding: uiGrounding,
   };
 }
 
