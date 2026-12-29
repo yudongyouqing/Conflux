@@ -120,6 +120,20 @@ export function useDaemonStatus(enabled = true) {
   });
 }
 
+export function useTransportStatus(enabled = true) {
+  return useQuery({
+    queryKey: ["system-transport-status"],
+    queryFn: () => api.getTransportStatus(),
+    enabled,
+    staleTime: 15_000,
+    retry: false,
+    refetchInterval: (query) => {
+      const state = query.state.data?.relay?.state;
+      return state === "connecting" || state === "reconnecting" ? 1500 : false;
+    },
+  });
+}
+
 export function useMeshCalls(status: "active" | "history" | "all" = "all", enabled = true) {
   const refetchInterval = useAdaptiveRefetchInterval(30_000, 5_000);
   return useQuery({

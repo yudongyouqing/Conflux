@@ -19,6 +19,9 @@ import {
   type ContextKind,
   type DaemonAutostartStatus,
   type DaemonStatusResponse,
+  type PairedDeviceRecord,
+  type PairingTokenResponse,
+  type TransportStatusSnapshot,
   type DeploySkillRequest,
   type DiscoveredProjectCandidate,
   type FederationSettings,
@@ -1311,4 +1314,25 @@ export const api = {
     request<DeleteBackdropMediaResponse>(`/appearance/media/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+
+  getTransportStatus: () => request<TransportStatusSnapshot>("/system/transport/status"),
+  updateRelayConfig: (body: {
+    enabled?: boolean;
+    relay_url?: string | null;
+    ticket_secret?: string | null;
+  }) =>
+    request<TransportStatusSnapshot>("/system/transport/relay", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  createPairingToken: (body: { relay_url?: string | null; label?: string; ttl_sec?: number } = {}) =>
+    request<PairingTokenResponse>("/system/transport/pairing", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokePairedDevice: (deviceId: string) =>
+    request<{ ok: boolean; device: PairedDeviceRecord | null; closed_sessions: number }>(
+      `/system/transport/devices/${encodeURIComponent(deviceId)}/revoke`,
+      { method: "POST" },
+    ),
 };

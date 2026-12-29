@@ -53,6 +53,7 @@ export interface ResetAllDependencies {
   extensionHost?: ExtensionHost | null;
   extensionHostAutoSync?: boolean;
   pluginSecrets?: PluginSecretsStore | null;
+  transport?: { resetAfterStorageWipe(): void } | null;
   onClearCaches?: () => void;
   removePath?: (target: string) => void;
 }
@@ -158,6 +159,7 @@ export async function resetAllLocalStorage(deps: ResetAllDependencies): Promise<
   }
 
   pluginSecrets?.clearCachedKey();
+  deps.transport?.resetAfterStorageWipe();
   clearCliProbeCache({ clearModels: true });
   onClearCaches?.();
   threadManager.startQueuePolling();
