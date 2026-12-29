@@ -31,9 +31,12 @@ await withWorkspaceFixture(async ({ web, request }) => {
       assert.equal(tree.threads.length, 4);
       await byId("sidebar-thread-" + peerId).waitFor();
 
-      for (const [preset, mode] of [["浅色", "light"], ["终端蓝黑", "dark"]]) {
+      for (const [presetTestId, mode] of [
+        ["plugin-theme-preset-light", "light"],
+        ["plugin-theme-preset-terminal-midnight", "dark"],
+      ]) {
         await byId("rail-settings-btn").click();
-        await byId("theme-preset-" + preset).click();
+        await byId(presetTestId).click();
         await page.waitForFunction((value) => document.documentElement.dataset.theme === value, mode);
         await shot("theme-" + mode + "-desktop");
         await page.setViewportSize({ width: 390, height: 844 });
