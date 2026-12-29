@@ -142,15 +142,17 @@ export function describeTailscaleConnectFailure(
   return `无法连接 ${peer.hostname}（${probe.error || (probe.status != null ? `HTTP ${probe.status}` : "连接超时")}）`;
 }
 
+/** 项目徽章固定多色识别色板：8 个跨语义色相的稳定身份色（深色底 + 白字两端可读），
+ *  与按状态流转的语义令牌无关，故逐条标注 token-exception。 */
 const PROJECT_BADGE_TONES = [
-  "bg-rose-600/90 text-white",
-  "bg-blue-600/90 text-white",
-  "bg-amber-700/90 text-white",
-  "bg-emerald-700/90 text-white",
-  "bg-indigo-600/90 text-white",
-  "bg-teal-700/90 text-white",
-  "bg-orange-700/90 text-white",
-  "bg-purple-600/90 text-white",
+  "bg-rose-600/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-blue-600/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-amber-700/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-emerald-700/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-indigo-600/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-teal-700/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-orange-700/90 text-white", // token-exception: fixed per-project identity palette
+  "bg-purple-600/90 text-white", // token-exception: fixed per-project identity palette
 ] as const;
 
 function ProjectDirBadge({ name }: { name: string }) {
@@ -1090,19 +1092,19 @@ export const WorkspaceSidebar = memo(function WorkspaceSidebar({
             >
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${switcherDotTone}`} />
               <Monitor aria-hidden="true" className="h-3 w-3 shrink-0 opacity-75" />
-              <span className="truncate">{switcherLabel}</span>
+              <span className="min-w-0 flex-1 truncate">{switcherLabel}</span>
               {!isViewingRemote && onlineUnlinkedTailscaleCount > 0 && (
                 <span
                   data-testid="sidebar-tailscale-online-badge"
                   title={`${onlineUnlinkedTailscaleCount} 台 Tailscale 设备在线`}
-                  className="shrink-0 rounded-full bg-tile px-1.5 py-0.2 font-mono text-2xs tabular-nums text-ink-muted"
+                  className="shrink-0 font-mono text-2xs tabular-nums text-ink-muted"
                 >
                   +{onlineUnlinkedTailscaleCount}
                 </span>
               )}
               <ChevronDown
                 aria-hidden="true"
-                className={`ml-auto h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
                   machineMenuOpen ? "rotate-180" : ""
                 }`}
               />

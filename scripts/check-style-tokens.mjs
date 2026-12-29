@@ -2,8 +2,11 @@
 /**
  * Design-token static guard for `apps/web/src`:
  * 1. Enforces the 11px font-size floor (`text-[<11px]`, inline `font-size: <11px`).
- * 2. Rejects raw Tailwind gray scales (`gray`/`slate`/`zinc`/`neutral`/`stone`) and
- *    raw `bg-white`/`bg-black`/`text-black` surfaces unless annotated with `token-exception:`.
+ * 2. Rejects ALL raw Tailwind palette scales (`gray`/`slate`/`zinc`/`neutral`/`stone` +
+ *    `red`/`orange`/`amber`/`yellow`/`lime`/`green`/`emerald`/`teal`/`cyan`/`sky`/`blue`/
+ *    `indigo`/`violet`/`purple`/`fuchsia`/`pink`/`rose`) and raw `bg-white`/`bg-black`/
+ *    `text-black` surfaces unless annotated with `token-exception:`.
+ *    (The numeric-suffix requirement keeps semantic tokens like `bg-neutral-soft` legal.)
  * 3. Rejects raw Tailwind shadows (`shadow-sm`/`md`/`lg`/`xl`/`2xl`); use `shadow-card`/`raised`/`overlay`.
  * 4. Rejects pairing `bg-accent` with `text-white` (must use `text-on-accent`).
  * 5. Rejects `transition-all` (name the exact changing CSS properties instead).
@@ -15,7 +18,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SRC = join(ROOT, "apps/web/src");
 
-const RAW_GRAY_RE = /\b(?:text|bg|border|ring|from|to|via)-(?:gray|slate|zinc|neutral|stone)-\d{2,3}(?:\/\d+)?\b/g;
+const RAW_PALETTE_RE =
+  /\b(?:text|bg|border|ring|from|to|via)-(?:gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}(?:\/\d+)?\b/g;
 const RAW_SURFACE_RE = /\b(?:bg-white|bg-black|text-black)(?!\/)\b/g;
 const RAW_SHADOW_RE = /\bshadow-(?:sm|md|lg|xl|2xl)\b/g;
 const TRANSITION_ALL_RE = /\btransition-all\b/g;
@@ -40,9 +44,9 @@ export function checkTokenViolations(text, rel) {
     const hasException = /token-exception:/i.test(line) || /token-exception:/i.test(prev);
 
     if (!hasException) {
-      for (const m of line.matchAll(RAW_GRAY_RE)) {
+      for (const m of line.matchAll(RAW_PALETTE_RE)) {
         violations.push(
-          `${rel}:${i + 1}: raw gray utility "${m[0]}" — use semantic design tokens (or annotate with // token-exception: <reason>)`,
+          `${rel}:${i + 1}: raw palette utility "${m[0]}" — use semantic design tokens (or annotate with // token-exception: <reason>)`,
         );
       }
       for (const m of line.matchAll(RAW_SURFACE_RE)) {
