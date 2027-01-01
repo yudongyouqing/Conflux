@@ -5,6 +5,7 @@ import type {
   BackdropMediaListResponse,
   CliProbeEntry,
   DiscoveredProjectCandidate,
+  PairingTokenResponse,
   Project,
   ResolvedPluginBackdrop,
   ResolvedPluginSkin,
@@ -46,6 +47,7 @@ import {
   useNetworkInfo,
   useSettings,
   useTakeoverSettings,
+  useTransportStatus,
 } from "../hooks";
 import {
   hasNativeDirectoryPicker,
@@ -909,6 +911,86 @@ export function SettingsView({
       surfaceOperationalError(err);
     } finally {
       setAutostartBusy(false);
+    }
+  };
+
+  const transportQuery = useTransportStatus();
+  const [relayUrlDraft, setRelayUrlDraft] = useState<string | null>(null);
+  const [relaySecretDraft, setRelaySecretDraft] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [pairingLabelDraft, setPairingLabelDraft] = useState("");
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [latestPairing, setLatestPairing] = useState<PairingTokenResponse | null>(null);
+  const [pairingCopied, setPairingCopied] = useState(false);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+
+  const transportRelay = transportQuery.data?.relay;
+  const transportIdentity = transportQuery.data?.identity;
+  const transportDevices = Array.isArray(transportQuery.data?.paired_devices)
+    ? transportQuery.data.paired_devices
+    : [];
+  const effectiveRelayUrl = relayUrlDraft ?? transportRelay?.relay_url ?? "";
+
+  const handleSaveRelayConfig = async (patch: {
+    enabled?: boolean;
+    relay_url?: string | null;
+    ticket_secret?: string | null;
+  }) => {
+    setRelayBusy(true);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      const updated = await api.updateRelayConfig(patch);
+      qc.setQueryData(["system-transport-status"], updated);
+      setRelayUrlDraft(null);
+      if (patch.ticket_secret !== undefined) setRelaySecretDraft("");
+      setNotice(updated.relay.enabled ? "已启用 E2EE 跨网中继" : "已更新中继配置");
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleCreatePairingLink = async () => {
+    setPairingBusy(true);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      const res = await api.createPairingToken({
+        ...(effectiveRelayUrl.trim() ? { relay_url: effectiveRelayUrl.trim() } : {}),
+        ...(pairingLabelDraft.trim() ? { label: pairingLabelDraft.trim() } : {}),
+      });
+      setLatestPairing(res);
+      setPairingLabelDraft("");
+      setNotice("已生成一次性配对链接（公钥与凭证仅位于 #fragment，不经过中继）");
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleCopyPairingUrl = async (url: string) => {
+    try {
+      await navigator.clipboard?.writeText(url);
+      setPairingCopied(true);
+      window.setTimeout(() => setPairingCopied(false), 1600);
+    } catch { /* clipboard unavailable */ }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingDeviceId(deviceId);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      await api.revokePairedDevice(deviceId);
+      void qc.invalidateQueries({ queryKey: ["system-transport-status"] });
+      setNotice("已吊销该设备配对授权并断开其加密通道");
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setRevokingDeviceId(null);
     }
   };
 
@@ -2543,6 +2625,212 @@ export function SettingsView({
                       {daemonStatusQuery.data.autostart.enabled ? "关闭登录自启" : "开启登录自启"}
                     </button>
                   )}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink">跨网 E2EE 中继与设备配对</div>
+                <div
+                  data-testid="transport-relay-panel"
+                  className="divide-y divide-line rounded-xl border border-line bg-paper"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs font-medium text-ink">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            transportRelay?.state === "connected"
+                              ? "bg-success"
+                              : transportRelay?.state === "error"
+                                ? "bg-danger"
+                                : transportRelay?.enabled
+                                  ? "bg-warning"
+                                  : "bg-neutral"
+                          }`}
+                        />
+                        <span data-testid="transport-relay-state">
+                          {transportRelay?.state === "connected"
+                            ? `中继已连接（活跃加密会话 ${transportRelay.active_sessions}）`
+                            : transportRelay?.state === "connecting" ||
+                                transportRelay?.state === "reconnecting"
+                              ? "正在连接中继..."
+                              : transportRelay?.state === "error"
+                                ? "中继连接异常"
+                                : "未启用出站中继"}
+                        </span>
+                      </div>
+                      {transportIdentity?.fingerprint && (
+                        <div
+                          data-testid="transport-identity-fingerprint"
+                          className="truncate font-mono text-2xs text-ink-faint"
+                          title={transportIdentity.node_id}
+                        >
+                          设备指纹：{transportIdentity.fingerprint}
+                        </div>
+                      )}
+                      {transportRelay?.last_error && (
+                        <div className="text-2xs text-danger">
+                          {transportRelay.last_error}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={relayBusy}
+                      data-testid="transport-relay-toggle"
+                      onClick={() =>
+                        void handleSaveRelayConfig({
+                          enabled: !transportRelay?.enabled,
+                          relay_url: effectiveRelayUrl.trim() || null,
+                          ...(relaySecretDraft.trim()
+                            ? { ticket_secret: relaySecretDraft.trim() }
+                            : {}),
+                        })
+                      }
+                      className={`inline-flex h-7 shrink-0 items-center rounded-md border px-2.5 text-2xs font-medium transition-colors disabled:opacity-50 ${
+                        transportRelay?.enabled
+                          ? "border-line-strong bg-elev text-ink-muted hover:bg-tile-hover hover:text-ink"
+                          : "border-accent/50 bg-accent-soft text-accent hover:bg-accent/15"
+                      }`}
+                    >
+                      {transportRelay?.enabled ? "关闭中继" : "启用中继"}
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="text"
+                        data-testid="transport-relay-url-input"
+                        value={effectiveRelayUrl}
+                        onChange={(e) => setRelayUrlDraft(e.target.value)}
+                        placeholder="https://relay.example.com 或 ws://127.0.0.1:8787"
+                        aria-label="中继服务地址"
+                        className="h-7 min-w-[200px] flex-1 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <input
+                        type="password"
+                        data-testid="transport-relay-secret-input"
+                        value={relaySecretDraft}
+                        onChange={(e) => setRelaySecretDraft(e.target.value)}
+                        placeholder={
+                          transportRelay?.has_ticket_secret
+                            ? "已配置准入密钥（输入以更新）"
+                            : "可选：中继准入密钥"
+                        }
+                        aria-label="中继准入密钥"
+                        className="h-7 w-44 rounded-md border border-line-strong bg-elev px-2.5 font-mono text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={relayBusy}
+                        data-testid="transport-relay-save-btn"
+                        onClick={() =>
+                          void handleSaveRelayConfig({
+                            relay_url: effectiveRelayUrl.trim() || null,
+                            ...(relaySecretDraft.trim()
+                              ? { ticket_secret: relaySecretDraft.trim() }
+                              : {}),
+                          })
+                        }
+                        className="h-7 shrink-0 rounded-md border border-line-strong bg-elev px-2.5 text-2xs font-medium text-ink hover:bg-tile-hover disabled:opacity-40"
+                      >
+                        保存
+                      </button>
+                      {transportRelay?.has_ticket_secret && (
+                        <button
+                          type="button"
+                          disabled={relayBusy}
+                          data-testid="transport-relay-secret-clear-btn"
+                          onClick={() => void handleSaveRelayConfig({ ticket_secret: null })}
+                          className="h-7 shrink-0 rounded-md px-2 text-2xs text-ink-muted hover:bg-danger-soft hover:text-danger disabled:opacity-40"
+                        >
+                          清除密钥
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 px-3.5 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        data-testid="transport-pairing-label-input"
+                        value={pairingLabelDraft}
+                        onChange={(e) => setPairingLabelDraft(e.target.value)}
+                        placeholder="新设备名称（例如：随身笔记本）"
+                        aria-label="新设备名称"
+                        className="h-7 min-w-[180px] flex-1 rounded-md border border-line-strong bg-elev px-2.5 text-xs text-ink placeholder:text-ink-faint focus:border-ink-muted focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={pairingBusy}
+                        data-testid="transport-pairing-create-btn"
+                        onClick={() => void handleCreatePairingLink()}
+                        className="cfx-tactile-primary h-7 shrink-0 rounded-md bg-accent px-3 text-2xs font-semibold text-on-accent hover:bg-accent-deep disabled:opacity-40"
+                      >
+                        {pairingBusy ? "生成中..." : "生成一次性配对链接"}
+                      </button>
+                    </div>
+                    {latestPairing && (
+                      <div
+                        data-testid="transport-pairing-output"
+                        className="flex items-center gap-2 rounded-lg bg-tile px-2.5 py-2"
+                      >
+                        <code
+                          data-testid="transport-pairing-url"
+                          className="min-w-0 flex-1 overflow-x-auto overscroll-contain whitespace-nowrap font-mono text-2xs text-ink"
+                        >
+                          {latestPairing.pairing_url}
+                        </code>
+                        <button
+                          type="button"
+                          data-testid="transport-pairing-copy-btn"
+                          onClick={() => void handleCopyPairingUrl(latestPairing.pairing_url)}
+                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line-strong bg-elev px-2 text-2xs font-medium text-ink hover:bg-tile-hover"
+                        >
+                          {pairingCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                          <span>{pairingCopied ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                    )}
+                    {transportDevices.length > 0 && (
+                      <div className="divide-y divide-line rounded-lg bg-tile">
+                        {transportDevices.map((dev) => (
+                          <div
+                            key={dev.device_id}
+                            data-testid="transport-paired-device-row"
+                            className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-2xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-ink">{dev.label}</div>
+                              <div className="truncate font-mono text-ink-faint">
+                                {dev.fingerprint}
+                              </div>
+                            </div>
+                            {dev.revoked_at ? (
+                              <span
+                                data-testid="transport-device-revoked-badge"
+                                className="rounded-full bg-danger-soft px-2 py-0.5 text-danger"
+                              >
+                                已吊销
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={revokingDeviceId === dev.device_id}
+                                data-testid="transport-device-revoke-btn"
+                                onClick={() => void handleRevokeDevice(dev.device_id)}
+                                className="h-6 shrink-0 rounded-md px-2 text-2xs text-ink-muted hover:bg-danger-soft hover:text-danger disabled:opacity-40"
+                              >
+                                吊销
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 

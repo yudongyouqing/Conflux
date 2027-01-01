@@ -54,6 +54,8 @@ import { registerPluginRoutes } from "./routes/plugins.js";
 import { registerToolRoutes } from "./routes/tools.js";
 import { registerAppearanceRoutes } from "./routes/appearance.js";
 import { registerUiResearchRoutes } from "./routes/ui-research.js";
+import { registerTransportRoutes } from "./routes/transport.js";
+import { TransportManager, type TransportManagerOptions } from "../core/transport/manager.js";
 import {
   createToolRegistry,
   getToolRegistry,
@@ -94,6 +96,10 @@ export interface HttpServerOptions {
   extensionHostOptions?: {
     autoSync?: boolean;
     crashBackoffMs?: number;
+  };
+  /** Optional transport / E2EE relay overrides (useful in tests or custom enterprise auth). */
+  transportOptions?: Partial<Pick<TransportManagerOptions, "identityProvider" | "onSignal">> & {
+    autoStart?: boolean;
   };
   /** When true (CLI serve / daemon mode), acquire daemon.lock and publish runtime.json. */
   publishRuntime?: boolean;
@@ -264,11 +270,112 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   (app as FastifyInstance & { confluxFederation?: FederationAggregator }).confluxFederation =
     federation;
 
+  const ALLOWED_RELAY_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+  const ALLOWED_RELAY_HEADERS = new Set(["content-type", "accept", "x-session-id"]);
+  const isRelayRpcRouteAllowed = (method: string, rawPath: string): boolean => {
+    const pathname = rawPath.split("?")[0] ?? "";
+    if (!pathname.startsWith("/") || pathname.startsWith("//")) return false;
+    // Block infinite SSE streams (app.inject would hang forever and leak timers).
+    if (pathname === "/live/events" || pathname === "/api/federation/events") return false;
+    // Block host-local administration, settings, MCP stdio/http, and prewarm routes.
+    if (
+      pathname.startsWith("/system/") ||
+      pathname === "/settings" ||
+      pathname.startsWith("/settings/") ||
+      pathname === "/mcp" ||
+      pathname.startsWith("/mcp/") ||
+      pathname === "/runtime/prewarm" ||
+      pathname.startsWith("/federation/settings") ||
+      pathname === "/federation/rescan" ||
+      pathname === "/federation/test"
+    ) {
+      return false;
+    }
+    // Block remote mutations on host plugins, tool policies/approvals, skills, and appearance media.
+    if (method !== "GET") {
+      if (
+        pathname.startsWith("/plugins/") ||
+        pathname.startsWith("/tools/") ||
+        pathname.startsWith("/skills/") ||
+        pathname.startsWith("/appearance/")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const transport = new TransportManager({
+    dataDir: config.dataDir,
+    ...(opts.transportOptions?.identityProvider
+      ? { identityProvider: opts.transportOptions.identityProvider }
+      : {}),
+    ...(opts.transportOptions?.onSignal ? { onSignal: opts.transportOptions.onSignal } : {}),
+    onRpcRequest: async (rpc) => {
+      const method = (rpc.method || "GET").toUpperCase();
+      if (!ALLOWED_RELAY_METHODS.has(method)) {
+        return {
+          status: 405,
+          body: { code: "BAD_REQUEST", message: `method not allowed over relay: ${method}` },
+        };
+      }
+      const urlPath = typeof rpc.path === "string" ? rpc.path : "";
+      if (!urlPath.startsWith("/") || urlPath.startsWith("//")) {
+        return {
+          status: 400,
+          body: { code: "BAD_REQUEST", message: "invalid relay rpc path" },
+        };
+      }
+      if (!isRelayRpcRouteAllowed(method, urlPath)) {
+        return {
+          status: 403,
+          body: { code: "FORBIDDEN", message: `route not permitted over remote transport: ${method} ${urlPath}` },
+        };
+      }
+      const safeHeaders: Record<string, string> = {};
+      if (rpc.headers && typeof rpc.headers === "object") {
+        for (const [k, v] of Object.entries(rpc.headers)) {
+          if (typeof v !== "string") continue;
+          const lower = k.toLowerCase();
+          if (!ALLOWED_RELAY_HEADERS.has(lower)) continue;
+          safeHeaders[lower] = v;
+        }
+      }
+      // Always set transport provenance header AFTER copying client headers.
+      safeHeaders["x-conflux-transport"] = "relay-e2ee";
+      let timeoutHandle: NodeJS.Timeout | null = null;
+      const injectPromise = app.inject({
+        method: method as "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+        url: urlPath,
+        // Use a non-loopback RFC 5737 address so loopback-only host admin routes
+        // remain strictly unreachable from remote paired devices.
+        remoteAddress: "198.51.100.1",
+        headers: safeHeaders,
+        ...(rpc.body !== undefined ? { payload: rpc.body as string | object } : {}),
+      });
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error("relay rpc inject timeout")), 30_000);
+        timeoutHandle.unref();
+      });
+      const injected = await Promise.race([injectPromise, timeoutPromise]).finally(() => {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      });
+      let parsedBody: unknown = injected.body;
+      try {
+        parsedBody = injected.json();
+      } catch {
+        /* non-JSON body */
+      }
+      return { status: injected.statusCode, body: parsedBody };
+    },
+  });
+  (app as FastifyInstance & { confluxTransport?: TransportManager }).confluxTransport = transport;
+
   let resourcesClosed = false;
   const sessionLeases = new SessionLeaseRegistry();
   const closeResources = async () => {
     if (resourcesClosed) return;
     resourcesClosed = true;
+    transport.dispose();
     sessionLeases.dispose();
     await extensionHost.dispose();
     federation.stop();
@@ -364,6 +471,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
         extensionHost,
         extensionHostAutoSync: Boolean(opts.extensionHostOptions?.autoSync),
         pluginSecrets,
+        transport,
       }),
   });
   registerThreadRoutes(app, ctx, opts.skillsHomeDir ? { homeDir: opts.skillsHomeDir } : {});
@@ -398,6 +506,7 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   registerToolRoutes(app, ctx, { toolRegistry });
   registerAppearanceRoutes(app, ctx);
   registerUiResearchRoutes(app, ctx);
+  registerTransportRoutes(app, ctx, transport);
   const routes_ms = phaseMillis(phaseStartedAt);
   phaseStartedAt = performance.now();
 
@@ -441,6 +550,9 @@ export async function startHttpServer(opts: HttpServerOptions = {}): Promise<Fas
   }
   if (opts.federationOptions?.enabled) {
     federation.start();
+  }
+  if (opts.transportOptions?.autoStart !== false) {
+    transport.startIfConfigured();
   }
   if (discovery.opts.enabled) {
     void probeLocalClisAsync(db);

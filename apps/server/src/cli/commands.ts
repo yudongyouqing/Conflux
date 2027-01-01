@@ -15,6 +15,7 @@ import {
 } from "../core/daemon.js";
 import { startHttpServer } from "../http/server.js";
 import { startMcpServer } from "../mcp/server.js";
+import { startRelayServer } from "../core/transport/relay-server.js";
 import { createProject, listProjects } from "../core/projects.js";
 import { isValidRuntime, listThreads } from "../core/threads/store.js";
 import { parseMicaPaneId } from "../core/mica/pane-id.js";
@@ -169,6 +170,90 @@ export function buildCli(_argv?: string[]): Command {
     .action(() => {
       const status = uninstallDaemonAutostart();
       process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    });
+
+  const relayCmd = program
+    .command("relay")
+    .description("Run a stateless zero-knowledge E2EE relay server for cross-network access");
+  relayCmd
+    .command("serve")
+    .description("Start the stateless E2EE relay WebSocket server")
+    .option("-H, --host <host>", "Bind host", process.env.CONFLUX_RELAY_HOST || "0.0.0.0")
+    .option("-p, --port <port>", "Bind port", process.env.CONFLUX_RELAY_PORT || "8787")
+    .option("--secret <secret>", "Optional HMAC admission ticket secret", process.env.CONFLUX_RELAY_SECRET)
+    .action(async (cmdOpts: { host: string; port: string; secret?: string }) => {
+      const port = Number(cmdOpts.port);
+      const relay = await startRelayServer({
+        host: cmdOpts.host,
+        port: Number.isFinite(port) ? port : 8787,
+        ticketSecret: cmdOpts.secret?.trim() || null,
+      });
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: true,
+            service: "conflux-relay",
+            host: relay.host,
+            port: relay.port,
+            ws_url: relay.wsUrl,
+            http_url: relay.httpUrl,
+            ticket_required: Boolean(cmdOpts.secret?.trim()),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      const shutdown = async () => {
+        await relay.close();
+        process.exit(0);
+      };
+      process.once("SIGINT", () => void shutdown());
+      process.once("SIGTERM", () => void shutdown());
+    });
+
+  program
+    .command("pair")
+    .description("Generate a single-use short-lived E2EE pairing link (#fragment carries keys/token)")
+    .option("--relay <url>", "Override relay server URL")
+    .option("--label <name>", "Friendly label for the pairing device")
+    .option("--ttl <seconds>", "Token expiry in seconds", "300")
+    .action(async (cmdOpts: { relay?: string; label?: string; ttl?: string }) => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const ttlSec = cmdOpts.ttl ? Number(cmdOpts.ttl) : 300;
+      const status = await getDaemonStatus(cfg.dataDir);
+      if (status.running && status.runtime?.base_url) {
+        const res = await fetch(`${status.runtime.base_url}/system/transport/pairing`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(cmdOpts.relay ? { relay_url: cmdOpts.relay } : {}),
+            ...(cmdOpts.label ? { label: cmdOpts.label } : {}),
+            ttl_sec: Number.isFinite(ttlSec) ? ttlSec : 300,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        const raw = await res.text();
+        let body: unknown = { ok: res.ok, status: res.status, message: raw };
+        try {
+          body = JSON.parse(raw);
+        } catch { /* non-JSON body */ }
+        process.stdout.write(`${JSON.stringify(body, null, 2)}\n`);
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      process.stderr.write(
+        `${JSON.stringify(
+          {
+            ok: false,
+            code: "PEER_OFFLINE",
+            message: "后台守护进程未运行，无法签发在线配对凭证。请先执行 conflux daemon start。",
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      process.exitCode = 1;
     });
 
   program
