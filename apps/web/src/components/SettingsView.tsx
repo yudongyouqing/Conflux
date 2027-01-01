@@ -39,6 +39,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api, apiUrl } from "../api";
 import {
   useBackdropMedia,
+  useDaemonStatus,
   useDiscoveredProjects,
   useFederationNodes,
   useMicaStatus,
@@ -46,6 +47,11 @@ import {
   useSettings,
   useTakeoverSettings,
 } from "../hooks";
+import {
+  hasNativeDirectoryPicker,
+  pickNativeDirectory,
+  syncNativeDesktopTheme,
+} from "../desktop-bridge";
 import {
   APPEARANCE_CHANGED_EVENT,
   BUILTIN_THEMES,
@@ -701,10 +707,7 @@ export function SettingsView({
     );
   }, [projectCandidates, projectSearch]);
 
-  const hasNativePicker = Boolean(
-    typeof window !== "undefined" &&
-      (window.confluxDesktop?.pickProjectDirectory || window.confluxDesktop?.pickDirectory),
-  );
+  const hasNativePicker = hasNativeDirectoryPicker();
 
   const handleToggleProjectPin = async (candidate: DiscoveredProjectCandidate) => {
     const key = normalizePath(candidate.root_path);
@@ -759,10 +762,7 @@ export function SettingsView({
   };
 
   const handlePickNativeDir = async () => {
-    const picker =
-      window.confluxDesktop?.pickProjectDirectory ?? window.confluxDesktop?.pickDirectory;
-    if (!picker) return;
-    const picked = await picker();
+    const picked = await pickNativeDirectory();
     if (picked) {
       setCustomDirPath(picked);
       await handleAddCustomProject(picked);
@@ -892,6 +892,23 @@ export function SettingsView({
       surfaceOperationalError(err);
     } finally {
       setProbing(false);
+    }
+  };
+
+  const daemonStatusQuery = useDaemonStatus();
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const handleToggleDaemonAutostart = async (enabled: boolean) => {
+    setAutostartBusy(true);
+    setNotice(null);
+    setErrorNotice(null);
+    try {
+      const res = await api.setDaemonAutostart(enabled);
+      void qc.invalidateQueries({ queryKey: ["system-daemon-status"] });
+      setNotice(res.autostart.enabled ? "已开启后台服务登录自启" : "已关闭后台服务登录自启");
+    } catch (err) {
+      surfaceOperationalError(err);
+    } finally {
+      setAutostartBusy(false);
     }
   };
 
@@ -1090,7 +1107,7 @@ export function SettingsView({
       qc.clear();
       onResetThemeSafeMode?.();
       try {
-        window.confluxDesktop?.setNativeTheme?.("dark", "#09090b");
+        syncNativeDesktopTheme("dark", "#09090b");
       } catch { /* ignore */ }
       if (res.failed_paths && res.failed_paths.length > 0) {
         setResetAllFailedPaths(res.failed_paths);
@@ -2476,6 +2493,57 @@ export function SettingsView({
                   <RefreshCw className="h-3 w-3" />
                   <span>扫描节点</span>
                 </button>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-ink">本地后台服务（Daemon）</div>
+                <div
+                  data-testid="daemon-status-panel"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-paper px-3.5 py-3"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 text-xs font-medium text-ink">
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          daemonStatusQuery.data?.running ? "bg-success" : "bg-neutral"
+                        }`}
+                      />
+                      <span>
+                        {daemonStatusQuery.data?.running
+                          ? `运行中（PID ${daemonStatusQuery.data.runtime?.pid ?? "-"} · 端口 ${daemonStatusQuery.data.runtime?.port ?? networkQuery.data?.port ?? 9527}）`
+                          : daemonStatusQuery.isLoading
+                            ? "检测中..."
+                            : "已连接本地服务"}
+                      </span>
+                    </div>
+                    {daemonStatusQuery.data?.runtime_path && (
+                      <div
+                        data-testid="daemon-runtime-path"
+                        className="truncate font-mono text-2xs text-ink-faint"
+                        title={daemonStatusQuery.data.runtime_path}
+                      >
+                        {daemonStatusQuery.data.runtime_path}
+                      </div>
+                    )}
+                  </div>
+                  {daemonStatusQuery.data?.autostart?.supported && (
+                    <button
+                      type="button"
+                      disabled={autostartBusy}
+                      data-testid="daemon-autostart-toggle"
+                      onClick={() =>
+                        void handleToggleDaemonAutostart(!daemonStatusQuery.data?.autostart?.enabled)
+                      }
+                      className={`inline-flex h-7 shrink-0 items-center rounded-md border px-2.5 text-2xs font-medium transition-colors disabled:opacity-50 ${
+                        daemonStatusQuery.data.autostart.enabled
+                          ? "border-line-strong bg-elev text-ink-muted hover:bg-tile-hover hover:text-ink"
+                          : "border-accent/50 bg-accent-soft text-accent hover:bg-accent/15"
+                      }`}
+                    >
+                      {daemonStatusQuery.data.autostart.enabled ? "关闭登录自启" : "开启登录自启"}
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-2">

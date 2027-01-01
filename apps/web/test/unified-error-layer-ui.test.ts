@@ -170,7 +170,7 @@ describe("Unified Web Error Layer & Presenter (#705)", () => {
     fireEvent.click(view.getByTestId("app-error-modal-retry"));
     await waitFor(() => {
       assert.equal(retryCount, 1);
-      assert.equal(view.queryByTestId("app-error-modal"), null);
+      assert.equal(view.queryByTestId("app-error-modal") === null, true);
     });
   });
 

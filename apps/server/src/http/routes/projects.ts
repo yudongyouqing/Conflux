@@ -78,7 +78,14 @@ export function registerProjectRoutes(
   let discoveredProjectsCache: { at: number; projects: DiscoveredProjectCandidate[] } | null = null;
 
   app.get("/healthz", async (_req, reply) =>
-    reply.send({ ok: true, service: "conflux", version: APP_VERSION, schema: "v2" }),
+    reply.send({
+      ok: true,
+      service: "conflux",
+      version: APP_VERSION,
+      schema: "v2",
+      pid: process.pid,
+      port: ctx.port,
+    }),
   );
 
   app.get("/workspace/tree", async (req, reply) => {

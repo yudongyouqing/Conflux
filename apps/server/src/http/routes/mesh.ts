@@ -26,6 +26,15 @@ import {
   getSharedTailscaleServeCapability,
   getTailscaleServeStatus,
 } from "../../core/tailscale/serve.js";
+import {
+  daemonLockPath,
+  getDaemonAutostartStatus,
+  installDaemonAutostart,
+  readRuntimeInfo,
+  runtimeInfoPath,
+  uninstallDaemonAutostart,
+} from "../../core/daemon.js";
+import { APP_VERSION } from "../../version.js";
 import { decorateTailnetPeer } from "../../core/federation/peer-prober.js";
 import { getFederationAggregator } from "../../core/federation/registry.js";
 import { rejectNonLoopback } from "../loopback-guard.js";
@@ -39,15 +48,80 @@ import {
 export function registerMeshRoutes(
   app: FastifyInstance,
   ctx: ServerContext,
-  opts: { tailscaleDetector?: TailscaleDetector } = {},
+  opts: {
+    tailscaleDetector?: TailscaleDetector;
+    host?: string;
+    startedAtIso?: string;
+    onGracefulShutdown?: () => void;
+  } = {},
 ): void {
-  const { db, sendHttpError, write, port } = ctx;
+  const { db, sendHttpError, write } = ctx;
   const tailscaleDetector = opts.tailscaleDetector ?? getSharedTailscaleDetector();
+  const startedAtIso = opts.startedAtIso ?? new Date().toISOString();
+  const bindHost = opts.host ?? "127.0.0.1";
 
   const NETWORK_INFO_TTL_MS = 10_000;
   let cachedLocalNet: { value: ReturnType<typeof detectLocalNetworkInfo>; expiresAt: number } | null = null;
 
+  app.get("/system/daemon/status", async (_req, reply) => {
+    const published = readRuntimeInfo(ctx.dataDir);
+    const livePort = ctx.port;
+    const runtime = published ?? {
+      pid: process.pid,
+      version: APP_VERSION,
+      host: bindHost,
+      port: livePort,
+      base_url: `http://127.0.0.1:${livePort}`,
+      mcp_http_url: `http://127.0.0.1:${livePort}/mcp`,
+      data_dir: ctx.dataDir,
+      started_at: startedAtIso,
+    };
+    const startedMs = Date.parse(runtime.started_at);
+    return reply.send({
+      running: true,
+      stale_cleaned: false,
+      runtime_path: runtimeInfoPath(ctx.dataDir),
+      lock_path: daemonLockPath(ctx.dataDir),
+      runtime,
+      uptime_ms: Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0,
+      autostart: getDaemonAutostartStatus(),
+    });
+  });
+
+  app.post<{ Body: { enabled?: boolean } }>("/system/daemon/autostart", async (req, reply) => {
+    const denied = rejectNonLoopback(req, reply, "后台自启设置仅允许本机操作");
+    if (denied) return denied;
+    if (typeof req.body?.enabled !== "boolean") {
+      return sendHttpError(reply, 400, "enabled (boolean) is required");
+    }
+    const autostart = req.body.enabled
+      ? installDaemonAutostart({
+          dataDir: ctx.dataDir,
+          host: bindHost,
+          port: ctx.port,
+        })
+      : uninstallDaemonAutostart();
+    return reply.send({ ok: true, autostart });
+  });
+
+  app.post<{ Body: { pid?: number } }>("/system/daemon/shutdown", async (req, reply) => {
+    const denied = rejectNonLoopback(req, reply, "停止后台服务仅允许本机操作");
+    if (denied) return denied;
+    const requestedPid = req.body?.pid;
+    if (requestedPid !== undefined && requestedPid !== process.pid) {
+      return sendHttpError(reply, 409, `PID 不匹配（请求 ${requestedPid}，当前 ${process.pid}）`);
+    }
+    reply.send({ ok: true, stopping: true, pid: process.pid });
+    if (opts.onGracefulShutdown) {
+      setTimeout(() => {
+        opts.onGracefulShutdown?.();
+      }, 20);
+    }
+    return reply;
+  });
+
   app.get<{ Querystring: { refresh?: string } }>("/system/network", async (req, reply) => {
+    const port = ctx.port;
     const refresh = req.query.refresh === "1" || req.query.refresh === "true";
     const now = Date.now();
     if (refresh || !cachedLocalNet || now >= cachedLocalNet.expiresAt) {
@@ -84,8 +158,8 @@ export function registerMeshRoutes(
       return sendHttpError(reply, 400, "enabled (boolean) is required");
     }
     const result = req.body.enabled
-      ? await enableTailscaleServe(port)
-      : await disableTailscaleServe(port);
+      ? await enableTailscaleServe(ctx.port)
+      : await disableTailscaleServe(ctx.port);
     return reply.send(result);
   });
 

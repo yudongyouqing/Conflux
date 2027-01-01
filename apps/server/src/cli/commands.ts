@@ -4,6 +4,15 @@ import { readFileSync } from "node:fs";
 import { APP_VERSION } from "../version.js";
 import { resolveConfig, resolveHttpHost, resolveHttpPort, type Scope } from "../config.js";
 import { closeDb, openDb } from "../core/db.js";
+import {
+  getDaemonAutostartStatus,
+  getDaemonStatus,
+  installDaemonAutostart,
+  restartDaemon,
+  startDaemonBackground,
+  stopDaemon,
+  uninstallDaemonAutostart,
+} from "../core/daemon.js";
 import { startHttpServer } from "../http/server.js";
 import { startMcpServer } from "../mcp/server.js";
 import { createProject, listProjects } from "../core/projects.js";
@@ -58,6 +67,10 @@ export function buildCli(_argv?: string[]): Command {
         port: resolveHttpPort(port),
         scope: g.scope,
         overrideDataDir: g.dataDir,
+        publishRuntime: true,
+        onGracefulShutdown: () => {
+          process.exit(0);
+        },
         discoveryOptions: { enabled: true, enableMicaAutoMatch: true, enableProcessProbe: true },
         federationOptions: { enabled: true, useTailscaleDetector: true },
         extensionHostOptions: { autoSync: true },
@@ -68,6 +81,94 @@ export function buildCli(_argv?: string[]): Command {
       };
       process.once("SIGINT", () => void shutdown());
       process.once("SIGTERM", () => void shutdown());
+    });
+
+  const daemonCmd = program
+    .command("daemon")
+    .description("Manage the standalone persistent Conflux background daemon");
+  daemonCmd
+    .command("start")
+    .description("Start the background daemon (idempotent if already running)")
+    .option("-H, --host <host>", "Bind host")
+    .option("-p, --port <port>", "Bind port")
+    .action(async (cmdOpts: { host?: string; port?: string }) => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const port = cmdOpts.port ? Number(cmdOpts.port) : undefined;
+      const result = await startDaemonBackground({
+        dataDir: cfg.dataDir,
+        scope: g.scope ?? "global",
+        host: resolveHttpHost(cmdOpts.host),
+        port: resolveHttpPort(port),
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    });
+  daemonCmd
+    .command("stop")
+    .description("Gracefully stop the running background daemon")
+    .action(async () => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const result = await stopDaemon(cfg.dataDir);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    });
+  daemonCmd
+    .command("status")
+    .description("Inspect running background daemon status and runtime.json")
+    .action(async () => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const result = await getDaemonStatus(cfg.dataDir);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    });
+  daemonCmd
+    .command("restart")
+    .description("Restart the background daemon cleanly")
+    .option("-H, --host <host>", "Bind host")
+    .option("-p, --port <port>", "Bind port")
+    .action(async (cmdOpts: { host?: string; port?: string }) => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const port = cmdOpts.port ? Number(cmdOpts.port) : undefined;
+      const result = await restartDaemon({
+        dataDir: cfg.dataDir,
+        scope: g.scope ?? "global",
+        host: resolveHttpHost(cmdOpts.host),
+        port: resolveHttpPort(port),
+      });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    });
+  const autostartCmd = daemonCmd
+    .command("autostart")
+    .description("Manage OS login autostart for the background daemon");
+  autostartCmd
+    .command("status")
+    .description("Show OS autostart status")
+    .action(() => {
+      process.stdout.write(`${JSON.stringify(getDaemonAutostartStatus(), null, 2)}\n`);
+    });
+  autostartCmd
+    .command("enable")
+    .description("Install user-level OS login autostart")
+    .option("-H, --host <host>", "Bind host")
+    .option("-p, --port <port>", "Bind port")
+    .action((cmdOpts: { host?: string; port?: string }) => {
+      const g = program.opts<GlobalOpts>();
+      const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+      const port = cmdOpts.port ? Number(cmdOpts.port) : undefined;
+      const status = installDaemonAutostart({
+        dataDir: cfg.dataDir,
+        host: resolveHttpHost(cmdOpts.host),
+        port: resolveHttpPort(port),
+      });
+      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    });
+  autostartCmd
+    .command("disable")
+    .description("Remove user-level OS login autostart")
+    .action(() => {
+      const status = uninstallDaemonAutostart();
+      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
     });
 
   program

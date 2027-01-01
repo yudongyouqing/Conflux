@@ -111,6 +111,15 @@ export function useNetworkInfo() {
   });
 }
 
+export function useDaemonStatus(enabled = true) {
+  return useQuery({
+    queryKey: ["system-daemon-status"],
+    queryFn: () => api.getDaemonStatus(),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
 export function useMeshCalls(status: "active" | "history" | "all" = "all", enabled = true) {
   const refetchInterval = useAdaptiveRefetchInterval(30_000, 5_000);
   return useQuery({

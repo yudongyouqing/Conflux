@@ -28,6 +28,7 @@ import type {
   RuntimeId,
 } from "@conflux/shared";
 import { api } from "./api";
+import { desktopDragRegionProps } from "./desktop-bridge";
 import { ErrorPresenter, pushErrorToast } from "./errors";
 import {
   isVisibleInMachineWorkspace,
@@ -1494,7 +1495,7 @@ export default function App() {
     <>
       <div
         data-testid="workspace-top-tabstrip"
-        data-tauri-drag-region={isMacDesktop ? "" : undefined}
+        {...desktopDragRegionProps(isMacDesktop)}
         className="session-header-info flex min-w-0 flex-1 items-center gap-x-3 gap-y-1"
       >
         {headerRenaming && activeThread && !activeIsRemote ? (

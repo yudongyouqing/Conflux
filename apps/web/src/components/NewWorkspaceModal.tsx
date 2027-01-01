@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ModalShell } from "./ModalShell";
+import { hasNativeDirectoryPicker, pickNativeDirectory } from "../desktop-bridge";
 import {
   joinModelEffort,
   type AgentThread,
@@ -169,10 +170,7 @@ export function NewWorkspaceModal({
   const supportsAgentPick = runtime === "claude" || runtime === "antigravity";
 
   const handlePickNativeDir = async () => {
-    const picker =
-      window.confluxDesktop?.pickProjectDirectory ?? window.confluxDesktop?.pickDirectory;
-    if (!picker) return;
-    const picked = await picker();
+    const picked = await pickNativeDirectory();
     if (picked) setWorkdir(picked);
   };
 
@@ -262,11 +260,7 @@ export function NewWorkspaceModal({
     }
   };
 
-  const hasNativePicker = Boolean(
-    !remoteTarget &&
-      typeof window !== "undefined" &&
-      (window.confluxDesktop?.pickProjectDirectory || window.confluxDesktop?.pickDirectory),
-  );
+  const hasNativePicker = Boolean(!remoteTarget && hasNativeDirectoryPicker());
 
   return (
     <ModalShell

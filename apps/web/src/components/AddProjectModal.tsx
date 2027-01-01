@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { Project, RuntimeId } from "@conflux/shared";
 import { ArrowRight, Check, Folder, FolderOpen, Plus, Search, X } from "lucide-react";
 import { api } from "../api";
+import { hasNativeDirectoryPicker, pickNativeDirectory } from "../desktop-bridge";
 import { useDiscoveredProjects } from "../hooks";
 import { ModalShell } from "./ModalShell";
 
@@ -84,10 +85,7 @@ export function AddProjectModal({
     );
   }, [candidates, filterQuery]);
 
-  const hasNativePicker = Boolean(
-    typeof window !== "undefined" &&
-      (window.confluxDesktop?.pickProjectDirectory || window.confluxDesktop?.pickDirectory),
-  );
+  const hasNativePicker = hasNativeDirectoryPicker();
 
   const handleAddPath = async (rawPath?: string) => {
     const trimmed = (rawPath ?? customPath).trim().replace(/[\\/]+$/, "");
@@ -124,10 +122,7 @@ export function AddProjectModal({
   };
 
   const handlePickNative = async () => {
-    const picker =
-      window.confluxDesktop?.pickProjectDirectory ?? window.confluxDesktop?.pickDirectory;
-    if (!picker) return;
-    const picked = await picker();
+    const picked = await pickNativeDirectory();
     if (picked) {
       setCustomPath(picked);
       await handleAddPath(picked);

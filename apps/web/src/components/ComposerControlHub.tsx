@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { hasNativeDirectoryPicker, pickNativeDirectory } from "../desktop-bridge";
 import type {
   AgentThread,
   CodexAppSummary,
@@ -1437,17 +1438,13 @@ export function ComposerControlHub({
           <div className="mt-2.5 space-y-2.5 text-2xs" data-testid="hub-dirs-panel">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-ink">附加工作目录 ({extraDirs.length})</span>
-              {typeof window !== "undefined" &&
-                Boolean(window.confluxDesktop?.pickDirectory || window.confluxDesktop?.pickProjectDirectory) && (
+              {hasNativeDirectoryPicker() && (
                   <button
                     type="button"
                     data-testid="hub-dirs-pick-btn"
                     disabled={busy !== null}
                     onClick={() => {
-                      const picker =
-                        window.confluxDesktop?.pickDirectory ?? window.confluxDesktop?.pickProjectDirectory;
-                      if (!picker) return;
-                      void picker().then((picked) => {
+                      void pickNativeDirectory().then((picked) => {
                         if (picked) addExtraDir(picked);
                       });
                     }}

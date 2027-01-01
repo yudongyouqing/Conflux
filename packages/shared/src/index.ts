@@ -7,6 +7,7 @@ import type { AppErrorPayload, TailscaleServePortMismatch } from "./errors.js";
 
 export * from "./ui-research.js";
 export * from "./errors.js";
+export * from "./daemon.js";
 
 export type RuntimeId = "claude" | "codex" | "antigravity" | "acp";
 
