@@ -17,10 +17,14 @@ import {
   type CodexModelProvidersResponse,
   type ContextEntry,
   type ContextKind,
+  type ConnectPairedPeerRequest,
+  type ConnectPairedPeerResponse,
   type DaemonAutostartStatus,
   type DaemonStatusResponse,
   type PairedDeviceRecord,
   type PairingTokenResponse,
+  type TransportPathProbeResponse,
+  type TransportPathProbeTarget,
   type TransportStatusSnapshot,
   type DeploySkillRequest,
   type DiscoveredProjectCandidate,
@@ -1335,4 +1339,14 @@ export const api = {
       `/system/transport/devices/${encodeURIComponent(deviceId)}/revoke`,
       { method: "POST" },
     ),
+  probeTransportPaths: (targets?: TransportPathProbeTarget[]) =>
+    request<TransportPathProbeResponse>("/system/transport/paths/probe", {
+      method: "POST",
+      body: JSON.stringify(targets ? { targets } : {}),
+    }),
+  connectPairedPeer: (body: ConnectPairedPeerRequest) =>
+    request<ConnectPairedPeerResponse>("/system/transport/peers/connect", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

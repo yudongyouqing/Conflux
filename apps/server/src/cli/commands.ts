@@ -211,9 +211,9 @@ export function buildCli(_argv?: string[]): Command {
       process.once("SIGTERM", () => void shutdown());
     });
 
-  program
+  const pairCmd = program
     .command("pair")
-    .description("Generate a single-use short-lived E2EE pairing link (#fragment carries keys/token)")
+    .description("Generate or consume single-use E2EE pairing links (#fragment carries keys/token)")
     .option("--relay <url>", "Override relay server URL")
     .option("--label <name>", "Friendly label for the pairing device")
     .option("--ttl <seconds>", "Token expiry in seconds", "300")
@@ -255,6 +255,56 @@ export function buildCli(_argv?: string[]): Command {
       );
       process.exitCode = 1;
     });
+
+  pairCmd
+    .command("connect <pairingUrl>")
+    .description("Connect to a remote host using its #fragment pairing link (direct -> P2P -> E2EE relay)")
+    .option("--label <name>", "Friendly label for the remote host")
+    .option("--direct <url>", "Optional LAN/private direct endpoint candidate (repeatable)", (v, prev: string[]) => [...prev, v], [] as string[])
+    .option("--secret <secret>", "Optional relay admission ticket secret")
+    .action(
+      async (
+        pairingUrl: string,
+        cmdOpts: { label?: string; direct?: string[]; secret?: string },
+      ) => {
+        const g = program.opts<GlobalOpts>();
+        const cfg = resolveConfig(g.scope ?? "global", g.dataDir);
+        const status = await getDaemonStatus(cfg.dataDir);
+        if (!status.running || !status.runtime?.base_url) {
+          process.stderr.write(
+            `${JSON.stringify(
+              {
+                ok: false,
+                code: "PEER_OFFLINE",
+                message: "本地后台守护进程未运行，请先执行 conflux daemon start。",
+              },
+              null,
+              2,
+            )}\n`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+        const res = await fetch(`${status.runtime.base_url}/system/transport/peers/connect`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pairing_url: pairingUrl,
+            ...(cmdOpts.label ? { label: cmdOpts.label } : {}),
+            ...(cmdOpts.direct?.length ? { direct_endpoints: cmdOpts.direct } : {}),
+            ...(cmdOpts.secret ? { ticket_secret: cmdOpts.secret } : {}),
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const raw = await res.text();
+        let body: unknown = { ok: res.ok, status: res.status, message: raw };
+        try {
+          body = JSON.parse(raw);
+        } catch { /* non-JSON body */ }
+        process.stdout.write(`${JSON.stringify(body, null, 2)}\n`);
+        if (!res.ok) process.exitCode = 1;
+      },
+    );
 
   program
     .command("mcp")

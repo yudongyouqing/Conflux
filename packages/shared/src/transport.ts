@@ -41,13 +41,78 @@ export interface RelayConfigSummary {
   has_ticket_secret: boolean;
 }
 
+export interface P2pIceCandidate {
+  ip: string;
+  port: number;
+  type: "host" | "srflx";
+  priority: number;
+}
+
+export type P2pSignalMessage =
+  | {
+      action: "candidate_offer";
+      offer_id: string;
+      candidates: P2pIceCandidate[];
+      punch_token: string;
+      p2p_key: string;
+    }
+  | {
+      action: "candidate_answer";
+      offer_id: string;
+      accepted: boolean;
+      candidates: P2pIceCandidate[];
+      punch_token?: string;
+      reason?: string;
+    };
+
+export interface TransportPathCandidate {
+  kind: TransportPathKind;
+  endpoint: string;
+  priority: number;
+  source?: "lan" | "tailnet" | "manual" | "ice" | "relay";
+}
+
 export interface TransportPathTelemetry {
   peer_id: string;
+  peer_label?: string | null;
   path_kind: TransportPathKind;
   rtt_ms: number | null;
   endpoint: string | null;
   switched_at: string;
   switch_reason: string;
+  degraded_from?: TransportPathKind | null;
+  candidates_tried?: number;
+}
+
+export interface TransportPathProbeTarget {
+  peer_id: string;
+  peer_label?: string;
+  direct_endpoints?: string[];
+  relay_available?: boolean;
+}
+
+export interface TransportPathProbeResponse {
+  paths: TransportPathTelemetry[];
+}
+
+export interface ConnectPairedPeerRequest {
+  pairing_url: string;
+  label?: string;
+  direct_endpoints?: string[];
+  ticket_secret?: string | null;
+  enable_p2p?: boolean;
+}
+
+export interface ConnectPairedPeerResponse {
+  ok: boolean;
+  peer_id: string;
+  telemetry: TransportPathTelemetry;
+  health: {
+    status: number;
+    body: unknown;
+    path_kind: TransportPathKind;
+    rtt_ms: number;
+  };
 }
 
 export interface TransportStatusSnapshot {
