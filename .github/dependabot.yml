@@ -23,7 +23,7 @@ updates:
     # react-query 5.109.0 内存回归撑爆 web-tests（#715），等 5.110+ 或上游修复后移除
     ignore:
       - dependency-name: "@tanstack/react-query"
-        versions: ["5.109.x"]
+        versions: [">=5.109.0 <5.110.0"]
 
   # GitHub Actions 版本（checkout / setup-node / upload-artifact 等）
   - package-ecosystem: github-actions
